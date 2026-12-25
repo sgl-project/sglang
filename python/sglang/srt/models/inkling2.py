@@ -377,6 +377,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
     def __init__(self, config, output_dtype=torch.bfloat16):
         super().__init__(config)
         self.vocab_size = config.padded_vocab_size
+        self.valid_vocab_size = config.vocab_size
         self.input_logprob_processor.vocab_size = self.vocab_size
         # SM120 has no NVLink multicast: gather over NCCL, never rendezvous symm mem.
         if get_platform().is_sm120:
@@ -410,19 +411,14 @@ class Inkling2LogitsProcessor(LogitsProcessor):
                 logits = self.shard_softcap * torch.tanh(logits / self.shard_softcap)
         return logits
 
-    def _get_logits(
-        self,
-        hidden_states,
-        lm_head,
-        logits_metadata,
-        embedding_bias=None,
-        use_logits_buffer=True,
-    ):
-        logits = super()._get_logits(
-            hidden_states, lm_head, logits_metadata, embedding_bias, use_logits_buffer
-        )
-        logits[..., self.config.vocab_size :] = float("-inf")
-        return logits
+
+def _stack_into_rows(params):
+    """Stack parameters into one tensor and make each parameter its row, so a reload
+    (param.data.copy_) updates the stack in place."""
+    stacked = torch.stack([p.data for p in params])
+    for param, row in zip(params, stacked):
+        param.data = row
+    return stacked
 
 
 class Inkling2CausalLLM(nn.Module):
@@ -544,18 +540,15 @@ class Inkling2CausalLLM(nn.Module):
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
         updating in place on reload so captured graphs keep their pointers."""
-        if get_platform().is_sm120:
+        platform = get_platform()
+        if platform.is_sm120 or platform.is_hip:
             for layer in self.layers:
                 if not layer.is_local and layer._qkv_norm_weight is None:
-                    params = (
-                        layer.q_input_norm.weight,
-                        layer.k_input_norm.weight,
-                        layer.v_input_norm.weight,
-                    )
-                    stacked_w = torch.stack([p.data for p in params])
-                    for param, row in zip(params, stacked_w):
-                        param.data = row
-                    layer._qkv_norm_weight = stacked_w
+                    norms = (layer.q_input_norm, layer.k_input_norm, layer.v_input_norm)
+                    layer._qkv_norm_weight = _stack_into_rows([n.weight for n in norms])
+                    # ROCm's attention residual reads the pre-weights stacked too
+                    if platform.is_hip and norms[0].pre_weight is not None:
+                        _stack_into_rows([n.pre_weight for n in norms])
         if self.config.loop_config is None:
             return
         scaled = scaled_loop_queries(
@@ -628,9 +621,14 @@ class Inkling2ForConditionalGeneration(nn.Module):
         # EPD: encoders build only the vision tower, language servers only the LLM.
         self.encoder_only = get_disagg().encoder_only
         self.language_only = get_disagg().language_only
-        # Encoder data parallelism replicates the vision tower; the LLM rejects DP.
-        if get_parallel().dp_size != 1 and not self.encoder_only:
-            raise ValueError("Inkling2 does not support data parallel inference")
+        # --dp-size replicas each get their own TP group, so they need nothing here.
+        # Attention DP splits tokens inside the TP group, but the experts reduce
+        # over the whole group (moe_dp_size == 1) without gathering them first.
+        if get_parallel().attn_dp_enabled and not self.encoder_only:
+            raise ValueError(
+                "Inkling2 does not support attention data parallelism; "
+                "use --dp-size replicas instead of --attn-dp-size"
+            )
         if get_exec().comm.enable_scattered_sconv:
             raise ValueError("Inkling2 requires full-width convolution states")
         self.config, self.text_config, self.quant_config = (

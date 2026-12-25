@@ -20,6 +20,7 @@ from torch import nn
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig
 from sglang.multimodal_gen.runtime.layers.quantization import (
+    MIXED_PRECISION_FORMATS,
     ONLINE_QUANTIZATIONS,
     QuantizationConfig,
 )
@@ -36,14 +37,30 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
     _patch_nunchaku_scales,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    MixedPrecisionConfig,
+    parse_precision_rules,
+    quant_sub_configs,
+)
 from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     GGUFRuntimeLayout,
     build_gguf_runtime_layout,
     names_gguf_checkpoint,
     read_gguf_tensor_meta,
 )
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    build_nvfp4_config_from_safetensors_list,
+    get_metadata_from_safetensors_file,
+    get_quant_config,
+    get_quant_config_from_safetensors_metadata,
+)
 from sglang.multimodal_gen.runtime.loader.utils import _list_safetensors_files
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    materialize_weight_set,
+    materialize_weight_set_config,
+    resolve_safetensors_weight_set,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     SNAPSHOT_OFFLOAD,
     ComponentResidencyError,
@@ -52,17 +69,6 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    build_nvfp4_config_from_safetensors_list,
-    get_metadata_from_safetensors_file,
-    get_quant_config,
-    get_quant_config_from_safetensors_metadata,
-)
-from sglang.multimodal_gen.runtime.weights.source import (
-    materialize_weight_set,
-    materialize_weight_set_config,
-    resolve_safetensors_weight_set,
-)
 from sglang.srt.hf_transformers import (
     check_gguf_file,
     resolve_hf_gguf_reference,
@@ -186,7 +192,10 @@ class TransformerQuantLoadSpec:
 
     @property
     def is_convrot_int8(self) -> bool:
-        return isinstance(self.quant_config, ConvRotInt8Config)
+        configs = quant_sub_configs(self.quant_config)
+        return bool(configs) and all(
+            isinstance(config, ConvRotInt8Config) for config in configs
+        )
 
     @property
     def is_serialized_convrot_int8(self) -> bool:
@@ -583,12 +592,23 @@ def _validate_gguf_runtime_support(
     # H3's AdaLN paths read the transformer's safetensors directly -- the cache
     # builder needs unquantized weights, and the online rebuild is handed the
     # safetensors file list, which is empty for a GGUF load.
-    if server_args.minimax_h3_adaln_online:
-        raise ValueError(
-            "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
-            "safetensors checkpoint and cannot read a GGUF transformer."
-        )
-    if server_args.minimax_h3_adaln_cache_path is not None:
+    if getattr(server_args, "minimax_h3_adaln_online", None):
+        if (
+            isinstance(server_args, ServerArgs)
+            and server_args.minimax_h3_adaln_online_auto
+        ):
+            logger.info(
+                "Disabling auto-enabled MiniMax H3 online AdaLN for GGUF "
+                "transformer checkpoint; keeping resident AdaLN weights."
+            )
+            server_args.minimax_h3_adaln_online = False
+            server_args.minimax_h3_adaln_online_auto = False
+        else:
+            raise ValueError(
+                "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
+                "safetensors checkpoint and cannot read a GGUF transformer."
+            )
+    if getattr(server_args, "minimax_h3_adaln_cache_path", None) is not None:
         raise ValueError(
             "--minimax-h3-adaln-cache-path requires the unquantized "
             "transformer and cannot be combined with a GGUF checkpoint."
@@ -863,8 +883,23 @@ def _needs_device_weight_postprocess(
     quant_config: Optional[QuantizationConfig],
 ) -> bool:
     """Return whether post-load weight processing needs CUDA/NPU tensors."""
+    return any(
+        _config_needs_device_weight_postprocess(config)
+        for config in quant_sub_configs(quant_config)
+    )
+
+
+def _config_needs_device_weight_postprocess(quant_config: QuantizationConfig) -> bool:
     quant_name = _get_quant_config_name(quant_config)
-    if quant_name in ("modelopt_fp8", "comfy_fp8", "auto-round", "mxfp8", "nvfp4"):
+    if quant_name in (
+        "modelopt_fp8",
+        "comfy_fp8",
+        "auto-round",
+        "mxfp8",
+        "nvfp4",
+        "mxfp6",
+        "a6w4",
+    ):
         return True
     # convrot_int8 is deliberately absent: both backends quantize each layer
     # through their own CUDA round trip, so an offloaded DiT stays on the host.
@@ -1032,7 +1067,7 @@ def _resolve_weight_override_quantization(
                 len(description_config.fp8_layers),
             )
     if description_config is None and detected_quantized_tensors:
-        from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
             build_comfy_legacy_fp8_config,
         )
 
@@ -1062,6 +1097,19 @@ def _resolve_quant_config_from_transformer_override(
     return get_quant_config(
         override_hf_config,
         os.path.dirname(override_config_path),
+    )
+
+
+def _build_mixed_precision_config(*, server_args: ServerArgs) -> QuantizationConfig:
+    """Build the per-layer routing config from --quantization-overrides."""
+    rules = parse_precision_rules(
+        server_args.quantization_overrides,
+        supported_formats=MIXED_PRECISION_FORMATS,
+    )
+    return MixedPrecisionConfig(
+        base_format=server_args.quantization,
+        rules=rules,
+        ignored_layers=server_args.quantization_ignored_layers,
     )
 
 
@@ -1126,9 +1174,14 @@ def _resolve_quant_config(
                 "such as owner/repo:Q4_K_M)."
             )
 
-        # Online-quant convention: for `fp8`, `mxfp4`, `convrot_int8` and
-        # `nvfp4`, a no-arg QuantizationConfig() selects the post-load path --
-        # weights load in source dtype and are quantized in
+        if (
+            server_args.quantization in MIXED_PRECISION_FORMATS
+            and server_args.quantization_overrides
+        ):
+            return _build_mixed_precision_config(server_args=server_args)
+        # Online-quant convention: for `fp8`, `mxfp4`, `mxfp6`, `mxfp8`, `a6w4`,
+        # `convrot_int8` and `nvfp4`, a no-arg QuantizationConfig() selects the
+        # post-load path -- weights load in source dtype and are quantized in
         # process_weights_after_loading. Only those configs take
         # --quantization-ignored-layers.
         quant_cls = get_quantization_config(server_args.quantization)

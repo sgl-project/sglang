@@ -10,7 +10,7 @@ import torch
 from sglang.srt.lora.moe.base_gemm_provider.base import (
     MoeBaseProviderContract,
     admit_weight_layout,
-    prepare_buffer,
+    stage_buffers,
 )
 from sglang.srt.lora.moe.base_gemm_provider.pair_row_domain import (
     PairRowDomainProvider,
@@ -23,6 +23,7 @@ from sglang.srt.lora.moe.quant_info import (
     MoeLoraFp8TensorQuantInfo,
     StandardLayoutQuantInfo,
 )
+from sglang.srt.lora.workspace import MoeStageGroup, MoeStageSpec
 
 if TYPE_CHECKING:
     from sglang.srt.lora.workspace import LoraWorkspace
@@ -218,9 +219,33 @@ class TritonFp8PairProvider(_TritonFp8Provider):
     contract = MoeBaseProviderContract(
         key="triton_fp8_contiguous", quant_info_cls=MoeLoraFp8QuantInfo
     )
+    routes_beside_base = True
 
     # The quant info admits only 128 x 128 blocks.
     _config_block_shape = [128, 128]
+
+    def stage_specs(
+        self, lead: tuple[int, ...], *, fused_act: bool
+    ) -> tuple[MoeStageSpec, ...]:
+        """The FP8 down input and its group scales, which only the unfused
+        activation writes."""
+        if fused_act:
+            return ()
+        width = self.intermediate_size
+        return (
+            MoeStageSpec(
+                group=MoeStageGroup.ACT,
+                name="act:quant_rows",
+                shape=(*lead, width),
+                dtype=torch.float8_e4m3fn,
+            ),
+            MoeStageSpec(
+                group=MoeStageGroup.ACT,
+                name="act:quant_scales",
+                shape=(*lead, width // _QUANT_GROUP),
+                dtype=torch.float32,
+            ),
+        )
 
     def _act_quant_target(
         self,
@@ -230,23 +255,12 @@ class TritonFp8PairProvider(_TritonFp8Provider):
     ) -> tuple[torch.Tensor, torch.Tensor, int] | None:
         if fused_config is not None:
             return None
-        rows, width = self.act_out_shape(row_state)
-        device = row_state.pair_to_row.device
-        row_state.act_quant = (
-            prepare_buffer(
+        row_state.act_quant = tuple(
+            stage_buffers(
                 row_state.workspace,
-                "act:quant_rows",
-                (rows, width),
-                dtype=torch.float8_e4m3fn,
-                device=device,
-            ),
-            prepare_buffer(
-                row_state.workspace,
-                "act:quant_scales",
-                (rows, width // _QUANT_GROUP),
-                dtype=torch.float32,
-                device=device,
-            ),
+                self.stage_specs(self.act_out_shape(row_state)[:-1], fused_act=False),
+                row_state.pair_to_row.device,
+            )
         )
         return (*row_state.act_quant, _QUANT_GROUP)
 

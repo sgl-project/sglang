@@ -20,7 +20,7 @@ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _FakeReqToTokenPool:
@@ -107,6 +107,7 @@ class TestPureSWARadixCache(CustomTestCase):
             last_node=cache.root_node,
             lock=None,
             priority=0,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(
                 req_pool_idx=0,
                 window_evict_floor=4,
@@ -142,6 +143,7 @@ class TestDisabledPureSWARadixCache(CustomTestCase):
             last_node=match.last_device_node,
             lock=cache.lock(match.last_device_node),
             priority=0,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(
                 req_pool_idx=0,
                 cache_protected_len=2,

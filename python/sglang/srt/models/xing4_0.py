@@ -764,7 +764,13 @@ class Xing4_0ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 processed_weights.append((name, loaded_weight))
 
         params_dict = dict(self.named_parameters())
+        from sglang.srt.model_loader.auto_loader import filter_pp_weights
         from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+        if self.pp_group.world_size > 1:
+            # PP stages own a layer subset. Without PP the filter would also
+            # swallow layer ids past the last layer, which must stay an error.
+            hc_weights = filter_pp_weights(hc_weights, self.start_layer, self.end_layer)
 
         for name, loaded_weight in hc_weights:
             if name in params_dict:

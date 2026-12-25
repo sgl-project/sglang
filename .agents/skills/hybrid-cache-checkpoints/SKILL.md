@@ -10,25 +10,26 @@ A hybrid model can resume a prefix only from a position where the tree holds a r
 | Level | Checkpoints taken | Per-path cap |
 |---|---|---|
 | `3` | Every prefill chunk and every `--mamba-track-interval` decode boundary, plus fork points and request ends. | Unlimited (or `--mamba-max-states-per-path N`). |
-| `2` (default) | Fork points (`mamba_branching_seqlen`) and request ends. A PD prefill worker treats the complete prompt as the request end. | Soft cap of 1 (or `--mamba-max-states-per-path N`). |
+| `2` (default) | Fork points (`mamba_branching_seqlen`) and the last eligible states at prompt and request end by default. PD prefill always publishes the complete prompt. | Soft cap of 2 for `both`, 1 for `prefill` or `decode`, unless explicitly overridden. |
 
 `--mamba-max-states-per-path` is deprecated; an explicit value still sets the soft cap at either level (`-1` = unlimited). Its old meaning is the cap only; level 2 additionally skips intermediate checkpoints except on the paths described below. The cap is a pruning target, not a hard bound: tail, fork, locked, and device-leaf states can be preserved. Budget and measure retained checkpoints as well as running states; do not assume one state slot per session. With a HiCache host tier in cache mode the cap counts host copies too, and a pruned checkpoint loses its host copy unless that copy is host-locked or has a backup or load-back in flight (`MambaComponent._evict_excess_path_states`, enabled at HiCache init by `UnifiedRadixCache._init_mamba_path_cap_counts_host`).
 
 ## Where it lives
 
-- `MambaComponent._defers_checkpoint` / `prepare_for_caching_req` (`mem_cache/unified_cache/components/mamba.py`): below level 3 a running request's checkpoint donates nothing and inserts nothing, except at its fork point or a PD prefill worker's complete prompt. `InsertParams.mamba_checkpoint_deferred` tells `cleanup_after_caching_req` to keep `mamba_last_track_seqlen`, so the finished insert still lands the prompt-end state.
+- `MambaComponent._defers_checkpoint` / `prepare_for_caching_req` (`mem_cache/unified_cache/components/mamba.py`) decide when to publish. A deferred checkpoint keeps the tracked state on the request. At finish, select the valid depth after speculative rollback before applying the policy. Never truncate a decode state's key to label it as a prompt state.
+- `--hybrid-cache-checkpoint-policy` applies at level 2. `both` (default) publishes the prompt and the last valid state at finish. `prefill` skips finish states beyond the input. `decode` waits for finish and falls back to the prompt state if no valid decode checkpoint exists. See `docs/docs/advanced_features/hybrid_cache_checkpoints.mdx`.
 - `exec.mamba.mamba_path_state_cap` (derived, `arg_groups/overrides.py::mamba_path_state_cap_of`) feeds the cap to both tree cores.
 - A tree with sliding-window slots keeps checkpointing every chunk at level 2: prefill frees window rows only behind a checkpoint the tree takes.
 
 ## Choosing a level
 
-- **Level 2** when reuse is continuation: multi-turn chat, agents, tool loops, where the next request extends the previous request's full context. Level 2 preserves request-end checkpointing for this reuse pattern. Actual hits depend on checkpoint placement, KV and state capacity, eviction, and usable host backups. Host and L3 receive published checkpoints, including fork and request-end states; skipping intermediate checkpoints can reduce write traffic and pressure on other sessions' tails, but does not guarantee equal hit rates or higher throughput.
+- **Level 2** for chat, agents and tool loops. A continuation can reuse the latest valid state at request finish. A template that rewrites the previous reply may still share the prompt checkpoint. Actual hits depend on checkpoint placement, KV and state capacity, eviction, and usable host backups. Host and L3 receive published checkpoints, including fork, prompt and request-end states, and skipping intermediate checkpoints can reduce write traffic and pressure on other sessions' tails, but does not guarantee equal hit rates or higher throughput.
 - **Level 3** when reuse forks from the *middle* of an earlier prompt that has not forked before: a shared system prompt or few-shot block whose first user arrives alone, regenerating from an earlier turn, exact re-sends of a finished prompt. If level 2 has no usable checkpoint at the shared-prefix boundary, the late arrival recomputes from the nearest usable earlier state (possibly the root), even if more KV is cached. An eligible fork checkpoint can help later siblings while it and its KV remain available. Level 3 provides more intermediate restore positions, not a checkpoint at every possible split.
-- At level 2 ordinary requests defer intermediate tree insertion until request finish, except at eligible fork points, the PD prefill prompt end, and the sliding-window path. This limits sharing with concurrent requests during prefill; the tree only inserts KV up to a published state.
+- Level 2 defers intermediate prompt chunks outside fork points and the sliding-window path. The tree inserts KV only up to a published state.
 
 ## Measured (B300)
 
-Historical observations from [#49886](https://github.com/sgl-project/sglang/pull/49886), specific to the listed traffic and cache configurations. Do not generalize them into guaranteed equal continuation hits, write reductions, or throughput gains. Evaluate the benefit against late-fork recomputation on the target workload.
+The results from [#49886](https://github.com/sgl-project/sglang/pull/49886) predate the two-checkpoint default and apply to the listed traffic and cache configurations. They do not guarantee equal continuation hits, write reductions, or throughput gains. Evaluate the benefit against late-fork recomputation on the target workload.
 
 | Model / setting | Continuation hit | Late-fork hit | Mamba states written to host | Throughput |
 |---|---|---|---|---|
@@ -50,6 +51,7 @@ Prefix-cache claims need path evidence, not just a hit rate.
 
 ## Pitfalls
 
-- `--mamba-max-states-per-path -1` is an explicit "unlimited", not "unset"; it overrides level 2's soft cap of 1.
+- `--mamba-max-states-per-path -1` explicitly disables the soft cap at either level.
 - The PD prefill exception keys on `len(origin_input_ids)`: the insert that covers the whole prompt keeps its state.
+- With an extra-buffer strategy, a PD decode worker's prebuilt request receives the prompt's live state but no tracked snapshot (`mamba_last_track_seqlen` is `None`). The prefill worker published that prompt end.
 - Pool splits tuned on AgentX (see the `compute-mamba-ratio` skill) depend on the workload and checkpoint configuration. Recheck both state and KV residency when changing levels; do not copy a tuned split without validation.

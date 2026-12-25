@@ -85,6 +85,10 @@ def _rmsnorm_tanh_residual_kernel(
 
     x_offsets = row * x_row_stride + offsets
     x = load_partial_sum(x_ptr + x_offsets, peer_ptr + x_offsets, mask, HAS_PEER)
+    if ROUND_SCALE_SQUARE and not HAS_PEER:
+        # Preserve the standalone kernel's bf16x2 FMA reduction layout when the
+        # fused scale epilogue is compiled into the same CTA.
+        x = tl.where(mask, x, 0.0)
     square = (x * x).to(tl.bfloat16)
     mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
     rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
@@ -103,6 +107,8 @@ def _rmsnorm_tanh_residual_kernel(
     if WITH_SCALE:
         y = tl.where(mask, y, 0.0)
         if ROUND_SCALE_SQUARE:
+            # Round y*y before reducing, as in the standalone scale kernel.
+            # A BF16 cast alone does not prevent Triton from contracting it.
             square = tl.fma(y, y, tl.full((block_dim,), 0, tl.bfloat16)).to(tl.bfloat16)
         else:
             square = (y * y).to(tl.bfloat16)
@@ -267,14 +273,15 @@ def _rmsnorm_tanh_residual(
         if scale_row_stride is None:
             return None
 
-    # on SM100 the standalone square/reduction contracts differently across widths.
-    # keep the fused scale at Z-Image's validated width and use the original kernel elsewhere
-    sm100_scale = (
-        with_scale
-        and torch.version.cuda is not None
-        and torch.cuda.get_device_capability(x.device) == (10, 0)
+    scale_cc = (
+        torch.cuda.get_device_capability(x.device)
+        if with_scale and torch.version.cuda is not None
+        else None
     )
-    fuse_scale = with_scale and (not sm100_scale or dim == 3840)
+    # SM100 only matches the standalone scale kernel at Z-Image's native width.
+    fuse_scale = with_scale and (scale_cc != (10, 0) or dim == 3840)
+    # The standalone reduction contracts differently across widths (e.g. 1000).
+    round_scale_square = scale_cc in ((9, 0), (10, 0), (12, 0)) and dim in (1024, 3840)
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     scaled = (
         torch.empty_like(x, memory_format=torch.contiguous_format)
@@ -302,7 +309,7 @@ def _rmsnorm_tanh_residual(
             block_dim=triton.next_power_of_2(dim),
             HAS_PEER=peer is not None,
             WITH_SCALE=fuse_scale,
-            ROUND_SCALE_SQUARE=sm100_scale and fuse_scale,
+            ROUND_SCALE_SQUARE=fuse_scale and round_scale_square,
             num_warps=8,
         )
     if with_scale and not fuse_scale:

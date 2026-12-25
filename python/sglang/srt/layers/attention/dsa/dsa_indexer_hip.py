@@ -234,14 +234,39 @@ def init_indexer_hip(indexer, config) -> None:
     )
     from sglang.srt.runtime_context import get_exec
 
-    # MXFP4 index-K (Kimi-K3.1 on gfx950 under DCP); the pool checks the setup
+    # MXFP4 index-K (Kimi-K3.1 on gfx950, DCP1 or DCP-sharded); the pool checks the setup
     indexer.fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
-    # gfx950 decode / verify prologue of the NoPE (Kimi-K3.1) indexer
+    # gfx950 decode / verify / DCP1-FP4 draft-extend prologue of the NoPE indexer
     if _is_gfx95:
         indexer.rocm_nope_prologue = make_rocm_nope_prologue(indexer)
-    indexer._hist_topk = hist_topk_workspace(indexer, config)
+    if indexer.fp4_index_k:
+        if indexer.rocm_nope_prologue is None:
+            raise ValueError(
+                "--enable-dsa-fp4-indexer requires a gfx950 NoPE DSA indexer with "
+                "bf16 head gate and 128-dim head/block (e.g. Kimi-K3.1)"
+            )
+        if indexer.apply_hadamard:
+            raise ValueError(
+                "--enable-dsa-fp4-indexer requires index_apply_hadamard=False "
+                "(RocmNoPEPrologue does not apply Hadamard rotation)"
+            )
+        if indexer.n_heads <= 0 or indexer.n_heads % 16 != 0 or indexer.n_heads > 64:
+            raise ValueError(
+                "--enable-dsa-fp4-indexer requires index_n_heads to be a positive "
+                f"multiple of 16 up to 64, got {indexer.n_heads}"
+            )
+        # FP4 decode/verify uses fp4_topk_paged; skip allocating the FP8 hist-topk workspace.
+        indexer._hist_topk = None
+    else:
+        indexer._hist_topk = hist_topk_workspace(indexer, config)
     # pick the prefill logits kernel now, not inside a graph capture
     _prefill_mqa_logits_fn()
+    indexer._filter_topk = _filter_topk_supported(indexer)
+    if indexer._filter_topk:
+        from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip
+
+        # build the JIT modules at load, not in the first long prefill
+        prefill_filter_topk_hip.build()
 
 
 def hist_topk_paged(
@@ -341,6 +366,7 @@ def fuse_index_k_norm(indexer, forward_batch) -> bool:
     if not (
         indexer.skip_rope
         and indexer.bf16_head_gate
+        and not indexer.fp4_index_k
         and not indexer.use_dsa_indexer_fusion
         and not indexer.use_aiter_fused_fp8_writer
         and indexer.head_dim == 128
@@ -385,16 +411,72 @@ def store_index_k_prenorm(indexer, forward_batch, layer_id: int, key) -> None:
     )
 
 
+def _fp4_fixed_table_cols(block_tables: torch.Tensor, *, forward_mode) -> int:
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    attn_backend = get_attn_backend()
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    if isinstance(attn_backend, HybridLinearAttnBackend):
+        attn_backend = attn_backend.full_attn_backend
+    if isinstance(attn_backend, HybridAttnBackend):
+        attn_backend = attn_backend._select_backend(forward_mode)
+    if not isinstance(attn_backend, DeepseekSparseAttnBackend):
+        return block_tables.shape[1]
+    # The HIP decode graphs' real table has a column per real_page_span tokens of req_to_token;
+    # eager DCP1 batches take that width too, since it selects the AITER row-group variant.
+    span = attn_backend.real_page_span
+    return max(
+        block_tables.shape[1],
+        (attn_backend.req_to_token.shape[1] + span - 1) // span,
+    )
+
+
 def fp4_request_rows(
-    forward_batch, layer_id: int, block_tables: torch.Tensor, q_offset: int, next_n: int
+    forward_batch,
+    layer_id: int,
+    block_tables: torch.Tensor,
+    q_offset: int,
+    next_n: int,
+    match_decode_graph_width: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Each request's page-table row (dense, as AITER's row-group logits index it) and
     the start of its ``next_n`` query rows."""
-    key = (id(forward_batch), q_offset, next_n)
+    key = (
+        id(forward_batch),
+        q_offset,
+        next_n,
+        block_tables.shape[1],
+        match_decode_graph_width,
+    )
+
+    def _build_tables() -> torch.Tensor:
+        cols = (
+            _fp4_fixed_table_cols(block_tables, forward_mode=forward_batch.forward_mode)
+            if match_decode_graph_width
+            else block_tables.shape[1]
+        )
+        base = block_tables[:q_offset:next_n]
+        if cols == base.shape[1] and base.stride(0) == cols and base.is_contiguous():
+            return base
+        padded = torch.empty(
+            (base.shape[0], cols), dtype=base.dtype, device=base.device
+        )
+        padded[:, : base.shape[1]] = base
+        if cols > base.shape[1]:
+            padded[:, base.shape[1] :].zero_()
+        return padded
+
     tables = _fp4_request_block_tables.get(
         key=key,
         layer_id=layer_id,
-        compute=lambda: block_tables[:q_offset:next_n].contiguous(),
+        compute=_build_tables,
     )
     starts = _fp4_query_starts.get(
         key=key,
@@ -414,17 +496,23 @@ def fp4_topk_paged(
     weights: torch.Tensor,
     metadata,
 ) -> torch.Tensor:
-    """Decode / verify top-k over the MXFP4 index-K: this rank's local KV slots, with
-    their counts in ``metadata.attn_metadata.dcp_topk_length`` (dcp_local_topk)."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import dcp_local_topk
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+    from sglang.srt.runtime_context import get_parallel
 
-    # AITER's row-group logits score each row up to its own rank-local length,
-    # the only columns the DCP top-k reads
     assert isinstance(query, fp4_index_hip.Fp4IndexQuery), (
         "FP4 index-K needs the FP4 prologue"
     )
+    dcp_size = get_parallel().attn_dcp_size
+    q_offset = sum(metadata.get_dsa_extend_len_cpu())
+    if q_offset == 0 and dcp_size == 1:
+        return torch.full(
+            (query.shape[0], indexer.index_topk),
+            -1,
+            dtype=torch.int32,
+            device=query.device,
+        )
     pool = get_token_to_kv_pool()
     page_size = pool.index_page_size
     block_tables = metadata.get_page_table_64()
@@ -433,13 +521,24 @@ def fp4_topk_paged(
         seqlens_32 = metadata.get_seqlens_expanded()
     else:
         seqlens_32 = metadata.get_seqlens_int32()
-    q_offset = sum(metadata.get_dsa_extend_len_cpu())
     B = metadata.get_seqlens_int32().shape[0]
+    if dcp_size == 1:
+        assert B > 0 and q_offset % B == 0, (
+            f"fp4_topk_paged expects uniform rows per request, got q_offset={q_offset}, B={B}"
+        )
     next_n = max(q_offset // B if B > 0 else 1, 1)
-    # this rank's share of each row's length, built with the metadata
-    local_lens = metadata.paged_mqa_ctx_lens_2d.view(-1)[:q_offset]
+    row_ends = (
+        metadata.paged_mqa_ctx_lens_2d.view(-1)[:q_offset]
+        if dcp_size > 1
+        else seqlens_32.view(-1)[:q_offset]
+    )
     request_tables, query_starts = fp4_request_rows(
-        forward_batch, layer_id, block_tables, q_offset, next_n
+        forward_batch=forward_batch,
+        layer_id=layer_id,
+        block_tables=block_tables,
+        q_offset=q_offset,
+        next_n=next_n,
+        match_decode_graph_width=dcp_size == 1,
     )
     logits = fp4_index_hip.fp4_paged_mqa_logits(
         query[:q_offset],
@@ -447,27 +546,38 @@ def fp4_topk_paged(
         *pool.get_index_k_fp4_buffers(layer_id),
         request_tables,
         query_starts,
-        local_lens,
+        row_ends,
         block_tables.shape[1] * page_size,
     )
-    # attention reads local KV slots and their counts
-    return dcp_local_topk(
-        logits,
-        local_lens,
-        seqlens_32.view(-1)[:q_offset],
-        block_tables,
-        indexer.index_topk,
-        page_size,
-        metadata.attn_metadata.topk_v2_plan,
-        metadata.attn_metadata.dcp_topk_length,
-    )
+    if dcp_size > 1:
+        # attention reads local KV slots and their counts
+        return dcp_local_topk(
+            logits,
+            row_ends,
+            seqlens_32.view(-1)[:q_offset],
+            block_tables,
+            indexer.index_topk,
+            page_size,
+            metadata.attn_metadata.topk_v2_plan,
+            metadata.attn_metadata.dcp_topk_length,
+        )
+    indexer._mask_init_and_local_tokens(logits, row_ends)
+    topk_result = metadata.topk_transform(logits, indexer.index_topk)
+    if topk_result.shape[0] < query.shape[0]:
+        pad_len = query.shape[0] - topk_result.shape[0]
+        padding = torch.full(
+            (pad_len, topk_result.shape[1]),
+            -1,
+            dtype=topk_result.dtype,
+            device=topk_result.device,
+        )
+        topk_result = torch.cat([topk_result, padding], dim=0)
+    return topk_result
 
 
 def fp4_dcp_gather_index_k(
     layer_id: int, metadata, block_tables: torch.Tensor, seq_lens_cpu: torch.Tensor
 ):
-    """Prefill under DCP: every request's MXFP4 index-K from all ranks, gathered as
-    68-byte rows and staged back into pages (fp4_index_hip.Fp4IndexKeys)."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_dcp_sharded_hip import (
         dcp_gather_request_rows,
@@ -477,6 +587,16 @@ def fp4_dcp_gather_index_k(
 
     parallel = get_parallel()
     dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
+    if dcp_size == 1:
+        max_len = max(int(seq_lens_cpu.max()), 1) if seq_lens_cpu.numel() else 1
+        rows = fp4_index_hip.gather_fp4_index_k_rows(
+            *get_token_to_kv_pool().get_index_k_fp4_buffers(layer_id),
+            block_tables.contiguous(),
+            metadata.get_indexer_seq_len(),
+            int(seq_lens_cpu.sum()),
+            max_len,
+        )
+        return fp4_index_hip.stage_fp4_index_k_rows(rows)
     local_lens_cpu = get_dcp_lens(seq_lens_cpu, dcp_size, dcp_rank)
     rows = fp4_index_hip.gather_fp4_index_k_rows(
         *get_token_to_kv_pool().get_index_k_fp4_buffers(layer_id),
@@ -591,14 +711,139 @@ def ragged_mqa_logits(
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
 
 
+# Prefill extends whose rows see this many keys on average take the filter top-k,
+_FILTER_TOPK_MIN_KEYS = 16384
+# when a rank's rows also score this many (row, key) pairs: the filter's fixed launches
+# lose to FlyDSL logits + v2 top-k below it, later at fewer rows (gfx950: 512 rows win
+# from ~64K keys, not 49K; 1088 rows from ~20K)
+_FILTER_TOPK_MIN_SCORES = 26 << 20
+_FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS = 20 << 20
+
+
+def _filter_topk_supported(indexer) -> bool:
+    """The indexer's fixed half of filter_topk_usable: SGLANG_DSA_FUSE_TOPK, gfx950,
+    fp8 index K of the kernel's shape, and FlyDSL prefill logits, whose scores the
+    filter reproduces."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+    from sglang.srt.environ import envs
+
+    return (
+        envs.SGLANG_DSA_FUSE_TOPK.get()
+        and _is_gfx95
+        and not indexer.fp4_index_k
+        and indexer.n_heads == filter_hip.NUM_HEADS
+        and indexer.head_dim == filter_hip.HEAD_DIM
+        and indexer.index_topk == filter_hip.TOPK
+        and indexer.num_init_tokens == 0
+        and indexer.num_local_tokens == 0
+        and filter_hip.matches_prefill_logits(_prefill_mqa_logits_fn())
+    )
+
+
+def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -> bool:
+    """Whether the ragged top-k of this rank's ``rows`` extend rows over ``n_kv``
+    gathered index K rows can come from prefill_filter_topk_hip: the top-k of the
+    FlyDSL fp8_mqa_logits scores the dense path ranks, without the logits matrix."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if not (
+        indexer._filter_topk
+        and n_kv <= filter_hip.MAX_KEYS
+        and metadata.topk_backend.is_sgl_kernel()
+        and not metadata.force_unfused_topk
+        and metadata.topk_transform_method == TopkTransformMethod.RAGGED
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    # an extend of e tokens onto s total scores about e * (s - e / 2) keys; gate on the
+    # batch's average, not its shortest row, which costs the filter little
+    batch_rows = batch_keys = 0
+    for seq_len, extend_len in zip(
+        forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
+    ):
+        batch_rows += extend_len
+        batch_keys += extend_len * (seq_len - extend_len // 2)
+    if rows >= 1024:
+        min_scores = _FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS
+    else:
+        min_scores = _FILTER_TOPK_MIN_SCORES
+    return (
+        batch_rows > 0
+        and batch_keys >= batch_rows * _FILTER_TOPK_MIN_KEYS
+        and rows * batch_keys >= batch_rows * min_scores
+    )
+
+
+def filter_topk_max_rows(budget_bytes: int, n_kv: int, rows: int) -> int:
+    """Rows per filter_topk call within the dense logits' memory budget. The filter
+    holds no [rows, keys] logits, so its chunks are far larger than the dense path's
+    and each chunk streams the index K once."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+
+    per_row = filter_hip.workspace_bytes_per_row(n_kv)
+    return max(1, min(rows, budget_bytes // per_row))
+
+
+def filter_topk(
+    indexer,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    kv_fp8,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    offsets: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Write the rows' ragged top-k to ``out`` (see filter_topk_usable)."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+
+    kv, scale = kv_fp8
+    filter_hip.prefill_filter_topk(
+        q.contiguous(),
+        weights.contiguous(),
+        kv,
+        scale,
+        ks,
+        ke,
+        indexer.index_topk,
+        out,
+        offsets,
+    )
+
+
+# Bytes a TP-split top-k gather buffer may take before the gather runs in rounds. A
+# fixed size, so that every rank decides the same: the logits budget follows a card's
+# free memory and must not decide a collective
+TP_SPLIT_GATHER_MAX_BYTES = 1 << 30
+
+
 def tp_split_topk_rows(
-    tp_split, rows: int, topk: int, device
+    tp_split,
+    rows: int,
+    topk: int,
+    device,
+    *,
+    out: Optional[torch.Tensor] = None,
+    max_bytes: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """An equal-stride ``[world * max(sizes), topk]`` top-k buffer and this rank's
     ``rows`` of its slot, so the TP-split gather is aiter's in-place all-gather instead
-    of PyNCCL ``all_gatherv``."""
-    group, _, _, sizes = tp_split
+    of PyNCCL ``all_gatherv``. With ``max_bytes``, a buffer that would be larger has
+    slots of the rows that fit, gathered in rounds, and this rank's rows are those of
+    ``out``, the gathered top-k."""
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
     slot = max(sizes)
+    if max_bytes is not None:
+        # int32 rows; from the bound and host-side row counts alone, as on every rank
+        slot_cap = max(1, max_bytes // (group.world_size * topk * 4))
+        if slot > slot_cap:
+            buf = torch.empty(
+                (group.world_size * slot_cap, topk), device=device, dtype=torch.int32
+            )
+            # rank order is row order: where the gather would put this rank's rows
+            return buf, out[tp_split.row_lo : tp_split.row_hi]
     buf = torch.empty((group.world_size * slot, topk), device=device, dtype=torch.int32)
     mine = group.rank_in_group * slot
     return buf, buf[mine : mine + rows]
@@ -607,14 +852,48 @@ def tp_split_topk_rows(
 def tp_split_gather_topk(tp_split, buf: torch.Tensor, out: torch.Tensor) -> None:
     """Gather ``tp_split_topk_rows``'s slots and write every rank's rows to ``out``
     in rank order, which is row order, without the slots' padding."""
-    group, _, _, sizes = tp_split
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
     slot = buf.shape[0] // group.world_size
     mine = group.rank_in_group * slot
+    if slot < max(sizes):
+        # a buffer held to its byte bound: the largest shard takes several rounds
+        _tp_split_gather_topk_rounds(tp_split, buf, out)
+        return
     # int32 rows travel as float32 bits (the custom all-gather is typed)
     group.all_gather_into_tensor(
         buf.view(torch.float32), buf[mine : mine + slot].view(torch.float32)
     )
     torch.cat([buf[r * slot : r * slot + n] for r, n in enumerate(sizes)], out=out)
+
+
+def _tp_split_gather_topk_rounds(
+    tp_split, buf: torch.Tensor, out: torch.Tensor
+) -> None:
+    """``tp_split_gather_topk`` for slots smaller than the largest shard: every round
+    all-gathers each shard's next slot of rows. ``out`` holds this rank's rows already;
+    the other ranks' rows are copied to theirs."""
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
+    world, rank = group.world_size, group.rank_in_group
+    slot = buf.shape[0] // world
+    starts = [sum(sizes[:r]) for r in range(world)]
+    largest = max(sizes)
+    for sent in range(0, largest, slot):
+        # the last round's slots shrink to the rows still to come, so the rounds
+        # move as many rows as the one padded gather
+        width = min(slot, largest - sent)
+        counts = [max(0, min(size - sent, width)) for size in sizes]
+        wire = buf[: world * width]
+        mine = wire[rank * width : (rank + 1) * width]
+        row = starts[rank] + sent
+        mine[: counts[rank]] = out[row : row + counts[rank]]
+        # int32 rows travel as float32 bits (the custom all-gather is typed)
+        group.all_gather_into_tensor(wire.view(torch.float32), mine.view(torch.float32))
+        for r, count in enumerate(counts):
+            if r != rank and count:
+                row = starts[r] + sent
+                out[row : row + count] = wire[r * width : r * width + count]
 
 
 class Fp32LayerNormHip(LayerNorm):

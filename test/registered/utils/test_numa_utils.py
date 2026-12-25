@@ -1,7 +1,11 @@
+import multiprocessing
+import multiprocessing.spawn
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -9,39 +13,18 @@ from unittest.mock import MagicMock, patch
 
 from sglang.srt.utils.numa_utils import (
     _create_numactl_executable,
+    _node_cpus,
     _numactl_cpu_mem_args,
+    _pin_process_threads,
     _probe_numactl_args,
     configure_subprocess,
-    numa_bind_to_node,
+    spawn_on_gpu_numa_node,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-gb300")
-register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-b200")
-
-
-# Pin _is_xpu=False so these cases still reach the mocked pynvml on a real XPU
-# host, where _query_numa_node_for_gpu short-circuits into the XPU sysfs branch.
-
-
-def _get_gpu_info():
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        name = pynvml.nvmlDeviceGetName(handle)
-        if isinstance(name, bytes):
-            name = name.decode()
-        count = pynvml.nvmlDeviceGetCount()
-        pynvml.nvmlShutdown()
-        return name, count
-    except Exception:
-        return "", 0
-
-
-_gpu_name, _gpu_count = _get_gpu_info()
+register_cuda_ci(est_time=5, stage="base-c", runner_config="4-gpu-b200")
 
 
 class TestNumaBindIntersection(unittest.TestCase):
@@ -75,40 +58,26 @@ class TestNumaBindIntersection(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _numactl_cpu_mem_args(0, 0)
 
-    @patch("os.sched_setaffinity")
-    @patch("os.sched_getaffinity", return_value={0} | set(range(21, 144)))
-    @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(72)))
-    @patch("sglang.srt.utils.numa_utils.get_libnuma")
-    def test_numa_bind_to_node_constrained_sets_intersection(
-        self, mock_libnuma, _cpus, _aff, mock_setaff
-    ):
-        lib = MagicMock()
-        lib.numa_available.return_value = 0
-        lib.get_mempolicy.return_value = 0
-        mock_libnuma.return_value = lib
+    @unittest.skipUnless(sys.platform == "linux", "per-thread affinity is Linux-only")
+    def test_pin_process_threads_reaches_threads_started_earlier(self):
+        allowed = os.sched_getaffinity(0)
+        target = {min(allowed)}
+        started, release = threading.Event(), threading.Event()
 
-        numa_bind_to_node(0)
+        def wait():
+            started.set()
+            release.wait()
 
-        mock_setaff.assert_called_once_with(0, {0} | set(range(21, 72)))
-        lib.numa_set_preferred.assert_called_once()
-        lib.numa_run_on_node.assert_not_called()
-
-    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
-    @patch("os.sched_setaffinity")
-    @patch("os.sched_getaffinity", return_value=set(range(72, 144)))
-    @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(72)))
-    @patch("sglang.srt.utils.numa_utils.get_libnuma")
-    def test_numa_bind_to_node_empty_intersection_skips(
-        self, mock_libnuma, _cpus, _aff, mock_setaff
-    ):
-        lib = MagicMock()
-        lib.numa_available.return_value = 0
-        mock_libnuma.return_value = lib
-
-        numa_bind_to_node(0)
-
-        mock_setaff.assert_not_called()
-        lib.numa_set_preferred.assert_not_called()
+        worker = threading.Thread(target=wait)
+        worker.start()
+        started.wait()
+        try:
+            _pin_process_threads(target)
+            self.assertEqual(os.sched_getaffinity(worker.native_id), target)
+        finally:
+            release.set()
+            worker.join()
+            _pin_process_threads(allowed)
 
 
 def _run_result(returncode, stderr=b""):
@@ -288,6 +257,96 @@ class TestConfigureSubprocessProbeFailure(unittest.TestCase):
             self.assertIn("Invalid argument", str(cm.exception))
             mock_create.assert_not_called()
             mock_mp.assert_not_called()
+
+
+def _report_affinity(queue):
+    queue.put(sorted(os.sched_getaffinity(0)))
+
+
+class TestSpawnOnGpuNumaNode(unittest.TestCase):
+    def _bind(self, stack, node=0, mempolicy=True):
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils.get_numa_node_if_available",
+                return_value=node,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils._can_set_mempolicy",
+                return_value=mempolicy,
+            )
+        )
+
+    def _fake_numactl(self, stack):
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils._numactl_cpu_mem_args",
+                return_value="--cpunodebind=0 --membind=0",
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils._probe_numactl_args",
+                side_effect=lambda args: (args, ""),
+            )
+        )
+
+    def _wrapper_inside(self, **bind):
+        with ExitStack() as stack:
+            self._bind(stack, **bind)
+            self._fake_numactl(stack)
+            with spawn_on_gpu_numa_node(None, 0):
+                executable = os.fsdecode(multiprocessing.spawn.get_executable())
+                return Path(executable).read_text()
+
+    def test_children_exec_under_numactl_preferring_local_memory(self):
+        before = multiprocessing.spawn.get_executable()
+        script = self._wrapper_inside()
+        self.assertIn("exec numactl --cpunodebind=0 --preferred=0 ", script)
+        self.assertEqual(multiprocessing.spawn.get_executable(), before)
+
+    def test_memory_preference_dropped_without_mempolicy_permission(self):
+        script = self._wrapper_inside(mempolicy=False)
+        self.assertIn("exec numactl --cpunodebind=0 ", script)
+        self.assertNotIn("--preferred", script)
+
+    def test_no_node_keeps_the_executable(self):
+        before = multiprocessing.spawn.get_executable()
+        with ExitStack() as stack:
+            self._bind(stack, node=None)
+            with spawn_on_gpu_numa_node(None, 0):
+                self.assertEqual(multiprocessing.spawn.get_executable(), before)
+
+    def test_executable_restored_when_start_fails(self):
+        before = multiprocessing.spawn.get_executable()
+        with ExitStack() as stack:
+            self._bind(stack)
+            self._fake_numactl(stack)
+            with self.assertRaises(RuntimeError):
+                with spawn_on_gpu_numa_node(None, 0):
+                    raise RuntimeError("start failed")
+        self.assertEqual(multiprocessing.spawn.get_executable(), before)
+
+    @unittest.skipUnless(
+        sys.platform.startswith("linux") and shutil.which("numactl"),
+        "needs numactl on Linux",
+    )
+    def test_spawned_child_runs_on_the_node(self):
+        node_cpus = _node_cpus(0)
+        expected = sorted(node_cpus & os.sched_getaffinity(0))
+        if not expected:
+            self.skipTest("NUMA node 0 has no usable CPUs here")
+        context = multiprocessing.get_context("spawn")
+        queue = context.Queue()
+        with ExitStack() as stack:
+            self._bind(stack)
+            with spawn_on_gpu_numa_node(None, 0):
+                child = context.Process(target=_report_affinity, args=(queue,))
+                child.start()
+        affinity = queue.get(timeout=120)
+        child.join(timeout=60)
+        self.assertEqual(affinity, expected)
 
 
 class TestNumactlWrapperScript(unittest.TestCase):

@@ -75,13 +75,10 @@ class OutputSink(Enum):
 
 
 def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[float]:
-    """A finished non-streaming request's decode latency as Python's
-    TokenizerManager measures it: from the scheduler's prefill-finished stamp
-    (`_get_scheduler_first_token_time`, which has the stamp only when metrics
-    are on) to now, its terminal output (`get_decode_latency`). None where it
-    falls back to its own first-output time, which the Rust frontend
-    measures the same way."""
-    stamp = time_stats.prefill_finished_time
+    """Rust-frontend copy of TokenizerManager's non-streaming decode latency
+    (`_get_scheduler_first_token_time`). None with metrics off or no valid
+    first-token stamp."""
+    stamp = time_stats.prefill_finished_time or time_stats.decode_prebuilt_finish_time
     now = time.perf_counter()
     if time_stats.enable_metrics and 0.0 < stamp <= now:
         return now - stamp
@@ -108,7 +105,6 @@ class SchedulerOutputStreamer:
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
-    enable_metrics: bool = field(init=False)
 
     def __post_init__(self, skip_tokenizer_init: bool) -> None:
         if self.rust_server is not None:
@@ -122,7 +118,6 @@ class SchedulerOutputStreamer:
                 "a streamer's additional customized_info needs TokenizerManager "
                 "hooks (update_request_meta_info) the Rust frontend does not run"
             )
-        self.enable_metrics = get_observability().enable_metrics
 
     def _get_storage_backend_type(self) -> str:
         """Get storage backend type from tree_cache."""
@@ -193,10 +188,20 @@ class SchedulerOutputStreamer:
             image_tokens=image_tokens,
             audio_tokens=audio_tokens,
             video_tokens=video_tokens,
-            # Embedding outputs carry no time stats.
+            spec_target_only_ct=(
+                0 if self.spec_algorithm.is_none() else req.spec_target_only_ct
+            ),
+            # Embedding outputs carry no time stats. Generation time stats
+            # are recorded for every request, so the finished row reports
+            # them whether or not Prometheus metrics are enabled. With
+            # metrics off the tokenizer merges them only on that row, so
+            # omit the snapshot on unfinished rows instead of building and
+            # sending timings it would skip; it gets fresh timings when
+            # the request finishes.
             time_stats=(
                 req.time_stats.to_output_time_stats()
-                if self.enable_metrics and self.is_generation
+                if self.is_generation
+                and (req.finished() or req.time_stats.enable_metrics)
                 else None
             ),
         )
@@ -209,21 +214,18 @@ class SchedulerOutputStreamer:
         """A finished request's ``meta_info`` keys that Python's
         TokenizerManager derives from scheduler state, built with the helpers
         it uses, for the Rust frontend to report as they are: the retraction
-        count, the scheduler's timings when metrics are on, and the
-        speculative-decoding stats. TokenizerManager also reports the first
-        two on intermediate frames; the frontend reports them only on the
-        terminal one."""
+        count, the scheduler's timings, and the speculative-decoding stats.
+        TokenizerManager also reports the first two on intermediate frames;
+        the frontend reports them only on the terminal one."""
         stats: Dict[str, Any] = {"num_retractions": req.retraction_count}
-        if get_observability().enable_metrics:
-            output_time_stats = req.time_stats.to_output_time_stats()
-            if output_time_stats is not None:
-                stats.update(output_time_stats.to_meta_info())
+        stats.update(req.time_stats.to_output_time_stats().to_meta_info())
         if not self.spec_algorithm.is_none():
             populate_spec_info(
                 stats,
                 num_draft_tokens=get_spec().speculative_num_draft_tokens,
                 completion_tokens=completion_tokens,
                 verify_ct=req.spec_verify_ct,
+                target_only_ct=req.spec_target_only_ct,
                 num_correct_drafts=req.spec_num_correct_drafts,
                 num_cap_tokens=req.spec_num_cap_tokens,
                 num_block_accept_tokens=req.spec_num_block_accept_tokens,
@@ -518,6 +520,7 @@ class _GenerationStreamAccumulator:
     has_input_top_logprobs_flat: bool = False
     input_top_logprobs_weights: Optional[list] = None
     has_input_top_logprobs_weights: bool = False
+    input_logprob_columns: Optional[list] = None
     output_top_logprobs_val: Optional[list] = None
     output_top_logprobs_idx: Optional[list] = None
     input_token_ids_logprobs_val: Optional[list] = None
@@ -758,6 +761,15 @@ class _GenerationStreamAccumulator:
                 self.input_top_logprobs_weights.append(
                     req.logprob.input_top_logprobs_weights
                 )
+                if (
+                    req.logprob.input_logprob_columns is not None
+                    and self.input_logprob_columns is None
+                ):
+                    self.input_logprob_columns = [None] * (
+                        len(self.input_top_logprobs_weights) - 1
+                    )
+                if self.input_logprob_columns is not None:
+                    self.input_logprob_columns.append(req.logprob.input_logprob_columns)
                 if req.logprob.input_top_logprobs_weights is not None:
                     self.has_input_top_logprobs_weights = True
                 self.input_token_ids_logprobs_val.append(
@@ -776,6 +788,8 @@ class _GenerationStreamAccumulator:
                 self.input_top_logprobs_idx_flat.append(None)
                 self.input_top_logprobs_flat_null_prefix.append(None)
                 self.input_top_logprobs_weights.append(None)
+                if self.input_logprob_columns is not None:
+                    self.input_logprob_columns.append(None)
                 self.input_token_ids_logprobs_val.append([])
                 self.input_token_ids_logprobs_idx.append([])
 
@@ -954,6 +968,7 @@ class _GenerationStreamAccumulator:
                 if self.has_input_top_logprobs_weights
                 else None
             ),
+            input_logprob_columns=self.input_logprob_columns,
             output_top_logprobs_val=self.output_top_logprobs_val,
             output_top_logprobs_idx=self.output_top_logprobs_idx,
             input_token_ids_logprobs_val=self.input_token_ids_logprobs_val,

@@ -1,4 +1,4 @@
-"""Unit tests for srt/model_loader/weight_utils.py shard-index consistency."""
+"""Unit tests for weight loading, shard indexes, and GGUF tensor decoding."""
 
 import io
 import json
@@ -7,21 +7,28 @@ import pickle
 import tarfile
 import tempfile
 import unittest
+import weakref
 from unittest.mock import patch
 
 import httpx
+import safetensors.torch
+import torch
+import torch.utils._pytree as pytree
 from huggingface_hub.errors import GatedRepoError
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.model_loader.weight_utils import (
     _load_pt_file,
     download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
+    gguf_quant_weights_iterator,
+    initialize_dummy_weights,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 INDEX_NAME = "model.safetensors.index.json"
 
@@ -38,6 +45,61 @@ def _touch(folder, name):
     return path
 
 
+class TestFilterSafetensorsFilesByWeightName(CustomTestCase):
+    def test_keeps_mixed_shards_and_preserves_order_and_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = []
+            contents = [
+                {"main.weight": torch.tensor([1.0])},
+                {"draft.weight": torch.tensor([2.0])},
+                {
+                    "main.bias": torch.tensor([3.0]),
+                    "draft.bias": torch.tensor([4.0]),
+                },
+            ]
+            for i, tensors in enumerate(contents):
+                path = os.path.join(folder, f"part-{i}.safetensors")
+                safetensors.torch.save_file(tensors, path)
+                files.append(path)
+
+            for role, expected_files in (
+                ("main", [files[0], files[2]]),
+                ("draft", [files[1], files[2]]),
+            ):
+                with self.subTest(role=role):
+                    selected = weight_utils.filter_safetensors_files_by_weight_name(
+                        files, lambda name: not name.startswith(role + ".")
+                    )
+                    self.assertEqual(selected, expected_files)
+                    loaded = {
+                        name: tensor
+                        for path in selected
+                        for name, tensor in safetensors.torch.load_file(path).items()
+                        if name.startswith(role + ".")
+                    }
+                    expected = {
+                        name: tensor
+                        for tensors in contents
+                        for name, tensor in tensors.items()
+                        if name.startswith(role + ".")
+                    }
+                    self.assertEqual(loaded.keys(), expected.keys())
+                    for name in loaded:
+                        torch.testing.assert_close(loaded[name], expected[name])
+
+    def test_empty_selection_keeps_files_for_model_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "model.safetensors")
+            safetensors.torch.save_file({"weight": torch.ones(1)}, path)
+            files = [path]
+            self.assertEqual(
+                weight_utils.filter_safetensors_files_by_weight_name(
+                    files, lambda _: True
+                ),
+                files,
+            )
+
+
 class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -46,8 +108,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_missing_shard_raises(self):
-        # Index lists two shards, only one on disk (interrupted download).
+    def _write_two_shard_index(self):
         _write_index(
             self.folder,
             {
@@ -55,6 +116,18 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                 "w2": "model-00002-of-00002.safetensors",
             },
         )
+
+    def _filter_transformer(self, files, folder):
+        return filter_duplicate_safetensors_files(
+            hf_weights_files=files,
+            hf_folder=folder,
+            index_file=os.path.join(self.folder, INDEX_NAME),
+            allow_patterns=["transformer/*.safetensors"],
+        )
+
+    def test_missing_shard_raises(self):
+        # Index lists two shards, only one on disk (interrupted download).
+        self._write_two_shard_index()
         present = _touch(self.folder, "model-00001-of-00002.safetensors")
 
         with self.assertRaises(RuntimeError) as cm:
@@ -67,13 +140,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
     def test_complete_checkpoint_filters_non_indexed(self):
         # All indexed shards present; a non-indexed duplicate is still filtered out.
-        _write_index(
-            self.folder,
-            {
-                "w1": "model-00001-of-00002.safetensors",
-                "w2": "model-00002-of-00002.safetensors",
-            },
-        )
+        self._write_two_shard_index()
         shard1 = _touch(self.folder, "model-00001-of-00002.safetensors")
         shard2 = _touch(self.folder, "model-00002-of-00002.safetensors")
         extra = _touch(self.folder, "consolidated.safetensors")
@@ -103,12 +170,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         for folder in (self.folder, "s3://bucket/model"):
             with self.subTest(folder=folder):
                 transformer = os.path.join(folder, shard)
-                result = filter_duplicate_safetensors_files(
-                    hf_weights_files=[transformer],
-                    hf_folder=folder,
-                    index_file=os.path.join(self.folder, INDEX_NAME),
-                    allow_patterns=["transformer/*.safetensors"],
-                )
+                result = self._filter_transformer([transformer], folder)
                 self.assertEqual(result, [transformer])
 
     def test_missing_shard_inside_allow_patterns_raises(self):
@@ -130,14 +192,10 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                     RuntimeError, r"model-00002-of-00002\.safetensors"
                 ),
             ):
-                filter_duplicate_safetensors_files(
-                    hf_weights_files=[os.path.join(folder, shard)],
-                    hf_folder=folder,
-                    index_file=os.path.join(self.folder, INDEX_NAME),
-                    allow_patterns=["transformer/*.safetensors"],
-                )
+                self._filter_transformer([os.path.join(folder, shard)], folder)
 
-    def test_local_index_allows_subset_of_existing_shards(self):
+    def test_local_index_raises_when_existing_shard_missing_from_listing(self):
+        """Fail fast when os.path.isfile() sees an indexed shard omitted by readdir."""
         _write_index(
             self.folder,
             {"w1": "first.safetensors", "w2": "second.safetensors"},
@@ -145,9 +203,43 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         first = _touch(self.folder, "first.safetensors")
         _touch(self.folder, "second.safetensors")
 
-        result = filter_duplicate_safetensors_files([first], self.folder, INDEX_NAME)
+        with self.assertRaisesRegex(
+            RuntimeError, r"directory listing.*second\.safetensors"
+        ):
+            filter_duplicate_safetensors_files([first], self.folder, INDEX_NAME)
 
-        self.assertEqual(result, [first])
+    def test_local_index_normalizes_paths_for_listing_check(self):
+        """Relative index entries and trailing slashes must not trigger false positives."""
+        _write_index(
+            self.folder,
+            {"w1": "./first.safetensors", "w2": "second.safetensors"},
+        )
+        first = _touch(self.folder, "first.safetensors")
+        second = _touch(self.folder, "second.safetensors")
+
+        result = filter_duplicate_safetensors_files(
+            [first, second], self.folder + os.sep, INDEX_NAME
+        )
+
+        self.assertEqual(sorted(result), sorted([first, second]))
+
+    def test_local_index_raises_on_dangling_symlink_in_listing(self):
+        """A dangling shard symlink appears in glob.glob but fails os.path.isfile()."""
+        import glob
+
+        _write_index(
+            self.folder,
+            {"w1": "first.safetensors", "w2": "broken.safetensors"},
+        )
+        _touch(self.folder, "first.safetensors")
+        broken = os.path.join(self.folder, "broken.safetensors")
+        os.symlink(os.path.join(self.folder, "missing_blob.safetensors"), broken)
+
+        listed = glob.glob(os.path.join(self.folder, "*.safetensors"))
+        self.assertIn(broken, listed)
+
+        with self.assertRaisesRegex(RuntimeError, r"missing from.*broken\.safetensors"):
+            filter_duplicate_safetensors_files(listed, self.folder, INDEX_NAME)
 
 
 class TestDownloadSafetensorsIndexFile(CustomTestCase):
@@ -213,6 +305,115 @@ class TestLoadPtFile(CustomTestCase):
         with self.assertRaises(RuntimeError):
             _load_pt_file(path)
         self.assertFalse(os.path.exists(marker))
+
+
+class TestGGUFTensors(CustomTestCase):
+    def test_unquantized_gguf_tensors_preserve_values_and_logical_shape(self):
+        import gguf
+
+        for dtype, quant_type in (
+            (torch.bfloat16, gguf.GGMLQuantizationType.BF16),
+            (torch.float16, gguf.GGMLQuantizationType.F16),
+            (torch.float32, gguf.GGMLQuantizationType.F32),
+        ):
+            with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as directory:
+                expected = torch.tensor([[1.5, -2.0], [0.25, 4.0]], dtype=dtype)
+                data = (
+                    expected.view(torch.uint8).numpy()
+                    if dtype == torch.bfloat16
+                    else expected.numpy()
+                )
+                path = os.path.join(directory, "weights.gguf")
+                writer = gguf.GGUFWriter(path, "llama")
+                writer.add_tensor("blk.0.ffn_down.weight", data, raw_dtype=quant_type)
+                writer.write_header_to_file()
+                writer.write_kv_data_to_file()
+                writer.write_tensors_to_file()
+                writer.close()
+                weights = dict(
+                    gguf_quant_weights_iterator(
+                        path, {"blk.0.ffn_down.weight": "model.proj.weight"}
+                    )
+                )
+                name = (
+                    "model.proj.weight"
+                    if dtype == torch.float32
+                    else "model.proj.qweight"
+                )
+                torch.testing.assert_close(weights[name], expected, rtol=0, atol=0)
+
+                from sglang.srt.layers.quantization.gguf import (
+                    apply_gguf_embedding,
+                    fused_mul_mat_gguf,
+                )
+
+                inputs = torch.tensor([[2.0, -1.0]], dtype=dtype)
+                output = fused_mul_mat_gguf(inputs, weights[name], quant_type)
+                torch.testing.assert_close(
+                    output, torch.tensor([[5.0, -3.5]], dtype=dtype), rtol=0, atol=0
+                )
+                token_ids = torch.tensor([1, 0, 1])
+                embeddings = apply_gguf_embedding(
+                    token_ids, weights[name], quant_type, hidden_size=2
+                )
+                torch.testing.assert_close(
+                    embeddings, expected[token_ids], rtol=0, atol=0
+                )
+
+
+class _LiveBytes(TorchDispatchMode):
+    """Peak bytes held by the tensors the dispatched ops allocate."""
+
+    def __init__(self):
+        super().__init__()
+        self.live = self.peak = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        given = {
+            t.untyped_storage().data_ptr()
+            for t in pytree.tree_leaves((args, kwargs))
+            if isinstance(t, torch.Tensor)
+        }
+        out = func(*args, **kwargs)
+        for t in pytree.tree_leaves(out):
+            if (
+                isinstance(t, torch.Tensor)
+                and t.untyped_storage().data_ptr() not in given
+            ):
+                nbytes = t.untyped_storage().nbytes()
+                self.live += nbytes
+                self.peak = max(self.peak, self.live)
+                weakref.finalize(t, self._release, nbytes)
+        return out
+
+    def _release(self, nbytes):
+        self.live -= nbytes
+
+
+class TestInitializeDummyWeights(CustomTestCase):
+    def test_fp8_fill_memory_does_not_scale_with_the_weight(self):
+        """Bug regression: a dummy load held three times its largest FP8 weight in
+        temporaries. Filling in chunks must give the values of a single fill."""
+        shape, chunk_numel = (10, 33), 64
+        expected = torch.empty(shape, dtype=torch.float16).uniform_(
+            -1, 1, generator=torch.Generator().manual_seed(1234)
+        )
+        model = torch.nn.Module()
+        model.register_buffer("weight", torch.zeros(shape, dtype=torch.float8_e4m3fn))
+
+        with (
+            patch.object(
+                weight_utils, "_DUMMY_FP8_CHUNK_NUMEL", chunk_numel, create=True
+            ),
+            _LiveBytes() as memory,
+        ):
+            initialize_dummy_weights(model, low=-1, high=1, seed=1234)
+
+        self.assertLessEqual(memory.peak, chunk_numel * torch.float16.itemsize)
+        self.assertTrue(
+            torch.equal(model.weight.float(), expected.to(model.weight.dtype).float())
+        )
 
 
 if __name__ == "__main__":
