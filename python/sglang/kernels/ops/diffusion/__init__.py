@@ -147,6 +147,12 @@ _EXPORTS: dict[str, str] = {
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
+    "longlive2_ca_res_ln_modulate": "norm.longlive2_fused_triton",
+    "longlive2_ln_modulate": "norm.longlive2_fused_triton",
+    "longlive2_qkv_rmsnorm_rope": "norm.longlive2_fused_triton",
+    "longlive2_res_gate_ln_modulate": "norm.longlive2_fused_triton",
+    "longlive2_res_gate_ln_modulate_final": "norm.longlive2_fused_triton",
+    "longlive2_sa_res_gate_affine_ln": "norm.longlive2_fused_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
     "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
@@ -349,6 +355,7 @@ _EXPORTS: dict[str, str] = {
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
+    "LONGLIVE2_FUSED_OPS": "sites.longlive2_fused_site",
     "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
     "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
     "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
@@ -431,6 +438,12 @@ for _symbol in (
     "group_norm_silu_4d",
     "group_norm_silu_rows",
     "wan_rmsnorm_silu",
+    "longlive2_ca_res_ln_modulate",
+    "longlive2_ln_modulate",
+    "longlive2_qkv_rmsnorm_rope",
+    "longlive2_res_gate_ln_modulate",
+    "longlive2_res_gate_ln_modulate_final",
+    "longlive2_sa_res_gate_affine_ln",
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("wan_norm_silu_post", KernelBackend.JIT)

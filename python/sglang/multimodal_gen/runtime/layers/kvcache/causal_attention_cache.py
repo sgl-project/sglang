@@ -133,6 +133,165 @@ class CausalSelfAttentionKVCache:
             and self.attention_window_size == num_new_tokens
         )
 
+    def prepare_write_slot(
+        self,
+        *,
+        num_new_tokens: int,
+        num_input_heads: int,
+        current_chunk_start: int,
+        cache_head_start: int | None = None,
+        debug_name: str = "causal KV cache",
+    ) -> tuple[int, int, int, int, slice | None]:
+        """Prepare cache growth/eviction and return ``(local_start, local_end, updated_local_end, updated_global_end, cache_head_slice)``."""
+        num_cache_heads = self.k.shape[2]
+        cache_head_slice = None
+        if num_cache_heads != num_input_heads:
+            if cache_head_start is None:
+                raise ValueError(
+                    f"{debug_name} requires cache_head_start when cache heads "
+                    f"({num_cache_heads}) differ from input heads ({num_input_heads})."
+                )
+            cache_head_slice = slice(
+                cache_head_start, cache_head_start + num_input_heads
+            )
+        current_chunk_end = current_chunk_start + num_new_tokens
+        kv_cache_size = self.cache_size
+        sink_tokens = self._effective_sink_tokens()
+        global_end_index, local_end_index_prev = self._read_indices()
+        window_start = global_end_index - local_end_index_prev
+
+        if current_chunk_end <= global_end_index:
+            local_start_index = current_chunk_start - window_start
+            local_end_index = local_start_index + num_new_tokens
+            updated_local_end = local_end_index_prev
+            updated_global_end = global_end_index
+        else:
+            appended_tokens = current_chunk_end - global_end_index
+            if self.allow_growth:
+                self._grow_to_fit(local_end_index_prev + appended_tokens)
+                kv_cache_size = self.cache_size
+            if local_end_index_prev + appended_tokens > kv_cache_size:
+                num_evicted_tokens = (
+                    local_end_index_prev + appended_tokens - kv_cache_size
+                )
+                num_rolled_tokens = max(
+                    0,
+                    local_end_index_prev - num_evicted_tokens - sink_tokens,
+                )
+                if num_rolled_tokens > 0:
+                    if cache_head_slice is None:
+                        self.k[:, sink_tokens : sink_tokens + num_rolled_tokens] = (
+                            self.k[
+                                :,
+                                sink_tokens + num_evicted_tokens : sink_tokens
+                                + num_evicted_tokens
+                                + num_rolled_tokens,
+                            ].clone()
+                        )
+                        self.v[:, sink_tokens : sink_tokens + num_rolled_tokens] = (
+                            self.v[
+                                :,
+                                sink_tokens + num_evicted_tokens : sink_tokens
+                                + num_evicted_tokens
+                                + num_rolled_tokens,
+                            ].clone()
+                        )
+                    else:
+                        self.k[
+                            :,
+                            sink_tokens : sink_tokens + num_rolled_tokens,
+                            cache_head_slice,
+                            :,
+                        ] = self.k[
+                            :,
+                            sink_tokens + num_evicted_tokens : sink_tokens
+                            + num_evicted_tokens
+                            + num_rolled_tokens,
+                            cache_head_slice,
+                            :,
+                        ].clone()
+                        self.v[
+                            :,
+                            sink_tokens : sink_tokens + num_rolled_tokens,
+                            cache_head_slice,
+                            :,
+                        ] = self.v[
+                            :,
+                            sink_tokens + num_evicted_tokens : sink_tokens
+                            + num_evicted_tokens
+                            + num_rolled_tokens,
+                            cache_head_slice,
+                            :,
+                        ].clone()
+                if self._has_pinned_sink() and self.pinned_start >= sink_tokens:
+                    self.pinned_start -= num_evicted_tokens
+                local_end_index = kv_cache_size
+            else:
+                local_end_index = local_end_index_prev + appended_tokens
+            local_start_index = local_end_index - num_new_tokens
+            updated_local_end = local_end_index
+            updated_global_end = current_chunk_end
+
+        if (
+            local_start_index < 0
+            or local_end_index > kv_cache_size
+            or local_end_index - local_start_index != num_new_tokens
+        ):
+            raise RuntimeError(
+                f"Invalid {debug_name} write range: "
+                f"local=[{local_start_index}, {local_end_index}), "
+                f"global_end={global_end_index}, "
+                f"prev_local_end={local_end_index_prev}, "
+                f"kv_cache_size={kv_cache_size}, "
+                f"num_new_tokens={num_new_tokens}, "
+                f"current_start={current_chunk_start}, current_end={current_chunk_end}"
+            )
+        if self.k.requires_grad:
+            self.k = self.k.detach()
+        if self.v.requires_grad:
+            self.v = self.v.detach()
+        return (
+            local_start_index,
+            local_end_index,
+            updated_local_end,
+            updated_global_end,
+            cache_head_slice,
+        )
+
+    def finalize_write_slot(
+        self,
+        slot: tuple[int, int, int, int, slice | None],
+        *,
+        recent_window_tokens: int | None = None,
+    ) -> CausalAttentionKVView:
+        (
+            local_start_index,
+            local_end_index,
+            updated_local_end,
+            updated_global_end,
+            cache_head_slice,
+        ) = slot
+        attn_start_index = max(0, updated_local_end - self.attention_window_size)
+        visible_k, visible_v = self._visible_attention_kv(
+            local_start_index=local_start_index,
+            updated_local_end=updated_local_end,
+            attn_start_index=attn_start_index,
+            recent_window_tokens=recent_window_tokens,
+            cache_head_slice=cache_head_slice,
+        )
+        self._write_indices(
+            global_end_index=updated_global_end,
+            local_end_index=updated_local_end,
+        )
+        return CausalAttentionKVView(
+            k=visible_k,
+            v=visible_v,
+            local_start_index=local_start_index,
+            local_end_index=local_end_index,
+            visible_local_end=updated_local_end,
+            visible_global_end=updated_global_end,
+        )
+
     def update_and_get_attention_kv(
         self,
         *,
