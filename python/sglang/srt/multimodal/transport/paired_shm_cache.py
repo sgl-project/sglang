@@ -333,8 +333,7 @@ class _ShmRemover:
         with self._lock:
             if self._queue and self._thread and self._thread.is_alive():
                 return self._queue
-            now = time.monotonic()
-            if now < self._retry_at:
+            if (now := time.monotonic()) < self._retry_at:
                 return None
             q: queue.SimpleQueue = queue.SimpleQueue()
             t = threading.Thread(
@@ -692,6 +691,23 @@ class ShmFeatureSenderCache:
             if src.untyped_storage().nbytes() == nb:
                 pc.replace_feature_tensor(src, shm_t)
 
+    def _min_live_seq_locked(self) -> int:
+        oldest = next(iter(self._entries.values())).seq if self._entries else None
+        for d in self._deferred_unlink.values():
+            oldest = d.seq if oldest is None or d.seq < oldest else oldest
+        return self._seq + 1 if oldest is None else oldest
+
+    def refresh_ref_seq(self, ref: CachedShmFeatureRef) -> None:
+        """re-stamp a pinned ref's sequence metadata right before dispatch"""
+        with self._lock:
+            e = self._entries.get(ref.cache_key)
+            if e is None or e.shm_name != ref.shm_name:
+                return
+            self._seq += 1
+            e.seq = ref.entry_seq = self._seq
+            self._entries.move_to_end(e.cache_key)
+            ref.min_live_seq = self._min_live_seq_locked()
+
     def _build_ref_locked(
         self, e: _SenderEntry, ctx: _WrapCtx, *, join_budget: bool = True
     ) -> CachedShmFeatureRef:
@@ -707,20 +723,9 @@ class ShmFeatureSenderCache:
                 ctx.budget_handles.append(h)
             else:
                 e.budget_lease = None
-        oldest = next(iter(self._entries.values())).seq if self._entries else None
-        for d in self._deferred_unlink.values():
-            oldest = d.seq if oldest is None or d.seq < oldest else oldest
-        ms = self._seq + 1 if oldest is None else oldest
-        return CachedShmFeatureRef(
-            self.sender_id,
-            e.cache_key,
-            e.shm_name,
-            e.shape,
-            e.dtype,
-            ctx.precomputed_hash,
-            e.seq,
-            ms,
-        )
+        ms = self._min_live_seq_locked()
+        args = (self.sender_id, e.cache_key, e.shm_name, e.shape, e.dtype)
+        return CachedShmFeatureRef(*args, ctx.precomputed_hash, e.seq, ms)
 
     def _reserve_slot(
         self, key: bytes, nb: int, max_b: int, ctx: _WrapCtx
@@ -922,8 +927,7 @@ class ShmFeatureSenderCache:
         src = tensor if tensor.is_contiguous() else tensor.contiguous()
         shape, dtype = tuple(int(d) for d in src.shape), src.dtype
         fd, tmp, tmp_tr = _open_and_alloc_shm_fd(self.shm_dir, nb, self._use_tmpfile)
-        name = path = tr = None
-        mapping: Optional[mmap.mmap] = None
+        name = path = tr = mapping = None
         try:
             _write_tensor_pwrite(fd, src)
             # map read-only before closing fd: mmap dups fd and keeps LOCK_SH
@@ -951,12 +955,8 @@ class ShmFeatureSenderCache:
     def _enqueue_removal(
         self, e: _SenderEntry, *, demote: bool = True, inline: bool = False
     ) -> None:
-        pc, shm_t, name, nb = (
-            self._preprocess_cache if demote else None,
-            e.tensor,
-            e.shm_name,
-            e.nbytes,
-        )
+        pc = self._preprocess_cache if demote else None
+        shm_t, name, nb = e.tensor, e.shm_name, e.nbytes
         before = (
             (lambda: pc.demote_feature_tensor(shm_t))
             if (pc and shm_t is not None)
@@ -969,9 +969,7 @@ class ShmFeatureSenderCache:
                 self._pending_removal_bytes -= nb
                 self._pending_removal_entries -= 1
 
-        job = _RemovalJob(
-            e.shm_path, e.tracker_name, e.mapping, e.tensor, before, on_done
-        )
+        job = _RemovalJob(e.shm_path, e.tracker_name, e.mapping, shm_t, before, on_done)
         e.tensor = e.mapping = None
         self._remover.submit(job, inline=inline or not self._async_remove)
 
@@ -1103,8 +1101,9 @@ class ShmFeatureReceiverCache:
     def _record_seq_locked(self, sid: str, seq: int) -> None:
         max_s = self._sender_max_seq.get(sid, 0)
         if seq < max_s:
-            cur = self._sender_unordered_until.get(sid, 0)
-            self._sender_unordered_until[sid] = max(cur, max_s)
+            self._sender_unordered_until[sid] = max(
+                self._sender_unordered_until.get(sid, 0), max_s
+            )
         else:
             self._sender_max_seq[sid] = seq
 
@@ -1186,18 +1185,18 @@ class ShmFeatureReceiverCache:
     def _open_readonly(
         self, ref: CachedShmFeatureRef, expected_ino: int, nb: int
     ) -> tuple[mmap.mmap, torch.Tensor, bool]:
-        name = ref.shm_name
-        fd = os.open(os.path.join(self.shm_dir, name), os.O_RDONLY | _O_NOFOLLOW)
+        fd = os.open(
+            os.path.join(self.shm_dir, ref.shm_name), os.O_RDONLY | _O_NOFOLLOW
+        )
         mapping: Optional[mmap.mmap] = None
         try:
             st = os.fstat(fd)
-            bad = (
+            if (
                 not stat.S_ISREG(st.st_mode)
                 or st.st_ino != expected_ino
                 or st.st_size < nb
-            )
-            if bad:
-                raise RuntimeError(f"Invalid cached SHM {name!r}")
+            ):
+                raise RuntimeError(f"Invalid cached SHM {ref.shm_name!r}")
             mapping = mmap.mmap(fd, nb, access=mmap.ACCESS_READ)
             t = _readonly_tensor_from_mmap(mapping, ref.shape, ref.dtype)
             if nb >= MIN_STAGED_H2D_BYTES:

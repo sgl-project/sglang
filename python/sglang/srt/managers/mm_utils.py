@@ -2236,15 +2236,24 @@ def _strip_mm_features(req):
     return msgspec.structs.replace(req, mm_inputs=stripped_mm_inputs)
 
 
-def _collect_cached_ref_keys(mm_inputs) -> set[tuple[str, bytes]]:
-    prot: set[tuple[str, bytes]] = set()
-    for item in mm_inputs.mm_items:
+def _iter_cached_refs(mm_inputs):
+    for item in _unique_mm_items(mm_inputs):
         for f in (item.feature, item.precomputed_embeddings):
             vals = f if isinstance(f, (list, tuple)) else (f,)
             for x in vals:
                 if isinstance(x, CachedShmFeatureRef):
-                    prot.add((x.sender_id, x.cache_key))
-    return prot
+                    yield x
+
+
+def _collect_cached_ref_keys(mm_inputs) -> set[tuple[str, bytes]]:
+    return {(x.sender_id, x.cache_key) for x in _iter_cached_refs(mm_inputs)}
+
+
+def refresh_cached_shm_refs(obj, shm_cache_sender: ShmFeatureSenderCache) -> None:
+    """Re-stamp sequence metadata on cached refs after an async one-shot write."""
+    if obj.mm_inputs:
+        for ref in _iter_cached_refs(obj.mm_inputs):
+            shm_cache_sender.refresh_ref_seq(ref)
 
 
 def _unwrap_tensor_or_list(

@@ -20,6 +20,7 @@ from typing import Callable, Optional, Sequence
 
 from sglang.srt.managers.mm_utils import (
     plan_shm_feature_bytes,
+    refresh_cached_shm_refs,
     shm_feature_writes,
     try_wrap_shm,
     wrap_cached_shm_features,
@@ -712,11 +713,10 @@ class ShmFeatureWriter:
 
         # 2. commit cached refs, then write remaining one-shot segments (using
         # off-loop parallel pwrite for multi-segment misses)
+        has_cache = shm_cache_sender is not None and shm_cache_leases is not None
         try:
-            if shm_cache_sender is not None and shm_cache_leases is not None:
-                can_promo = (
-                    not inline_fallback and lease is not None and lease.nbytes > 0
-                )
+            if has_cache:
+                can_promo = not inline_fallback and bool(lease and lease.nbytes > 0)
                 b_lease = lease if lease is not None else ShmBudgetLease(None, 0)
                 wrap_cached_shm_features(
                     obj,
@@ -757,6 +757,8 @@ class ShmFeatureWriter:
                 wrap_shm_features(obj, written=iter(written))
             else:
                 written = await self._write_on_threads(writes, pending_handles)
+                if has_cache and len(shm_cache_leases) > lease_start:
+                    refresh_cached_shm_refs(obj, shm_cache_sender)
                 wrap_shm_features(obj, written=iter(written))
         except BaseException:
             if lease is not None:
