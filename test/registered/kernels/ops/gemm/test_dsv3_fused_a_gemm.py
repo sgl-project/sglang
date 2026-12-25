@@ -16,7 +16,7 @@ from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-gb300")
 
@@ -281,7 +281,7 @@ def _fp8_projection_reference(layer, x):
         "unaligned_weight",
         "batch_invariant",
         "explicit_backend",
-        "kill_switch",
+        "non_cuda",
     ],
 )
 def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
@@ -289,11 +289,12 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
 
     from sglang.kernels.ops.gemm import fused_a_gemm as dispatch
     from sglang.srt import runtime_context
-    from sglang.srt.environ import envs
     from sglang.srt.layers.quantization import fp8_utils
 
     block_size = [128, 128]
-    if case == "unlisted_shape":
+    if case == "non_cuda":
+        monkeypatch.setattr(dispatch, "_IS_CUDA", False)
+    elif case == "unlisted_shape":
         monkeypatch.setattr(dispatch, "_FP8_SMALL_M_SHAPES", frozenset())
     elif case == "unpublished":
         monkeypatch.setattr(
@@ -339,10 +340,9 @@ def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
             "get_fp8_gemm_runner_backend",
             lambda: fp8_utils.Fp8GemmRunnerBackend.DEEP_GEMM,
         )
-    with envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16.override(case != "kill_switch"):
-        eligible = dispatch.fp8_small_m_eligible(
-            layer=fp8_projection, weight_block_size=block_size
-        )
+    eligible = dispatch.fp8_small_m_eligible(
+        layer=fp8_projection, weight_block_size=block_size
+    )
     assert eligible == (case in ("eligible", "sm100", "sm107"))
 
 

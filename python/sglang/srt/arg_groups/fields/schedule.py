@@ -141,11 +141,11 @@ class Schedule(msgspec.Struct):
     ] = 10.0
     enable_uniboost_gamma_ada: A[
         bool,
-        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it.",
+        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it. Incompatible with --enable-priority-scheduling.",
     ] = False
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, and shortest-prefill-first.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, shortest-prefill-first, uniboost, dfs-weight, random, and routing-key.",
     ] = False
     disable_priority_preemption: A[
         bool,
@@ -354,7 +354,9 @@ class Schedule(msgspec.Struct):
         (
             "Hold new prefills until at least N running-request slots have freed "
             "up, so they are admitted in one batch instead of one at a time. "
-            "Useful when each admission is disproportionately expensive, e.g. "
+            "When every waiting request already fits in the free slots, they "
+            "are held only a few scheduling rounds. Useful when each admission "
+            "is disproportionately expensive, e.g. "
             "speculative decoding with a separate draft prefill pass. An "
             "explicit value always wins, but 1, or a value at or above a DP "
             "rank's running-request limit (its share of --max-running-requests, "

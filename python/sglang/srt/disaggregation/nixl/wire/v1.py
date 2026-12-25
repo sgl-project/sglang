@@ -1,4 +1,4 @@
-"""NIXL's Transport Ver 1 (tv1): the shared bodies, the REGISTER export,
+"""NIXL's versioned control protocol: the shared bodies, the REGISTER export,
 which travels as its own blob frame, and the conversions between the ``Wire*``
 bodies and what the handlers take (KVArgsRegisterInfo, TransferInfo), as
 ``wire.legacy`` does for legacy frames.
@@ -24,9 +24,10 @@ from sglang.srt.disaggregation.nixl.peer_info import (
     normalize_kv_mem_kinds,
 )
 
+# TV2 adds the DSA KV format to the REGISTER export. All message bodies
+# and the TV1 export remain byte-compatible with their original versions.
 TRANSPORT_VER = 1
-
-BODIES = common_v1.shared_bodies(TRANSPORT_VER)
+BODIES = {**common_v1.shared_bodies(TRANSPORT_VER), **common_v1.shared_bodies(2)}
 
 # The only unified-memory layout version tv1 carries; another needs a new
 # Transport Ver.
@@ -71,17 +72,23 @@ class NixlExport(_ExportStruct):
     unified_layout: Optional[NixlUnifiedLayout] = None
 
 
+class NixlExportV2(NixlExport):
+    dsa_kv_format: Optional[str] = None
+
+
 _export_encoder = msgspec.msgpack.Encoder()
 _export_decoder = msgspec.msgpack.Decoder(NixlExport)
+_export_v2_decoder = msgspec.msgpack.Decoder(NixlExportV2)
 
 
 def encode_export(export: NixlExport) -> bytes:
     return _export_encoder.encode(export)
 
 
-def decode_export(buf: bytes) -> NixlExport:
+def decode_export(buf: bytes, transport_ver: int = 1) -> NixlExport:
     try:
-        return _export_decoder.decode(buf)
+        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
+        return decoder.decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
@@ -114,7 +121,9 @@ def _decode_unified_layout(layout: Optional[NixlUnifiedLayout]) -> Optional[dict
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+def encode_register(
+    info: KVArgsRegisterInfo, transport_ver: int = 1
+) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
     has_staging = info.staging_total_size > 0
     bases = [*info.dst_kv_ptrs, *info.dst_aux_ptrs]
@@ -122,7 +131,8 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         bases.extend(ptrs)
     if has_staging:
         bases.append(info.staging_base_ptr)
-    export = NixlExport(
+    export_type = NixlExportV2 if transport_ver == 2 else NixlExport
+    export = export_type(
         agent_name=info.agent_name,
         agent_metadata=info.agent_metadata,
         gpu_id=info.gpu_id,
@@ -131,6 +141,7 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         num_slots=info.dst_num_slots,
         state_data_lens=[list(lens) for lens in info.dst_state_data_lens],
         unified_layout=_encode_unified_layout(info.dst_unified_layout),
+        **({"dsa_kv_format": info.dst_dsa_kv_format} if transport_ver == 2 else {}),
     )
     register = WireRegister(
         host=info.endpoint,
@@ -185,7 +196,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     """Raises WireError when the export does not decode or does not match the
     WireRegister's counts."""
     register: WireRegister = inbound.body
-    export = decode_export(inbound.blob(register.export))
+    export = decode_export(inbound.blob(register.export), inbound.version.transport_ver)
     bases = common_v1.split_register_bases(register, export.bases)
     _check_counts(register, export)
     try:
@@ -224,6 +235,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
             None if register.aux_item_lens is None else list(register.aux_item_lens)
         ),
         dst_unified_layout=_decode_unified_layout(export.unified_layout),
+        dst_dsa_kv_format=export.dsa_kv_format
+        if isinstance(export, NixlExportV2)
+        else None,
     )
 
 
@@ -243,7 +257,7 @@ def parse_transfer(inbound: Inbound, *, agent_name: str) -> TransferInfo:
         dst_kv_indices=indices.kv,
         dst_aux_index=indices.aux,
         required_dst_info_num=transfer.required_dst_info_num,
-        dst_state_indices=indices.state,
+        dst_state_indices=[state.tolist() for state in indices.state],
         decode_prefix_len=transfer.decode_prefix_len,
         is_dummy=transfer.is_dummy,
     )

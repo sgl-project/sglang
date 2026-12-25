@@ -16,6 +16,7 @@ from sglang_simulator.simulation.sglang.cache_controller import C_HiCacheControl
 from sglang_simulator.simulation.sglang.forward_timing import (
     AttentionDPTimingCoordinator,
     ForwardTiming,
+    ForwardTimingCoordinator,
     compute_pipelined_step_timing,
 )
 from sglang_simulator.simulation.sglang.mem_pool_host import (
@@ -25,6 +26,7 @@ from sglang_simulator.simulation.sglang.mem_pool_host import (
     _sim_load_to_device_per_layer,
     _sim_load_to_device_per_layer_physical,
 )
+from sglang_simulator.simulation.sglang.model_runner import C_ModelRunnerHook
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 from sglang_simulator.simulation.sglang.scheduler import C_SchedulerHook
 from sglang_simulator.simulation.types import PlatformConfig, SimulationMode
@@ -687,3 +689,103 @@ def test_profile_metrics_use_visible_l2_load_latency(
         [{"forward_latency": 0.020, "l2_load_latency": 0.007, "cpu_overhead": 0.0}]
     )
     assert legacy["avg_iter_latency_ms"] == pytest.approx(27.0)
+
+
+@pytest.mark.parametrize(
+    ("io_backend", "expected_visible_load"),
+    [
+        # Kernel-backend H2D shares GPU SMs with forward_stream and does not hide
+        # layer-by-layer behind compute.
+        ("kernel", 0.014),
+        # Direct DMA overlaps layer-by-layer with forward compute (load / L).
+        ("direct", 0.014 / 28),
+    ],
+)
+def test_model_runner_l2_load_pipelining_by_io_backend(
+    monkeypatch, io_backend, expected_visible_load
+):
+    if importlib.util.find_spec("sglang") is None:
+        for name in (
+            "sglang",
+            "sglang.srt",
+            "sglang.srt.layers",
+            "sglang.srt.layers.logits_processor",
+            "sglang.srt.model_executor",
+            "sglang.srt.model_executor.forward_batch_info",
+            "sglang.srt.model_executor.model_runner",
+        ):
+            mod = ModuleType(name)
+            mod.__path__ = []
+            if name.endswith("logits_processor"):
+                mod.LogitsProcessorOutput = lambda next_token_logits: SimpleNamespace(
+                    next_token_logits=next_token_logits
+                )
+            elif name.endswith("forward_batch_info"):
+                mod.PPProxyTensors = lambda tensors: SimpleNamespace(tensors=tensors)
+            elif name.endswith("model_runner"):
+                mod.ModelRunnerOutput = lambda **kwargs: SimpleNamespace(**kwargs)
+            monkeypatch.setitem(sys.modules, name, mod)
+    else:
+        from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
+            install_load_utils_stub,
+        )
+
+        install_load_utils_stub()
+
+    class _FakeRunner:
+        def load_model(self):
+            pass
+
+        def forward(self, forward_batch, *args, **kwargs):
+            raise AssertionError("unhooked forward")
+
+        def sample(self, *args, **kwargs):
+            raise AssertionError("unhooked sample")
+
+        def init_cuda_graphs(self):
+            pass
+
+        def init_piecewise_cuda_graphs(self):
+            pass
+
+        def init_device_graphs(self):
+            pass
+
+        def init_memory_pool(self, *args, **kwargs):
+            pass
+
+        def initialize_jit_dir(self):
+            pass
+
+    C_ModelRunnerHook.hook(_FakeRunner)
+    runner = _FakeRunner()
+    runner.device = "cpu"
+    runner.server_args = SimpleNamespace(hicache_io_backend=io_backend)
+    runner.simulation_predictor = SimpleNamespace(predict_step=lambda batches: 0.040)
+    runner.simulation_coordinator = ForwardTimingCoordinator()
+    runner.simulation_ready_at = 10.050
+    runner.simulation_mode = SimulationMode.OFFLINE
+    runner.simulation_ignore_cpu_overhead = True
+    runner.simulation_pp_rank = 0
+    runner.simulation_pp_size = 1
+    runner.simulation_num_proposed_drafts = 0
+    runner.pp_group = SimpleNamespace(is_last_rank=True)
+
+    StateManager.set_global_clock(10.0)
+    for layer_id in range(28):
+        StateManager.inc_hicache_l2_load_dur(0.014 / 28, layer_id=layer_id)
+    StateManager.mark_hicache_l2_load_fenced()
+
+    batch = SimpleNamespace(
+        batch_size=1,
+        forward_mode=SimpleNamespace(is_extend=lambda: True, is_decode=lambda: False),
+        extend_seq_lens_cpu=[128],
+        extend_prefix_lens_cpu=[0],
+        simulation_prefill_count=1,
+    )
+    out = runner.forward(batch)
+    timing = out.logits_output.simulation_timing
+
+    assert timing.load_duration == pytest.approx(0.014)
+    assert timing.visible_load == pytest.approx(expected_visible_load)
+    assert timing.ready_at == pytest.approx(10.050 + 0.040 + expected_visible_load)
