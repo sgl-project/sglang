@@ -966,12 +966,9 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
   assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
   const bool pooled = seq_len > cluster_threshold;
-  // Rows the default table admits, beside the medium rows only the B200 column adds. A threshold
-  // at or past the first default one (every automatic Hopper and B300 plan) pools long rows only,
-  // so the medium ballot and scan are skipped.
-  const bool has_medium = cluster_threshold < kCandidates[kFirstDefault].threshold;
+  // Rows the default table admits, beside the medium rows only the B200 column adds.
   const bool is_long = pooled && seq_len > kCandidates[kFirstDefault].threshold;
-  const uint32_t ballot = has_medium ? __ballot_sync(device::warp::kFullMask, pooled && !is_long) : 0;
+  const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled && !is_long);
   const uint32_t ballot_long = __ballot_sync(device::warp::kFullMask, is_long);
   if (lane == 0) {
     s_warp_offset[warp] = __popc(ballot);
@@ -980,8 +977,9 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   __syncthreads();
   if (warp == 0) {
     const uint32_t count = s_warp_offset[lane], count_long = s_warp_offset_long[lane];
-    const uint32_t inclusive = has_medium ? device::warp::inclusive_sum(count, lane) : 0;
-    const uint32_t inclusive_long = device::warp::inclusive_sum(count_long, lane);
+    // One scan for both: a warp count is at most 32, so either sum fits in 16 bits.
+    const uint32_t inclusive_both = device::warp::inclusive_sum(count | count_long << 16, lane);
+    const uint32_t inclusive = inclusive_both & 0xffffu, inclusive_long = inclusive_both >> 16;
     s_warp_offset[lane] = inclusive - count;
     s_warp_offset_long[lane] = inclusive_long - count_long;
     if (lane == device::kWarpThreads - 1) {
