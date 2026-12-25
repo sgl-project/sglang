@@ -380,9 +380,9 @@ python -m sglang.launch_server \
 
 ### MI355X FP8 deployment on the ROCm nightly image
 
-FP8 checkpoint with EAGLE MTP on four MI355X GPUs (TP4·EP1), and on all eight GPUs (TP8·EP1) at concurrency 8: GPU-resident KV at concurrency 1–32 and HiCache at concurrency 40–80. This recipe runs the upstream ROCm nightly image as shipped. It differs from the recipe above in three ways: it does not set `--enable-amd-monokernel` and runs ReplaySSM with MTP 5/1/6 from concurrency 1, it enables HiCache from concurrency 40, and it adds the TP8·EP1 point. The commands were measured in one-hour runs of the [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) AgentX harness on MI355X nodes and are submitted in [InferenceX #5984](https://github.com/SemiAnalysisAI/InferenceX/pull/5984); its InferenceX run is pending. In a local run of the concurrency-80 command, GSM8K strict-match accuracy is 0.9697 (1,319 questions).
+FP8 checkpoint with EAGLE MTP on four MI355X GPUs (TP4·EP1), and on all eight GPUs (TP8·EP1) at concurrency 8: GPU-resident KV at concurrency 1–32 and HiCache at concurrency 40–80. This recipe runs the upstream ROCm nightly image as shipped. It differs from the recipe above in three ways: it does not set `--enable-amd-monokernel` and runs ReplaySSM with MTP 5/1/6 from concurrency 1, it enables HiCache from concurrency 40, and it adds the TP8·EP1 point. Benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) ([InferenceX #5984](https://github.com/SemiAnalysisAI/InferenceX/pull/5984), [run 51488525931](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/51488525931)). GSM8K strict-match accuracy is 0.9712 (1,319 questions, HiCache at concurrency 80).
 
-- **Container image.** `lmsysorg/sglang-rocm-nightly:v1.0.1-rocm10-mi35x-20261222` (`sha256:48da7293f5a215db00f1051a485df67dfe9b368992168c344d9b08f1bd157eca`, the image pinned in InferenceX #5984), run as shipped.
+- **Container image.** `lmsysorg/sglang-rocm-nightly:v1.0.1-rocm10-mi35x-20261222` (`sha256:48da7293f5a215db00f1051a485df67dfe9b368992168c344d9b08f1bd157eca`, the image tested in InferenceX), run as shipped.
 - **Parallelism.** TP4·EP1 on four GPUs. At concurrency 8, TP8·EP1 on all eight GPUs is the lowest-latency point of the measured curve, at about half the throughput per GPU.
 - **All-reduce.** `ROCM_QUICK_REDUCE_QUANTIZATION=NONE` and `AITER_QUICK_REDUCE_QUANTIZATION=NONE` keep all-reduce unquantized.
 - **KV and KDA state.** `--kv-cache-dtype fp8_e4m3` with `--mamba-ssm-dtype bfloat16`. `--mamba-radix-cache-strategy extra_buffer` with `--hybrid-cache-checkpoints-level 3` keeps a KDA-state checkpoint at every prefill chunk and at intervals during decode, so later turns of a session can reuse their prefix (see [hybrid cache checkpoints](/docs/advanced_features/hybrid_cache_checkpoints)).
@@ -400,7 +400,7 @@ ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
 SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.3-Flash \
   --trust-remote-code \
   --tp-size 4 \
@@ -440,7 +440,7 @@ ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
 SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.3-Flash \
   --trust-remote-code \
   --tp-size 4 \
@@ -485,7 +485,7 @@ ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
 AITER_QUICK_REDUCE_QUANTIZATION=NONE \
 SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.3-Flash \
   --trust-remote-code \
   --tp-size 8 \
