@@ -65,6 +65,8 @@ def _make_cpu_graph_runner():
     runner.disable_padding = False
     runner.prefill_max_num_tokens = 390
     runner.prefill_max_bs = 4
+    runner.prefill_max_seq_len = None
+    runner.prefill_capture_max_seq_len = 512
     runner.prefill_graphs = {390: object()}
     runner.prefill_graphs_bs1 = {}
     runner.prefill_dynamic_graph = None
@@ -1037,7 +1039,7 @@ class TestCPUGraph(CustomTestCase):
         runner = CPUGraphRunner.__new__(CPUGraphRunner)
         runner.capture_num_tokens = [1, 128]
         runner.prefill_max_bs = 1
-        runner.prefill_max_seq_len = 128
+        runner.prefill_capture_max_seq_len = 128
         runner.prefill_graphs = {}
         runner.prefill_graphs_bs1 = {}
         runner.enable_dynamic_graph = False
