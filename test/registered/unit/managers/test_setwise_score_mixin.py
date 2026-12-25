@@ -68,6 +68,15 @@ class _GenHarness(TokenizerManagerScoreMixin):
         )
 
 
+def _score_matrix(harness, results, *, label_token_ids=None, apply_softmax=False):
+    return harness._process_single_item_scoring_results(
+        results,
+        label_token_ids=label_token_ids,
+        apply_softmax=apply_softmax,
+        per_item_matrix=True,
+    )
+
+
 class TestSingleItemScoringResults(CustomTestCase):
     @staticmethod
     def _result(embedding, phs=None, prompt_tokens=7):
@@ -226,21 +235,17 @@ class TestSingleItemScoringResults(CustomTestCase):
 
     def test_setwise_multiple_items_grouped_per_item(self):
         # Two candidate sets scored independently -> one matrix per item (nested).
-        res = self.h._process_single_item_scoring_results(
+        res = _score_matrix(
+            self.h,
             [self._result([[1.0, 0.0], [0.0, 1.0]]), self._result([[0.5, 0.5]])],
-            label_token_ids=None,
-            apply_softmax=False,
-            per_item_matrix=True,
         )
         self.assertEqual(res.scores, [[[1.0, 0.0], [0.0, 1.0]], [[0.5, 0.5]]])
 
     def test_setwise_rejects_non_matrix_scores(self):
         with self.assertRaisesRegex(ValueError, "expected a 2-D"):
-            self.h._process_single_item_scoring_results(
+            _score_matrix(
+                self.h,
                 [self._result([0.1, 0.2])],
-                label_token_ids=None,
-                apply_softmax=False,
-                per_item_matrix=True,
             )
 
     def test_anchor_counts_per_item_buckets_by_delimiter(self):
@@ -393,23 +398,15 @@ class TestGenerationSetwiseResults(CustomTestCase):
     def test_generation_setwise_multiple_items_grouped_per_item(self):
         r0 = self._result([[(-0.1, 10, "a")], [(-0.2, 10, "a")]])
         r1 = self._result([[(-0.3, 10, "a")]])
-        res = self.h._process_single_item_scoring_results(
-            [r0, r1],
-            label_token_ids=[[10], [10]],
-            apply_softmax=False,
-            per_item_matrix=True,
-        )
+        res = _score_matrix(self.h, [r0, r1], label_token_ids=[[10], [10]])
         self.assertEqual(len(res.scores), 2)
         self.assertEqual(len(res.scores[0]), 2)  # item 0: two anchors
         self.assertEqual(len(res.scores[1]), 1)  # item 1: one anchor
 
     def test_generation_setwise_softmax_over_labels(self):
         result = self._result([[(0.0, 10, "a"), (0.0, 20, "b")]])
-        res = self.h._process_single_item_scoring_results(
-            [result],
-            label_token_ids=[[10, 20]],
-            apply_softmax=True,
-            per_item_matrix=True,
+        res = _score_matrix(
+            self.h, [result], label_token_ids=[[10, 20]], apply_softmax=True
         )
         row = res.scores[0][0]
         self.assertAlmostEqual(sum(row), 1.0, places=5)
@@ -418,12 +415,7 @@ class TestGenerationSetwiseResults(CustomTestCase):
     def test_generation_setwise_missing_label_is_zero(self):
         # A label token absent from an anchor's logprobs -> -inf -> 0.0 probability.
         result = self._result([[(-0.1, 10, "a")]])
-        res = self.h._process_single_item_scoring_results(
-            [result],
-            label_token_ids=[[10, 999]],
-            apply_softmax=False,
-            per_item_matrix=True,
-        )
+        res = _score_matrix(self.h, [result], label_token_ids=[[10, 999]])
         self.assertAlmostEqual(res.scores[0][0][0], math.exp(-0.1), places=5)
         self.assertEqual(res.scores[0][0][1], 0.0)
 
@@ -431,12 +423,7 @@ class TestGenerationSetwiseResults(CustomTestCase):
         # No anchor logprobs -> hard error (a missing anchor would silently drop
         # that item's scores).
         with self.assertRaisesRegex(RuntimeError, "input_token_ids_logprobs"):
-            self.h._process_single_item_scoring_results(
-                [self._result([])],
-                label_token_ids=[[10]],
-                apply_softmax=False,
-                per_item_matrix=True,
-            )
+            _score_matrix(self.h, [self._result([])], label_token_ids=[[10]])
 
     def test_generation_mis_extraction_groups_scores_per_item(self):
         # Fused --enable-mis request: one result with ΣNᵢ anchor logprobs, split

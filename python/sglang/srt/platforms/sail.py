@@ -47,3 +47,15 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
         supports_pynccl=True,
         supports_flashinfer=True,
     )
+
+    def get_default_kda_prefill_backend(self):
+        from sglang.srt.environ import envs
+
+        return "flashkda" if envs.SGLANG_SAIL_PLA.get() else None
+
+    def supports_linear_attn_extra_buffer(self, backend, hf_config):
+        from sglang.srt.configs.model_config import uses_kda_attention
+
+        return super().supports_linear_attn_extra_buffer(backend, hf_config) or (
+            backend == "flashkda" and uses_kda_attention(hf_config)
+        )

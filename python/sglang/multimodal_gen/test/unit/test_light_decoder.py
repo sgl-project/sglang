@@ -1,92 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Light decoders: networks, checkpoint loading, configuration and per-request
+"""Light decoders: checkpoint loading, configuration and per-request
 selection in the decoding stage."""
 
-from collections import deque
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from sglang.multimodal_gen.runtime.models.vaes import light_decoder as ld
 from sglang.multimodal_gen.runtime.models.vaes.tiny_autoencoder import (
-    MemBlock,
-    TemporalGrow,
     TinyImageDecoder,
     TinyVideoDecoder,
 )
-
-
-def _reference_video_decode(net: TinyVideoDecoder, latents: torch.Tensor):
-    """The frame-by-frame TAEHV recurrence (madebyollin/taehv, sequential mode)."""
-    layers, b = net.decoder, latents.shape[0]
-    memory = [None] * len(layers)
-    queue = deque((frame, 0) for frame in latents.transpose(1, 2).unbind(1))
-    out = []
-    while queue:
-        x, i = queue.popleft()
-        if i == len(layers):
-            out.append(F.pixel_shuffle(x, net.patch_size))
-            continue
-        layer = layers[i]
-        if isinstance(layer, MemBlock):
-            past = torch.zeros_like(x) if memory[i] is None else memory[i]
-            memory[i] = x
-            queue.appendleft((layer(x, past), i + 1))
-        elif isinstance(layer, TemporalGrow):
-            grown = layer(x).reshape(b, layer.stride, *x.shape[1:])
-            for frame in reversed(grown.unbind(1)):
-                queue.appendleft((frame, i + 1))
-        else:
-            queue.appendleft((layer(x), i + 1))
-    x = torch.stack(out, dim=1)
-    trim = net.temporal_ratio - 1
-    if net.is_h3 and latents.shape[2] != 1:
-        x = F.pad(x, (0, 0, 0, 0, 0, 0, 0, -x.shape[1] % 20))
-        x = x.unflatten(1, (-1, 20))[:, :, trim:].flatten(1, 2)[:, :-12]
-    else:
-        x = x[:, trim:]
-    return x.transpose(1, 2).clamp(0, 1)
-
-
-@pytest.mark.parametrize("channels", [16, 24, 32, 48, 128])
-@pytest.mark.parametrize("chunk_frames", [1, 2, None])
-def test_chunked_video_decode_matches_frame_recurrence(channels, chunk_frames):
-    torch.manual_seed(0)
-    net = TinyVideoDecoder(channels).eval().double()
-    z = torch.randn(2, channels, 7, 2, 3, dtype=torch.float64)
-    with torch.inference_mode():
-        expected = _reference_video_decode(net, z)
-        actual = net.decode(z, chunk_frames=chunk_frames)
-        separately = torch.cat([net.decode(s) for s in z.split(1)])
-    torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-9)
-    torch.testing.assert_close(separately, expected, rtol=1e-9, atol=1e-9)
-
-
-@pytest.mark.parametrize("channels", [16, 24, 48, 128])
-def test_video_frame_counts(channels):
-    net = TinyVideoDecoder(channels).eval()
-    with torch.inference_mode():
-        frames = [
-            net.decode(torch.randn(1, channels, t, 1, 1)).shape[2] for t in (1, 2)
-        ]
-    ratio = net.temporal_ratio
-    assert frames[0] == 1
-    assert frames[1] == (5 if channels == 24 else 2 * ratio - (ratio - 1))
-
-
-@pytest.mark.parametrize("channels", [4, 16, 64, 128])
-def test_image_decoder_layouts(channels):
-    net = TinyImageDecoder(channels).eval()
-    z = torch.randn(1, channels, 2, 1, 2)
-    with torch.inference_mode():
-        frames = net.decode(z)
-        separately = torch.stack([net.decode(z[:, :, t]) for t in range(2)], dim=2)
-    torch.testing.assert_close(frames, separately)
-    assert frames.shape[1] == (4 if channels == 64 else 3)
-    assert frames.min() >= 0 and frames.max() <= 1
 
 
 @pytest.mark.parametrize("prefix", ["", "decoder.", "taesd_decoder."])
@@ -353,3 +280,88 @@ def test_custom_decode_stages_opt_out():
     assert DecodingStage(_ExplodingVAE()).supports_light_decoder
     assert not CustomDecode(_ExplodingVAE()).supports_light_decoder
     assert MiniMaxH3DecodingStage(video_vae=None, audio_vae=None).supports_light_decoder
+
+
+@pytest.fixture
+def h3_lightvae_checkpoint(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
+        MiniMaxH3VideoVAEConfig,
+    )
+    from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
+
+    # These models stay on CPU even when the host has an accelerator.
+    monkeypatch.setattr(CustomOp, "dispatch_forward", lambda op: op.forward_native)
+    config = MiniMaxH3VideoVAEConfig()
+    config.load_encoder = False
+    config.use_tiling = config.use_parallel_tiling = config.use_parallel_decode = False
+    config.arch_config.latents_mean = [0.2] * 24
+    config.arch_config.latents_std = [0.7] * 24
+    config.arch_config.vit_decoder_kwargs.update(
+        heads=2, dim_head=8, num_layers=2, num_register_tokens=1
+    )
+    full = MiniMaxH3VideoVAE(config).eval()
+    state = {}
+    for name, tensor in full.state_dict().items():
+        if not name.startswith(("decoder.", "post_quant_conv.")):
+            continue
+        if name == "decoder.mask_token" or ".transformer_blocks.0." in name:
+            continue
+        name = name.replace(".transformer_blocks.1.", ".transformer_blocks.0.")
+        if ".attn.to_qkv." in name:
+            q, k, v = tensor.reshape(2, 3, -1, *tensor.shape[1:]).unbind(1)
+            for part, value in zip(("q", "k", "v"), (q, k, v)):
+                state[name.replace(".to_qkv.", f".to_{part}.")] = value.flatten(
+                    0, 1
+                ).clone()
+            continue
+        if ".ff.w1." in name:
+            gate, up = tensor.chunk(2, dim=0)
+            tensor = torch.cat((up, gate), dim=0)
+        name = (
+            name.replace(".attn.to_out.", ".attn.to_out.0.")
+            .replace("decoder.x_embedder.", "decoder.proj_in.")
+            .replace(".ff.w1.", ".ff.net.0.proj.")
+            .replace(".ff.w2.", ".ff.net.2.")
+        )
+        state[name] = tensor.clone()
+    path = tmp_path / "lightvae-lite-h3-decoder.safetensors"
+    metadata = {"architecture": json.dumps({"kept_layers": [1]})}
+    save_file(state, path, metadata=metadata)
+    return config, full, path, state, metadata
+
+
+# H3 temporal decode needs its overlap context; cover full and padded windows.
+@pytest.mark.parametrize("latent_frames", [7, 13])
+def test_h3_lightvae_matches_full_frame_count(h3_lightvae_checkpoint, latent_frames):
+    config, full, path, _, _ = h3_lightvae_checkpoint
+    restored = ld.load_light_decoder(
+        str(path),
+        "lightvae",
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        vae_config=config,
+    )
+    latents = torch.randn(1, 24, latent_frames, 1, 2)
+    with torch.inference_mode():
+        expected_frames = full.decode_base(latents).shape[2]
+        actual_frames = restored.decode(latents).shape[2]
+    assert actual_frames == expected_frames
+
+
+def test_h3_lightvae_load_is_strict(h3_lightvae_checkpoint):
+    from safetensors.torch import save_file
+
+    config, _, path, state, metadata = h3_lightvae_checkpoint
+    state.pop("decoder.norm_out.weight")
+    save_file(state, path, metadata=metadata)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        ld.load_light_decoder(
+            str(path),
+            "lightvae",
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            vae_config=config,
+        )

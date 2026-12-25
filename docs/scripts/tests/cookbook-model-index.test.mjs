@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
-import { buildIndex, parseFrontmatter } from "../gen_cookbook_model_index.mjs";
+import { buildIndex, parseFrontmatter, withTagRow } from "../gen_cookbook_model_index.mjs";
 
 test("model families start collapsed under Overview and Browse Models stays last", () => {
   const docs = JSON.parse(readFileSync(new URL("../../docs.json", import.meta.url), "utf8"));
@@ -21,10 +21,34 @@ test("model families start collapsed under Overview and Browse Models stays last
 });
 
 test("the committed index matches the page tags", () => {
-  const { source, failures } = buildIndex();
+  const { source, failures, updates } = buildIndex();
+  assert.deepEqual([...updates.keys()], [], "run node docs/scripts/gen_cookbook_model_index.mjs");
   assert.deepEqual(failures, []);
   const committed = readFileSync(new URL("../../src/snippets/cookbook/model-index.jsx", import.meta.url), "utf8");
   assert.equal(committed, source, "run node docs/scripts/gen_cookbook_model_index.mjs");
+});
+
+test("every provider on a section overview has a mark that ships with the docs", () => {
+  const load = (path, name) => {
+    const source = readFileSync(new URL(`../../src/snippets/${path}`, import.meta.url), "utf8");
+    return Function(`${source.replace(/^export const/m, "const")}\nreturn ${name}`)();
+  };
+  const { models } = load("cookbook/model-index.jsx", "cookbookModelIndex");
+  const marks = load("cookbook/provider-marks.jsx", "providerMarks");
+  // These publish no brand mark, so the shelf shows their initial.
+  const unbranded = ["CircleStone", "Kev"];
+  const vendors = [...new Set(models.map((m) => m.vendor))].sort();
+  assert.deepEqual([...Object.keys(marks), ...unbranded].sort(), vendors,
+    "add the vendor to src/snippets/cookbook/provider-marks.jsx, or to `unbranded` if it publishes no mark");
+  for (const [vendor, { light, dark }] of Object.entries(marks)) {
+    for (const path of [light, dark].filter(Boolean)) {
+      const file = new URL(`../../${path.slice(1)}`, import.meta.url);
+      assert.ok(existsSync(file), `${vendor}: ${path} is missing`);
+      if (!path.endsWith(".svg")) continue;
+      const svg = readFileSync(file, "utf8");
+      assert.doesNotMatch(svg, /<(?:script|foreignObject|image|text)\b|\son\w+\s*=/i, `${vendor}: ${path}`);
+    }
+  }
 });
 
 test("frontmatter lists parse in flow and block form", () => {
@@ -42,6 +66,7 @@ test("frontmatter lists parse in flow and block form", () => {
     "metatags:",
     "    description: 'It''s nested'",
     "modalities: [video, \"audio\",]   # required: what the model outputs",
+    'highlights: ["1,024 pixels", "2D, 3D"]',
     "use_cases: # optional",
     "  - robotics",
     "---",
@@ -53,6 +78,7 @@ test("frontmatter lists parse in flow and block form", () => {
   assert.equal(data.quoted_wrap, "Line one line two");
   assert.equal(data.metatags.description, "It's nested");
   assert.deepEqual(data.modalities, ["video", "audio"]);
+  assert.deepEqual(data.highlights, ["1,024 pixels", "2D, 3D"]);
   assert.deepEqual(data.use_cases, ["robotics"]);
   assert.equal(Array.isArray(parseFrontmatter("---\nmodalities: [video\n---\n").modalities), false);
 });
@@ -134,22 +160,43 @@ test("unknown, missing and stray tags fail", () => {
   has(/Policy\.mdx: use_cases tag "dllm" is derived from capabilities/);
   has(/World\.mdx: missing `modalities`/);
   has(/intro\.mdx: declares `modalities` but is not a model page/);
-  const spacedBadge = fixture(
-    { ...ok, policy: `${ok.policy}---\n<DiffusionModelTags tags={ [\n  "text-to-image"\n] } />\n` },
-    DIRECTORY,
-  );
-  assert.equal(spacedBadge.failures.some((f) => f.includes("Policy.mdx")), false);
-  assert.ok(spacedBadge.models.find((m) => m.title === "Policy").capabilities.includes("t2i"));
-  for (const bad of ["tags={['text-to-image']}", "tags={ ['text-to-image'] }", "tags={[123]}"]) {
-    const malformedBadge = fixture(
-      { ...ok, policy: `${ok.policy}---\n<DiffusionModelTags ${bad} />\n` },
-      DIRECTORY,
-    );
-    assert.ok(
-      malformedBadge.failures.some((f) => /Policy\.mdx: <DiffusionModelTags tags=\{\[\.\.\.\]}> must /.test(f)),
-      bad,
-    );
-  }
+});
+
+test("only declared tags become links; highlights are plain text", () => {
+  const { models, updates } = fixture({
+    ...ok,
+    policy: ok.policy + 'capabilities: [image-editing]\nhighlights: ["text-to-image", "4–15 seconds"]\n',
+  }, DIRECTORY);
+  assert.deepEqual(models[0].capabilities, ["i2i", "image-editing"]);
+  const page = updates.get("cookbook/diffusion/Acme/Policy.mdx");
+  assert.match(page, /href="\/cookbook\/browse\/by-modality#action">Action</);
+  assert.match(page, /href="\/cookbook\/browse\/by-modality\?tag=image-editing">Image Editing</);
+  assert.match(page, /<span>4–15 seconds<\/span>/);
+  assert.doesNotMatch(page, /tag=t2i/);
+  const { failures } = fixture({ ...ok, policy: ok.policy + "highlights: [<span>]\n" }, DIRECTORY);
+  assert.ok(failures.some((f) => f.includes("plain-text labels")));
+});
+
+test("regeneration replaces a wrapped tag row without touching the recipe", () => {
+  const header = "---\r\ntitle: Model\r\n---\r\n\r\n";
+  const body = "## Setup\r\n\r\n<div>Keep me</div>\r\n";
+  const row = '<div className="not-prose sgc-recipe-tags"><a href="/browse">Text</a></div>';
+  const old = row.replace("><a", ">\r\n  <a").replace("Text", "Video");
+  const expected = header + row + "\r\n\r\n" + body;
+  assert.equal(withTagRow(header + old + "\r\n\r\n" + body, row), expected);
+  assert.equal(withTagRow(expected, row), expected);
+});
+
+test("all diffusion recipes have searchable capabilities, including action policies", () => {
+  const { models } = buildIndex();
+  const diffusion = models.filter((m) => m.section === "Diffusion Models");
+  assert.ok(diffusion.length);
+  for (const m of diffusion) assert.ok(m.capabilities?.length, m.title);
+  const caps = (name) => diffusion.find((m) => m.title === name).capabilities;
+  assert.ok(caps("Vidu S3").includes("avatar"));
+  assert.ok(caps("Vidu S3").includes("video-editing"));
+  assert.ok(caps("Wan-Animate-2").includes("character-animation"));
+  assert.ok(caps("Hunyuan3D-2").includes("image-to-3d"));
 });
 
 test("capabilities preserve model roles and overlapping document tasks", () => {
@@ -170,14 +217,17 @@ test("capabilities preserve model roles and overlapping document tasks", () => {
 test("language model families, visual tasks and generation routes stay distinct", () => {
   const { models } = buildIndex();
   const page = (name) => models.find((m) => m.title === name);
-  assert.deepEqual(page("Qwen3-VL").capabilities, ["vlm", "mllm", "vqa", "video-understanding"]);
+  assert.deepEqual(page("Qwen3-VL").capabilities, ["vlm", "mllm", "vqa", "video-understanding", "moe", "reasoning", "tool-calling"]);
   assert.deepEqual(page("Chroma-1.0").capabilities, ["mllm"]);
   for (const m of models) {
     assert.equal(m.use_cases.includes("vlm-mllm"), (m.capabilities || []).some((c) => c === "vlm" || c === "mllm"));
     assert.equal(m.use_cases.includes("dllm"), (m.capabilities || []).includes("dllm"));
   }
-  assert.deepEqual(page("DiffusionGemma").capabilities, ["vlm", "mllm", "vqa", "dllm"]);
-  assert.deepEqual(page("LLaDA 2.1").capabilities, ["dllm"]);
+  const zaya = page("Zaya1.5-8B-Diffusion");
+  assert.deepEqual(zaya.capabilities, ["dllm", "moe", "reasoning", "tool-calling"]);
+  assert.match(zaya.description, /Autoregressive decoding only/);
+  assert.deepEqual(page("DiffusionGemma").capabilities, ["vlm", "mllm", "vqa", "dllm", "moe"]);
+  assert.deepEqual(page("LLaDA 2.1").capabilities, ["dllm", "moe"]);
   assert.deepEqual(page("LLaDA 2.1").use_cases, ["dllm"]);
   assert.deepEqual(new Set(page("FLUX.3").capabilities), new Set(["t2i", "i2i", "image-editing"]));
   assert.deepEqual(new Set(page("Wan2.1").capabilities), new Set(["t2v", "i2v"]));

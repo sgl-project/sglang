@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::message::config::DisaggregationMode;
 use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData, RenderedChat};
@@ -27,6 +28,26 @@ pub(crate) enum VlmWarmupPrompt {
     Text(String),
     /// Rendered with the served chat template.
     Rendered(Box<RenderedChat>),
+}
+
+/// The probe as Python's `health_generate` builds it. A client cannot submit
+/// one: `into_requests` refuses its rid prefix, so only this path mints it.
+pub(crate) fn health_probe_request(rid: Rid, is_disaggregation: bool) -> GenerateRequest {
+    GenerateRequest {
+        rid,
+        input_ids: Some(vec![0]),
+        sampling_params: SamplingParams {
+            max_new_tokens: Some(1),
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stream: false,
+        // Python's `GenerateReqInput` default; a body without the field gets it too.
+        logprob_start_len: -1,
+        bootstrap_host: is_disaggregation.then(|| FAKE_BOOTSTRAP_HOST.into()),
+        bootstrap_room: is_disaggregation.then_some(0),
+        ..Default::default()
+    }
 }
 
 impl CoreHandle {
@@ -57,6 +78,10 @@ impl CoreHandle {
     async fn run_health_probe(&self, timeout: Duration) -> Result<HealthStatus, CoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let baseline = self.response_activity();
+        let is_disaggregation = match tokio::time::timeout_at(deadline, self.model_facts()).await {
+            Ok(facts) => facts.disaggregation_mode != DisaggregationMode::Null,
+            Err(_) => self.inner.frontend.cached().disaggregation_mode != DisaggregationMode::Null,
+        };
         let rid = Rid::new_health_check();
         // Python's probe (`health_generate`), as its request log shows it.
         let mut body = serde_json::json!({
@@ -65,7 +90,7 @@ impl CoreHandle {
             "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
             "log_metrics": false,
         });
-        if self.inner.is_disaggregation {
+        if is_disaggregation {
             body["bootstrap_host"] = FAKE_BOOTSTRAP_HOST.into();
             body["bootstrap_room"] = 0.into();
         }
@@ -73,22 +98,7 @@ impl CoreHandle {
             snapshot: self.snapshot_body(&body, None, &http::HeaderMap::new()),
             started_at: None,
         };
-        let probe = GenerateRequest {
-            rid,
-            input_ids: Some(vec![0]),
-            sampling_params: SamplingParams {
-                max_new_tokens: Some(1),
-                temperature: 0.0,
-                ..Default::default()
-            },
-            stream: false,
-            bootstrap_host: self
-                .inner
-                .is_disaggregation
-                .then(|| FAKE_BOOTSTRAP_HOST.into()),
-            bootstrap_room: self.inner.is_disaggregation.then_some(0),
-            ..Default::default()
-        };
+        let probe = health_probe_request(rid, is_disaggregation);
         // The probe's own result is not awaited. Its call stays alive while
         // the heartbeat is observed, then aborts on drop to clean up a probe
         // that a busy scheduler skipped without producing a terminal frame.
