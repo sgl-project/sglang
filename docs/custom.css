@@ -1,3 +1,71 @@
+/* Type 2 scrollbar tokens. Size is the reserved track. Rest and grow are the clear space on each side
+   of the pill, so the pill is 6px at rest and 10px under the pointer. Rest tones hold 3:1 on every surface. */
+:root {
+  --sg-sb-size: 12px;
+  --sg-sb-rest: 3px;
+  --sg-sb-grow: 1px;
+  --sg-sb-thumb: rgba(0, 0, 0, 0.42);
+  --sg-sb-thumb-hover: rgba(0, 0, 0, 0.56);
+  --sg-sb-thumb-active: rgba(0, 0, 0, 0.64);
+}
+
+:is(html.dark, [data-theme="dark"]),
+.codeblock-dark {
+  --sg-sb-thumb: rgba(255, 255, 255, 0.36);
+  --sg-sb-thumb-hover: rgba(255, 255, 255, 0.5);
+  --sg-sb-thumb-active: rgba(255, 255, 255, 0.6);
+}
+
+/* Compact pill, 4px growing to 6px, for menus, tab strips, and the navigation rails. */
+.sg-command-select-menu,
+.sgd-builder-select-menu,
+.sgc-dir-options,
+.sgc-dir-mobile-select-menu,
+.mdx-content [role="tablist"],
+#sidebar-content,
+#table-of-contents {
+  --sg-sb-size: 8px;
+  --sg-sb-rest: 2px;
+}
+
+/* A finger drags the content and never hovers the bar, so touch screens keep one 4px indicator. */
+@media (hover: none), (pointer: coarse) {
+  :root {
+    --sg-sb-size: 8px;
+    --sg-sb-rest: 2px;
+    --sg-sb-grow: 2px;
+  }
+
+  [data-component-part="scroll-area-scrollbar"] {
+    pointer-events: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --sg-sb-thumb: rgba(0, 0, 0, 0.62);
+    --sg-sb-thumb-hover: rgba(0, 0, 0, 0.74);
+    --sg-sb-thumb-active: rgba(0, 0, 0, 0.84);
+  }
+
+  :is(html.dark, [data-theme="dark"]),
+  .codeblock-dark {
+    --sg-sb-thumb: rgba(255, 255, 255, 0.62);
+    --sg-sb-thumb-hover: rgba(255, 255, 255, 0.74);
+    --sg-sb-thumb-active: rgba(255, 255, 255, 0.84);
+  }
+}
+
+@media (forced-colors: active) {
+  :root,
+  :is(html.dark, [data-theme="dark"]),
+  .codeblock-dark {
+    --sg-sb-thumb: ButtonText;
+    --sg-sb-thumb-hover: Highlight;
+    --sg-sb-thumb-active: Highlight;
+  }
+}
+
 :where(*) {
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -30,14 +98,7 @@
   .prose .base-ui-disable-scrollbar:has(table),
   .prose > table:not(.sg-bench-table):not(.not-prose table) {
     scrollbar-width: thin !important;
-    scrollbar-color: rgba(0, 0, 0, 0.24) transparent !important;
-  }
-
-  :is(html.dark, [data-theme="dark"]) :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table),
-  :is(html.dark, [data-theme="dark"]) :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table),
-  :is(html.dark, [data-theme="dark"]) .prose .base-ui-disable-scrollbar:has(table),
-  :is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table) {
-    scrollbar-color: rgba(255, 255, 255, 0.26) transparent !important;
+    scrollbar-color: var(--sg-sb-thumb) transparent !important;
   }
 }
 
@@ -46,8 +107,8 @@
 .prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar {
   display: block !important;
-  width: 8px;
-  height: 8px;
+  width: var(--sg-sb-size);
+  height: var(--sg-sb-size);
 }
 
 :is(.code-block, .code-group) .base-ui-disable-scrollbar {
@@ -65,14 +126,71 @@
   overflow-y: auto !important;
 }
 
-/* Keep Mintlify's single Base UI scrollbar pill softly visible when a code block overflows,
-   brightening on hover or active scroll without drawing a second native scrollbar. */
+/* Mintlify's single Base UI pill stays visible while a code block overflows, in the same tone and weight
+   as the native bars. Clipping keeps its hover zone inside the track, clear of the last code line. */
 :is(.code-block, .code-group) [data-component-part="scroll-area-scrollbar"]:is([data-has-overflow-x], [data-has-overflow-y]) {
-  opacity: 0.72;
+  opacity: 1;
+  overflow: clip;
 }
 
-:is(.code-block, .code-group) [data-component-part="scroll-area-scrollbar"]:is([data-hovering], [data-scrolling]) {
-  opacity: 1;
+@media (hover: hover) and (pointer: fine) {
+  :is(.code-block, .code-group) [data-component-part="scroll-area-scrollbar"]:is([data-has-overflow-x], [data-has-overflow-y]) {
+    pointer-events: auto !important;
+  }
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"]:is([data-has-overflow-x], [data-has-overflow-y]) {
+  background: transparent !important;
+  box-sizing: border-box;
+  transition:
+    padding 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease !important;
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"][data-orientation="horizontal"][data-has-overflow-x] {
+  height: var(--sg-sb-size) !important;
+  margin-block: 0 !important;
+  padding: var(--sg-sb-rest) 0 !important;
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"][data-orientation="vertical"][data-has-overflow-y] {
+  width: var(--sg-sb-size) !important;
+  margin-inline: 0 !important;
+  padding: 0 var(--sg-sb-rest) !important;
+}
+
+/* Mintlify hangs this bar in the margin beside the contents list. */
+#table-of-contents [data-component-part="scroll-area-scrollbar"][data-orientation="vertical"][data-has-overflow-y] {
+  margin-inline-end: calc(0px - var(--sg-sb-size)) !important;
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"][data-orientation="horizontal"][data-has-overflow-x]:is(:hover, :active) {
+  padding: var(--sg-sb-grow) 0 !important;
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"][data-orientation="vertical"][data-has-overflow-y]:is(:hover, :active) {
+  padding: 0 var(--sg-sb-grow) !important;
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"] [data-component-part="scroll-area-thumb"] {
+  background-color: var(--sg-sb-thumb) !important;
+  border-radius: 999px !important;
+  transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"]:hover [data-component-part="scroll-area-thumb"] {
+  background-color: var(--sg-sb-thumb-hover) !important;
+}
+
+:is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"]:active [data-component-part="scroll-area-thumb"] {
+  background-color: var(--sg-sb-thumb-active) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-scrollbar"],
+  :is(.code-block, .code-group, #sidebar-content, #table-of-contents) [data-component-part="scroll-area-thumb"] {
+    transition: none !important;
+  }
 }
 
 .mdx-content [role="tablist"]:not(.not-prose [role="tablist"]) {
@@ -82,60 +200,75 @@
 @supports not selector(::-webkit-scrollbar) {
   .mdx-content [role="tablist"]:not(.not-prose [role="tablist"]) {
     scrollbar-width: thin !important;
-    scrollbar-color: rgba(0, 0, 0, 0.22) transparent !important;
-  }
-
-  :is(html.dark, [data-theme="dark"]) .mdx-content [role="tablist"]:not(.not-prose [role="tablist"]) {
-    scrollbar-color: rgba(255, 255, 255, 0.24) transparent !important;
+    scrollbar-color: var(--sg-sb-thumb) transparent !important;
   }
 }
 
 .mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar {
   display: block !important;
-  height: 4px;
+  height: var(--sg-sb-size);
+}
+
+.mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.22);
+  background-color: var(--sg-sb-thumb);
+  background-clip: content-box;
+  border: var(--sg-sb-rest) solid transparent;
   border-radius: 999px;
 }
 
-:is(html.dark, [data-theme="dark"]) .mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.24);
+.mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-thumb:hover,
+.mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-thumb:active {
+  background-color: var(--sg-sb-thumb-hover);
+  border-width: var(--sg-sb-grow);
+}
+
+.mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-thumb:active {
+  background-color: var(--sg-sb-thumb-active);
 }
 
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-track,
 :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-track,
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-track,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-track,
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-corner,
 :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-corner,
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-corner,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-corner {
   background: transparent;
 }
 
+/* Native pills grow inside a fixed track, so hover and drag shift no layout in either axis. */
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb,
 :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb,
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.24);
+  background-color: var(--sg-sb-thumb);
+  background-clip: content-box;
+  border: var(--sg-sb-rest) solid transparent;
   border-radius: 999px;
 }
 
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb:hover,
 :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb:hover,
-.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.42);
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb:hover,
+.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover,
+:where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb:active,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb:active,
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb:active,
+.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:active {
+  background-color: var(--sg-sb-thumb-hover);
+  border-width: var(--sg-sb-grow);
 }
 
-:is(html.dark, [data-theme="dark"]) :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb,
-:is(html.dark, [data-theme="dark"]) :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb,
-:is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.26);
-}
-
-:is(html.dark, [data-theme="dark"]) :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb:hover,
-:is(html.dark, [data-theme="dark"]) :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb:hover,
-:is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.44);
+:where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb:active,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb:active,
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb:active,
+.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:active {
+  background-color: var(--sg-sb-thumb-active);
 }
 
 /* Global prose table styling: universal auto column sizing, wrapped headers, theme-aware striping,
@@ -280,37 +413,18 @@
   }
 }
 
-/* Table scrollbars meet 3:1. Markdown tables show the native bar, like raw tables, and drop the overlay copy. */
+/* Table scrollbars reuse the unified Type 2 thumb and drop the Base UI overlay copy. */
 .prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-track {
   margin-inline: var(--page-padding, 0px);
-}
-
-.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb,
-.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.44);
-  border-radius: 999px;
-}
-
-.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.58);
-}
-
-:is(html.dark, [data-theme="dark"]) .prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb,
-:is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.36);
-}
-
-:is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.5);
 }
 
 [data-table-wrapper] > [data-component-part="scroll-area-scrollbar"] {
   display: none;
 }
 
-/* The 8px scrollbar gutter counts toward the space below a Markdown table. */
+/* The scrollbar gutter counts toward the space below a Markdown table. */
 .prose [data-table-wrapper] {
-  padding-bottom: calc(1em - 8px);
+  padding-bottom: calc(1em - var(--sg-sb-size));
 }
 
 /* Digits share one width in numeric cells, and a column whose cells are all numeric aligns right with its header. */
@@ -1770,43 +1884,34 @@ html.dark .sg-command-visualizer .sg-command-action-btn[data-copied="true"],
 @supports not selector(::-webkit-scrollbar) {
   .sg-command-visualizer .sg-bench-scroll {
     scrollbar-width: thin;
-    scrollbar-color: rgba(0, 0, 0, 0.26) rgba(0, 0, 0, 0.05);
-  }
-
-  :is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll {
-    scrollbar-color: rgba(255, 255, 255, 0.28) rgba(255, 255, 255, 0.06);
+    scrollbar-color: var(--sg-sb-thumb) transparent;
   }
 }
 
 .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar {
-  height: 7px;
-  width: 7px;
+  height: var(--sg-sb-size);
+  width: var(--sg-sb-size);
 }
 
 .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-track {
-  background: rgba(0, 0, 0, 0.05);
-  border-radius: 999px;
+  background: transparent;
 }
 
 .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.26);
+  background-color: var(--sg-sb-thumb);
+  background-clip: content-box;
+  border: var(--sg-sb-rest) solid transparent;
   border-radius: 999px;
 }
 
-.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.44);
+.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb:hover,
+.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb:active {
+  background-color: var(--sg-sb-thumb-hover);
+  border-width: var(--sg-sb-grow);
 }
 
-:is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-track {
-  background: rgba(255, 255, 255, 0.06);
-}
-
-:is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.28);
-}
-
-:is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.46);
+.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb:active {
+  background-color: var(--sg-sb-thumb-active);
 }
 
 .sg-command-visualizer .sg-bench-scroll-wrap::after {
@@ -2693,10 +2798,10 @@ html.dark .sg-command-visualizer .sg-modal-head,
   padding: 14px 20px 16px;
 }
 
-/* The 8px WebKit scrollbar sits in the body padding, so fields and the footer share one right edge. */
+/* The WebKit scrollbar sits in the body padding, so fields and the footer share one right edge. */
 @supports selector(::-webkit-scrollbar) and (scrollbar-gutter: stable) and (not (-webkit-touch-callout: none)) {
   .sg-command-visualizer .sg-modal-body {
-    padding-right: 12px;
+    padding-right: calc(20px - var(--sg-sb-size));
     scrollbar-gutter: stable;
   }
 }
@@ -3618,7 +3723,7 @@ html.dark .sg-command-visualizer .sg-modal-head,
 
   @supports selector(::-webkit-scrollbar) and (scrollbar-gutter: stable) and (not (-webkit-touch-callout: none)) {
     .sg-command-visualizer .sg-modal-body {
-      padding-right: 8px;
+      padding-right: calc(16px - var(--sg-sb-size));
     }
   }
 
@@ -4170,7 +4275,7 @@ html.dark .sg-command-visualizer .sg-modal-head,
 /* The list scrollbar sits in the panel padding, so note cards align with the composer. */
 .sg-community-notes .sg-community-list {
   margin-right: -14px;
-  padding-right: 6px;
+  padding-right: calc(14px - var(--sg-sb-size));
   scrollbar-gutter: stable;
 }
 
@@ -4373,7 +4478,10 @@ html.dark .sg-command-visualizer .sg-modal-head,
   .sg-popular-models button[aria-label="Next model"]::after {
     inset: -19px -19px -7px -7px;
   }
+}
 
+/* iOS and Firefox can draw the scrollbar over the list and reserve no gutter. */
+@supports (-webkit-touch-callout: none) or (not selector(::-webkit-scrollbar)) {
   .sg-community-notes .sg-community-list {
     margin-right: 0;
     padding-right: 0;
@@ -5484,11 +5592,11 @@ html.dark .sgd-builder-output-index,
 }
 
 .sgd-builder-code[data-has-vbar="true"]::after {
-  right: var(--sg-vbar-w, 8px);
+  right: var(--sg-vbar-w, var(--sg-sb-size));
 }
 
 .sgd-builder-code[data-has-hbar="true"]::after {
-  bottom: var(--sg-hbar-h, 8px);
+  bottom: var(--sg-hbar-h, var(--sg-sb-size));
 }
 
 .sgd-builder-code > pre {
@@ -5508,7 +5616,7 @@ html.dark .sgd-builder-output-index,
 }
 
 .sgd-builder-code[data-has-hbar="true"] > pre {
-  max-height: calc(9 * 1.55em + 20px);
+  max-height: calc(9 * 1.55em + 12px + var(--sg-sb-size));
 }
 
 .sgd-builder-code > pre.is-expanded {
@@ -6332,7 +6440,8 @@ html:has([data-assistant-bar]:not([aria-hidden="true"], :focus-within)) {
 
 #chat-content::-webkit-scrollbar {
   display: block;
-  width: 8px;
+  width: var(--sg-sb-size);
+  height: var(--sg-sb-size);
 }
 
 #chat-content {
@@ -6340,16 +6449,32 @@ html:has([data-assistant-bar]:not([aria-hidden="true"], :focus-within)) {
   overscroll-behavior: contain;
 }
 
+#chat-content::-webkit-scrollbar-track,
+#chat-content::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 #chat-content::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
+  border: var(--sg-sb-rest) solid transparent;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--sgm-label-2) 60%, transparent) content-box;
+  background-color: var(--sg-sb-thumb);
+  background-clip: content-box;
+}
+
+#chat-content::-webkit-scrollbar-thumb:hover,
+#chat-content::-webkit-scrollbar-thumb:active {
+  border-width: var(--sg-sb-grow);
+  background-color: var(--sg-sb-thumb-hover);
+}
+
+#chat-content::-webkit-scrollbar-thumb:active {
+  background-color: var(--sg-sb-thumb-active);
 }
 
 @supports not selector(::-webkit-scrollbar) {
   #chat-content {
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--sgm-label-2) 60%, transparent) transparent;
+    scrollbar-color: var(--sg-sb-thumb) transparent;
   }
 }
 
