@@ -508,6 +508,213 @@ class TestNpuDFlashQuaRot(CustomTestCase):
             rtol=1e-6,
         )
 
+    def test_cold_cache_hub_draft_fetches_rotation_metadata_and_handles_incomplete_snapshot(
+        self,
+    ):
+        from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target_dir = Path(tmp) / "target"
+            (target_dir / "optional").mkdir(parents=True)
+            q = _random_orthogonal(16, seed=55)
+            q_other = _random_orthogonal(16, seed=77)
+            save_file(
+                {"global_rotation": q},
+                str(target_dir / "optional" / "quarot.safetensors"),
+            )
+            desc = {"is_rot_used": True, "optional": {}}
+            target_cfg, target_model = _make_target_mocks(target_dir, description=desc)
+
+            # Simulate a cold-cache Hub snapshot containing only config.json.
+            config_only_snap = Path(tmp) / "draft_config_only"
+            config_only_snap.mkdir()
+            (config_only_snap / "config.json").write_text("{}", encoding="utf-8")
+
+            # Remote rotated aligned files staged in another temp dir.
+            remote_aligned = Path(tmp) / "remote_aligned"
+            (remote_aligned / "optional").mkdir(parents=True)
+            (remote_aligned / "quant_model_description.json").write_text(
+                json.dumps({"is_rot_used": True}), encoding="utf-8"
+            )
+            save_file(
+                {"global_rotation": q},
+                str(remote_aligned / "optional" / "quarot.safetensors"),
+            )
+
+            # Remote rotated mismatched files.
+            remote_mismatch = Path(tmp) / "remote_mismatch"
+            (remote_mismatch / "optional").mkdir(parents=True)
+            (remote_mismatch / "quant_model_description.json").write_text(
+                json.dumps({"is_rot_used": True}), encoding="utf-8"
+            )
+            save_file(
+                {"global_rotation": q_other},
+                str(remote_mismatch / "optional" / "quarot.safetensors"),
+            )
+
+            hub_draft_cfg = SimpleNamespace(
+                model_path="org/cold-cache-draft", revision="rev-cold"
+            )
+
+            # 1. Cold-cache rotated & aligned Hub draft: first fetches
+            # quant_model_description.json into the snapshot, then fetches
+            # optional/quarot.safetensors, and skips auto-adaptation instead of
+            # assuming unrotated.
+            aligned_snap = Path(tmp) / "draft_cold_aligned"
+            aligned_snap.mkdir()
+            (aligned_snap / "config.json").write_text("{}", encoding="utf-8")
+
+            def fake_fetch_aligned(*, repo_id, filename, **kwargs):
+                dst = aligned_snap / filename
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((remote_aligned / filename).read_bytes())
+                return str(dst)
+
+            with (
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(aligned_snap),
+                ),
+                patch(
+                    "huggingface_hub.hf_hub_download",
+                    side_effect=fake_fetch_aligned,
+                ) as mock_dl,
+            ):
+                self.assertIsNone(
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="auto",
+                        target_model_config=target_cfg,
+                        target_model=target_model,
+                        draft_model_config=hub_draft_cfg,
+                    )
+                )
+                self.assertEqual(
+                    [c.kwargs["filename"] for c in mock_dl.call_args_list],
+                    ["quant_model_description.json", "optional/quarot.safetensors"],
+                )
+
+            # 2. Cold-cache rotated & mismatched Hub draft raises ValueError.
+            mismatch_snap = Path(tmp) / "draft_cold_mismatch"
+            mismatch_snap.mkdir()
+            (mismatch_snap / "config.json").write_text("{}", encoding="utf-8")
+
+            def fake_fetch_mismatch(*, repo_id, filename, **kwargs):
+                dst = mismatch_snap / filename
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((remote_mismatch / filename).read_bytes())
+                return str(dst)
+
+            with (
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(mismatch_snap),
+                ),
+                patch(
+                    "huggingface_hub.hf_hub_download",
+                    side_effect=fake_fetch_mismatch,
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="auto",
+                        target_model_config=target_cfg,
+                        target_model=target_model,
+                        draft_model_config=hub_draft_cfg,
+                    )
+
+            # 3. Cold-cache unrotated Hub draft (remote 404 EntryNotFoundError)
+            # confirms unrotated and enables QuaRot adaptation.
+            with (
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(config_only_snap),
+                ),
+                patch(
+                    "huggingface_hub.hf_hub_download",
+                    side_effect=EntryNotFoundError("not on hub"),
+                ),
+            ):
+                cfg = build_dflash_quarot_config(
+                    device="npu:0",
+                    mode="auto",
+                    target_model_config=target_cfg,
+                    target_model=target_model,
+                    draft_model_config=hub_draft_cfg,
+                )
+                self.assertIsNotNone(cfg)
+
+            # 4. Incomplete Hub snapshot when Hub is unreachable/offline is
+            # classified as unverified: auto skips safely, explicit on overrides.
+            with (
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(config_only_snap),
+                ),
+                patch(
+                    "huggingface_hub.hf_hub_download",
+                    side_effect=LocalEntryNotFoundError("offline"),
+                ),
+            ):
+                self.assertIsNone(
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="auto",
+                        target_model_config=target_cfg,
+                        target_model=target_model,
+                        draft_model_config=hub_draft_cfg,
+                    )
+                )
+                self.assertIsNotNone(
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="on",
+                        target_model_config=target_cfg,
+                        target_model=target_model,
+                        draft_model_config=hub_draft_cfg,
+                    )
+                )
+
+            # 5. Complete offline Hub snapshot (weights present, no description)
+            # still enables auto adaptation offline.
+            complete_offline_snap = Path(tmp) / "draft_complete_offline"
+            complete_offline_snap.mkdir()
+            (complete_offline_snap / "config.json").write_text("{}", encoding="utf-8")
+            save_file(
+                {"dummy": torch.zeros((2, 2))},
+                str(complete_offline_snap / "model.safetensors"),
+            )
+            with (
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(complete_offline_snap),
+                ),
+                patch(
+                    "huggingface_hub.hf_hub_download",
+                    side_effect=LocalEntryNotFoundError("offline"),
+                ),
+            ):
+                self.assertIsNotNone(
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="auto",
+                        target_model_config=target_cfg,
+                        target_model=target_model,
+                        draft_model_config=hub_draft_cfg,
+                    )
+                )
+
+    def test_bare_dflash_model_post_load_and_helpers_without_quarot_attrs(self):
+        model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+        nn.Module.__init__(model)
+        model.layers = nn.ModuleList()
+        model.corrector = None
+        model.post_load_weights()
+        x = torch.randn((2, 4), dtype=torch.float32)
+        self.assertTrue(torch.equal(model.unrotate_target_embeds(x), x))
+        self.assertTrue(torch.equal(model.rotate_hidden_for_target_lm_head(x), x))
+
 
 if __name__ == "__main__":
     unittest.main()

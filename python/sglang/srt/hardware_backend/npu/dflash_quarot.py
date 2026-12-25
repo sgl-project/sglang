@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -36,6 +37,13 @@ _DRAFT_LOAD_FORMATS_CALLING_LOAD_WEIGHTS = frozenset(
 )
 _TRUE_MODES = frozenset({"1", "true", "yes", "on", "force"})
 _FALSE_MODES = frozenset({"0", "false", "no", "off"})
+_CHECKPOINT_WEIGHT_SUFFIXES = frozenset(
+    {".safetensors", ".bin", ".pt", ".pth", ".gguf", ".npz"}
+)
+_CHECKPOINT_WEIGHT_INDEX_SUFFIXES = (
+    ".safetensors.index.json",
+    ".bin.index.json",
+)
 
 
 @dataclass(frozen=True)
@@ -153,6 +161,133 @@ def _resolve_safe_rotation_path(model_dir: Path, relative_path: str) -> Path:
     return rotation_path
 
 
+def _is_hf_hub_offline_or_readonly() -> bool:
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in _TRUE_MODES:
+        return True
+    try:
+        import huggingface_hub.constants as hf_constants
+
+        if bool(getattr(hf_constants, "HF_HUB_OFFLINE", False)):
+            return True
+    except Exception:
+        pass
+    try:
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_HF_CACHE_READ_ONLY.get():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _snapshot_has_checkpoint_weights(model_dir: Optional[Path]) -> bool:
+    """Return True if ``model_dir`` contains checkpoint weight or index files."""
+    if model_dir is None or not model_dir.is_dir():
+        return False
+    try:
+        for entry in model_dir.iterdir():
+            if not entry.is_file():
+                continue
+            name_lower = entry.name.lower()
+            if (
+                entry.suffix.lower() in _CHECKPOINT_WEIGHT_SUFFIXES
+                or name_lower.endswith(_CHECKPOINT_WEIGHT_INDEX_SUFFIXES)
+            ):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _read_json_dict(path: Path) -> Optional[dict]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            return loaded
+    except Exception:
+        logger.debug("Ignoring unreadable draft quantization description: %s", path)
+    return None
+
+
+def _try_fetch_hf_draft_file(
+    *,
+    repo_id: str,
+    filename: str,
+    revision: Optional[str] = None,
+    download_dir: Optional[str] = None,
+) -> tuple[Optional[Path], str]:
+    """Fetch a single metadata/rotation file for a Hub draft repo.
+
+    Returns ``(path, "found")``, ``(None, "not_found")`` when the remote repo
+    confirms the file does not exist, or ``(None, "unavailable")`` when offline,
+    read-only, or the Hub request fails.
+    """
+    if _is_hf_hub_offline_or_readonly():
+        return None, "unavailable"
+    try:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils import (
+            EntryNotFoundError,
+            LocalEntryNotFoundError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        )
+    except Exception:
+        return None, "unavailable"
+
+    kwargs = {
+        "repo_id": repo_id,
+        "filename": filename,
+        "revision": revision,
+        "local_files_only": False,
+    }
+    if download_dir is not None:
+        kwargs["cache_dir"] = download_dir
+
+    try:
+        fetched = hf_hub_download(**kwargs)
+    except (LocalEntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError):
+        return None, "unavailable"
+    except EntryNotFoundError:
+        return None, "not_found"
+    except Exception as exc:
+        logger.debug(
+            "Could not fetch %s for draft repo %s from Hub: %s",
+            filename,
+            repo_id,
+            exc,
+        )
+        return None, "unavailable"
+
+    fetched_path = Path(fetched)
+    if fetched_path.is_file():
+        return fetched_path, "found"
+    return None, "unavailable"
+
+
+def _extract_explicit_global_rotation_relpath(description: dict) -> Optional[str]:
+    optional = description.get("optional")
+    if isinstance(optional, dict):
+        quarot = optional.get("quarot")
+        if isinstance(quarot, dict):
+            rot_map = quarot.get("rotation_map")
+            if isinstance(rot_map, dict):
+                rel = rot_map.get("global_rotation")
+                if rel is not None:
+                    if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+                        raise ValueError(
+                            "QuaRot global_rotation must be a relative target file path"
+                        )
+                    if ".." in Path(rel).parts:
+                        raise ValueError(
+                            f"QuaRot global_rotation path escapes model directory: {rel!r}"
+                        )
+                    return rel
+    return None
+
+
 def _inspect_draft_quarot_state(
     draft_model_config,
     *,
@@ -164,42 +299,98 @@ def _inspect_draft_quarot_state(
 
     Returns one of ``"unrotated"``, ``"aligned"``, ``"mismatched"``, or
     ``"unverified"`` (when the draft declares ``is_rot_used=True`` without an
-    inspectable ``global_rotation`` artifact).
+    inspectable ``global_rotation`` artifact, or when a Hub draft's rotation
+    metadata cannot be fetched/verified).
     """
     if draft_model_config is None:
         return "unrotated"
-    draft_path = _resolve_local_model_dir(
-        draft_model_config, download_dir=download_dir
+    model_path_str = getattr(draft_model_config, "model_path", None)
+    if not isinstance(model_path_str, str) or not model_path_str:
+        return "unrotated"
+
+    raw_path = Path(model_path_str)
+    is_local_dir = raw_path.is_dir()
+    revision = getattr(draft_model_config, "revision", None)
+    draft_path = (
+        raw_path.resolve(strict=True)
+        if is_local_dir
+        else _resolve_local_model_dir(
+            draft_model_config, download_dir=download_dir
+        )
     )
-    if draft_path is None:
+
+    desc_path = (
+        draft_path / "quant_model_description.json"
+        if draft_path is not None
+        else None
+    )
+    if desc_path is not None and desc_path.is_file():
+        desc = _read_json_dict(desc_path)
+        if desc is None:
+            return "unverified"
+    elif is_local_dir:
+        return "unrotated"
+    else:
+        fetched_desc, desc_status = _try_fetch_hf_draft_file(
+            repo_id=model_path_str,
+            filename="quant_model_description.json",
+            revision=revision,
+            download_dir=download_dir,
+        )
+        if desc_status == "found" and fetched_desc is not None:
+            desc = _read_json_dict(fetched_desc)
+            if desc is None:
+                return "unverified"
+            draft_path = fetched_desc.parent.resolve(strict=True)
+        elif desc_status == "not_found":
+            return "unrotated"
+        else:
+            # Offline, read-only cache, or Hub error: only infer unrotated when
+            # a complete local weight snapshot exists without a QuaRot artifact.
+            if (
+                _snapshot_has_checkpoint_weights(draft_path)
+                and not (draft_path / _DEFAULT_QUAROT_RELPATH).is_file()
+            ):
+                return "unrotated"
+            return "unverified"
+
+    if desc.get("is_rot_used") is not True:
         return "unrotated"
 
-    desc = None
-    for filename in ("quant_model_description.json",):
-        desc_path = draft_path / filename
-        if not desc_path.is_file():
-            continue
+    explicit_rel = _extract_explicit_global_rotation_relpath(desc)
+    draft_rot_path: Optional[Path] = None
+    if is_local_dir:
+        draft_rel = explicit_rel or (
+            _DEFAULT_QUAROT_RELPATH
+            if (draft_path / _DEFAULT_QUAROT_RELPATH).is_file()
+            else None
+        )
+        if draft_rel is None:
+            return "unverified"
         try:
-            with open(desc_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict) and loaded.get("is_rot_used") is True:
-                desc = loaded
-                break
-        except Exception:
-            logger.debug(
-                "Ignoring unreadable draft quantization description: %s", desc_path
+            draft_rot_path = _resolve_safe_rotation_path(draft_path, draft_rel)
+        except FileNotFoundError:
+            return "unverified"
+    else:
+        candidate_rel = explicit_rel or _DEFAULT_QUAROT_RELPATH
+        if draft_path is not None:
+            try:
+                draft_rot_path = _resolve_safe_rotation_path(
+                    draft_path, candidate_rel
+                )
+            except FileNotFoundError:
+                draft_rot_path = None
+        if draft_rot_path is None:
+            fetched_rot, rot_status = _try_fetch_hf_draft_file(
+                repo_id=model_path_str,
+                filename=Path(candidate_rel).as_posix(),
+                revision=revision,
+                download_dir=download_dir,
             )
-    if desc is None:
-        return "unrotated"
+            if rot_status != "found" or fetched_rot is None:
+                return "unverified"
+            draft_rot_path = fetched_rot.resolve(strict=True)
 
-    draft_rel = _resolve_global_rotation_relpath(desc, draft_path)
-    if draft_rel is None:
-        return "unverified"
-
-    try:
-        draft_rot_path = _resolve_safe_rotation_path(draft_path, draft_rel)
-    except FileNotFoundError:
-        return "unverified"
     if draft_rot_path == target_rotation_path:
         return "aligned"
 
@@ -222,19 +413,9 @@ def _inspect_draft_quarot_state(
 def _resolve_global_rotation_relpath(
     description: dict, target_path: Path
 ) -> Optional[str]:
-    optional = description.get("optional")
-    if isinstance(optional, dict):
-        quarot = optional.get("quarot")
-        if isinstance(quarot, dict):
-            rot_map = quarot.get("rotation_map")
-            if isinstance(rot_map, dict):
-                rel = rot_map.get("global_rotation")
-                if rel is not None:
-                    if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
-                        raise ValueError(
-                            "QuaRot global_rotation must be a relative target file path"
-                        )
-                    return rel
+    explicit_rel = _extract_explicit_global_rotation_relpath(description)
+    if explicit_rel is not None:
+        return explicit_rel
     # Official ModelSlim checkpoints (e.g. GLM-5.3 W8A8) may export
     # is_rot_used=True with an empty "optional": {} dict while placing the
     # matrix at optional/quarot.safetensors.
@@ -347,10 +528,12 @@ def build_dflash_quarot_config(
         return None
     if parsed_mode == "auto" and draft_state == "unverified":
         logger.warning(
-            "Draft checkpoint declares is_rot_used=True without a global_rotation "
-            "artifact; skipping DFlash QuaRot auto-adaptation because basis "
-            "alignment with the target cannot be verified. Set "
-            "SGLANG_NPU_DFLASH_QUAROT=on/off to override explicitly."
+            "Could not verify whether draft checkpoint %s is unrotated or "
+            "aligned with the target's global_rotation basis (missing or "
+            "incomplete rotation metadata); skipping DFlash QuaRot "
+            "auto-adaptation. Set SGLANG_NPU_DFLASH_QUAROT=on/off to override "
+            "explicitly.",
+            getattr(draft_model_config, "model_path", None),
         )
         return None
 
