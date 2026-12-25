@@ -442,7 +442,10 @@ from sglang.srt.mem_cache.tree_cache_builder import (
     resolve_decode_retraction_backend,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
+from sglang.srt.mem_cache.window_retirement import (
+    protect_prefill_windows,
+    retire_window_before_chunk,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
@@ -5890,6 +5893,11 @@ class Scheduler(
             ):
                 return None, running_batch
             prefill_delayer_single_pass = None
+
+        # The adder sizes the next chunk from the window's free rows, so the rows
+        # the request no longer reads go back first. dLLM prices its own blocks.
+        if self.chunked_req is not None and self.dllm_config is None:
+            retire_window_before_chunk(self.chunked_req, self.tree_cache)
 
         adder = self._create_prefill_adder(
             running_batch=running_batch,
