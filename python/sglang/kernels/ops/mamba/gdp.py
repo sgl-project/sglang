@@ -211,6 +211,7 @@ def _seed_gdp_verify(
     SIZE: tl.constexpr,
     STEPS: tl.constexpr,
     BLOCK: tl.constexpr,
+    WRITE_INDICES: tl.constexpr,
 ):
     row = tl.program_id(0)
     tile = tl.program_id(1)
@@ -221,17 +222,21 @@ def _seed_gdp_verify(
         State + tl.maximum(slot, 0) * stride_state + offsets, offsets < SIZE, 0
     )
     tl.store(Scratch + base * stride_scratch + offsets, values, offsets < SIZE)
-    if tile == 0:
+    if WRITE_INDICES and tile == 0:
         tl.store(Initial + row, tl.where(slot >= 0, base, -1))
         for step in tl.static_range(STEPS):
             tl.store(Dest + row * STEPS + step, base + step)
 
 
-def seed_gdp_verify(states, scratch, slots, rows, steps):
-    """Copy live states directly to step zero and build Cake's per-token indices."""
+def seed_gdp_verify(
+    states, scratch, slots, rows, steps, initial=None, dest=None
+):
+    """Copy live states directly to step zero and optionally build Cake's per-token indices."""
     batch = slots.numel()
-    initial = slots.new_empty(batch, dtype=torch.int32)
-    dest = slots.new_empty((batch, steps), dtype=torch.int32)
+    write_indices = initial is None or dest is None
+    if write_indices:
+        initial = slots.new_empty(batch, dtype=torch.int32)
+        dest = slots.new_empty((batch, steps), dtype=torch.int32)
     size = states[0].numel()
     block = 1024
     _seed_gdp_verify[(batch, triton.cdiv(size, block))](
@@ -246,5 +251,6 @@ def seed_gdp_verify(states, scratch, slots, rows, steps):
         size,
         steps,
         block,
+        write_indices,
     )
     return initial, dest
