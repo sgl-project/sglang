@@ -2168,8 +2168,7 @@ class Envs:
     SGLANG_MM_RS_MAX_REQUEST_MB = EnvInt(None)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
     # Max ViT CUDA graphs (one per attention layout) to capture; later layouts run
-    # without a graph. 32 covers a sweep of three image sizes with up to 8 images
-    # per ViT call (18 layouts per rank) with headroom.
+    # without a graph, so mixed image sizes cannot grow memory without bound.
     SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(32)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
     # Name every media identity of a request in its KV namespace, even those its
