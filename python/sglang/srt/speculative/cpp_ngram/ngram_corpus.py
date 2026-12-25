@@ -94,6 +94,10 @@ class NgramCorpus:
         self._req_id_to_state_id.clear()
         self._next_state_id = 0
 
+    def set_draft_token_num(self, draft_token_num: int) -> None:
+        self._obj.set_draft_token_num(draft_token_num)
+        self.draft_token_num = draft_token_num
+
     def batch_get(
         self,
         req_ids: List[str],

@@ -1983,13 +1983,20 @@ def _handle_ngram(server_args: ServerArgs) -> None:
                 "--speculative-ngram-external-corpus-max-tokens must be positive when "
                 "--speculative-ngram-external-corpus-path is set."
             )
-        if (
-            cfg.speculative_ngram_external_sam_budget
-            > cfg.speculative_num_draft_tokens - 1
-        ):
+        max_draft_tokens = cfg.speculative_num_draft_tokens
+        if cfg.speculative_adaptive:
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            max_draft_tokens = (
+                SpeculativeAlgorithm.NGRAM.resolve_max_speculative_num_draft_tokens(
+                    server_args
+                )
+                or max_draft_tokens
+            )
+        if cfg.speculative_ngram_external_sam_budget > max_draft_tokens - 1:
             raise ValueError(
                 "speculative_ngram_external_sam_budget must be less than or equal to "
-                f"speculative_num_draft_tokens - 1 ({cfg.speculative_num_draft_tokens - 1})."
+                f"speculative_num_draft_tokens - 1 ({max_draft_tokens - 1})."
             )
     logger.warning(
         "The mixed chunked prefill are disabled because of "
@@ -2069,12 +2076,44 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
         cfg_path=cfg.speculative_adaptive_config,
     )
 
-    if cfg.speculative_eagle_topk is None:
+    is_ngram = cfg.speculative_algorithm == "NGRAM"
+
+    if not is_ngram and cfg.speculative_eagle_topk is None:
         declare_resolution(
             server_args,
             "_init_adaptive_speculative_params",
             speculative_eagle_topk=1,
         )
+
+    if is_ngram and cfg.speculative_num_draft_tokens is not None:
+        if cfg.speculative_num_draft_tokens < 1:
+            raise ValueError(
+                "--speculative-num-draft-tokens must be >= 1 for adaptive NGRAM, "
+                f"got {cfg.speculative_num_draft_tokens}."
+            )
+        if cfg.speculative_num_steps is None:
+            inferred_steps = cfg.speculative_num_draft_tokens - 1
+            if inferred_steps not in candidate_steps:
+                valid_draft_tokens = [s + 1 for s in candidate_steps]
+                raise ValueError(
+                    f"--speculative-num-draft-tokens={cfg.speculative_num_draft_tokens} "
+                    f"(speculative_num_steps={inferred_steps}) is not in the adaptive "
+                    f"config candidate_steps {candidate_steps} "
+                    f"(valid --speculative-num-draft-tokens: {valid_draft_tokens}). "
+                    "Pass one of those values or update --speculative-adaptive-config."
+                )
+            declare_resolution(
+                server_args,
+                "_init_adaptive_speculative_params",
+                speculative_num_steps=inferred_steps,
+            )
+        elif cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1:
+            raise ValueError(
+                "Adaptive NGRAM requires --speculative-num-draft-tokens == "
+                "speculative_num_steps + 1, got "
+                f"speculative_num_draft_tokens={cfg.speculative_num_draft_tokens} and "
+                f"speculative_num_steps={cfg.speculative_num_steps}."
+            )
 
     if cfg.speculative_num_steps is None:
         declare_resolution(

@@ -359,8 +359,8 @@ class SpeculativeAlgorithm(Enum):
         candidate_steps = resolve_candidate_steps_from_config(
             cfg_path=cfg.speculative_adaptive_config,
         )
-        # Adaptive spec requires topk=1 today, so each runtime state needs
-        # steps + 1 draft-token slots. Revisit this if topk>1 is supported.
+        # Adaptive spec uses steps + 1 verify tokens per tier (topk=1 chains
+        # for EAGLE/EAGLE3, and 1 root + steps draft tokens for NGRAM).
         return max(candidate_steps) + 1
 
     def get_num_tokens_per_req_for_target_verify(

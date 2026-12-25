@@ -51,6 +51,14 @@ struct NgramCorpusObj : public tvm::ffi::Object {
     ngram_->asyncInsert(std::move(tokens));
   }
 
+  void update_draft_token_num(int64_t draft_token_num) {
+    if (draft_token_num <= 0) {
+      throw std::runtime_error(
+          "draft_token_num must be greater than 0, current value: " + std::to_string(draft_token_num));
+    }
+    ngram_->setDraftTokenNum(static_cast<size_t>(draft_token_num));
+  }
+
   void batch_match_stateful(
       const tvm::ffi::TensorView state_ids_tv,
       const tvm::ffi::TensorView tokens_flat,
@@ -155,6 +163,7 @@ void register_ngram_corpus() {
   refl::ObjectDef<NgramCorpusObj>()
       .def(refl::init<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(), "__init__")
       .def("async_insert", &NgramCorpusObj::async_insert)
+      .def("update_draft_token_num", &NgramCorpusObj::update_draft_token_num)
       .def("batch_match_stateful", &NgramCorpusObj::batch_match_stateful)
       .def("erase_match_state", &NgramCorpusObj::erase_match_state)
       .def("start_external_corpus_load", &NgramCorpusObj::start_external_corpus_load)

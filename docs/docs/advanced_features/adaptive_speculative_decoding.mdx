@@ -9,9 +9,9 @@ It is designed for workloads whose accept length changes over time, where one st
 
 ## Current support
 
-- Only `--speculative-algorithm EAGLE` or `EAGLE3`
-- Only `--speculative-eagle-topk 1`
-- If either condition is not met, SGLang falls back to static speculative settings
+- `--speculative-algorithm EAGLE`, `EAGLE3`, or `NGRAM`
+- For `EAGLE`/`EAGLE3`, only `--speculative-eagle-topk 1` is supported (`NGRAM` supports arbitrary `--speculative-ngram-max-bfs-breadth`, where each tier `steps` proposes `steps` draft tokens + 1 root = `steps + 1` verify tokens)
+- If a required condition is not met, SGLang falls back to static speculative settings
 
 ## Why adaptive steps help
 
@@ -117,6 +117,16 @@ sglang serve \
     --speculative-draft-model-path lmsys/sglang-EAGLE-llama2-chat-7B \
     --speculative-eagle-topk 1 \
     --speculative-num-steps 3 \
+    --speculative-num-draft-tokens 4 \
+    --speculative-adaptive
+```
+
+For `NGRAM` speculative decoding (no draft model required):
+
+```bash
+python3 -m sglang.launch_server \
+    --model Qwen/Qwen2.5-Coder-7B-Instruct \
+    --speculative-algorithm NGRAM \
     --speculative-num-draft-tokens 4 \
     --speculative-adaptive
 ```

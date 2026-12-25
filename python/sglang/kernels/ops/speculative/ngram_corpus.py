@@ -70,6 +70,18 @@ def get_ngram_corpus_cls():
             )
             self._draft_token_num = draft_token_num
 
+        def set_draft_token_num(self, draft_token_num: int) -> None:
+            if (
+                isinstance(draft_token_num, bool)
+                or not isinstance(draft_token_num, int)
+                or draft_token_num <= 0
+            ):
+                raise ValueError(
+                    f"draft_token_num must be a positive int, got {draft_token_num!r}."
+                )
+            self.update_draft_token_num(draft_token_num)  # type: ignore
+            self._draft_token_num = draft_token_num
+
         def insert(self, batch_tokens: List[List[int]]) -> None:
             tokens_flat, offsets = _to_csr(batch_tokens)
             self.async_insert(tokens_flat, offsets)  # type: ignore

@@ -334,6 +334,11 @@ def check_lora_speculative_compatibility(server_args: Any):
     """
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm in ["NGRAM", None]:
+        if cfg.speculative_algorithm == "NGRAM" and cfg.speculative_adaptive:
+            raise ValueError(
+                "LoRA + NGRAM does not support --speculative-adaptive: "
+                "runtime-state swap does not rebuild LoRA cuda-graph metadata."
+            )
         return
 
     # These algorithms present a uniform per-request token width during

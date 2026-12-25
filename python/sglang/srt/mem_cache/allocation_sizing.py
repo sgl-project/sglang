@@ -59,7 +59,12 @@ def get_decode_ahead() -> int:
             raise RuntimeError("UNO requires speculative_num_draft_tokens")
         # UNO retains an additional clean-root position beside Q/F draft slots.
         write_len = spec_tokens + 1
-    elif page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
+    elif not spec_algo.has_draft_kv():
+        # Algorithms without draft KV (e.g. NGRAM) only write the target verify
+        # window (at most max_speculative_num_draft_tokens) per decode step,
+        # never spec_steps * spec_topk draft KV chains.
+        write_len = spec_tokens or 1
+    elif page_size == 1 or spec_topk == 1:
         # A decode step writes max(topk * num_steps, num_draft_tokens).
         write_len = max(spec_steps * spec_topk, spec_tokens)
     else:

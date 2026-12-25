@@ -55,10 +55,10 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "NGRAM"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/NGRAM are supported)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -69,17 +69,24 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             f"{platform_worker_cls.__name__} (only the built-in worker "
             "implements adaptive)"
         )
-    if cfg.speculative_eagle_topk is not None and cfg.speculative_eagle_topk != 1:
+    if (
+        cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
+        and cfg.speculative_eagle_topk is not None
+        and cfg.speculative_eagle_topk != 1
+    ):
         return (
             f"speculative_eagle_topk={cfg.speculative_eagle_topk} "
-            "(only topk=1 is supported)"
+            "(only topk=1 is supported for EAGLE/EAGLE3)"
         )
     if attn_dp_enabled_of(resolved_view(server_args)):
         return (
             "attention DP is not supported "
             "(adaptive tier decisions are not synchronized across DP ranks)"
         )
-    if resolved_view(server_args).enable_multi_layer_eagle:
+    if (
+        cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
+        and resolved_view(server_args).enable_multi_layer_eagle
+    ):
         return (
             "enable_multi_layer_eagle=True is not supported "
             "(MultiLayerEagleWorkerV2 does not implement adaptive)"
