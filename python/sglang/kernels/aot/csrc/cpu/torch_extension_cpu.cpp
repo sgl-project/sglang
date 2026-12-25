@@ -1142,7 +1142,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor? page_table=None, float? softmax_scale=None, bool causal=False, Tensor? qv=None, "
       "Tensor? q_descale=None, Tensor? k_descale=None, Tensor? v_descale=None, int[]? window_size=None, "
       "int attention_chunk=0, float softcap=0.0, int num_splits=1, bool? pack_gqa=None, bool only_qv=False, "
-      "int sm_margin=0, bool return_softmax_lse=False, Tensor? sinks=None, Tensor(a!)? out=None) -> Tensor");
+      "int sm_margin=0, bool return_softmax_lse=False, Tensor? sinks=None, Tensor(a!)? out=None) -> Tensor(a!)");
   m.impl("flash_attn_varlen_func", torch::kCPU, &flash_attn_varlen_func);
 
   // linear attn
