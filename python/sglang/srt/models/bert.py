@@ -355,12 +355,14 @@ class BertModel(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("encoder", prefix),
         )
-        pooling_type = PoolingType.CLS if get_model().is_embedding else PoolingType.LAST
         self.pooler = (
             BertPooler(config)
             if self.use_bert_pooler
-            else Pooler(pooling_type=pooling_type, normalize=True)
+            else Pooler(pooling_type=self._pooling_type(), normalize=True)
         )
+
+    def _pooling_type(self) -> PoolingType:
+        return PoolingType.CLS if get_model().is_embedding else PoolingType.LAST
 
     @torch.no_grad()
     def forward(
@@ -421,7 +423,13 @@ class BertModel(nn.Module):
 
 
 class Contriever(BertModel):
-    pass
+    def _pooling_type(self) -> PoolingType:
+        pooling = getattr(self.config, "pooling", "average")
+        if pooling == "average":
+            return PoolingType.MEAN
+        if pooling == "cls":
+            return PoolingType.CLS
+        raise ValueError(f"Unsupported Contriever pooling: {pooling!r}")
 
 
 class BertForSequenceClassification(nn.Module):
