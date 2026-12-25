@@ -3212,7 +3212,14 @@ def encode_customized_info(info):
 def decode_customized_info(info):
     if info is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
         return info
-    return {key: decode_object_values(rows) for key, rows in info.items()}
+    decoded = info
+    for key, rows in info.items():
+        values = decode_object_values(rows)
+        if values is not rows:
+            if decoded is info:
+                decoded = info.copy()
+            decoded[key] = values
+    return decoded
 
 
 def encode_object_fields(

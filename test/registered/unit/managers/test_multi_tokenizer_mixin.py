@@ -463,6 +463,26 @@ class TestMultiTokenizerMixin(CustomTestCase):
             ],
         )
 
+    def test_router_reuses_batch_with_plain_custom_columns(self):
+        output = _make_batch_token_id_output()
+        output.customized_info = {"uocr_doc_forced_tokens": [[11], [22]]}
+        with (
+            patch.object(io_struct, "_USE_PICKLE_IPC", False),
+            patch.object(
+                multi_tokenizer_mixin,
+                "_group_batch_by_key",
+                wraps=multi_tokenizer_mixin._group_batch_by_key,
+            ) as group,
+        ):
+            parts = list(
+                multi_tokenizer_mixin._split_batch_by_key(output, ["left", "right"])
+            )
+        self.assertIs(group.call_args.args[0], output)
+        self.assertEqual(
+            [part.customized_info["uocr_doc_forced_tokens"] for _, part in parts],
+            [[[11]], [[22]]],
+        )
+
     def test_router_decodes_custom_columns_once_before_fanout(self):
         # Interleave a group and a singleton. A short column forces the
         # whole batch back to per-request sends without rescanning either column.

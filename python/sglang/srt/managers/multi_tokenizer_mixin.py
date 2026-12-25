@@ -351,9 +351,9 @@ def _split_batch_by_key(
         isinstance(output, (BatchTokenIDOutput, BatchStrOutput))
         and output.customized_info
     ):
-        output = msgspec.structs.replace(
-            output, customized_info=decode_customized_info(output.customized_info)
-        )
+        decoded = decode_customized_info(output.customized_info)
+        if decoded is not output.customized_info:
+            output = msgspec.structs.replace(output, customized_info=decoded)
 
     if batch:
         grouped = _group_batch_by_key(output, keys)
