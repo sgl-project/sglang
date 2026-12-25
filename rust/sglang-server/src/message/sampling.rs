@@ -463,7 +463,7 @@ impl SamplingParams {
     }
 
     /// Python `verify(vocab_size)` — the same ranges, messages and mutual
-    /// exclusions, plus the rust-server `n == 1` restriction.
+    /// exclusions, plus the rust-server `n == 1` invariant (see below).
     fn verify(&self, vocab_size: u64) -> Result<(), Error> {
         if let Some(beam_width) = self.beam_width
             && beam_width < 1
@@ -616,13 +616,13 @@ impl SamplingParams {
                 "Only one of json_schema, regex, ebnf, or structural_tag can be set".into(),
             ));
         }
-        // Not a Python restriction: the rust from_scheduler maps one rid to one response,
-        // so parallel sampling would drop all but the first sample. This is the
-        // only place it is rejected — `n` lives in `sampling_params`, where
-        // Python reads it, and the `/generate` body has no `n` of its own.
+        // Not a client restriction: the rust from_scheduler maps one rid to one
+        // response, so a request still asking for `n > 1` here would lose all but
+        // its first sample. `into_requests` and the OpenAI routes fan `n` out into
+        // requests of one sample each before this.
         if self.n != 1 {
             return Err(bad(format!(
-                "n must be 1 (parallel sampling is not supported), got {}",
+                "n must be 1 once a request is fanned out, got {}",
                 self.n
             )));
         }

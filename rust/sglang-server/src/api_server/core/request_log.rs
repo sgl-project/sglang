@@ -381,7 +381,9 @@ impl RequestLog {
         });
         let mut items = Vec::with_capacity(requests.len());
         let mut dumps = Vec::with_capacity(requests.len());
-        for (i, request) in requests.iter().enumerate() {
+        for request in requests {
+            // `None` when the body is one prompt, of which `n > 1` makes a batch.
+            let i = request.batch_item;
             let mut item = Map::new();
             if let Some(logger) = &self.logger {
                 if batch {
@@ -390,9 +392,17 @@ impl RequestLog {
                     // counts up per item, as the normalized requests carry it,
                     // and each item's images become a list with their modality.
                     item.insert("bootstrap_room".into(), request.bootstrap_room.into());
-                    if let Some((images, modality)) = fields
-                        .get("image_data")
-                        .and_then(|images| batch_images(images, i))
+                    if let Some((images, modality)) =
+                        fields
+                            .get("image_data")
+                            .and_then(|images| match (i, images) {
+                                (Some(i), images) => batch_images(images, i),
+                                // One prompt's images are a list of its own.
+                                (None, Value::Array(_)) => {
+                                    batch_images(&Value::Array(vec![images.clone()]), 0)
+                                }
+                                (None, image) => batch_images(image, 0),
+                            })
                     {
                         item.insert("image_data".into(), images);
                         item.insert("modalities".into(), modality);
@@ -408,7 +418,7 @@ impl RequestLog {
                 shared: shared.clone(),
                 multimodal,
             });
-            dumps.push(dump.clone().map(|body| (body, batch.then_some(i))));
+            dumps.push(dump.clone().map(|body| (body, i)));
         }
         let obj = (batch && logging).then(|| {
             // Python's batch object holds these as per-item lists.
@@ -429,7 +439,7 @@ impl RequestLog {
                 // Python's normalization gives every item its media (one
                 // image for all of them included), so the batch's summary is
                 // the items' put together.
-                multimodal: MediaSummary::sum(items.iter().map(|item| &item.multimodal)),
+                multimodal: MediaSummary::of_batch(requests, &items),
             }
         });
         (obj, items, dumps, headers)
@@ -515,7 +525,7 @@ impl RequestLog {
                 "rid".into(),
                 Value::Array(items.iter().map(|item| item.own["rid"].clone()).collect()),
             );
-            obj.multimodal = MediaSummary::sum(items.iter().map(|item| &item.multimodal));
+            obj.multimodal = MediaSummary::of_batch(requests, &items);
             obj
         });
         (obj, items, dumps, headers)
@@ -631,6 +641,20 @@ impl Default for MediaSummary {
 }
 
 impl MediaSummary {
+    /// The `items`' summaries put together, each prompt's once: Python counts
+    /// what the client sent, not a copy per sample of `n > 1`.
+    fn of_batch(requests: &[GenerateRequest], items: &[PyObj]) -> Self {
+        // Samples of one prompt are adjacent; a body of one prompt indexes none.
+        let last = requests.last().and_then(|request| request.batch_item);
+        let samples = requests.len() / last.map_or(1, |last| last + 1);
+        Self::sum(
+            items
+                .iter()
+                .step_by(samples.max(1))
+                .map(|item| &item.multimodal),
+        )
+    }
+
     fn of(fields: &Map<String, Value>) -> Self {
         let mut summary = Self::default();
         for (slot, name) in summary.slots.iter_mut().zip(MEDIA_FIELDS) {
@@ -1100,18 +1124,19 @@ impl RequestLogger {
     }
 
     /// Item `i`'s own fields of a batch body, as Python's `obj[i]` takes
-    /// them: its entry of each per-item field.
-    fn batch_item(&self, fields: &Map<String, Value>, i: usize) -> Map<String, Value> {
+    /// them: its entry of each per-item field. `None` is a body of one prompt,
+    /// every value of which is the item's whole.
+    fn batch_item(&self, fields: &Map<String, Value>, i: Option<usize>) -> Map<String, Value> {
         fields
             .iter()
             .filter_map(|(name, value)| {
                 if !self.batch_item_fields.contains(name) {
                     return None;
                 }
-                let value = match value {
-                    Value::Array(values) => values.get(i)?.clone(),
+                let value = match (value, i) {
+                    (Value::Array(values), Some(i)) => values.get(i)?.clone(),
                     // One value for every item.
-                    value => value.clone(),
+                    (value, _) => value.clone(),
                 };
                 Some((name.clone(), value))
             })

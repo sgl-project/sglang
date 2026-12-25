@@ -16,7 +16,7 @@ use super::response::ResponseSink;
 use super::sampling::SamplingParams;
 use super::types::{OneOrMany, OneOrManyItem, TokenIds};
 use super::wire;
-use crate::message::config::ServerArgs;
+use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::ids::Rid;
 use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
@@ -57,8 +57,9 @@ const MAX_BROADCAST_CLONE_BYTES: usize = 64 << 20;
 const JSON_TO_HEAP_FACTOR: usize = 8;
 
 /// Validate, normalize and fan the `/generate` wire request into one
-/// [`GenerateRequest`] per prompt + `is_batch` (list form -- a 1-element list
-/// is still a batch -> JSON array response). The Rust counterpart of Python
+/// [`GenerateRequest`] per sample of each prompt (`sampling_params.n`, samples of
+/// one prompt adjacent) + `is_batch` (list form -- a 1-element list is still a
+/// batch -- or `n > 1` -> JSON array response). The Rust counterpart of Python
 /// `GenerateReqInput.normalize_batch_and_arguments`; an invalid/inconsistent
 /// batch is [`Error::Validation`], which the HTTP adapter surfaces as 400.
 ///
@@ -69,6 +70,7 @@ const JSON_TO_HEAP_FACTOR: usize = 8;
 pub struct GenerationPolicy {
     lora_ids: BTreeMap<String, String>,
     enable_strict_thinking: bool,
+    disaggregation_mode: DisaggregationMode,
 }
 
 impl From<&ServerArgs> for GenerationPolicy {
@@ -76,8 +78,55 @@ impl From<&ServerArgs> for GenerationPolicy {
         Self {
             lora_ids: args.lora_ids.clone(),
             enable_strict_thinking: args.enable_strict_thinking,
+            disaggregation_mode: args.disaggregation_mode,
         }
     }
+}
+
+impl GenerationPolicy {
+    /// Python `_shares_kv_handshake_room`: the samples of a prompt carry its one
+    /// `bootstrap_room`, so under PD disaggregation they would race for one KV
+    /// handshake. Only a prefill sent no bootstrap host opens none.
+    fn samples_share_kv_room(&self, bootstrap_hosts: &[Option<String>]) -> bool {
+        match self.disaggregation_mode {
+            DisaggregationMode::Null => false,
+            DisaggregationMode::Prefill => bootstrap_hosts.iter().any(Option::is_some),
+            DisaggregationMode::Decode => true,
+        }
+    }
+}
+
+/// Python `_handle_parallel_sampling`: how many samples each prompt asks for,
+/// which must agree across a batch. A beam search is never fanned out: there `n`
+/// is the number of returned beams.
+fn parallel_sample_num(params: &[SamplingParams]) -> Result<usize, Error> {
+    let limit = *MAX_BATCH_REQS_PER_HTTP_REQ;
+    let validate = |params: &SamplingParams| {
+        usize::try_from(params.n)
+            .ok()
+            .filter(|&n| n >= 1 && !batch_size_exceeds_limit(n, limit))
+            .ok_or_else(|| {
+                let bound = if limit >= 0 {
+                    format!("in [1, {limit}]")
+                } else {
+                    ">= 1".into()
+                };
+                Error::Validation(format!("n must be an integer {bound}, got {}.", params.n))
+            })
+    };
+    let samples = validate(&params[0])?;
+    for params in &params[1..] {
+        if validate(params)? != samples {
+            return Err(Error::Validation(
+                "The parallel_sample_num should be the same for all samples in sample params."
+                    .into(),
+            ));
+        }
+    }
+    if params[0].beam_width.is_some_and(|width| width > 1) {
+        return Ok(1);
+    }
+    Ok(samples)
 }
 
 /// Whether Python reads `value` (one value, or one per prompt) as set: `set`
@@ -286,7 +335,7 @@ pub fn into_requests(
     type Columns = (Vec<Option<String>>, Vec<Option<TokenIds>>, bool);
     // Exactly one of text / input_ids (Python `_validate_inputs`), and no
     // empty id list (Python `_determine_batch_size`).
-    let (texts, id_lists, is_batch): Columns = match (text, input_ids) {
+    let (texts, id_lists, is_list): Columns = match (text, input_ids) {
         (Some(_), Some(_)) => {
             return Err(Error::Validation(
                 "provide either `text` or `input_ids`, not both".into(),
@@ -332,7 +381,7 @@ pub fn into_requests(
     // Python acts on these, so dropping one would silently change the answer:
     // a value Python reads as set is a 400, and one it reads as unset passes:
     // `null`, `false`, an empty processor name, or a batch's list of those.
-    let batch = is_batch.then_some(n);
+    let batch = is_list.then_some(n);
     let unsupported = [
         (
             "custom_logit_processor",
@@ -356,7 +405,7 @@ pub fn into_requests(
     }
 
     // A list is per-item; a single object broadcasts to every item.
-    let sps: Vec<SamplingParams> = match sampling_params {
+    let mut sps: Vec<SamplingParams> = match sampling_params {
         None => vec![SamplingParams::default(); n],
         Some(wire::SamplingInput::Many(v)) => {
             if v.len() != n {
@@ -392,10 +441,52 @@ pub fn into_requests(
             vec![*sp; n]
         }
     };
+    let samples = parallel_sample_num(&sps)?;
+    // The fan-out below is what `n` asks for: each request yields one sequence.
+    for params in &mut sps {
+        params.n = 1;
+    }
+    let total = n.saturating_mul(samples);
+    if samples > 1 {
+        if batch_size_exceeds_limit(total, *MAX_BATCH_REQS_PER_HTTP_REQ) {
+            return Err(Error::Validation(format!(
+                "batch size {n} times n={samples} exceeds the maximum of {}",
+                *MAX_BATCH_REQS_PER_HTTP_REQ
+            )));
+        }
+        // Python `normalize_param`: these have no per-prompt form with `n > 1`.
+        let lists = [
+            (
+                "return_logprob",
+                matches!(return_logprob, Some(OneOrMany::Many(_))),
+            ),
+            (
+                "logprob_start_len",
+                matches!(logprob_start_len, Some(OneOrMany::Many(_))),
+            ),
+            (
+                "top_logprobs_num",
+                matches!(top_logprobs_num, Some(OneOrMany::Many(_))),
+            ),
+            (
+                "token_ids_logprob",
+                matches!(token_ids_logprob, Some(OneOrMany::Many(_))),
+            ),
+        ];
+        if let Some((field, _)) = lists.iter().find(|(_, list)| *list) {
+            return Err(Error::Validation(format!(
+                "Cannot use list {field} with parallel_sample_num > 1"
+            )));
+        }
+    }
+    // Several samples of one prompt answer as a batch, as in Python.
+    let is_batch = is_list || samples > 1;
 
     // rid: absent → mint one uuid per item here, so every request carries its
     // final rid from this point on; a single string fans out as `{rid}_{i}`
-    // for a batch (Python `_normalize_batch`); a list is per-item.
+    // for a batch (Python `_normalize_batch`), `i` counting every sample; a list
+    // is per prompt, whose samples are `{rid}_{sample}`. (Python names samples
+    // with fresh uuids, which a client could neither predict nor abort.)
     //
     // Every CLIENT-supplied rid goes through `Rid::from_client`, which appends a
     // uniquifier so two concurrent requests sharing an rid cannot collide on the
@@ -424,17 +515,19 @@ pub fn into_requests(
         }
     };
     let rids: Vec<Rid> = match rid {
-        None => (0..n).map(|_| Rid::default()).collect(),
+        None => (0..total).map(|_| Rid::default()).collect(),
         Some(OneOrMany::One(r)) if !is_batch => {
             reject_reserved_rid(&r)?;
             vec![client_rid(&r)]
         }
         Some(OneOrMany::One(r)) => {
             reject_reserved_rid(&r)?;
-            check_broadcast_budget(r.len(), n, "rid")?;
+            check_broadcast_budget(r.len(), total, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
-            (0..n).map(|i| client_rid(&format!("{r}_{i}"))).collect()
+            (0..total)
+                .map(|i| client_rid(&format!("{r}_{i}")))
+                .collect()
         }
         Some(OneOrMany::Many(v)) => {
             if !is_batch || v.len() != n {
@@ -461,7 +554,17 @@ pub fn into_requests(
             for r in &v {
                 reject_reserved_rid(r)?;
             }
-            v.iter().map(|r| client_rid(r)).collect()
+            if samples == 1 {
+                v.iter().map(|r| client_rid(r)).collect()
+            } else {
+                check_broadcast_budget(v.iter().map(String::len).sum(), samples, "rid")?;
+                // Distinct rids stay distinct: the sample is what follows the
+                // last `_`.
+                v.iter()
+                    .flat_map(|r| (0..samples).map(move |sample| format!("{r}_{sample}")))
+                    .map(|r| client_rid(&r))
+                    .collect()
+            }
         }
     };
 
@@ -483,6 +586,13 @@ pub fn into_requests(
         bootstrap_ports,
         bootstrap_rooms,
     } = normalize_bootstrap_columns(bootstrap_host, bootstrap_port, bootstrap_room, n)?;
+    if samples > 1 && policy.samples_share_kv_room(&bootstrap_hosts) {
+        return Err(Error::Validation(
+            "Parallel sampling (n > 1) is not supported under PD disaggregation; send n \
+             separate requests instead."
+                .into(),
+        ));
+    }
     let bootstrap_pair_keys = flatten_column(fan_out(bootstrap_pair_key, n, "bootstrap_pair_key")?);
     let decode_tp_sizes = flatten_column(fan_out(decode_tp_size, n, "decode_tp_size")?);
     // Python `_normalize_extra_key` / `_normalize_cache_salt`: one key
@@ -510,7 +620,7 @@ pub fn into_requests(
     let mm_hashes: Vec<String> = match mm_hashes {
         None => Vec::new(),
         Some(OneOrMany::One(hashes)) if hashes.is_empty() => Vec::new(),
-        Some(_) if is_batch => {
+        Some(_) if is_list => {
             return Err(Error::Validation(
                 "mm_hashes is not supported for batch requests; send one request per prompt".into(),
             ));
@@ -523,9 +633,9 @@ pub fn into_requests(
         }
     };
     // Multimodal columns; see `multimodal::fan_out` for the Python parity rules.
-    let images = multimodal::fan_out(image_data, n, is_batch, "image_data")?;
-    let videos = multimodal::fan_out(video_data, n, is_batch, "video_data")?;
-    let audios = multimodal::fan_out(audio_data, n, is_batch, "audio_data")?;
+    let images = multimodal::fan_out(image_data, n, is_list, "image_data")?;
+    let videos = multimodal::fan_out(video_data, n, is_list, "video_data")?;
+    let audios = multimodal::fan_out(audio_data, n, is_list, "audio_data")?;
 
     // Every column above is exactly `n` long, so zip them by value: each
     // request takes ownership of its cell, with no indexing or bounds checks.
@@ -537,8 +647,24 @@ pub fn into_requests(
         .map(|name| resolve_lora_id(name, policy))
         .collect::<Result<Vec<_>, _>>()?;
     let kv_hints = kv_hints_column(kv_hints, n)?;
+    let mut rids = rids.into_iter();
+    // Each prompt's request takes its first sample's rid; the rest are handed
+    // out when the samples are copied from it.
+    let mut sample_rids = Vec::with_capacity(total - n);
+    let first_rids: Vec<Rid> = if samples == 1 {
+        rids.collect()
+    } else {
+        (0..n)
+            .map(|_| {
+                let first = rids.next().expect("one rid per sample");
+                sample_rids.extend(rids.by_ref().take(samples - 1));
+                first
+            })
+            .collect()
+    };
     let mut requests: Vec<GenerateRequest> = izip!(
-        rids,
+        0..n,
+        first_rids,
         texts,
         id_lists,
         sps,
@@ -562,6 +688,7 @@ pub fn into_requests(
     )
     .map(
         |(
+            item,
             rid,
             text,
             input_ids,
@@ -596,6 +723,7 @@ pub fn into_requests(
             }
             GenerateRequest {
                 rid,
+                batch_item: is_list.then_some(item),
                 text,
                 chat_prompt: None,
                 input_ids,
@@ -664,7 +792,38 @@ pub fn into_requests(
     if let Some(mm) = requests.first_mut().and_then(|req| req.mm.as_deref_mut()) {
         mm.mm_hashes = mm_hashes;
     }
+    if samples > 1 {
+        requests = expand_samples(requests, samples, sample_rids)?;
+    }
     Ok((requests, is_batch))
+}
+
+/// `samples` requests for each prompt's one, adjacent and in order: Python's
+/// parallel sampling. `rids` names every sample but each prompt's first.
+fn expand_samples(
+    prompts: Vec<GenerateRequest>,
+    samples: usize,
+    rids: Vec<Rid>,
+) -> Result<Vec<GenerateRequest>, Error> {
+    // Checked before the first copy: `n` multiplies whatever the client sent.
+    let per_sample = prompts
+        .iter()
+        .map(GenerateRequest::clone_bytes)
+        .fold(0, usize::saturating_add);
+    check_broadcast_budget(per_sample, samples, "prompt")?;
+    let mut rids = rids.into_iter();
+    let mut requests = Vec::with_capacity(prompts.len() * samples);
+    for prompt in prompts {
+        let copies: Vec<_> = rids
+            .by_ref()
+            .take(samples - 1)
+            .enumerate()
+            .map(|(i, rid)| prompt.sample(i + 1, rid))
+            .collect();
+        requests.push(prompt);
+        requests.extend(copies);
+    }
+    Ok(requests)
 }
 
 /// Box the per-item mm values, `None` when the item has none — the common
@@ -826,6 +985,12 @@ pub struct GenerateRequest {
     /// what the rejection protected against was one request evicting the other's
     /// detok sink, which is now unrepresentable.
     pub rid: Rid,
+    /// Which item of a list-form `/generate` body this request samples. With
+    /// `n > 1` several requests share one, so a per-item field of the body is
+    /// looked up by this, never by the request's own position. `None` for a body
+    /// of one prompt, whose fields are all this request's, and for a request no
+    /// body was fanned out to.
+    pub batch_item: Option<usize>,
     pub text: Option<String>,
     /// A rendered chat prompt the Tokenizer stage encodes in place of `text`.
     pub chat_prompt: Option<Box<RenderedChat>>,
@@ -1335,6 +1500,96 @@ pub struct ProcessorFetch {
 pub type PromptTokenIdsSlot = Arc<OnceLock<Arc<[i64]>>>;
 
 impl GenerateRequest {
+    /// Sample `index` of the prompt this request is sample 0 of, before either
+    /// is submitted: the same work under its own rid and seed. Every field is
+    /// named, so one added later is copied or made per-sample on purpose.
+    fn sample(&self, index: usize, rid: Rid) -> Self {
+        Self {
+            rid,
+            batch_item: self.batch_item,
+            text: self.text.clone(),
+            chat_prompt: self.chat_prompt.clone(),
+            input_ids: self.input_ids.clone(),
+            sampling_params: self.sampling_params.for_sample(index),
+            max_new_tokens_defaulted: self.max_new_tokens_defaulted,
+            stream: self.stream,
+            return_logprob: self.return_logprob,
+            logprob_start_len: self.logprob_start_len,
+            top_logprobs_num: self.top_logprobs_num,
+            token_ids_logprob: self.token_ids_logprob.clone(),
+            return_sampling_mask: self.return_sampling_mask,
+            return_hidden_states: self.return_hidden_states,
+            return_text_in_logprobs: self.return_text_in_logprobs,
+            flat_top_logprobs: self.flat_top_logprobs,
+            bootstrap_host: self.bootstrap_host.clone(),
+            bootstrap_port: self.bootstrap_port,
+            bootstrap_room: self.bootstrap_room,
+            bootstrap_pair_key: self.bootstrap_pair_key.clone(),
+            decode_tp_size: self.decode_tp_size,
+            routed_dp_rank: self.routed_dp_rank,
+            disagg_prefill_dp_rank: self.disagg_prefill_dp_rank,
+            extra_key: self.extra_key.clone(),
+            cache_salt: self.cache_salt.clone(),
+            lora_id: self.lora_id.clone(),
+            session_id: self.session_id.clone(),
+            session_params: self.session_params.clone(),
+            routing_key: self.routing_key.clone(),
+            priority: self.priority,
+            require_reasoning: self.require_reasoning,
+            initial_reasoning_state: self.initial_reasoning_state.clone(),
+            kv_hints: self.kv_hints.clone(),
+            mm: self.mm.as_deref().map(|mm| {
+                Box::new(MmData {
+                    image_data: mm.image_data.clone(),
+                    video_data: mm.video_data.clone(),
+                    audio_data: mm.audio_data.clone(),
+                    mm_hashes: mm.mm_hashes.clone(),
+                    ..Default::default()
+                })
+            }),
+            // Filled or stamped as each request moves on, so never shared.
+            prompt_token_ids: self
+                .prompt_token_ids
+                .as_ref()
+                .map(|_| PromptTokenIdsSlot::default()),
+            mm_buffers: Vec::new(),
+            ext: None,
+            prefill_received_ts: self.prefill_received_ts,
+            dispatch_finish_time: DispatchFinishTime::default(),
+            unpushed: None,
+        }
+    }
+
+    /// About what one more [`sample`](Self::sample) of this request allocates:
+    /// itself and the client data that can be large.
+    fn clone_bytes(&self) -> usize {
+        let json = |len: Option<usize>| len.unwrap_or(0).saturating_mul(JSON_TO_HEAP_FACTOR);
+        let media = self.mm.as_deref().map_or(0, |mm| {
+            let items = [&mm.image_data, &mm.video_data, &mm.audio_data];
+            let items = items.into_iter().flatten().map(HeapBytes::heap_bytes);
+            items.sum::<usize>() + mm.mm_hashes.iter().map(String::len).sum::<usize>()
+        });
+        size_of::<Self>()
+            + self.text.heap_bytes()
+            + self.input_ids.heap_bytes()
+            + self.token_ids_logprob.heap_bytes()
+            + self.extra_key.heap_bytes()
+            + self.cache_salt.heap_bytes()
+            + self.routing_key.heap_bytes()
+            + media
+            + json(
+                serde_json::to_vec(&self.sampling_params)
+                    .ok()
+                    .map(|v| v.len()),
+            )
+            + json(
+                self.kv_hints
+                    .as_ref()
+                    .and_then(|hints| serde_json::to_vec(hints).ok())
+                    .map(|v| v.len()),
+            )
+    }
+
     /// Leave the prompt ids for the request's frames, if it asked for them.
     /// Python captures them once tokenized, before the scheduler sees the
     /// request.
@@ -1621,6 +1876,186 @@ mod tests {
         )
     }
 
+    /// The fanned-out requests' client-facing rids.
+    fn rids(requests: &[GenerateRequest]) -> Vec<&str> {
+        requests.iter().map(|r| r.rid.client_facing()).collect()
+    }
+
+    /// `n > 1` makes one request per sample, a prompt's samples adjacent (the
+    /// order Python answers them in), each asking for one sequence under a seed
+    /// and rid of its own. One prompt then answers as a batch.
+    #[test]
+    fn parallel_samples_fan_out_per_prompt() {
+        let (mut reqs, is_batch) = requests(
+            r#"{"text":"hi","rid":"r","return_prompt_token_ids":true,
+                "sampling_params":{"n":3,"sampling_seed":42}}"#,
+        )
+        .unwrap();
+        assert!(is_batch);
+        assert_eq!(rids(&reqs), ["r_0", "r_1", "r_2"]);
+        let seeds: Vec<_> = reqs
+            .iter()
+            .map(|r| r.sampling_params.sampling_seed)
+            .collect();
+        // `SamplingParams.for_sample`'s seeds in Python.
+        let want = [42, -7046029254386353089, 4354685564936845396].map(Some);
+        assert_eq!(seeds, want);
+        assert!(reqs.iter().all(|r| r.text.as_deref() == Some("hi")));
+        assert!(reqs.iter().all(|r| r.batch_item.is_none()));
+        // Intake fills each sample's own slot, once.
+        assert!(reqs.iter().all(|r| r.prompt_token_ids.is_some()));
+        for request in &mut reqs {
+            request
+                .sampling_params
+                .normalize(false, TEST_VOCAB)
+                .unwrap();
+        }
+
+        let (reqs, is_batch) = requests(
+            r#"{"input_ids":[[1],[2]],"rid":["a","b"],
+                "sampling_params":[{"n":2,"max_new_tokens":5},{"n":2,"max_new_tokens":6}]}"#,
+        )
+        .unwrap();
+        assert!(is_batch);
+        assert_eq!(rids(&reqs), ["a_0", "a_1", "b_0", "b_1"]);
+        let seen: Vec<_> = reqs
+            .iter()
+            .map(|r| {
+                let ids = r.input_ids.clone().unwrap();
+                (r.batch_item, ids, r.sampling_params.max_new_tokens)
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some(0), vec![1], Some(5)),
+                (Some(0), vec![1], Some(5)),
+                (Some(1), vec![2], Some(6)),
+                (Some(1), vec![2], Some(6)),
+            ]
+        );
+
+        // One rid for a batch counts every sample, as Python's normalization.
+        let (reqs, _) =
+            requests(r#"{"text":["x","y"],"rid":"r","sampling_params":{"n":2}}"#).unwrap();
+        assert_eq!(rids(&reqs), ["r_0", "r_1", "r_2", "r_3"]);
+        // `n = 1` keeps the single shape and the rid as sent.
+        let (reqs, is_batch) =
+            requests(r#"{"text":"hi","rid":"r","sampling_params":{"n":1}}"#).unwrap();
+        assert!(!is_batch);
+        assert_eq!(rids(&reqs), ["r"]);
+    }
+
+    /// A single prompt's image list is all its own, whatever `n` is: every
+    /// sample gets the whole list, and the caller's hashes with it.
+    #[test]
+    fn parallel_samples_share_the_prompts_media() {
+        let (reqs, _) = requests(
+            r#"{"text":"hi","image_data":["a","b"],"mm_hashes":["x","y"],
+                "sampling_params":{"n":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(reqs.len(), 2);
+        for request in &reqs {
+            let mm = request.mm.as_deref().unwrap();
+            assert_eq!(
+                mm.image_data,
+                [MmItem::Source("a".into()), MmItem::Source("b".into())]
+            );
+            assert_eq!(mm.mm_hashes, ["x", "y"]);
+        }
+    }
+
+    /// What Python 400s, before anything is copied.
+    #[test]
+    fn parallel_sampling_rejections_match_python() {
+        for (body, want) in [
+            (
+                r#"{"text":"a","sampling_params":{"n":0}}"#,
+                "n must be an integer in [1, 4096], got 0.",
+            ),
+            (
+                r#"{"text":"a","sampling_params":{"n":-1}}"#,
+                "n must be an integer",
+            ),
+            (
+                r#"{"text":"a","sampling_params":{"n":4097}}"#,
+                "n must be an integer",
+            ),
+            (
+                r#"{"text":"a","sampling_params":{"n":9223372036854775807}}"#,
+                "n must be an integer",
+            ),
+            (
+                r#"{"text":["a","b"],"sampling_params":[{"n":2},{"n":3}]}"#,
+                "should be the same",
+            ),
+            (
+                r#"{"text":["a","b"],"sampling_params":[{"n":2},{}]}"#,
+                "should be the same",
+            ),
+            (
+                r#"{"text":["a","b"],"sampling_params":{"n":4096}}"#,
+                "exceeds the maximum",
+            ),
+            (
+                r#"{"text":["a","b"],"return_logprob":[true,false],"sampling_params":{"n":2}}"#,
+                "Cannot use list return_logprob",
+            ),
+            (
+                r#"{"text":["a","b"],"token_ids_logprob":[[1],[2]],"sampling_params":{"n":2}}"#,
+                "Cannot use list token_ids_logprob",
+            ),
+            (
+                r#"{"text":"a","rid":["r","s"],"sampling_params":{"n":2}}"#,
+                "does not match batch size 1",
+            ),
+        ] {
+            let err = requests(body).unwrap_err().to_string();
+            assert!(err.contains(want), "{body}: {err}");
+        }
+        // The copies of a large prompt are bounded, not just their number.
+        let body = format!(
+            r#"{{"text":"{}","sampling_params":{{"n":4096}}}}"#,
+            "x".repeat(1 << 20)
+        );
+        let err = requests(&body).unwrap_err().to_string();
+        assert!(err.contains("prompt"), "{err}");
+        // A beam search's `n` is no fan-out; it is refused for its beams.
+        let (mut reqs, is_batch) =
+            requests(r#"{"text":"a","sampling_params":{"n":2,"beam_width":2}}"#).unwrap();
+        assert_eq!((reqs.len(), is_batch), (1, false));
+        let err = reqs[0]
+            .sampling_params
+            .normalize(false, TEST_VOCAB)
+            .unwrap_err();
+        assert!(err.to_string().contains("beam_width"), "{err}");
+    }
+
+    /// Python `_shares_kv_handshake_room`: samples would share the prompt's room.
+    #[test]
+    fn parallel_sampling_is_refused_where_samples_share_a_kv_room() {
+        let hosted = r#"{"text":"a","bootstrap_host":"10.0.0.1","bootstrap_room":7,"sampling_params":{"n":N}}"#;
+        let bare = r#"{"text":"a","sampling_params":{"n":N}}"#;
+        use DisaggregationMode::{Decode, Null, Prefill};
+        for (mode, body, n, served) in [
+            (Prefill, hosted, "2", false),
+            (Decode, hosted, "2", false),
+            (Decode, bare, "2", false),
+            (Prefill, bare, "2", true),
+            (Null, hosted, "2", true),
+            (Prefill, hosted, "1", true),
+            (Decode, hosted, "1", true),
+        ] {
+            let policy = GenerationPolicy {
+                disaggregation_mode: mode,
+                ..Default::default()
+            };
+            let result = requests_with_policy(&body.replace('N', n), &policy);
+            assert_eq!(result.is_ok(), served, "{mode:?} {body} n={n}");
+        }
+    }
+
     #[test]
     fn stop_token_ids_only_forwarded_through_into_requests() {
         let (mut parsed, _) = requests(
@@ -1687,6 +2122,7 @@ mod tests {
         let policy = GenerationPolicy {
             lora_ids,
             enable_strict_thinking: true,
+            ..Default::default()
         };
         let (requests, _) = requests_with_policy(
             r#"{"text":"hi","lora_path":"adapter","max_thinking_tokens":23}"#,
@@ -1832,10 +2268,6 @@ mod tests {
     fn split_validates_inputs() {
         assert!(requests(r#"{"text": "a", "input_ids": [1]}"#).is_err());
         assert!(requests(r#"{"stream": true}"#).is_err());
-        // Parallel sampling is rejected where Python reads it — in the params,
-        // at normalization, not here.
-        let (mut ps, _) = requests(r#"{"text": "a", "sampling_params": {"n": 2}}"#).unwrap();
-        assert!(ps[0].sampling_params.normalize(false, TEST_VOCAB).is_err());
     }
 
     /// Remaining unported `GenerateReqInput` fields are IGNORED, not rejected.

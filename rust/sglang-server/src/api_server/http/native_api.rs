@@ -868,10 +868,11 @@ async fn generate(
     } else {
         let requests = payloads
             .iter()
-            .enumerate()
-            .map(|(item, payload)| {
-                let client_sampling_params =
-                    item_sampling_params(client_sampling_params.as_ref(), item);
+            .map(|payload| {
+                let client_sampling_params = item_sampling_params(
+                    client_sampling_params.as_ref(),
+                    payload.batch_item.unwrap_or(0),
+                );
                 RequestState::new(
                     &state,
                     payload,
@@ -1146,7 +1147,8 @@ pub(super) fn generate_requests(
     clear_remaining_context(body.sampling_params.as_mut(), &client_max_new_tokens);
     let stream = body.stream.unwrap_or(false);
     // Fan `text`/`input_ids`/`sampling_params` (scalar or list) into per-request
-    // payloads. `is_batch` = list form -> the response is a JSON array.
+    // payloads, one per sample. `is_batch` = list form or `n > 1` -> the response
+    // is a JSON array.
     // Request normalization only returns validation failures.
     let (mut requests, is_batch) = refused
         .and_then(|()| into_requests(body, &state.generation_policy))
@@ -1156,7 +1158,8 @@ pub(super) fn generate_requests(
         })?;
     // Python refuses a mode without `return_sampling_mask=true`, and
     // `into_requests` refused the mask.
-    let batch = is_batch.then_some(requests.len());
+    let prompts = requests.last().and_then(|request| request.batch_item);
+    let batch = prompts.map(|last| last + 1);
     if sampling_logprobs_mode.is_some_and(|mode| sampling_logprobs_mode_set(&mode, batch)) {
         let message = "sampling_logprobs_mode can only be set when return_sampling_mask=true.";
         tracing::warn!(error = %message, "rejected request");
@@ -2226,6 +2229,179 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         responder.await.unwrap()
+    }
+
+    /// Each sample of a batch prompt keeps its prompt's `max_new_tokens`, and
+    /// whether the client sent it.
+    #[tokio::test]
+    async fn parallel_samples_keep_their_prompts_limit() {
+        let args = crate::message::config::ServerArgs::default();
+        let body = serde_json::json!({
+            "text": ["a", "b"],
+            "sampling_params": [{"n": 2, "max_new_tokens": 7}, {"n": 2}],
+        });
+        let default = Some(args.default_max_new_tokens);
+        let submitted = submitted_max_new_tokens(args, body, 4).await;
+        let default = default.map(|limit| serde_json::from_value(limit.into()).unwrap());
+        assert_eq!(
+            submitted,
+            [
+                (Some(7), false),
+                (Some(7), false),
+                (default, true),
+                (default, true)
+            ]
+        );
+    }
+
+    /// `POST /generate` with `n = 2` for two prompts against a stand-in
+    /// scheduler, which takes all four samples and then answers them in reverse:
+    /// `(response, abort channel)`, the samples numbered in submission order.
+    /// With `finish` false it sends each a first frame and leaves them running.
+    async fn parallel_generate(
+        stream: bool,
+        finish: bool,
+    ) -> (
+        Response,
+        flume::Receiver<crate::tokenizer_manager::wiring::AbortSource>,
+        tokio::task::JoinHandle<Vec<crate::message::request::Request>>,
+    ) {
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let (abort_tx, abort_rx) = flume::unbounded();
+        let core = crate::api_server::handlers::CoreHandle::new(
+            intake_tx,
+            abort_tx,
+            crate::api_server::handlers::CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                thread_panics: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                peer_endpoints: Vec::new(),
+                metadata: crate::api_server::handlers::CoreMetadata::default(),
+                metrics: None,
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let state = Arc::new(AppState {
+            core,
+            server_args: Arc::new(Default::default()),
+            generation_policy: GenerationPolicy::default(),
+            chat_formatter: None,
+            generate_hook: None,
+            generate_body_hook: None,
+            openai_chat: None,
+        });
+        let scheduler = tokio::spawn(async move {
+            let mut running = Vec::new();
+            for _ in 0..4 {
+                let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+                else {
+                    panic!("expected an intake");
+                };
+                assert!(admission.try_accept());
+                running.push(request);
+            }
+            for (sample, request) in running.iter().enumerate().rev() {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("/generate must submit a generation request");
+                };
+                assert_eq!(generate.sampling_params.n, 1);
+                let chunk = ChunkEvent {
+                    rid: request.rid.clone(),
+                    text: format!("{:?}#{sample}", generate.input_ids.as_ref().unwrap()),
+                    completion_tokens: 1,
+                    ..Default::default()
+                };
+                let item = if finish {
+                    ResponseItem::Done(ChunkEvent {
+                        finish_reason: serde_json::from_value(
+                            serde_json::json!({"type": "length", "length": 1}),
+                        )
+                        .unwrap(),
+                        ..chunk
+                    })
+                } else {
+                    ResponseItem::Frame(chunk)
+                };
+                request.sink.try_send(item).unwrap();
+            }
+            running
+        });
+        let body = serde_json::json!({
+            "input_ids": [[1], [2]],
+            "rid": "r",
+            "sampling_params": {"n": 2, "max_new_tokens": 1},
+            "stream": stream,
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = routes().with_state(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        (response, abort_rx, scheduler)
+    }
+
+    /// Every sample answers in its own place whatever order they finish in: the
+    /// JSON array lists a prompt's samples together, and a stream's `index`
+    /// names the same position.
+    #[tokio::test]
+    async fn parallel_samples_answer_in_prompt_order() {
+        let want = [
+            ("r_0", "[1]#0"),
+            ("r_1", "[1]#1"),
+            ("r_2", "[2]#2"),
+            ("r_3", "[2]#3"),
+        ];
+        for stream in [false, true] {
+            let (response, aborts, _scheduler) = parallel_generate(stream, true).await;
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let mut items: Vec<serde_json::Value> = if stream {
+                let body = std::str::from_utf8(&body).unwrap();
+                assert_eq!(body.matches("[DONE]").count(), 1);
+                body.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect()
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            if stream {
+                items.sort_by_key(|item| item["index"].as_u64().unwrap());
+            }
+            assert_eq!(items.len(), want.len());
+            for (index, (item, (rid, text))) in items.iter().zip(want).enumerate() {
+                assert_eq!(item["meta_info"]["id"], rid);
+                assert_eq!(item["text"], text);
+                if stream {
+                    assert_eq!(item["index"], index);
+                }
+            }
+            assert!(aborts.try_recv().is_err(), "every sample finished");
+        }
+    }
+
+    /// A client that leaves mid-stream has every one of its samples aborted.
+    #[tokio::test]
+    async fn dropped_parallel_stream_aborts_every_sample() {
+        use futures::StreamExt;
+        let (response, aborts, scheduler) = parallel_generate(true, false).await;
+        let mut body = response.into_body().into_data_stream();
+        body.next().await.unwrap().unwrap();
+        let running = scheduler.await.unwrap();
+        assert!(aborts.try_recv().is_err());
+        drop(body);
+        assert_eq!(aborts.drain().count(), running.len());
     }
 
     /// A body `/generate` refuses before the core sees it is answered with the
