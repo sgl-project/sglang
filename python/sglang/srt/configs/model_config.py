@@ -2708,11 +2708,23 @@ class ModelConfig:
         bf16_q_b_proj = any(
             name.endswith(".self_attn.q_b_proj") for name in draft_excluded
         )
-        # A module can also carry a quark scheme through layer_quant_config,
-        # whose keys may be fnmatch patterns; keep the quark draft when any key
-        # names a draft layer or is a pattern that could.
+
+        def names_a_draft_layer(pattern: str) -> bool:
+            # layer_quant_config keys may be fnmatch patterns. Compare the text
+            # before the first wildcard: a pattern can only reach a draft layer
+            # when that text and a draft prefix are prefixes of each other.
+            literal = pattern
+            for wildcard in "*?[":
+                literal = literal.split(wildcard, 1)[0]
+            return any(
+                literal.startswith(prefix) or prefix.startswith(literal)
+                for prefix in draft_prefixes
+            )
+
+        # A module can also carry a quark scheme through layer_quant_config
+        # instead of being absent from exclude.
         quark_draft_module = any(
-            name.startswith(draft_prefixes) or any(c in name for c in "*?[")
+            names_a_draft_layer(name)
             for name in (quant_cfg or {}).get("layer_quant_config") or ()
         )
         if bf16_experts and bf16_q_b_proj and not quark_draft_module:

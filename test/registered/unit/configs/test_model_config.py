@@ -336,7 +336,11 @@ class TestDraftModelConfig(CustomTestCase):
             (None, True),
             ({"model.layers.23.self_attn.o_proj": {}}, True),
             ({"model.layers.78.self_attn.o_proj": {}}, False),
+            # Patterns count only when they can reach the draft layer.
             ({"*.self_attn.o_proj": {}}, False),
+            ({"model.layers.7?.self_attn.o_proj": {}}, False),
+            ({"model.layers.23.self_attn.o_*": {}}, True),
+            ({"model.layers.2[0-9].self_attn.o_proj": {}}, True),
         ]
         with mock.patch(
             "sglang.srt.configs.model_config.is_gfx95_supported", return_value=True
