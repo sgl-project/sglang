@@ -147,6 +147,8 @@ _EXPORTS: dict[str, str] = {
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
+    "can_use_gemma_rmsnorm_bitexact": "norm.gemma_rmsnorm_bitexact",
+    "gemma_rmsnorm_bitexact": "norm.gemma_rmsnorm_bitexact",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
     "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
@@ -433,6 +435,7 @@ for _symbol in (
     "wan_rmsnorm_silu",
 ):
     _register(_symbol, KernelBackend.TRITON)
+_register("gemma_rmsnorm_bitexact", KernelBackend.TRITON)
 _register("wan_norm_silu_post", KernelBackend.JIT)
 _register(
     "fused_rmsnorm_scale_shift_bitexact", KernelBackend.TRITON, op="rmsnorm_scale_shift"
