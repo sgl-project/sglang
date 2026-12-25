@@ -203,7 +203,7 @@ Complete the [prerequisites](#prerequisites) and create an activated Python envi
 Clone a release tag (the example below pins one); choose another from [GitHub releases](https://github.com/sgl-project/sglang/releases) as needed:
 
 ```bash
-git clone -b v1.0.0 https://github.com/sgl-project/sglang.git
+git clone -b v1.0.1 https://github.com/sgl-project/sglang.git
 cd sglang
 ```
 
@@ -320,7 +320,7 @@ resources:
 
 run: |
   conda deactivate
-  python3 -m sglang.launch_server \
+  sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --host 0.0.0.0 \
     --port 30000
