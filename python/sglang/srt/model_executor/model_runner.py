@@ -186,6 +186,7 @@ from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
     configure_aux_hidden_state_capture,
+    configure_dspark_aux_stream,
     get_attention_backend,
     resolve_attention_backend_strs,
 )
@@ -257,6 +258,7 @@ from sglang.srt.model_executor.runner import (
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
+from sglang.srt.model_executor.runner_utils.pp_proxy import unpack_mm_input_embeds
 from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.observability.profile_utils import build_step_span_name
@@ -845,6 +847,22 @@ class ModelRunner:
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None
     ):
+        if _is_npu and not self.is_draft_worker:
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                configure_arch35_prefill_capacity,
+            )
+
+            configure_arch35_prefill_capacity(
+                self.model,
+                model_type=self.model_config.hf_text_config.model_type,
+                eager_prefill=(
+                    self.server_args.disable_prefill_cuda_graph
+                    and self.spec_algorithm.is_none()
+                    and not self.server_args.enable_two_batch_overlap
+                    and not get_exec().moe.is_ep_offset_joiner
+                ),
+            )
+
         # The replica count that shares this KV budget is the deployment's, not
         # the one a draft scope reports; the pool is allocated outside any scope,
         # so the PP width comes from the runner's own group.
@@ -953,6 +971,13 @@ class ModelRunner:
         )
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
+        # Select the target's stream before install_megakernel reads it.
+        configure_dspark_aux_stream(
+            model=self.model,
+            dflash_use_aux_hidden_state=self.spec_aux_config.dflash_use_aux_hidden_state,
+            is_dspark=self.spec_aux_config.is_dspark,
+            draft_hf_config=self.spec_aux_config.draft_hf_config,
+        )
         # after every post-load change to the model, before the KV cache is sized
         install_megakernel(
             model=self.model,
@@ -1497,6 +1522,7 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm_uses_gluon
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1528,6 +1554,15 @@ class ModelRunner:
             ):
                 return (w.to(torch.bfloat16) * w_scale).contiguous()
             return None
+
+        def gather_absorb_weight(w: torch.Tensor) -> torch.Tensor:
+            if not a16w16_bmm_uses_gluon():
+                return dcp_group.all_gather(w, dim=0)
+            # gfx1250: stored [heads, N, K] row-major (logical [heads, K, N]), the
+            # layout AITER's batched GEMM configs are tuned for.
+            return dcp_group.all_gather(
+                w.transpose(1, 2).contiguous(), dim=0
+            ).transpose(1, 2)
 
         n_prepared = 0
         for m in self.model.modules():
@@ -1569,11 +1604,11 @@ class ModelRunner:
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
+            m.w_kc_qrep = gather_absorb_weight(w_kc)
             if not _is_npu:
                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
                 if w_vc is not None:
-                    m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+                    m.w_vc_qrep = gather_absorb_weight(w_vc)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
@@ -2451,6 +2486,13 @@ class ModelRunner:
             and len(forward_batch.mamba_cow_src_indices) > 0
         ):
             state = self.token_to_kv_pool_allocator.state
+            if forward_batch.mamba_cow_rows:
+                state.reset_request_rows(
+                    forward_batch.mamba_cow_rows,
+                    device=forward_batch.mamba_cow_src_indices.device,
+                    request_ids=self.runner_ids.request_ids(),
+                )
+                forward_batch.mamba_cow_rows = ()
             if state.ckpt_pool is not None:
                 # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
                 state.ckpt_pool.load_to_active(
@@ -2489,6 +2531,9 @@ class ModelRunner:
         err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
         if isinstance(err, str):
             raise RuntimeError(err)
+        if (unpacked := unpack_mm_input_embeds(pp_proxy_tensors)) is not None:
+            pp_proxy_tensors, forward_batch.mm_input_embeds = unpacked
+
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -3228,6 +3273,7 @@ def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
     replica.orig_dtype = getattr(layer, "orig_dtype", None)
     replica.deepgemm_mxfp8_input = getattr(layer, "deepgemm_mxfp8_input", False)
     replica.keep_plain_weight_layout = getattr(layer, "keep_plain_weight_layout", False)
+    replica.cpu_w8a16_only = layer.cpu_w8a16_only
     replica.prefix = f"{getattr(layer, 'prefix', 'q_b_proj')}.dcp_replica"
     replica.quant_method = layer.quant_method
     layer.quant_method.process_weights_after_loading(replica)
