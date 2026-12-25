@@ -21,7 +21,6 @@ from sglang.kernels.ops.moe.gate_topk import (
 from sglang.kernels.ops.moe.inkling_gate_topk_renorm import (
     inkling_gate_topk_renorm_v2,
 )
-from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -159,7 +158,9 @@ def sigmoid_gate_topk_renorm(
     `logits` is [tokens, n_routed + n_shared]; the last `n_shared_experts`
     columns are the shared experts. Selection score is sigmoid(routed logit)
     plus `bias` (per routed expert, fp32). Returns
-    (routed_weights[t,k], shared_weights[t,s], topk_indices[t,k] int32).
+    (routed_weights[t,k], topk_indices[t,k] int32, shared_weights[t,s],
+    packed_topk[t,k] int32); `return_packed_topk` fills the last and leaves the
+    first two None, otherwise the last is None.
     """
     # Only column-stride-1 is required (the kernel reads rows via stride_lm). In
     # InklingGate the gate logits are a [t,258] slice of a padded [t,264] tensor, so
@@ -187,7 +188,6 @@ def sigmoid_gate_topk_renorm(
         and logits.stride(0) % 8 == 0
         and logits.data_ptr() % 32 == 0
         and torch.version.hip is None
-        and envs.SGLANG_OPT_USE_GATE_TOPK_JIT.get()
     ):
         return inkling_gate_topk_renorm_v2(
             logits,

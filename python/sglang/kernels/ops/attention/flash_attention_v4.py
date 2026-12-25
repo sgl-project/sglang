@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+from functools import cache, lru_cache
 from typing import Callable, Optional, Tuple, Union
 
 import torch
@@ -9,14 +9,12 @@ import torch.nn.functional as F
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 try:
-    if os.environ.get("SGLANG_INKLING_FA4_USE_PIP") == "1":
-        # A/B debug escape hatch: route through the pip flash-attn-4 package
-        # (dev's stack). rel_bias is vendored-only, so SHEARED must be 0.
-        from flash_attn.cute import flash_attn_varlen_func as _flash_attn_varlen_func
-    else:
-        from sglang.kernels.ops.attention.flash_attn.cute import (
-            flash_attn_varlen_func as _flash_attn_varlen_func,
-        )
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        TensorwiseScales as _TensorwiseScales,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+        _flash_attn_fwd as _flash_attn_varlen_func,
+    )
 except Exception as _e:  # pragma: no cover
     _flash_attn_varlen_func = None
     _flash_attn_import_error = _e
@@ -26,6 +24,294 @@ else:
 
 def is_flash_attention_v4_available() -> bool:
     return _flash_attn_varlen_func is not None
+
+
+@lru_cache(maxsize=None)
+def _is_sm100_family(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 10
+
+
+# Whether a split-KV SM100 decode call runs without per-sequence split metadata. Passing
+# disable_scheduler_metadata rules SwapAB out, so it is passed only where SwapAB cannot run
+# anyway (FP8 Q, standard backend).
+def _skip_split_metadata(
+    q: torch.Tensor,
+    qv: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    num_splits: int,
+) -> bool:
+    # A CUDA-tensor max_seqlen_q is not read on the host.
+    if (
+        qv is not None
+        or torch.is_tensor(max_seqlen_q)
+        or max_seqlen_q != 1
+        or num_splits == 1
+    ):
+        return False
+    if not _is_sm100_family(q.device):
+        return False
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance, utils
+
+    if batch_invariance.is_batch_invariant():
+        return False
+    return (
+        q.dtype not in (torch.float16, torch.bfloat16)
+        or utils._get_sm100_backend_override() is False
+    )
+
+
+# Whether a relative-bias call leaves pack_gqa to FA4 instead of the callers' False: one
+# query row per sequence on the SM100 family. The score_mod bias has no GQA group limit,
+# so FA4 can choose SwapAB or, where SwapAB declines, packed GQA on the standard kernel.
+def _rel_bias_decode_packs(
+    q: torch.Tensor, cu_seqlens_q: Optional[torch.Tensor], max_seqlen_q: Optional[int]
+) -> bool:
+    seqlen_q = max_seqlen_q if cu_seqlens_q is not None else q.shape[1]
+    # A CUDA-tensor hint is not read on the host.
+    if torch.is_tensor(seqlen_q) or seqlen_q != 1 or not _is_sm100_family(q.device):
+        return False
+    from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+    # Batch-invariant mode keeps one kernel for every batch size, and SwapAB is not it.
+    return not batch_invariance.is_batch_invariant()
+
+
+@lru_cache(maxsize=None)
+def _is_sm90(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
+
+
+@lru_cache(maxsize=None)
+def _is_sm12x(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12
+
+
+def interface_flash_attn_varlen_func(device: torch.device) -> Callable:
+    """FA4's public varlen function for callers outside this wrapper.
+
+    On SM12x it is the frozen copy's, which builds main's fa4_sm120 kernels; the synced
+    interface does not call them. Elsewhere it is the synced one.
+    """
+    if _is_sm12x(device):
+        from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+            flash_attn_varlen_func,
+        )
+    else:
+        from sglang.kernels.ops.attention.flash_attn.cute import (
+            flash_attn_varlen_func,
+        )
+    return flash_attn_varlen_func
+
+
+# The old sheared-bias kernel asserts a 128 x 128 tile (SM90: 96 < head_dim <= 128; SM100:
+# head_dim == head_dim_v), an extent that is a multiple of 128, and with packed GQA
+# (the default for a group above 1) a group that divides 128.
+def _legacy_rel_bias_ok(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_bias: torch.Tensor,
+    rel_bias_presheared: bool,
+    causal: bool,
+    window_size: Tuple[Optional[int], Optional[int]],
+    pack_gqa: Optional[bool],
+) -> bool:
+    if q.device.type != "cuda":
+        return False
+    major = torch.cuda.get_device_capability(q.device)[0]
+    head_dim = q.shape[-1]
+    group = q.shape[-2] // k.shape[-2]
+    extent = rel_bias.shape[-1] - (256 if rel_bias_presheared else 0)
+    left, right = window_size
+    windowed = left is not None and left >= 0
+    return (
+        major in (9, 10, 11)
+        and extent > 0
+        and extent % 128 == 0
+        and head_dim == v.shape[-1]
+        and (major != 9 or 96 < head_dim <= 128)
+        and (pack_gqa is False or group == 1 or 128 % group == 0)
+        and (
+            causal
+            or not windowed
+            or (right is not None and right >= 0 and left + right + 1 == extent)
+        )
+    )
+
+
+# Block scales, an unsplit float32 out and a bias tile of 64+ rows: the sheared kernel needs
+# 250880 > 232448 bytes of smem at hd 128 / MXFP8 / 16-bit bias (SM100, SM103, main too);
+# other layouts get the same cutoff, conservatively.
+def _sheared_scales_overflow(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    out: Optional[torch.Tensor],
+    rows: Optional[int],
+    num_splits: int,
+) -> bool:
+    if out is None or out.dtype != torch.float32 or num_splits > 1:
+        return False
+    if torch.cuda.get_device_capability(q.device)[0] not in (10, 11):
+        return False
+    # The copy reads an absent max_seqlen_q as total_q, and sizes the bias tile from rows
+    # times the GQA group (rounded up to 8, capped at 128) whatever pack_gqa is.
+    if rows is None:
+        rows = q.shape[0]
+    return rows * (q.shape[-2] // k.shape[-2]) > 56
+
+
+def _check_rel_bias_as_score_mod(
+    rel_bias_presheared: bool,
+    score_mod: Optional[Callable],
+    aux_tensors: Optional[list],
+    softcap: Optional[float],
+) -> None:
+    if rel_bias_presheared or score_mod is not None or aux_tensors:
+        raise NotImplementedError(
+            "FA4: pre-sheared relative bias, or rel_bias combined with "
+            "score_mod / aux_tensors, is not supported."
+        )
+    if softcap is not None and softcap != 0.0:
+        raise ValueError(
+            "FA4: rel_bias served as a score_mod cannot be combined with softcap."
+        )
+
+
+# score_mod that adds rel_bias[q, head, q_pos - k_pos] for 0 <= q_pos - k_pos < rel_extent.
+# rel_bias is (total_q, heads, rel_extent) with cu_seqlens_q, or
+# (batch, seqlen_q, heads, rel_extent) when dense.
+@cache
+def _rel_bias_score_mod(rel_extent: int, dense: bool) -> Callable:
+    import cutlass.cute as cute
+    from cutlass.cute import Float32
+
+    @cute.jit
+    def _add_bias(scores, bias, rel_dist_0, rel_idx):
+        bias = Float32(bias) if rel_dist_0 == rel_idx else Float32(0.0)
+        return scores + bias
+
+    @cute.jit
+    def _rel_index(q_idx, kv_idx, seqlen_info):
+        rel_dist = (q_idx + (seqlen_info.seqlen_k - seqlen_info.seqlen_q)) - kv_idx
+        rel_dist_0 = rel_dist[0]
+        rel_idx = rel_dist_0 if rel_dist_0 >= 0 else 0
+        rel_idx = rel_idx if rel_idx < rel_extent else (rel_extent - 1)
+        return rel_dist_0, rel_idx
+
+    @cute.jit
+    def score_mod_rel_bias_varlen(
+        scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+    ):
+        rel_dist_0, rel_idx = _rel_index(q_idx, kv_idx, seqlen_info)
+        global_q_idx = seqlen_info.offset_q + q_idx
+        bias = aux_tensors[0][global_q_idx[0], h_idx[0], rel_idx]
+        return _add_bias(scores, bias, rel_dist_0, rel_idx)
+
+    @cute.jit
+    def score_mod_rel_bias_dense(
+        scores, b_idx, h_idx, q_idx, kv_idx, seqlen_info, aux_tensors
+    ):
+        rel_dist_0, rel_idx = _rel_index(q_idx, kv_idx, seqlen_info)
+        bias = aux_tensors[0][b_idx[0], q_idx[0], h_idx[0], rel_idx]
+        return _add_bias(scores, bias, rel_dist_0, rel_idx)
+
+    return score_mod_rel_bias_dense if dense else score_mod_rel_bias_varlen
+
+
+@lru_cache(maxsize=1)
+def _get_gqa_512_jit_cache():
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import _get_jit_cache
+
+    return _get_jit_cache("fwd_gqa_512")
+
+
+def flash_attn_gqa_512(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    page_table: Optional[torch.Tensor] = None,
+    softmax_scale: float = 1.0,
+    lse: Optional[torch.Tensor] = None,
+    pack_gqa: bool = True,
+    causal: bool = False,
+) -> torch.Tensor:
+    """GQA with 512-dimensional keys and separate values."""
+    import cutlass.cute as cute
+
+    from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
+        to_cute_tensor,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_mla_sm100 import (
+        FlashAttentionMLAForwardSm100,
+    )
+
+    if cu_seqlens_q is not None:
+        cu_seqlens_q = cu_seqlens_q.to(dtype=torch.int32)
+    args = (
+        q,
+        k,
+        v,
+        out,
+        lse,
+        softmax_scale,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_k,
+        page_table,
+    )
+    use_cpasync = page_table is not None and k.shape[1] != 128
+    key = (
+        pack_gqa,
+        causal,
+        q.device,
+        q.shape[-2] // k.shape[-2],
+        k.shape[-2],
+        q.shape[-1],
+        v.shape[-1],
+        use_cpasync,
+        tuple(
+            (t.ndim, t.dtype, tuple(s if s in (0, 1) else 2 for s in t.stride()))
+            if isinstance(t, torch.Tensor)
+            else t
+            for t in args
+        ),
+    )
+    cache = _get_gqa_512_jit_cache()
+    if key not in cache:
+        compile_args = [
+            to_cute_tensor(
+                t,
+                assumed_align=4
+                if t.dtype in (torch.int32, torch.int64, torch.float32)
+                else 16,
+            )
+            if isinstance(t, torch.Tensor)
+            else t
+            for t in args
+        ]
+        kernel = FlashAttentionMLAForwardSm100(
+            is_causal=causal,
+            use_cpasync_load_KV=use_cpasync,
+            is_topk_gather=False,
+            pack_gqa=pack_gqa,
+            qhead_per_kvhead=q.shape[-2] // k.shape[-2],
+            nheads_kv=k.shape[-2],
+            has_cu_seqlens_q=cu_seqlens_q is not None,
+            has_qk=False,
+        )
+        cache[key] = cute.compile(
+            kernel.forward_gqa,
+            *compile_args,
+            stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+    cache[key](*args)
+    return out
 
 
 def _maybe_contiguous(x: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -126,21 +412,173 @@ def flash_attn_varlen_func(
     rel_bias: Optional[torch.Tensor] = None,
     rel_bias_prep_cache: Optional[dict] = None,
     return_softmax_lse: bool = False,
+    mask_mod: Optional[Callable] = None,
+    out: Optional[torch.Tensor] = None,
+    rel_bias_presheared: bool = False,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
         raise ImportError(
-            "FlashAttention-4 CUTE is not available. Install flash-attn-4 with "
-            "its CUDA/CUTE dependencies, or run from a source tree where the "
-            "vendored FA4 package is importable."
+            "The vendored FlashAttention-4 CuTe kernels failed to import; check "
+            "that nvidia-cutlass-dsl and its CUDA dependencies are installed."
         ) from _flash_attn_import_error
 
+    # SM12x stays on main's route: the copy's interface serves every SM12x forward with the
+    # fa4_sm120 kernels, which the synced interface does not call.
+    if _is_sm12x(q.device):
+        from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
+            flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
+        )
+
+        return _legacy_flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            qv=qv,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            sinks=sinks,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            sfq=sfq,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=rel_bias_prep_cache,
+            return_softmax_lse=return_softmax_lse,
+            mask_mod=mask_mod,
+            out=out,
+            rel_bias_presheared=rel_bias_presheared,
+        )
+
+    # MXFP8 block scales, and rel_bias calls the old sheared-bias kernel takes (prefill /
+    # extend; on SM90 decode too) run on the frozen pre-beta43 copy; see cute/UPSTREAM.md.
+    has_block_scales = sfq is not None or sfk is not None or sfv is not None
+    # The copy does host arithmetic on max_seqlen_q (a sync, an error under graph capture).
+    if has_block_scales and torch.is_tensor(max_seqlen_q):
+        raise ValueError(
+            "FA4: block scales need max_seqlen_q as a host int, not a tensor."
+        )
+    legacy_rel_bias = False
+    if rel_bias is not None:
+        if qv is not None:
+            raise ValueError("FA4: rel_bias with qv (MLA) is not supported.")
+        # Query rows per sequence as the copy reads them: the hint when given, else dense q's
+        # length; None (varlen, no hint) counts as more than one. A tensor hint is not read here.
+        rows = (
+            max_seqlen_q
+            if max_seqlen_q is not None
+            else (q.shape[1] if cu_seqlens_q is None else None)
+        )
+        host_rows = not torch.is_tensor(rows)
+        one_row = host_rows and rows == 1
+        # SM90 decode too: there the synced forward has no SwapAB and the score_mod is slower.
+        if has_block_scales or (host_rows and (not one_row or _is_sm90(q.device))):
+            legacy_rel_bias = _legacy_rel_bias_ok(
+                q=q,
+                k=k,
+                v=v,
+                rel_bias=rel_bias,
+                rel_bias_presheared=rel_bias_presheared,
+                causal=causal,
+                window_size=window_size,
+                pack_gqa=pack_gqa,
+            )
+        if has_block_scales and (
+            not legacy_rel_bias
+            or _sheared_scales_overflow(
+                q=q, k=k, out=out, rows=rows, num_splits=num_splits
+            )
+        ):
+            _check_rel_bias_as_score_mod(
+                rel_bias_presheared=rel_bias_presheared,
+                score_mod=score_mod,
+                aux_tensors=aux_tensors,
+                softcap=softcap,
+            )
+            score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
+            aux_tensors = [rel_bias]
+            rel_bias = None
+    if has_block_scales or legacy_rel_bias:
+        from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
+            flash_attn_varlen_func as _legacy_flash_attn_varlen_func,
+        )
+        from sglang.kernels.ops.attention.flash_attn.cute import batch_invariance
+
+        # The old forward's open split count follows the batch size.
+        if num_splits < 1 and qv is None and batch_invariance.is_batch_invariant():
+            num_splits = 1
+        return _legacy_flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            qv=qv,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            softcap=softcap,
+            window_size=window_size,
+            learnable_sink=learnable_sink,
+            sinks=sinks,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            sfq=sfq,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=rel_bias_prep_cache,
+            return_softmax_lse=return_softmax_lse,
+            mask_mod=mask_mod,
+            out=out,
+            rel_bias_presheared=rel_bias_presheared,
+        )
+
+    # Every other rel_bias call: the bias as a score_mod on the beta43 forward.
+    if rel_bias is not None:
+        # Apply the bias through score_mod / aux_tensors (same result up to rounding,
+        # slower on long rows) until the forward has a relative-bias kernel.
+        _check_rel_bias_as_score_mod(
+            rel_bias_presheared=rel_bias_presheared,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            softcap=softcap,
+        )
+        score_mod = _rel_bias_score_mod(rel_bias.shape[-1], rel_bias.dim() == 4)
+        aux_tensors = [rel_bias]
+        if pack_gqa is False and _rel_bias_decode_packs(
+            q=q, cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q
+        ):
+            pack_gqa = None
+    if out is not None and out.stride(-1) != 1:
+        raise ValueError("out must have stride 1 in the last dimension")
+
     q, k, v, qv = [_maybe_contiguous(t) for t in (q, k, v, qv)]
-    if qv is None and q.shape[-1] == 256 and k.shape[-1] == 256 and v.shape[-1] == 256:
-        # The vendored hd256 kernel assumes dense Q/K/V strides.
-        # TODO: Remove this workaround after the FA4 in current environment includes
-        # https://github.com/Dao-AILab/flash-attention/pull/2670 (flash-attn-4 >= 4.0.0b20).
-        q, k, v = [t.contiguous() for t in (q, k, v)]
     q, qv, mla_head_padding = _pad_mla_q_heads(q, qv, v, pack_gqa)
     if qv is not None and num_splits < 1:
         # FA4 MLA does not implement split-KV; auto mode must use one split.
@@ -157,32 +595,25 @@ def flash_attn_varlen_func(
     if window_size == (-1, -1):
         window_size = (None, None)
 
-    # sf* = MXFP8 UE8M0 block scale factors (per-32-element), for the
-    # block-scaled QK^T / V-dequant path. *_descale = the legacy per-tensor
-    # FP8 descale scalars (kv_cache_dtype fp8_e4m3/fp8_e5m2). Only one group is
-    # ever populated for a given call. Non-None kwargs only, so bf16/other calls
-    # don't hand these to the kernel.
-    sf_kwargs = {}
-    if sfq is not None:
-        sf_kwargs["sfq"] = sfq
-    if sfk is not None:
-        sf_kwargs["sfk"] = sfk
-    if sfv is not None:
-        sf_kwargs["sfv"] = sfv
-
-    descale_kwargs = {}
-    if q_descale is not None:
-        descale_kwargs["q_descale"] = q_descale
-    if k_descale is not None:
-        descale_kwargs["k_descale"] = k_descale
-    if v_descale is not None:
-        descale_kwargs["v_descale"] = v_descale
-
-    rel_bias_kwargs = {}
-    if rel_bias is not None:
-        rel_bias_kwargs["rel_bias"] = rel_bias
-    if rel_bias_prep_cache is not None:
-        rel_bias_kwargs["rel_bias_prep_cache"] = rel_bias_prep_cache
+    # Upstream takes the per-(batch, kv_head) FP8 descales as one typed argument.
+    scales = None
+    if q_descale is not None or k_descale is not None or v_descale is not None:
+        scales = _TensorwiseScales(q=q_descale, k=k_descale, v=v_descale)
+    # The kernel writes into out, except where it pads MLA heads: its output
+    # then has more heads than out, and the result is a new tensor.
+    out_kwargs = {"out": out} if out is not None and mla_head_padding is None else {}
+    # Upstream requires out in its own output dtype (BF16 for FP8 Q/K/V, else the Q dtype):
+    # any other out, such as FP32 for 16-bit inputs, gets the kernel output cast into it.
+    q_dtype = (q if q is not None else qv).dtype
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    kernel_out_dtype = (
+        torch.bfloat16 if v.dtype in fp8_dtypes and q_dtype == v.dtype else q_dtype
+    )
+    cast_out = None
+    if out_kwargs and out.dtype != kernel_out_dtype:
+        cast_out, out_kwargs = out, {}
+    # Upstream's public flash_attn_varlen_func takes no out= and wraps the call in an
+    # autograd Function: call the forward directly until it takes out=.
     result = _flash_attn_varlen_func(
         q=q,
         k=k,
@@ -198,18 +629,26 @@ def flash_attn_varlen_func(
         softmax_scale=softmax_scale,
         causal=causal,
         softcap=softcap,
-        window_size=window_size,
+        window_size_left=window_size[0],
+        window_size_right=window_size[1],
         learnable_sink=learnable_sink,
         num_splits=num_splits,
         pack_gqa=pack_gqa,
+        mask_mod=mask_mod,
         score_mod=score_mod,
         aux_tensors=aux_tensors,
         return_lse=return_softmax_lse,
-        **sf_kwargs,
-        **descale_kwargs,
-        **rel_bias_kwargs,
+        scales=scales,
+        disable_scheduler_metadata=_skip_split_metadata(
+            q=q, qv=qv, max_seqlen_q=max_seqlen_q, num_splits=num_splits
+        ),
+        **out_kwargs,
     )
-    result = _unpad_mla_result(result, mla_head_padding)
+    # _flash_attn_fwd returns (out, lse, p, row_max, o_lo).
+    result = _unpad_mla_result(result[:2], mla_head_padding)
+    if cast_out is not None:
+        cast_out.copy_(result[0])
+        result = (cast_out, result[1])
 
     if return_softmax_lse:
         return result
@@ -258,8 +697,62 @@ def flash_attn_with_kvcache(
     rel_bias: Optional[torch.Tensor] = None,
     rel_bias_prep_cache: Optional[dict] = None,
     return_softmax_lse: bool = False,
+    mask_mod: Optional[Callable] = None,
+    out: Optional[torch.Tensor] = None,
+    rel_bias_presheared: bool = False,
     **_: object,
 ):
+    # SM12x stays on main's route: the copy's interface serves every SM12x forward with the
+    # fa4_sm120 kernels, which the synced interface does not call.
+    if _is_sm12x(q.device):
+        from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
+            flash_attn_with_kvcache as _legacy_flash_attn_with_kvcache,
+        )
+
+        return _legacy_flash_attn_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k=k,
+            v=v,
+            qv=qv,
+            rotary_cos=rotary_cos,
+            rotary_sin=rotary_sin,
+            cache_seqlens=cache_seqlens,
+            cache_batch_idx=cache_batch_idx,
+            cache_leftpad=cache_leftpad,
+            page_table=page_table,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k_new=cu_seqlens_k_new,
+            max_seqlen_q=max_seqlen_q,
+            rotary_seqlens=rotary_seqlens,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            attention_chunk=attention_chunk,
+            softcap=softcap,
+            rotary_interleaved=rotary_interleaved,
+            scheduler_metadata=scheduler_metadata,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            sm_margin=sm_margin,
+            sinks=sinks,
+            score_mod=score_mod,
+            aux_tensors=aux_tensors,
+            sfq=sfq,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
+            rel_bias_prep_cache=rel_bias_prep_cache,
+            return_softmax_lse=return_softmax_lse,
+            mask_mod=mask_mod,
+            out=out,
+            rel_bias_presheared=rel_bias_presheared,
+        )
+
     if k is not None or v is not None:
         raise NotImplementedError("FA4 does not support updating KV cache in-place.")
     if rotary_cos is not None or rotary_sin is not None or rotary_seqlens is not None:
@@ -289,6 +782,7 @@ def flash_attn_with_kvcache(
         num_splits=num_splits,
         pack_gqa=pack_gqa,
         learnable_sink=sinks,
+        mask_mod=mask_mod,
         score_mod=score_mod,
         aux_tensors=aux_tensors,
         q_descale=q_descale,
@@ -298,8 +792,10 @@ def flash_attn_with_kvcache(
         sfk=sfk,
         sfv=sfv,
         rel_bias=rel_bias,
+        rel_bias_presheared=rel_bias_presheared,
         rel_bias_prep_cache=rel_bias_prep_cache,
         return_softmax_lse=True,
+        out=out,
     )
 
     if return_softmax_lse:
@@ -307,3 +803,41 @@ def flash_attn_with_kvcache(
     if isinstance(result, tuple):
         return result[0]
     return result
+
+
+@cache
+def make_image_mask_mod(window_left: int = -1):
+    """Causal text plus same-image bidirectionality, with a left-window bound.
+
+    aux_tensors are packed query image ranges (inclusive, -1 for text) and
+    cu_seqlens_q. Ranges use absolute positions in each request's KV sequence.
+    Cache the callback so its identity remains stable across forward passes.
+    """
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32
+
+    from sglang.kernels.ops.attention.flash_attn.cute.utils import (
+        scalar_to_ssa,
+        ssa_to_scalar,
+    )
+
+    @cute.jit
+    def image_mask(batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors):
+        ranges, cu_q = aux_tensors
+        # Partial tiles can call the mask on padded query rows. Clamp the load;
+        # the kernel separately masks those rows out of the output.
+        local_q = cutlass.min(ssa_to_scalar(q_idx), seqlen_info.seqlen_q - 1)
+        row = cutlass.max(cu_q[batch_idx[0]] + local_q, Int32(0))
+        begin = scalar_to_ssa(ranges[row, 0], Int32)
+        end = scalar_to_ssa(ranges[row, 1], Int32)
+        absolute_q = q_idx + scalar_to_ssa(
+            seqlen_info.seqlen_k - seqlen_info.seqlen_q, Int32
+        )
+        keep = (kv_idx <= absolute_q) | ((kv_idx >= begin) & (kv_idx <= end))
+        if cutlass.const_expr(window_left >= 0):
+            keep = keep & (kv_idx >= absolute_q - window_left)
+        return keep
+
+    image_mask.__vec_size__ = 1
+    return image_mask
