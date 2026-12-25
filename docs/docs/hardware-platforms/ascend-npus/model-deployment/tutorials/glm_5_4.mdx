@@ -1,7 +1,7 @@
 ---
 title: "GLM-5.4"
 metatags:
-  description: "Deploy GLM-5.4 on Ascend NPUs with SGLang, covering single-node serving and prefill-decode disaggregation."
+  description: "Deploy GLM-5.4 on Ascend NPUs with SGLang, covering single-node and two-node serving and prefill-decode disaggregation."
 ---
 
 ## Introduction
@@ -10,16 +10,16 @@ metatags:
 series developed by Zhipu AI. It uses a Loop Transformer architecture with dual-bank sparse attention and supports
 long-context generation.
 
-This document demonstrates the deployment of GLM-5.4 on Ascend 950PR and 950DT NPUs using SGLang, including single-node
-co-located deployment, two-node prefill-decode (PD) disaggregation, feature configuration, and performance optimization.
+This document demonstrates the deployment of GLM-5.4 on Ascend 950PR and 950DT NPUs using SGLang, including single-node serving and
+two-node prefill-decode (PD) disaggregation on 950PR, and two-node co-located serving on 950DT.
 The examples use a GLM-5.4 MXFP8 checkpoint and a CANN 9.2.0 runtime.
 
 ## Supported features
 
 | Feature                       | Example usage |
 |-------------------------------|---------------|
-| Tensor Parallelism            | `--tp-size 8` per node |
-| Quantization                  | `--quantization mxfp8` (single-node), checkpoint configuration (PD) |
+| Tensor Parallelism            | `--tp-size 8` (950PR), `--tp-size 16` (950DT) |
+| Quantization                  | `--quantization mxfp8` (co-located), checkpoint configuration (PD) |
 | Sliding Window Attention      | `--swa-full-tokens-ratio 0.1` |
 | PD Disaggregation             | `--disaggregation-mode prefill` / `decode` with `--disaggregation-transfer-backend ascend` |
 | Chunked Prefill               | `--chunked-prefill-size 4096` |
@@ -115,7 +115,7 @@ export LD_LIBRARY_PATH="$SITE/op_api/lib:${LD_LIBRARY_PATH:-}"
 
 ### Single-node deployment
 
-The following example deploys GLM-5.4 on a single 950PR/DT node with **TP=8** for text generation.
+The following example deploys GLM-5.4 on a single 950PR node with **TP=8** for text generation.
 
 ```shell
 # ============================================================
@@ -147,9 +147,47 @@ sglang serve \
     --mem-fraction-static 0.92 --max-prefill-tokens 16384
 ```
 
+### Two-node co-located deployment
+
+Run the following command on both 950DT nodes with **TP=16** across 16 NPUs. Set `NODE_RANK` to `0` on the head
+node and `1` on the other node. Use the same `MASTER_IP` on both nodes.
+
+```shell
+NODE_RANK=0
+MASTER_IP='<node0-ip>'
+HOST_IP='<local-node-ip>'
+NIC='<network-interface>'
+MODEL_PATH='/model'
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
+export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC"
+export SGLANG_HOST_IP="$HOST_IP"
+export HCCL_OP_EXPANSION_MODE=AIV
+
+sglang serve \
+    --model-path "$MODEL_PATH" --served-model-name glm54 \
+    --host 0.0.0.0 --port 30000 \
+    --nnodes 2 --node-rank "$NODE_RANK" \
+    --dist-init-addr "${MASTER_IP}:20000" \
+    --tp-size 16 \
+    --page-size 128 --trust-remote-code \
+    --attention-backend ascend --device npu \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
+    --max-running-requests 8 \
+    --chunked-prefill-size 4096 \
+    --disable-prefill-cuda-graph \
+    --quantization mxfp8 --language-model-only \
+    --swa-full-tokens-ratio 0.1 \
+    --mem-fraction-static 0.92 --max-prefill-tokens 16384
+```
+
 ### Prefill-decode disaggregation deployment
 
-The two-node example uses **one prefill node and one decode node (1P1D)**. Each node loads a complete model
+The 950PR example uses **one prefill node and one decode node (1P1D)**. Each node loads a complete model
 instance across its eight NPUs.
 
 Both workers use **TP=8** and the Ascend transfer backend. Omit `--language-model-only` on both workers.
@@ -236,13 +274,13 @@ sgl-router \
 
 ## Functional verification
 
-After the service starts, send a prompt to the single-node server for single-node deployment or to the router for PD
-disaggregation. Both examples use port `30000`.
+After the service starts, send a prompt to the single-node server, the head node for two-node co-located deployment,
+or the PD router on port `30000`.
 
 ```shell
 # ============================================================
 # Before running, update the following variables:
-#   HOST: single-node server IP or PD router IP
+#   HOST: single-node server IP, head node IP, or PD router IP
 #   PORT: HTTP port for the server or router
 # ============================================================
 HOST="<router-or-server-ip>"
