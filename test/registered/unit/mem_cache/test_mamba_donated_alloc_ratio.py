@@ -67,6 +67,10 @@ class _BoundedMambaAllocator:
 
 class _RatioCache:
     tree_components = (ComponentType.FULL, ComponentType.MAMBA)
+    page_size = 1
+
+    def match_full_device_prefix(self, key):
+        return 0, self.root_node.id, 0
 
     def __init__(self, pool_size: int):
         self.root_node = UnifiedTreeNode(self.tree_components)
@@ -326,13 +330,16 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                     pool_size=2 * N, lock_prefixes=True
                 )
                 cache.enable_mamba_extra_buffer = extra_buffer
-                req = SimpleNamespace(
-                    kv=SimpleNamespace(
-                        mamba_last_track_seqlen=8, mamba_pool_idx=owned[0]
-                    ),
-                    lock=None,
-                    bidir_prefix_len=-1,
+                req = Req(
+                    rid="peak",
+                    origin_input_text="",
+                    origin_input_ids=array("q", range(8)),
+                    sampling_params=SamplingParams(max_new_tokens=1),
                 )
+                req.refresh_fill_ids()
+                req.extend_end = 8
+                req.kv.mamba_last_track_seqlen = 8
+                req.kv.mamba_pool_idx = owned[0]
                 params = InsertParams()
 
                 with (
@@ -1153,6 +1160,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
 
         component.cache.enable_mamba_extra_buffer = False
         component.host_only_checkpoint = False
+        component.prompt_only = False
         component._state = lambda: (
             SimpleNamespace(
                 settle_replay=lambda *_a, **_kw: 0,
