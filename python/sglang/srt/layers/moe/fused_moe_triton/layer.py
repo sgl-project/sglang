@@ -660,9 +660,7 @@ class FusedMoE(torch.nn.Module):
             self.moe_runner_config.silu_mul_keep_fp32 = model_requires_fp32_silu_mul(
                 process_model_config().hf_config
             )
-        nvfp4_deferred = envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get() and isinstance(
-            self.quant_method, ModelOptNvFp4FusedMoEMethod
-        )
+        nvfp4_deferred = isinstance(self.quant_method, ModelOptNvFp4FusedMoEMethod)
         qwen35_fp8_deferred = (
             enable_qwen35_fp8_deferred_finalize
             and isinstance(self.quant_method, Fp8MoEMethod)

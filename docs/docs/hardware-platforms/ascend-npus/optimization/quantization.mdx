@@ -326,7 +326,7 @@ Compressed-tensors (LLM Compressor) on Ascend support:
 - Dense model (e.g., Qwen3-14B-Q4_K_M.gguf):
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen3-14B-Q4_K_M.gguf \
     --device npu --attention-backend ascend \
     --host 0.0.0.0 --port 30000 \
@@ -336,7 +336,7 @@ python3 -m sglang.launch_server \
 - MoE model (e.g., Qwen3-30B-A3B-Q4_K_M.gguf):
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen3-30B-A3B-Q4_K_M.gguf \
     --device npu --attention-backend ascend \
     --host 0.0.0.0 --port 30000 \
@@ -356,7 +356,7 @@ LLM dense W8A8 MXFP8 Linear support on Ascend was added in [PR #22352](https://g
 - Online MXFP8 quantization (BF16/FP16 weights → MXFP8 at load time):
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --quantization mxfp8 \
     --device npu --attention-backend ascend \
@@ -367,7 +367,7 @@ python3 -m sglang.launch_server \
 - Offline MXFP8 quantization (msmodelslim pre-quantized weights, `W8A8_MXFP8` scheme; no `--quantization` flag needed — auto-detected from `quant_model_description.json`):
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/Qwen3-8B-W8A8-MXFP8 \
     --device npu --attention-backend ascend \
     --host 0.0.0.0 --port 30000 \
@@ -387,7 +387,7 @@ LLM MoE W8A8 MXFP8 (FusedMoE) support builds on the dense MXFP8 path. Requires 9
 - Online MXFP8 quantization (BF16/FP16 expert weights → MXFP8 at load time):
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-30B-A3B \
     --quantization mxfp8 \
     --device npu --attention-backend ascend \
@@ -398,7 +398,7 @@ python3 -m sglang.launch_server \
 - Offline MXFP8 quantization (msmodelslim pre-quantized weights, `W8A8_MXFP8` scheme). No `--quantization` flag is needed: the `quant_model_description.json` shipped with the checkpoint selects both the ModelSlim path and the scheme automatically.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/Qwen3-30B-A3B-W8A8-MXFP8 \
     --device npu --attention-backend ascend \
     --host 0.0.0.0 --port 30000 \
@@ -421,7 +421,7 @@ LLM dense W4A8 (MXFP4 4-bit weights + MXFP8 8-bit activations) Linear support wa
 - Online W4A8 quantization (BF16/FP16 weights → MXFP4 at load time):
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --quantization mxfp_w4a8 \
     --device npu --attention-backend ascend \
@@ -443,7 +443,7 @@ SGLang auto-detects offline ModelSlim `W4A8_MXFP` MoE checkpoints from `quant_mo
 
 ```bash Command
 MODEL_PATH=/path/to/w4a8-mxfp4-moe-model
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --device npu --attention-backend ascend \
     --host 0.0.0.0 --port 30000 \
@@ -462,7 +462,7 @@ LLM dense W4A4 (MXFP4 4-bit weights + 4-bit activations) Linear support was adde
 - Online W4A4 quantization (BF16/FP16 weights → dual-level MXFP4 at load time):
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --quantization mxfp4 \
     --device npu --attention-backend ascend \
@@ -485,7 +485,7 @@ SGLang auto-detects offline ModelSlim `W4A4_MXFP4` MoE checkpoints from `quant_m
 
 ```bash Command
 MODEL_PATH=/path/to/w4a4-mxfp4-moe-model
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --device npu --attention-backend ascend \
     --host 0.0.0.0 --port 30000 \

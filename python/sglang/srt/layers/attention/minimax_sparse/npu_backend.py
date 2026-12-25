@@ -804,9 +804,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         main_blocks_per_step: int = 1,
     ):
         """NPU block-sparse PREFILL via the ported triton decode kernels."""
-        from sgl_kernel_npu.operators.attention import (
-            flash_decode_bnsd_with_gqa_share_sparse,
-        )
+        from sgl_kernel_npu.operators import attention
 
         page_size = self.page_size
         head_dim = q.shape[2]
@@ -899,7 +897,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         )
         main_ns = main_num_stages if main_bps == 1 else min(main_num_stages, 1)
 
-        o = flash_decode_bnsd_with_gqa_share_sparse(
+        return idx_o, attention.flash_decode_bnsd_with_gqa_share_sparse(
             q=q,
             sink=None,
             k_cache_bnsd=k_bnsd,
@@ -918,8 +916,6 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             num_warps=main_num_warps,
             num_stages=main_ns,
         )
-
-        return idx_o, o
 
     def _resolve_extend_meta(self, forward_batch: ForwardBatch, q: torch.Tensor):
         """Return (cu_seqlens, seq_lens, prefix_lens); NPU caches per-forward casts."""
