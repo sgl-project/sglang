@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
+
 try:
     from triton.language.extra.cuda import libdevice
 except Exception:  # noqa: BLE001
@@ -21,7 +23,22 @@ except Exception:  # noqa: BLE001
     # Triton prunes, so a None placeholder keeps the kernel importable on gfx950.
     libdevice = None
 
-from sglang.kernels.arch import current_arch
+
+def _pdl_supported() -> bool:
+    """Check if Programmatic Dependent Launch is supported (NVIDIA SM >= 90)."""
+    if not torch.cuda.is_available():
+        return False
+    if getattr(torch.version, "hip", None) is not None:
+        # PDL (gdc_launch_dependents) is NVIDIA Hopper+ only; ROCm has no equivalent.
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability()
+        return major >= 9
+    except Exception:
+        return False
+
+
+_ENABLE_PDL = _pdl_supported()
 
 
 @triton.jit
@@ -60,7 +77,9 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     EXPLICIT_ROPE_FMA: tl.constexpr = False,
     COPY_GATE: tl.constexpr = True,
 ):
-    token = tl.program_id(0)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    token = tl.program_id(0).to(tl.int64)  # token * stride_qg_t overflows int32
     head = tl.program_id(1)
     is_k = head >= NUM_Q_HEADS
     local_head = tl.where(is_k, head - NUM_Q_HEADS, head)
@@ -198,6 +217,8 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     rot_half_block = triton.next_power_of_2(half_rotary)
 
     grid = (T, num_q_heads + num_kv_heads)
+    use_pdl = current_arch().supports_pdl
+    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     _fused_qk_rmsnorm_rope_gate_kernel[grid](
         q_gate,
         k,
@@ -228,11 +249,12 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         HAS_PASS=rotary_dim < head_dim,
         HAS_GATE=has_gate,
         MROPE=mrope,
-        ENABLE_PDL=current_arch().supports_pdl,
+        ENABLE_PDL=use_pdl,
         COPY_GATE=copy_gate,
         # One 64-lane wavefront per (token, head) on ROCm: twice as fast as the
         # default 4 warps at prefill sizes on MI355X.
         **({"num_warps": 1} if torch.version.hip else {}),
+        **pdl_kwargs,
     )
 
     if not has_gate:

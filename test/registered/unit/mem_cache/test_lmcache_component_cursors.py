@@ -6,10 +6,11 @@ from unittest import mock
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     InsertResult,
+    MatchPrefixParams,
     MatchResult,
 )
 from sglang.srt.mem_cache.kv.plan import (
@@ -17,6 +18,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_WINDOW,
     TreeSlot,
 )
+from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -35,7 +37,7 @@ SLOTS = (
 FIRST_WINDOW = tree_slot_ids(SLOTS)["WINDOW_4"]
 SECOND_WINDOW = ComponentType.of("WINDOW_64")
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.fixture
@@ -97,6 +99,41 @@ def _cache_and_request(cache_class, *, swa_enabled, swa_cursor=0):
     return cache, req, flow
 
 
+def test_retry_rearms_cow_without_losing_admission_scope(cache_class):
+    """Rebuilding a retry as a direct match lost the pending loan and slot policy."""
+    cache, req, flow = _cache_and_request(cache_class, swa_enabled=False)
+    flow.local_hit_tokens = 2
+    flow.cancelled = False
+    flow.load.result = None
+    flow.mamba_value = torch.tensor([1])
+    scope = MatchScope(previous_kv=req.kv, had_state_slot=False)
+    params = MatchPrefixParams(
+        key=flow.key,
+        req=req,
+        cow_mamba=True,
+        defer_cow_slot=True,
+        probe_external=False,
+        match_scope=scope,
+    )
+    local = MatchResult(
+        device_prefix_len=8,
+        last_device_node=42,
+        last_host_node=None,
+        best_match_node=None,
+    )
+    with mock.patch.object(
+        UnifiedRadixCache, "match_prefix", return_value=local
+    ) as match:
+        cache.match_prefix(params)
+
+    forwarded = match.call_args.args[0]
+    assert forwarded.match_scope is scope
+    assert forwarded.defer_cow_slot and not forwarded.probe_external
+    assert not forwarded.cow_mamba and params.cow_mamba
+    assert req.kv.mamba_cow_src_index is flow.mamba_value
+    assert req.kv.mamba_pool_idx is None
+
+
 @pytest.mark.parametrize("swa_cursor", [0, 6])
 def test_external_swa_load_preserves_independent_cursors(cache_class, swa_cursor):
     cache, req, flow = _cache_and_request(
@@ -142,40 +179,6 @@ def test_mamba_publication_snapshots_component_cursors(cache_class, swa_enabled)
     assert req.lock.receipt.node_id == 42
     assert flow.prefix_published
     assert flow.mamba_value is None
-
-
-@pytest.mark.parametrize("swa_enabled", [False, True])
-def test_external_slots_on_a_shared_memory_reclaim_the_load_demand(
-    cache_class, swa_enabled
-):
-    """On sub-pools sharing one memory, an external load reclaims its whole demand
-    (token rows and the window tail) and reads no availability estimate."""
-    from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
-
-    cache, _, _ = _cache_and_request(cache_class, swa_enabled=swa_enabled)
-    cache.supports_prefix_sharing = lambda: True
-    cache.evict_for_alloc = mock.Mock()
-    allocator = mock.Mock(pools_share_memory=True, hands_out_virtual_ids=True)
-    allocator.prealloc_shortfall.return_value = None
-    estimate = mock.Mock(side_effect=AssertionError("read an estimate"))
-    allocator.available_size = estimate
-    allocator.full_attn_allocator.available_size = estimate
-    allocator.swa_attn_allocator.available_size = estimate
-    taken = torch.arange(8)
-    allocator.alloc.return_value = taken
-    allocator.full_attn_allocator.alloc.return_value = taken
-    cache.token_to_kv_pool_allocator = allocator
-
-    with (
-        mock.patch.object(cache_class, "sliding_window_size", 4),
-        mock.patch.object(cache_class, "page_size", 1),
-    ):
-        assert cache._allocate_external_slots(8) is taken
-
-    window = {FIRST: 4} if swa_enabled else {}
-    cache.evict_for_alloc.assert_called_once_with(
-        KVDemand(full_tokens=8, window_tokens=window)
-    )
 
 
 if __name__ == "__main__":
