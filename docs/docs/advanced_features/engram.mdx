@@ -119,6 +119,58 @@ Configure the pool through `--engram-config`. Startup logs show the effective en
 world size, assigned pool rank and contributors. Older wheels without the native join and
 synchronization APIs must be upgraded.
 
+### Ascend A5 single-node side-stream overlap
+
+On a single-node A5 MTE pool (`--engram-config '{"placement":"cpu","pool":{"executor":"mte"}}'`),
+the Engram host lookups, WKV projections, eager-extend hashing and DSpark history updates can
+run on an Engram side stream and join the main stream just before each layer's gate, so they
+hide behind the dense layers in front of the consumer instead of serializing on the main
+stream. The default is off; enable both switches on every worker:
+
+```bash
+export SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH=1
+export SGLANG_NPU_ENGRAM_WKV_SIDE_STREAM=1
+# Measured ON configuration: put the WKV projection on the gather stream instead of
+# a separate compute stream (one FIFO stream, one fewer cross-stream event).
+export SGLANG_NPU_ENGRAM_WKV_SHARE_GATHER_STREAM=1
+```
+
+- `SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH` starts each Engram layer's MemFabric lookup on a shared
+  side stream as soon as the hash ids exist, and hashes the n-grams on that stream ahead of the
+  gathers.
+- `SGLANG_NPU_ENGRAM_WKV_SIDE_STREAM` projects the prefetched rows to WKV on the side stream
+  (the gather stream or a separate compute stream) and records an event; `Engram.forward` waits
+  that event right before the gate. Staged rows, mapped-base (A3) pools, AICPU pools,
+  multi-node pools and frozen-buffer overflows keep the inline path.
+- In eager extend, the first Engram layer's lookup is submitted after the first mHC and later
+  Engram layers are submitted just before their consumer layer, so the early lookups do not
+  compete with the dense front layers.
+- In DSpark verify, the post-verify history update and the in-graph static epilogue commit run
+  on the same side stream and join before the verify IO is reused.
+
+Profiling evidence (8 x Ascend 950DT, TP8 / DP8 / EP8, DeepSeek-V4.1-Flash-1214, CANN 9.3.0,
+`torch_npu.profiler` device trace medians; OFF = `SGLANG_NPU_ENGRAM_WKV_SIDE_STREAM=0`, ON = 1):
+
+| Metric | OFF | ON |
+|---|---:|---:|
+| Verify: WKV overlap with main-stream compute (2 layers) | 0% | 100% |
+| Verify: gate-1 + gate-14 main-stream gap (us) | 138.97 | 4.29 |
+| Verify: post-verify history update (us) | 20.05 | 3.62 |
+| Verify: adjacent verify period (us) | 22,419.47 | 22,295.33 |
+| Eager extend: hash overlap with main-stream compute | 0% | 100% |
+| Eager extend: WKV overlap with main-stream compute | 0% | 87.4% |
+| Eager extend: two 512-token chunks (ms) | 518.26 | 510.15 |
+
+![Engram side stream verify timeline](/images/engram_side_stream_verify_timeline.png)
+
+![Engram side stream extend timeline](/images/engram_side_stream_extend_timeline.png)
+
+![Engram side stream summary](/images/engram_side_stream_summary.png)
+
+Pure non-speculative decode was profiled separately: WKV overlap rises from 0% to 99.5%, but
+the step period is neutral because concurrent compute contention adds about the same time back
+on the main stream. The measured benefit is concentrated in DSpark verify and eager extend.
+
 ## Choosing a configuration
 
 - **Small TP groups that are short of KV cache** (TP2, TP4, DP attention over 2 GPUs): use

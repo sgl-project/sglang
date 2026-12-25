@@ -92,6 +92,21 @@ This document provides a list of commonly used environment variables and aims to
       <td>Under DCP, a DSA extend with more new tokens than this gathers <br/> the prefix KV whatever the byte comparison says, because the <br/> query path's FP32 merge grows with the new tokens.</td>
       <td><code>4096</code></td>
     </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH</code></td>
+      <td>For DeepSeek-V4.1 Engram host offload (<code>--engram-config '{"placement":"cpu","pool":{"executor":"mte"}}'</code>): start each Engram layer's MemFabric lookup on a side stream before its consumer layer, and hash the n-grams on that stream ahead of the gathers. Off by default because pre-staging every Engram layer holds extra HBM across the front layers and contends with compute for AIV cores.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENGRAM_WKV_SIDE_STREAM</code></td>
+      <td>With <code>SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH=1</code> on a single-node MTE pool: also run each layer's WKV projection, eager extend hashing and DSpark post-verify history commit on the Engram side stream, joining the main stream just before each gate. Falls back to the inline path for staged rows, mapped-base pools, AICPU pools and multi-node pools.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENGRAM_WKV_SHARE_GATHER_STREAM</code></td>
+      <td>Put the side-stream WKV projection on the gather stream instead of a separate compute stream. One FIFO stream removes the cross-stream event, at the cost of queuing the next layer's gather behind this layer's projection.</td>
+      <td><code>false</code></td>
+    </tr>
   </tbody>
 </table>
 
