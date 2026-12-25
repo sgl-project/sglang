@@ -71,6 +71,7 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
 
         for family, vendor, backend, has_cache in (
             ("nvfp4", "cutedsl", MoeRunnerBackend.LORA_CUTEDSL, True),
+            ("nvfp4", "cutedsl_w4a16", MoeRunnerBackend.LORA_CUTEDSL, True),
             ("fp8", "marlin", MoeRunnerBackend.LORA_MARLIN, True),
             ("fp8", "cutedsl", MoeRunnerBackend.LORA_CUTEDSL, False),
             ("bf16", "triton", MoeRunnerBackend.LORA_TRITON, False),

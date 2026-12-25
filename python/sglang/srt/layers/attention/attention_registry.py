@@ -41,13 +41,39 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 ATTENTION_BACKENDS = {}
+# Filled by register_attention_backend's flags.
+PAGE_MAJOR_KV_LAYOUT_BACKENDS = set()
+FULL_PREFILL_CUDA_GRAPH_BACKENDS = set()
 OOT_LINEAR_ATTENTION_BACKENDS = {}
 HYBRID_GDN_SM100_BACKENDS = {"triton", "trtllm_mha", "fa4", "flashinfer"}
 
 
-def register_attention_backend(name):
+def register_attention_backend(
+    name, *, page_major_kv_layout: bool = False, full_prefill_cuda_graph: bool = False
+):
+    """Register an attention backend factory under ``name``.
+
+    ``page_major_kv_layout``: the backend's kernels read the per-layer K/V views
+    of ``--enable-page-major-kv-layout`` (which ``--enable-unified-memory``
+    implies) by their strides, so it may run on that layout.
+
+    ``full_prefill_cuda_graph``: the backend builds full prefill CUDA graph
+    metadata (``_init_full_cg_prefill_metadata``, as ``FlashAttentionBackend``
+    does), so ``--enable-unified-memory`` keeps FULL prefill graphs for it.
+    """
+
     def decorator(fn):
         ATTENTION_BACKENDS[name] = fn
+        # Re-registering a name replaces its flags too: a stale flag would let the
+        # new factory run on a layout or graph mode it never declared.
+        for flag, backends in (
+            (page_major_kv_layout, PAGE_MAJOR_KV_LAYOUT_BACKENDS),
+            (full_prefill_cuda_graph, FULL_PREFILL_CUDA_GRAPH_BACKENDS),
+        ):
+            if flag:
+                backends.add(name)
+            else:
+                backends.discard(name)
         return fn
 
     return decorator
@@ -118,16 +144,27 @@ def oot_linear_attention_backend_factory(backend_class_name):
     ).get(backend_class_name)
 
 
-def _create_linear_attention_backend(runner, fallback):
-    factory = (
-        oot_linear_attention_backend_factory(
-            f"{fallback.__module__}.{fallback.__qualname__}"
-        )
-        or fallback
+def linear_attention_backend_factory(fallback):
+    """Resolve the backend for construction and pre-capture model preparation."""
+    factory = oot_linear_attention_backend_factory(
+        f"{fallback.__module__}.{fallback.__qualname__}"
     )
+    if factory is not None:
+        return factory
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.kda_backend import (
+            get_linear_attention_backend,
+        )
+
+        return get_linear_attention_backend(fallback)
+    return fallback
+
+
+def _create_linear_attention_backend(runner, fallback):
+    factory = linear_attention_backend_factory(fallback)
     backend = factory(runner)
     if factory is not fallback:
-        logger.info("Using OOT linear attention backend: %s", type(backend).__name__)
+        logger.info("Using linear attention backend: %s", type(backend).__name__)
     return backend
 
 
@@ -215,7 +252,11 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
-    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        is_deepseek_dsa,
+        is_llada_image_text_encoder,
+    )
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
     )
@@ -227,6 +268,13 @@ def create_ascend_backend(runner):
         )
 
         return AscendDSAAttnBackend(runner)
+
+    if is_llada_image_text_encoder(config):
+        from sglang.srt.hardware_backend.npu.attention.ascend_llada2_cfg_backend import (
+            AscendLLaDA2CFGAttnBackend,
+        )
+
+        return AscendLLaDA2CFGAttnBackend(runner)
 
     return AscendAttnBackend(runner)
 
@@ -252,6 +300,15 @@ def create_qsa_backend(runner):
     )
 
     return QwenSparseAttnBackend(runner)
+
+
+@register_attention_backend("sparse_mqa")
+def create_sparse_mqa_backend(runner):
+    from sglang.srt.layers.attention.sparse_mqa_backend import (
+        create_sparse_mqa_backend,
+    )
+
+    return create_sparse_mqa_backend(runner)
 
 
 @register_attention_backend("dsv4")
@@ -491,8 +548,9 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
 
     from sglang.srt.configs.dots3 import Dots3Config
     from sglang.srt.configs.model_config import is_minimax_sparse
+    from sglang.srt.configs.step5 import Step5Config
 
-    if isinstance(runner.model_config.hf_text_config, Dots3Config):
+    if isinstance(runner.model_config.hf_text_config, (Dots3Config, Step5Config)):
         return runner.model_config.hf_text_config.wrap_attention_backend(
             runner, full_attn_backend
         )
@@ -627,26 +685,19 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     ShortConvAttnBackend,
                 )
 
-                linear_attn_backend = ShortConvAttnBackend(runner)
+                linear_attn_backend = ShortConvAttnBackend(
+                    runner,
+                    torch_indexing=isinstance(
+                        mamba2_config(runner.model_config), ZayaConfig
+                    ),
+                )
                 hybrid_backend_cls = ShortConvHybridAttnBackend
             else:
                 linear_attn_backend = Mamba2AttnBackend(runner)
-        elif kimi_linear_config(runner.model_config) is not None:
-            if _is_npu:
-                from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
-                    AscendKDAAttnBackend,
-                    AscendKDAHybridLinearAttnBackend,
-                )
-
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, AscendKDAAttnBackend
-                )
-                hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
-            else:
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, KDAAttnBackend
-                )
-        elif glm5_next_config(runner.model_config) is not None:
+        elif (
+            kimi_linear_config(runner.model_config) is not None
+            or glm5_next_config(runner.model_config) is not None
+        ):
             if _is_npu:
                 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
                     AscendKDAAttnBackend,
@@ -667,6 +718,10 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             spec_result = get_linear_attn_config(runner.model_config.hf_config)
             if spec_result is not None:
                 spec, cfg = spec_result
+                if spec.full_attn_backend_factory_name is not None:
+                    full_attn_backend = import_backend_class(
+                        spec.full_attn_backend_factory_name
+                    )(runner, full_attn_backend)
                 BackendClass = import_backend_class(spec.backend_class_name)
                 linear_attn_backend = _create_linear_attention_backend(
                     runner, BackendClass
@@ -703,6 +758,14 @@ def create_intel_xpu_backend(runner):
 @register_attention_backend("mlu")
 def create_mlu_backend(runner):
     if runner.use_mla_backend:
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        if is_deepseek_dsa(runner.model_config.hf_config):
+            from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
+                MLUDSABackend,
+            )
+
+            return MLUDSABackend(runner)
         from sglang.srt.hardware_backend.mlu.attention.mla_backend import (
             MLUMLABackend,
         )

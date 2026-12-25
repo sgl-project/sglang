@@ -187,56 +187,6 @@ class TestFusedExpertConfig(CustomTestCase):
         self.assertEqual(self._lookup({})["weight"]["dtype"], "fp4")
 
 
-class TestQuarkPerLayerBlockFp8(CustomTestCase):
-    _BLOCK_FP8_CONFIG = {
-        "weight": {
-            "dtype": "fp8_e4m3",
-            "qscheme": "per_block",
-            "block_size": [128, 128],
-            "is_dynamic": False,
-        },
-        "input_tensors": {
-            "dtype": "fp8_e4m3",
-            "qscheme": "per_group",
-            "group_size": 128,
-            "is_dynamic": True,
-        },
-        "output_tensors": None,
-        "bias": None,
-    }
-
-    def _build_bare_config(self) -> QuarkConfig:
-        config = _bare_config()
-        config.quant_config = {
-            "layer_quant_config": {
-                "model.language_model.layers.0.mlp.down_proj": self._BLOCK_FP8_CONFIG
-            },
-            "layer_type_quant_config": {},
-            "global_quant_config": {
-                "weight": {
-                    "dtype": "fp4",
-                    "qscheme": "per_group",
-                    "group_size": 32,
-                    "is_dynamic": False,
-                    "scale_format": "e8m0",
-                },
-                "input_tensors": {
-                    "dtype": "fp4",
-                    "qscheme": "per_group",
-                    "group_size": 32,
-                    "is_dynamic": True,
-                    "scale_format": "e8m0",
-                },
-            },
-        }
-        config.exclude_layers = []
-        config.kv_cache_group = []
-        config.packed_modules_mapping = {}
-        config.excluded_fp8_config = None
-        config._online_quantized_layers = set()
-        return config
-
-
 class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):
     """aiter skips the last intermediate_pad channels of every TP rank, so each
     rank's real checkpoint channels must load at the head of its padded buffer.

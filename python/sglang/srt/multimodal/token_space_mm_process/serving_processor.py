@@ -1,18 +1,27 @@
 import functools
 import os
+from copy import deepcopy
 from typing import Optional
 
 import torch
-from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
+from transformers import (
+    BaseImageProcessor,
+    BatchFeature,
+    PreTrainedTokenizerFast,
+    ProcessorMixin,
+)
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import build_processor_fingerprint
-from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
-from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
-from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
+from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
+from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
@@ -63,6 +72,8 @@ class TokenSpaceSGLangProcessor:
     """
 
     prefer_tokenized_input = True
+    generates_input_ids_from_raw_prompt = True
+    string_content_media_placeholders: Optional[dict[str, str]] = None
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 
@@ -95,6 +106,14 @@ class TokenSpaceSGLangProcessor:
         )
         self._disable_fast_image_processor = mm.image_processor_backend == "pil"
         self._rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
+        self._mm_preprocessing_device = mm.mm_preprocessing_device
+        # nvJPEG and GPU video decode would allocate on the GPU that CPU
+        # preprocessing keeps free.
+        self._gpu_image_decode = None
+        if self._mm_preprocessing_device == "cpu":
+            self._gpu_image_decode = False
+            if self._video_preprocessing_device is None:
+                self._video_preprocessing_device = "cpu"
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=mm.image_processor_backend,
             mm_process_config=mm.mm_process_config,
@@ -107,6 +126,7 @@ class TokenSpaceSGLangProcessor:
                     _processor,
                     disable_fast_image_processor=self._disable_fast_image_processor,
                     rl_on_policy_target=self._rl_on_policy_target,
+                    mm_preprocessing_device=self._mm_preprocessing_device,
                 ),
                 declared=None,
             ),
@@ -142,10 +162,25 @@ class TokenSpaceSGLangProcessor:
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
 
+    def normalize_chat_messages(self, messages, template_kwargs):
+        return self._serving_spec.normalize_chat_messages(
+            self._core._processor, messages, template_kwargs
+        )
+
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        """Send pixel values in the model dtype where the serving spec opts in."""
+        if self._serving_spec.pixel_values_in_model_dtype:
+            # The core casts each item before its host copy, as legacy does.
+            self._core._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+
     @property
     def cudaipc_mmfeature_pool(self):
-        # PositionalEmbedsTransport looks this pool up by name.
+        # None until a feature or an embedding override has allocated the pool.
         return self._feature_transport.cudaipc_mmfeature_pool
+
+    def get_cuda_ipc_pool(self):
+        # Shared with PositionalEmbedsTransport; the first call allocates the pool.
+        return self._feature_transport.get_cuda_ipc_pool()
 
     # Adapted from the device choice in sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_mm_data.
     def _serving_image_processor_device(self) -> Optional[str]:
@@ -159,11 +194,18 @@ class TokenSpaceSGLangProcessor:
                 processor,
                 base_gpu_id=self._server_args.base_gpu_id,
                 rl_on_policy_target=self._rl_on_policy_target,
+                mm_preprocessing_device=self._mm_preprocessing_device,
             )
             if device == "npu":
                 apply_npu_image_preprocess_patches(processor)
             return device
         return None
+
+    @functools.cached_property
+    def _prompt_tokenizer(self):
+        # Clone on the caller thread, only for raw prompts. Processor calls
+        # can change padding/truncation on the original fast tokenizer.
+        return deepcopy(self._core._tokenizer)
 
     async def process_mm_data_async(
         self,
@@ -179,6 +221,16 @@ class TokenSpaceSGLangProcessor:
         """The processor entry; `input_text` holds the request's input_ids when it has them."""
         if input_ids is None and isinstance(input_text, list):
             input_ids = input_text
+        tokenize_prompt = None
+        if input_ids is None:
+            tokenizer = self._prompt_tokenizer
+
+            def tokenize_prompt():
+                # Match TokenizerManager._tokenize_texts for one generation prompt.
+                if isinstance(tokenizer, PreTrainedTokenizerFast):
+                    return tokenizer([input_text])["input_ids"][0]
+                return tokenizer.encode(input_text)
+
         if video_data is None and request_obj is not None:
             video_data = request_obj.video_data
         if audio_data is None and request_obj is not None:
@@ -192,8 +244,10 @@ class TokenSpaceSGLangProcessor:
             video_data,
             audio_data,
             input_ids=input_ids,
+            tokenize_prompt=tokenize_prompt,
             image_device=image_device,
             video_device=video_device,
+            gpu_image_decode=self._gpu_image_decode,
             compute_mrope_positions=True,
             package_output=self._package_output,
         )
@@ -304,7 +358,10 @@ class TokenSpaceSGLangProcessor:
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""
-        return resolve_hf_image_token_counts(self._core._processor, images)
+        image_config = (self._core.mm_process_config or {}).get("image")
+        return resolve_hf_image_token_counts(
+            self._core._processor, images, image_config
+        )
 
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""
