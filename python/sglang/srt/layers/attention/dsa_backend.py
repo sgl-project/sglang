@@ -102,7 +102,6 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     TopkTransformMethod,
 )
 from sglang.srt.layers.attention.dsa.h20_sink_route import (
-    H20_SINK_DECODE_MAX_WORK,
     forward_h20_sink_small_heads,
     h20_sink_decode_kv_splits,
     h20_sink_route_enabled,
@@ -4707,18 +4706,19 @@ class DeepseekSparseAttnBackend(
     _TRITON_SINK_DECODE_MAX_WORK = 64 * 1024
 
     def _use_triton_sink_decode(self, q_nope, kv_cache, page_table_1, attn_sink):
-        max_work = (
-            H20_SINK_DECODE_MAX_WORK
-            if self._h20_sink_route
-            else self._TRITON_SINK_DECODE_MAX_WORK
-        )
         return (
             attn_sink is not None
             and _is_cuda
             and q_nope.shape[1] <= 16
             and q_nope.dtype == torch.bfloat16
             and kv_cache.dtype == torch.bfloat16
-            and q_nope.shape[0] * page_table_1.shape[-1] <= max_work
+            and (
+                # On H20, plain decode keeps split-K decode at any batch size:
+                # its rows share no indices, so the prefill kernels are no faster.
+                self._h20_sink_route
+                or q_nope.shape[0] * page_table_1.shape[-1]
+                <= self._TRITON_SINK_DECODE_MAX_WORK
+            )
         )
 
     def _forward_triton_sink_decode(

@@ -25,9 +25,10 @@ _H20_SINK_MODEL_ARCHS = frozenset(
 _H20_SINK_MAX_HEADS = 16
 _H20_SINK_HEAD_DIM = 576
 _H20_SINK_V_HEAD_DIM = 512
-# Rows and rows x selection width up to which split-K decode beats prefill on H20.
-H20_SINK_DECODE_MAX_ROWS = 256
-H20_SINK_DECODE_MAX_WORK = 512 * 1024
+# Extend and verify calls up to these rows and rows x width run split-K decode;
+# larger ones run prefill, whose union path shares KV across a request's rows.
+_H20_SINK_DECODE_MAX_ROWS = 256
+_H20_SINK_DECODE_MAX_WORK = 512 * 1024
 _H20_SINK_DECODE_MAX_SPLITS = 16
 
 
@@ -88,6 +89,14 @@ def h20_sink_prefill_union(num_heads: int, width: int) -> int:
     return g
 
 
+def use_h20_sink_decode(rows: int, width: int) -> bool:
+    """Whether extend and verify rows on the H20 route run split-K decode rather
+    than prefill. Plain decode always runs split-K decode."""
+    return (
+        rows <= _H20_SINK_DECODE_MAX_ROWS and rows * width <= _H20_SINK_DECODE_MAX_WORK
+    )
+
+
 def use_h20_sink_route(
     *,
     num_heads: int,
@@ -134,10 +143,7 @@ def forward_h20_sink_small_heads(
     ):
         topk_length = topk_length.clamp(max=width)
 
-    if (
-        num_tokens <= H20_SINK_DECODE_MAX_ROWS
-        and num_tokens * width <= H20_SINK_DECODE_MAX_WORK
-    ):
+    if use_h20_sink_decode(num_tokens, width):
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
             _PREFERRED_BLOCK_K,
         )

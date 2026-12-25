@@ -16,6 +16,7 @@ from sglang.srt.layers.attention.dsa.h20_sink_route import (
     h20_sink_decode_kv_splits,
     h20_sink_prefill_union,
     h20_sink_route_enabled,
+    use_h20_sink_decode,
 )
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.speculative.dfly_utils import check_dfly_attention_backends
@@ -92,6 +93,30 @@ def test_h20_union_and_split_heuristics():
     assert h20_sink_prefill_union(4, 2112) == 0
     assert h20_sink_decode_kv_splits(6, 2048, 78, 64) == 16
     assert h20_sink_decode_kv_splits(48, 512, 78, 64) == 1
+
+
+def test_h20_split_k_decode_boundaries():
+    # Extend and verify: split-K decode up to 256 rows and 512 Ki rows x width.
+    assert use_h20_sink_decode(256, 512)
+    assert not use_h20_sink_decode(257, 512)
+    assert use_h20_sink_decode(240, 2176)
+    assert not use_h20_sink_decode(241, 2176)
+    # Plain decode takes split-K decode at any batch size under the route; the
+    # stock dispatch keeps its 64 Ki rows x width cap.
+    route = _DispatchProbeBackend(route=True)
+    stock = _DispatchProbeBackend(route=False)
+    kv = torch.zeros(16, 1, 576, dtype=torch.bfloat16)
+    sink = torch.zeros(8)
+    with patch("sglang.srt.layers.attention.dsa_backend._is_cuda", True):
+        for rows, width, stock_decodes in (
+            (6, 2048, True),
+            (257, 512, False),
+            (1024, 2048, False),
+        ):
+            q = torch.zeros(rows, 8, 512, dtype=torch.bfloat16)
+            table = torch.zeros(rows, width, dtype=torch.int32)
+            assert route._use_triton_sink_decode(q, kv, table, sink)
+            assert stock._use_triton_sink_decode(q, kv, table, sink) is stock_decodes
 
 
 @pytest.mark.parametrize(
