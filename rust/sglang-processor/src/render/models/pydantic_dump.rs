@@ -4,12 +4,29 @@
 use serde_json::{Map, Value, json};
 
 use super::schema_types::normalize_json_schema_types;
+use crate::render::RenderError;
 
-/// The request's `continue_final_message`, coerced as pydantic's `bool`.
+/// The request's `continue_final_message`, coerced as pydantic's `bool`; or
+/// the DeepSeek API spelling of the same continuation, a final assistant
+/// message carrying `prefix: true`, which SGLang's
+/// `map_deepseek_prefix_completion` validator maps onto the flag.
 pub fn continues_final_message(request: &Value) -> Result<bool, String> {
-    request
+    if request
         .get("continue_final_message")
-        .map_or(Ok(false), pydantic_bool)
+        .map_or(Ok(false), pydantic_bool)?
+    {
+        return Ok(true);
+    }
+    Ok(request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .is_some_and(|last| {
+            last["prefix"] == Value::Bool(true)
+                && last["role"]
+                    .as_str()
+                    // Raw input: pydantic lowercases the role only later.
+                    .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        }))
 }
 
 /// `_handle_last_assistant_message`: the `continue_final_message` prefix, taken
@@ -98,6 +115,36 @@ pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
         .collect()
 }
 
+/// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
+/// parse to a JSON object. Nesting beyond serde_json's recursion limit, which
+/// orjson parses, is left to the engine.
+pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
+    if message["role"] != "assistant" {
+        return Ok(());
+    }
+    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
+    for arguments in calls
+        .into_iter()
+        .flatten()
+        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
+    {
+        if let Some(text) = arguments.as_str() {
+            let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
+                if error.to_string().starts_with("recursion limit exceeded") {
+                    RenderError::Declined("deeply nested tool arguments".into())
+                } else {
+                    "Assistant tool call function.arguments must be valid JSON.".into()
+                }
+            })?;
+            if !parsed.is_object() {
+                return Err("Assistant tool call function.arguments must be a JSON object.".into());
+            }
+            *arguments = parsed;
+        }
+    }
+    Ok(())
+}
+
 /// `protocol.py::Function.model_dump()`, after `Tool._propagate_defer_loading`
 /// and `_validate_request`'s schema-type normalization. `Function._serialize`
 /// keeps the keys in the order the client sent them, then the rest as declared,
@@ -154,4 +201,43 @@ pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
         _ => None,
     };
     parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `map_deepseek_prefix_completion`: a final assistant message carrying
+    /// `prefix: true` continues, whatever the role's casing, and wins over an
+    /// explicit `continue_final_message: false`; elsewhere it is ignored.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let prefixed = |role: &str| {
+            json!([
+                {"role": "user", "content": "Hi"},
+                {"role": role, "content": "Hel", "prefix": true},
+            ])
+        };
+        for role in ["assistant", "Assistant"] {
+            let body = json!({"messages": prefixed(role)});
+            assert_eq!(continues_final_message(&body), Ok(true), "{role}");
+        }
+        let body = json!({"messages": prefixed("assistant"), "continue_final_message": false});
+        assert_eq!(continues_final_message(&body), Ok(true));
+
+        for messages in [
+            // `prefix` false or absent leaves the default.
+            json!([{"role": "assistant", "content": "Hel", "prefix": false}]),
+            json!([{"role": "assistant", "content": "Hel"}]),
+            // Only the final message counts, and only an assistant one.
+            json!([
+                {"role": "assistant", "content": "Hel", "prefix": true},
+                {"role": "user", "content": "Hi"},
+            ]),
+            json!([{"role": "user", "content": "Hi", "prefix": true}]),
+        ] {
+            let body = json!({"messages": messages});
+            assert_eq!(continues_final_message(&body), Ok(false), "{messages}");
+        }
+    }
 }

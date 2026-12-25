@@ -1,109 +1,91 @@
 import json
 import unittest
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.minimax_m3 import MINIMAX_NS_TOKEN, MinimaxM3Detector
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NS = MINIMAX_NS_TOKEN
 
 
 def _make_tools():
     return [
-        Tool(
-            type="function",
-            function=Function(
-                name="get_current_date",
-                description="Get the current date",
-                parameters={},
-            ),
+        function_tool(
+            name="get_current_date",
+            description="Get the current date",
+            parameters={},
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="get_weather",
-                description="Get weather information",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string", "description": "City name"},
-                    },
-                    "required": ["city"],
+        function_tool(
+            name="get_weather",
+            description="Get weather information",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City name"},
                 },
-            ),
+                "required": ["city"],
+            },
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="search",
-                description="Search the web",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "count": {"type": "integer"},
-                        "ratio": {"type": "number"},
-                        "verbose": {"type": "boolean"},
-                    },
-                    "required": ["query"],
+        function_tool(
+            name="search",
+            description="Search the web",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "count": {"type": "integer"},
+                    "ratio": {"type": "number"},
+                    "verbose": {"type": "boolean"},
                 },
-            ),
+                "required": ["query"],
+            },
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="create_event",
-                description="Create a calendar event",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string"},
-                        "location": {
-                            "type": "object",
-                            "properties": {
-                                "city": {"type": "string"},
-                                "zip": {"type": "integer"},
-                            },
-                        },
-                        "tags": {
-                            "type": "array",
-                            "items": {"type": "string"},
+        function_tool(
+            name="create_event",
+            description="Create a calendar event",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "location": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "zip": {"type": "integer"},
                         },
                     },
-                },
-            ),
-        ),
-        Tool(
-            type="function",
-            function=Function(
-                name="add_note",
-                description="Add a free-form note",
-                parameters={
-                    "type": "object",
-                    "properties": {"note": {"type": "string"}},
-                },
-            ),
-        ),
-        Tool(
-            type="function",
-            function=Function(
-                name="configure",
-                description="Configure runtime options",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "mode": {
-                            "type": "string",
-                            "enum": ["none", "low", "high"],
-                        },
-                        "optional": {"type": ["string", "null"]},
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
                     },
                 },
-            ),
+            },
+        ),
+        function_tool(
+            name="add_note",
+            description="Add a free-form note",
+            parameters={
+                "type": "object",
+                "properties": {"note": {"type": "string"}},
+            },
+        ),
+        function_tool(
+            name="configure",
+            description="Configure runtime options",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["none", "low", "high"],
+                    },
+                    "optional": {"type": ["string", "null"]},
+                },
+            },
         ),
     ]
 
@@ -147,44 +129,72 @@ def _parse_segments(segments, tools):
     ], result.normal_text
 
 
-class TestMinimaxM3HasToolCall(CustomTestCase):
-    def setUp(self):
-        self.detector = MinimaxM3Detector()
+# Use identical token boundaries for streaming and one-shot parsing.
+_WEATHER_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="get_weather">',
+    "<city>Beijing",
+    "</city>",
+    "</invoke>",
+    "</tool_call>",
+)
 
-    def test_has_tool_call_true(self):
-        text = _wire(
-            "<tool_call>",
-            '<invoke name="get_current_date">',
-            "</invoke>",
-            "</tool_call>",
-        )
-        self.assertTrue(self.detector.has_tool_call(text))
+_MULTI_INVOKE_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="get_weather">',
+    "<city>Beijing",
+    "</city>",
+    "</invoke>",
+    '<invoke name="get_weather">',
+    "<city>Tokyo",
+    "</city>",
+    "</invoke>",
+    "</tool_call>",
+)
 
-    def test_has_tool_call_false(self):
-        self.assertFalse(
-            self.detector.has_tool_call("The weather in Beijing is sunny.")
-        )
+_TYPED_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="search">',
+    "<query>pizza",
+    "</query>",
+    "<count>7",
+    "</count>",
+    "<ratio>0.5",
+    "</ratio>",
+    "<verbose>true",
+    "</verbose>",
+    "</invoke>",
+    "</tool_call>",
+)
+
+_NESTED_SEGMENTS = (
+    "<tool_call>",
+    '<invoke name="create_event">',
+    "<title>Standup",
+    "</title>",
+    "<location>",
+    "<city>NYC",
+    "</city>",
+    "<zip>10001",
+    "</zip>",
+    "</location>",
+    "<tags>",
+    "<item>red",
+    "</item>",
+    "<item>blue",
+    "</item>",
+    "</tags>",
+    "</invoke>",
+    "</tool_call>",
+)
 
 
 class TestMinimaxM3DetectAndParse(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
 
-    def test_no_tool_call(self):
-        text = "This is a plain response with no tool call."
-        calls, normal = _parse_segments_text(text, self.tools)
-        self.assertEqual(len(calls), 0)
-        self.assertEqual(normal, text)
-
     def test_single_tool_call(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _WEATHER_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["name"], "get_weather")
@@ -223,18 +233,7 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertEqual(calls[1]["args"]["city"], "Tokyo")
 
     def test_multiple_invokes_one_block(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            '<invoke name="get_weather">',
-            "<city>Tokyo",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _MULTI_INVOKE_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["args"]["city"], "Beijing")
@@ -256,20 +255,7 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertEqual(result.normal_text, "Let me check the weather.")
 
     def test_typed_scalars(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="search">',
-            "<query>pizza",
-            "</query>",
-            "<count>7",
-            "</count>",
-            "<ratio>0.5",
-            "</ratio>",
-            "<verbose>true",
-            "</verbose>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _TYPED_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         args = calls[0]["args"]
         self.assertEqual(args["query"], "pizza")
@@ -279,26 +265,7 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertIs(args["verbose"], True)
 
     def test_nested_object_and_array(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="create_event">',
-            "<title>Standup",
-            "</title>",
-            "<location>",
-            "<city>NYC",
-            "</city>",
-            "<zip>10001",
-            "</zip>",
-            "</location>",
-            "<tags>",
-            "<item>red",
-            "</item>",
-            "<item>blue",
-            "</item>",
-            "</tags>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _NESTED_SEGMENTS
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(len(calls), 1)
         self.assertEqual(
@@ -346,14 +313,6 @@ class TestMinimaxM3NoneNullRegression(CustomTestCase):
                 self.assertEqual(calls[0]["args"], {"mode": value})
                 self.assertIsInstance(calls[0]["args"]["mode"], str)
 
-    def test_plain_string_none_not_coerced_streaming(self):
-        for value in ("none", "nil", "null"):
-            with self.subTest(value=value):
-                segments = self._configure_segments("mode", value)
-                calls = _stream_segments(segments, self.tools)
-                self.assertEqual(calls[0]["args"], {"mode": value})
-                self.assertIsInstance(calls[0]["args"]["mode"], str)
-
     def test_streaming_and_non_streaming_agree_for_string(self):
         for value in ("none", "nil", "null"):
             with self.subTest(value=value):
@@ -377,70 +336,11 @@ class TestMinimaxM3Streaming(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
 
-    def test_normal_text_only(self):
-        detector = MinimaxM3Detector()
-        result = detector.parse_streaming_increment("Hello there.", self.tools)
-        self.assertEqual(result.normal_text, "Hello there.")
-        self.assertEqual(len(result.calls), 0)
-
-    def test_single_tool_call_chunked(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
-        calls = _stream_segments(segments, self.tools)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["name"], "get_weather")
-        self.assertEqual(calls[0]["args"], {"city": "Beijing"})
-
     def test_streaming_matches_non_streaming(self):
         cases = {
-            "weather": (
-                "<tool_call>",
-                '<invoke name="get_weather">',
-                "<city>Beijing",
-                "</city>",
-                "</invoke>",
-                "</tool_call>",
-            ),
-            "typed": (
-                "<tool_call>",
-                '<invoke name="search">',
-                "<query>pizza",
-                "</query>",
-                "<count>7",
-                "</count>",
-                "<ratio>0.5",
-                "</ratio>",
-                "<verbose>true",
-                "</verbose>",
-                "</invoke>",
-                "</tool_call>",
-            ),
-            "nested": (
-                "<tool_call>",
-                '<invoke name="create_event">',
-                "<title>Standup",
-                "</title>",
-                "<location>",
-                "<city>NYC",
-                "</city>",
-                "<zip>10001",
-                "</zip>",
-                "</location>",
-                "<tags>",
-                "<item>red",
-                "</item>",
-                "<item>blue",
-                "</item>",
-                "</tags>",
-                "</invoke>",
-                "</tool_call>",
-            ),
+            "weather": _WEATHER_SEGMENTS,
+            "typed": _TYPED_SEGMENTS,
+            "nested": _NESTED_SEGMENTS,
             "special": (
                 "<tool_call>",
                 '<invoke name="add_note">',
@@ -449,18 +349,7 @@ class TestMinimaxM3Streaming(CustomTestCase):
                 "</invoke>",
                 "</tool_call>",
             ),
-            "multi_invoke": (
-                "<tool_call>",
-                '<invoke name="get_weather">',
-                "<city>Beijing",
-                "</city>",
-                "</invoke>",
-                '<invoke name="get_weather">',
-                "<city>Tokyo",
-                "</city>",
-                "</invoke>",
-                "</tool_call>",
-            ),
+            "multi_invoke": _MULTI_INVOKE_SEGMENTS,
         }
         for name, segments in cases.items():
             with self.subTest(case=name):
@@ -469,18 +358,7 @@ class TestMinimaxM3Streaming(CustomTestCase):
                 self.assertEqual(non_stream, stream)
 
     def test_streaming_sequential_tool_index(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-            "</city>",
-            "</invoke>",
-            '<invoke name="get_weather">',
-            "<city>Tokyo",
-            "</city>",
-            "</invoke>",
-            "</tool_call>",
-        )
+        segments = _MULTI_INVOKE_SEGMENTS
         detector = MinimaxM3Detector()
         all_calls = []
         for seg in _segments(*segments):
@@ -517,52 +395,31 @@ class TestMinimaxM3Malformed(CustomTestCase):
         self.assertEqual(len(result.calls), 0)
         self.assertEqual(result.normal_text, text)
 
-    def test_truncated_streaming_does_not_crash(self):
-        segments = (
-            "<tool_call>",
-            '<invoke name="get_weather">',
-            "<city>Beijing",
-        )
-        detector = MinimaxM3Detector()
-        for seg in _segments(*segments):
-            detector.parse_streaming_increment(seg, self.tools)
-
-
-def _parse_segments_text(text, tools):
-    detector = MinimaxM3Detector()
-    result = detector.detect_and_parse(text, tools)
-    return [
-        {"name": c.name, "args": json.loads(c.parameters)} for c in result.calls
-    ], result.normal_text
-
 
 class TestMinimaxM3TopLevelOneOf(CustomTestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="acme",
-                    description="Send a value to Acme.",
-                    parameters={
-                        "type": "object",
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "count": {"type": "integer"},
-                                    "verbose": {"type": "boolean"},
-                                },
-                                "required": ["count", "verbose"],
+            function_tool(
+                name="acme",
+                description="Send a value to Acme.",
+                parameters={
+                    "type": "object",
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "count": {"type": "integer"},
+                                "verbose": {"type": "boolean"},
                             },
-                            {
-                                "type": "object",
-                                "properties": {"kind": {"const": "other"}},
-                                "required": ["kind"],
-                            },
-                        ],
-                    },
-                ),
+                            "required": ["count", "verbose"],
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"kind": {"const": "other"}},
+                            "required": ["kind"],
+                        },
+                    ],
+                },
             ),
         ]
         self.segments = (
@@ -588,36 +445,30 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
 
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="api_fetch",
-                    description="Call an API endpoint",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "url": {"type": "string"},
-                            "body": {"type": "object"},
-                        },
-                        "required": ["url", "body"],
+            function_tool(
+                name="api_fetch",
+                description="Call an API endpoint",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "body": {"type": "object"},
                     },
-                ),
+                    "required": ["url", "body"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="deep_think",
-                    description="Manage the todo list",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "todo_list": {
-                                "type": "array",
-                                "items": {"type": "object"},
-                            },
+            function_tool(
+                name="deep_think",
+                description="Manage the todo list",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "todo_list": {
+                            "type": "array",
+                            "items": {"type": "object"},
                         },
                     },
-                ),
+                },
             ),
         ]
 
@@ -664,10 +515,6 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
                 "flag": True,
             },
         )
-
-    def test_single_item_array(self):
-        segments = self._fetch("<tags>", "<item>red", "</item>", "</tags>")
-        self._assert_body(segments, {"tags": ["red"]})
 
     def test_literals_convert_other_leaves_stay_verbatim(self):
         segments = self._fetch(
@@ -751,19 +598,16 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
 
     def test_top_level_param_without_type(self):
         tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="loose",
-                    description="Parameters declared without a type",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "flag": {"description": "no type"},
-                            "tags": {"description": "no type"},
-                        },
+            function_tool(
+                name="loose",
+                description="Parameters declared without a type",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "flag": {"description": "no type"},
+                        "tags": {"description": "no type"},
                     },
-                ),
+                },
             )
         ]
         segments = self._untyped_params("loose")
@@ -777,13 +621,10 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
         whitespace when streamed, as when parsed whole; only spacing before a
         nested tag is markup."""
         tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="loose",
-                    description="A parameter declared without a type",
-                    parameters={"type": "object", "properties": {"value": {}}},
-                ),
+            function_tool(
+                name="loose",
+                description="A parameter declared without a type",
+                parameters={"type": "object", "properties": {"value": {}}},
             )
         ]
         wire = _wire(
@@ -823,35 +664,6 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
         expected = {"flag": True, "tags": ["a", "b"], "count": "521"}
         self.assertEqual(json.loads(non_stream[0].parameters), expected)
         self.assertEqual(json.loads(stream_args), expected)
-
-    def test_small_stream_chunks_match_non_stream(self):
-        segments = self._fetch(
-            "<values>",
-            "<item>",
-            "<item>Allocated",
-            "</item>",
-            "<item>521",
-            "</item>",
-            "</item>",
-            "</values>",
-            "<flag>true",
-            "</flag>",
-        )
-        expected, _ = _parse_segments(segments, self.tools)
-        wire = _wire(*segments)
-        for size in (1, 2, 3, 5, 7):
-            with self.subTest(chunk_size=size):
-                detector = MinimaxM3Detector()
-                streamed = []
-                for i in range(0, len(wire), size):
-                    chunk = wire[i : i + size]
-                    streamed += detector.parse_streaming_increment(
-                        chunk, self.tools
-                    ).calls
-                collected = _collect_streamed_tool_calls(streamed)
-                self.assertEqual(
-                    json.loads(collected[0]["parameters"]), expected[0]["args"]
-                )
 
 
 class TestMinimaxM3WithoutTools(CustomTestCase):

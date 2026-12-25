@@ -170,7 +170,7 @@ def _select_topk_watermark_token(
         & ((cumulative - probabilities) <= top_p)
         & (probabilities >= max_probability * min_p)
     )
-    below_probability_threshold = True
+    below_probability_threshold = max_probability > 0.0
     if APPLY_ENTROPY_GATE:
         candidate_mass = tl.sum(tl.where(is_candidate, probabilities, 0.0), axis=0)
         below_probability_threshold = (
@@ -291,89 +291,6 @@ def _watermark_force_topk_kernel(
         CLEAR_BLOCK_SIZE,
     )
     tl.store(output_token_ids + row, tl.where(row_eligible, token_id, -1))
-
-
-@triton.jit
-def _watermark_partial_argmax_kernel(
-    probabilities,
-    context_hashes,
-    keys,
-    keys_b,
-    mixing_thresholds,
-    partial_scores,
-    partial_token_ids,
-    vocab_size: tl.constexpr,
-    num_splits: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    DUAL_KEY: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    split = tl.program_id(1)
-    token_ids = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    in_bounds = token_ids < vocab_size
-    candidate_probabilities = tl.load(
-        probabilities + row * vocab_size + token_ids,
-        mask=in_bounds,
-        other=0.0,
-    ).to(tl.float32)
-
-    key = tl.load(keys + row).to(tl.uint64)
-    state: tl.uint32 = 0
-    state = murmur3_mix(state, (key & 0xFFFFFFFF).to(tl.uint32))
-    state = murmur3_mix(state, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32))
-    context_hash = tl.load(context_hashes + row).to(tl.uint32)
-    state = murmur3_mix(state, context_hash)
-    state = murmur3_mix(state, token_ids.to(tl.uint32))
-    hashed = fmix32(state ^ 16)
-    if DUAL_KEY:
-        key_b = tl.load(keys_b + row).to(tl.uint64)
-        mask_state: tl.uint32 = 0
-        mask_state = murmur3_mix(mask_state, (key & 0xFFFFFFFF).to(tl.uint32))
-        mask_state = murmur3_mix(mask_state, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32))
-        mask_state = murmur3_mix(mask_state, (key_b & 0xFFFFFFFF).to(tl.uint32))
-        mask_state = murmur3_mix(mask_state, ((key_b >> 32) & 0xFFFFFFFF).to(tl.uint32))
-        mask_state = murmur3_mix(mask_state, context_hash)
-        use_key_a = fmix32(mask_state ^ 20).to(tl.uint64) < tl.load(
-            mixing_thresholds + row
-        ).to(tl.uint64)
-        state_b: tl.uint32 = 0
-        state_b = murmur3_mix(state_b, (key_b & 0xFFFFFFFF).to(tl.uint32))
-        state_b = murmur3_mix(state_b, ((key_b >> 32) & 0xFFFFFFFF).to(tl.uint32))
-        state_b = murmur3_mix(state_b, context_hash)
-        state_b = murmur3_mix(state_b, token_ids.to(tl.uint32))
-        hashed = tl.where(use_key_a, hashed, fmix32(state_b ^ 16))
-    is_candidate = in_bounds & (candidate_probabilities > 0.0)
-    safe_probabilities = tl.where(is_candidate, candidate_probabilities, 1.0)
-    scores = tl.where(
-        is_candidate,
-        _log_uniform_from_hash(hashed) / safe_probabilities,
-        -float("inf"),
-    )
-    local_index = tl.argmax(scores, axis=0, tie_break_left=True)
-    output_offset = row * num_splits + split
-    tl.store(partial_scores + output_offset, tl.max(scores, axis=0))
-    tl.store(partial_token_ids + output_offset, split * BLOCK_SIZE + local_index)
-
-
-@triton.jit
-def _watermark_finalize_argmax_kernel(
-    partial_scores,
-    partial_token_ids,
-    output_token_ids,
-    num_splits: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    row = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK_SIZE)
-    mask = offsets < num_splits
-    scores = tl.load(
-        partial_scores + row * num_splits + offsets,
-        mask=mask,
-        other=-float("inf"),
-    )
-    split = tl.argmax(scores, axis=0, tie_break_left=True)
-    token_id = tl.load(partial_token_ids + row * num_splits + split)
-    tl.store(output_token_ids + row, token_id)
 
 
 @triton.jit
@@ -679,6 +596,7 @@ def _speculative_context_eligible_kernel(
     draft_token_num: tl.constexpr,
     max_contexts_per_req: tl.constexpr,
     HISTORY_BLOCK_SIZE: tl.constexpr,
+    CHECK_PRIOR_ROWS: tl.constexpr,
 ):
     row = tl.program_id(0)
     request_row = row // draft_token_num
@@ -707,11 +625,12 @@ def _speculative_context_eligible_kernel(
         )
         repeated |= tl.sum((previous_hashes == context_hash) & history_mask, axis=0) > 0
         history_offset += HISTORY_BLOCK_SIZE
-    for prior_position in range(draft_token_num):
-        prior_hash = tl.load(
-            context_hashes + request_row * draft_token_num + prior_position
-        ).to(tl.int32)
-        repeated |= (prior_position < draft_position) & (prior_hash == context_hash)
+    if CHECK_PRIOR_ROWS:
+        for prior_position in range(draft_token_num):
+            prior_hash = tl.load(
+                context_hashes + request_row * draft_token_num + prior_position
+            ).to(tl.int32)
+            repeated |= (prior_position < draft_position) & (prior_hash == context_hash)
     tl.store(output_eligible + row, eligible & ~repeated)
 
 
@@ -901,86 +820,9 @@ def _watermark_finalize_and_write_kernel(
     token_id = tl.min(
         tl.where(mask & (scores == max_score), token_ids, 0x7FFFFFFF), axis=0
     )
-    token_id = tl.where(max_score == -float("inf"), 0, token_id)
-    row_eligible = tl.load(eligible + row)
+    row_eligible = tl.load(eligible + row) & (max_score > -float("inf"))
     tl.store(logits + row * vocab_size + token_id, 0.0, mask=row_eligible)
     tl.store(output_token_ids + row, tl.where(row_eligible, token_id, -1))
-
-
-def select_watermark_tokens_triton(
-    probabilities: torch.Tensor,
-    context_hashes: torch.Tensor,
-    keys: torch.Tensor,
-    keys_b: torch.Tensor | None = None,
-    mixing_thresholds: torch.Tensor | None = None,
-) -> torch.Tensor:
-    if probabilities.ndim != 2 or probabilities.dtype != torch.float32:
-        raise ValueError("probabilities must be a 2D float32 tensor")
-    if not probabilities.is_cuda:
-        raise ValueError("Triton watermark selection requires CUDA tensors")
-    batch_size, vocab_size = probabilities.shape
-    if context_hashes.shape != (batch_size,) or context_hashes.dtype != torch.int64:
-        raise ValueError("context_hashes must be int64 with one value per row")
-    if keys.shape != (batch_size,) or keys.dtype != torch.int64:
-        raise ValueError("keys must be int64 with one value per row")
-    if (keys_b is None) != (mixing_thresholds is None):
-        raise ValueError(
-            "dual-key watermark selection requires both key B and mixing thresholds"
-        )
-    dual_key = keys_b is not None
-    if dual_key and (
-        keys_b.shape != (batch_size,)
-        or keys_b.dtype != torch.int64
-        or mixing_thresholds.shape != (batch_size,)
-        or mixing_thresholds.dtype != torch.int64
-    ):
-        raise ValueError("dual-key inputs must be int64 with one value per row")
-    keys_b = keys if keys_b is None else keys_b
-    mixing_thresholds = (
-        context_hashes if mixing_thresholds is None else mixing_thresholds
-    )
-    if not all(
-        tensor.is_cuda and tensor.is_contiguous()
-        for tensor in (probabilities, context_hashes, keys, keys_b, mixing_thresholds)
-    ):
-        raise ValueError("Triton watermark inputs must be contiguous CUDA tensors")
-
-    output_token_ids = torch.empty(
-        batch_size, dtype=torch.int32, device=probabilities.device
-    )
-    if batch_size == 0:
-        return output_token_ids
-
-    num_splits = triton.cdiv(vocab_size, _BLOCK_SIZE)
-    partial_scores = torch.empty(
-        (batch_size, num_splits), dtype=torch.float32, device=probabilities.device
-    )
-    partial_token_ids = torch.empty(
-        (batch_size, num_splits), dtype=torch.int32, device=probabilities.device
-    )
-    _watermark_partial_argmax_kernel[(batch_size, num_splits)](
-        probabilities,
-        context_hashes,
-        keys,
-        keys_b,
-        mixing_thresholds,
-        partial_scores,
-        partial_token_ids,
-        vocab_size=vocab_size,
-        num_splits=num_splits,
-        BLOCK_SIZE=_BLOCK_SIZE,
-        DUAL_KEY=dual_key,
-        num_warps=8,
-    )
-    _watermark_finalize_argmax_kernel[(batch_size,)](
-        partial_scores,
-        partial_token_ids,
-        output_token_ids,
-        num_splits=num_splits,
-        BLOCK_SIZE=triton.next_power_of_2(num_splits),
-        num_warps=1,
-    )
-    return output_token_ids
 
 
 def prepare_watermark_contexts_triton(
@@ -1053,7 +895,7 @@ def prepare_speculative_watermark_contexts_triton(
     req_pool_indices: torch.Tensor,
     draft_tokens: torch.Tensor,
     custom_mask: torch.Tensor,
-    positions: torch.Tensor,
+    positions: torch.Tensor | None,
     context_windows: torch.Tensor,
     watermark_enabled: torch.Tensor,
     top_ks: torch.Tensor,
@@ -1062,11 +904,17 @@ def prepare_speculative_watermark_contexts_triton(
     output_eligible: torch.Tensor,
     draft_token_num: int,
     full_mask: bool,
+    check_prior_rows: bool = True,
 ) -> None:
     batch_size = req_pool_indices.shape[0]
     num_rows = batch_size * draft_token_num
     if num_rows == 0:
         return
+    if full_mask and positions is None:
+        raise ValueError("full_mask watermark verification requires positions")
+    draft_tokens = draft_tokens.contiguous()
+    custom_mask = custom_mask.contiguous()
+    positions_arg = draft_tokens if positions is None else positions.contiguous()
     _speculative_context_hash_kernel[(num_rows,)](
         token_history,
         lengths,
@@ -1074,7 +922,7 @@ def prepare_speculative_watermark_contexts_triton(
         req_pool_indices,
         draft_tokens,
         custom_mask,
-        positions,
+        positions_arg,
         context_windows,
         output_context_hashes,
         output_context_lengths,
@@ -1095,6 +943,7 @@ def prepare_speculative_watermark_contexts_triton(
         draft_token_num=draft_token_num,
         max_contexts_per_req=watermarked_context_hashes.shape[1],
         HISTORY_BLOCK_SIZE=_HISTORY_BLOCK_SIZE,
+        CHECK_PRIOR_ROWS=check_prior_rows,
         num_warps=8,
     )
 
@@ -1111,6 +960,8 @@ def record_speculative_watermark_contexts_triton(
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
         return
+    accept_indices = accept_indices.contiguous()
+    accept_lens = accept_lens.contiguous()
     _record_speculative_contexts_kernel[(batch_size,)](
         watermarked_context_hashes,
         num_watermarked_contexts,
@@ -1136,6 +987,8 @@ def append_speculative_watermark_tokens_triton(
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
         return
+    accept_tokens = accept_tokens.contiguous()
+    accept_lens = accept_lens.contiguous()
     _append_speculative_watermark_tokens_kernel[(batch_size,)](
         token_history,
         lengths,

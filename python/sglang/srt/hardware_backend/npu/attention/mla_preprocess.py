@@ -5,13 +5,23 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35, npu_format_cast
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
 from sglang.srt.runtime_context import get_disagg
-from sglang.srt.utils import get_bool_env_var
+from sglang.srt.utils import get_bool_env_var, is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators.attention import mla_prolog_v3
+    from sgl_kernel_npu.operators.mem_cache import kv_rmsnorm_rope_cache
+    from sgl_kernel_npu.operators.quant import (
+        dynamic_mx_quant,
+        dynamic_quant,
+    )
+    from sgl_kernel_npu.operators.rope import interleave_rope
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -82,16 +92,20 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         qk_rope_head_dim,
         v_head_dim,
         quant_config: Optional["QuantizationConfig"] = None,
+        kv_quant_scheme=None,
+        q_b_proj_qrep_weight: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         self.qkv_a_proj = fused_qkv_a_proj_with_mqa
         self.q_a_layernorm = q_a_layernorm
         self.kv_a_layernorm = kv_a_layernorm
         self.q_b_proj = q_b_proj
+        self.q_b_proj_qrep_weight = q_b_proj_qrep_weight
         self.w_kc = w_kc.contiguous()
         self.rotary_emb = rotary_emb
         self.layer_id = layer_id
         self.quant_config = quant_config
+        self.kv_quant_scheme = kv_quant_scheme
         self.has_preprocess_weights = False
         self.dtype = None
 
@@ -107,6 +121,12 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             q_b_scale.view(1, -1).to(torch.float) if q_b_scale is not None else None
         )
         self.is_npu_arch35 = is_npu_arch35()
+        self.no_rope_mlaprolog = None
+        if rotary_emb is None:
+            # MLAProlog V4 supports no-RoPE with BF16 or FP8 KV.
+            from sgl_kernel_npu.operators.attention import mlaprolog_v4
+
+            self.no_rope_mlaprolog = mlaprolog_v4
 
         # Resolve the MLAProlog mode once from the loaded projection methods.
         # INT8 dtype alone cannot distinguish static from dynamic W8A8.
@@ -297,7 +317,7 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             (self.q_lora_rank, self.num_local_heads * self.qk_head_dim),
         )
         if self.weight_quant_mode == 2:
-            if self.rotary_emb.is_neox_style:
+            if self.rotary_emb is not None and self.rotary_emb.is_neox_style:
                 raise RuntimeError("Dynamic INT8 MLAProlog requires interleaved RoPE")
             # ModelSlim has already transposed INT8 weights to [K, N].
             for norm in (self.q_a_layernorm, self.kv_a_layernorm):
@@ -329,6 +349,12 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             )
             self.q_b_proj_scale = (
                 self.q_b_proj.weight_scale.float().view(1, -1).contiguous()
+            )
+            # A packed INT8 KV cache takes an FP32 [1] clip factor. Alpha=1
+            # matches the pool writer's unclipped dynamic quantization; it is
+            # created once so warmup and graph capture reuse the tensor.
+            self.k_nope_clip_alpha = torch.ones(
+                1, dtype=torch.float32, device=qkv_weight.device
             )
         elif self.weight_quant_mode == 3:
             checkpoint_scales = []
@@ -362,7 +388,10 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         elif self.weight_quant_mode in (0, 1):
             qkv_weight = self.qkv_a_proj.weight.data.transpose(0, 1)
             if self.weight_quant_mode == 0:
-                qb_weight = self.q_b_proj.weight.data.transpose(0, 1).contiguous()
+                qb_weight = self.q_b_proj_qrep_weight
+                if qb_weight is None:
+                    qb_weight = self.q_b_proj.weight.data
+                qb_weight = qb_weight.transpose(0, 1).contiguous()
             else:
                 qb_weight = self.q_b_proj.weight
         else:
@@ -378,6 +407,7 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         self.q_b_proj_weight = (
             qb_weight if self.weight_quant_mode == 1 else npu_format_cast(qb_weight)
         )
+        self.q_b_proj_qrep_weight = None
 
         # Dynamic INT8 keeps the original projections for extend and indexers.
         if self.weight_quant_mode != 2 and get_disagg().disaggregation_mode != "null":
@@ -425,7 +455,11 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
             )
             q = self.q_a_layernorm(q_lowrank)
-            q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+            if self.q_b_proj_qrep_weight is not None:
+                q = F.linear(q, self.q_b_proj_qrep_weight)
+            else:
+                q = self.q_b_proj(q)[0]
+            q = q.view(-1, self.num_local_heads, self.qk_head_dim)
         else:
             q = self.q_proj(hidden_states)[0].view(
                 -1, self.num_local_heads, self.qk_head_dim
@@ -442,7 +476,7 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         q_pe = q_pe.view(-1, self.num_local_heads, 1, self.qk_rope_head_dim)
         cos = cos.view(-1, 1, 1, self.qk_rope_head_dim)
         sin = sin.view(-1, 1, 1, self.qk_rope_head_dim)
-        q_pe = torch.ops.npu.npu_interleave_rope(q_pe, cos, sin)  # (B,N,S,D)
+        q_pe = interleave_rope(q_pe, cos, sin)  # (B,N,S,D)
         q_pe = q_pe.view(cos.shape[0], self.num_local_heads, self.qk_rope_head_dim)
 
         latent_cache = latent_cache.view(
@@ -462,7 +496,7 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             1,
             get_attn_backend().qk_rope_head_dim,
         )
-        k_rope, k_nope, _, _ = torch.ops.npu.npu_kv_rmsnorm_rope_cache(
+        k_rope, k_nope, _, _ = kv_rmsnorm_rope_cache(
             latent_cache,
             self.kv_a_layernorm.weight,
             cos,
@@ -477,6 +511,9 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         return (q_pe, k_rope, q_nope, k_nope, forward_batch, zero_allocator, positions)
 
     def forward_mlapo(self, positions, hidden_states, forward_batch, zero_allocator):
+        # Imported lazily so this module stays importable on CPU-only hosts.
+        from sgl_kernel_npu.operators.attention import mla_preprocess
+
         input_dtype = hidden_states.dtype
         if not self.has_preprocess_weights:
             self.preprocess_weights(hidden_states)
@@ -517,7 +554,7 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         else:
             q_a_layernorm_bias = self.dummy
 
-        torch.ops.npu.mla_preprocess(
+        mla_preprocess(
             hidden_states,
             self.dummy,
             self.dummy,
@@ -566,11 +603,20 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         if not self.has_preprocess_weights:
             self.mlaprolog_preprocess_weight()
             self.has_preprocess_weights = True
-        self.cos, self.sin = self.get_sin_cos(positions)
+        if self.no_rope_mlaprolog is not None:
+            self.cos = self.sin = None
+        else:
+            self.cos, self.sin = self.get_sin_cos(positions)
         k_cache, v_cache, slot_mapping = self.get_kv_cache_and_cache_idx(forward_batch)
         pool = get_token_to_kv_pool()
         packed = pool.dsa_kv_cache_store_fp8
-        if packed and self.weight_quant_mode != 3:
+        packed_int8 = packed and k_cache.dtype == torch.int8
+        if packed_int8 and self.weight_quant_mode != 2:
+            raise RuntimeError(
+                "Packed INT8 KV with MLAProlog requires dynamic INT8 QKV-A and "
+                "Q-B weights; use BF16 draft KV for BF16 draft weights"
+            )
+        if packed and not packed_int8 and self.weight_quant_mode != 3:
             raise RuntimeError(
                 "Packed FP8 KV with MLAProlog requires MXFP8 QKV-A and Q-B weights; "
                 "use BF16 draft KV for BF16 draft weights"
@@ -578,17 +624,15 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         token_x = hidden_states
         if self.weight_quant_mode == 2:
             if any(
-                t.dtype != torch.bfloat16
-                for t in (hidden_states, k_cache, v_cache, self.w_kc)
-            ):
+                t.dtype != torch.bfloat16 for t in (hidden_states, v_cache, self.w_kc)
+            ) or k_cache.dtype != (torch.int8 if packed_int8 else torch.bfloat16):
                 raise RuntimeError(
-                    "Dynamic INT8 MLAProlog requires BF16 activations and KV cache"
+                    "Dynamic INT8 MLAProlog requires BF16 activations and "
+                    "BF16 or packed INT8 KV cache"
                 )
-            token_x, token_x_scale = torch.ops.npu.npu_dynamic_quant(
-                hidden_states.contiguous()
-            )
+            token_x, token_x_scale = dynamic_quant(hidden_states.contiguous())
         elif self.weight_quant_mode == 3:
-            token_x, token_x_scale = torch.ops.npu.npu_dynamic_mx_quant(
+            token_x, token_x_scale = dynamic_mx_quant(
                 hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous(),
                 axis=1,
                 dst_type=torch.float8_e4m3fn,
@@ -626,7 +670,7 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
                 dequant_scale_w_dq=self.qkv_a_proj_scale_q,
                 dequant_scale_w_dkv_kr=self.qkv_a_proj_scale_kv,
                 dequant_scale_w_uq_qr=self.q_b_proj_scale,
-                kv_cache_quant_mode=0,
+                kv_cache_quant_mode=3 if packed else 0,
                 query_quant_mode=0,
             )
         elif self.weight_quant_mode == 3:
@@ -643,12 +687,25 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             mla_prolog_input_args["dequant_scale_w_uq_qr"] = self.q_b_proj_weight_scale
         if packed:
             mla_prolog_input_args.update(
-                ckvkr_repo_mode=1, quant_scale_repo_mode=1, tile_size=128
+                ckvkr_repo_mode=1,
+                quant_scale_repo_mode=1,
+                # The pool's record tile, with a fallback for pool objects
+                # that do not carry the attribute.
+                tile_size=getattr(pool, "quant_block_size", None)
+                or DSA_KV_QUANT_BLOCK_SIZE,
             )
-        import torch_npu
-
-        q_nope, q_pe, dequant_scale_q_nope, qr, dequant_q_norm = (
-            torch_npu.npu_mla_prolog_v3(**mla_prolog_input_args)
+            if packed_int8:
+                mla_prolog_input_args["k_nope_clip_alpha"] = self.k_nope_clip_alpha
+        if self.kv_quant_scheme is not None:
+            mla_prolog_input_args.update(
+                kv_cache_quant_mode=1,
+                query_quant_mode=1,
+                quant_scale_ckv=self.kv_quant_scheme.k_inv_scale.view(1),
+                query_norm_flag=False,
+            )
+        mlaprolog = self.no_rope_mlaprolog or mla_prolog_v3
+        q_nope, q_pe, dequant_scale_q_nope, qr, dequant_q_norm = mlaprolog(
+            **mla_prolog_input_args
         )
         if self.weight_quant_mode == 0:
             dequant_q_norm = None
@@ -657,7 +714,8 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         if self.weight_quant_mode == 2 and q_nope.dtype != torch.bfloat16:
             raise RuntimeError(
                 "This torch_npu/CANN MLAProlog implementation does not return BF16 "
-                "query for weight_quant_mode=2, kv_cache_quant_mode=0"
+                "query for weight_quant_mode=2, "
+                f"kv_cache_quant_mode={mla_prolog_input_args['kv_cache_quant_mode']}"
             )
         return (
             q_pe,
@@ -668,24 +726,54 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             forward_batch,
             positions,
             dequant_q_norm,
+            dequant_scale_q_nope,
         )
 
     def uses_mlaprolog(self) -> bool:
-        _is_dsa_mlaprolog = (
-            self.is_npu_arch35 or self.weight_quant_mode == 2
-        ) and get_token_to_kv_pool().index_head_dim is not None
-        return _is_dsa_mlaprolog or (
-            hasattr(self.quant_config, "ignore")
-            and any(re.fullmatch(r".*kv_b_proj", l) for l in self.quant_config.ignore)
-            # Other ModelSlim projections retain the legacy MLAPO path.
-            and not (
-                hasattr(self.qkv_a_proj.quant_method, "quantization_config")
-                and self.qkv_a_proj.quant_method.quantization_config.get_name()
-                == "modelslim"
+        return self._uses_mlaprolog(
+            self.weight_quant_mode, self.rotary_emb, self.quant_config, self.qkv_a_proj
+        )
+
+    @staticmethod
+    def _uses_mlaprolog(
+        weight_quant_mode, rotary_emb, quant_config, qkv_a_proj
+    ) -> bool:
+        return (
+            is_npu_arch35()
+            or (rotary_emb is None and weight_quant_mode in (0, 2))
+            or (
+                weight_quant_mode == 2
+                and get_token_to_kv_pool().index_head_dim is not None
+            )
+            or (
+                hasattr(quant_config, "ignore")
+                and any(
+                    re.fullmatch(r".*kv_b_proj", name) for name in quant_config.ignore
+                )
+                # Other ModelSlim projections retain the legacy MLAPO path.
+                and not (
+                    hasattr(qkv_a_proj.quant_method, "quantization_config")
+                    and qkv_a_proj.quant_method.quantization_config.get_name()
+                    == "modelslim"
+                )
             )
         )
 
-    def forward(self, positions, hidden_states, forward_batch, zero_allocator):
+    @classmethod
+    def uses_bf16_mlaprolog(cls, m) -> bool:
+        return m.q_b_proj.weight.dtype == torch.bfloat16 and cls._uses_mlaprolog(
+            0, m.rotary_emb, m.quant_config, m.fused_qkv_a_proj_with_mqa
+        )
+
+    def forward(
+        self,
+        positions,
+        hidden_states,
+        forward_batch,
+        zero_allocator,
+        *,
+        return_q_descale=False,
+    ):
         # assert self.quant_config and self.quant_config.get_name() == "modelslim"
         # route by `qkv_a_proj` quant type as MTP layers can be unquantized
         _is_w8a8 = (
@@ -695,13 +783,24 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         )
         # with the mlaprolog enabled, the kv_b_proj layers are unquantized
         _is_mlaprolog = self.uses_mlaprolog()
+        packed = getattr(get_token_to_kv_pool(), "dsa_kv_cache_store_fp8", False)
+        if packed and not _is_mlaprolog:
+            raise RuntimeError(
+                "Packed KV cache requires MLAProlog preprocessing; the legacy "
+                "MLAPO and RMSNorm cache paths cannot write packed records. "
+                "Unset SGLANG_NPU_USE_MLAPO or use BF16 KV cache."
+            )
+        q_descale = None
         if _is_w8a8 and not _is_mlaprolog:
-            return self.forward_mlapo(
+            result = self.forward_mlapo(
                 positions, hidden_states, forward_batch, zero_allocator
             )
         elif _is_mlaprolog:
-            return self.forward_mlaprolog(positions, hidden_states, forward_batch)
+            result = self.forward_mlaprolog(positions, hidden_states, forward_batch)
+            result, q_descale = result[:-1], result[-1]
         else:
-            return self.forward_absorb_prepare_npu_rms_norm_cache(
+            result = self.forward_absorb_prepare_npu_rms_norm_cache(
                 positions, hidden_states, forward_batch, zero_allocator
             )
+        # Existing callers keep the original 7/8-item result.
+        return (result, q_descale) if return_q_descale else result
