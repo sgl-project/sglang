@@ -5,7 +5,7 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
 
 import msgspec
@@ -440,14 +440,23 @@ def release_decode_cuda_graph(
         current_platform.synchronize()
 
 
-def release_graph_runners(*, runners: Iterable[Optional[BaseRunner]]) -> int:
+@runtime_checkable
+class _CleanableGraphRunner(Protocol):
+    def cleanup(self) -> None: ...
+
+
+def release_graph_runners(
+    *, runners: Iterable[Optional[BaseRunner | _CleanableGraphRunner]]
+) -> int:
     """Free the captured graphs of every graph runner in ``runners``, once each,
     and return how many were freed. Eager and CPU runners hold none; anything
     else is reported, not skipped silently."""
-    graph_runners: dict[int, BaseCudaGraphRunner] = {}
+    cleanups: dict[int, Callable[[], None]] = {}
     for runner in runners:
         if isinstance(runner, BaseCudaGraphRunner):
-            graph_runners[id(runner)] = runner
+            cleanups[id(runner)] = runner.backend.cleanup
+        elif isinstance(runner, _CleanableGraphRunner):
+            cleanups[id(runner)] = runner.cleanup
         elif runner is not None and not isinstance(
             runner, (BaseRunner, CPUGraphRunner)
         ):
@@ -455,13 +464,13 @@ def release_graph_runners(*, runners: Iterable[Optional[BaseRunner]]) -> int:
                 "Not releasing graphs held by %s: not a graph runner",
                 type(runner).__name__,
             )
-    if not graph_runners:
+    if not cleanups:
         return 0
     current_platform.synchronize()
-    for runner in graph_runners.values():
-        runner.backend.cleanup()
+    for cleanup in cleanups.values():
+        cleanup()
     current_platform.synchronize()
-    return len(graph_runners)
+    return len(cleanups)
 
 
 def drop_elastic_cuda_graph_state(
