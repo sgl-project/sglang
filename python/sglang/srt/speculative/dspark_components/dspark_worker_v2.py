@@ -89,6 +89,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
     draft_folds_static_commit,
+    launch_engram_commit,
     target_model_type,
 )
 from sglang.srt.speculative.online_acceptance_estimator import (
@@ -1433,8 +1434,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             folded_accept and not run_compact and epilogue.folds_engram_commit
         )
         # The static verify graph committed the engram history when it folded the accept.
+        engram_done = None
         if not engram_in_graph:
-            self.model_runner.ngram_embedding_manager.update_after_verify(
+            manager = self.model_runner.ngram_embedding_manager
+            engram_done = launch_engram_commit(
+                manager.engram_hasher,
+                manager.update_after_verify,
                 verify_ids_2d=verify_ids_2d,
                 req_pool_indices=batch.req_pool_indices,
                 accept_lens=accept.accept_lens,
@@ -1487,6 +1492,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs=bs,
                     run_compact=run_compact,
                 )
+        if engram_done is not None:
+            # Keep verify inputs live through the async history update.
+            torch.npu.current_stream().wait_event(engram_done)
         logits_output.hidden_states = None
 
         self._observers.observe_verify_step(
