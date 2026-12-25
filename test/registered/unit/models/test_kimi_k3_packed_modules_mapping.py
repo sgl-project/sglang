@@ -6,6 +6,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.models import kimi_k3
@@ -61,23 +64,28 @@ class TestKimiK3PackedModulesMapping(CustomTestCase):
 
 
 class TestKimiK3PackedExpertLoader(CustomTestCase):
-    """WNA16 packed parameters must actually be written; they must not be silently
-    dropped after the name remapping."""
+    """Check the actual expert writes as well as the names reported by the loader."""
 
     def test_packed_names_follow_quantization_and_npu_layout(self):
         # (quant_name, quant_format, sail, npu, expected suffix)
         cases = (
             ("mxfp4", None, False, False, "weight"),
             ("mxfp4", None, False, True, "weight_packed"),
-            # Only SAIL keys the remap on MXFP4, since it also serves WNA16.
+            # SAIL uses the instantiated fused parameter, including mixed formats.
             ("mxfp4", None, True, False, "weight"),
-            ("compressed-tensors", "pack-quantized-mxfp4", True, False, "weight"),
+            ("compressed-tensors", "mxfp4-pack-quantized", True, False, "weight"),
+            ("compressed-tensors", "mixed-precision", True, False, "weight"),
+            ("compressed-tensors", "mixed-precision", True, False, "weight_packed"),
             ("compressed-tensors", "pack-quantized", True, False, "weight_packed"),
             (None, None, True, False, "weight_packed"),
         )
         for quant_name, quant_format, sail, npu, suffix in cases:
             with self.subTest(
-                quant_name=quant_name, quant_format=quant_format, sail=sail, npu=npu
+                quant_name=quant_name,
+                quant_format=quant_format,
+                sail=sail,
+                npu=npu,
+                suffix=suffix,
             ):
                 param = torch.nn.Parameter(torch.zeros(2, 4), requires_grad=False)
                 expected = torch.arange(1, 9, dtype=torch.float32).reshape(2, 4)
@@ -87,18 +95,14 @@ class TestKimiK3PackedExpertLoader(CustomTestCase):
 
                 param.weight_loader = copy_expert
                 target_name = f"model.layers.0.mlp.experts.w2_{suffix}"
-                quant_config = (
-                    SimpleNamespace(
-                        get_name=lambda: quant_name,
-                        quant_format=quant_format,
-                        # Stands in for CompressedTensorsConfig._is_mxfp4_moe.
-                        _is_mxfp4_moe=lambda layer_name: (
-                            "mxfp4" in (quant_format or "")
-                        ),
+                if quant_name == "compressed-tensors":
+                    quant_config = CompressedTensorsConfig.from_config(
+                        {"format": quant_format}
                     )
-                    if quant_name is not None
-                    else None
-                )
+                elif quant_name is not None:
+                    quant_config = SimpleNamespace(get_name=lambda: quant_name)
+                else:
+                    quant_config = None
                 # Skip the model build and GPU post-processing while still running
                 # the real load_weights name resolution.
                 model = SimpleNamespace(
