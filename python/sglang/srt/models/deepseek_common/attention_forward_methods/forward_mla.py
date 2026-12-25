@@ -81,6 +81,23 @@ _DSA_QFP8_ON_ALT = os.environ.get("SGLANG_OPT_DSA_QFP8_ON_ALT", "0").strip() not
     "0",
 )
 
+# SGLANG_OPT_H26_ABSORB_STREAM=1 (H26): on the absorb-under-indexer path, the q chain (q_b, w_kc bmm, FP8 cast)
+# runs on its own stream and the no-RoPE KV write on another, both forked from the q/kv norms, instead of
+# queueing on alt_stream behind the indexer's k-pool write (verify / draft extend) or behind each other (draft
+# decode). Same kernels, same inputs: bit-exact.
+_H26_ABSORB_STREAM = os.environ.get("SGLANG_OPT_H26_ABSORB_STREAM", "0").strip() not in (
+    "",
+    "0",
+)
+_H26_STREAMS = None
+
+
+def _h26_streams():
+    global _H26_STREAMS
+    if _H26_STREAMS is None:
+        _H26_STREAMS = (torch.cuda.Stream(), torch.cuda.Stream())
+    return _H26_STREAMS
+
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
@@ -551,6 +568,17 @@ class DeepseekMLAForwardMixin:
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
+                h26 = (
+                    _H26_ABSORB_STREAM
+                    and self.dsa_decode_absorb_under_indexer
+                    and not q_replicate_active
+                    and self._decode_absorb_on_alt_stream()
+                    and uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
+                    and self.rotary_emb is None
+                )
+                if h26:
+                    h26_fork = torch.cuda.Event()
+                    h26_fork.record(current_stream)
                 if not self.dsa_decode_absorb_under_indexer:
                     k_nope = k_nope.unsqueeze(1)
                 if self.should_run_indexer(prev_topk_indices):
@@ -563,7 +591,44 @@ class DeepseekMLAForwardMixin:
                     topk_indices = maybe_capture_indexer_topk(
                         self.layer_id, prev_topk_indices
                     )
-                if self.dsa_decode_absorb_under_indexer:
+                if h26:
+                    # Captured after the indexer, as below, but on two fresh streams forked from the
+                    # norms: the q chain does not wait for the indexer's alt-stream k-pool write, and the
+                    # KV write does not wait for the q chain.
+                    abs_s, kv_s = _h26_streams()
+                    abs_s.wait_event(h26_fork)
+                    kv_s.wait_event(h26_fork)
+                    k_nope = k_nope.unsqueeze(1)
+                    with torch.cuda.stream(kv_s):
+                        k_pe_kv = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
+                        get_token_to_kv_pool().set_mla_kv_buffer(
+                            self.attn_mqa,
+                            KVWriteLoc.for_batch(forward_batch),
+                            k_nope,
+                            k_pe_kv,
+                        )
+                        self._kv_cache_saved_early = True
+                    with torch.cuda.stream(abs_s):
+                        q = self.q_b_proj_forward(q)
+                        q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+                        q_nope_out_alt = torch.bmm(
+                            q_nope.transpose(0, 1), self.w_kc
+                        ).transpose(0, 1)
+                        if (
+                            _DSA_QFP8_ON_ALT
+                            and k_pe.shape[-1] == 0
+                            and get_attn_backend().kv_cache_dtype == torch.float8_e4m3fn
+                        ):
+                            q_fp8 = torch.empty(
+                                q_nope_out_alt.shape,
+                                dtype=torch.float8_e4m3fn,
+                                device=q_nope_out_alt.device,
+                            )
+                            q_fp8.copy_(q_nope_out_alt)
+                            q_nope_out_alt = q_fp8
+                    current_stream.wait_stream(abs_s)
+                    current_stream.wait_stream(kv_s)
+                elif self.dsa_decode_absorb_under_indexer:
                     # Captured after the indexer: replay follows the first-captured
                     # parent's stream; alt first would run the layer's rest on a new one.
                     with torch.cuda.stream(self.alt_stream):

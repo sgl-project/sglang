@@ -1,5 +1,7 @@
 from typing import Optional, Tuple
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -1787,6 +1789,139 @@ def _kpool_write_tail_and_maybe_compress_kernel(
             tl.store(buf_fp32_ptr + out_s_offset, scale)
 
 
+@triton.jit
+def _kpool_write_tail_and_maybe_compress_par_kernel(
+    key_ptr,
+    score_ptr,
+    tail_k_ptr,
+    tail_score_ptr,
+    ape_ptr,
+    req_pool_indices_ptr,
+    write_start_ptr,
+    tail_logical_start_ptr,
+    write_loc_ptr,
+    out_cache_loc_ptr,
+    effective_n_ptr,
+    buf_fp8_ptr,
+    buf_fp32_ptr,
+    key_stride_0,
+    score_stride_0,
+    tail_stride_0,
+    tail_stride_1,
+    ape_stride_0,
+    write_loc_stride_0,
+    N: tl.constexpr,
+    POOL_SIZE: tl.constexpr,
+    TAIL_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    INDEX_PAGE_SIZE: tl.constexpr,
+    BUF_NUMEL_PER_PAGE: tl.constexpr,
+    S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
+    PRESHUFFLE_TILE: tl.constexpr,
+    ROUND_SCALE: tl.constexpr,
+    HAS_EFFECTIVE_N: tl.constexpr,
+):
+    """SGLANG_OPT_H26_KPOOL_PAR: _kpool_write_tail_and_maybe_compress_kernel with grid (bs, 1 + MAX_CLOSED_POOLS).
+    Program 0 writes the N new rows into the tail ring; program 1 + p compresses closed pool p. A pool slot
+    holding a row written by this launch is read from key/score cast through the tail dtype (the value the
+    store-then-load of the serial kernel returns); older slots are read from the tail, which this launch does
+    not overwrite (TAIL_SIZE >= POOL_SIZE + N). Per-element math is unchanged."""
+    b = tl.program_id(0)
+    j = tl.program_id(1)
+    cache_loc_0 = tl.load(out_cache_loc_ptr + b * N)
+    if cache_loc_0 == 0:
+        return
+
+    req = tl.load(req_pool_indices_ptr + b)
+    write_start = tl.load(write_start_ptr + b)
+    offs = tl.arange(0, BLOCK_D)
+    dim_mask = offs < HEAD_DIM
+
+    if j == 0:
+        for i_n in tl.static_range(0, N):
+            row = b * N + i_n
+            k = tl.load(key_ptr + row * key_stride_0 + offs, mask=dim_mask)
+            s = tl.load(score_ptr + row * score_stride_0 + offs, mask=dim_mask)
+            phys = (write_start + i_n) % TAIL_SIZE
+            dst = req * tail_stride_0 + phys * tail_stride_1 + offs
+            tl.store(tail_k_ptr + dst, k, mask=dim_mask)
+            tl.store(tail_score_ptr + dst, s, mask=dim_mask)
+    else:
+        p = j - 1
+        if HAS_EFFECTIVE_N:
+            gate_n = tl.load(effective_n_ptr + b).to(tl.int32)
+        else:
+            gate_n = N
+        base_pool = write_start // POOL_SIZE
+        n_pool = (write_start + gate_n) // POOL_SIZE - base_pool
+        if p < n_pool:
+            base0 = tl.load(tail_logical_start_ptr + b)
+            base = base0 + p * POOL_SIZE
+            m = tl.full((BLOCK_D,), -float("inf"), tl.float32)
+            acc = tl.full((BLOCK_D,), 0.0, tl.float32)
+            denom = tl.full((BLOCK_D,), 0.0, tl.float32)
+            for slot in tl.static_range(0, POOL_SIZE):
+                logical = base + slot
+                i_new = logical - write_start
+                is_new = i_new >= 0
+                row = b * N + tl.maximum(i_new, 0)
+                phys = logical % TAIL_SIZE
+                off = req * tail_stride_0 + phys * tail_stride_1 + offs
+                sc_new = (
+                    tl.load(score_ptr + row * score_stride_0 + offs, mask=dim_mask & is_new, other=0.0)
+                    .to(tail_score_ptr.dtype.element_ty)
+                    .to(tl.float32)
+                )
+                k_new = (
+                    tl.load(key_ptr + row * key_stride_0 + offs, mask=dim_mask & is_new, other=0.0)
+                    .to(tail_k_ptr.dtype.element_ty)
+                    .to(tl.float32)
+                )
+                sc_old = tl.load(
+                    tail_score_ptr + off, mask=dim_mask & (i_new < 0), other=0.0
+                ).to(tl.float32)
+                k_old = tl.load(
+                    tail_k_ptr + off, mask=dim_mask & (i_new < 0), other=0.0
+                ).to(tl.float32)
+                score = tl.where(is_new, sc_new, sc_old)
+                k_ld = tl.where(is_new, k_new, k_old)
+                score += tl.load(
+                    ape_ptr + slot * ape_stride_0 + offs,
+                    mask=dim_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                new_m = tl.maximum(m, score)
+                rescale = tl.exp(m - new_m)
+                prob = tl.exp(score - new_m)
+                denom = denom * rescale + prob
+                acc = acc * rescale + k_ld * prob
+                m = new_m
+
+            quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+            loc = tl.load(write_loc_ptr + b * write_loc_stride_0 + p)
+            loc_page_index = loc // INDEX_PAGE_SIZE
+            loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
+            out_k_offsets = _kpool_cache_k_offsets(
+                loc_page_index,
+                loc_token_offset_in_page,
+                offs,
+                BUF_NUMEL_PER_PAGE,
+                HEAD_DIM,
+                PRESHUFFLE_TILE,
+            )
+            out_s_offset = (
+                loc_page_index * BUF_NUMEL_PER_PAGE // 4
+                + S_OFFSET_NBYTES_IN_PAGE // 4
+                + loc_token_offset_in_page
+            )
+            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+            tl.store(buf_fp32_ptr + out_s_offset, scale)
+
+
+_H26_KPOOL_PAR = os.environ.get("SGLANG_OPT_H26_KPOOL_PAR", "0").strip() not in ("", "0")
+
+
 def kpool_write_tail_and_maybe_compress(
     pool,
     buf: torch.Tensor,
@@ -1839,7 +1974,15 @@ def kpool_write_tail_and_maybe_compress(
     index_page_size = pool.index_page_size
     buf_fp8 = buf.view(torch.float8_e4m3fn)
     buf_fp32 = buf.view(torch.float32)
-    _kpool_write_tail_and_maybe_compress_kernel[(bs,)](
+    par = _H26_KPOOL_PAR and tail_k.shape[1] >= pool.index_kpool + num_draft_tokens
+    kernel = (
+        _kpool_write_tail_and_maybe_compress_par_kernel
+        if par
+        else _kpool_write_tail_and_maybe_compress_kernel
+    )
+    grid = (bs, 1 + max_closed_pools) if par else (bs,)
+    extra = {} if par else dict(MAX_CLOSED_POOLS=max_closed_pools)
+    kernel[grid](
         key,
         score,
         tail_k,
@@ -1870,5 +2013,5 @@ def kpool_write_tail_and_maybe_compress(
         S_OFFSET_NBYTES_IN_PAGE=index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
         HAS_EFFECTIVE_N=effective_n_per_batch is not None,
-        MAX_CLOSED_POOLS=max_closed_pools,
+        **extra,
     )
