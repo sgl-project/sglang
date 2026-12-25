@@ -6,6 +6,8 @@
 - Acceptance: sequence-set overlap vs HF transformers >= 0.8 for k in {2, 10}.
 - TestBeamParityDecodeGraph: the same acceptance on a server that replays
   all-beam decode batches as CUDA graphs.
+- TestBeamParityVariableWidthDecodeGraph: the same on graphs that take any beam
+  width; TestBeamParityVariableWidthStreamK with the stream-K kernel.
 
 Manual test (GPU host): python3 test_beam_parity.py
 """
@@ -180,6 +182,43 @@ class TestBeamParityDecodeGraph(TestBeamParity):
         after = _decode_passes(self.base_url)
         self.assertGreater(after["decode_cuda_graph"], before["decode_cuda_graph"])
         self.assertEqual(after["decode_none"], before["decode_none"])
+
+
+class TestBeamParityVariableWidthDecodeGraph(TestBeamParity):
+    """Requests of any beam width replay the default-size decode graphs."""
+
+    # At 2 beams this prompt's search sits on a near-tie that attention
+    # implementations resolve differently.
+    parity_beam_widths = (10,)
+    server_env = {
+        "SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION": "1",
+        "SGLANG_ENABLE_BEAM_DECODE_GRAPH": "1",
+        "SGLANG_BEAM_SHARED_CONTEXT_KERNEL": "variable_width",
+    }
+    # Shared-context attention needs FlashInfer decode attention.
+    server_args = ("--decode-attention-backend", "flashinfer", "--enable-metrics")
+
+    def test_every_beam_width_replays_a_beam_graph(self):
+        """Parity alone passes when beam batches fall back to eager or the ordinary graph."""
+        self.assertIn(
+            "(compact trie head off, shared-context attention on)",
+            self.server_log.getvalue(),
+        )
+        for beam_width in (2, 10):
+            before = _decode_passes(self.base_url)
+            self._generate_beams(beam_width)
+            after = _decode_passes(self.base_url)
+            self.assertGreater(after["decode_cuda_graph"], before["decode_cuda_graph"])
+            self.assertEqual(after["decode_none"], before["decode_none"])
+
+
+class TestBeamParityVariableWidthStreamK(TestBeamParityVariableWidthDecodeGraph):
+    """The same with the stream-K kernel."""
+
+    server_env = {
+        **TestBeamParityVariableWidthDecodeGraph.server_env,
+        "SGLANG_BEAM_SHARED_CONTEXT_KERNEL": "variable_width_stream_k",
+    }
 
 
 if __name__ == "__main__":

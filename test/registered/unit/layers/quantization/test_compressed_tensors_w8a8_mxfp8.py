@@ -8,7 +8,7 @@ is checkable on CPU is everything that decides *whether* the scheme is picked,
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 maybe_stub_sgl_kernel()
 
@@ -298,6 +298,40 @@ class TestMxfp8DenseBackendResolution(CustomTestCase):
                 CompressedTensorsW8A8MXFp8(
                     weight_quant=MXFP8_WEIGHT_QUANT, input_quant=MXFP8_INPUT_QUANT
                 )
+
+    def test_sm120_b12x_only_used_when_backend_not_explicitly_cutlass(self):
+        """Auto on SM120 routes native MXFP8 linear to b12x, while explicit
+        --fp8-gemm-backend=flashinfer_cutlass stays pinned to CUTLASS."""
+        fake_mm = mock.MagicMock()
+        fake_mm.is_backend_supported.side_effect = lambda backend, sm: (
+            backend == "b12x" and sm == 120
+        )
+        with (
+            mock.patch.object(fp8_utils, "_is_xpu", False),
+            mock.patch.object(fp8_utils, "_is_hip", False),
+            mock.patch.object(fp8_utils, "is_flashinfer_available", return_value=True),
+            mock.patch.object(fp8_utils, "get_device_sm", return_value=120),
+            mock.patch.object(
+                fp8_utils, "_raw_flashinfer_mm_mxfp8", fake_mm, create=True
+            ),
+            override_platform(is_blackwell=True, is_sm100=False),
+        ):
+            with mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=fp8_utils.Fp8GemmRunnerBackend.AUTO,
+            ):
+                auto_fn = fp8_utils.dispatch_w8a8_mxfp8_linear()
+            self.assertIs(auto_fn.func, fp8_utils._b12x_or_cutlass_mxfp8_linear)
+
+            with mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=fp8_utils.Fp8GemmRunnerBackend.FLASHINFER_CUTLASS,
+            ):
+                pinned_fn = fp8_utils.dispatch_w8a8_mxfp8_linear()
+            self.assertIs(pinned_fn.func, fp8_utils.flashinfer_mxfp8_blockscaled_linear)
+            self.assertEqual(pinned_fn.keywords.get("backend"), "cutlass")
 
 
 class TestFp8GemmBackendChoices(CustomTestCase):

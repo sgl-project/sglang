@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
@@ -93,6 +94,29 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
                 # A capped lookup views the projected prefix, not unmodified model IDs.
                 limited = RadixKey.from_req(req, req.origin_input_ids, limit=page)
                 self.assertEqual(limited.raw_token_ids(), key.token_ids[:page])
+
+    def test_rebind_between_page_and_media_keys(self):
+        item = _image(1, 16, 16)
+        req = _request([item], salt="sglang-mm-page-v1:pages:team")
+        plain_salt = _request([], salt=req._user_cache_salt).cache_salt
+        self.assertIsNotNone(req.mm_cache_proof)
+        req.media_prefix_enabled = True
+        req.multimodal_inputs.causal_media_prefix = True
+        req.bind_multimodal_cache_namespace(cache_page_size=16)
+        self.assertEqual(req.cache_salt, plain_salt)
+        self.assertIsNone(req.mm_cache_proof)
+        self.assertTrue(
+            RadixKey.from_req(req, req.origin_input_ids).media_identity.boundaries
+        )
+
+        with envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(True):
+            req.bind_multimodal_cache_namespace(cache_page_size=16)
+            self.assert_full_namespace(req)
+            self.assertFalse(req.media_prefix_identity.boundaries)
+
+        item.offsets = [(16,)]
+        req.bind_multimodal_cache_namespace(cache_page_size=16)
+        self.assert_full_namespace(req)
 
     def test_rebind_drops_stale_proof(self):
         first, second = _image(1, 16, 16), _image(2, 48, 16)

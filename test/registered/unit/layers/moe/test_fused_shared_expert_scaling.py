@@ -4,7 +4,7 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.runtime_context import get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=24, suite="base-a-test-cpu")
+register_cpu_ci(est_time=62, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -33,6 +33,10 @@ class TestFusedSharedExpertScaling(CustomTestCase):
     # aiter folds rsf into whatever the flag says.
     ROUTING = {"use_grouped_topk": True, "correction_bias": torch.zeros(256)}
     UNBIASED_ROUTING = {"use_grouped_topk": True, "correction_bias": None}
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(torch._dynamo.config, "disable", True))
 
     def _run_remap(self, *, use_aiter, folded_in_topk=False):
         # The remap appends the fused shared column after the routed ones.

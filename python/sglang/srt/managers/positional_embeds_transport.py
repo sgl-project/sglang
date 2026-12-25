@@ -34,13 +34,14 @@ class PositionalEmbedsTransport:
             and envs.SGLANG_USE_PICKLE_IPC.get()
         )
         self._base_gpu_id = base_gpu_id
-        # A multimodal model with --mm-feature-transport=cuda_ipc already has a pool.
-        self._pool: Optional[MmItemMemoryPool] = getattr(
-            mm_processor, "cudaipc_mmfeature_pool", None
-        )
+        self._mm_processor = mm_processor
+        self._pool: Optional[MmItemMemoryPool] = None
         self._use_pool_handle_cache = envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.get()
 
     def _get_pool(self) -> MmItemMemoryPool:
+        if self._pool is None and self._mm_processor is not None:
+            # A multimodal model with --mm-feature-transport=cuda_ipc shares its pool.
+            self._pool = self._mm_processor.get_cuda_ipc_pool()
         if self._pool is None:
             pool_size = get_mm_feature_pool_size_per_worker(
                 MM_FEATURE_CACHE_SIZE, get_serving().tokenizer_worker_num

@@ -87,11 +87,7 @@ def main():
     print(f"New docs install version: {new_version}")
     print()
 
-    comparison = compare_versions(new_version, old_version)
-    if comparison == 0:
-        print("Docs are already at this version; nothing to do.")
-        return
-    elif comparison < 0:
+    if compare_versions(new_version, old_version) < 0:
         print(
             f"Warning: new version ({new_version}) is older than the docs version "
             f"({old_version}); proceeding anyway."
@@ -103,9 +99,12 @@ def main():
         if replace_version(file_abs, new_version):
             updated_count += 1
 
+    if updated_count == 0:
+        print("Docs are already at this version; nothing to do.")
+        return
+
     print()
-    print(f"Successfully updated {updated_count} file(s)")
-    print(f"Docs install version bumped from {old_version} to {new_version}")
+    print(f"Successfully updated {updated_count} file(s) to v{new_version}")
 
     print("\nValidating version updates...")
     failed_files = []

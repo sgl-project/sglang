@@ -32,9 +32,11 @@ from sglang.multimodal_gen.runtime.models.dits.ming_image import (
     MingSiluAndMul,
 )
 from sglang.multimodal_gen.runtime.models.encoders.ming_image import ming_position_ids
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
 from sglang.multimodal_gen.runtime.pipelines.ming_image_pipeline import (
     MingImagePipeline,
-    prepare_mu,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ming_image import (
     MingImageReferenceStage,
@@ -124,7 +126,12 @@ def test_encoder_loader_is_pipeline_local():
 
 @pytest.mark.parametrize(
     "prompt,count",
-    [("", 4), ("Decompose this image into 2 layers.", 2), ("Number of layers: 3", 3)],
+    [
+        ("", 4),
+        ("Decompose this image into 1 layer.", 1),
+        ("Decompose this image into 2 layers.", 2),
+        ("Number of layers: 3", 3),
+    ],
 )
 def test_layer_count_request_and_output_contract(prompt, count):
     params = MingImageLayerSamplingParams(prompt=prompt)
@@ -132,6 +139,13 @@ def test_layer_count_request_and_output_contract(prompt, count):
     assert params.num_samples_per_request == count
     assert "num_layers" in params.image_request_extra_fields()
     assert params.default_image_output_format() == "png"
+
+
+@pytest.mark.parametrize("cls", [MingImageSamplingParams, MingImageLayerSamplingParams])
+def test_cpu_generator_is_a_default_not_an_override(cls):
+    assert cls().generator_device == "cpu"
+    assert cls.default_image_generator_device() == "cpu"
+    assert cls(generator_device="cuda").generator_device == "cuda"
 
 
 @pytest.mark.parametrize("count", [0, -1, True, 1.5, "2"])
@@ -371,9 +385,16 @@ def test_moe_preserves_bf16_activation_before_fp32_combine():
     torch.testing.assert_close(combined, reference, rtol=0, atol=2e-4)
 
 
-@pytest.mark.parametrize("size,mu", [(256, 0.5), (1024, 1.35), (2048, 1.35)])
-def test_flow_shift_uses_spatial_tokens_not_layer_count(size, mu):
-    assert prepare_mu(SimpleNamespace(height=size, width=size), None) == ("mu", mu)
+def test_official_static_shift_schedule():
+    # Checkpoint scheduler config; the official run never enables dynamic shifting.
+    scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=6.0)
+    scheduler.sigma_min = 0.0
+    scheduler.set_timesteps(12, device="cpu")
+    official = [1, 60 / 61, 27 / 28, 16 / 17, 21 / 23, 36 / 41, 5 / 6, 24 / 31]
+    official += [9 / 13, 4 / 7, 3 / 8, 0, 0]
+    torch.testing.assert_close(
+        scheduler.sigmas, torch.tensor(official), rtol=0, atol=1e-6
+    )
 
 
 if __name__ == "__main__":
