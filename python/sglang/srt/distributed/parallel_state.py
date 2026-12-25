@@ -93,6 +93,9 @@ _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.collectives import reduce_scatter_as_all_reduce
+
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 # use int value instead of ReduceOp.SUM to support torch compile
@@ -621,6 +624,8 @@ class GroupCoordinator:
 
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
+        self.tlx_ar_comm: Optional[Any] = None
+        self._on_destroy: List[Callable[[], None]] = []
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -658,6 +663,14 @@ class GroupCoordinator:
                 logger.warning(
                     f"Setup Custom allreduce failed with {e}. To silence this "
                     "warning, specify --disable-custom-all-reduce explicitly."
+                )
+            if is_hip():
+                from sglang.srt.distributed.device_communicators.tlx_all_reduce import (
+                    maybe_create_tlx_all_reduce,
+                )
+
+                self.tlx_ar_comm = maybe_create_tlx_all_reduce(
+                    group=self.cpu_group, device=self.device, world_size=self.world_size
                 )
 
             if self.use_quick_allreduce and is_hip():
@@ -890,6 +903,7 @@ class GroupCoordinator:
             # outplace custom op.
             if (
                 self.ca_comm is None
+                and self.tlx_ar_comm is None
                 and self.qr_comm is None
                 and self.pymscclpp_comm is None
                 and self.torch_symm_mem_comm is None
@@ -911,6 +925,8 @@ class GroupCoordinator:
             self.ca_comm is not None
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
+        ) or (
+            self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
         )
         if (
             pynccl_comm is not None
@@ -1114,6 +1130,13 @@ class GroupCoordinator:
                 self.pymscclpp_comm is not None
                 and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
             )
+        # Ahead of ``ca``: SGLANG_USE_TLX_ALLREDUCE replaces aiter's kernels for the messages it accepts.
+        if (
+            self.tlx_ar_comm is not None
+            and not should_use_pymscclpp_allreduce
+            and self.tlx_ar_comm.should_all_reduce(input_)
+        ):
+            return "tlx"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1202,6 +1225,8 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
+        if outplace_all_reduce_method == "tlx":
+            return self.tlx_ar_comm.all_reduce(input_)
         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
@@ -1282,6 +1307,9 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if _is_npu and reduce_scatter_as_all_reduce(self, output, input):
+            return output
+
         # PyTorch assumes contiguous tensors: ProcessGroupNCCL2 fails on non-contiguous
         # ones, ProcessGroupNCCL returns wrong results; pynccl ignores strides too.
         # See https://github.com/pytorch/pytorch/issues/209788
@@ -1448,6 +1476,8 @@ class GroupCoordinator:
         group = self.device_group
         if self.world_size == 1:
             output.copy_(input)
+        elif _is_npu and reduce_scatter_as_all_reduce(self, output, input, sizes):
+            return
         elif sizes is not None:
             input_list = []
             offset = 0
@@ -2373,7 +2403,16 @@ class GroupCoordinator:
             torch.distributed.recv(tensor, self.ranks[src], self.device_group)
         return tensor
 
+    def on_destroy(self, close: Callable[[], None]) -> None:
+        """Run ``close`` at the start of ``destroy()``, while both process groups exist, latest first: for resources
+        bound to this group that its owner keeps outside it. ``close`` may be collective, so every rank registers the
+        same callbacks in the same order."""
+        self._on_destroy.append(close)
+
     def destroy(self):
+        callbacks, self._on_destroy = self._on_destroy, []
+        for close in reversed(callbacks):
+            close()
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:
@@ -2382,6 +2421,10 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
+        # Also before destroy_process_group(): its raw HIP buffers are freed collectively on cpu_group.
+        if self.tlx_ar_comm is not None:
+            self.tlx_ar_comm.close()
+            self.tlx_ar_comm = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,
@@ -2500,10 +2543,16 @@ def init_model_parallel_group(
 
 _TP: Optional[GroupCoordinator] = None
 _ATTN_TP: Optional[GroupCoordinator] = None
+_DP_LANE: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
 _LM_HEAD_VP: Optional[GroupCoordinator] = None
+
+
+def _dp_lanes(dp: int, width: int) -> list[list[int]]:
+    # Attention TP varies fastest. Each lane contains one rank per DP replica.
+    return [list(range(i, dp * width, width)) for i in range(width)]
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2599,6 +2648,7 @@ def graph_capture(stream=None):
             for group in (
                 _DCP,
                 _ATTN_TP,
+                _DP_LANE,
                 _SHARED_EXPERTS_TP,
                 _MOE_EP,
                 _MOE_TP,
@@ -3165,6 +3215,37 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _DP_LANE
+    assert _DP_LANE is None
+    # All workers must use the same setting before initializing process groups.
+    if (
+        envs.SGLANG_ENABLE_DP_LANE.get()
+        and max_world_size is None
+        and parallel.max_ep_size is None
+        and backend == "nccl"
+        and is_cuda()
+        and not recovered_rank
+        and not rank_offset
+        and not enable_symm_mem
+        and pipeline_model_parallel_size == 1
+        and attn_cp_size == decode_context_parallel_size == 1
+        and attn_dp_size > 1
+        and attn_tp_size > 1
+        and expert_model_parallel_size == tensor_model_parallel_size
+        and attn_tp_size * attn_dp_size == tensor_model_parallel_size
+    ):
+        _DP_LANE = init_model_parallel_group(
+            _dp_lanes(attn_dp_size, attn_tp_size),
+            get_world_group().local_rank,
+            backend,
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_quick_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="dp_lane",
+        )
+
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
     if (
@@ -3340,7 +3421,9 @@ def initialize_model_parallel(
         "lm_head_vp_group": _LM_HEAD_VP,
     }
     get_parallel().override_permanently(
-        **{name: group for name, group in built.items() if group is not None}
+        # Gather callers check for None to fall back when lanes are disabled.
+        dp_lane_group=_DP_LANE,
+        **{name: group for name, group in built.items() if group is not None},
     )
 
 
@@ -3491,6 +3574,7 @@ def patch_tensor_parallel_group(tp_group: GroupCoordinator, *, owns_attention: b
             attn_tp_group=tp_group,
             attn_dp_size=1,
             attn_dp_rank=0,
+            dp_lane_group=None,
             attn_cp_size=1,
             attn_cp_rank=0,
             attn_cp_group=None,
@@ -3626,7 +3710,7 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP, _DP_LANE
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
@@ -3637,10 +3721,11 @@ def destroy_model_parallel():
         _MOE_DP,
         _ATTN_CP,
         _ATTN_TP,
+        _DP_LANE,
         _LM_HEAD_VP,
     )
     _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
-    _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
+    _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = _DP_LANE = None
 
 
 def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:
