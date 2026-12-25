@@ -174,6 +174,7 @@ from sglang.srt.managers.io_struct import (
     AddExternalCorpusReqOutput,
     AttachHiCacheStorageReqInput,
     AttachHiCacheStorageReqOutput,
+    BaseReq,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BeginWeightUpdateReqInput,
@@ -3107,9 +3108,29 @@ class Scheduler(
         # inputs may run.
         if not get_exec().features.enable_memory_saver:
             return
-        self.kv_release_gate = KVReleaseGate(
-            offload_tags=self.weight_updater.offload_tags
+        # Rust and PD need the normal request lifecycle. Use the same mode on
+        # every rank, including those that do not host the Rust listener.
+        can_abort_held = (
+            not envs.SGLANG_RUST_SERVER.get()
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and not get_disagg().enable_pd_role_switch
         )
+        self.kv_release_gate = KVReleaseGate(
+            offload_tags=self.weight_updater.offload_tags,
+            send_abort=self._send_held_abort if can_abort_held else None,
+        )
+
+    def _send_held_abort(self, abort: AbortReq, req: BaseReq) -> None:
+        # No scheduler Req or detokenizer state exists before admission.
+        if is_scheduler_io_rank():
+            self.ipc_channels.send_to_tokenizer.send_output(
+                AbortReq(
+                    rid=req.rid,
+                    finished_reason=abort.finished_reason,
+                    abort_message=abort.abort_message,
+                ),
+                req,
+            )
 
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:
