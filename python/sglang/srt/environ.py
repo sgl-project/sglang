@@ -2138,6 +2138,8 @@ class Envs:
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
     # capacity).
     SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
+    # EAGLE draft-prefill graph kill-switch; other graph stages are unaffected.
+    SGLANG_DISABLE_DRAFT_PREFILL_CUDA_GRAPH = EnvBool(False)
 
     # ===================================================================
     # Multimodal processing
@@ -2227,6 +2229,9 @@ class Envs:
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(_nv_mega_default)
+    # Capture each breakable prefill bucket in its own CUDA graph memory pool.
+    # This retains separate allocator blocks for every bucket instead of sharing them.
+    SGLANG_ENABLE_BREAKABLE_CUDA_GRAPH_ISOLATED_POOLS = EnvBool(False)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved

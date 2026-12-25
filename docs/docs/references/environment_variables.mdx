@@ -130,6 +130,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_FLASHINFER_USE_PAGED` | Use the paged FlashInfer attention path. | `false` |
 | `SGLANG_FLASHINFER_WORKSPACE_SIZE` | FlashInfer workspace size in bytes (default ≈ 384 MiB). | `402653184` |
 | `SGLANG_EAGER_INPUT_NO_COPY` | In eager forward, wrap the ForwardBatch's own tensors instead of copying them into the CUDA graph buffer registry (skips a per-iter device-to-device copy). | `false` |
+| `SGLANG_ENABLE_BREAKABLE_CUDA_GRAPH_ISOLATED_POOLS` | On NVIDIA CUDA, capture each breakable prefill bucket in a separate graph memory pool so later captures cannot reuse storage referenced by earlier replays. Retains separate allocator blocks for every bucket; use `--cuda-graph-bs-prefill` to control the additive memory cost. | `false` |
 | `SGLANG_DEEPGEMM_SANITY_CHECK` | Run extra sanity checks on DeepGEMM kernels. | `false` |
 | `SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP` | Run DeepGEMM warmup in parallel across pipeline-parallel ranks. | `false` |
 | `SGLANG_DISABLE_STATIC_WATERFILL` | Force dynamic Waterfill with runtime EP all-reduce instead of the default static local-batch path. | `false` |
@@ -454,6 +455,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | --- | --- | --- |
 | `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` | Plan the next step on a separate stream to overlap with the current step (Overlap Spec V2). | `false` |
 | `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND` | Skip draft_extend while adaptive spec is at steps=0; saves a draft forward but the draft KV goes stale. | `false` |
+| `SGLANG_DISABLE_DRAFT_PREFILL_CUDA_GRAPH` | Run draft prefill eagerly while leaving target prefill and draft decode and draft-extend CUDA graphs unchanged. Useful for avoiding the draft model's additional prefill graph memory, including isolated per-bucket pools. | `false` |
 | `SGLANG_SANITIZE_NAN_LOGITS` | Sanitize NaN logits before sampling kernels and emit a throttled warning. | `false` |
 
 ## EPLB (Expert Parallel Load Balancing)
