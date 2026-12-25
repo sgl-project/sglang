@@ -133,16 +133,21 @@ class FullComponent(TreeComponent):
         value_chunks: list[torch.Tensor],
         best_value_len: int,
     ) -> MatchResult:
-        # Compute Full KV host hit length: walk from last_host_node up to
-        # last_device_node, summing host_value lengths of evicted nodes.
+        # Compute Full KV span between last_device_node and best_match_node.
+        # Under write_back, nodes ahead of a host-only auxiliary checkpoint
+        # (e.g. Mamba state) can still hold Full KV only on device with no
+        # host copy; fall back to device value length so device_prefix_len +
+        # host_hit_length matches the full prefix depth of best_match_node.
         ct = self.component_type
         kv_host_hit = 0
         node = result.best_match_node
         root_node = self.tree_core.root_node
         while node is not result.last_device_node and node is not root_node:
-            full_host = node.component_data[ct].host_value
-            if full_host is not None:
-                kv_host_hit += len(full_host)
+            cd = node.component_data[ct]
+            if cd.host_value is not None:
+                kv_host_hit += len(cd.host_value)
+            elif cd.value is not None:
+                kv_host_hit += len(cd.value)
             node = node.parent
         if kv_host_hit > 0:
             return result._replace(
