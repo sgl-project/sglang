@@ -177,6 +177,11 @@ def _ple_table_is_fp8(
     return False
 
 
+def _uses_scalar_ple_weight_scale(quant_method: Optional[object]) -> bool:
+    """Whether Qwen4 manages the PLE table's per-tensor weight_scale buffer."""
+    return quant_method is None or isinstance(quant_method, UnquantizedEmbeddingMethod)
+
+
 @eager_on_graph(True)
 def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     """Writes the top-k into ``output``, the caller's rows of the layer's bridge;
@@ -804,13 +809,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     else torch.bfloat16
                 ),
                 output_dtype=torch.bfloat16,
+                quant_config=quant_config,
+                prefix=ngram_prefix,
                 use_attn_tp_group=self.use_attn_tp_ngram,
                 **engram_options,
             )
         # weight_scale stays a real device tensor.
-        ngram_embedding.register_buffer(
-            "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
-        )
+        if _uses_scalar_ple_weight_scale(ngram_embedding.quant_method):
+            ngram_embedding.register_buffer(
+                "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
+            )
         if offload_embedding and not get_memory().enable_hi_engram:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
@@ -870,7 +878,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             ngram_ids, forward_batch, physical_tokens
         )
         embeddings = self.ngram_embedding(lookup_ids)
-        embeddings = embeddings * self.ngram_embedding.weight_scale
+        if _uses_scalar_ple_weight_scale(self.ngram_embedding.quant_method):
+            embeddings = embeddings * self.ngram_embedding.weight_scale
         return self._finish_embedding_lookup(
             embeddings, semantic_tokens, forward_batch, physical_tokens
         )
@@ -2895,8 +2904,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             return True
 
         def copy_ple_rows_to_tp_embedding(
-            emb, loaded_weight: torch.Tensor, row_start: int, row_end: int
+            emb,
+            loaded_weight: torch.Tensor,
+            row_start: int,
+            row_end: int,
+            target: Optional[torch.Tensor] = None,
         ) -> None:
+            if target is None:
+                target = emb.weight.data
             tp_start = getattr(
                 emb, "storage_row_start", emb.shard_indices.org_vocab_start_index
             )
@@ -2909,9 +2924,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 local_start = ov_start - tp_start
                 src_start = ov_start - row_start
                 n_rows = ov_end - ov_start
-                emb.weight.data[local_start : local_start + n_rows].copy_(
+                target[local_start : local_start + n_rows].copy_(
                     loaded_weight[src_start : src_start + n_rows].to(
-                        device=emb.weight.device, dtype=emb.weight.dtype
+                        device=target.device, dtype=target.dtype
                     )
                 )
 
@@ -2925,15 +2940,20 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 return False
             import re
 
-            match = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight$", name)
+            match = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight(_scale)?$", name)
             if not match:
                 return False
             shard_idx = int(match.group(1))
+            is_scale_shard = match.group(2) is not None
             mod_prefix = name[: name.index(".ngram_embedding.shard_")]
             ple_mod = ple_modules.get(mod_prefix)
             if ple_mod is None:
                 return False
             emb = ple_mod.ngram_embedding
+            if is_scale_shard and _uses_scalar_ple_weight_scale(
+                getattr(emb, "quant_method", None)
+            ):
+                return False
             if (
                 loaded_weight.dtype == torch.float8_e4m3fn
                 and emb.weight.dtype != torch.float8_e4m3fn
@@ -2964,7 +2984,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 params_dict.pop(f"{mod_prefix}.ngram_embedding.weight", None)
                 torch.cuda.empty_cache()
             if (
-                emb.weight.dtype == torch.float8_e4m3fn
+                not is_scale_shard
+                and emb.weight.dtype == torch.float8_e4m3fn
                 and loaded_weight.dtype != torch.float8_e4m3fn
             ):
                 if not ple_warned_downcast:
@@ -2981,6 +3002,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             shard_start = shard_idx * shard_size
             actual_rows = loaded_weight.shape[0]
             shard_end = shard_start + actual_rows
+            if is_scale_shard:
+                copy_ple_rows_to_tp_embedding(
+                    emb, loaded_weight, shard_start, shard_end, emb.weight_scale
+                )
+                loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight_scale")
+                return True
             copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
             return True
