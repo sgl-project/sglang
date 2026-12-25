@@ -5,7 +5,8 @@ The post matches ``mhc_post_split_h`` bitwise; the MXFP8 pair uses FlashInfer's
 128x4 scale swizzle with the UE8M0 conversion of ``mxfp8_epilogue``.
 """
 
-from typing import Optional, Tuple
+from functools import partial
+from typing import Callable, Iterator, Optional, Tuple
 
 import torch
 
@@ -20,9 +21,14 @@ MAX_ROWS = 2048
 SPLIT4_MAX_ROWS = 128
 SPLIT2_MAX_ROWS = 640
 
+_SINGLE_CTA_THREADS = (640, 320, 160)
+_SPLIT2 = (160, 2)
+_SPLIT4 = (160, 4)
+_SPLIT5_QUANT = (128, 5)
+
 
 @cache_once
-def _module(threads: int, split: int = 1):
+def _module(threads: int, split: int):
     return load_jit(
         "mhc_post_combine_norm_decode",
         str(threads),
@@ -50,7 +56,7 @@ def _has_clusters(device_index: int) -> bool:
 @cache_once
 def _rows_per_wave(device_index: int, threads: int, quant: bool) -> int:
     with torch.cuda.device(device_index):
-        ctas = int(_module(threads).max_active_ctas(quant))
+        ctas = int(_module(threads, 1).max_active_ctas(quant))
     return _num_sms(device_index) * ctas
 
 
@@ -60,14 +66,29 @@ def _pick_config(m: int, device: torch.device, quant: bool) -> Tuple[int, int]:
     every row takes one CTA."""
     if _has_clusters(device.index):
         if m <= SPLIT4_MAX_ROWS:
-            return (128, 5) if quant else (160, 4)
+            return _SPLIT5_QUANT if quant else _SPLIT4
         if _num_sms(device.index) < m <= SPLIT2_MAX_ROWS:
-            return 160, 2
+            return _SPLIT2
     threads = min(
-        (640, 320, 160),
+        _SINGLE_CTA_THREADS,
         key=lambda threads: -(-m // _rows_per_wave(device.index, threads, quant)),
     )
     return threads, 1
+
+
+def decode_module_builders() -> Iterator[Callable]:
+    # Occupancy queries load every single-CTA candidate, even the ones that lose.
+    for threads in _SINGLE_CTA_THREADS:
+        yield partial(_module, threads, 1)
+    if current_arch().is_sm_at_least(9):
+        for config in (_SPLIT2, _SPLIT4, _SPLIT5_QUANT):
+            yield partial(_module, *config)
+    if supports_early_pdl_mhc_post() and envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.get():
+        from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+            _module as sm103_module,
+        )
+
+        yield sm103_module
 
 
 @register_custom_op(
