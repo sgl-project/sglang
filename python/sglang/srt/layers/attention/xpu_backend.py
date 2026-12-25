@@ -776,6 +776,7 @@ class XPUAttentionBackend(AttentionBackend):
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
         device = seqlens_in_batch.device
+        page_table_is_paged = False
 
         if forward_batch.forward_mode.is_decode_or_idle():
             # Draft Decode
@@ -960,9 +961,35 @@ class XPUAttentionBackend(AttentionBackend):
             metadata.cu_seqlens_k = torch.nn.functional.pad(
                 torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
             )
-            metadata.page_table = self.req_to_token_pool.req_to_token[
-                forward_batch.req_pool_indices, : metadata.max_seq_len_k
-            ]
+            page_table_is_paged = (
+                self.page_size > 1
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and not self.use_mla
+                and not self.has_swa
+                and not self.use_sliding_window_kv_pool
+                and self.attention_chunk_size is None
+                and not self.is_encoder_decoder
+                and forward_batch.encoder_lens is None
+                and forward_batch.spec_info is None
+                and (
+                    forward_batch.spec_algorithm is None
+                    or forward_batch.spec_algorithm.is_none()
+                )
+                and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+            )
+            if page_table_is_paged:
+                # The paged kernel only needs the first slot of each page.
+                metadata.page_table = (
+                    self.req_to_token_pool.req_to_token[
+                        forward_batch.req_pool_indices,
+                        : metadata.max_seq_len_k : self.page_size,
+                    ]
+                    // self.page_size
+                )
+            else:
+                metadata.page_table = self.req_to_token_pool.req_to_token[
+                    forward_batch.req_pool_indices, : metadata.max_seq_len_k
+                ]
 
             # Detect draft extend: either explicit DRAFT_EXTEND_V2 mode or EXTEND
             # mode with an EagleDraftInput spec_info.
@@ -1038,7 +1065,11 @@ class XPUAttentionBackend(AttentionBackend):
         # Convert the page table to a strided format which is needed by FA3 API.
         # Encoder-decoder page_table holds token-slot indices for the varlen
         # kernel (page_size=1 semantics), so it must not be page-strided.
-        if self.page_size > 1 and forward_batch.encoder_lens is None:
+        if (
+            self.page_size > 1
+            and forward_batch.encoder_lens is None
+            and not page_table_is_paged
+        ):
             self.strided_indices = torch.arange(
                 0, metadata.page_table.shape[1], self.page_size, device=self.device
             )
