@@ -5909,6 +5909,11 @@ class Scheduler(
             else self.waiting_queue
         )
         enable_mis = get_exec().features.enable_mis
+        guard_pp_anchor_pin = (
+            type(self.tree_cache) is UnifiedRadixCache
+            and self.tree_cache.buffer_pipeline is not None
+            and get_parallel().pp_size > 1
+        )
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5941,11 +5946,14 @@ class Scheduler(
                 ):
                     break
 
+            # An admitted request may still need to allocate evictable pages.
             if (
                 self.enable_hicache_storage
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
-            ) and not self._prefetch_ready(req):
+            ) and not self._prefetch_ready(
+                req, allow_anchor_pin=not (guard_pp_anchor_pin and adder.can_run_list)
+            ):
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
@@ -6065,10 +6073,15 @@ class Scheduler(
             admitted_reqs=counted_reqs,
         )
 
-    def _prefetch_ready(self, req: Req) -> bool:
-        prefetch_done = self.tree_cache.check_prefetch_progress(
-            req.cache_request_handle
-        )
+    def _prefetch_ready(self, req: Req, *, allow_anchor_pin: bool = True) -> bool:
+        if allow_anchor_pin:
+            prefetch_done = self.tree_cache.check_prefetch_progress(
+                req.cache_request_handle
+            )
+        else:
+            prefetch_done = self.tree_cache.check_prefetch_progress(
+                req.cache_request_handle, allow_anchor_pin=False
+            )
         req.time_stats.observe_storage_prefetch_ready(prefetch_done)
         if not prefetch_done:
             return False
