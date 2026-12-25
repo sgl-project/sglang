@@ -551,7 +551,6 @@ POSITIONAL_FIELD_ORDER = (
     "uocr_doc_split",
     "uocr_doc_page_window",
     "uocr_max_page_tokens",
-    "uocr_ring_swa",
     "enable_fp4_indexer",
     "paged_experts_enable_disk",
     "disable_normalize_embedding",
@@ -632,5 +631,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
     "hybrid_cache_checkpoint_policy",
+    "uocr_ring_swa",
 )
 # fmt: on
