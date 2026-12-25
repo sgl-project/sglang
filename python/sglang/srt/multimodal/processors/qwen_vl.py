@@ -1271,16 +1271,28 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         super().finalize_cache_identities(output)
         output.causal_media_prefix &= derived_positions
 
+    def _replace_raw_image_sentinel(self, prompt: str) -> str:
+        # "<image>" is a placeholder only in raw prompts; next to native vision
+        # tokens it is literal text. Subclasses with other placeholders skip this.
+        native = self.mm_tokens.image_token
+        if native.startswith("<|vision_start|>") and "<|vision_start|>" not in prompt:
+            return prompt.replace("<image>", native)
+        return prompt
+
+    async def load_mm_data(
+        self, prompt, multimodal_tokens: MultimodalSpecialTokens, **kwargs
+    ):
+        if isinstance(prompt, str):
+            prompt = self._replace_raw_image_sentinel(prompt)
+        return await super().load_mm_data(prompt, multimodal_tokens, **kwargs)
+
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
         # Non-string input (list of ints) is already in the pre-tokenized shape
         # build_input_ids expects; only string prompts need placeholder rewriting.
         if not isinstance(input_text, str):
             return input_text
         native = self.mm_tokens.image_token
-        # sglang's <image> sentinel marks an image only in raw prompts;
-        # next to native vision tokens it is literal text (e.g. MMMU questions).
-        if "<|vision_start|>" not in input_text:
-            input_text = input_text.replace("<image>", native)
+        input_text = self._replace_raw_image_sentinel(input_text)
         normalized, count = self.mm_tokens.image_token_regex.subn(native, input_text)
         if count != expected_image_count:
             logger.debug(
