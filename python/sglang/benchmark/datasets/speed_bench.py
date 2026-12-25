@@ -9,7 +9,7 @@ CLI args consumed:
   --speed-bench-category    Category filter: low_entropy | mixed | high_entropy
                             (default: all categories).
   --speed-bench-output-len  Fixed number of output tokens per request (default: 512).
-  --num-prompts             Number of requests to sample (capped by available rows).
+  --num-prompts             Number of requests to sample (repeat rows if needed).
 """
 
 import json
@@ -65,9 +65,19 @@ class SpeedBenchDataset(BaseDataset):
                 + (f" for category={self.category}" if self.category else "")
             )
 
-        # Tokenize unique prompts once to avoid redundant work
-        unique_dataset_rows: List[DatasetRow] = []
-        for prompt_text in unique_prompts:
+        # Select the same row indices as sampling an eager list of tokenized rows.
+        indices = list(range(len(unique_prompts)))
+        if self.num_requests <= len(indices):
+            selected = random.sample(indices, self.num_requests)
+        else:
+            selected = (indices * (self.num_requests // len(indices) + 1))[
+                : self.num_requests
+            ]
+            random.shuffle(selected)
+
+        rows_by_index = {}
+        for index in dict.fromkeys(selected):
+            prompt_text = unique_prompts[index]
             # Apply chat template to match vllm bench behaviour
             try:
                 prompt_ids = tokenizer.apply_chat_template(
@@ -81,23 +91,10 @@ class SpeedBenchDataset(BaseDataset):
                 prompt_ids = tokenizer.encode(prompt_text)
                 prompt = prompt_text
 
-            unique_dataset_rows.append(
-                DatasetRow(
-                    prompt=prompt,
-                    prompt_len=len(prompt_ids),
-                    output_len=self.output_len,
-                )
+            rows_by_index[index] = DatasetRow(
+                prompt=prompt,
+                prompt_len=len(prompt_ids),
+                output_len=self.output_len,
             )
 
-        # Sample (with replacement if needed); shuffle oversampled rows for
-        # a realistic request distribution
-        if self.num_requests <= len(unique_dataset_rows):
-            dataset_rows = random.sample(unique_dataset_rows, self.num_requests)
-        else:
-            dataset_rows = unique_dataset_rows * (
-                self.num_requests // len(unique_dataset_rows) + 1
-            )
-            dataset_rows = dataset_rows[: self.num_requests]
-            random.shuffle(dataset_rows)
-
-        return dataset_rows
+        return [rows_by_index[index] for index in selected]
