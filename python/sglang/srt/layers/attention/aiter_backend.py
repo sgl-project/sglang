@@ -11,7 +11,7 @@ import inspect
 import logging
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 import triton
@@ -762,6 +762,78 @@ def _aiter_fp8_asm_gqa_repeat(num_q_heads: int, num_kv_heads: int) -> int:
 # takes the paged path. 2 GiB holds one 256K-token context at Qwen3.8-27B TP1
 # (4 KV heads x 3 x 256 B x 2 = 6 KiB per token).
 _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES = 2 << 30
+
+
+def _fp8_prefill_out_args(
+    forward_batch: ForwardBatch, layer: RadixAttention, num_tokens: int
+) -> dict:
+    """The attention output buffer (e.g. a breakable prefill CUDA graph's
+    static output) for the FP8 varlen prefill to write into, so the caller
+    skips copying the result into it."""
+    out = getattr(forward_batch, "_attn_output", None)
+    if (
+        out is None
+        or not _FP8_VARLEN_PREFILL_TAKES_OUT
+        or out.dtype != torch.bfloat16
+        or not out.is_contiguous()
+        or out.numel() != num_tokens * layer.tp_q_head_num * layer.v_head_dim
+    ):
+        return {}
+    return {"out": out.view(num_tokens, layer.tp_q_head_num, layer.v_head_dim)}
+
+
+def _fp8_asm_gqa_repeat_prefill(
+    q: torch.Tensor,
+    quantize_q: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    tok_idx: torch.Tensor,
+    cu_k: torch.Tensor,
+    metadata: ForwardMetadata,
+    bs0: int,
+    repeat: int,
+    layer: RadixAttention,
+    k_descale: torch.Tensor,
+    v_descale: torch.Tensor,
+    out_args: dict,
+) -> Optional[torch.Tensor]:
+    """fp8 ASM varlen prefill over the gathered paged KV with each KV head
+    repeated ``repeat`` times, for GQA ratios the kernel does not take.
+    ``tok_idx`` and ``cu_k`` are the KV slots to gather and their cumulative
+    context lengths. Returns None, before quantizing or gathering anything,
+    when the gather would exceed _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES."""
+    num_kv_heads = layer.tp_k_head_num
+    head_dim = layer.qk_head_dim
+    gather_bytes = (
+        2 * tok_idx.numel() * num_kv_heads * repeat * head_dim
+    ) * k_cache.element_size()
+    if gather_bytes > _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES:
+        return None
+
+    def gather_and_repeat(cache: torch.Tensor) -> torch.Tensor:
+        # One pass over the already quantized cache: each context row is read
+        # once and written with its KV heads repeated.
+        return gather_repeat_kv_heads(
+            cache.view(-1, num_kv_heads, head_dim), tok_idx, repeat
+        )
+
+    q_fp8, q_scale = quantize_q(q)
+    o = flash_attn_varlen_fp8_pertensor_func(
+        q_fp8.view(-1, layer.tp_q_head_num, head_dim),
+        gather_and_repeat(k_cache),
+        gather_and_repeat(v_cache),
+        q_scale.reshape(1),
+        k_descale.reshape(1),
+        v_descale.reshape(1),
+        metadata.qo_indptr[:bs0],
+        cu_k,
+        metadata.max_q_len,
+        int(metadata.batch_max_kv_len),
+        softmax_scale=layer.scaling,
+        causal=True,
+        **out_args,
+    )
+    return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
 
 # Cross-check the per-batch fast indices against the generic gather (syncs).
@@ -2350,23 +2422,6 @@ class AiterAttnBackend(AttentionBackend):
         fm.asm_ctx_tok_idx, fm.asm_ctx_cu_k = tok_idx, cu_k
         return tok_idx, cu_k
 
-    def _fp8_prefill_out_args(
-        self, forward_batch: ForwardBatch, layer: RadixAttention, num_tokens: int
-    ) -> dict:
-        """The attention output buffer (e.g. a breakable prefill CUDA graph's
-        static output) for the FP8 varlen prefill to write into, so the caller
-        skips copying the result into it."""
-        out = getattr(forward_batch, "_attn_output", None)
-        if (
-            out is None
-            or not _FP8_VARLEN_PREFILL_TAKES_OUT
-            or out.dtype != torch.bfloat16
-            or not out.is_contiguous()
-            or out.numel() != num_tokens * layer.tp_q_head_num * layer.v_head_dim
-        ):
-            return {}
-        return {"out": out.view(num_tokens, layer.tp_q_head_num, layer.v_head_dim)}
-
     def _forward_extend_fp8_asm_gqa_repeat(
         self,
         q: torch.Tensor,
@@ -2377,51 +2432,32 @@ class AiterAttnBackend(AttentionBackend):
         k_descale: torch.Tensor,
         v_descale: torch.Tensor,
     ) -> Optional[torch.Tensor]:
-        """fp8 ASM varlen prefill over the gathered paged KV with each KV head
-        repeated ``repeat`` times, for GQA ratios the kernel does not take.
-        Returns None when the batch has no usable gather indices or its gather
-        would exceed _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES."""
-        bs = forward_batch.batch_size
+        """_fp8_asm_gqa_repeat_prefill on this batch's KV. Returns None when the
+        batch has no usable gather indices or its gather is over the cap."""
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         tok_idx, cu_k = self._asm_context_prefill_indices(
-            forward_batch, bs, k_cache.shape[0]
+            forward_batch, forward_batch.batch_size, k_cache.shape[0]
         )
         if tok_idx is None:
             return None
-        num_kv_heads = layer.tp_k_head_num
-        head_dim = layer.qk_head_dim
-        gather_bytes = (
-            2 * tok_idx.numel() * num_kv_heads * repeat * head_dim
-        ) * k_cache.element_size()
-        if gather_bytes > _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES:
-            return None
-
-        def gather_and_repeat(cache: torch.Tensor) -> torch.Tensor:
-            # One pass over the already quantized cache: each context row is
-            # read once and written with its KV heads repeated.
-            return gather_repeat_kv_heads(
-                cache.view(-1, num_kv_heads, head_dim), tok_idx, repeat
-            )
-
-        q_fp8, q_scale = self._quantize_q_fp8(q)
-        o = flash_attn_varlen_fp8_pertensor_func(
-            q_fp8.view(-1, layer.tp_q_head_num, head_dim),
-            gather_and_repeat(k_cache),
-            gather_and_repeat(v_cache),
-            q_scale.reshape(1),
-            k_descale.reshape(1),
-            v_descale.reshape(1),
-            self.forward_metadata.qo_indptr[:bs0],
+        o = _fp8_asm_gqa_repeat_prefill(
+            q,
+            self._quantize_q_fp8,
+            k_cache,
+            v_cache,
+            tok_idx,
             cu_k,
-            self.forward_metadata.max_q_len,
-            int(self.forward_metadata.batch_max_kv_len),
-            softmax_scale=layer.scaling,
-            causal=True,
-            **self._fp8_prefill_out_args(forward_batch, layer, q_fp8.shape[0]),
+            self.forward_metadata,
+            bs0,
+            repeat,
+            layer,
+            k_descale,
+            v_descale,
+            _fp8_prefill_out_args(forward_batch, layer, q.shape[0]),
         )
-        if o.dtype != self.input_dtype:
+        if o is not None and o.dtype != self.input_dtype:
             o = o.to(self.input_dtype)
-        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        return o
 
     def _set_uniform_qo_indptr(
         self, bs: int, tokens_per_req: int, device: torch.device

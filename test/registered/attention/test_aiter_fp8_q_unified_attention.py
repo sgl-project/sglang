@@ -29,6 +29,8 @@ if _RUNNABLE:
         AiterAttnBackend,
         ForwardMetadata,
         _aiter_fp8_asm_gqa_repeat,
+        _fp8_asm_gqa_repeat_prefill,
+        _fp8_prefill_out_args,
     )
 
 
@@ -48,13 +50,11 @@ class _FakeKVPool:
         return self.k_cache
 
 
-def _prefill_metadata(
-    qo_indptr, max_q_len, batch_max_kv_len, kv_indptr=None, kv_indices=None
-):
+def _prefill_metadata(qo_indptr, max_q_len, batch_max_kv_len):
     # The real dataclass, so a renamed field fails here and not in a server.
     return ForwardMetadata(
-        kv_indptr=kv_indptr,
-        kv_indices=kv_indices,
+        kv_indptr=None,
+        kv_indices=None,
         qo_indptr=qo_indptr,
         kv_last_page_len=None,
         max_q_len=max_q_len,
@@ -393,40 +393,28 @@ class TestAiterFP8AsmPrefillGQARepeat(CustomTestCase):
             out[1:] = torch.tensor(lengths, device=device).cumsum(0)
             return out
 
-        backend = object.__new__(AiterAttnBackend)
-        backend.input_dtype = torch.bfloat16
-        backend.q_scale = q_scale
-        backend.k_scale = k_scale
-        # A stale backend buffer, as after decode graph setup replaces it: the
-        # path must read the batch's own qo_indptr.
-        backend.qo_indptr = torch.zeros_like(cu(extend_lens))
-        backend.token_to_kv_pool = _FakeKVPool(k_cache, v_cache)
-        backend.forward_metadata = _prefill_metadata(
-            cu(extend_lens), max(extend_lens), max(seq_lens)
-        )
         layer = SimpleNamespace(
-            layer_id=0,
             tp_q_head_num=num_q_heads,
             tp_k_head_num=num_kv_heads,
             qk_head_dim=head_dim,
             v_head_dim=head_dim,
-            k_scale=k_scale,
             scaling=head_dim**-0.5,
         )
-        with mock.patch.object(
-            backend,
-            "_asm_context_prefill_indices",
-            return_value=(tok_idx.to(torch.int32), cu(seq_lens)),
-        ):
-            out = backend._forward_extend_fp8_asm_gqa_repeat(
-                q,
-                layer,
-                SimpleNamespace(batch_size=len(seq_lens)),
-                _aiter_fp8_asm_gqa_repeat(num_q_heads, num_kv_heads),
-                len(seq_lens) + 1,
-                k_scale,
-                v_scale,
-            )
+        out = _fp8_asm_gqa_repeat_prefill(
+            q,
+            lambda x: (q_fp8.view(x.shape), q_scale),
+            k_cache,
+            v_cache,
+            tok_idx.to(torch.int32),
+            cu(seq_lens),
+            _prefill_metadata(cu(extend_lens), max(extend_lens), max(seq_lens)),
+            len(seq_lens) + 1,
+            _aiter_fp8_asm_gqa_repeat(num_q_heads, num_kv_heads),
+            layer,
+            k_scale,
+            v_scale,
+            {},
+        )
 
         # Float reference on the dequantized FP8 inputs.
         q_ref = (q_fp8.float() * q_scale).view(-1, num_q_heads, head_dim)
@@ -494,160 +482,85 @@ class TestAiterFP8AsmPrefillGQARepeat(CustomTestCase):
                         expected = cache_bytes[idx].repeat_interleave(repeat, dim=1)
                         self.assertTrue(torch.equal(got.view(torch.uint8), expected))
 
-    def test_prefill_writes_into_the_attention_output_buffer(self):
-        """A contiguous bf16 attention output buffer on the batch (the breakable
-        prefill graph's static output) goes to the kernel as `out` and comes
-        back as the result, so the caller has nothing to copy."""
-        num_q_heads, num_kv_heads, head_dim, device = 24, 4, 256, "cuda"
-        repeat = _aiter_fp8_asm_gqa_repeat(num_q_heads, num_kv_heads)
-        num_tokens, width = 9, num_q_heads * head_dim
-        cache = torch.zeros(
-            16, num_kv_heads, head_dim, dtype=torch.uint8, device=device
-        ).view(fp8_dtype)
-        backend = object.__new__(AiterAttnBackend)
-        backend.input_dtype = torch.bfloat16
-        backend.q_scale = backend.k_scale = torch.ones(1, device=device)
-        backend.token_to_kv_pool = _FakeKVPool(cache, cache)
-        backend.forward_metadata = _prefill_metadata(
-            torch.tensor([0, num_tokens], dtype=torch.int32, device=device),
-            num_tokens,
-            num_tokens,
-        )
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=num_q_heads,
-            tp_k_head_num=num_kv_heads,
-            qk_head_dim=head_dim,
-            v_head_dim=head_dim,
-            k_scale=backend.k_scale,
-            scaling=head_dim**-0.5,
-        )
-        q = torch.randn(num_tokens, width, dtype=torch.bfloat16, device=device)
-        tok_idx = torch.arange(num_tokens, dtype=torch.int32, device=device)
-        cu_k = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
+    def test_attention_output_buffer_is_passed_only_when_it_fits(self):
+        """The batch's output buffer (the breakable prefill graph's static
+        output) goes to the kernel as ``out`` only when AITER takes it and it is
+        a contiguous bf16 buffer of the output's size."""
+        num_tokens, num_q_heads, head_dim, device = 9, 24, 256, "cuda"
+        width = num_q_heads * head_dim
+        layer = SimpleNamespace(tp_q_head_num=num_q_heads, v_head_dim=head_dim)
         static = torch.zeros(num_tokens + 3, width, dtype=torch.bfloat16).to(device)
         cases = {
             "graph buffer": (static[:num_tokens], True, True),
             "older AITER": (static[:num_tokens], False, False),
             "no buffer": (None, True, False),
             "fp32": (static.float()[:num_tokens], True, False),
+            "other size": (static, True, False),
         }
         for label, (buf, takes_out, expect_out) in cases.items():
-            with self.subTest(label):
-                seen = []
-
-                def fake_attention(q, *args, out=None, **kwargs):
-                    seen.append(out)
-                    result = torch.full(
-                        q.shape, 1.5, dtype=torch.bfloat16, device=q.device
-                    )
-                    return result if out is None else out.copy_(result)
-
-                with (
-                    mock.patch.object(
-                        backend,
-                        "_asm_context_prefill_indices",
-                        return_value=(tok_idx, cu_k),
-                    ),
-                    mock.patch.object(
-                        aiter_backend,
-                        "flash_attn_varlen_fp8_pertensor_func",
-                        side_effect=fake_attention,
-                    ),
-                    mock.patch.object(
-                        aiter_backend, "_FP8_VARLEN_PREFILL_TAKES_OUT", takes_out
-                    ),
-                ):
-                    o = backend._forward_extend_fp8_asm_gqa_repeat(
-                        q,
-                        layer,
-                        SimpleNamespace(batch_size=1, _attn_output=buf),
-                        repeat,
-                        2,
-                        backend.k_scale,
-                        backend.k_scale,
-                    )
-                self.assertEqual(tuple(o.shape), (num_tokens, width))
-                self.assertTrue(bool((o == 1.5).all()))
+            with (
+                self.subTest(label),
+                mock.patch.object(
+                    aiter_backend, "_FP8_VARLEN_PREFILL_TAKES_OUT", takes_out
+                ),
+            ):
+                args = _fp8_prefill_out_args(
+                    SimpleNamespace(_attn_output=buf), layer, num_tokens
+                )
                 if expect_out:
-                    self.assertEqual(seen[0].data_ptr(), buf.data_ptr())
-                    self.assertEqual(o.data_ptr(), buf.data_ptr())
+                    self.assertEqual(args["out"].data_ptr(), buf.data_ptr())
+                    self.assertEqual(
+                        tuple(args["out"].shape), (num_tokens, num_q_heads, head_dim)
+                    )
                 else:
-                    self.assertIsNone(seen[0])
+                    self.assertEqual(args, {})
 
-    def test_gather_over_budget_takes_the_paged_path(self):
+    def test_gather_over_budget_returns_none(self):
         """A batch whose repeated K + V gather exceeds the byte cap (e.g. many
-        requests sharing a long cached prefix) returns None without gathering,
-        so the caller falls through to the paged attention path."""
+        requests sharing a long cached prefix) returns None, so the caller falls
+        through to the paged attention path; at the cap it runs."""
         num_q_heads, num_kv_heads, head_dim, device = 24, 4, 256, "cuda"
         repeat = _aiter_fp8_asm_gqa_repeat(num_q_heads, num_kv_heads)
         num_tokens = 8
         cache = torch.zeros(
             16, num_kv_heads, head_dim, dtype=torch.uint8, device=device
         ).view(fp8_dtype)
-        backend = object.__new__(AiterAttnBackend)
-        backend.token_to_kv_pool = _FakeKVPool(cache, cache)
+        q = torch.zeros(
+            num_tokens, num_q_heads * head_dim, dtype=torch.uint8, device=device
+        ).view(fp8_dtype)
+        one = torch.ones(1, dtype=torch.float32, device=device)
+        cu = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
         layer = SimpleNamespace(
-            layer_id=0,
             tp_q_head_num=num_q_heads,
             tp_k_head_num=num_kv_heads,
             qk_head_dim=head_dim,
             v_head_dim=head_dim,
+            scaling=head_dim**-0.5,
         )
-        tok_idx = torch.arange(num_tokens, dtype=torch.int32, device=device)
-        cu_k = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
         gather_bytes = 2 * num_tokens * num_kv_heads * repeat * head_dim
-        q_fp8 = torch.zeros(
-            num_tokens, num_q_heads * head_dim, dtype=torch.uint8, device=device
-        ).view(fp8_dtype)
         for cap, expect_none in ((gather_bytes - 1, True), (gather_bytes, False)):
-            with self.subTest(cap=cap):
-                with (
-                    mock.patch.object(
-                        backend,
-                        "_asm_context_prefill_indices",
-                        return_value=(tok_idx, cu_k),
-                    ),
-                    mock.patch.object(
-                        backend,
-                        "_quantize_q_fp8",
-                        return_value=(q_fp8, torch.ones(1, device=device)),
-                    ),
-                    mock.patch.object(
-                        aiter_backend,
-                        "_FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES",
-                        cap,
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        aiter_backend,
-                        "gather_repeat_kv_heads",
-                        side_effect=RuntimeError("gathered"),
-                    ) as gather,
-                ):
-                    if expect_none:
-                        o = backend._forward_extend_fp8_asm_gqa_repeat(
-                            None,
-                            layer,
-                            SimpleNamespace(batch_size=1),
-                            repeat,
-                            2,
-                            None,
-                            None,
-                        )
-                        self.assertIsNone(o)
-                        gather.assert_not_called()
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, "gathered"):
-                            backend._forward_extend_fp8_asm_gqa_repeat(
-                                None,
-                                layer,
-                                SimpleNamespace(batch_size=1),
-                                repeat,
-                                2,
-                                None,
-                                None,
-                            )
+            with (
+                self.subTest(cap=cap),
+                mock.patch.object(
+                    aiter_backend, "_FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES", cap
+                ),
+            ):
+                out = _fp8_asm_gqa_repeat_prefill(
+                    q,
+                    lambda x: (x, one),
+                    cache,
+                    cache,
+                    torch.arange(num_tokens, dtype=torch.int32, device=device),
+                    cu,
+                    _prefill_metadata(cu, num_tokens, num_tokens),
+                    2,
+                    repeat,
+                    layer,
+                    one,
+                    one,
+                    {},
+                )
+                self.assertEqual(out is None, expect_none)
 
 
 if __name__ == "__main__":
