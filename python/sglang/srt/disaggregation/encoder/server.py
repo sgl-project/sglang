@@ -116,11 +116,18 @@ ENCODER_MAX_BATCH_SIZE_EXPLICIT = envs.SGLANG_ENCODER_MAX_BATCH_SIZE.is_set()
 ENCODER_REQ_TIMEOUT = envs.SGLANG_ENCODER_REQ_TIMEOUT.get()
 
 
-async def await_task_completion_on_cancel(task: asyncio.Future, operation: str):
+async def await_task_completion_on_cancel(
+    task: asyncio.Future,
+    operation: str,
+    *,
+    on_cancel: Optional[Callable[[], None]] = None,
+):
     """Keep resources live until the shielded operation reaches a safe point."""
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
+        if on_cancel is not None:
+            on_cancel()
         while not task.done():
             try:
                 await asyncio.shield(task)
@@ -293,6 +300,11 @@ class BadRequestError(MMError):
         super().__init__(message, code=HTTPStatus.BAD_REQUEST)
 
 
+class DuplicateReqIdError(BadRequestError):
+    def __init__(self, req_id: str):
+        super().__init__(f"Duplicate active encoder req_id: {req_id}")
+
+
 class InternalError(MMError):
     def __init__(self, message):
         super().__init__(message, code=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -358,6 +370,18 @@ class ReqState:
     lifecycle_condition: asyncio.Condition = field(
         default_factory=asyncio.Condition, repr=False
     )
+
+
+@dataclass
+class PreparedEncodeBatch:
+    """Stage-1 CPU-preprocessed batch handed off to Stage-2 GPU execution."""
+
+    requests: List[dict]
+    modality: Modality
+    states: List[Optional[ReqState]]
+    keep_on_gpu: bool
+    ctx: Optional[EncodeContext] = None
+    prepare_error: Optional[Exception] = None
 
 
 @dataclass(frozen=True)
@@ -623,6 +647,8 @@ class MMEncoder:
         self.scheduler_send_sockets = {}
         self.scheduler_send_locks = {}
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+        self._gpu_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._closed = False
 
         embedding_cache_size = int(os.environ.get("SGLANG_VLM_CACHE_SIZE_MB", "4096"))
         self.mm_cache = MultiModalStaticCache(embedding_cache_size * 1024 * 1024)
@@ -745,6 +771,84 @@ class MMEncoder:
     def supports_modality(self, modality: Modality) -> bool:
         return self.preprocessor.supports_modality(modality)
 
+    def supports_async_cpu_pipeline(self) -> bool:
+        """Whether TP=1 HTTP image/audio batches can overlap CPU prep and GPU forward.
+
+        Mooncake and global multimodal cache stay on the synchronous baseline
+        path until their dedicated follow-up lands.
+        """
+        try:
+            tp_size = get_parallel().tp_size
+        except RuntimeError:
+            tp_size = 1
+        if tp_size != 1 or self.use_mooncake or self.mm_global_cache_enabled:
+            return False
+        preprocessor = getattr(self, "preprocessor", None)
+        if preprocessor is None:
+            return False
+        checker = getattr(preprocessor, "supports_async_cpu_pipeline", None)
+        return bool(checker()) if callable(checker) else True
+
+    def _get_gpu_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        if getattr(self, "_closed", False):
+            raise RuntimeError("MMEncoder is closed")
+        executor = getattr(self, "_gpu_executor", None)
+        if executor is None:
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=f"mm-encoder-gpu-{getattr(self, 'rank', 0)}",
+            )
+            self._gpu_executor = executor
+        return executor
+
+    def _resolve_accelerator_device(self) -> Optional[torch.device]:
+        device = getattr(self, "device", None)
+        if device is None or not is_epd_accelerator(device):
+            return None
+        target = torch.device(device)
+        if target.index is None:
+            gpu_id = getattr(self, "gpu_id", None)
+            if gpu_id is not None:
+                target = torch.device(target.type, gpu_id)
+        return target
+
+    async def _run_on_gpu_thread(
+        self,
+        fn: Callable,
+        *args,
+        use_gpu_thread: bool = False,
+        cancel_operation: str = "MMEncoder GPU operation",
+        **kwargs,
+    ):
+        """Run a synchronous GPU callable on the dedicated single-worker thread.
+
+        Falls back to the main event-loop thread when profiling is active so
+        PyTorch/Kineto stays on its registered client thread.
+        """
+        target_device = self._resolve_accelerator_device()
+
+        def _call():
+            if target_device is not None:
+                current_platform.set_device(target_device)
+            return fn(*args, **kwargs)
+
+        profiler_active = (
+            getattr(getattr(self, "profiler", None), "profiler", None) is not None
+        )
+        if not use_gpu_thread or profiler_active:
+            return _call()
+
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(self._get_gpu_executor(), _call)
+        return await await_task_completion_on_cancel(future, cancel_operation)
+
+    def close(self) -> None:
+        self._closed = True
+        executor = getattr(self, "_gpu_executor", None)
+        if executor is not None:
+            self._gpu_executor = None
+            executor.shutdown(wait=False, cancel_futures=True)
+
     def has_pending_embeddings(self) -> bool:
         return bool(getattr(self, "req_states", None))
 
@@ -783,6 +887,36 @@ class MMEncoder:
     def clear_abandoned_request(self, req_id: str) -> None:
         """Drop an unused release marker after the worker task exits."""
         self.abandoned_req_ids.discard(req_id)
+
+    def _acquire_batch_encode_refs(
+        self, requests: List[dict]
+    ) -> List[Optional[ReqState]]:
+        if self.rank != 0:
+            return [None] * len(requests)
+        seen: Set[str] = set()
+        for req in requests:
+            rid = req["req_id"]
+            existing = self.req_states.get(rid)
+            if rid in seen or (existing is not None and existing.active_encodes > 0):
+                raise DuplicateReqIdError(rid)
+            seen.add(rid)
+        return [self._acquire_encode_ref(req["req_id"]) for req in requests]
+
+    async def _abort_encode_states(self, states: Iterable[Optional[ReqState]]) -> None:
+        for state in states:
+            if state is None:
+                continue
+            async with state.lifecycle_condition:
+                state.release_requested = True
+                if self.use_mooncake:
+                    # Keep meta_registry rendezvous intact so execute_encode_pipeline
+                    # can still publish a terminal error to pull-first waiters.
+                    state.preserve_metadata_on_release = True
+                if not state.embedding_ready.is_set():
+                    state.embedding_data = None
+                    state.embedding_ready.set()
+        for state in states:
+            await self._release_encode_ref(state)
 
     async def _release_encode_ref(self, state: Optional[ReqState]) -> None:
         if state is None:
@@ -860,6 +994,11 @@ class MMEncoder:
             state.release_requested = True
             state.preserve_metadata_on_release |= preserve_metadata
             encode_is_active = state.active_encodes > 0
+            # Wake any /send caller waiting on an abandoned request so release
+            # never deadlocks waiting for active_sends == 0.
+            if not state.embedding_ready.is_set():
+                state.embedding_data = None
+                state.embedding_ready.set()
 
         # ``send_with_url`` may be waiting for a destination that will never
         # arrive after its HTTP caller disappears. Wake it so the worker slot
@@ -1713,6 +1852,7 @@ class MMEncoder:
         ctx: EncodeContext,
         *,
         keep_on_gpu: bool,
+        use_gpu_thread: bool = False,
     ) -> torch.Tensor:
         """Compute without global cache, optionally using the prefix MM cache."""
         modality = ctx.modality
@@ -1749,17 +1889,29 @@ class MMEncoder:
                         cache_hit = True
 
             if mm_embedding is None:
-                forward_start = time.perf_counter()
-                with torch.inference_mode():
-                    mm_embedding: torch.Tensor = ctx.get_feature_fn(mm_items)
-                    if not keep_on_gpu:
-                        mm_embedding = mm_embedding.cpu()
-                if len(mm_embedding.shape) != 2:
-                    mm_embedding = mm_embedding.reshape(-1, mm_embedding.shape[-1])
-                if encoder_metrics_collector is not None and not ctx.is_health_check:
-                    encoder_metrics_collector.observe_model_forward(
-                        time.perf_counter() - forward_start, modality=modality_str
-                    )
+
+                def _run_forward() -> torch.Tensor:
+                    forward_start = time.perf_counter()
+                    with torch.inference_mode():
+                        out: torch.Tensor = ctx.get_feature_fn(mm_items)
+                        if not keep_on_gpu:
+                            out = out.cpu()
+                    if len(out.shape) != 2:
+                        out = out.reshape(-1, out.shape[-1])
+                    if (
+                        encoder_metrics_collector is not None
+                        and not ctx.is_health_check
+                    ):
+                        encoder_metrics_collector.observe_model_forward(
+                            time.perf_counter() - forward_start, modality=modality_str
+                        )
+                    return out
+
+                mm_embedding = await self._run_on_gpu_thread(
+                    _run_forward,
+                    use_gpu_thread=use_gpu_thread,
+                    cancel_operation=f"Encoder forward for req_id={ctx.req_id}",
+                )
 
             try:
                 self._validate_embedding_token_count(ctx, mm_embedding)
@@ -1844,6 +1996,7 @@ class MMEncoder:
         ctx: EncodeContext,
         *,
         keep_on_gpu: bool,
+        use_gpu_thread: bool = False,
     ) -> Optional[torch.Tensor]:
         """Compute one flattened request with global cache as an optional stage."""
         if ctx.use_global_cache:
@@ -1853,7 +2006,9 @@ class MMEncoder:
             if mm_embedding is not None:
                 self._validate_embedding_token_count(ctx, mm_embedding)
             return mm_embedding
-        return await self._compute_direct_embedding(ctx, keep_on_gpu=keep_on_gpu)
+        return await self._compute_direct_embedding(
+            ctx, keep_on_gpu=keep_on_gpu, use_gpu_thread=use_gpu_thread
+        )
 
     @staticmethod
     def _validate_embedding_token_count(
@@ -1879,6 +2034,9 @@ class MMEncoder:
             token_count = sum(ctx.preprocess_result.token_counts[item_offset:item_end])
             req_id = request["req_id"]
             state = self._require_active_encode_state(req_id)
+            if state.release_requested:
+                item_offset = item_end
+                continue
             state.embedding_data = EmbeddingData(
                 req_id,
                 request["num_parts"],
@@ -2142,6 +2300,21 @@ class MMEncoder:
                 num_tokens = sum(
                     ctx.preprocess_result.token_counts[item_offset:item_end]
                 )
+                req_id = req["req_id"]
+                state = self.req_states.get(req_id)
+                if state is not None and state.release_requested:
+                    results.append(
+                        (
+                            0,
+                            0,
+                            0,
+                            f"Encoder request was released: {req_id}",
+                            int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                        )
+                    )
+                    item_offset = item_end
+                    token_offset += num_tokens
+                    continue
                 embedding = mm_embedding[token_offset : token_offset + num_tokens]
                 if keep_on_gpu and len(requests) > 1:
                     # A view would pin the whole batch tensor until the last transfer.
@@ -2152,7 +2325,7 @@ class MMEncoder:
                         "original_image_sizes"
                     ][item_offset:item_end]
                 mm_data = EmbeddingData(
-                    req["req_id"],
+                    req_id,
                     req["num_parts"],
                     req["part_idx"],
                     ctx.preprocess_result.grid_thw[item_offset:item_end],
@@ -2180,7 +2353,8 @@ class MMEncoder:
             # the per-request clones) must land before /send reads the buffers.
             if keep_on_gpu and is_epd_accelerator(mm_embedding.device):
                 current_platform.synchronize()
-            self._stage_embedding_batch(staged_embeddings)
+            if staged_embeddings:
+                self._stage_embedding_batch(staged_embeddings)
             return results
         except BaseException:
             for mm_data in staged_embeddings:
@@ -2195,9 +2369,15 @@ class MMEncoder:
             exc.code if isinstance(exc, MMError) else HTTPStatus.INTERNAL_SERVER_ERROR
         )
         msg = str(exc)
-        logger.error(f"Rank {self.rank} encode failed: {msg} {code = }", exc_info=True)
+        logger.error(
+            f"Rank {self.rank} encode failed: {msg} {code = }",
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
         if self.rank == 0:
             for req in requests:
+                state = self.req_states.get(req["req_id"])
+                if state is None or state.release_requested:
+                    continue
                 self._stage_embedding(
                     EmbeddingData(
                         req["req_id"],
@@ -2211,15 +2391,25 @@ class MMEncoder:
                 )
         return [(0, 0, 0, msg, code)] * len(requests)
 
-    async def batch_encode(
-        self, requests: List[dict], modality: Modality
-    ) -> List[Tuple[int, int, int, Optional[str], Optional[int]]]:
-        """Encode requests through one fused pipeline; encode() is the N=1 case.
-
-        Fuse-or-not is EncoderScheduler policy, not an API fork. Health probes
-        bypass caches and stage on CPU so completion confirms a model forward.
-        """
-        states = [self._acquire_encode_ref(req["req_id"]) for req in requests]
+    async def prepare_batch_encode(
+        self,
+        requests: List[dict],
+        modality: Modality,
+        *,
+        is_internal_retry: bool = False,
+    ) -> PreparedEncodeBatch:
+        """Stage 1: acquire encode refs and run multimodal preprocessing."""
+        states = self._acquire_batch_encode_refs(requests)
+        if is_internal_retry:
+            for state in states:
+                if (
+                    state is not None
+                    and state.active_sends == 0
+                    and state.embedding_data is not None
+                    and state.embedding_data.error_msg is not None
+                ):
+                    state.embedding_data = None
+                    state.embedding_ready.clear()
         is_health_check = all(
             is_health_check_request(req["req_id"]) for req in requests
         )
@@ -2235,19 +2425,96 @@ class MMEncoder:
                 use_global_cache=use_global_cache,
                 is_health_check=is_health_check,
             )
-            mm_embedding = await self._compute_embedding(ctx, keep_on_gpu=keep_on_gpu)
+            return PreparedEncodeBatch(
+                requests=requests,
+                modality=modality,
+                states=states,
+                keep_on_gpu=keep_on_gpu,
+                ctx=ctx,
+            )
+        except Exception as e:
+            return PreparedEncodeBatch(
+                requests=requests,
+                modality=modality,
+                states=states,
+                keep_on_gpu=keep_on_gpu,
+                prepare_error=e,
+            )
+        except BaseException:
+            await asyncio.shield(self._abort_encode_states(states))
+            raise
 
-            for _ in requests:
+    async def abort_prepared_batch_encode(self, prepared: PreparedEncodeBatch) -> None:
+        """Release Stage-1 refs when a prepared batch will never enter Stage 2."""
+        prepared.ctx = None
+        prepared.prepare_error = None
+        await self._abort_encode_states(prepared.states)
+
+    async def execute_prepared_batch_encode(
+        self,
+        prepared: PreparedEncodeBatch,
+        *,
+        use_gpu_thread: bool = False,
+    ) -> List[Tuple[int, int, int, Optional[str], Optional[int]]]:
+        """Stage 2: run GPU forward, profiler step, staging, and release refs."""
+        try:
+            if prepared.prepare_error is not None:
+                return self._stage_errors(
+                    prepared.requests, prepared.modality, prepared.prepare_error
+                )
+            if (
+                use_gpu_thread
+                and self.rank == 0
+                and prepared.states
+                and all(
+                    state is not None and state.release_requested
+                    for state in prepared.states
+                )
+            ):
+                return [
+                    (
+                        0,
+                        0,
+                        0,
+                        f"Encoder request was released: {req['req_id']}",
+                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    )
+                    for req in prepared.requests
+                ]
+            assert prepared.ctx is not None
+            mm_embedding = await self._compute_embedding(
+                prepared.ctx,
+                keep_on_gpu=prepared.keep_on_gpu,
+                use_gpu_thread=use_gpu_thread,
+            )
+
+            for _ in prepared.requests:
                 self.profiler.step()
 
             return self._stage_embeddings(
-                ctx, requests, mm_embedding, keep_on_gpu=keep_on_gpu
+                prepared.ctx,
+                prepared.requests,
+                mm_embedding,
+                keep_on_gpu=prepared.keep_on_gpu,
             )
         except Exception as e:
-            return self._stage_errors(requests, modality, e)
+            return self._stage_errors(prepared.requests, prepared.modality, e)
         finally:
-            for state in states:
+            prepared.ctx = None
+            prepared.prepare_error = None
+            for state in prepared.states:
                 await self._release_encode_ref(state)
+
+    async def batch_encode(
+        self, requests: List[dict], modality: Modality
+    ) -> List[Tuple[int, int, int, Optional[str], Optional[int]]]:
+        """Encode requests through one fused pipeline; encode() is the N=1 case.
+
+        Fuse-or-not is EncoderScheduler policy, not an API fork. Health probes
+        bypass caches and stage on CPU so completion confirms a model forward.
+        """
+        prepared = await self.prepare_batch_encode(requests, modality)
+        return await self.execute_prepared_batch_encode(prepared)
 
     async def encode(
         self, mm_items, modality: Modality, req_id, num_parts, part_idx, hashes=None

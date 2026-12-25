@@ -616,5 +616,551 @@ class TestMooncakeTransferShutdown(CustomTestCase):
         asyncio.run(run())
 
 
+class TestEncoderAsyncPipeline(CustomTestCase):
+    @staticmethod
+    def _make_encoder(
+        *,
+        transfer_backend: str = "zmq_to_scheduler",
+        preprocess_fn=None,
+        forward_fn=None,
+        device: str = "cpu",
+        gpu_id: int = 0,
+    ) -> MMEncoder:
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.rank = 0
+        encoder.model_type = "qwen3_vl"
+        encoder.device = device
+        encoder.gpu_id = gpu_id
+        encoder.transfer_backend = transfer_backend
+        encoder.use_mooncake = transfer_backend == "mooncake"
+        encoder.mm_global_cache_enabled = False
+        encoder.mm_global_cache = None
+        encoder.cache_namespace = "sha256:" + "ab" * 32
+        encoder._embedding_dtype = torch.float32
+        encoder._element_size = 4
+        encoder._embedding_dims = {
+            Modality.IMAGE: 2,
+            Modality.VIDEO: 2,
+            Modality.AUDIO: 2,
+        }
+        encoder.req_states = {}
+        encoder.abandoned_req_ids = set()
+        encoder.encode_dispatch_lock = asyncio.Lock()
+        encoder.mm_cache = MultiModalStaticCache(4096)
+        encoder.mm_cache_lock = asyncio.Lock()
+        encoder.background_tasks = set()
+        encoder.profiler = encoder_server.EncoderProfiler(0)
+        encoder._gpu_executor = None
+        encoder._closed = False
+        encoder.delivery = encoder_server.ZmqDelivery(
+            encoder,
+            cleanup_receive_state=(transfer_backend == "zmq_to_scheduler"),
+        )
+        encoder._send = AsyncMock()
+        encoder.send_timeout = 1.0
+
+        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preprocessor.model_type = "qwen3_vl"
+        preprocessor.use_image_processor_gpu = False
+        preprocessor.vision_config = {}
+        preprocessor._mm_process_config = {}
+
+        async def _default_preprocess(requests, modality):
+            feats, grids, token_counts = [], [], []
+            for req in requests:
+                marker = float(req.get("marker", 1.0))
+                ntok = int(req.get("ntok", 2))
+                feats.append(torch.full((ntok * 4, 2), marker, dtype=torch.float32))
+                grids.append([1, 2, ntok * 2])
+                token_counts.append(ntok)
+            grid_t = torch.tensor(grids)
+            return (
+                EncoderPreprocessResult(
+                    mm_inputs={
+                        "pixel_values": torch.cat(feats, dim=0),
+                        "image_grid_thw": grid_t,
+                    },
+                    grid_thw=grid_t,
+                    token_counts=token_counts,
+                ),
+                [1] * len(requests),
+            )
+
+        preprocessor.process_batch_mm_items = preprocess_fn or _default_preprocess
+        encoder.preprocessor = preprocessor
+
+        def _default_forward(mm_items):
+            # Preserve per-item marker values so slice-offset regressions fail loudly.
+            pv = mm_items[0].feature
+            rows = []
+            offset = 0
+            grid_t = (
+                mm_items[0].video_grid_thw
+                if mm_items[0].modality == Modality.VIDEO
+                else mm_items[0].image_grid_thw
+            )
+            for t, h, w in grid_t.tolist():
+                ntok = (t * h * w) // 4
+                val = pv[offset, 0].item()
+                rows.append(torch.full((ntok, 2), val, dtype=torch.float32))
+                offset += t * h * w
+            return torch.cat(rows, dim=0)
+
+        fn = forward_fn or _default_forward
+        encoder.model = SimpleNamespace(get_image_feature=fn)
+        return encoder
+
+    @staticmethod
+    def _make_request(req_id: str, *, marker: float = 1.0, ntok: int = 2) -> dict:
+        return {
+            "req_id": req_id,
+            "modality": "image",
+            "mm_items": [f"item-{req_id}"],
+            "num_parts": 1,
+            "part_idx": 0,
+            "marker": marker,
+            "ntok": ntok,
+        }
+
+    @staticmethod
+    def _tp_patch(tp_size: int = 1):
+        tp_group = SimpleNamespace(world_size=tp_size)
+        return patch.object(
+            encoder_server,
+            "get_parallel",
+            return_value=SimpleNamespace(tp_size=tp_size, tp_group=tp_group),
+        )
+
+    def test_pipeline_overlap_bounded_coalescing_and_slice_identity(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            gpu_started = asyncio.Event()
+            release_gpu = threading.Event()
+            prep_r2_done = asyncio.Event()
+            batch_sizes = []
+            gpu_threads = []
+
+            encoder = self._make_encoder()
+            orig_prep = encoder.preprocessor.process_batch_mm_items
+            orig_fwd = encoder.model.get_image_feature
+
+            async def tracked_prep(requests, modality):
+                batch_sizes.append(len(requests))
+                res = await orig_prep(requests, modality)
+                if any(r["req_id"] == "r2" for r in requests):
+                    prep_r2_done.set()
+                return res
+
+            def tracked_fwd(mm_items):
+                gpu_threads.append(threading.current_thread().name)
+                if len(gpu_threads) == 1:
+                    loop.call_soon_threadsafe(gpu_started.set)
+                    if not release_gpu.wait(timeout=5):
+                        raise TimeoutError("GPU stage not released")
+                return orig_fwd(mm_items)
+
+            encoder.preprocessor.process_batch_mm_items = tracked_prep
+            encoder.model.get_image_feature = tracked_fwd
+
+            sched = encoder_runtime.EncoderScheduler(
+                encoder=encoder, send_sockets=[], max_batch_size=4
+            )
+            with (
+                self._tp_patch(1),
+                patch.object(
+                    encoder_server,
+                    "get_mm",
+                    return_value=SimpleNamespace(enable_prefix_mm_cache=False),
+                ),
+            ):
+                sched.start()
+                try:
+                    t1 = asyncio.create_task(
+                        sched.submit(self._make_request("r1", marker=1.0, ntok=2))
+                    )
+                    await asyncio.wait_for(gpu_started.wait(), timeout=5)
+
+                    # r2 overlaps CPU Stage 1 while r1 runs in GPU Stage 2.
+                    t2 = asyncio.create_task(
+                        sched.submit(self._make_request("r2", marker=2.0, ntok=3))
+                    )
+                    await asyncio.wait_for(prep_r2_done.wait(), timeout=5)
+
+                    # Arrivals during back-pressure stay in pending_queue and coalesce
+                    # into one fused batch instead of fragmenting into [1, 2].
+                    t3 = asyncio.create_task(
+                        sched.submit(self._make_request("r3", marker=3.0, ntok=1))
+                    )
+                    await asyncio.sleep(0.02)
+                    t4 = asyncio.create_task(
+                        sched.submit(self._make_request("r4", marker=4.0, ntok=3))
+                    )
+                    t5 = asyncio.create_task(
+                        sched.submit(self._make_request("r5", marker=5.0, ntok=2))
+                    )
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(batch_sizes, [1, 1])
+
+                    release_gpu.set()
+                    await asyncio.wait_for(
+                        asyncio.gather(t1, t2, t3, t4, t5), timeout=5
+                    )
+                    self.assertEqual(batch_sizes, [1, 1, 3])
+                    self.assertTrue(
+                        all(name.startswith("mm-encoder-gpu-0") for name in gpu_threads)
+                    )
+                    # Verify per-request sliced values and shapes match distinct inputs.
+                    for rid, marker, ntok in (
+                        ("r3", 3.0, 1),
+                        ("r4", 4.0, 3),
+                        ("r5", 5.0, 2),
+                    ):
+                        emb = encoder.req_states[rid].embedding_data.embedding
+                        self.assertEqual(list(emb.shape), [ntok, 2])
+                        self.assertTrue(torch.equal(emb, torch.full((ntok, 2), marker)))
+                finally:
+                    release_gpu.set()
+                    await sched.stop()
+                    for rid in ("r1", "r2", "r3", "r4", "r5"):
+                        await encoder.release_request(rid)
+                    encoder.close()
+                self.assertIsNone(encoder._gpu_executor)
+                with self.assertRaisesRegex(RuntimeError, "MMEncoder is closed"):
+                    await encoder._run_on_gpu_thread(lambda: None, use_gpu_thread=True)
+
+        asyncio.run(run())
+
+    def test_pipeline_gating_and_profiler_main_thread_fallback(self):
+        prep = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        prep.model_type = "minimax_m3_vl"
+        prep.device = "cuda"
+        prep.use_image_processor_gpu = False
+        prep._build_vision_config({"vision_config": {"image": {"device": "cpu:0"}}})
+        self.assertTrue(prep.supports_async_cpu_pipeline())
+        prep._build_vision_config({"vision_config": {"image": {"device": "cuda"}}})
+        self.assertFalse(prep.supports_async_cpu_pipeline())
+
+        encoder = self._make_encoder()
+        with self._tp_patch(1):
+            self.assertTrue(
+                encoder_runtime.EncoderScheduler(encoder, [], 2)._use_async_pipeline()
+            )
+            self.assertFalse(
+                encoder_runtime.EncoderScheduler(
+                    encoder, [object()], 2
+                )._use_async_pipeline()
+            )
+            encoder.use_mooncake = True
+            self.assertFalse(encoder.supports_async_cpu_pipeline())
+            encoder.use_mooncake = False
+            encoder.mm_global_cache_enabled = True
+            self.assertFalse(encoder.supports_async_cpu_pipeline())
+            encoder.mm_global_cache_enabled = False
+        with self._tp_patch(2):
+            self.assertFalse(encoder.supports_async_cpu_pipeline())
+
+        async def run_profiler_check():
+            main_tid = threading.get_ident()
+            seen_tids = []
+            # Active profiler keeps GPU forward on the main event-loop thread.
+            encoder.profiler.profiler = object()
+            await encoder._run_on_gpu_thread(
+                lambda: seen_tids.append(threading.get_ident()), use_gpu_thread=True
+            )
+            self.assertEqual(seen_tids, [main_tid])
+            encoder.profiler.profiler = None
+            await encoder._run_on_gpu_thread(
+                lambda: seen_tids.append(threading.get_ident()), use_gpu_thread=True
+            )
+            self.assertNotEqual(seen_tids[1], main_tid)
+            encoder.close()
+
+        asyncio.run(run_profiler_check())
+
+    def test_stop_drain_and_bad_request_retry_preserves_zmq_urls(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            gpu_entered = asyncio.Event()
+            release_gpu = threading.Event()
+            prep_r2_done = asyncio.Event()
+
+            encoder = self._make_encoder(transfer_backend="zmq_to_scheduler")
+            orig_prep = encoder.preprocessor.process_batch_mm_items
+            orig_fwd = encoder.model.get_image_feature
+
+            async def tracked_prep(requests, modality):
+                if any(r["req_id"] == "bad" for r in requests):
+                    raise ValueError("corrupt image")
+                res = await orig_prep(requests, modality)
+                if any(r["req_id"] == "r2" for r in requests):
+                    prep_r2_done.set()
+                return res
+
+            def blocking_fwd(mm_items):
+                if not gpu_entered.is_set():
+                    loop.call_soon_threadsafe(gpu_entered.set)
+                    if not release_gpu.wait(timeout=5):
+                        raise TimeoutError("GPU stage not released")
+                return orig_fwd(mm_items)
+
+            encoder.preprocessor.process_batch_mm_items = tracked_prep
+            encoder.model.get_image_feature = blocking_fwd
+
+            sched = encoder_runtime.EncoderScheduler(
+                encoder=encoder,
+                send_sockets=[],
+                max_batch_size=2,
+                coalesce_same_turn=True,
+            )
+            with (
+                self._tp_patch(1),
+                patch.object(
+                    encoder_server,
+                    "get_mm",
+                    return_value=SimpleNamespace(enable_prefix_mm_cache=False),
+                ),
+            ):
+                sched.start()
+                try:
+                    # 1) sched.stop() holds encode_dispatch_lock until Stage 2 drains and clears r1/r2.
+                    t1 = asyncio.create_task(sched.submit(self._make_request("r1")))
+                    await asyncio.wait_for(gpu_entered.wait(), timeout=5)
+                    t2 = asyncio.create_task(sched.submit(self._make_request("r2")))
+                    await asyncio.wait_for(prep_r2_done.wait(), timeout=5)
+
+                    stop_task = asyncio.create_task(sched.stop())
+                    await asyncio.sleep(0.03)
+                    self.assertFalse(stop_task.done())
+                    self.assertTrue(encoder.encode_dispatch_lock.locked())
+                    release_gpu.set()
+                    await asyncio.wait_for(stop_task, timeout=5)
+                    self.assertFalse(encoder.encode_dispatch_lock.locked())
+                    self.assertEqual(encoder.req_states, {})
+                    for t in (t1, t2):
+                        with self.assertRaises(RuntimeError):
+                            await t
+
+                    # 2) Failed 400 batch retries individually, keeps registered ZMQ
+                    # host:port, and blocks external duplicate req_ids during retry.
+                    bad_retry_entered = asyncio.Event()
+                    release_bad_retry = asyncio.Event()
+                    orig_tracked_prep = encoder.preprocessor.process_batch_mm_items
+
+                    async def retry_gating_prep(requests, modality):
+                        if len(requests) == 1 and requests[0]["req_id"] == "bad":
+                            bad_retry_entered.set()
+                            await asyncio.wait_for(release_bad_retry.wait(), timeout=5)
+                        return await orig_tracked_prep(requests, modality)
+
+                    encoder.preprocessor.process_batch_mm_items = retry_gating_prep
+                    sched.start()
+                    t_bad = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(
+                            encoder, sched, self._make_request("bad")
+                        )
+                    )
+                    t_good = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(
+                            encoder, sched, self._make_request("z-good", marker=7.0)
+                        )
+                    )
+                    await encoder.register_embedding_destinations(
+                        "z-good", 1, ["127.0.0.1:9999"]
+                    )
+                    await asyncio.wait_for(bad_retry_entered.wait(), timeout=5)
+                    # External duplicate arriving while [bad, z-good] retries must be
+                    # rejected instead of hijacking z-good's ReqState or ZMQ destination.
+                    with self.assertRaises(encoder_server.DuplicateReqIdError):
+                        await asyncio.wait_for(
+                            encoder_runtime.execute_encode_pipeline(
+                                encoder,
+                                sched,
+                                self._make_request("z-good", marker=99.0),
+                            ),
+                            timeout=5,
+                        )
+                    release_bad_retry.set()
+                    await asyncio.wait_for(t_good, timeout=5)
+                    with self.assertRaises(MMError) as bad_ctx:
+                        await asyncio.wait_for(t_bad, timeout=5)
+                    self.assertEqual(bad_ctx.exception.code, 400)
+                    sent_urls = [
+                        c.kwargs.get("url") for c in encoder._send.await_args_list
+                    ]
+                    self.assertIn("127.0.0.1:9999", sent_urls)
+                    sent_emb = encoder._send.await_args_list[0].args[0]
+                    self.assertTrue(torch.equal(sent_emb, torch.full((2, 2), 7.0)))
+                    self.assertNotIn("z-good", encoder.req_states)
+                    self.assertEqual(sched._inflight_req_ids, set())
+
+                    # 3) Cancellation landing after _release_encode_ref still drains req_states.
+                    encoder.preprocessor.process_batch_mm_items = orig_tracked_prep
+                    orig_exec = encoder.execute_prepared_batch_encode
+                    late_cancel_item = await sched._prepare_group(
+                        [
+                            encoder_runtime.PendingRequest(
+                                self._make_request("late-cancel"), loop
+                            )
+                        ],
+                        Modality.IMAGE,
+                    )
+
+                    async def finish_then_cancel(prepared, **kwargs):
+                        res = await orig_exec(prepared, **kwargs)
+                        exec_task.cancel()
+                        return res
+
+                    with patch.object(
+                        encoder,
+                        "execute_prepared_batch_encode",
+                        side_effect=finish_then_cancel,
+                    ):
+                        exec_task = asyncio.create_task(
+                            sched._execute_work_item(late_cancel_item)
+                        )
+                        with self.assertRaises(asyncio.CancelledError):
+                            await asyncio.wait_for(exec_task, timeout=5)
+                    self.assertNotIn("late-cancel", encoder.req_states)
+                    self.assertEqual(sched._inflight_req_ids, set())
+                finally:
+                    release_gpu.set()
+                    await sched.stop()
+                    for rid in ("r1", "r2", "z-good", "bad", "late-cancel"):
+                        await encoder.release_request(rid)
+                    encoder.close()
+
+        asyncio.run(run())
+
+    def test_dp_video_serialization_duplicate_isolation_and_tp_cancel_parity(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            gpu_entered = asyncio.Event()
+            release_gpu = threading.Event()
+            in_forward = 0
+            overlap_detected = False
+
+            encoder = self._make_encoder(transfer_backend="zmq_to_tokenizer")
+            orig_fwd = encoder.model.get_image_feature
+
+            def guarded_fwd(mm_items):
+                nonlocal in_forward, overlap_detected
+                in_forward += 1
+                if in_forward > 1:
+                    overlap_detected = True
+                try:
+                    if not gpu_entered.is_set():
+                        loop.call_soon_threadsafe(gpu_entered.set)
+                        if not release_gpu.wait(timeout=5):
+                            raise TimeoutError("GPU stage not released")
+                    return orig_fwd(mm_items)
+                finally:
+                    in_forward -= 1
+
+            encoder.model.get_image_feature = guarded_fwd
+            encoder.model.get_video_feature = guarded_fwd
+            orig_prep = encoder.preprocessor.process_batch_mm_items
+
+            async def multi_prep(requests, modality):
+                res, counts = await orig_prep(requests, modality)
+                if modality == Modality.VIDEO:
+                    res.mm_inputs["pixel_values_videos"] = res.mm_inputs.pop(
+                        "pixel_values"
+                    )
+                    res.mm_inputs["video_grid_thw"] = res.mm_inputs.pop(
+                        "image_grid_thw"
+                    )
+                return res, counts
+
+            encoder.preprocessor.process_batch_mm_items = multi_prep
+            sched = encoder_runtime.EncoderScheduler(
+                encoder=encoder, send_sockets=[], max_batch_size=2
+            )
+            with (
+                self._tp_patch(1),
+                patch.object(
+                    encoder_server,
+                    "get_mm",
+                    return_value=SimpleNamespace(enable_prefix_mm_cache=False),
+                ),
+            ):
+                sched.start()
+                try:
+                    img_req = {
+                        **self._make_request("live-1", marker=4.0),
+                        "prefill_host": "127.0.0.1",
+                        "embedding_port": 9999,
+                    }
+                    vid_req = {
+                        **self._make_request("vid-1", marker=6.0),
+                        "modality": "video",
+                        "prefill_host": "127.0.0.1",
+                        "embedding_port": 9999,
+                    }
+                    t_img = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(encoder, sched, img_req)
+                    )
+                    await asyncio.wait_for(gpu_entered.wait(), timeout=5)
+                    # 1) DP video bypass (send_sockets=None) must serialize behind GPU thread.
+                    t_vid = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(encoder, sched, vid_req)
+                    )
+                    # 2) Duplicate active req_id fails without releasing the live owner.
+                    dup_req = {**img_req, "marker": 9.0}
+                    with self.assertRaises(encoder_server.DuplicateReqIdError):
+                        await asyncio.wait_for(
+                            encoder_runtime.execute_encode_pipeline(
+                                encoder, sched, dup_req
+                            ),
+                            timeout=5,
+                        )
+                    self.assertFalse(encoder.req_states["live-1"].release_requested)
+
+                    release_gpu.set()
+                    await asyncio.wait_for(asyncio.gather(t_img, t_vid), timeout=5)
+                    self.assertFalse(overlap_detected)
+                finally:
+                    release_gpu.set()
+                    await sched.stop()
+                    for rid in ("live-1", "vid-1"):
+                        await encoder.release_request(rid)
+                    encoder.close()
+
+            # 3) TP>1 serial batch_encode must NOT skip forward when rank-0 is released.
+            tp_fwd_calls = 0
+            tp_enc = self._make_encoder(transfer_backend="zmq_to_tokenizer")
+            orig_tp_fwd = tp_enc.model.get_image_feature
+
+            def count_tp_fwd(mm_items):
+                nonlocal tp_fwd_calls
+                tp_fwd_calls += 1
+                return orig_tp_fwd(mm_items)
+
+            tp_enc.model.get_image_feature = count_tp_fwd
+            with (
+                self._tp_patch(2),
+                patch.object(
+                    encoder_server,
+                    "get_mm",
+                    return_value=SimpleNamespace(enable_prefix_mm_cache=False),
+                ),
+                patch.object(
+                    tp_enc,
+                    "_sync_tp_prepare_status",
+                    side_effect=lambda *_a, **_kw: (
+                        [torch.tensor([0, 0, 1, 1], dtype=torch.int64)] * 2
+                    ),
+                ),
+            ):
+                prep = await tp_enc.prepare_batch_encode(
+                    [self._make_request("tp-1")], Modality.IMAGE
+                )
+                await tp_enc.release_request("tp-1")
+                await tp_enc.execute_prepared_batch_encode(prep, use_gpu_thread=False)
+                self.assertEqual(tp_fwd_calls, 1)
+                tp_enc.close()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

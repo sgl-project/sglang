@@ -652,15 +652,16 @@ async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = Non
         return Response(content="encoder not ready\n", status_code=503)
     req = obj or ProfileReq()
     req.req_type = ProfileReqType.START_PROFILE
-    for socket in send_sockets:
-        sock_send(socket, req)
-    ok, msg = encoder.profiler.start(req)
-    if ok:
-        detail = (
-            f"Start profiling. output_dir={encoder.profiler.output_dir} "
-            f"profile_id={encoder.profiler.profile_id}\n"
-        )
-        return Response(content=detail, status_code=200)
+    async with encoder.encode_dispatch_lock:
+        for socket in send_sockets:
+            sock_send(socket, req)
+        ok, msg = encoder.profiler.start(req)
+        if ok:
+            detail = (
+                f"Start profiling. output_dir={encoder.profiler.output_dir} "
+                f"profile_id={encoder.profiler.profile_id}\n"
+            )
+            return Response(content=detail, status_code=200)
     return Response(
         content=(msg or "Start profiling failed.\n"), status_code=HTTPStatus.BAD_REQUEST
     )
@@ -677,9 +678,10 @@ async def stop_profile_async():
     if encoder is None:
         return Response(content="encoder not ready\n", status_code=503)
     req = ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
-    for socket in send_sockets:
-        sock_send(socket, req)
-    ok, msg = encoder.profiler.stop()
+    async with encoder.encode_dispatch_lock:
+        for socket in send_sockets:
+            sock_send(socket, req)
+        ok, msg = encoder.profiler.stop()
     if ok:
         return Response(content="Stop profiling.\n", status_code=200)
     return Response(
