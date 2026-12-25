@@ -23,7 +23,37 @@ from sglang.srt.function_call.utils import (
 
 logger = logging.getLogger(__name__)
 
+_ARG_VALUE_START_TAG = "<arg_value>"
 _ARG_VALUE_END_TAG = "</arg_value>"
+_ARG_VALUE_BLOCK = r"<arg_value>[^<]*+(?:<(?!/arg_value>)[^<]*+)*+</arg_value>"
+_TOOL_CALL_BODY = (
+    rf"[^<]*+(?:(?:{_ARG_VALUE_BLOCK}|<(?!/tool_call>|arg_value>))[^<]*+)*+"
+)
+
+
+def _scan_tool_call_end(
+    text: str, *, pos: int, in_arg_value: bool, eot_token: str
+) -> Tuple[int, bool, Optional[int]]:
+    """Find `eot_token` outside `<arg_value>...</arg_value>`."""
+    outside_holdback = max(len(_ARG_VALUE_START_TAG), len(eot_token)) - 1
+    inside_holdback = len(_ARG_VALUE_END_TAG) - 1
+    while True:
+        if in_arg_value:
+            close_val = text.find(_ARG_VALUE_END_TAG, pos)
+            if close_val == -1:
+                return max(pos, len(text) - inside_holdback), True, None
+            pos = close_val + len(_ARG_VALUE_END_TAG)
+            in_arg_value = False
+        else:
+            open_val = text.find(_ARG_VALUE_START_TAG, pos)
+            close_call = text.find(eot_token, pos)
+            if open_val != -1 and (close_call == -1 or open_val < close_call):
+                pos = open_val + len(_ARG_VALUE_START_TAG)
+                in_arg_value = True
+            elif close_call != -1:
+                return close_call + len(eot_token), False, close_call
+            else:
+                return max(pos, len(text) - outside_holdback), False, None
 
 
 class StreamState(str, Enum):
@@ -322,11 +352,13 @@ class Glm4MoeDetector(BaseFormatDetector):
         self.eot_token = "</tool_call>"
         # An unclosed trailing call matches the second branch and yields "" (skipped
         # by the caller), so findall does not rescan the tail from every opener.
-        self.func_call_regex = r"(<tool_call>.*?</tool_call>)|<tool_call>.*"
+        self.func_call_regex = (
+            rf"(<tool_call>{_TOOL_CALL_BODY}</tool_call>)|<tool_call>.*"
+        )
         # Each split call starts at its opener, and a later opener sees a subset of
         # the text, so anchoring keeps a failed search from rescanning per opener.
         self.func_detail_regex = re.compile(
-            r"\A<tool_call>(.*?)(?:\\n|\n)(.*)</tool_call>", re.DOTALL
+            r"\A<tool_call>(.*?)(?:\\n|\n)(.*)</tool_call>\Z", re.DOTALL
         )
         self.func_arg_regex = re.compile(
             r"<arg_key>(.*?)</arg_key>(?:\\n|\s)*<arg_value>(.*?)</arg_value>",
@@ -337,10 +369,11 @@ class Glm4MoeDetector(BaseFormatDetector):
         self._streamed_raw_length = 0
         self._open_call: Optional[Tuple[str, int]] = None
         self._end_scan_pos = 0
+        self._end_scan_in_value = False
         self._reset_streaming_state()
 
     def _match_tool_call(self, text: str) -> Optional[Tuple[str, str, str, int]]:
-        """Same groups 1-3 and end(3) as `_STREAMING_PARTIAL_PATTERN.search(text)`.
+        """Match an open or complete tool call, ignoring `</tool_call>` inside `<arg_value>`.
 
         While the call is open, text only grows at the end, so the name and args
         start stay put and only the new tail needs scanning for the closer.
@@ -352,13 +385,19 @@ class Glm4MoeDetector(BaseFormatDetector):
                 return None
             self._open_call = match.group(1), match.start(2)
             self._end_scan_pos = match.start(2)
+            self._end_scan_in_value = False
         func_name_raw, args_start = self._open_call
-        end = self._TOOL_CALL_END_PATTERN.search(text, self._end_scan_pos)
-        if end.group():
+        self._end_scan_pos, self._end_scan_in_value, close_pos = _scan_tool_call_end(
+            text,
+            pos=self._end_scan_pos,
+            in_arg_value=self._end_scan_in_value,
+            eot_token=self.eot_token,
+        )
+        if close_pos is not None:
             self._open_call = None
-        else:
-            self._end_scan_pos = max(args_start, len(text) - len(self.eot_token) + 1)
-        return func_name_raw, text[args_start : end.start()], end.group(), end.end()
+            end_pos = close_pos + len(self.eot_token)
+            return func_name_raw, text[args_start:close_pos], self.eot_token, end_pos
+        return func_name_raw, text[args_start:], "", len(text)
 
     def _reset_streaming_state(self) -> None:
         """Reset the streaming state machine for a new tool call."""

@@ -3060,6 +3060,71 @@ class TestGlm4MoeDetector(CustomTestCase):
                     self._parse_raw_null_argument(parameters), ("None", {"null"})
                 )
 
+    def test_end_tag_inside_arg_value(self):
+        """A literal `</tool_call>` inside `<arg_value>` must not close the call early."""
+        tools = [
+            function_tool(
+                name="write_file",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "text": {"type": "string"},
+                    },
+                },
+            )
+        ]
+        first_text = (
+            "The call ends with </tool_call> and <tool_call>inner\n</tool_call> stops."
+        )
+        second_text = "done"
+        output = (
+            "<tool_call>write_file\n"
+            "<arg_key>path</arg_key>\n<arg_value>notes.txt</arg_value>\n"
+            f"<arg_key>text</arg_key>\n<arg_value>{first_text}</arg_value>\n"
+            "</tool_call>"
+            "<tool_call>write_file\n"
+            "<arg_key>path</arg_key>\n<arg_value>next.txt</arg_value>\n"
+            f"<arg_key>text</arg_key>\n<arg_value>{second_text}</arg_value>\n"
+            "</tool_call>"
+        )
+        expected = [
+            ("write_file", {"path": "notes.txt", "text": first_text}),
+            ("write_file", {"path": "next.txt", "text": second_text}),
+        ]
+
+        content, calls = FunctionCallParser(tools, "glm").parse_non_stream(output)
+        self.assertEqual(content, "")
+        self.assertEqual(
+            [(call.name, json.loads(call.parameters)) for call in calls], expected
+        )
+
+        plans = [[output], list(output)]
+        plans += [[output[:cut], output[cut:]] for cut in range(1, len(output))]
+        for chunks in plans:
+            parser = FunctionCallParser(tools, "glm")
+            streamed_content = ""
+            by_index: dict[int, list[str]] = {}
+            names: dict[int, str] = {}
+            for chunk in chunks:
+                delta, items = parser.parse_stream_chunk(chunk)
+                streamed_content += delta
+                for item in items:
+                    if item.name:
+                        names[item.tool_index] = item.name
+                    by_index.setdefault(item.tool_index, []).append(item.parameters)
+            end_delta, end_items = parser.parse_stream_end()
+            streamed_content += end_delta
+            self.assertEqual(end_items, [])
+            self.assertEqual(streamed_content, "")
+            self.assertEqual(
+                [
+                    (names[idx], json.loads("".join(by_index[idx])))
+                    for idx in sorted(by_index)
+                ],
+                expected,
+            )
+
 
 class TestGlm47MoeDetector(unittest.TestCase):
     def setUp(self):
@@ -3709,6 +3774,40 @@ class TestLing3Detector(unittest.TestCase):
                 self.assertEqual(len(tool_calls), 1)
                 self.assertEqual(tool_calls[0]["name"], "get_weather")
                 self.assertEqual(tool_calls[0]["parameters"], expected)
+
+    def test_end_tag_inside_arg_value(self):
+        """Compact and newline Ling3 calls must ignore `</tool_call>` inside `<arg_value>`."""
+        city = "Paris </tool_call> Center"
+        source = (
+            "Before\n"
+            "<tool_call>get_weather"
+            f"<arg_key>city</arg_key><arg_value>{city}</arg_value>"
+            "</tool_call>"
+            "After.\n"
+        )
+        content, calls = FunctionCallParser(self.tools, "ling3").parse_non_stream(
+            source
+        )
+        self.assertEqual(content, "BeforeAfter.\n")
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in calls],
+            [("get_weather", {"city": city})],
+        )
+
+        for chunks in ([source], list(source)):
+            parser = FunctionCallParser(self.tools, "ling3")
+            streamed_text, streamed_args, streamed_names = "", "", []
+            for chunk in chunks:
+                delta, items = parser.parse_stream_chunk(chunk)
+                streamed_text += delta
+                for item in items:
+                    if item.name:
+                        streamed_names.append(item.name)
+                    streamed_args += item.parameters
+            end_delta, _ = parser.parse_stream_end()
+            self.assertEqual(streamed_text + end_delta, "BeforeAfter.\n")
+            self.assertEqual(streamed_names, ["get_weather"])
+            self.assertEqual(json.loads(streamed_args), {"city": city})
 
 
 class TestJsonArrayParser(unittest.TestCase):

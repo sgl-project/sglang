@@ -28,8 +28,8 @@ class Ling3Detector(Glm4MoeDetector):
         self._pending_whitespace = ""
         self._after_tool_call = False
         self.func_detail_regex = re.compile(
-            r"\A<tool_call>\s*(.*?)(?:(?:\\n|\n)\s*|(?=<arg_key>)|(?=</tool_call>))"
-            r"(<arg_key>.*?)?</tool_call>",
+            r"\A<tool_call>\s*(.*?)(?:(?:\\n|\n)\s*|(?=<arg_key>)|(?=</tool_call>\Z))"
+            r"(<arg_key>.*)?</tool_call>\Z",
             re.DOTALL,
         )
 
