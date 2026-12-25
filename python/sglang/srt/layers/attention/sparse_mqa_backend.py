@@ -42,9 +42,9 @@ from sglang.srt.mem_cache.sparse_mqa_kv_pool import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
+    get_is_capture_mode,
 )
 from sglang.srt.runtime_context import get_disagg, get_exec, get_memory, get_parallel
 
@@ -61,6 +61,7 @@ _TP_SPLIT_MIN_ROWS = 128
 
 
 def _is_mistral_large_5_flash_config(config) -> bool:
+    # Flash 422B uses logit-space router bias and non-shortcut MTP layers (Nano uses score-space / shortcut MTP).
     return (
         is_mistral_large_5_text_config(config)
         and config.moe_router_bias_space == "logit"
@@ -76,12 +77,12 @@ def _agree_tp_split_communicator(tp_group) -> bool:
         or not torch.distributed.is_initialized()
     ):
         return False
-    local_ok = 1 if tp_group.get_available_pynccl_comm() is not None else 0
+    local_ok = int(tp_group.get_available_pynccl_comm() is not None)
     flag = torch.tensor([local_ok], dtype=torch.int32, device="cpu")
     torch.distributed.all_reduce(
         flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
     )
-    return bool(flag.item() == 1)
+    return flag.item() == 1
 
 
 def _dense_prefix_rows(kv_len: int, q_len: int, topk: int) -> int:
@@ -639,37 +640,34 @@ class SparseMqaAttnBackend(AttentionBackend):
         chunk = _score_chunk_size(width)
         row_lo = 0
         row_hi = num_rows
-        tp_split = None
+        sizes = None
+        tp_group = None
         if (
             self._enable_flash_tp_split
             and decode is None
             and not self.ordered
             and not forward_batch.forward_mode.is_decode()
-            and not capture_mode.get_is_capture_mode()
+            and not get_is_capture_mode()
             and not torch.cuda.is_current_stream_capturing()
-            and num_rows >= _TP_SPLIT_MIN_ROWS
             and forward_batch.extend_seq_lens_cpu is not None
         ):
             parallel = get_parallel()
             tp_size = parallel.attn_tp_size
-            tp_group = parallel.attn_tp_group
-            bounds = kv_balanced_row_bounds(
-                forward_batch.seq_lens_cpu,
-                forward_batch.extend_seq_lens_cpu,
-                num_rows,
-                tp_size,
-            )
-            if len(bounds) == tp_size + 1 and all(
-                bounds[i + 1] > bounds[i] for i in range(tp_size)
-            ):
+            if num_rows >= max(tp_size, _TP_SPLIT_MIN_ROWS):
+                tp_group = parallel.attn_tp_group
+                bounds = kv_balanced_row_bounds(
+                    forward_batch.seq_lens_cpu,
+                    forward_batch.extend_seq_lens_cpu,
+                    num_rows,
+                    tp_size,
+                )
                 rank = parallel.attn_tp_rank
                 row_lo, row_hi = bounds[rank], bounds[rank + 1]
-                sizes = [bounds[i + 1] - bounds[i] for i in range(tp_size)]
-                tp_split = (tp_group, sizes)
+                sizes = [hi - lo for lo, hi in zip(bounds, bounds[1:])]
 
         local_slots = (
             rows.requests.new_empty((row_hi - row_lo, self.index_topk))
-            if tp_split is not None
+            if sizes is not None
             else slots
         )
         for start in range(row_lo, row_hi, chunk):
@@ -754,9 +752,8 @@ class SparseMqaAttnBackend(AttentionBackend):
                     dsa_graph_safe=True,
                 )
             del scores
-        if tp_split is not None:
-            tp_group, sizes = tp_split
-            tp_group.all_gatherv(local_slots.contiguous(), sizes=sizes, output=slots)
+        if sizes is not None:
+            tp_group.all_gatherv(local_slots, sizes=sizes, output=slots)
         if fmha and not self.ordered:
             # Single-request FMHA uses identical logical offsets for K and V.
             return torch.stack((slots, slots), dim=1)
