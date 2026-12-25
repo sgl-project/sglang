@@ -57,6 +57,8 @@ class TestNpuPureDpControllerIsolation(CustomTestCase):
 
     def test_launch_tensor_parallel_group_isolates_and_restores_hccl_port(self):
         ctl = DataParallelController.__new__(DataParallelController)
+        ctl.local_kv_hint_sources = []
+        ctl.local_kv_event_sources = []
         ctl.env_lock = threading.Lock()
         ctl.attn_replica_size = 1
         ctl.prelaunched_schedulers = None
@@ -140,6 +142,8 @@ class TestNpuPureDpControllerIsolation(CustomTestCase):
 
     def test_launch_dp_schedulers_propagates_ipc_channels_and_distinct_nccl_ports(self):
         ctl = DataParallelController.__new__(DataParallelController)
+        ctl.local_kv_hint_sources = []
+        ctl.local_kv_event_sources = []
         ctl.context = MagicMock()
         ctl.workers = [None, None]
         captured_port_args = []
@@ -284,6 +288,7 @@ class TestPrefillDelayerMidChunkPiggyback(CustomTestCase):
 
         def _make_delayer():
             d = PrefillDelayer.__new__(PrefillDelayer)
+            d.coalesce = False
             d.__dict__.update(
                 _max_delay_passes=10,
                 _token_usage_low_watermark=0.15,
@@ -378,6 +383,7 @@ class TestSchedulerDpPrefillDecodeInterval(CustomTestCase):
 
     def test_deferring_rank_reports_running_batch_to_prefill_delayer(self):
         delayer = MagicMock()
+        delayer.coalesce = False
         delayer._metrics_collector = None
         delayer._debug_log_enabled = False
         delayer._negotiate_should_allow_prefill.return_value = SimpleNamespace(

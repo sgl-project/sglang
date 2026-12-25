@@ -15,8 +15,9 @@
 and the moves they block, the transfer-done event waits, load-back admission,
 and the write-policy switch check.
 
-The pools are real CPU tensors. CUDA stream waits are recorded by a stand-in
-for `torch.cuda.current_stream()` rather than executed.
+The pools are real CPU tensors. Stream waits are recorded by a stand-in for
+the pool device module's `current_stream()` rather than executed, and the
+HiCache transfer events come from a stand-in device the test can hold in flight.
 
     python -m pytest test/registered/unit/mem_cache/test_unified_hicache_transfer_lifecycle.py -v
 """
@@ -30,8 +31,13 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers import cache_controller
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
+from sglang.srt.mem_cache import l2_transfer
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -44,6 +50,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.memory import host_backing
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pool_host import common as host_memory
@@ -66,7 +73,10 @@ from sglang.test.unified_allocator_fixtures import (
     chain_snapshot,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+# Device of the test pools; stream waits are recorded on its device module.
+_DEVICE = "cpu"
 
 PAGE = 4
 FULL = ComponentType.FULL
@@ -90,7 +100,7 @@ def _rust_inspector(params, _components):
 
 def _unified_swa_bundle(*, tokens: int = 64, swa_layers: int = 1):
     return build_test_unified_pools(
-        device="cpu",
+        device=_DEVICE,
         kv_cache_dtype=torch.float16,
         head_num=1,
         head_dim=8,
@@ -157,7 +167,7 @@ class _Rows:
 
 
 class _Stream:
-    """Stands in for `torch.cuda.current_stream()` and records what it waits on."""
+    """Stands in for the pool device's `current_stream()`; records what it waits on."""
 
     def __init__(self, log: list):
         self.log = log
@@ -167,6 +177,77 @@ class _Stream:
 
     def wait_stream(self, stream) -> None:
         self.log.append(("wait_stream", stream))
+
+    def synchronize(self) -> None:
+        pass
+
+
+class _Event:
+    """A device event that completes when recorded, unless its device holds it."""
+
+    def __init__(self, device: "_Device"):
+        self._device = device
+        # A never-recorded CUDA event also queries as complete.
+        self.done = True
+
+    def record(self, stream=None) -> None:
+        self.done = not self._device.holding
+        if not self.done:
+            self._device.pending.append(self)
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        # A host wait returns only once the work is done.
+        self.done = True
+
+    def wait(self, stream=None) -> None:
+        pass
+
+    def elapsed_time(self, end_event) -> float:
+        return 0.0
+
+
+class _Device:
+    """Stands in for the device module HiCache transfers run on, so the CPU
+    pools see the same events and streams whether or not an accelerator is
+    visible; `hold()` keeps the copies recorded under it in flight."""
+
+    def __init__(self):
+        self.holding = False
+        self.pending: list[_Event] = []
+        self._current = _Stream([])
+
+    def Event(self, **kwargs) -> _Event:
+        return _Event(self)
+
+    def Stream(self, *args, **kwargs) -> _Stream:
+        return _Stream([])
+
+    def current_stream(self, *args, **kwargs) -> _Stream:
+        return self._current
+
+    @contextlib.contextmanager
+    def stream(self, stream: _Stream):
+        previous, self._current = self._current, stream
+        try:
+            yield
+        finally:
+            self._current = previous
+
+    @contextlib.contextmanager
+    def hold(self):
+        self.holding = True
+        try:
+            yield
+        finally:
+            self.holding = False
+
+    def complete_pending(self) -> None:
+        for event in self.pending:
+            event.done = True
+        self.pending.clear()
 
 
 class _Copy:
@@ -179,8 +260,11 @@ class _Copy:
 @contextlib.contextmanager
 def _recorded_stream():
     log = []
+    # Bands wait on their device module's stream.
     with mock.patch.object(
-        torch.cuda, "current_stream", lambda *args, **kwargs: _Stream(log)
+        torch.get_device_module(_DEVICE),
+        "current_stream",
+        lambda *args, **kwargs: _Stream(log),
     ):
         yield log
 
@@ -491,7 +575,7 @@ class _UnifiedHiCacheCase(_ConfigCase):
         self.allocator = bundle.token_to_kv_pool_allocator
         self.rows = _Rows(bundle)
         self.req_to_token_pool = ReqToTokenPool(
-            size=4, row_width=tokens, device="cpu", enable_memory_saver=False
+            size=4, row_width=tokens, device=_DEVICE, enable_memory_saver=False
         )
         params = CacheInitParams(
             req_to_token_pool=self.req_to_token_pool,
@@ -505,9 +589,18 @@ class _UnifiedHiCacheCase(_ConfigCase):
             _TREE_CORE_REGISTRY, {"python": _python_inspector, "rust": _rust_inspector}
         ):
             cache = UnifiedRadixCache(params=params)
-        # CPU host tensors need no page-locking.
-        with mock.patch.object(host_memory, "_cuda_host_register"):
-            cache.init_hicache(server_args, params)
+        self.device = _Device()
+        # Patched until after the host pools are released: CPU host tensors
+        # need no page-locking, and every transfer event comes from `self.device`.
+        for patcher in (
+            mock.patch.object(host_memory, "_cuda_host_register"),
+            mock.patch.object(host_backing, "_cuda_host_unregister"),
+            mock.patch.object(cache_controller, "device_module", self.device),
+            mock.patch.object(l2_transfer, "device_module", self.device),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        cache.init_hicache(server_args, params)
         atexit.unregister(cache.shutdown)
         self.addCleanup(cache.release_host_resources)
         controller = cache.cache_controller
@@ -537,6 +630,29 @@ class _UnifiedHiCacheCase(_ConfigCase):
         full, swa = self.rows.read(ids)
         self.assertTrue(torch.equal(full, expected[0]))
         self.assertTrue(torch.equal(swa[-swa_tail:], expected[1][-swa_tail:]))
+
+
+class TestWriteThroughAck(_UnifiedHiCacheCase):
+    """A write-through backup pins its device rows until its copy's event completes."""
+
+    def test_rows_stay_pinned_while_the_backup_is_in_flight(self):
+        self._cache(write_policy="write_through", tokens=64)
+        tokens = list(range(1, 9))
+        with self.device.hold():
+            self._insert(tokens, 100)
+            self.cache.flush_pending_backups()
+        node = self._match(tokens).last_device_node
+        core = self.cache.tree_core
+
+        self.cache.writing_check()
+        self.assertEqual(len(self.controller.ack_write_queue), 1)
+        self.assertEqual(core.get_component_device_lock_ref(node, FULL), 1)
+
+        self.device.complete_pending()
+        self.cache.writing_check()
+        self.assertEqual(self.controller.ack_write_queue, [])
+        self.assertEqual(core.get_component_device_lock_ref(node, FULL), 0)
+        self.cache.sanity_check()
 
 
 class TestSwaLoadBackReservation(_UnifiedHiCacheCase):
@@ -606,6 +722,8 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         match = self._match(tokens)
         req = mock.MagicMock(spec=Req)
         req.rid = rid
+        req.session = None
+        req.bidir_prefix_len = -1
         req.extra_key = None
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = 0
@@ -677,11 +795,12 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             return evict_host(*args, **kwargs)
 
         with mock.patch.object(self.cache, "evict_host", side_effect=recorded):
-            verdict = self._adder().add_one_req(
+            outcome = self._adder().add_one_req(
                 req, has_chunked_req=False, truncation_align_size=None
             )
 
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         # Reclaim had to make host room, and the match was pinned meanwhile.
         self.assertTrue(pins_during_host_eviction)
         for full_pin, swa_pin in pins_during_host_eviction:
@@ -721,11 +840,12 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         moves = []
         _record_moves(self.allocator, moves)
 
-        verdict = self._adder(num_mixed_decode_tokens=decode).add_one_req(
+        outcome = self._adder(num_mixed_decode_tokens=decode).add_one_req(
             req, has_chunked_req=False, truncation_align_size=None
         )
 
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         self.assertEqual(len(self.controller.load_queue), 1)
         # The queued load blocks every page move. The batch's own extend and
         # the pending decode tokens still fit.
@@ -757,7 +877,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
     def test_pricing_ignores_queued_and_unacknowledged_copies(self):
         self._cache(write_policy="write_through", tokens=64)
         self._insert(list(range(1, 17)), 100)
-        self.assertTrue(self.controller.write_queue)
+        self.assertTrue(self.cache.queued_backups)
         queued = chain_snapshot(self.allocator)
         self.cache.flush_pending_backups()
         self.assertTrue(self.controller.ack_write_queue)
@@ -774,7 +894,7 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         gap = self.allocator.alloc(2 * PAGE)
         tokens = list(range(1, 17))
         ids, expected = self._insert(tokens, 100)
-        self.assertTrue(self.controller.write_queue)
+        self.assertTrue(self.cache.queued_backups)
         before = self.rows.swa_rows(ids)
         self.allocator.free(gap)
         moves = []
@@ -794,10 +914,11 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         self.cache.writing_check()
         self.cache.evict(EvictParams(window_num_tokens={self.window_pool: len(tokens)}))
         req = self._request(tokens + list(range(17, 21)))
-        verdict = self._adder().add_one_req(
+        outcome = self._adder().add_one_req(
             req, has_chunked_req=False, truncation_align_size=None
         )
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         (op,) = self.controller.load_queue
         (window,) = [t for t in op.pool_transfers if t.name == self.window_pool]
         owner = self.cache.prefix_device_indices(req)[-len(window.device_indices) :]
@@ -827,10 +948,11 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         # load is queued so that compaction moves the reserved rows into them.
         gap = self.allocator.alloc(2 * PAGE)
         req = self._request(tokens + list(range(17, 21)))
-        verdict = self._adder().add_one_req(
+        outcome = self._adder().add_one_req(
             req, has_chunked_req=False, truncation_align_size=None
         )
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         (op,) = self.controller.load_queue
         (window,) = [t for t in op.pool_transfers if t.name == self.window_pool]
         prefix = self.cache.prefix_device_indices(req)
@@ -886,10 +1008,11 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         gap = self.allocator.alloc(16 * PAGE)
         adder = self._adder()
         first_req = self._request(first + list(range(17, 21)), rid="first")
-        verdict = adder.add_one_req(
+        outcome = adder.add_one_req(
             first_req, has_chunked_req=False, truncation_align_size=None
         )
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         (op,) = self.controller.load_queue
         (window,) = [t for t in op.pool_transfers if t.name == self.window_pool]
         self.assertEqual(dict(swa.usage.fixed), {})
@@ -901,11 +1024,12 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         before = self.rows.swa_rows(window.device_indices)
 
         second_req = self._request(second + list(range(217, 221)), rid="second")
-        verdict = adder.add_one_req(
+        outcome = adder.add_one_req(
             second_req, has_chunked_req=False, truncation_align_size=None
         )
 
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         self.assertEqual(len(self.controller.load_queue), 2)
         self.assertFalse(torch.equal(before, self.rows.swa_rows(window.device_indices)))
         self.cache.ready_to_load_host_cache()

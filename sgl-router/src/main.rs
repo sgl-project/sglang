@@ -15,6 +15,7 @@ use sgl_router::{
     server::{
         app::build_router,
         app_context::{AppContext, ChatRouting},
+        mm_prefetch::MmPrefetcher,
         shutdown::drain_for_termination,
     },
     state::{
@@ -83,18 +84,24 @@ async fn main() -> Result<()> {
 
     // Build the policies that choose which workers receive each request.
     let (routing_policies, chat_routing, reorg_cleanup) = match routing {
-        ChatRoutingKind::Legacy => (
-            Arc::new(
-                build_policy_registry(
-                    &config,
-                    engine_state.tree(),
-                    engine_state.block_size_oracle(),
-                )
-                .context("build policy registry")?,
-            ),
-            ChatRouting::Legacy,
-            None,
-        ),
+        ChatRoutingKind::Legacy => {
+            tracing::warn!(
+                "--chat-routing legacy keeps the pre-bucket routing path, which a later \
+                 release removes; omit the flag to use the default routing"
+            );
+            (
+                Arc::new(
+                    build_policy_registry(
+                        &config,
+                        engine_state.tree(),
+                        engine_state.block_size_oracle(),
+                    )
+                    .context("build policy registry")?,
+                ),
+                ChatRouting::Legacy,
+                None,
+            )
+        }
         ChatRoutingKind::Reorg => {
             let (resolver, cleanup) = build_reorg_resolver(
                 &config.model,
@@ -397,6 +404,19 @@ fn build_app_context(
         && external_kv_indexer_client.is_none())
     .then(|| RadixTreePrefixProvider::new(engine_state.tree(), Arc::clone(&block_size_oracle)));
     app_context.prefix_index = external_kv_indexer_client;
+    app_context.mm_prefetch = config
+        .proxy
+        .mm_prefetch
+        .enabled
+        .then(|| {
+            MmPrefetcher::new(
+                config.proxy.mm_prefetch.clone(),
+                Arc::clone(&app_context.metrics),
+            )
+        })
+        .transpose()
+        .context("build the image prefetch client")?
+        .map(Arc::new);
     app_context.radix_tree_prefix_provider = (config.model.policy == PolicyKind::CacheAware
         && config
             .model

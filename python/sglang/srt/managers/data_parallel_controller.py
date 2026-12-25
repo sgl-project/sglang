@@ -22,7 +22,6 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
 
@@ -50,13 +49,14 @@ from sglang.srt.managers.io_struct import (
     ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    WorkerPortHandshake,
     sock_recv,
     sock_send,
     unwrap_from_pickle,
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
@@ -82,7 +82,7 @@ from sglang.srt.server_args import (
 )
 from sglang.srt.utils import numa_utils
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import maybe_reindex_device_id
+from sglang.srt.utils.device import local_worker_gpu_id, maybe_reindex_device_id
 from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
     NetworkAddress,
@@ -119,13 +119,6 @@ def _compute_npu_dp_hccl_base_port(
     if _HCCL_PORT_MIN <= candidate <= _HCCL_PORT_MAX:
         return candidate
     return 20000 + ((candidate - 20000) % 44000)
-
-
-@dataclass(frozen=True)
-class WorkerPortHandshake:
-    worker_ports: list[int]
-    attn_tp_size: int
-    attn_cp_size: int
 
 
 class DPRoutingUnavailable(RuntimeError):
@@ -270,6 +263,8 @@ class DataParallelController:
 
         # Launch data parallel workers
         self.scheduler_procs = []
+        self.local_kv_hint_sources = []
+        self.local_kv_event_sources = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
@@ -572,7 +567,7 @@ class DataParallelController:
             time.sleep(30 * 24 * 3600)
 
     def _broadcast_worker_ports(
-        self, server_args: ServerArgs, worker_ports: list[int] | None = None
+        self, worker_ports: list[int] | None = None
     ) -> list[int]:
         """Broadcast worker ports from node 0 to all other nodes.
 
@@ -581,7 +576,6 @@ class DataParallelController:
         connecting to node 0 to receive their copy of the worker ports.
 
         Args:
-            server_args: Server arguments containing node configuration.
             worker_ports: Pre-allocated worker ports to broadcast.
 
         Returns:
@@ -756,9 +750,9 @@ class DataParallelController:
                     slot,
                     bind_host,
                 )
-            broadcasted_ports = self._broadcast_worker_ports(server_args, worker_ports)
+            broadcasted_ports = self._broadcast_worker_ports(worker_ports)
         else:
-            broadcasted_ports = self._broadcast_worker_ports(server_args, None)
+            broadcasted_ports = self._broadcast_worker_ports()
 
         self.launch_tensor_parallel_group(
             server_args, port_args, 0, None, broadcasted_ports
@@ -832,11 +826,14 @@ class DataParallelController:
                     rank_port_args.nccl_port = port_args.nccl_port
                     rank_port_args.instance_id = port_args.instance_id
 
-                gpu_id = (
-                    get_device().base_gpu_id
-                    + base_gpu_id
-                    + ((pp_rank % pp_size_per_node) * tp_size_per_node)
-                    + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
+                gpu_id = local_worker_gpu_id(
+                    get_device().base_gpu_id,
+                    get_device().gpu_id_step,
+                    tp_size_per_node,
+                    tp_rank,
+                    pp_rank,
+                    pp_size_per_node,
+                    dp_gpu_offset=base_gpu_id,
                 )
                 # Derive the child's EP rank for its display label.
                 moe_ep_rank = (
@@ -913,6 +910,23 @@ class DataParallelController:
         scheduler_info = []
         for i in range(len(scheduler_pipe_readers)):
             scheduler_info.append(scheduler_pipe_readers[i].recv())
+
+        # Pure-DP TP groups launch concurrently. Their ready replies contain
+        # only router sources owned by schedulers on this node.
+        hint_sources = [
+            source
+            for info in scheduler_info
+            for source in info.get("kv_hint_sources", [])
+        ]
+        event_sources = [
+            source
+            for info in scheduler_info
+            for source in info.get("kv_event_sources", [])
+        ]
+        with self.env_lock:
+            # Only a storage backend owning a router source reports any.
+            self.local_kv_hint_sources.extend(hint_sources)
+            self.local_kv_event_sources.extend(event_sources)
 
         self._record_scheduler_init_infos(scheduler_info)
 
@@ -1054,7 +1068,18 @@ class DataParallelController:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
     def event_loop(self):
+        poller = zmq.Poller()
+        poller.register(self.recv_from_tokenizer, zmq.POLLIN)
+        watchdog_timeout = get_device().soft_watchdog_timeout
+        poll_timeout_ms = 100
+        if watchdog_timeout is not None:
+            # Wake to feed the watchdog even when requests stop arriving.
+            poll_timeout_ms = max(1, min(poll_timeout_ms, int(watchdog_timeout * 500)))
+
         while True:
+            self.soft_watchdog.feed()
+            if not poller.poll(poll_timeout_ms):
+                continue
             while True:
                 self.soft_watchdog.feed()
                 try:
@@ -1122,6 +1147,16 @@ def run_data_parallel_controller_process(
             **controller.get_init_info(),
             SCHEDULER_PIDS_ARG: scheduler_pids,
         }
+        if controller.local_kv_hint_sources:
+            init_info["kv_hint_sources"] = sorted(
+                controller.local_kv_hint_sources, key=lambda source: source["dp_rank"]
+            )
+        # Schedulers report raw event sources only for a storage backend that
+        # publishes its own residency.
+        if controller.local_kv_event_sources:
+            init_info["kv_event_sources"] = sorted(
+                controller.local_kv_event_sources, key=lambda source: source["dp_rank"]
+            )
         pipe_writer.send(init_info)
         # The primary owns routing for the expanded scheduler set.
         if get_parallel().node_rank == 0 and not get_exec().moe.is_ep_offset_joiner:
