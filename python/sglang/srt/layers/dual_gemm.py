@@ -33,22 +33,20 @@ QUACK_PREFILL_MIN_OUTPUTS = 1 << 22
 
 
 def _is_prefill_forward() -> bool:
-    """Whether the running forward is an EXTEND or MIXED batch.
+    """Whether the running forward is in a mode the prefill CUDA graph runner replays:
+    EXTEND, MIXED, DRAFT_EXTEND_V2 or DLLM_EXTEND (``ForwardMode.is_prefill_cuda_graph``,
+    the same predicate ModelRunner uses to pick that runner).
 
-    The token gate alone would let a decode, target-verify or diffusion
-    (DLLM_EXTEND) batch above ``QUACK_PREFILL_MIN_TOKENS`` take the QuACK
-    prefill path. The prefill graph runner publishes its batch around capture
-    and replay, and ModelRunner publishes every forward's batch. Decode
-    CUDA-graph capture publishes neither, so it records the non-QuACK path.
+    The runner captures every graph as EXTEND, so above the gate each replay runs
+    QuACK; an eager forward in any of those modes chooses the same. That includes
+    a decode batch that DP attention runs as an extend (``convert_decode_to_extend``,
+    or the MLP-sync relabel to a padded 1-token extend): the executed
+    ``forward_mode`` decides, not ``logical_forward_mode``.
 
-    The executed ``forward_mode`` decides, not ``logical_forward_mode``: a
-    decode batch that DP attention runs as an extend (the scheduler's
-    ``convert_decode_to_extend``, or the MLP-sync relabel to a padded 1-token
-    extend) replays the extend CUDA graphs, which were captured as EXTEND with
-    this same choice, so eager must choose the same. Its MLP GEMM is the
-    (padded) token count either way. Python-only: nothing is captured.
+    Decode, target-verify and idle batches keep their path. The decode graph runner
+    (DECODE / TARGET_VERIFY / DLLM_EXTEND) captures with no published batch, so its
+    graphs record the non-QuACK path. Python-only: nothing is captured.
     """
-    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.runner_utils.forward_batch import (
         peek_forward_batch,
     )
@@ -56,7 +54,7 @@ def _is_prefill_forward() -> bool:
     forward_batch = peek_forward_batch() or get_forward().forward_batch
     if forward_batch is None:
         return False
-    return forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+    return forward_batch.forward_mode.is_prefill_cuda_graph()
 
 
 def _has_forward_hooks(*modules) -> bool:

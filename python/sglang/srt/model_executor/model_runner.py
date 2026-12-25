@@ -2581,7 +2581,7 @@ class ModelRunner:
                 dwdp_mgr.prefetch_first_layers()
 
             if (
-                forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
+                forward_batch.forward_mode.is_prefill_cuda_graph()
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
