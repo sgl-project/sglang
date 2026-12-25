@@ -28,7 +28,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     dit_parameter_count,
 )
 from sglang.multimodal_gen.runtime.loader.weights.overlay import resolve_model_overlay
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,

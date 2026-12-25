@@ -4,7 +4,7 @@ from datetime import timedelta
 from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=33, suite="base-a-test-cpu")
 from types import SimpleNamespace as NS
@@ -371,11 +371,9 @@ def _reconcile():
     import os
     import tempfile
 
-    import torch.multiprocessing as mp
-
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "out.json")
-        mp.spawn(
+        fork_ranks(
             estimated_concurrency_worker,
             args=(os.path.join(tmp, "rendezvous"), out),
             nprocs=2,
