@@ -422,8 +422,9 @@ class TestQwen38GDNPrefillPrologue(unittest.TestCase):
 
     def test_large_prefill_matches_dispatched_conv(self):
         """At this size the unfused path's conv is AITER's FlyDSL kernel where
-        it is enabled (gfx950, SGLANG_USE_AITER), which rounds some outputs one
-        BF16 ulp away from the Triton conv."""
+        it is enabled (gfx950, SGLANG_USE_AITER). It sums FP32 tap products; the
+        Triton conv and the producer round each product to BF16 first, so their
+        outputs differ by that rounding, relatively most where taps cancel."""
         inputs = _make_inputs([4103], has_initial_state=True, has_bias=False)
         ref_state = inputs["conv_state"].clone()
         fused_state = inputs["conv_state"].clone()
@@ -442,14 +443,15 @@ class TestQwen38GDNPrefillPrologue(unittest.TestCase):
             inputs["b"],
             inputs["dt_bias"],
         )
-        # v: one ulp of the conv output; q and k: that, carried through the norm.
-        for candidate, reference, rtol in (
-            (actual[0], expected[5], 2**-6),
-            (actual[1], expected[6], 2**-6),
-            (actual[2], expected[2], 2**-7),
+        # Above the taps' rounding (q and k also pass through the norm), far
+        # below what a wrong history, weight or stride would change.
+        for candidate, reference, atol in (
+            (actual[0], expected[5], 2**-7),
+            (actual[1], expected[6], 2**-7),
+            (actual[2], expected[2], 2**-6),
         ):
             torch.testing.assert_close(
-                candidate.float(), reference.float(), rtol=rtol, atol=1e-6
+                candidate.float(), reference.float(), rtol=2**-7, atol=atol
             )
         self._assert_exact("g", actual[3], expected[3])
         self._assert_exact("beta", actual[4], expected[4])
