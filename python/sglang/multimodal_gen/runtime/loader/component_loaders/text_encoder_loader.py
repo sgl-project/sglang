@@ -32,8 +32,8 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import ComfyFp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_nvfp4 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import ComfyFp8Config
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
     ComfyNvfp4Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (

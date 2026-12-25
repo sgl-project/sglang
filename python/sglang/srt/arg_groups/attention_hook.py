@@ -37,6 +37,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
+    handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
     handle_xpu_attention_backend_compatibility,
 )
@@ -127,6 +128,7 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _attention_backend_default)
 
     handle_mlu_attention_backend_compatibility(server_args)
+    handle_mlu_graph_backend_compatibility(server_args)
     handle_sail_attention_backend_compatibility(server_args)
 
     # Torch native and flex attention backends
