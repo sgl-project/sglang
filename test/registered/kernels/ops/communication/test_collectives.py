@@ -463,6 +463,172 @@ def test_attention_residual_lamport_all_reduce(
         torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
 
 
+@pytest.mark.parametrize(
+    "num_tokens,num_bank_rows,with_residual,inplace",
+    [
+        (1, 1, True, True),
+        (17, 6, False, True),
+        (136, 4, True, True),
+        (320, 8, True, True),
+        (512, 6, True, False),
+        (4096, 8, True, True),
+    ],
+)
+@torch.inference_mode()
+def test_attention_residual_pull_all_reduce(
+    num_tokens, num_bank_rows, with_residual, inplace
+):
+    _require_sm100()
+    comm = _init_comm()
+    local = torch.Generator(device="cuda").manual_seed(70 + dist.get_rank())
+    shared = torch.Generator(device="cuda").manual_seed(70)
+    shape = (num_tokens, _HIDDEN_SIZE)
+    residual = (
+        torch.randn(shape, generator=shared, device=_device(), dtype=torch.bfloat16)
+        if with_residual
+        else None
+    )
+    bank = torch.randn(
+        (num_tokens, attn_res._MAX_BANK_ROWS, _HIDDEN_SIZE),
+        generator=shared,
+        device=_device(),
+        dtype=torch.bfloat16,
+    )
+    combine_weight = torch.linspace(
+        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    output_weight = torch.linspace(
+        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    x_sym, x_handle, x_mc = _symmetric_tensor(shape)
+    if inplace:
+        pref_sym, pref_handle, pref_mc = x_sym, x_handle, x_mc
+    else:
+        pref_sym, pref_handle, pref_mc = _symmetric_tensor(shape)
+    out = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
+    out_ref = torch.empty_like(out)
+
+    for _ in range(3):
+        x_orig = torch.randn(
+            shape, generator=local, device=_device(), dtype=torch.bfloat16
+        )
+        # Hardware-identical reference: nvlink_comm.all_reduce_pull + attn_res_fused_tma.
+        x_sym.copy_(x_orig)
+        torch.cuda.synchronize()
+        nvlink_comm.all_reduce_pull(
+            comm.obj,
+            _rows(x_sym),
+            _rows(x_sym),
+            _rows(residual),
+            in_mc_ptr=x_mc,
+            out_mc_ptr=x_mc,
+            num_unroll=4,
+            num_blocks_hint=0,
+        )
+        prefix_ref = x_sym.clone()
+        attn_res.attn_res_fused_tma(
+            prefix_ref,
+            bank,
+            combine_weight,
+            output_weight,
+            out_ref,
+            num_bank_rows,
+            1e-6,
+        )
+
+        x_sym.copy_(x_orig)
+        if not inplace:
+            pref_sym.fill_(float("nan"))
+        out.fill_(float("nan"))
+        torch.cuda.synchronize()
+        attn_res_collective.attn_res_fused_pull_ar(
+            comm.world_size,
+            x_sym,
+            residual,
+            bank,
+            combine_weight,
+            output_weight,
+            out,
+            pref_sym,
+            num_bank_rows,
+            1e-6,
+            input_mc_ptr=x_mc,
+            prefix_mc_ptr=pref_mc,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(pref_sym, prefix_ref)
+        torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
+    assert x_handle is not None and pref_handle is not None
+
+
+def test_attention_residual_pull_all_reduce_cuda_graph():
+    _require_sm100()
+    comm = _init_comm()
+    num_tokens, num_bank_rows = 320, 8
+    shape = (num_tokens, _HIDDEN_SIZE)
+    local = torch.Generator(device="cuda").manual_seed(80 + dist.get_rank())
+    shared = torch.Generator(device="cuda").manual_seed(80)
+    x_orig = torch.randn(shape, generator=local, device=_device(), dtype=torch.bfloat16)
+    residual = torch.randn(
+        shape, generator=shared, device=_device(), dtype=torch.bfloat16
+    )
+    bank = torch.randn(
+        (num_tokens, attn_res._MAX_BANK_ROWS, _HIDDEN_SIZE),
+        generator=shared,
+        device=_device(),
+        dtype=torch.bfloat16,
+    )
+    combine_weight = torch.linspace(
+        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    output_weight = torch.linspace(
+        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    x_sym, x_handle, x_mc = _symmetric_tensor(shape)
+    out = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
+
+    # Warmup outside capture.
+    x_sym.copy_(x_orig)
+    attn_res_collective.attn_res_fused_pull_ar(
+        comm.world_size,
+        x_sym,
+        residual,
+        bank,
+        combine_weight,
+        output_weight,
+        out,
+        x_sym,
+        num_bank_rows,
+        1e-6,
+        input_mc_ptr=x_mc,
+    )
+    torch.cuda.synchronize()
+    prefix_ref, out_ref = x_sym.clone(), out.clone()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        x_sym.copy_(x_orig)
+        attn_res_collective.attn_res_fused_pull_ar(
+            comm.world_size,
+            x_sym,
+            residual,
+            bank,
+            combine_weight,
+            output_weight,
+            out,
+            x_sym,
+            num_bank_rows,
+            1e-6,
+            input_mc_ptr=x_mc,
+        )
+    for _ in range(20):
+        graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(x_sym, prefix_ref)
+    assert torch.equal(out, out_ref)
+    assert x_handle is not None
+
+
 def _precompile(num_gpus):
     cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
     has_sm100 = cap >= (10, 0) and cap[0] != 12
@@ -475,7 +641,8 @@ def _precompile(num_gpus):
             for two_shot, cluster_size in ((False, 4), (True, 4), (True, 1)):
                 attn_res._jit_fused_lamport_module(world_size, two_shot, cluster_size)
     if has_sm100:
-        attn_res._jit_fused_tma_module(4, 1, 200)
+        for cfg in ((4, 1, 200), (5, 1, 200)):
+            attn_res._jit_fused_tma_module(*cfg)
 
 
 if __name__ == "__main__":

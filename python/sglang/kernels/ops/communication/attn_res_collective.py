@@ -177,6 +177,109 @@ def attn_res_fused_pull_rs(
     return out, prefix_out
 
 
+_PULL_AR_SCRATCH: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_pull_ar_scratch(device: torch.device) -> torch.Tensor:
+    buf = _PULL_AR_SCRATCH.get(device)
+    if buf is None:
+        # Outside inference mode so CUDA graph capture allows in-place device writes.
+        with torch.inference_mode(False):
+            buf = torch.zeros(128, dtype=torch.int32, device=device)
+        _PULL_AR_SCRATCH[device] = buf
+    return buf
+
+
+@register_custom_op(mutates_args=["out", "prefix_out"])
+def _attn_res_fused_pull_ar_op(
+    world_size: int,
+    input: torch.Tensor,
+    residual: torch.Tensor | None,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    out: torch.Tensor,
+    prefix_out: torch.Tensor,
+    nvb: int,
+    eps: float,
+    input_mc_ptr: int,
+    prefix_mc_ptr: int,
+    num_ar_blocks: int,
+    chunk_rows: int,
+    occupancy: int,
+    consumer_regs: int,
+) -> None:
+    _jit_fused_tma_module(chunk_rows, occupancy, consumer_regs).run_pull_ar(
+        _COMMS.get(world_size),
+        input,
+        residual,
+        bank,
+        cw,
+        ow,
+        out,
+        prefix_out,
+        _get_pull_ar_scratch(input.device),
+        nvb,
+        eps,
+        input_mc_ptr,
+        prefix_mc_ptr,
+        num_ar_blocks,
+    )
+
+
+def attn_res_fused_pull_ar(
+    world_size: int,
+    input: torch.Tensor,
+    residual: torch.Tensor | None,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    out: torch.Tensor,
+    prefix_out: torch.Tensor,
+    nvb: int,
+    eps: float,
+    *,
+    input_mc_ptr: int,
+    prefix_mc_ptr: int | None = None,
+    num_ar_blocks: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Wave-pipelined, single-multicast fused NVLS pull AR + TMA AttnRes + RMSNorm.
+
+    Partitions SMs into co-resident Role-A NVLS pull CTAs (streaming 1x ld_reduce +
+    1x multimem.st into `prefix_out`, which may alias `input` in-place) and Role-B
+    TMA bank-fold CTAs that immediately read `bank` while NVLink is busy, then fold
+    `prefix_out` straight from local L2 and store normalized `out` locally.
+    """
+    if prefix_mc_ptr is None:
+        assert prefix_out is input or prefix_out.data_ptr() == input.data_ptr(), (
+            "prefix_mc_ptr is required unless prefix_out aliases input in-place"
+        )
+        prefix_mc_ptr = input_mc_ptr
+    # Always use occupancy=1 so Role-A and Role-B CTAs are guaranteed 100% co-resident.
+    chunk_rows, occupancy, consumer_regs = _tuning(nvb, input.shape[0])
+    if occupancy > 1:
+        chunk_rows, occupancy, consumer_regs = (4, 1, 200)
+    _attn_res_fused_pull_ar_op(
+        world_size,
+        input,
+        residual,
+        bank,
+        cw,
+        ow,
+        out,
+        prefix_out,
+        nvb,
+        eps,
+        input_mc_ptr,
+        prefix_mc_ptr,
+        num_ar_blocks,
+        chunk_rows,
+        occupancy,
+        consumer_regs,
+    )
+    return out, prefix_out
+
+
 @register_custom_op(mutates_args=["out", "prefix_out"])
 def _attn_res_fused_lamport_op(
     world_size: int,

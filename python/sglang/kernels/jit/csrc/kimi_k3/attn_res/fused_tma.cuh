@@ -68,18 +68,22 @@ struct AttnResTMAParams {
   // row snapshot, bank row nvb (strided by stride_bm like the read rows).
   // The kernel never reads row nvb, so the write races with nothing.
   bf16_t* __restrict__ prefix_dst;
-  // Optional fused NVLS reduce-scatter source. When input_mc is non-null,
-  // the producer warp materializes this rank's reduced token shard plus the
-  // local residual into prefix_sum/prefix_out before TMA consumes it.
+  // Optional fused NVLS reduce-scatter / wave-pipelined pull AR fields.
   const uint8_t* input_mc;
   const bf16_t* residual;
   bf16_t* prefix_out;
+  uint8_t* prefix_mc;  // multicast VA of full [T, H] prefix_out (may alias input_mc in-place)
   device::distributed::Semaphore* sem_local;
   device::distributed::Semaphore* sem_mc;
   uint8_t* output_mc;
+  uint32_t* scratch;  // rank-local [>=128] u32 workspace for wave-pipelined pull AR
   uint32_t world_size;
   uint32_t rank;
-  int64_t stride_bm;  // bank stride along T (in elements)
+  uint32_t token_start;         // first global token index (direct AG)
+  uint32_t num_ar_blocks;       // Role-A NVLS pull CTA count (wave-pipelined pull AR)
+  uint32_t num_macros;          // number of macro-waves (1..8)
+  uint32_t macro_wave_ends[8];  // exclusive wave end index of each macro-wave
+  int64_t stride_bm;            // bank stride along T (in elements)
   float eps;
   uint32_t num_tokens;
 };
@@ -129,6 +133,9 @@ struct KimiK3AttnResTrait {
   static_assert(kNumRows >= 1, "need at least one bank row");
   static_assert(kChunkRows >= 1, "need at least one chunk row");
 
+  // Pure bank-row chunk count used when prefix is materialized in consumer registers (fused pull AR).
+  static constexpr uint32_t kNumBankChunks = host::div_ceil(kNumRows, kChunkRows);
+
   struct Smem {
     uint64_t bar_full[kNumStages];
     uint64_t bar_free[kNumStages];
@@ -142,6 +149,7 @@ struct KimiK3AttnResTrait {
   };
 
   static SGL_DEVICE void forward(const AttnResTMAParams& params, Smem* smem);
+  static SGL_DEVICE void forward_pull_ar(const AttnResTMAParams& params, Smem* smem);
 };
 
 template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_>
@@ -436,12 +444,482 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
         }
         const auto row_vid = tile * (kTile / kVecElems) + tid_in_group;
         if (params.output_mc != nullptr) {
-          const auto global_token = static_cast<int64_t>(params.rank) * params.num_tokens + token;
+          const auto global_token = static_cast<int64_t>(params.token_start) + token;
           const auto global_vid = global_token * (kDim / kVecElems) + row_vid;
           ptx::st_multimem_16B(out_vec, params.output_mc, global_vid);
         } else {
           out_vec.store(out_ptr, row_vid);
         }
+      }
+    }
+    tcgen05::wait_ld();
+    tcgen05::fence_before_thread_sync();
+    ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+    if (warp_id == 1) {
+      tcgen05::fence_after_thread_sync();
+      tcgen05::dealloc(smem->tmem_base, kTmemCols);
+    }
+  }
+}
+
+namespace device::ptx {
+
+SGL_DEVICE uint32_t load_acquire_gpu(const uint32_t* ptr) {
+  uint32_t val;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+  return val;
+}
+
+SGL_DEVICE void store_release_gpu(uint32_t* ptr, uint32_t val) {
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+}
+
+}  // namespace device::ptx
+
+// Scratch layout (rank-local u32 array, zero-initialized, reset by last exiting CTA):
+inline constexpr uint32_t kPullArExitCntIdx = 0;
+inline constexpr uint32_t kPullArWaveReadyIdx = 1;
+inline constexpr uint32_t kPullArMaxMacros = 8;
+
+// Geometric macro-wave, single-multicast, SM-role-partitioned fused NVLS Pull AR + TMA AttnRes + RMSNorm.
+//
+// Why geometric macro-wave single-multicast overlap beats both sequential and dual-multicast:
+//   - Standard NVLS 2-shot pull AR saturates NVLink 5 using only ~8-12 SMs (out of 148 on B300)
+//     and issues 2x message traffic (1x ld_reduce + 1x multimem.st). Adding a second multicast
+//     store for `out` increases NVLink traffic by 1.5x, erasing the HBM savings.
+//   - Issuing a `multimem.red.release.sys` per 1-wave (~140 tokens) drains the NVLink pipeline
+//     ~60 times at T=8192. Grouping waves into 1..4 shrinking geometric macro-waves (e.g.
+//     35%/35%/20%/10% at T=8192) amortizes pipeline drains to <= 4 releases while shrinking the
+//     final Role-B tail drain to <= 10% of bank HBM time and keeping all 8 bank rows hidden.
+//   - Role A (blockIdx.x < num_ar_blocks): streams NVLS pull AR (ld_reduce + residual -> single
+//     multimem.st into prefix_mc, optionally in-place on input_mc) and publishes each macro-wave
+//     via `sem_mc[num_ar_blocks + m].put_release_multicast()`.
+//   - Role B (blockIdx.x >= num_ar_blocks, up to SM - num_ar_blocks CTAs): starts TMA-loading
+//     `bank[t, 0..nvb-1]` immediately at t=0 (zero barrier stall!), synchronizes only at the
+//     start of each macro-wave (<= 4 times total), reads `prefix[t]` straight from local L2,
+//     folds into the online-softmax accumulator, applies fused RMSNorm, and writes local `out`.
+template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_>
+SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerRegs_>::forward_pull_ar(
+    const AttnResTMAParams& params, Smem* smem) {
+  using namespace device;
+  using tcgen05 = ptx::TCGen05<1>;
+  using row_vec_t = AlignedVector<bf16x2_t, kVecElems / 2>;  // 16 bytes
+  using SumOp = device::ReductionTrait<device::ReductionOp::SUM, bf16x2_t>;
+  constexpr uint32_t kRowVecs = kDim / kVecElems;
+  const auto tx = threadIdx.x;
+  const auto warp_id = tx / kWarpThreads;
+  const auto lane_id = tx % kWarpThreads;
+  const uint32_t k_ar = params.num_ar_blocks;
+  const uint32_t k_bank = gridDim.x - k_ar;
+  const uint32_t num_waves = (params.num_tokens + k_bank - 1) / k_bank;
+  const uint32_t num_macros = params.num_macros;
+
+  if (blockIdx.x < k_ar) {
+    // -----------------------------------------------------------------------
+    // Role A: Dedicated NVLS Pull AllReduce CTAs (geometric macro-wave stream)
+    // -----------------------------------------------------------------------
+    const uint32_t ar_cta_id = blockIdx.x;
+    constexpr uint32_t kPullUnroll = 4;
+    constexpr uint32_t kNumWarpVecs = kPullUnroll * kWarpThreads;
+    constexpr uint32_t kWarpsPerBlock = kNumThreads / kWarpThreads;
+    const uint32_t global_warp_id = ar_cta_id + k_ar * warp_id;
+    const uint32_t num_warps = k_ar * kWarpsPerBlock;
+    const uint32_t global_tid = global_warp_id * kWarpThreads + lane_id;
+    const uint32_t global_threads = num_warps * kWarpThreads;
+
+    // Entry cross-rank barrier: ensures every rank finished writing input before ld_reduce.
+    distributed::McBarrier(params.sem_local, params.sem_mc, params.world_size, ar_cta_id).arrive_relaxed();
+    __syncthreads();
+
+    uint32_t w_start = 0;
+    for (uint32_t m = 0; m < num_macros; ++m) {
+      const uint32_t w_end = params.macro_wave_ends[m];
+      const uint32_t m_start = w_start * k_bank;
+      const uint32_t m_end_raw = w_end * k_bank;
+      const uint32_t m_end = m_end_raw < params.num_tokens ? m_end_raw : params.num_tokens;
+      const uint32_t m_tokens = m_end - m_start;
+      w_start = w_end;
+
+      const uint32_t avg = m_tokens / params.world_size;
+      const uint32_t rem = m_tokens % params.world_size;
+      const uint32_t rank_tok_start = m_start + params.rank * avg + (params.rank < rem ? params.rank : rem);
+      const uint32_t rank_tok_count = avg + (params.rank < rem ? 1u : 0u);
+      const uint32_t num_vecs = rank_tok_count * kRowVecs;
+      const int64_t base_vid = static_cast<int64_t>(rank_tok_start) * kRowVecs;
+
+      const uint32_t num_whole_chunks = num_vecs / kNumWarpVecs;
+      for (uint32_t chunk = global_warp_id; chunk < num_whole_chunks; chunk += num_warps) {
+        row_vec_t vecs[kPullUnroll];
+        const int64_t cbase = base_vid + static_cast<int64_t>(chunk) * kNumWarpVecs + lane_id;
+#pragma unroll
+        for (uint32_t i = 0; i < kPullUnroll; ++i) {
+          ptx::ld_multimem_16B(vecs[i], params.input_mc, cbase + i * kWarpThreads);
+        }
+        if (params.residual != nullptr) {
+          row_vec_t res[kPullUnroll];
+#pragma unroll
+          for (uint32_t i = 0; i < kPullUnroll; ++i) {
+            res[i].load(params.residual, cbase + i * kWarpThreads);
+          }
+#pragma unroll
+          for (uint32_t i = 0; i < kPullUnroll; ++i) {
+#pragma unroll
+            for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+              vecs[i][j] = SumOp::reduce(vecs[i][j], res[i][j]);
+            }
+          }
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kPullUnroll; ++i) {
+          ptx::st_multimem_16B(vecs[i], params.prefix_mc, cbase + i * kWarpThreads);
+        }
+      }
+
+      const uint32_t chunk_offset = num_whole_chunks * kNumWarpVecs;
+      for (uint32_t vid = chunk_offset + global_tid; vid < num_vecs; vid += global_threads) {
+        row_vec_t vec;
+        const int64_t gvid = base_vid + vid;
+        ptx::ld_multimem_16B(vec, params.input_mc, gvid);
+        if (params.residual != nullptr) {
+          row_vec_t res;
+          res.load(params.residual, gvid);
+#pragma unroll
+          for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+            vec[j] = SumOp::reduce(vec[j], res[j]);
+          }
+        }
+        ptx::st_multimem_16B(vec, params.prefix_mc, gvid);
+      }
+
+      // Single non-blocking multicast release per macro-wave (<= 4 total!).
+      __syncthreads();
+      if (tx == 0) {
+        params.sem_mc[k_ar + m].put_release_multicast();
+      }
+    }
+    return;
+  }
+
+  // -------------------------------------------------------------------------
+  // Role B: Warp-Specialized TMA Bank-Fold + L2 Prefix Fold + Fused RMSNorm
+  // -------------------------------------------------------------------------
+  const uint32_t bank_cta_id = blockIdx.x - k_ar;
+  if (warp_id == 0 && lane_id < kNumStages) {
+    ptx::mbar_init(&smem->bar_full[lane_id], 1);
+    ptx::mbar_init(&smem->bar_free[lane_id], kNumConsumerWarps * kWarpThreads);
+    ptx::fence_barrier_init();
+  } else if (warp_id == 1) {
+    tcgen05::alloc(&smem->tmem_base, kTmemCols);
+    tcgen05::relinquish_alloc_permit();
+    tcgen05::fence_before_thread_sync();
+  }
+
+  __syncthreads();
+  if (warp_id >= kNumConsumerWarps) {
+    if constexpr (kConsumerRegs > 0) ptx::setmaxnreg_dec<kProducerRegs>();
+    if (warp_id == kNumConsumerWarps && warp::elect_one_lane()) {
+      uint32_t global_chunks = 0;
+      constexpr uint32_t kRowBytes = kDim * sizeof(bf16_t);
+      for (uint32_t w = 0; w < num_waves; ++w) {
+        const uint32_t token = w * k_bank + bank_cta_id;
+        if (token >= params.num_tokens) break;
+        const auto* const bank_tok = params.bank + static_cast<int64_t>(token) * params.stride_bm;
+#pragma unroll
+        for (uint32_t ci = 0; ci < kNumBankChunks; ++ci, ++global_chunks) {
+          const uint32_t base_row = ci * kChunkRows;
+          const uint32_t an = (kNumRows - base_row) < kChunkRows ? (kNumRows - base_row) : kChunkRows;
+          const auto slot = global_chunks % kNumStages;
+          const auto phase = (global_chunks / kNumStages) & 1;
+          if (global_chunks >= kNumStages) {
+            ptx::mbar_wait_parity(&smem->bar_free[slot], phase ^ 1);
+          }
+          ptx::mbar_arrive_expect_tx(&smem->bar_full[slot], an * kRowBytes);
+#pragma unroll
+          for (uint32_t r = 0; r < an; ++r) {
+            ptx::cp_async_bulk_g2s(
+                &smem->buf[slot][r], bank_tok + (base_row + r) * kDim, kRowBytes, &smem->bar_full[slot]);
+          }
+        }
+      }
+    }
+  } else {
+    if constexpr (kConsumerRegs > 0) ptx::setmaxnreg_inc<kConsumerRegs>();
+    tcgen05::fence_after_thread_sync();
+    const auto group = warp_id / (kNumConsumerWarps / kNumGroups);
+    const auto tid_in_group = tx % kGroupThreads;
+    const uint32_t tmem_lane = (__shfl_sync(0xffffffffu, warp_id, 0) % 4) * 32 << 16;
+    const auto tmem_cw = smem->tmem_base + tmem_lane + group * kTmemColsPerGroup;
+    const auto tmem_ow = tmem_cw + kNumGroups * kTmemColsPerGroup;
+
+    // Stage cw and ow into TMEM (once per CTA, overlapped with Role A's entry barrier).
+    {
+      float staged[kAccPerThread];
+#pragma unroll
+      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+        const auto tile = si * kNumGroups + group;
+        if (tile >= kNumTiles) continue;
+        const auto h_base = tile * kTile + tid_in_group * kVecElems;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems; ++j) {
+          staged[si * kVecElems + j] = __bfloat162float(params.cw[h_base + j]);
+        }
+      }
+#pragma unroll
+      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+        tcgen05::st_32x32b<kVecElems>(tmem_cw + si * kVecElems, &staged[si * kVecElems]);
+      }
+#pragma unroll
+      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+        const auto tile = si * kNumGroups + group;
+        if (tile >= kNumTiles) continue;
+        const auto h_base = tile * kTile + tid_in_group * kVecElems;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems; ++j) {
+          staged[si * kVecElems + j] = __bfloat162float(params.ow[h_base + j]);
+        }
+      }
+#pragma unroll
+      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+        tcgen05::st_32x32b<kVecElems>(tmem_ow + si * kVecElems, &staged[si * kVecElems]);
+      }
+      tcgen05::wait_st();
+    }
+
+    uint32_t global_chunks = 0;
+    uint32_t cur_macro = 0;
+    uint32_t next_macro_start = 0;
+    for (uint32_t w = 0; w < num_waves; ++w) {
+      const uint32_t token = w * k_bank + bank_cta_id;
+      if (token >= params.num_tokens) break;
+      float run_max = -FLT_MAX;
+      float run_sum = 0.f;
+      float2 acc[kAccPerThread / 2] = {};
+
+      // 1. Stream and online-softmax fold all nvb bank rows (runs concurrently with Role A NVLink!).
+#pragma unroll
+      for (uint32_t ci = 0; ci < kNumBankChunks; ++ci, ++global_chunks) {
+        const uint32_t base_row = ci * kChunkRows;
+        const uint32_t an = (kNumRows - base_row) < kChunkRows ? (kNumRows - base_row) : kChunkRows;
+        const auto slot = global_chunks % kNumStages;
+        const auto phase = (global_chunks / kNumStages) & 1;
+        ptx::mbar_wait_parity(&smem->bar_full[slot], phase);
+
+        row_vec_t rows[kSlicesPerGroup][kChunkRows];
+        float2 acc_rms2[kChunkRows] = {};
+        float2 acc_dot2[kChunkRows] = {};
+#pragma unroll
+        for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+          const auto tile = si * kNumGroups + group;
+          if (tile >= kNumTiles) continue;
+          float2 q2[kVecElems / 2];
+          tcgen05::ld_32x32b<kVecElems>(tmem_cw + si * kVecElems, q2);
+          const auto offset = tile * kTile + tid_in_group * kVecElems;
+#pragma unroll
+          for (uint32_t r = 0; r < an; ++r) {
+            rows[si][r].load(&smem->buf[slot][r][offset]);
+          }
+#pragma unroll
+          for (uint32_t r = 0; r < an; ++r) {
+#pragma unroll
+            for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+              const auto f = cast<float2>(rows[si][r][j]);
+              acc_rms2[r] = math::fma_f32x2(f, f, acc_rms2[r]);
+              acc_dot2[r] = math::fma_f32x2(f, q2[j], acc_dot2[r]);
+            }
+          }
+        }
+        ptx::mbar_arrive(&smem->bar_free[slot]);
+
+        float acc_rms[kChunkRows];
+        float acc_dot[kChunkRows];
+#pragma unroll
+        for (uint32_t r = 0; r < an; ++r) {
+          acc_rms[r] = warp::reduce_sum(acc_rms2[r].x + acc_rms2[r].y);
+          acc_dot[r] = warp::reduce_sum(acc_dot2[r].x + acc_dot2[r].y);
+        }
+        if (ci > 0) ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+        if (lane_id == 0) {
+#pragma unroll
+          for (uint32_t r = 0; r < an; ++r) {
+            smem->warp_rms[warp_id][r] = acc_rms[r];
+            smem->warp_dot[warp_id][r] = acc_dot[r];
+          }
+        }
+        ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+
+        float lane_logit = 0.f;
+        if (lane_id < an) {
+          float total_rms = 0.f;
+          float total_dot = 0.f;
+#pragma unroll
+          for (uint32_t wp = 0; wp < kNumConsumerWarps; ++wp) {
+            total_rms += smem->warp_rms[wp][lane_id];
+            total_dot += smem->warp_dot[wp][lane_id];
+          }
+          constexpr float kScale = 1.f / static_cast<float>(kDim);
+          lane_logit = total_dot * rsqrtf(total_rms * kScale + params.eps);
+        }
+        float logit[kChunkRows];
+#pragma unroll
+        for (uint32_t r = 0; r < an; ++r) {
+          logit[r] = __shfl_sync(0xffffffffu, lane_logit, r);
+        }
+
+        float chunk_max = -FLT_MAX;
+#pragma unroll
+        for (uint32_t r = 0; r < an; ++r) {
+          chunk_max = fmaxf(chunk_max, logit[r]);
+        }
+        const float new_max = fmaxf(run_max, chunk_max);
+        const float correction = exp2f((run_max - new_max) * math::log2e);
+        float weight[kChunkRows];
+        float weight_sum = 0.f;
+#pragma unroll
+        for (uint32_t r = 0; r < an; ++r) {
+          weight[r] = exp2f((logit[r] - new_max) * math::log2e);
+          weight_sum += weight[r];
+        }
+        run_sum = run_sum * correction + weight_sum;
+        run_max = new_max;
+
+        const float2 correction2 = make_float2(correction, correction);
+        float2 weight2[kChunkRows];
+#pragma unroll
+        for (uint32_t r = 0; r < an; ++r) {
+          weight2[r] = make_float2(weight[r], weight[r]);
+        }
+#pragma unroll
+        for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+          const auto tile = si * kNumGroups + group;
+          if (tile >= kNumTiles) continue;
+          float2 a[kVecElems / 2];
+#pragma unroll
+          for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+            a[j] = math::mul_f32x2(acc[si * (kVecElems / 2) + j], correction2);
+          }
+#pragma unroll
+          for (uint32_t r = 0; r < an; ++r) {
+#pragma unroll
+            for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+              a[j] = math::fma_f32x2(weight2[r], cast<float2>(rows[si][r][j]), a[j]);
+            }
+          }
+#pragma unroll
+          for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+            acc[si * (kVecElems / 2) + j] = a[j];
+          }
+        }
+      }
+
+      // 2. Wait for all ranks' NVLS multicast stores for macro-wave `cur_macro` to land in local L2.
+      //    Synchronizes at most `num_macros <= 4` times across the entire kernel!
+      if (w == next_macro_start) {
+        const uint32_t m = cur_macro;
+        next_macro_start = params.macro_wave_ends[m];
+        ++cur_macro;
+        if (tx == 0) {
+          if (bank_cta_id == 0) {
+            params.sem_local[k_ar + m].take_acquire(params.world_size * k_ar);
+            ptx::store_release_gpu(&params.scratch[kPullArWaveReadyIdx], m + 1u);
+          } else {
+            while (ptx::load_acquire_gpu(&params.scratch[kPullArWaveReadyIdx]) < m + 1u) {
+              __nanosleep(64);
+            }
+          }
+        }
+      }
+      ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+
+      // 3. Load prefix[token] straight from local L2 (bypassing SM L1 via ld.relaxed.sys),
+      //    score against cw, and fold into (run_max, run_sum, acc).
+      const int64_t row_base_vid = static_cast<int64_t>(token) * kRowVecs;
+      row_vec_t prefix_v[kSlicesPerGroup];
+      float2 pr_rms2 = make_float2(0.f, 0.f);
+      float2 pr_dot2 = make_float2(0.f, 0.f);
+#pragma unroll
+      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+        const auto tile = si * kNumGroups + group;
+        if (tile >= kNumTiles) continue;
+        const auto row_vid = tile * (kTile / kVecElems) + tid_in_group;
+        ptx::ld_relaxed_16B(prefix_v[si], params.prefix_out, row_base_vid + row_vid);
+        float2 q2[kVecElems / 2];
+        tcgen05::ld_32x32b<kVecElems>(tmem_cw + si * kVecElems, q2);
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+          const auto f = cast<float2>(prefix_v[si][j]);
+          pr_rms2 = math::fma_f32x2(f, f, pr_rms2);
+          pr_dot2 = math::fma_f32x2(f, q2[j], pr_dot2);
+        }
+      }
+
+      const float pr_rms = warp::reduce_sum(pr_rms2.x + pr_rms2.y);
+      const float pr_dot = warp::reduce_sum(pr_dot2.x + pr_dot2.y);
+      // bar_sync above already ensured prior bank chunk's warp_rms/warp_dot reads finished.
+      if (lane_id == 0) {
+        smem->warp_rms[warp_id][0] = pr_rms;
+        smem->warp_dot[warp_id][0] = pr_dot;
+      }
+      ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+      float pr_logit = 0.f;
+      if (lane_id == 0) {
+        float tot_rms = 0.f, tot_dot = 0.f;
+#pragma unroll
+        for (uint32_t wp = 0; wp < kNumConsumerWarps; ++wp) {
+          tot_rms += smem->warp_rms[wp][0];
+          tot_dot += smem->warp_dot[wp][0];
+        }
+        constexpr float kScale = 1.f / static_cast<float>(kDim);
+        pr_logit = tot_dot * rsqrtf(tot_rms * kScale + params.eps);
+      }
+      pr_logit = __shfl_sync(0xffffffffu, pr_logit, 0);
+
+      const float new_max = fmaxf(run_max, pr_logit);
+      const float correction = exp2f((run_max - new_max) * math::log2e);
+      const float pr_weight = exp2f((pr_logit - new_max) * math::log2e);
+      run_sum = run_sum * correction + pr_weight;
+      const float2 correction2 = make_float2(correction, correction);
+      const float2 pr_weight2 = make_float2(pr_weight, pr_weight);
+
+      float2 acc_sq2 = make_float2(0.f, 0.f);
+#pragma unroll
+      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+        const auto tile = si * kNumGroups + group;
+        if (tile >= kNumTiles) continue;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+          const uint32_t idx = si * (kVecElems / 2) + j;
+          acc[idx] = math::fma_f32x2(pr_weight2, cast<float2>(prefix_v[si][j]), math::mul_f32x2(acc[idx], correction2));
+          acc_sq2 = math::fma_f32x2(acc[idx], acc[idx], acc_sq2);
+        }
+      }
+
+      // 4. Fused output RMSNorm + local store to out[token].
+      const float inv_sum = 1.f / run_sum;
+      const float acc_sq = warp::reduce_sum(acc_sq2.x + acc_sq2.y);
+      if (lane_id == 0) smem->warp_ssq[warp_id] = acc_sq;
+      ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
+      float total_sq = 0.f;
+#pragma unroll
+      for (uint32_t wp = 0; wp < kNumConsumerWarps; ++wp) {
+        total_sq += smem->warp_ssq[wp];
+      }
+      const float scale = inv_sum * rsqrtf(total_sq * inv_sum * inv_sum / static_cast<float>(kDim) + params.eps);
+      const float2 scale2 = make_float2(scale, scale);
+
+      const auto out_ptr = params.out + static_cast<int64_t>(token) * kDim;
+#pragma unroll
+      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
+        const auto tile = si * kNumGroups + group;
+        if (tile >= kNumTiles) continue;
+        float2 q2[kVecElems / 2];
+        tcgen05::ld_32x32b<kVecElems>(tmem_ow + si * kVecElems, q2);
+        row_vec_t out_vec;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+          const auto scaled = math::mul_f32x2(acc[si * (kVecElems / 2) + j], scale2);
+          out_vec[j] = cast<bf16x2_t>(math::mul_f32x2(scaled, q2[j]));
+        }
+        out_vec.store(out_ptr, tile * (kTile / kVecElems) + tid_in_group);
       }
     }
     tcgen05::wait_ld();
@@ -461,6 +939,26 @@ __global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
     attn_res_fused_tma_kernel(const __grid_constant__ AttnResTMAParams params) {
   extern __shared__ char smem_raw[];
   Trait::forward(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
+}
+
+template <typename Trait, uint32_t kOccupancy>
+__global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
+    attn_res_fused_pull_ar_kernel(const __grid_constant__ AttnResTMAParams params) {
+  device::PDLWaitPrimary<true>();
+
+  extern __shared__ char smem_raw[];
+  Trait::forward_pull_ar(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
+
+  // Reset rank-local scratch from the very last retiring CTA before hinting PDL secondary.
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (device::ptx::atomic_add_acq_rel_gpu(&params.scratch[kPullArExitCntIdx], 1u) + 1u == gridDim.x) {
+      params.scratch[kPullArExitCntIdx] = 0u;
+      params.scratch[kPullArWaveReadyIdx] = 0u;
+      __threadfence();
+      device::PDLTriggerSecondary<true>();
+    }
+  }
 }
 
 // Fused NVLS pull RS + local residual + attention-residual aggregation.
@@ -555,6 +1053,11 @@ struct AttnResFusedTmaKernel {
         nullptr, attn_res_fused_direct_ag_kernel<Trait<I + 1>, kOccupancy>...};
   }
   static constexpr auto kAgTable = make_ag_table(std::make_index_sequence<kMaxBankRows>{});
+  template <std::size_t... I>
+  static constexpr auto make_pull_ar_table(std::index_sequence<I...>) {
+    return std::array<KernelFn, kMaxBankRows + 1>{nullptr, attn_res_fused_pull_ar_kernel<Trait<I + 1>, kOccupancy>...};
+  }
+  static constexpr auto kPullArTable = make_pull_ar_table(std::make_index_sequence<kMaxBankRows>{});
 
   static void
   run(const tvm::ffi::TensorView prefix_sum,
@@ -617,11 +1120,17 @@ struct AttnResFusedTmaKernel {
         .input_mc = nullptr,
         .residual = nullptr,
         .prefix_out = nullptr,
+        .prefix_mc = nullptr,
         .sem_local = nullptr,
         .sem_mc = nullptr,
         .output_mc = nullptr,
+        .scratch = nullptr,
         .world_size = 0,
         .rank = 0,
+        .token_start = 0,
+        .num_ar_blocks = 0,
+        .num_macros = 0,
+        .macro_wave_ends = {},
         .stride_bm = NB * kDim,
         .eps = static_cast<float>(eps),
         .num_tokens = static_cast<uint32_t>(num_tokens),
@@ -698,11 +1207,17 @@ struct AttnResFusedTmaKernel {
                     pull.rank * local_elems * sizeof(bf16_t),
         .residual = residual.has_value() ? static_cast<const bf16_t*>(residual.value().data_ptr()) : nullptr,
         .prefix_out = static_cast<bf16_t*>(prefix_out.data_ptr()),
+        .prefix_mc = nullptr,
         .sem_local = pull.semaphores[pull.rank],
         .sem_mc = pull.mc_semaphore,
         .output_mc = nullptr,
+        .scratch = nullptr,
         .world_size = pull.world_size,
         .rank = pull.rank,
+        .token_start = 0,
+        .num_ar_blocks = 0,
+        .num_macros = 0,
+        .macro_wave_ends = {},
         .stride_bm = NB * H,
         .eps = static_cast<float>(eps),
         .num_tokens = static_cast<uint32_t>(num_tokens),
@@ -773,16 +1288,163 @@ struct AttnResFusedTmaKernel {
         .input_mc = nullptr,
         .residual = nullptr,
         .prefix_out = nullptr,
+        .prefix_mc = nullptr,
         .sem_local = pull.semaphores[pull.rank],
         .sem_mc = pull.mc_semaphore,
         .output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr)),
+        .scratch = nullptr,
         .world_size = pull.world_size,
         .rank = pull.rank,
+        .token_start = static_cast<uint32_t>(pull.rank * num_tokens),
+        .num_ar_blocks = 0,
+        .num_macros = 0,
+        .macro_wave_ends = {},
         .stride_bm = NB * H,
         .eps = static_cast<float>(eps),
         .num_tokens = static_cast<uint32_t>(num_tokens),
     };
     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kAgTable[nvb], params);
+  }
+
+  static void run_pull_ar(
+      CommunicatorRef ref,
+      const tvm::ffi::TensorView input,
+      std::optional<tvm::ffi::TensorView> residual,
+      const tvm::ffi::TensorView bank,
+      const tvm::ffi::TensorView cw,
+      const tvm::ffi::TensorView ow,
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::TensorView prefix_out,
+      const tvm::ffi::TensorView scratch,
+      int64_t nvb,
+      double eps,
+      int64_t input_mc_ptr,
+      int64_t prefix_mc_ptr,
+      int64_t num_ar_blocks) {
+    using namespace host;
+    const auto& pull = ref.get()->get_pull_obj();
+    auto GT_ = SymbolicSize{"global_tokens"};
+    auto H_ = SymbolicSize{"hidden_size"};
+    auto NB_ = SymbolicSize{"num_bank_slots"};
+    auto S_ = SymbolicSize{"scratch_len"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(input);
+    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out).verify(
+        prefix_out);
+    if (residual.has_value()) {
+      TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(residual.value());
+    }
+    TensorMatcher({GT_, NB_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(bank);
+    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(cw).verify(ow);
+    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device).verify(scratch);
+
+    const auto global_tokens = static_cast<int64_t>(GT_.unwrap());
+    const auto H = static_cast<int64_t>(H_.unwrap());
+    const auto NB = static_cast<int64_t>(NB_.unwrap());
+    RuntimeCheck(pull.world_size > 1, "fused pull AR requires world_size > 1");
+    RuntimeCheck(H == kDim, "fused pull AR: H must be ", kDim, ", got ", H);
+    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused pull AR: invalid nvb=", nvb, " NB=", NB);
+    RuntimeCheck(input_mc_ptr != 0 && prefix_mc_ptr != 0, "fused pull AR requires multicast input & prefix ptrs");
+    RuntimeCheck(pull.mc_semaphore != nullptr, "fused pull AR requires a multicast-capable pull plane");
+    RuntimeCheck(static_cast<int64_t>(S_.unwrap()) >= 2, "fused pull AR scratch too small");
+    if (global_tokens == 0) return;
+
+    runtime::init_per_device(device.unwrap(), [] {
+      for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
+        runtime::set_max_dynamic_smem(kPullArTable[i], kSmemBytes);
+      }
+    });
+
+    const auto num_sm = static_cast<uint32_t>(runtime::get_sm_count(device.unwrap().device_id));
+    const auto cap = pull.capacity;
+    RuntimeCheck(num_sm >= 2 && cap >= 2, "fused pull AR requires >= 2 SMs and pull semaphores");
+    const uint32_t default_ar = global_tokens <= 1024 ? 12u : 8u;
+    const uint32_t req_ar = num_ar_blocks > 0 ? static_cast<uint32_t>(num_ar_blocks) : default_ar;
+    const uint32_t max_ar_for_cap = cap > kPullArMaxMacros ? cap - kPullArMaxMacros : 1u;
+    const uint32_t k_ar = std::max<uint32_t>(1u, std::min<uint32_t>({req_ar, num_sm / 2u, max_ar_for_cap}));
+    const uint32_t k_bank =
+        std::max<uint32_t>(1u, std::min<uint32_t>(num_sm - k_ar, static_cast<uint32_t>(global_tokens)));
+    const uint32_t num_waves = (static_cast<uint32_t>(global_tokens) + k_bank - 1u) / k_bank;
+    const uint32_t max_macros = std::min<uint32_t>({kPullArMaxMacros, cap - k_ar, num_waves});
+
+    // Macro-wave schedule: balances early Role-B wakeup, L2 prefix residency,
+    // multicast-release amortization, and low final Role-B tail drain.
+    uint32_t num_macros = 1u;
+    uint32_t macro_ends[8] = {num_waves, num_waves, num_waves, num_waves, num_waves, num_waves, num_waves, num_waves};
+    if (num_waves >= 40u && max_macros >= 8u) {
+      // 8 uniform macro-waves (~12.5% each): keeps prefix slice <= 15 MB (L2-resident) at T >= 8192
+      num_macros = 8u;
+      for (uint32_t i = 0; i < 7u; ++i) {
+        const uint32_t target = ((i + 1u) * num_waves + 4u) / 8u;
+        macro_ends[i] = i == 0 ? std::max<uint32_t>(1u, target) : std::max<uint32_t>(macro_ends[i - 1] + 1u, target);
+      }
+      macro_ends[7] = num_waves;
+    } else if (num_waves >= 20u && max_macros >= 6u) {
+      // 10% / 18% / 22% / 22% / 18% / 10% (T ~ 2800..5500, incl. 4096)
+      num_macros = 6u;
+      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 10u) / 100u);
+      macro_ends[1] = std::max<uint32_t>(macro_ends[0] + 1u, (num_waves * 28u) / 100u);
+      macro_ends[2] = std::max<uint32_t>(macro_ends[1] + 1u, (num_waves * 50u) / 100u);
+      macro_ends[3] = std::max<uint32_t>(macro_ends[2] + 1u, (num_waves * 72u) / 100u);
+      macro_ends[4] = std::max<uint32_t>(macro_ends[3] + 1u, (num_waves * 90u) / 100u);
+      macro_ends[5] = num_waves;
+    } else if (num_waves >= 9u && max_macros >= 4u) {
+      // 15% / 35% / 35% / 15% (T ~ 1200..2800, incl. 2048)
+      num_macros = 4u;
+      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 15u) / 100u);
+      macro_ends[1] = std::max<uint32_t>(macro_ends[0] + 1u, (num_waves * 50u) / 100u);
+      macro_ends[2] = std::max<uint32_t>(macro_ends[1] + 1u, (num_waves * 85u) / 100u);
+      macro_ends[3] = num_waves;
+    } else if (num_waves >= 5u && max_macros >= 3u) {
+      // 20% / 55% / 25% (T ~ 650..1200, incl. 1024)
+      num_macros = 3u;
+      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 20u) / 100u);
+      macro_ends[1] = std::max<uint32_t>(macro_ends[0] + 1u, (num_waves * 75u) / 100u);
+      macro_ends[2] = num_waves;
+    } else if (num_waves >= 4u && max_macros >= 2u) {
+      // 35% / 65% (T ~ 512)
+      num_macros = 2u;
+      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 35u) / 100u);
+      macro_ends[1] = num_waves;
+    }
+    const uint32_t grid = k_ar + k_bank;
+
+    const auto params = AttnResTMAParams{
+        .prefix_sum = nullptr,
+        .bank = static_cast<const bf16_t*>(bank.data_ptr()),
+        .cw = static_cast<const bf16_t*>(cw.data_ptr()),
+        .ow = static_cast<const bf16_t*>(ow.data_ptr()),
+        .out = static_cast<bf16_t*>(out.data_ptr()),
+        .prefix_dst = nullptr,
+        .input_mc = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(input_mc_ptr)),
+        .residual = residual.has_value() ? static_cast<const bf16_t*>(residual.value().data_ptr()) : nullptr,
+        .prefix_out = static_cast<bf16_t*>(prefix_out.data_ptr()),
+        .prefix_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(prefix_mc_ptr)),
+        .sem_local = pull.semaphores[pull.rank],
+        .sem_mc = pull.mc_semaphore,
+        .output_mc = nullptr,
+        .scratch = static_cast<uint32_t*>(scratch.data_ptr()),
+        .world_size = pull.world_size,
+        .rank = pull.rank,
+        .token_start = 0,
+        .num_ar_blocks = k_ar,
+        .num_macros = num_macros,
+        .macro_wave_ends =
+            {macro_ends[0],
+             macro_ends[1],
+             macro_ends[2],
+             macro_ends[3],
+             macro_ends[4],
+             macro_ends[5],
+             macro_ends[6],
+             macro_ends[7]},
+        .stride_bm = NB * H,
+        .eps = static_cast<float>(eps),
+        .num_tokens = static_cast<uint32_t>(global_tokens),
+    };
+    LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kPullArTable[nvb], params);
   }
 };
 
