@@ -1,6 +1,5 @@
 import os
 import unittest
-from multiprocessing import shared_memory
 
 from sglang.srt.utils.stale_shm_cleanup import (
     _creator_pid,
@@ -30,19 +29,6 @@ class TestMakeShmName(unittest.TestCase):
 
 @unittest.skipUnless(os.path.isdir("/dev/shm"), "requires /dev/shm")
 class TestCleanupStaleShm(unittest.TestCase):
-    def _make_segment(self, name: str) -> str:
-        shm = shared_memory.SharedMemory(create=True, size=4096, name=name)
-        shm.close()
-        self.addCleanup(self._unlink_quiet, f"/dev/shm/{name}")
-        return name
-
-    @staticmethod
-    def _unlink_quiet(path: str):
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-
     def test_shm_ring_buffer_uses_reclaimable_name(self):
         """Bind the production call site: ShmRingBuffer must emit a
         pid-stamped name, or the leak this module fixes silently returns."""
@@ -56,14 +42,6 @@ class TestCleanupStaleShm(unittest.TestCase):
         finally:
             buf.shared_memory.close()
             buf.shared_memory.unlink()
-
-    def _make_raw_file(self, name: str) -> str:
-        """Orphan families are plain files, not shared_memory segments."""
-        path = f"/dev/shm/{name}"
-        with open(path, "wb") as f:
-            f.write(b"\0" * 4096)
-        self.addCleanup(self._unlink_quiet, path)
-        return path
 
 
 if __name__ == "__main__":
