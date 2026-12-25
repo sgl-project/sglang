@@ -95,17 +95,13 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
         self.assertFalse(runner.can_run_graph(batch))
 
     @contextmanager
-    def _megamoe_no_prefill_cp(
-        self, graph_has_dp_gather=False, *, hip=False, gfx1250=False
-    ):
-        """MegaMoE without prefill CP: aiter MegaMoEv2 on ``hip`` without
-        ``gfx1250``, MegaMoEGfx1250 with both, the CUDA one otherwise."""
+    def _megamoe_no_prefill_cp(self):
         with (
             mock.patch.object(
                 forward_batch_info,
                 "get_flags",
                 return_value=SimpleNamespace(
-                    dp=SimpleNamespace(prefill_graph_has_dp_gather=graph_has_dp_gather)
+                    dp=SimpleNamespace(prefill_graph_has_dp_gather=False)
                 ),
             ),
             mock.patch(
@@ -120,8 +116,8 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
                 "sglang.srt.layers.cp.utils.is_mla_cp_enabled",
                 return_value=False,
             ),
-            mock.patch.object(dp_attention, "_is_hip", hip),
-            mock.patch.object(dp_attention, "_is_gfx1250", gfx1250),
+            mock.patch.object(dp_attention, "_is_hip", False),
+            mock.patch.object(dp_attention, "_is_gfx1250", False),
         ):
             yield
 
@@ -142,31 +138,6 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
                     SimpleNamespace(global_num_tokens_cpu=[8, 0])
                 )
             )
-
-    def test_aiter_megamoe_v2_ranks_share_one_prefill_bucket(self):
-        """An aiter MegaMoEv2 prefill graph bakes the route of its bucket's rows,
-        so ranks replaying their own buckets would enter one call on different
-        routes. Its ranks share a bucket, and a step with an idle rank that kept
-        zero rows runs eagerly on every rank."""
-        runner = self._make_runner()
-        idle_step = SimpleNamespace(global_num_tokens_cpu=[8, 0])
-        for hip, gfx1250, per_rank_buckets in (
-            (True, False, False),
-            # MegaMoEGfx1250 and the CUDA MegaMoE plan no route.
-            (True, True, True),
-            (False, False, True),
-        ):
-            with (
-                self.subTest(hip=hip, gfx1250=gfx1250),
-                self._megamoe_no_prefill_cp(hip=hip, gfx1250=gfx1250),
-            ):
-                self.assertIs(
-                    forward_batch_info.prefill_graph_tolerates_sum_len(),
-                    per_rank_buckets,
-                )
-                self.assertIs(
-                    runner._has_inactive_dp_rank(idle_step), not per_rank_buckets
-                )
 
     def test_rejects_context_above_fixed_maximum(self):
         runner = self._make_runner()

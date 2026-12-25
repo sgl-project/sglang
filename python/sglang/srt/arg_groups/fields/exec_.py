@@ -274,11 +274,13 @@ class ExecKernel(msgspec.Struct):
     ] = None
     enable_lean_attention: A[
         Optional[bool],
-        "Enable Lean (Work-Centric) Attention decode kernel for long-context serving. When None (default), uses auto-gate that activates Lean for long contexts and falls back to standard kernel for short contexts. Set to True to force enable, False to force disable.",
+        "Use Lean Attention for supported Triton decode batches. By default, "
+        "select the kernel by workload. Pass --no-enable-lean-attention to "
+        "always use standard Triton decode.",
     ] = None
-    enable_nvidia_megakernel: A[
+    enable_megakernel: A[
         bool,
-        "Enable the NVIDIA megakernel from the sgl-nvidia-mega package, or for MiniMax-M3.1 from the SGLang plugin of the MSA package. Supported decode and verify steps use its fused kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+        "Enable the megakernel provider for the model and platform. NVIDIA uses sgl-nvidia-mega or the MSA plugin for MiniMax-M3.1. Out-of-tree platforms require a provider registered for the model architecture and device target. Unsupported configurations fail at startup. Experimental feature.",
     ] = False
     enable_amd_monokernel: A[
         bool,
@@ -592,8 +594,7 @@ class ExecMamba(msgspec.Struct):
     )
     mamba_path_state_cap = Derived(
         fn="sglang.srt.arg_groups.overrides.mamba_path_state_cap_of",
-        doc="Mamba states kept per root-to-tail path (-1 is unlimited): an "
-        "explicit --mamba-max-states-per-path, else 1 below checkpoint level 3.",
+        doc="Soft cap on Mamba states per path (-1 for unlimited).",
     )
     mamba_backend: A[
         str,
@@ -625,15 +626,22 @@ class ExecMamba(msgspec.Struct):
     hybrid_cache_checkpoints_level: A[
         int,
         Arg(
-            help="Where a hybrid model's prefix cache checkpoints recurrent "
-            "state. 2: branching points and request ends only (a PD prefill worker's "
-            "end is its complete prompt), with a soft cap of one state per path. "
-            "Host and storage tiers receive published states; models that also have "
-            "sliding-window layers still checkpoint every chunk. 3: every "
-            "prefill chunk and decode tracking boundary.",
+            help="Level 2 keeps branch points and the checkpoints selected by "
+            "--hybrid-cache-checkpoint-policy. Level 3 keeps every prefill chunk "
+            "and decode boundary. Sliding-window models always keep every chunk.",
             choices=[2, 3],
         ),
     ] = 2
+    hybrid_cache_checkpoint_policy: A[
+        str,
+        Arg(
+            help="At level 2, keep the last prompt checkpoint (prefill), the last "
+            "decode checkpoint (decode, falling back to the prompt), or both "
+            "(default). The soft cap is two per path for both, one otherwise. "
+            "Disaggregated prefill always checkpoints the prompt.",
+            choices=["both", "prefill", "decode"],
+        ),
+    ] = "both"
     enable_mamba_cache_stochastic_rounding: A[
         bool,
         "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",
@@ -1124,6 +1132,11 @@ class ExecMoe(msgspec.Struct):
         float,
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",
     ] = 1.0
+    disable_flash_rebalance: A[
+        bool,
+        "Disable FlashRebalance (fused, peer-grouped, pipelined expert weight "
+        "transfers during online EPLB rebalancing) and use the standard updater.",
+    ] = False
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",
@@ -1189,9 +1202,9 @@ class ExecMoe(msgspec.Struct):
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
-        "recapturing them. NIXL a2a only. The dispatch keeps the width it was "
-        "captured at, and the transport masks the retired ranks. A scale-up "
-        "still recaptures.",
+        "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
+        "the width it was captured at, and the transport masks the retired ranks. "
+        "A scale-up still recaptures.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
