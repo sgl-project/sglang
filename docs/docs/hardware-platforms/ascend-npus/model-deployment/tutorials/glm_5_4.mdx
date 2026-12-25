@@ -131,7 +131,7 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_SOCKET_IFNAME=lo
 export HCCL_OP_EXPANSION_MODE=AIV
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" --served-model-name glm54 \
     --host 0.0.0.0 --port 30000 \
     --tp-size 8 \
@@ -191,7 +191,7 @@ export MF_HYBM_USE_VMM_SEGMENT=1
 export ASCEND_MF_STORE_URL="tcp://${PREFILL_IP}:24670"
 export ASCEND_MF_TRANSFER_PROTOCOL=device_urma
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" --served-model-name glm54 \
     --host "$HOST_IP" --port "$PORT" \
     --tp-size 8 \
