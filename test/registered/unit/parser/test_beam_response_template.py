@@ -13,7 +13,7 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 PREFIX = "<|start|>assistant"
 
@@ -65,6 +65,12 @@ def _full_call(
     )
 
 
+def _continuation_parser(tools, **options):
+    return FunctionCallParser(
+        tools=tools, tool_call_parser="beam", prefix=PREFIX, **options
+    )
+
+
 class TestBeamResponseTemplate(CustomTestCase):
     def test_reasoning_and_final_content(self):
         parser = ReasoningParser(model_type="beam", prefix=PREFIX)
@@ -84,9 +90,7 @@ class TestBeamResponseTemplate(CustomTestCase):
         for end in ("<|end|>", "<|end|><|start|>"):
             with self.subTest(end=end):
                 reasoning_parser = ReasoningParser(model_type="beam", prefix=PREFIX)
-                parser = FunctionCallParser(
-                    tools=[_tool()], tool_call_parser="beam", prefix=PREFIX
-                )
+                parser = _continuation_parser([_tool()])
                 generation = _continuation_call(
                     "get_weather", _parameter("city", "Paris"), terminator=end
                 )
@@ -109,7 +113,7 @@ class TestBeamResponseTemplate(CustomTestCase):
             '<rfl:parameter name="content">\nprint(1)\n\n' + _parameter("path", "a.py"),
         )
         expected = {"content": "print(1)\n", "path": "a.py"}
-        parser = FunctionCallParser(tools=tools, tool_call_parser="beam", prefix=PREFIX)
+        parser = _continuation_parser(tools)
         _, tag = parser.get_structure_constraint("required")
         grammar = Grammar.from_structural_tag(tag.model_dump_json())
 
@@ -121,10 +125,8 @@ class TestBeamResponseTemplate(CustomTestCase):
     def test_declared_tool_names_are_kept(self):
         for name in ("refl.search", "2fa_check"):
             with self.subTest(name=name):
-                parser = FunctionCallParser(
-                    tools=[_tool(name, {"query": {"type": "string"}})],
-                    tool_call_parser="beam",
-                    prefix=PREFIX,
+                parser = _continuation_parser(
+                    [_tool(name, {"query": {"type": "string"}})]
                 )
                 generation = _continuation_call(name, _parameter("query", "weather"))
                 _, tag = parser.get_structure_constraint("required")
@@ -142,12 +144,7 @@ class TestBeamResponseTemplate(CustomTestCase):
         generation = "<|channel|>analysis<|message|>Thinking.<|end|>"
         for stream in (False, True):
             with self.subTest(stream=stream):
-                parser = FunctionCallParser(
-                    tools=[_tool()],
-                    tool_call_parser="beam",
-                    prefix=PREFIX,
-                    constrained=True,
-                )
+                parser = _continuation_parser([_tool()], constrained=True)
                 if stream:
                     content = "".join(
                         parser.parse_stream_chunk(char)[0] for char in generation
@@ -167,10 +164,8 @@ class TestBeamResponseTemplate(CustomTestCase):
             for stream in (False, True):
                 with self.subTest(forward=forward, stream=stream):
                     with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
-                        parser = FunctionCallParser(
-                            tools=[_tool("bash", {"command": {"type": "string"}})],
-                            tool_call_parser="beam",
-                            prefix=PREFIX,
+                        parser = _continuation_parser(
+                            [_tool("bash", {"command": {"type": "string"}})]
                         )
                         if stream:
                             calls = []
@@ -186,9 +181,7 @@ class TestBeamResponseTemplate(CustomTestCase):
         accepts only calls the parser reads back."""
         count = _tool("set_count", {"count": {"type": "integer"}})
         count.function.strict = True
-        parser = FunctionCallParser(
-            tools=[_tool(), count], tool_call_parser="beam", prefix=PREFIX
-        )
+        parser = _continuation_parser([_tool(), count])
         weather = ("get_weather", {"city": "Paris"})
         weather_call = _continuation_call("get_weather", _parameter("city", "Paris"))
         cases = [
@@ -262,9 +255,7 @@ class TestBeamResponseTemplate(CustomTestCase):
             "name": {"type": "string"},
         }
         tool.function.strict = True
-        parser = FunctionCallParser(
-            tools=[tool], tool_call_parser="beam", prefix=PREFIX
-        )
+        parser = _continuation_parser([tool])
 
         def call(n: str, loc: str, either: str = "1") -> str:
             arguments = {"n": n, "loc": loc, "either": either, "name": "Paris"}
@@ -296,12 +287,7 @@ class TestBeamResponseTemplate(CustomTestCase):
         spot = _tool("set_spot", {"loc": {"type": "object", "properties": strings}})
         weather = _tool()
         weather.function.parameters["additionalProperties"] = True
-        parser = FunctionCallParser(
-            tools=[weather, spot],
-            tool_call_parser="beam",
-            prefix=PREFIX,
-            constrained=True,
-        )
+        parser = _continuation_parser([weather, spot], constrained=True)
         _, tag = parser.get_structure_constraint("required")
         grammar = Grammar.from_structural_tag(tag.model_dump_json())
         cases = [
@@ -331,9 +317,7 @@ class TestBeamResponseTemplate(CustomTestCase):
         choices = ["\nab", "a</rfl:parameter>b"]
         mode = _tool("set_mode", {"mode": {"type": "string", "enum": choices}})
         mode.function.strict = True
-        parser = FunctionCallParser(
-            tools=[mode], tool_call_parser="beam", prefix=PREFIX
-        )
+        parser = _continuation_parser([mode])
         _, tag = parser.get_structure_constraint("required")
         grammar = Grammar.from_structural_tag(tag.model_dump_json())
         for choice in choices:
@@ -376,9 +360,7 @@ class TestBeamResponseTemplate(CustomTestCase):
         )
         contact.function.parameters["required"] = ["email", "code", "n"]
         contact.function.strict = True
-        parser = FunctionCallParser(
-            tools=[contact], tool_call_parser="beam", prefix=PREFIX
-        )
+        parser = _continuation_parser([contact])
         kind, tag = parser.get_structure_constraint("required")
         grammar = Grammar.from_structural_tag(tag.model_dump_json())
 

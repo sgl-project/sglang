@@ -50,7 +50,15 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
+from sglang.srt.layers.quantization.fp8_activation import (
+    DenseSiluAndMulQuant,
+    resolve_deepgemm_norm_quant_formats,
+)
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    can_run_silu_fp4_quant_fusion,
+    maybe_enable_silu_fp4_quant_fusion,
+    silu_and_mul_fp4_quant,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -66,14 +74,9 @@ from sglang.srt.model_loader.weight_utils import (
     kv_cache_scales_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.utils import (
-    can_run_silu_fp4_quant_fusion,
-    maybe_enable_silu_fp4_quant_fusion,
-    silu_and_mul_fp4_quant,
-)
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_npu, is_xpu
+from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.utils import is_cuda, is_npu, is_xpu
 
 _is_xpu = is_xpu()
 
@@ -138,9 +141,15 @@ class LlamaMLP(nn.Module):
             gate_up, _ = self.gate_up_proj(x)
             if can_run_silu_fp4_quant_fusion(self, gate_up):
                 x = silu_and_mul_fp4_quant(self, gate_up)
-            elif forward_batch is not None and forward_batch.forward_mode.is_decode():
-                x = self.activation_quant.forward_decode(
-                    gate_up, self.act_fn, self.down_proj
+            elif forward_batch is not None and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_extend()
+            ):
+                x = self.activation_quant.forward(
+                    gate_up,
+                    self.act_fn,
+                    self.down_proj,
+                    is_decode=forward_batch.forward_mode.is_decode(),
                 )
             else:
                 x = self.act_fn(gate_up)
@@ -313,6 +322,8 @@ class LlamaAttention(nn.Module):
 
 
 class LlamaDecoderLayer(nn.Module):
+    attention_cls = LlamaAttention
+
     def __init__(
         self,
         config: LlamaConfig,
@@ -347,7 +358,7 @@ class LlamaDecoderLayer(nn.Module):
         attention_bias = getattr(config, "attention_bias", False) or getattr(
             config, "bias", False
         )
-        self.self_attn = LlamaAttention(
+        self.self_attn = self.attention_cls(
             config=config,
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -385,6 +396,9 @@ class LlamaDecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
+        self._quant_formats_cache = (
+            None if (is_cuda() and get_platform().is_sm100) else ("", "")
+        )
 
     @classmethod
     def stage_facts(cls, config: LlamaConfig, layer_id: int):
@@ -393,7 +407,7 @@ class LlamaDecoderLayer(nn.Module):
         with too (see make_layers). A subclass's attention read takes part."""
         return (
             declare_attn(read=cls._attn_readout(layer_id)),
-            declare_ffn(sparse=False, next_layer_sparse=False),
+            declare_ffn(sparse=False, next_layer_sparse=False, read=NORM_QUANT_READOUT),
         )
 
     @classmethod
@@ -407,9 +421,15 @@ class LlamaDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         capture_output=None,
     ) -> torch.Tensor:
+        attn_quant, ffn_quant = resolve_deepgemm_norm_quant_formats(
+            self, forward_batch, positions
+        )
         # Self Attention
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture=capture_output,
+            **({"quant_format": attn_quant} if attn_quant else {}),
         )
         hidden_states = self.self_attn(
             positions=positions,
@@ -419,12 +439,18 @@ class LlamaDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states,
+            forward_batch,
+            **({"quant_format": ffn_quant} if ffn_quant else {}),
+        )
         hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 
 class LlamaModel(nn.Module):
+    decoder_layer_cls = LlamaDecoderLayer
+
     def __init__(
         self,
         config: LlamaConfig,
@@ -454,7 +480,7 @@ class LlamaModel(nn.Module):
         )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: LlamaDecoderLayer(
+            lambda idx, prefix: self.decoder_layer_cls(
                 config=config,
                 quant_config=quant_config,
                 layer_id=idx,
@@ -462,7 +488,7 @@ class LlamaModel(nn.Module):
                 prefix=prefix,
             ),
             prefix="model.layers",
-            stage_facts=lambda idx: LlamaDecoderLayer.stage_facts(config, idx),
+            stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
         )
 
         if self.pp_group.is_last_rank:
@@ -542,6 +568,9 @@ class LlamaModel(nn.Module):
 
 
 class LlamaForCausalLM(nn.Module):
+    # Startup weight-loading overlap; a subclass does not inherit it.
+    supports_startup_weight_overlap = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -654,19 +683,6 @@ class LlamaForCausalLM(nn.Module):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
 
-    def get_module_name_from_weight_name(self, name):
-        for param_name, weight_name, shard_id, num_shard in self.stacked_params_mapping:
-            if weight_name in name:
-                return (
-                    name.replace(weight_name, param_name)[: -len(".weight")],
-                    num_shard,
-                )
-        return name[: -len(".weight")], 1
-
-    def get_num_params(self):
-        params_dict = dict(self.named_parameters())
-        return len(params_dict)
-
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         from sglang.srt.environ import envs
 
@@ -748,7 +764,7 @@ class LlamaForCausalLM(nn.Module):
                     logger.warning(f"Parameter {name} not found in params_dict")
 
     def _load_weights_v2(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
-        """AutoWeightsLoader path with RemapRegistry for FP8 suffix normalization."""
+        """AutoWeightsLoader path with the registered weight remap for FP8 suffix normalization."""
         from sglang.srt.model_loader.auto_loader import (
             AutoWeightsLoader,
             filter_pp_weights,
@@ -923,7 +939,11 @@ class LlamaForCausalLM(nn.Module):
 
 
 class Phi3ForCausalLM(LlamaForCausalLM):
-    pass
+    # The checkpoint stores qkv_proj and gate_up_proj already fused.
+    packed_modules_mapping = {
+        "qkv_proj": ["qkv_proj"],
+        "gate_up_proj": ["gate_up_proj"],
+    }
 
 
 class InternLM3ForCausalLM(LlamaForCausalLM):

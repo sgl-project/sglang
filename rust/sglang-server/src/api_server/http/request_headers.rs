@@ -65,6 +65,22 @@ fn str_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>,
         .transpose()
 }
 
+/// `x-override-pd-prefill-received-ts`: when a P/D decode's prefill received
+/// the request, in epoch seconds (the prefill's `request_received_ts`). A
+/// router that sends the decode only after its prefill sends it, so the
+/// decode's time to first token covers the prefill. It sets no body field;
+/// an unparsable or non-finite value is Python's 400 (`prefill_received_ts`).
+pub(super) fn prefill_received_ts(headers: &HeaderMap) -> Result<Option<f64>, String> {
+    const NAME: &str = "x-override-pd-prefill-received-ts";
+    str_header(headers, NAME)?
+        .map(|text| match text.parse::<f64>() {
+            Ok(ts) if ts.is_finite() => Ok(ts),
+            Ok(_) => Err(format!("invalid {NAME} header {text:?}: not finite")),
+            Err(e) => Err(format!("invalid {NAME} header {text:?}: {e}")),
+        })
+        .transpose()
+}
+
 /// Integer override header `name`, `None` when absent; an unparsable value
 /// is Python's 400.
 pub(super) fn int_header(headers: &HeaderMap, name: &str) -> Result<Option<i64>, String> {

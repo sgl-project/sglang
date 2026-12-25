@@ -43,11 +43,11 @@ def _worker() -> int:
     from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
         IPC_A2A_MULTI,
     )
-    from sglang.multimodal_gen.runtime.layers import usp
     from sglang.multimodal_gen.runtime.layers.attention.layer import (
         PIPELINED_ATTENTION_BACKENDS,
         USPAttention,
     )
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
     from sglang.multimodal_gen.runtime.managers.forward_context import (
         set_forward_context,
     )
@@ -257,7 +257,7 @@ def _collective_worker() -> int:
     maybe_init_distributed_environment_and_model_parallel(
         tp_size=1, sp_size=world, ulysses_degree=world
     )
-    from sglang.multimodal_gen.runtime.layers import usp
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 
     def attend(q, k, v):
         # head-independent but row-order dependent, like attention
@@ -315,9 +315,9 @@ class TestUspPipelinedAttentionMultiGpu(CustomTestCase):
             text=True,
             timeout=1200,
         )
-        print(proc.stdout[-4000:])
+        print(proc.stdout if proc.returncode else proc.stdout[-4000:])
         if proc.returncode != 0:
-            print(proc.stderr[-4000:], file=sys.stderr)
+            print(proc.stderr, file=sys.stderr)
         self.assertEqual(proc.returncode, 0, "pipelined USPAttention diverged")
         if "SKIP" not in proc.stdout:
             self.assertIn(f"USP_PIPELINE_PARITY PASS world={world}", proc.stdout)

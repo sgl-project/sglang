@@ -47,7 +47,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -82,7 +82,7 @@ from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     CombinedTimestepTextProjEmbeddings,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -669,6 +669,7 @@ class FluxAttention(torch.nn.Module, AttentionModuleMixin):
 
         self.attn = USPAttention(
             num_heads=self.local_heads if self.shard_qkv else num_heads,
+            global_num_heads=self.heads,
             head_size=self.head_dim,
             dropout_rate=0,
             softmax_scale=None,

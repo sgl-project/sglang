@@ -29,6 +29,7 @@ def register_custom_op(
     fn: F,
     *,
     op_name: Optional[str] = None,
+    get_dispatch_key: Optional[Callable[[], str]] = None,
     mutates_args: Optional[List[str]] = None,
     out_shape: Optional[Union[int, str]] = None,
     eager: bool = True,
@@ -40,6 +41,7 @@ def register_custom_op(
     fn: F,
     *,
     op_name: Optional[str] = None,
+    get_dispatch_key: Optional[Callable[[], str]] = None,
     mutates_args: Optional[List[str]] = None,
     fake_impl: Optional[Callable],
     eager: bool = True,
@@ -50,6 +52,7 @@ def register_custom_op(
 def register_custom_op(
     *,
     op_name: Optional[str] = None,
+    get_dispatch_key: Optional[Callable[[], str]] = None,
     mutates_args: Optional[List[str]] = None,
     out_shape: Optional[Union[int, str]] = None,
     eager: bool = True,
@@ -60,6 +63,7 @@ def register_custom_op(
 def register_custom_op(
     *,
     op_name: Optional[str] = None,
+    get_dispatch_key: Optional[Callable[[], str]] = None,
     mutates_args: Optional[List[str]] = None,
     fake_impl: Optional[Callable],
     eager: bool = True,
@@ -71,12 +75,16 @@ def register_custom_op(
     fn: Optional[Callable] = None,
     *,
     op_name: Optional[str] = None,
+    get_dispatch_key: Optional[Callable[[], str]] = None,
     mutates_args: Optional[List[str]] = None,
     eager: bool = True,
     **extra_kwargs,
 ) -> Any:
     """
     A decorator to register a custom operator.
+
+    ``get_dispatch_key`` resolves a runtime's device mapping at registration time.
+    By default SRT selects the device as in ``direct_register_custom_op``.
 
     Example usage:
     ```python
@@ -132,6 +140,7 @@ def register_custom_op(
     def decorator(op_func: Callable) -> Callable:
         wrapper = CustomOpWrapper(
             op_name=op_name or op_func.__name__,
+            get_dispatch_key=get_dispatch_key,
             op_func=op_func,
             mutates_args=mutates_args or [],
             **extra_kwargs,
@@ -188,9 +197,11 @@ class CustomOpWrapper:
         op_name: str,
         op_func: Callable,
         mutates_args: List[str],
+        get_dispatch_key: Optional[Callable[[], str]] = None,
         **extra_kwargs,
     ):
         self.op_name = op_name
+        self.get_dispatch_key = get_dispatch_key
         self.op_func = op_func
         self.mutates_args = mutates_args
         self.extra_kwargs = extra_kwargs
@@ -203,7 +214,10 @@ class CustomOpWrapper:
     def real_impl(self) -> Callable:
         if self._impl is None:
             registered_here = not hasattr(torch.ops.sglang, self.op_name)
+            dispatch_key = None
             if registered_here:
+                if self.get_dispatch_key is not None:
+                    dispatch_key = self.get_dispatch_key()
                 # NOTE(dark): if torch compile fail here, mark the decorator as eager
                 # lazy registration does not work with torch compile
                 direct_register_custom_op(
@@ -211,13 +225,16 @@ class CustomOpWrapper:
                     op_func=self.op_func,
                     mutates_args=self.mutates_args,
                     fake_impl=self.fake_impl,
+                    dispatch_key=dispatch_key,
                 )
             op = debug_torch_op(self.op_func, self.op_name)
             # Logging wraps the registered op, and a name registered elsewhere first
             # runs that registration's function; both stay on the dispatcher.
             self._impl = (
                 _call_directly_in_eager(self.op_func, op)
-                if registered_here and not _KERNEL_API_LOG_LEVEL
+                if registered_here
+                and dispatch_key in (None, "CUDA")
+                and not _KERNEL_API_LOG_LEVEL
                 else op
             )
             assert self._impl is not None
@@ -402,6 +419,8 @@ def direct_register_custom_op(
     mutates_args: List[str],
     fake_impl: Optional[Callable] = None,
     target_lib: Optional[Library] = None,
+    *,
+    dispatch_key: Optional[str] = None,
 ) -> None:
     """
     NOTE: Please try to use `register_custom_op` instead of this function.
@@ -453,7 +472,9 @@ def direct_register_custom_op(
 
     try:
         my_lib.define(op_name + schema_str)
-        if is_npu() or current_platform.is_out_of_tree():
+        if dispatch_key is not None:
+            my_lib.impl(op_name, op_func, dispatch_key)
+        elif is_npu() or current_platform.is_out_of_tree():
             # https://github.com/sgl-project/sglang/pull/12287/files#r2499583982
             # Out-of-tree devices are torch PrivateUse1 backends too.
             my_lib.impl(op_name, op_func, "PrivateUse1")

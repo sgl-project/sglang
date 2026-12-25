@@ -8,7 +8,7 @@ metatags:
 
 ## About SpecBundle
 
-Speculative decoding, especially EAGLE3, offer strong theoretical guarantees alongside consistent empirical improvements in token acceptance rate and end-to-end inference speed. However, despite these advances, adoption of speculative decoding—especially EAGLE3—remains limited in the open-source ecosystem, due primarily to three key factors.
+Speculative decoding, especially EAGLE3, offers strong theoretical guarantees alongside consistent empirical improvements in token acceptance rate and end-to-end inference speed. However, despite these advances, adoption of speculative decoding (especially EAGLE3) remains limited in the open-source ecosystem, due primarily to three key factors.
 
 1. Lack of production-ready training infrastructure: Existing speculative decoding toolchains are largely research prototypes, offering limited system-level optimization and inadequate support for diverse architectures and large-scale models.
 2. Scarcity of high-quality draft models: Effective speculative decoding depends on strong draft models, yet publicly available EAGLE3-compatible checkpoints are extremely limited, primarily originating from the original authors.
@@ -29,7 +29,7 @@ git clone https://github.com/sgl-project/SpecForge.git
 You can use the following command to launch the SGLang server with SpecBundle models. Please add `--tp`, `--ep` and `--mem-fraction-static` arguments when you encounter memory issues.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model <target-model-path> \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path <draft-model-path> \
@@ -41,7 +41,7 @@ python3 -m sglang.launch_server \
 For example:
 
 ```bash Command
-SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 python3 -m sglang.launch_server \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 sglang serve \
     --model Qwen/Qwen3-30B-A3B-Instruct-2507 \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path lmsys/SGLang-EAGLE3-Qwen3-30B-A3B-Instruct-2507-SpecForge-Nex \
@@ -57,10 +57,10 @@ We provide a benchmark suite to evaluate the performance of SpecBundle draft mod
 
 #### Example:
 
-1. Launch a SGLang Server
+1. Launch an SGLang Server
 
 ```bash Command
-SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 python3 -m sglang.launch_server \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 sglang serve \
     --model Qwen/Qwen3-30B-A3B-Instruct-2507 \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path lmsys/SGLang-EAGLE3-Qwen3-30B-A3B-Instruct-2507-SpecForge-Nex \
@@ -72,7 +72,7 @@ SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 python3 -m sglang.launch_server \
 
 2. Use the benchmark suite to evaluate the performance of SpecBundle draft models
 
-`bench_eagle3.py` can help you launch a SGLang server process and a Benchmarking process concurrently. In this way, you don't have to launch the SGLang server manually, this script will manually handle the SGLang launch under different speculative decoding configurations. Some important arguments are:
+`bench_eagle3.py` can help you launch an SGLang server process and a benchmarking process concurrently. In this way, you don't have to launch the SGLang server manually, because this script automatically handles the SGLang launch under different speculative decoding configurations. Some important arguments are:
 
 - `--model-path`: the path to the target model.
 - `--speculative-draft-model-path`: the path to the draft model.
@@ -81,8 +81,8 @@ SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 python3 -m sglang.launch_server \
 - `--mem-fraction-static`: the memory fraction for the static memory.
 - `--tp-size`: the tensor parallelism size.
 - `--attention-backend`: the attention backend.
-- `--config-list`: the list of speculative decoding configuration to test, the format is `<batch-size>,<num-steps>,<topk>,<num-draft-tokens>`.
-- `--benchmark-list`: the list of benchmarks to test, the format is `<benchmark-name>:<num-prompts>:<subset>`.
+- `--config-list`: the list of speculative decoding configurations to test, formatted as `<batch-size>,<num-steps>,<topk>,<num-draft-tokens>`.
+- `--benchmark-list`: the list of benchmarks to test, formatted as `<benchmark-name>:<num-prompts>:<subset>`.
 
 ```bash Command
 cd SpecForge/benchmarks
@@ -100,7 +100,7 @@ import { SpecBundleDeployment } from "/src/snippets/specbundle/specbundle-deploy
 
 <SpecBundleDeployment />
 
-It will generate a json file, content is listed below:
+It generates a JSON file with the following structure:
 
 ```json Config
 {

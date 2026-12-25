@@ -67,7 +67,9 @@ from anthropic import Anthropic
 
 client = Anthropic(
     base_url="http://127.0.0.1:30000",
-    api_key="EMPTY",  # SGLang does not require a real key by default
+    # No key is needed by default. If the server runs with --api-key, pass
+    # auth_token="<key>" instead: SGLang reads Authorization: Bearer, not x-api-key.
+    api_key="EMPTY",
 )
 
 message = client.messages.create(
@@ -201,7 +203,8 @@ Each var matters:
 
 - **`ANTHROPIC_BASE_URL`** — points Claude Code at your SGLang server instead of the Anthropic API.
 - **`ANTHROPIC_AUTH_TOKEN`** — Claude Code requires a non-empty auth token; SGLang accepts any value
-  when launched without `--api-key`.
+  when launched without `--api-key`. With `--api-key`, set it to that key: it is sent as
+  `Authorization: Bearer`, which is the header SGLang checks.
 - **`API_TIMEOUT_MS`** — raise it; reasoning models with long outputs and 1M-context turns routinely
   exceed the default timeout.
 - **`ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`** — the model name Claude Code sends for each tier.
@@ -264,7 +267,7 @@ serves whatever model was loaded at startup, so a 404 usually means the request 
 that the server finished loading.
 
 **Tool calls not working / returned as raw text** — Launch the server with the correct
-`--tool-call-parser` for your model (e.g. `glm47`, `qwen3`). Without it the `tools` field is still accepted
+`--tool-call-parser` for your model (e.g. `glm47`, `qwen`). Without it the `tools` field is still accepted
 but the model's tool calls come back as text instead of `tool_use` blocks, and Claude Code cannot execute
 them.
 
@@ -282,6 +285,8 @@ The `/v1/messages` endpoint accepts the standard Anthropic Messages API paramete
 [Anthropic Messages API reference](https://docs.anthropic.com/en/api/messages) for the full list.
 
 Reasoning models are supported through the same `--reasoning-parser` mechanism as the OpenAI-compatible
-endpoint; pass the model's reasoning kwarg via the request (e.g. `thinking` for DeepSeek-V3-style models,
-`enable_thinking` for Qwen3-style models). See [OpenAI APIs - Completions](./openai_api_completions) for
+endpoint. Turn thinking on or off with the Anthropic `thinking` parameter (`{"type": "enabled"}`,
+`{"type": "disabled"}`, or `{"type": "adaptive"}`, which runs as enabled); SGLang maps it onto the model's
+own chat-template switch. `budget_tokens` is accepted but not enforced, and `output_config.effort` maps to
+the OpenAI `reasoning_effort` setting. See [OpenAI APIs - Completions](./openai_api_completions) for
 the reasoning-parser / chat-template mapping.

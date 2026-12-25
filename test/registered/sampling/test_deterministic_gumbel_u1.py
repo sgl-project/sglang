@@ -24,7 +24,7 @@ def _sample(logits: torch.Tensor) -> int:
     return int(
         sampling_from_probs_torch(
             probs,
-            sampling_seed=torch.tensor([SEED], device="cuda"),
+            sampling_seeds=torch.tensor([SEED], device="cuda"),
             positions=torch.tensor([POSITION], device="cuda"),
         ).item()
     )

@@ -1,8 +1,11 @@
 import json
 import logging
 import os
+import queue
 import re
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -26,68 +29,105 @@ class TestFile:
 class _ForkTestWorker:
     """Preloaded interpreter that forks an isolated child for each test file."""
 
-    def __init__(self, preload_modules: List[str]):
+    def __init__(
+        self,
+        preload_modules: List[str],
+        batch_size: int = 1,
+        env: Optional[Dict[str, str]] = None,
+    ):
+        self._preload_modules = preload_modules
+        self._batch_size = batch_size
+        self._env = env
+        self.process: Optional[subprocess.Popen] = None
+        self.result_stream = None
+        self.files_run = 0
+
+    def _ensure_started(self) -> None:
+        if self.process is not None and self.files_run < self._batch_size:
+            return
+        self.close()
         result_read_fd, result_write_fd = os.pipe()
         worker_path = os.path.join(os.path.dirname(__file__), "fork_test_worker.py")
-        cmd = ["python3", worker_path, "--result-fd", str(result_write_fd)]
-        if preload_modules:
-            cmd += ["--preload", *preload_modules]
+        cmd = [sys.executable, worker_path, "--result-fd", str(result_write_fd)]
+        if self._preload_modules:
+            cmd += ["--preload", *self._preload_modules]
         self.process = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=None,
             stderr=None,
             text=True,
+            env=self._env,
             pass_fds=(result_write_fd,),
         )
         os.close(result_write_fd)
         self.result_stream = os.fdopen(result_read_fd)
         self.files_run = 0
 
-    def run(self, filename: str) -> tuple[int, float]:
+    def run(
+        self, filename: str, output_path: Optional[str] = None
+    ) -> tuple[int, float]:
+        self._ensure_started()
+        proc, stream = self.process, self.result_stream
         tic = time.perf_counter()
-        if self.process.poll() is not None or self.process.stdin is None:
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            self.close()
             return 1, 0.0
+        payload = {"filename": filename}
+        if output_path is not None:
+            payload["output_path"] = output_path
         try:
-            self.process.stdin.write(json.dumps({"filename": filename}) + "\n")
-            self.process.stdin.flush()
-            result_line = self.result_stream.readline()
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+            result_line = stream.readline()
         except (BrokenPipeError, OSError):
+            self.close()
             return 1, time.perf_counter() - tic
         if not result_line:
+            self.close()
             return 1, time.perf_counter() - tic
         try:
             result = json.loads(result_line)
         except json.JSONDecodeError:
+            self.close()
             return 1, time.perf_counter() - tic
         self.files_run += 1
-        return int(result["returncode"]), float(result["elapsed"])
+        ret_code = int(result["returncode"])
+        if ret_code != 0 or self.files_run >= self._batch_size:
+            self.close()
+        return ret_code, time.perf_counter() - tic
 
     def close(self, terminate: bool = False):
-        if self.process.poll() is None:
+        proc, stream = self.process, self.result_stream
+        self.process = None
+        self.result_stream = None
+        self.files_run = 0
+        if proc is None:
+            return
+        if proc.poll() is None:
             if terminate:
-                kill_process_tree(self.process.pid)
-            elif self.process.stdin is not None:
+                kill_process_tree(proc.pid)
+            elif proc.stdin is not None:
                 try:
-                    self.process.stdin.write(json.dumps({"command": "stop"}) + "\n")
-                    self.process.stdin.flush()
-                    self.process.wait(timeout=10)
+                    proc.stdin.write(json.dumps({"command": "stop"}) + "\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=10)
                 except (BrokenPipeError, subprocess.TimeoutExpired):
-                    kill_process_tree(self.process.pid)
-        if self.process.poll() is None:
-            self.process.kill()
+                    kill_process_tree(proc.pid)
+        if proc.poll() is None:
+            proc.kill()
         try:
-            self.process.wait(timeout=10)
+            proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        if self.process.stdin is not None:
-            # A worker that died before reading leaves the request unflushed.
+            proc.kill()
+            proc.wait()
+        if proc.stdin is not None:
             try:
-                self.process.stdin.close()
+                proc.stdin.close()
             except BrokenPipeError:
                 pass
-        self.result_stream.close()
+        if stream is not None:
+            stream.close()
 
 
 # Patterns that indicate retriable accuracy/performance failures
@@ -218,6 +258,169 @@ def derive_timeout_per_file(est_time: float) -> float:
     return max(est * DERIVED_TIMEOUT_FACTOR, est + DERIVED_TIMEOUT_SLACK)
 
 
+def _write_metrics_record(
+    filename: str,
+    file_passed: bool,
+    elapsed: float,
+    error_reason: Optional[str] = None,
+) -> None:
+    metrics_path = os.environ.get("SGLANG_TEST_METRICS_FILE")
+    if not metrics_path:
+        return
+    try:
+        incremental_record = {
+            "kind": "file",
+            "test_file": os.path.basename(filename),
+            "status": "pass" if file_passed else "fail",
+            "duration": round(elapsed, 2),
+        }
+        if not file_passed and error_reason:
+            incremental_record["error"] = error_reason
+        with open(metrics_path, "a") as f:
+            f.write(json.dumps(incremental_record) + "\n")
+    except OSError:
+        pass
+
+
+def _resolve_file_budget(
+    file: Union[TestFile, CIRegistry],
+    timeout_per_file: Optional[float],
+    timeout_overrides: Optional[Dict[str, float]],
+) -> tuple[str, float, float, float]:
+    if isinstance(file, CIRegistry):
+        filename, estimated_time = file.filename, file.est_time
+    else:
+        # FIXME: remove this branch after migrating all tests to use CIRegistry
+        filename, estimated_time = file.name, file.estimated_time
+
+    base_timeout = (
+        timeout_per_file
+        if timeout_per_file is not None
+        else derive_timeout_per_file(estimated_time)
+    )
+    first_timeout = base_timeout
+    for suffix, override in (timeout_overrides or {}).items():
+        if filename == suffix or filename.endswith("/" + suffix):
+            first_timeout = min(base_timeout, override)
+    return filename, estimated_time, base_timeout, first_timeout
+
+
+def _run_files_parallel_fork(
+    files: Union[List[TestFile], List[CIRegistry]],
+    timeout_per_file: Optional[float],
+    continue_on_error: bool,
+    fork_worker_batch_size: int,
+    fork_worker_preload: Optional[List[str]],
+    fork_worker_concurrency: int,
+    timeout_overrides: Optional[Dict[str, float]],
+    passed_tests: List[str],
+    failed_tests: List[tuple[str, str]],
+    file_elapsed: Dict[str, float],
+) -> bool:
+    items = [
+        (i, *_resolve_file_budget(f, timeout_per_file, timeout_overrides))
+        for i, f in enumerate(files)
+    ]
+    # LPT order across worker threads so slow files start first.
+    items.sort(key=lambda item: item[2], reverse=True)
+    work_queue: queue.Queue = queue.Queue()
+    for item in items:
+        work_queue.put(item)
+
+    worker_env = {
+        **os.environ,
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+    state_lock = threading.Lock()
+    stop_event = threading.Event()
+    total_files = len(files)
+
+    with tempfile.TemporaryDirectory(prefix="sglang-fork-logs-") as log_dir:
+
+        def worker_loop(worker_id: int) -> None:
+            worker = _ForkTestWorker(
+                fork_worker_preload or [],
+                batch_size=fork_worker_batch_size,
+                env=worker_env,
+            )
+            try:
+                while not stop_event.is_set():
+                    try:
+                        idx, filename, estimated_time, _, file_timeout = (
+                            work_queue.get_nowait()
+                        )
+                    except queue.Empty:
+                        break
+                    full_path = os.path.join(os.getcwd(), filename)
+                    out_path = os.path.join(log_dir, f"w{worker_id}-{idx}.log")
+                    with state_lock:
+                        logger.info(
+                            f"[Worker {worker_id}] Start ({idx}/{total_files - 1}): {filename}"
+                        )
+                    try:
+                        ret_code, elapsed = run_with_timeout(
+                            worker.run,
+                            args=(full_path, out_path),
+                            timeout=file_timeout,
+                        )
+                        error_reason = (
+                            None if ret_code == 0 else f"exit code {ret_code}"
+                        )
+                    except TimeoutError:
+                        worker.close(terminate=True)
+                        elapsed = float(file_timeout)
+                        error_reason = f"timeout after {file_timeout}s"
+
+                    captured = ""
+                    if os.path.exists(out_path):
+                        with open(out_path, errors="ignore") as f:
+                            captured = f.read()
+                    file_passed = error_reason is None
+                    with state_lock:
+                        file_elapsed[filename] = elapsed
+                        logger.info(
+                            f".\n.\nBegin ({idx}/{total_files - 1}):\npython3 {full_path}\n.\n.\n"
+                        )
+                        if captured:
+                            sys.stdout.write(captured)
+                            if not captured.endswith("\n"):
+                                sys.stdout.write("\n")
+                            sys.stdout.flush()
+                        logger.info(
+                            f".\n.\nEnd ({idx}/{total_files - 1}):\n{filename=}, {elapsed=:.0f}, {estimated_time=}\n.\n.\n"
+                        )
+                        if file_passed:
+                            passed_tests.append(filename)
+                        else:
+                            tag = (
+                                "TIMEOUT"
+                                if error_reason.startswith("timeout")
+                                else "FAILED"
+                            )
+                            logger.info(f"\n{tag}: {filename} ({error_reason})\n")
+                            failed_tests.append((filename, error_reason))
+                            if not continue_on_error:
+                                stop_event.set()
+                        _write_metrics_record(
+                            filename, file_passed, elapsed, error_reason
+                        )
+            finally:
+                worker.close()
+
+        threads = [
+            threading.Thread(target=worker_loop, args=(wid,))
+            for wid in range(min(fork_worker_concurrency, total_files))
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    return not failed_tests
+
+
 def run_unittest_files(
     files: Union[List[TestFile], List[CIRegistry]],
     timeout_per_file: Optional[float] = None,
@@ -227,6 +430,7 @@ def run_unittest_files(
     retry_wait_seconds: int = 60,
     fork_worker_batch_size: int = 1,
     fork_worker_preload: Optional[List[str]] = None,
+    fork_worker_concurrency: int = 1,
     timeout_overrides: Optional[Dict[str, float]] = None,
 ):
     """
@@ -261,26 +465,34 @@ def run_unittest_files(
     # Per-file elapsed seconds, latest attempt wins. Consumed by the
     # TIMINGS block emitted at the end of this function.
     file_elapsed: Dict[str, float] = {}
-    fork_worker = None
     use_fork_worker = fork_worker_batch_size > 1 and not enable_retry
+    fork_worker = (
+        _ForkTestWorker(fork_worker_preload or [], batch_size=fork_worker_batch_size)
+        if use_fork_worker and fork_worker_concurrency == 1
+        else None
+    )
 
-    for i, file in enumerate(files):
-        if isinstance(file, CIRegistry):
-            filename, estimated_time = file.filename, file.est_time
-        else:
-            # FIXME: remove this branch after migrating all tests to use CIRegistry
-            filename, estimated_time = file.name, file.estimated_time
-
-        base_timeout = (
-            timeout_per_file
-            if timeout_per_file is not None
-            else derive_timeout_per_file(estimated_time)
+    if use_fork_worker and fork_worker_concurrency > 1:
+        success = _run_files_parallel_fork(
+            files=files,
+            timeout_per_file=timeout_per_file,
+            continue_on_error=continue_on_error,
+            fork_worker_batch_size=fork_worker_batch_size,
+            fork_worker_preload=fork_worker_preload,
+            fork_worker_concurrency=fork_worker_concurrency,
+            timeout_overrides=timeout_overrides,
+            passed_tests=passed_tests,
+            failed_tests=failed_tests,
+            file_elapsed=file_elapsed,
         )
-        # An override caps only the first attempt; retries get the full budget.
-        first_timeout = base_timeout
-        for suffix, override in (timeout_overrides or {}).items():
-            if filename == suffix or filename.endswith("/" + suffix):
-                first_timeout = min(base_timeout, override)
+        files_to_run = []
+    else:
+        files_to_run = files
+
+    for i, file in enumerate(files_to_run):
+        filename, estimated_time, base_timeout, first_timeout = _resolve_file_budget(
+            file, timeout_per_file, timeout_overrides
+        )
 
         process = None
         output_lines = []
@@ -295,20 +507,7 @@ def run_unittest_files(
             file_tic = time.perf_counter()
 
             if use_fork_worker:
-                if (
-                    fork_worker is None
-                    or fork_worker.files_run >= fork_worker_batch_size
-                ):
-                    if fork_worker is not None:
-                        fork_worker.close()
-                    fork_worker = _ForkTestWorker(fork_worker_preload or [])
-                process = fork_worker.process
-                ret_code, _ = fork_worker.run(full_path)
-                if ret_code != 0 or fork_worker.files_run >= fork_worker_batch_size:
-                    fork_worker.close()
-                    fork_worker = None
-                    process = None
-                elapsed = time.perf_counter() - file_tic
+                ret_code, elapsed = fork_worker.run(full_path)
             elif capture_output:
                 # Capture output for retry decision
                 cmd = ["python3", full_path, "-f"]
@@ -408,7 +607,6 @@ def run_unittest_files(
             except TimeoutError:
                 if fork_worker is not None:
                     fork_worker.close(terminate=True)
-                    fork_worker = None
                 elif process is not None:
                     kill_process_tree(process.pid)
                 time.sleep(5)
@@ -437,23 +635,13 @@ def run_unittest_files(
             success = False
 
         # Flush per-file so a SIGKILL mid-suite still surfaces completed files.
-        metrics_path = os.environ.get("SGLANG_TEST_METRICS_FILE")
-        if metrics_path and filename in file_elapsed:
-            try:
-                incremental_record = {
-                    "kind": "file",
-                    "test_file": os.path.basename(filename),
-                    "status": "pass" if file_passed else "fail",
-                    "duration": round(file_elapsed[filename], 2),
-                }
-                if not file_passed:
-                    reason = next((r for f, r in failed_tests if f == filename), None)
-                    if reason:
-                        incremental_record["error"] = reason
-                with open(metrics_path, "a") as f:
-                    f.write(json.dumps(incremental_record) + "\n")
-            except OSError:
-                pass
+        if filename in file_elapsed:
+            reason = (
+                None
+                if file_passed
+                else next((r for f, r in failed_tests if f == filename), None)
+            )
+            _write_metrics_record(filename, file_passed, file_elapsed[filename], reason)
 
         if not file_passed and not continue_on_error:
             break

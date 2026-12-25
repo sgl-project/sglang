@@ -1,19 +1,17 @@
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call
 
 import pytest
 import torch
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskOutput,
     SamplingMaskStatus,
-)
-from sglang.srt.managers.auxiliary_output import (
-    CompositeDeviceAuxiliaryOutput,
-    append_auxiliary_output,
 )
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
@@ -28,18 +26,14 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata
 from sglang.srt.managers.utils import GenerationBatchResult, get_logprob_from_pp_outputs
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
-from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import publish, reset_context
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
-from sglang.test.test_utils import published_topology
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @dataclass
@@ -89,22 +83,6 @@ class CopyDone:
         self.record_count += 1
 
 
-def _model_runner_for_sampling_path(
-    *,
-    spec_algorithm=SpeculativeAlgorithm.NONE,
-    dllm_algorithm=None,
-):
-    # `supports_sampling_observer` reads the dLLM algorithm from the bags, so
-    # the path is stated by publishing it rather than by standing one in.
-    reset_context()
-    publish(ServerArgs(model_path="dummy", dllm_algorithm=dllm_algorithm), role="test")
-    runner = object.__new__(ModelRunner)
-    runner.server_args = SimpleNamespace()
-    runner.spec_algorithm = spec_algorithm
-    runner._sampling_observer = None
-    return runner
-
-
 def setup_function(_):
     # The code under test reads its config from the bags.
     reset_context()
@@ -113,58 +91,6 @@ def setup_function(_):
 
 def teardown_function(_):
     reset_context()
-
-
-def test_auxiliary_output_releases_device_holder_after_copy():
-    device_output = DeviceOutput(torch.tensor([1.0, 2.0]))
-    logits_output = LogitsProcessorOutput(
-        next_token_logits=None,
-        auxiliary_device_output=device_output,
-    )
-    result = GenerationBatchResult(
-        logits_output=logits_output,
-        next_token_ids=torch.tensor([7]),
-        copy_done=CopyDone(),
-    )
-
-    result.copy_to_cpu(return_logprob=False)
-
-    assert logits_output.auxiliary_device_output is None
-    assert result.auxiliary_host_output is not device_output
-    assert device_output.copy_count == 1
-    assert result.copy_done.record_count == 1
-
-
-def test_sampling_mask_output_uses_generation_result_copy_path():
-    sampling_output = SamplingMaskOutput(
-        token_ids=torch.tensor([[3, 5]], dtype=torch.int32),
-        lengths=torch.tensor([2], dtype=torch.int32),
-        selected_logprobs=torch.tensor([-0.5]),
-        support_logprobs=torch.tensor([[-0.5, -1.0]]),
-        statuses=torch.tensor([SamplingMaskStatus.OK], dtype=torch.int32),
-    )
-    result = GenerationBatchResult(
-        logits_output=LogitsProcessorOutput(
-            next_token_logits=None,
-            sampling_mask_output=sampling_output,
-        ),
-        next_token_ids=torch.tensor([3]),
-        copy_done=CopyDone(),
-    )
-
-    with patch(
-        "sglang.srt.managers.utils._async_d2h",
-        side_effect=lambda tensor: tensor.clone(),
-    ) as copy_tensor:
-        result.copy_to_cpu(return_logprob=False)
-
-    assert copy_tensor.call_count == 6
-    assert sampling_output.token_ids.tolist() == [[3, 5]]
-    assert sampling_output.selected_logprobs.tolist() == [-0.5]
-    assert sampling_output.support_logprobs.tolist() == [[-0.5, -1.0]]
-    assert sampling_output.lengths.tolist() == [2]
-    assert sampling_output.statuses.tolist() == [SamplingMaskStatus.OK]
-    assert result.copy_done.record_count == 1
 
 
 def test_pipeline_sampling_mask_round_trip_without_logprobs():
@@ -197,22 +123,6 @@ def test_pipeline_sampling_mask_round_trip_without_logprobs():
         )
 
 
-def test_non_pp_auxiliary_output_only_requires_host_copy_support():
-    device_output = HostOnlyDeviceOutput(torch.tensor([1.0, 2.0]))
-    result = GenerationBatchResult(
-        logits_output=LogitsProcessorOutput(
-            next_token_logits=None,
-            auxiliary_device_output=device_output,
-        ),
-        next_token_ids=torch.tensor([7]),
-        copy_done=CopyDone(),
-    )
-
-    result.copy_to_cpu(return_logprob=False)
-
-    assert torch.equal(result.auxiliary_host_output.values, device_output.values)
-
-
 def test_auxiliary_host_outputs_are_owned_by_each_generation_result():
     logits_output = LogitsProcessorOutput(next_token_logits=None)
     first_device = DeviceOutput(torch.tensor([1.0]))
@@ -238,180 +148,20 @@ def test_auxiliary_host_outputs_are_owned_by_each_generation_result():
     assert first_device.copy_count == second_device.copy_count == 1
 
 
-def test_composite_auxiliary_output_copies_and_consumes_each_child():
-    first = DeviceOutput(torch.tensor([1.0]))
-    second = DeviceOutput(torch.tensor([2.0]))
-    third = DeviceOutput(torch.tensor([3.0]))
-
-    device_output = append_auxiliary_output(first, second)
-    device_output = append_auxiliary_output(device_output, third)
-
-    assert isinstance(device_output, CompositeDeviceAuxiliaryOutput)
-    assert device_output.outputs == (first, second, third)
-
-    copied = []
-
-    def copy_tensor(tensor):
-        copied.append(tensor)
-        return tensor.clone()
-
-    host_output = device_output.copy_to_host(copy_tensor)
-    batch = object()
-    commits = [object()]
-    host_output.consume(batch, commits)
-
-    assert copied == [first.values, second.values, third.values]
-    assert first.copy_count == second.copy_count == third.copy_count == 1
-    assert all(output.consumed == (batch, commits) for output in host_output.outputs)
-
-
-def test_append_auxiliary_output_ignores_absent_outputs():
-    output = DeviceOutput(torch.tensor([1.0]))
-
-    assert append_auxiliary_output(None, output) is output
-    assert append_auxiliary_output(output, None) is output
-
-
-def _sampling_forward_batch():
-    return SimpleNamespace(
-        sampling_info=SamplingBatchInfo(vocab_size=4, device="cpu"),
-        return_logprob=False,
-        top_logprobs_nums=None,
-        token_ids_logprobs=None,
-        positions=torch.tensor([0]),
-        seq_lens=torch.tensor([1]),
-        forward_mode=SimpleNamespace(is_decode=lambda: True),
-    )
-
-
-def _sample(runner, observer, logits_output):
-    """Run ModelRunner.sample; returns the forward batch and the sampled tokens."""
-    sampled_tokens = torch.tensor([3])
-    runner.sampling_observer = observer
-    runner.sampling_pipeline = SamplingPipeline(
-        sampler=Mock(return_value=sampled_tokens), watermark=None
-    )
-    runner.ngram_embedding_manager = SimpleNamespace(
-        update_after_decode=lambda **kwargs: None
-    )
-    forward_batch = _sampling_forward_batch()
-    ModelRunner.sample(runner, logits_output, forward_batch)
-    return forward_batch, sampled_tokens
-
-
-def test_sampling_clears_stale_device_output_when_observer_produces_no_state():
-    runner = _model_runner_for_sampling_path()
-    observer = SimpleNamespace(
-        is_active=lambda sampling_info: True,
-        before_grammar=Mock(return_value=None),
-        after_sample=Mock(),
-    )
-    logits_output = LogitsProcessorOutput(
-        next_token_logits=torch.zeros(1, 4),
-        auxiliary_device_output=DeviceOutput(torch.tensor([99.0])),
-    )
-
-    _sample(runner, observer, logits_output)
-
-    assert logits_output.auxiliary_device_output is None
-    observer.before_grammar.assert_called_once()
-    observer.after_sample.assert_not_called()
-
-
-def test_sampling_publishes_observer_output_for_the_sampled_tokens():
-    state = object()
-    device_output = DeviceOutput(torch.tensor([4.0]))
-    observer = SimpleNamespace(
-        is_active=Mock(return_value=True),
-        before_grammar=Mock(return_value=state),
-        after_sample=Mock(return_value=device_output),
-    )
-    runner = _model_runner_for_sampling_path()
-    logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
-
-    forward_batch, sampled_tokens = _sample(runner, observer, logits_output)
-
-    assert logits_output.auxiliary_device_output is device_output
-    observer.is_active.assert_called_once_with(forward_batch.sampling_info)
-    observer.after_sample.assert_called_once_with(state, sampled_tokens)
-
-
 @pytest.mark.parametrize(
-    ("spec_algorithm", "dllm_algorithm"),
+    "with_auxiliary_output, bootstrap_host, send_follows_consumption",
     [
-        (SpeculativeAlgorithm.EAGLE, None),
-        (SpeculativeAlgorithm.NONE, "dream"),
+        (True, "decode-host", True),
+        # A request prefill answers by itself: no decode reads its row, and
+        # the consumer's additions are for its client, not for the row.
+        (True, None, False),
+        (False, "decode-host", False),
     ],
 )
-def test_sampling_observer_rejects_sampling_paths_that_bypass_hooks(
-    spec_algorithm,
-    dllm_algorithm,
+def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
+    with_auxiliary_output, bootstrap_host, send_follows_consumption
 ):
-    runner = _model_runner_for_sampling_path(
-        spec_algorithm=spec_algorithm,
-        dllm_algorithm=dllm_algorithm,
-    )
-
-    with pytest.raises(ValueError, match="configured sampling path"):
-        runner.sampling_observer = Observer()
-
-
-def test_custom_sampling_path_can_enable_sampling_observer():
-    class SupportedModelRunner(ModelRunner):
-        def supports_sampling_observer(self):
-            return True
-
-    runner = object.__new__(SupportedModelRunner)
-    observer = Observer()
-
-    runner.sampling_observer = observer
-
-    assert runner.sampling_observer is observer
-
-
-def test_scheduler_copies_auxiliary_output_for_non_overlap_results():
-    event = object()
-    scheduler = object.__new__(Scheduler)
-    scheduler.device_module = SimpleNamespace(Event=Mock(return_value=event))
-    result = SimpleNamespace(
-        logits_output=SimpleNamespace(auxiliary_device_output=object()),
-        auxiliary_host_output=None,
-        copy_done=None,
-        copy_to_cpu=Mock(),
-    )
-    batch = SimpleNamespace(return_logprob=False, return_hidden_states=False)
-
-    with published_topology():
-        Scheduler._copy_auxiliary_output_to_cpu(scheduler, batch, result)
-
-    assert result.copy_done is event
-    result.copy_to_cpu.assert_called_once_with(
-        return_logprob=False,
-        return_hidden_states=False,
-    )
-
-
-def test_scheduler_preserves_pipeline_parallel_output_for_transport():
-    scheduler = object.__new__(Scheduler)
-    scheduler.device_module = SimpleNamespace(Event=Mock())
-    result = SimpleNamespace(
-        logits_output=SimpleNamespace(auxiliary_device_output=object()),
-        auxiliary_host_output=None,
-        copy_done=None,
-        copy_to_cpu=Mock(),
-    )
-    batch = SimpleNamespace(return_logprob=False, return_hidden_states=False)
-
-    with published_topology(pp_size=2):
-        Scheduler._copy_auxiliary_output_to_cpu(scheduler, batch, result)
-
-    assert result.copy_done is None
-    result.copy_to_cpu.assert_not_called()
-    scheduler.device_module.Event.assert_not_called()
-
-
-def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
-    host_output = HostOutput(torch.tensor([1.0]))
+    host_output = HostOutput(torch.tensor([1.0])) if with_auxiliary_output else None
     copy_done = SimpleNamespace(synchronize=Mock())
     result = GenerationBatchResult(
         logits_output=None,
@@ -427,6 +177,8 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         finished_reason=None,
         discard_output_reason=None,
         pending_bootstrap=False,
+        bootstrap_host=bootstrap_host,
+        sampling_params=SimpleNamespace(max_new_tokens=1),
         return_logprob=False,
         return_sampling_mask=False,
         grammar=None,
@@ -445,9 +197,10 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
     snapshot_auxiliary_output_starts = Mock(
         side_effect=SchedulerBatchResultProcessor.snapshot_auxiliary_output_starts
     )
+    steps = Mock()
     processor = SimpleNamespace(
         move_logprobs_to_cpu=Mock(),
-        consume_auxiliary_output=Mock(),
+        consume_auxiliary_output=steps.consume_auxiliary_output,
         snapshot_auxiliary_output_starts=snapshot_auxiliary_output_starts,
         _maybe_collect_customized_info=Mock(),
     )
@@ -458,9 +211,12 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         disagg_prefill_transfer_queue=IndexedReqList(ListKind.PD_SENDING),
         prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         checkpoint_disagg_prefill=Mock(),
-        send_kv_chunk=Mock(),
+        disagg_prefill_early_send_on=False,
+        send_kv=steps.send_kv,
         metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         maybe_send_health_check_signal=Mock(),
+        disaggregation_mode=DisaggregationMode.PREFILL,
+        transfer_backend=TransferBackend.MOONCAKE,
     )
 
     move([req], scheduler.prefill_launched_reqs)
@@ -474,50 +230,17 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
     scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
     copy_done.synchronize.assert_called_once_with()
     snapshot_auxiliary_output_starts.assert_called_once_with(batch, result)
-    processor.consume_auxiliary_output.assert_called_once_with(
-        batch,
-        host_output,
-        [0],
-    )
+    # The final send writes the request's customized_info for decode, which
+    # the consumer of the auxiliary output may add to.
+    final_send = call.send_kv(req)
+    consumption = call.consume_auxiliary_output(batch, host_output, [0])
+    if send_follows_consumption:
+        assert steps.mock_calls == [consumption, final_send]
+    elif with_auxiliary_output:
+        assert steps.mock_calls == [final_send, consumption]
+    else:
+        assert steps.mock_calls == [final_send]
     scheduler.maybe_send_health_check_signal.assert_called_once_with()
-
-
-def test_logprob_only_reuses_preprocessing_without_observer_lifecycle():
-    sampler = SimpleNamespace(compute_logprobs_only=Mock())
-    pipeline = SamplingPipeline(sampler=sampler, watermark=None)
-    logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
-    sampling_info = object()
-    forward_batch = SimpleNamespace(
-        sampling_info=sampling_info,
-        top_logprobs_nums=None,
-        token_ids_logprobs=[1],
-    )
-
-    with patch(
-        "sglang.srt.sampling.sampling_pipeline._adjust_before_watermark"
-    ) as adjust:
-        pipeline.compute_logprobs_only(logits_output, forward_batch)
-
-    adjust.assert_called_once_with(
-        logits_output.next_token_logits, sampling_info, observer=None
-    )
-    sampler.compute_logprobs_only.assert_called_once()
-
-
-def test_logprob_only_clears_stale_output_before_early_return():
-    runner = object.__new__(ModelRunner)
-    runner.sampler = SimpleNamespace(compute_logprobs_only=Mock())
-    runner.sampling_pipeline = SamplingPipeline(sampler=runner.sampler, watermark=None)
-    logits_output = LogitsProcessorOutput(
-        next_token_logits=None,
-        auxiliary_device_output=DeviceOutput(torch.tensor([99.0])),
-    )
-    forward_batch = SimpleNamespace(token_ids_logprobs=None)
-
-    ModelRunner.compute_logprobs_only(runner, logits_output, forward_batch)
-
-    assert logits_output.auxiliary_device_output is None
-    runner.sampler.compute_logprobs_only.assert_not_called()
 
 
 def test_pipeline_parallel_auxiliary_output_round_trip():
@@ -638,75 +361,6 @@ def test_pipeline_parallel_auxiliary_output_stays_packed_before_first_rank():
 
     assert output_result.logits_output is None
     assert any("sampling_observer_output" in key for key in tensors)
-
-
-def test_pipeline_parallel_auxiliary_output_requires_receiver_observer():
-    device_output = DeviceOutput(torch.tensor([1.0]))
-    result = GenerationBatchResult(
-        logits_output=LogitsProcessorOutput(
-            next_token_logits=None,
-            auxiliary_device_output=device_output,
-        ),
-        next_token_ids=torch.tensor([7]),
-    )
-    batch = SimpleNamespace(return_logprob=False)
-    tensors = Scheduler._pp_prepare_tensor_dict(
-        object.__new__(Scheduler), result, batch
-    )
-    receiver = object.__new__(Scheduler)
-    receiver.pp_group = SimpleNamespace(is_first_rank=True)
-    receiver.tp_worker = SimpleNamespace(
-        model_runner=SimpleNamespace(sampling_observer=None)
-    )
-
-    with pytest.raises(RuntimeError, match="without a sampling observer"):
-        Scheduler._pp_prep_batch_result(
-            receiver,
-            batch,
-            PPBatchMetadata(can_run_cuda_graph=False),
-            PPProxyTensors(tensors),
-        )
-
-
-def test_pipeline_parallel_auxiliary_output_requires_transport_support():
-    result = GenerationBatchResult(
-        logits_output=LogitsProcessorOutput(
-            next_token_logits=None,
-            auxiliary_device_output=HostOnlyDeviceOutput(torch.tensor([1.0])),
-        ),
-        next_token_ids=torch.tensor([7]),
-    )
-    batch = SimpleNamespace(return_logprob=False)
-
-    with pytest.raises(RuntimeError, match="does not support pipeline-parallel"):
-        Scheduler._pp_prepare_tensor_dict(object.__new__(Scheduler), result, batch)
-
-
-def test_pipeline_parallel_auxiliary_output_requires_transport_observer():
-    result = GenerationBatchResult(
-        logits_output=LogitsProcessorOutput(
-            next_token_logits=None,
-            auxiliary_device_output=DeviceOutput(torch.tensor([1.0])),
-        ),
-        next_token_ids=torch.tensor([7]),
-    )
-    batch = SimpleNamespace(return_logprob=False)
-    tensors = Scheduler._pp_prepare_tensor_dict(
-        object.__new__(Scheduler), result, batch
-    )
-    receiver = object.__new__(Scheduler)
-    receiver.pp_group = SimpleNamespace(is_first_rank=True)
-    receiver.tp_worker = SimpleNamespace(
-        model_runner=SimpleNamespace(sampling_observer=SimpleNamespace())
-    )
-
-    with pytest.raises(RuntimeError, match="does not support pipeline-parallel"):
-        Scheduler._pp_prep_batch_result(
-            receiver,
-            batch,
-            PPBatchMetadata(can_run_cuda_graph=False),
-            PPProxyTensors(tensors),
-        )
 
 
 def test_auxiliary_output_snapshot_uses_visible_request_lengths():

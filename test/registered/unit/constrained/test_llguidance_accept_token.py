@@ -8,11 +8,11 @@ import torch
 from llguidance import LLTokenizer, grammar_from
 
 from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
-from sglang.srt.speculative.spec_utils import traverse_tree
+from sglang.srt.sampling.grammar_mask import traverse_tree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestGuidanceAcceptTokenReject(CustomTestCase):
@@ -40,11 +40,8 @@ class TestGuidanceAcceptTokenReject(CustomTestCase):
         grammar.accept_token(self._tok("c"))
 
     def test_traverse_tree_survives_reject_below_root(self):
-        # Verify tree: root -> "a" -> {"x", "b"}. Keep every mask row all-allow so
-        # the matcher, not the parent row, is what rejects "x" (a mask/matcher
-        # desync). The parent "a" then rolls back after its children; before the
-        # fix that rollback raised out of traverse_tree, and the valid sibling
-        # "b" was pruned too.
+        # Tree: root -> "a" -> {"x", "b"}. Mask rows all-allow, so the matcher
+        # (not the parent row) rejects "x"; "a" must still roll back cleanly.
         grammar = self.grammar
         grammar.fill_vocab_mask = lambda vocab_mask, idx: None
         a, x, b = self._tok("a"), self._tok("x"), self._tok("b")

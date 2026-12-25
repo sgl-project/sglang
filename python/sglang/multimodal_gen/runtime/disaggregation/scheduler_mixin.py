@@ -11,9 +11,9 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import inspect
+import ipaddress
 import json
 import logging
-import pickle
 import queue
 import threading
 import time
@@ -55,11 +55,19 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     encode_transfer_msg,
     is_transfer_message,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    RequestUnpickler,
+    request_pickle_globals,
+)
+from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
+from sglang.multimodal_gen.runtime.ipc.cuda import (
     attach_cuda_tensors,
     detach_cuda_tensors,
 )
-from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    trace_slice,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     clone_scheduler_runtime,
@@ -70,20 +78,13 @@ from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
 from sglang.srt.observability.trace import TraceReqContext
+from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 
 logger = init_logger(__name__)
-
-
-def _advertised_pool_work_endpoint(server_args) -> str:
-    host = server_args.disagg_p2p_hostname or server_args.host or "127.0.0.1"
-    if host == "0.0.0.0":
-        host = server_args.disagg_p2p_hostname or "127.0.0.1"
-    return server_args.pool_work_endpoint.replace("0.0.0.0", host)
 
 
 def _expand_glm_distributed_outputs(req: Req) -> list[Req]:
@@ -437,6 +438,10 @@ class SchedulerDisaggMixin:
             )
 
             self._disagg_sampling_params_cls = resolve_sampling_params_cls(server_args)
+            if self._disagg_role.is_input_encoder:
+                self._request_pickle_globals = request_pickle_globals(
+                    self._disagg_sampling_params_cls
+                )
             self._disagg_metrics = DisaggMetrics(role=self._disagg_role.value)
             device = torch.device(f"{current_platform.device_type}:{local_rank}")
             self._transfer_stream = torch.get_device_module().Stream(device=device)
@@ -459,18 +464,35 @@ class SchedulerDisaggMixin:
 
         sa = self.server_args
 
+        # ZMQ binds a numeric address. Keep the configured hostname for
+        # registration so the head can match it to the worker URL.
+        work_address = NetworkAddress.parse(
+            sa.pool_work_endpoint.removeprefix("tcp://")
+        )
+        if work_address.host == "*":
+            raise ValueError("--disagg-p2p-hostname must specify a concrete address")
+        work_address = work_address.resolved()
+        ip = ipaddress.ip_address(work_address.host)
+        if (getattr(ip, "ipv4_mapped", None) or ip).is_unspecified:
+            raise ValueError("--disagg-p2p-hostname must specify a concrete address")
+
         # PULL: receive work from DiffusionServer
         self._pool_work_pull, _ = get_zmq_socket(
             self.context,
             zmq.PULL,
-            sa.pool_work_endpoint,
+            work_address.to_tcp(),
             bind=True,
+            use_peer_policy=True,
             max_bind_retries=5,
             same_port=True,
         )
         # PUSH: send results to DiffusionServer
         self._pool_result_push, _ = get_zmq_socket(
-            self.context, zmq.PUSH, sa.pool_result_endpoint, bind=False
+            self.context,
+            zmq.PUSH,
+            sa.pool_result_endpoint,
+            bind=False,
+            use_peer_policy=True,
         )
         logger.info(
             "Disagg %s rank 0: work_pull=%s, result_push=%s",
@@ -495,7 +517,7 @@ class SchedulerDisaggMixin:
             self._preallocated_slots = {}
             register_msg = TransferRegisterMsg(
                 role=self._disagg_role.value,
-                work_endpoint=_advertised_pool_work_endpoint(sa),
+                work_endpoint=sa.pool_work_endpoint,
             )
             self._pool_result_push.send_multipart(encode_transfer_msg(register_msg))
             self._compute_ready_queue = queue.Queue(maxsize=4)
@@ -572,7 +594,7 @@ class SchedulerDisaggMixin:
             session_id=self._transfer_manager.session_id,
             pool_ptr=self._transfer_manager.pool_data_ptr,
             pool_size=self._transfer_manager.pool_size,
-            work_endpoint=_advertised_pool_work_endpoint(sa),
+            work_endpoint=sa.pool_work_endpoint,
             preallocated_slots=preallocated_slot_info,
         )
         self._pool_result_push.send_multipart(encode_transfer_msg(register_msg))
@@ -592,6 +614,7 @@ class SchedulerDisaggMixin:
                 zmq.PUSH,
                 sa.pool_result_endpoint,
                 bind=False,
+                use_peer_policy=True,
             )
             self._rdma_push_thread = threading.Thread(
                 target=self._rdma_push_loop,
@@ -1654,21 +1677,31 @@ class SchedulerDisaggMixin:
 
     def _disagg_encoder_step(self: Scheduler, frames: list):
         """Single encoder step in pool mode."""
-        # frames: [request_id_bytes, pickled_req_bytes]
-        pickled_req = frames[-1]
-        reqs = pickle.loads(pickled_req)
-        if not isinstance(reqs, list):
-            reqs = [reqs]
-
-        req = reqs[0]
-        request_id = getattr(req, "request_id", "unknown")
+        # The work socket is a separate trust boundary from the head. All
+        # ranks receive the original bytes, so each must enforce the contract.
+        try:
+            envelope_id, payload = frames
+            req = RequestUnpickler(payload, self._request_pickle_globals).load_single()
+            if not isinstance(req, Req):
+                raise ValueError("Expected an encoder request")
+            request_id = req.request_id
+            if (
+                not isinstance(request_id, str)
+                or not request_id
+                or request_id.encode("utf-8") != envelope_id
+            ):
+                raise ValueError("Invalid encoder request ID")
+        except Exception:
+            # Never fail a pending request by echoing an unverified envelope ID.
+            logger.warning("Discarding invalid encoder work message")
+            return
 
         if self._disagg_metrics:
             self._disagg_metrics.record_request_start(request_id)
 
         # Run encoder stages
         with self._disagg_trace_dispatch(req):
-            req_result = self.worker.execute_forward(reqs, return_req=True)
+            req_result = self.worker.execute_forward([req], return_req=True)
 
         if not isinstance(req_result, Req):
             # Error — send error via scalar fields (rank 0 only)

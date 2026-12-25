@@ -81,7 +81,7 @@ Run in front of two engines with cache-aware routing:
   --host 0.0.0.0 --port 30000 \
   --model-id qwen3 \
   --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000 \
-  --chat-routing reorg --policy cache_aware
+  --policy cache_aware
 ```
 
 Send a request:
@@ -137,6 +137,23 @@ revision returns `400`; a non-current revision returns `409` with
 `stale_revision`. Workers created by static or Kubernetes discovery are
 read-only.
 
+To start with no workers and manage all workers through this API, omit both
+`--worker-urls` and `--service-discovery`:
+
+```bash
+sgl-router --model-id Qwen/Qwen3-0.6B --policy power_of_two \
+  --worker-management-api-key "$ROUTER_MANAGEMENT_KEY"
+```
+
+The Router stays running with an empty pool; inference returns `503` until a
+worker is registered. Use `POST /workers` to add workers after startup. Removing
+the last worker leaves the API available for later registrations. The model and
+tokenizer configuration is still required as usual.
+
+Liveness stays `200` while an empty pool keeps readiness at `503`. Register the
+first worker through a per-replica address rather than a Service that excludes
+unready replicas.
+
 Worker control state is local to one Router process. It is not persisted or
 replicated, so a Router restart loses API-created records and each Router
 replica has independent state. Follow-up `GET`, `PUT`, and `DELETE` requests
@@ -158,14 +175,16 @@ engine's [native gRPC](#native-grpc) API.
 | --- | --- |
 | Model | `--model-id`, `--model-alias`, `--tokenizer-path`, `--no-tokenizer` |
 | Engines | `--worker-urls`, or `--service-discovery` with `--selector` (plain) or `--prefill-selector` + `--decode-selector` (P/D) |
-| Routing | `--chat-routing reorg`, `--policy`, `--bucket-config`, `--affinity-*`, `--session-id-header` |
+| Routing | `--policy`, `--bucket-config`, `--affinity-*`, `--session-id-header` |
 | Admission | `--max-inflight-requests`, `--max-waiting-requests`, `--max-pending-prefill-tokens`, `--max-running-usage`, `--max-kv-usage` |
 | Reliability | `--retry-max-attempts`, `--request-timeout-secs`, `--stale-request-timeout-secs` |
 | KV signals | `--cache-prefix-provider`, `--kv-indexer-endpoint`, `--kv-peer-selector` |
 
-Omitting `--chat-routing` keeps the legacy routing path (default
-`--policy round_robin`). This README and [ARCHITECTURE.md](ARCHITECTURE.md)
-describe `--chat-routing reorg`.
+This README and [ARCHITECTURE.md](ARCHITECTURE.md) describe the default
+routing path. `--chat-routing legacy` keeps the previous one, with its
+`round_robin` default and the policies and flags only it supports, until a
+later release removes it; see
+[upgrading](REFERENCE.md#upgrading-from-the-legacy-routing-path).
 
 An sgl-model-gateway flag that sgl-router does not define, such as
 `--pd-disaggregation` or `--json-log`, fails at startup with an error that
@@ -193,9 +212,16 @@ when there is no preferred engine or it fails admission. With
 `--affinity-mode prefer` (default) the preferred engine wins whenever it is
 admitted. With `--affinity-mode balanced` the router also samples an
 alternative and switches only when the preferred engine's load exceeds both
-`alternative * --affinity-load-factor` (default 2) and
+`alternative * --affinity-load-factor` (default 4) and
 `alternative + --affinity-load-gap`, measured by `--affinity-balanced-by`
 (`prefill-tokens` by default, or `running-requests`).
+
+Under `prefill-tokens` both sides include this request's own uncached tokens,
+which on the alternative is the whole prompt, so the bar is roughly
+`--affinity-load-factor * (alternative_waiting + prompt_tokens)` and scales with
+prompt length, as does the cost of a wrong move: one full re-prefill.
+Long-prompt, high-reuse traffic wants a higher factor than the default; see the
+tuning section of the [DP/DPA router guide](https://docs.sglang.ai/docs/advanced_features/dp_dpa_router_guide#tuning-balanced-affinity).
 
 Admission flags set per-engine caps; an engine at a cap is skipped:
 
@@ -223,7 +249,7 @@ affinity), see [EXAMPLES.md](EXAMPLES.md).
 Static workers, plain engines:
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
+sgl-router --model-id qwen3 --policy cache_aware \
   --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000
 ```
 
@@ -231,7 +257,7 @@ Kubernetes discovery, plain engines (omit the namespace to watch all
 namespaces, which needs cluster-wide RBAC):
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
+sgl-router --model-id qwen3 --policy cache_aware \
   --service-discovery --service-discovery-namespace prod \
   --selector app=engines-qwen3
 ```
@@ -239,7 +265,7 @@ sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
 Kubernetes discovery, P/D engines with session affinity:
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy session_aware \
+sgl-router --model-id qwen3 --policy session_aware \
   --service-discovery --service-discovery-namespace prod \
   --prefill-selector app=engines-qwen3,role=prefill \
   --decode-selector app=engines-qwen3,role=decode \
@@ -250,7 +276,7 @@ Length-tiered buckets from a file (schema and a full example in
 [ARCHITECTURE.md](ARCHITECTURE.md#example-c-pd-buckets-from-a-file)):
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg --policy cache_aware \
+sgl-router --model-id qwen3 --policy cache_aware \
   --service-discovery --service-discovery-namespace prod \
   --prefill-selector app=engines-qwen3,role=prefill \
   --decode-selector app=engines-qwen3,role=decode \
@@ -347,8 +373,8 @@ and [rerank](REFERENCE.md#rerank).
 ### Native gRPC
 
 `--grpc-port` serves `sglang.api.v1.SglangService/Generate` for a single text
-prompt or token sequence. Requests reach the same RPC on a native Rust engine,
-which must run with `--grpc-port` too. See
+prompt or token sequence. Requests reach the same RPC on an engine running the
+native Rust server (`SGLANG_RUST_SERVER=1`) with `--grpc-port`. See
 [native gRPC](REFERENCE.md#native-grpc).
 
 ### Bucket file
@@ -399,6 +425,15 @@ unset fields inherit the CLI flags. See
 - **PD version groups**: `--pd-version-group-label <key>` pairs prefill and
   decode only within the same engine version; see
   [PD version groups](REFERENCE.md#pd-version-groups).
+- **Single-token requests on prefill**: `--pd-one-token-on-prefill-only`
+  answers a request for at most one token on the prefill engine alone, with no
+  decode and no KV transfer; see
+  [single-token requests](REFERENCE.md#single-token-requests-on-prefill).
+- **Image prefetch**: the router downloads each http(s) chat image once and
+  sends it inline to every engine, so prefill and decode see the same image;
+  it follows the engines' own media URL policy from `/server_info`, and
+  `--disable-mm-prefetch` turns it off; see
+  [image prefetch](REFERENCE.md#image-prefetch).
 - **Request body size**: inference routes answer `413` past 32 MiB;
   `SGLANG_ROUTER_MAX_BODY_BYTES=<bytes>` raises the cap for large multimodal
   requests, at the cost of more router memory per in-flight request; see

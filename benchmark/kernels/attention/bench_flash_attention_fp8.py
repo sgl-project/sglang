@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import math
 import time
 from typing import Iterable
@@ -22,6 +21,9 @@ import torch
 from einops import rearrange
 from fa4_benchmark_utils import benchmark_forward
 
+from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+    TensorwiseScales,
+)
 from sglang.kernels.ops.attention.flash_attn.cute.interface import (
     _flash_attn_fwd as flash_attn_cute_fwd,
 )
@@ -236,11 +238,6 @@ def cudnn_sdpa_fp8_setup(qkv: torch.Tensor, seqlen_q: int, seqlen_k: int, causal
     return run
 
 
-def _maybe_pass_descales(callable_, **kwargs):
-    sig = inspect.signature(callable_)
-    return {k: v for k, v in kwargs.items() if k in sig.parameters}
-
-
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeats", type=int, default=30)
@@ -336,13 +333,13 @@ def main(argv: Iterable[str] | None = None) -> int:
                 # FA4 / CuTe BF16 baseline
                 try:
                     softmax_scale = headdim**-0.5
-                    out_fa4_bf16, _ = flash_attn_cute_fwd(
+                    out_fa4_bf16 = flash_attn_cute_fwd(
                         q_bf16,
                         k_bf16,
                         v_bf16,
                         softmax_scale=softmax_scale,
                         causal=causal,
-                    )  # warmup / compile
+                    )[0]  # warmup / compile
                     t = time_fwd(
                         flash_attn_cute_fwd,
                         q_bf16,
@@ -404,21 +401,17 @@ def main(argv: Iterable[str] | None = None) -> int:
                         else:
                             raise
 
-                fa4_kwargs = dict(softmax_scale=softmax_scale, causal=causal)
-                fa4_kwargs.update(
-                    _maybe_pass_descales(
-                        flash_attn_cute_fwd,
-                        q_descale=q_descale,
-                        k_descale=k_descale,
-                        v_descale=v_descale,
-                    )
+                fa4_kwargs = dict(
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    scales=TensorwiseScales(q=q_descale, k=k_descale, v=v_descale),
                 )
 
                 try:
                     # Warmup/compile (will raise until FP8 is implemented)
-                    out_fa4_fp8, _ = flash_attn_cute_fwd(
+                    out_fa4_fp8 = flash_attn_cute_fwd(
                         q_fp8, k_fp8, v_fp8, **fa4_kwargs
-                    )
+                    )[0]
                     t = time_fwd(
                         flash_attn_cute_fwd,
                         q_fp8,

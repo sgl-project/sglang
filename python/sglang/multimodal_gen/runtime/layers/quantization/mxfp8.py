@@ -21,6 +21,7 @@ from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config as SRTFp8Config
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod as SRTFp8LinearMethod
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils import copy_or_rebind_param
 
 
@@ -74,6 +75,12 @@ class MXFP8Config(SRTFp8Config, QuantizationConfig):
         if not isinstance(layer, LinearBase):
             return None
         if self.layer_markers is not None and prefix not in self.layer_markers:
+            return UnquantizedLinearMethod()
+        if not self.is_checkpoint_fp8_serialized and is_layer_skipped(
+            prefix,
+            self.ignored_layers,
+            fused_mapping=self.packed_modules_mapping,
+        ):
             return UnquantizedLinearMethod()
         if current_platform.is_npu():
             return NPUMXFP8LinearMethod(self)

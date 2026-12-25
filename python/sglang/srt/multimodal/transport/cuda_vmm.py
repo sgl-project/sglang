@@ -11,6 +11,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from sglang.srt.multimodal.modality import Modality
@@ -54,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 _CONTROL_ALIGNMENT = 256
 _CONTROL_WORD_BYTES = 4
+_VMM_DMA_RECYCLE_MAX_CHUNKS = 32
 
 
 class _PosixFdBroker:
@@ -218,6 +220,8 @@ class CudaVmmPoolRegion:
 class CudaVmmMemoryPool:
     """Bounded CUDA VMM pool shared through FABRIC or a local POSIX FD."""
 
+    _ack_host_buf: torch.Tensor | None = None
+
     def __init__(
         self,
         memory_size: int,
@@ -290,6 +294,11 @@ class CudaVmmMemoryPool:
             self.occupied_chunks = []
             self._publish_stream = torch.cuda.Stream(device=self.device_index)
             self._recycle_stream = torch.cuda.Stream(device=self.device_index)
+            self._ack_host_buf = torch.empty(
+                (_VMM_DMA_RECYCLE_MAX_CHUNKS, self.consumer_count),
+                dtype=torch.int32,
+                pin_memory=True,
+            )
             self._recycle_thread = threading.Thread(
                 target=self._recycle_loop,
                 name="CudaVmmMemoryPoolRecycler",
@@ -729,22 +738,45 @@ class CudaVmmMemoryPool:
             return
 
         # CUDA polling must not hold the allocator lock needed by publishers
-        with (
-            torch.cuda.device(self.device_index),
-            torch.cuda.stream(self._recycle_stream),
+        ack_bytes = self.consumer_count * _CONTROL_WORD_BYTES
+        if (
+            self.memory_pool.is_cuda
+            and self._ack_host_buf is not None
+            and len(chunks) <= len(self._ack_host_buf)
         ):
-            acknowledgement_words = torch.stack(
-                [
-                    self.memory_pool[
-                        chunk.start : chunk.start
-                        + self.consumer_count * _CONTROL_WORD_BYTES
-                    ].view(torch.int32)
-                    for chunk in chunks
-                ]
-            )
-            acknowledgement_counts = (
-                torch.count_nonzero(acknowledgement_words, dim=1).cpu().tolist()
-            )
+            # small active chunk sets use copy-engine DMA to avoid launching GPU kernels
+            host_view = self._ack_host_buf[: len(chunks)]
+            with (
+                torch.cuda.device(self.device_index),
+                torch.cuda.stream(self._recycle_stream),
+            ):
+                for index, chunk in enumerate(chunks):
+                    host_view[index].copy_(
+                        self.memory_pool[chunk.start : chunk.start + ack_bytes].view(
+                            torch.int32
+                        ),
+                        non_blocking=True,
+                    )
+                self._recycle_stream.synchronize()
+            acknowledgement_counts = np.count_nonzero(
+                host_view.numpy(), axis=1
+            ).tolist()
+        else:
+            with (
+                torch.cuda.device(self.device_index),
+                torch.cuda.stream(self._recycle_stream),
+            ):
+                acknowledgement_words = torch.stack(
+                    [
+                        self.memory_pool[chunk.start : chunk.start + ack_bytes].view(
+                            torch.int32
+                        )
+                        for chunk in chunks
+                    ]
+                )
+                acknowledgement_counts = (
+                    torch.count_nonzero(acknowledgement_words, dim=1).cpu().tolist()
+                )
 
         with self._lock:
             live = {chunk.start: chunk for chunk in self.occupied_chunks}

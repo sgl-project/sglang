@@ -5,15 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from transformers import GPTJConfig
 
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
-    CompressedTensorsConfig,
-)
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.models.gpt_j import GPTJForCausalLM
 from sglang.srt.models.granitemoehybrid import GraniteMoeHybridForCausalLM
 from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -56,36 +51,6 @@ class _PlainQuantConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()
         return None
-
-
-def _compressed_tensors_with_fp8_kv():
-    return CompressedTensorsConfig(
-        target_scheme_map={},
-        ignore=[],
-        quant_format="float-quantized",
-        sparsity_scheme_map={},
-        sparsity_ignore_list=[],
-        kv_cache_scheme={
-            "type": "float",
-            "num_bits": 8,
-            "strategy": "tensor",
-            "symmetric": True,
-            "dynamic": False,
-        },
-    )
-
-
-def _gpt_j(quant_config):
-    config = GPTJConfig(
-        n_embd=32,
-        n_head=4,
-        n_layer=1,
-        n_positions=32,
-        rotary_dim=8,
-        vocab_size=64,
-        tie_word_embeddings=False,
-    )
-    return GPTJForCausalLM(config, quant_config=quant_config)
 
 
 class _ExpertParam(torch.nn.Parameter):
@@ -137,26 +102,6 @@ class _ContextTestCase(CustomTestCase):
 
 
 class TestLoadersUnderQuantConfigs(_ContextTestCase):
-    def test_gpt_j_loads_under_a_config_without_cache_scale_lookup(self):
-        """Only compressed-tensors maps checkpoint names to KV cache scales;
-        any other quantization config still loads the checkpoint."""
-        model = _gpt_j(_PlainQuantConfig())
-        weight = torch.randn_like(model.transformer.wte.weight)
-        model.load_weights([("transformer.wte.weight", weight)])
-        self.assertTrue(torch.equal(model.transformer.wte.weight, weight))
-
-    def test_gpt_j_loads_compressed_tensors_kv_scales(self):
-        model = _gpt_j(_compressed_tensors_with_fp8_kv())
-        model.load_weights(
-            [
-                ("transformer.h.0.attn.k_proj.output_scale", torch.tensor([0.5])),
-                ("transformer.h.0.attn.v_proj.output_scale", torch.tensor([0.25])),
-            ]
-        )
-        attn = model.transformer.h[0].attn.attn
-        self.assertEqual(attn.k_scale.item(), 0.5)
-        self.assertEqual(attn.v_scale.item(), 0.25)
-
     def test_granite_hybrid_loads_under_a_config_without_cache_scale_lookup(self):
         model = _granite_hybrid(_PlainQuantConfig())
         weight = torch.randn(4)

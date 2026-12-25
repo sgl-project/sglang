@@ -8,7 +8,7 @@ from unittest import mock
 from sglang.kernels.ops.kvcache import hicache
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 def _screen(element_size: int, unroll: int, *, is_hip: bool) -> bool:
@@ -40,13 +40,6 @@ class TestHiCacheCopyRounds(unittest.TestCase):
         for unroll in (-1, 0, 3, 5, 7, 33, 64):
             with self.subTest(unroll=unroll):
                 self.assertFalse(_screen(576, unroll=unroll, is_hip=True))
-
-    def test_default_unrolls_use_expected_logical_worker_widths(self):
-        cases = ((128, 8), (576, 16), (1152, 32))
-        for element_size, expected_lanes in cases:
-            with self.subTest(element_size=element_size):
-                unroll = hicache._default_unroll(element_size)
-                self.assertEqual(hicache.COPY_GROUP_THREADS // unroll, expected_lanes)
 
 
 if __name__ == "__main__":

@@ -7,31 +7,23 @@ from unittest.mock import patch
 
 from torch import nn
 
-from sglang.multimodal_gen.runtime.loader.component_loaders.adapter_loader import (
-    AdapterLoader,
-)
-from sglang.multimodal_gen.runtime.loader.component_loaders.bridge_loader import (
-    BridgeLoader,
-)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     ComponentLoader,
     NativeComponentLoaderRequired,
     PlainStateDictComponentLoader,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.diffusion_decoder_loader import (
+from sglang.multimodal_gen.runtime.loader.component_loaders.plain_state_dict_loaders import (
+    AdapterLoader,
+    BridgeLoader,
     DiffusionDecoderLoader,
-)
-from sglang.multimodal_gen.runtime.loader.component_loaders.sound_tokenizer_loader import (
     SoundTokenizerLoader,
+    VocoderLoader,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.upsampler_loader import (
     UpsamplerLoader,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VAELoader
-from sglang.multimodal_gen.runtime.loader.component_loaders.vocoder_loader import (
-    VocoderLoader,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )

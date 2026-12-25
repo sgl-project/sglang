@@ -23,7 +23,7 @@ _DYNAMIC_MASK_META_ATTR = "_sglang_bcg_ideogram_attn_mask_meta"
 def is_ideogram_transformer(current_model: Any, call_kwargs: dict) -> bool:
     return (
         bcg_utils.transformer_class_name_matches(current_model, "ideogram")
-        and "llm_features" in call_kwargs
+        and ("llm_features" in call_kwargs or "llm_cond" in call_kwargs)
         and "x" in call_kwargs
         and "indicator" in call_kwargs
         and "position_ids" in call_kwargs
@@ -89,7 +89,7 @@ def pad_ideogram_prompt_kwargs(
     out = dict(call_kwargs)
 
     if source_total < target_total:
-        for key in ("llm_features", "x"):
+        for key in ("llm_features", "llm_cond", "x"):
             if key in out and out[key] is not None:
                 out[key] = _pad_total_dim(
                     out[key], source=source_total, target=target_total

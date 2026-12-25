@@ -297,9 +297,19 @@ class Gemma3nForConditionalGeneration(PreTrainedModel):
             [~item.input_features_mask for item in items]
         )  # Note(Xinyuan): reverse the mask according to the HF implementation
 
-        # Process audio features one by one
-        audio_features_list = []
+        if not all_input_features:
+            return torch.empty(
+                0,
+                0,
+                self.language_model.config.hidden_size,
+                device=next(self.parameters()).device,
+                dtype=self.language_model.dtype(),
+            )
 
+        device = next(self.audio_tower.parameters()).device
+        audio_padding_toks = torch.tensor([[self.vocab_size - 1]], device=device)
+        audio_padding_embs = self.embed_audio(input_ids=audio_padding_toks)
+        audio_features_list = []
         for input_features, input_features_mask in zip(
             all_input_features, all_input_features_mask
         ):
@@ -311,8 +321,7 @@ class Gemma3nForConditionalGeneration(PreTrainedModel):
 
             # Move to device and dtype
             input_features = input_features.to(
-                device=next(self.audio_tower.parameters()).device,
-                dtype=self.language_model.dtype(),
+                device=device, dtype=self.language_model.dtype()
             )
             input_features_mask = input_features_mask.to(device=input_features.device)
 
@@ -323,43 +332,18 @@ class Gemma3nForConditionalGeneration(PreTrainedModel):
 
             # Embed the audio outputs
             audio_embeds = self.embed_audio(inputs_embeds=audio_outputs)
-            audio_features_list.append(audio_embeds)
+            # The processor reserves a fixed number of soft tokens per recording.
+            # Each encoder call can return a different length and padding mask.
+            audio_embeds = torch.where(
+                audio_mask.unsqueeze(-1), audio_padding_embs, audio_embeds
+            )
+            batch_size, seq_len, _ = audio_embeds.shape
+            padding = audio_padding_embs.expand(
+                batch_size, self.config.audio_soft_tokens_per_image - seq_len, -1
+            )
+            audio_features_list.append(torch.cat((audio_embeds, padding), dim=1))
 
-        # Concatenate all audio features
-        if audio_features_list:
-            audio_features = torch.cat(audio_features_list, dim=0)
-
-            # The Gemma3nProcessor expects all audio will be 30s in length and inserts 188 audio soft tokens into the
-            # text to account for this. However, the audio preprocessing and encoder do not gurarantee they will
-            # produce 188 soft tokens; they will produce at most that many tokens, but they may produce fewer tokens
-            # depending on the length of the longest audio input in the batch. When we encounter this situation, we pad
-            # the audio feature out to 188 soft tokens with the emebedding of the last token in the embed_audio vocab.
-            audio_padding_toks = torch.tensor(
-                [[self.vocab_size - 1]], dtype=torch.long, device=audio_features.device
-            )
-            audio_padding_embs = self.embed_audio(input_ids=audio_padding_toks)
-            audio_features = torch.where(
-                audio_mask.unsqueeze(-1), audio_padding_embs, audio_features
-            )
-
-            audio_batch_size, audio_seq_len, audio_embed_dim = audio_features.shape
-            extra_padding_tokens = (
-                self.config.audio_soft_tokens_per_image - audio_seq_len
-            )
-            extra_padding_features = audio_padding_embs.expand(
-                audio_batch_size, extra_padding_tokens, audio_embed_dim
-            )
-
-            audio_features = torch.cat((audio_features, extra_padding_features), dim=1)
-            return audio_features
-        else:
-            return torch.empty(
-                0,
-                0,
-                self.language_model.config.hidden_size,
-                device=next(self.parameters()).device,
-                dtype=self.language_model.dtype(),
-            )
+        return torch.cat(audio_features_list, dim=0)
 
     @torch.no_grad()
     def forward(

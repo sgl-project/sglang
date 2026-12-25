@@ -4,41 +4,62 @@ import math
 from functools import partial
 from typing import Callable, Optional
 
+
 import cuda.bindings.driver as cuda
+
 import cutlass
 import cutlass.cute as cute
+from cutlass import Float32, Int64, Int32, Uint32, Boolean, const_expr
+from cutlass.cute import FastDivmodDivisorV2
 import cutlass.pipeline as pipeline
-import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Boolean, Float32, Int32, Int64, Uint32, const_expr
-from cutlass.cute import FastDivmodDivisor
 from cutlass.cute.nvgpu import cpasync, tcgen05
+import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.utils import ClcDynamicPersistentTileScheduler
+
 from quack import copy_utils
 
-import sglang.kernels.ops.attention.flash_attn.cute.blackwell_helpers as fa_sm100_utils
-from sglang.kernels.ops.attention.flash_attn.cute import utils as fa_utils
-from sglang.kernels.ops.attention.flash_attn.cute.block_info import BlockInfo
-from sglang.kernels.ops.attention.flash_attn.cute.fa_logging import fa_log, fa_printf
-from sglang.kernels.ops.attention.flash_attn.cute.mask import AttentionMask
-from sglang.kernels.ops.attention.flash_attn.cute.named_barrier import (
-    NamedBarrierFwdSm100_MLA2CTA,
-)
+from sglang.kernels.ops.attention.flash_attn.cute.compat import LayoutEnum, SmemAllocator, TmemAllocator
 from sglang.kernels.ops.attention.flash_attn.cute.pack_gqa import (
-    make_packgqa_tiled_tma_atom,
     pack_gqa_layout,
+    make_packgqa_tiled_tma_atom,
+    qheads_first_tma_view,
+    regroup_padded_qheads,
 )
+from sglang.kernels.ops.attention.flash_attn.cute.config import mla_2cta_pads_dense_qheads, sparse_mla_qhead_tile
 from sglang.kernels.ops.attention.flash_attn.cute.paged_kv import PagedKVManager
+from sglang.kernels.ops.attention.flash_attn.cute import utils as fa_utils
+from sglang.kernels.ops.attention.flash_attn.cute import copy_utils as fa_copy_utils
 from sglang.kernels.ops.attention.flash_attn.cute.seqlen_info import SeqlenInfoQK
-from sglang.kernels.ops.attention.flash_attn.cute.softmax import SoftmaxSm100
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import ClcState, SchedulingMode, SingleTileLPTScheduler, SingleTileScheduler, SingleTileVarlenScheduler, TileSchedulerArguments, TileSchedulerProtocol
-from quack.cute_dsl_utils import ParamsBase
-from sglang.kernels.ops.attention.flash_attn.cute.topk_gather_kv import (
-    CpasyncGatherKVManager,
+from sglang.kernels.ops.attention.flash_attn.cute.block_info import BlockInfo
+from sglang.kernels.ops.attention.flash_attn.cute.mask import AttentionMask
+import sglang.kernels.ops.attention.flash_attn.cute.blackwell_helpers as fa_sm100_utils
+from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_sm100 import DescaleTensors
+from sglang.kernels.ops.attention.flash_attn.cute.softmax import SoftmaxSm100, apply_learnable_sink, load_learnable_sink
+from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+    SchedulerState,
+    SchedulingMode,
+    TileSchedulerArguments,
+    TileSchedulerProtocol,
+    SingleTileScheduler,
+    SingleTileLPTScheduler,
+    SingleTileVarlenScheduler,
+    ParamsBase,
 )
-from sglang.kernels.ops.attention.flash_attn.cute.utils import smid
+from sglang.kernels.ops.attention.flash_attn.cute.fa_logging import fa_log, fa_printf
+from sglang.kernels.ops.attention.flash_attn.cute.utils import smid, get_batch_from_cu_tensor
+
+from sglang.kernels.ops.attention.flash_attn.cute.topk_gather_kv import CpasyncGatherKVManager
+
+
+from sglang.kernels.ops.attention.flash_attn.cute.named_barrier import NamedBarrierFwdSm100_MLA2CTA
 
 
 class FlashAttentionMLAForwardSm100:
+    # Extra ptxas flags (part of the compile key). The default level spills 560 B/thread of
+    # local memory on the sparse forward; -O2 removes it (32 B), median +15-17% on GB300
+    # (AI/SPARSE_MLA_1CTA.md, "ptxas levels").
+    ptxas_options = "-O2"
+
     def __init__(
         self,
         is_causal: bool = False,
@@ -50,25 +71,42 @@ class FlashAttentionMLAForwardSm100:
         nheads_kv: int = 1,
         hdim: int = 64,
         hdimv: int = 512,
-        is_varlen_q: bool = False,
+        has_seqused_q: bool = False,
+        has_cu_seqlens_q: bool = False,
         disable_bitmask: bool = False,
         use_clc_scheduler: bool = True,
         has_qk: bool = True,
+        rescale_threshold: float = 8.0,
     ):
         self.is_causal = is_causal
+        # Lazy online-softmax rescaling: the running row max (and hence the O/row_sum
+        # rescale) is only updated when the new block max exceeds it by more than this
+        # many log2 units. 0.0 = exact running max (P of the row's max element is then
+        # exactly 1.0 in bf16; with a stale max it is exp2(delta) and its bf16 rounding
+        # puts a coherent ~2^-9 relative error on the whole output row).
+        self.rescale_threshold = float(rescale_threshold)
         self.is_local = False
         self.pack_gqa = pack_gqa
+        assert 0 < qhead_per_kvhead <= 128
+        # qhead_per_kvhead is the real head count. Sparse MLA (MQA) pads it to the 128-row tile;
+        # dense MQA (config.mla_2cta_pads_dense_qheads) pads it to the next power of two, at
+        # least 64, since the heads-first Q/Qv/O TMA boxes cover one token's heads per 64-row
+        # CTA: see pack_gqa.qheads_first_tma_view.
+        self.qhead_per_kvhead_valid = qhead_per_kvhead
+        if is_topk_gather:
+            assert pack_gqa
+            qhead_per_kvhead = sparse_mla_qhead_tile(qhead_per_kvhead)
+        elif pack_gqa and mla_2cta_pads_dense_qheads(qhead_per_kvhead, nheads_kv):
+            qhead_per_kvhead = max(64, 1 << (qhead_per_kvhead - 1).bit_length())
         self.qhead_per_kvhead = qhead_per_kvhead
+        self.pad_qheads = qhead_per_kvhead != self.qhead_per_kvhead_valid
         self.nheads_kv = nheads_kv
-        self.is_varlen_q = is_varlen_q
-        self.use_tma_O = True
         self.use_cpasync_load_KV = use_cpasync_load_KV
         self.use_tma_KV = not use_cpasync_load_KV
         self.topk_length = topk_length
         self.is_topk_gather = is_topk_gather
         if is_topk_gather:
-            assert pack_gqa
-            assert qhead_per_kvhead == 128, "require MQA 128 for DSA path"
+            # One token x 128 packed (padded) Q heads per tile.
             assert use_cpasync_load_KV
         # user-provided option if topk indices guaranteed in bounds
         self.disable_bitmask = disable_bitmask
@@ -76,13 +114,22 @@ class FlashAttentionMLAForwardSm100:
 
         # ==== tile scheduler ====
         self.is_persistent = False
-        self.use_clc_scheduler = use_clc_scheduler and not is_varlen_q
+        self.use_clc_scheduler = use_clc_scheduler
         self.sched_stages = 1
         self.scheduling_mode = (
             SchedulingMode.CLC if self.use_clc_scheduler else SchedulingMode.STATIC
         )
 
-        if const_expr(is_varlen_q):
+        self.is_varlen_q = has_seqused_q or has_cu_seqlens_q
+        self.use_packed_varlen_sched = has_cu_seqlens_q and qhead_per_kvhead == 128 and pack_gqa
+        self.use_varlen_scheduler = self.is_varlen_q and not self.use_packed_varlen_sched
+        # Varlen Q (cu_seqlens_q or seqused_q) with heads padded to 64 rows puts several tokens in
+        # a cluster tile, which can run past its sequence, and the ragged TMA O store that keeps
+        # such tiles in bounds cannot skip padded rows: store O per row instead, guarded by
+        # seqlen_q and is_valid_qhead_row. Heads padded to 128 keep TMA O (one token per tile).
+        self.use_tma_O = not (self.pad_qheads and self.is_varlen_q and qhead_per_kvhead < 128)
+
+        if const_expr(self.use_varlen_scheduler):
             self.TileScheduler = SingleTileVarlenScheduler
         elif self.use_clc_scheduler:
             self.TileScheduler = SingleTileLPTScheduler
@@ -131,11 +178,11 @@ class FlashAttentionMLAForwardSm100:
 
         # ==== register usage ====
         if self.num_warps == 16:
-            self.num_regs_load = 80
-            self.num_regs_mma = 80
-            self.num_regs_softmax = 208
+            self.num_regs_load = 112
+            self.num_regs_mma = 112
+            self.num_regs_softmax = 192
             self.num_regs_epilogue = 128
-            self.num_regs_cpasync = 96 if self.use_cpasync_load_KV else 0
+            self.num_regs_cpasync = 80 if self.use_cpasync_load_KV else 0
             self.num_regs_other = 48
         else:
             self.num_regs_load = 168 - 40
@@ -174,9 +221,7 @@ class FlashAttentionMLAForwardSm100:
             or self.cluster_tile_m % qhead_per_kvhead == 0
             or qhead_per_kvhead % self.cluster_tile_m == 0
         )
-        self.num_hdimv_splits = (
-            2  # split hdimv in half for our Qv @ V^T and P @ V mmas.
-        )
+        self.num_hdimv_splits = 2  # split hdimv in half for our Qv @ V^T and P @ V mmas.
         assert hdimv % 32 == 0
         assert self.topk_length % self.tile_n == 0 or not self.is_topk_gather
         self.epi_tile = (self.cta_tile_m, self.hdimv // self.num_hdimv_splits)
@@ -198,12 +243,12 @@ class FlashAttentionMLAForwardSm100:
             self.hdimv // self.num_hdimv_splits,
             self.tile_n,
         )
-        self.major_mode_Q = tcgen05.OperandMajorMode.K
-        self.major_mode_Qvi = tcgen05.OperandMajorMode.K
-        self.major_mode_K = tcgen05.OperandMajorMode.K
-        self.major_mode_Vi = tcgen05.OperandMajorMode.K
-        self.major_mode_Vti = tcgen05.OperandMajorMode.MN
-        self.major_mode_P = tcgen05.OperandMajorMode.K
+        self.major_mode_Q = cute.nvgpu.OperandMajorMode.K
+        self.major_mode_Qvi = cute.nvgpu.OperandMajorMode.K
+        self.major_mode_K = cute.nvgpu.OperandMajorMode.K
+        self.major_mode_Vi = cute.nvgpu.OperandMajorMode.K
+        self.major_mode_Vti = cute.nvgpu.OperandMajorMode.MN
+        self.major_mode_P = cute.nvgpu.OperandMajorMode.K
         self.operand_source_Q = tcgen05.OperandSource.SMEM
         self.operand_source_Qvi = tcgen05.OperandSource.SMEM
         self.operand_source_P = tcgen05.OperandSource.SMEM
@@ -218,7 +263,7 @@ class FlashAttentionMLAForwardSm100:
         self.num_stages_P = 1
         self.num_stages_Oi = 1
         self.num_stages_sm_stats = 2
-        self.num_stages_bitmask = 4
+        self.num_stages_bitmask = 2
         assert self.num_stages_S == 2, "mainloops expect 2 stages for S"
 
         # ==== dtype info ====
@@ -236,9 +281,16 @@ class FlashAttentionMLAForwardSm100:
         self.tmem_offset_O1 = self.tmem_offset_O0 + self.tmem_cols_Oi
         self.tmem_offsets_O = [self.tmem_offset_O0, self.tmem_offset_O1]
         self.total_tmem = self.tmem_offset_O1 + self.tmem_cols_Oi
-        assert (
-            self.total_tmem <= self.tmem_alloc_cols
-        ), f"Total TMEM columns allocated {self.total_tmem} exceeds capacity {self.tmem_alloc_cols}"
+        assert self.total_tmem <= self.tmem_alloc_cols, (
+            f"Total TMEM columns allocated {self.total_tmem} exceeds capacity {self.tmem_alloc_cols}"
+        )
+
+    @cute.jit
+    def is_valid_qhead_row(self, packed_row) -> Boolean:
+        """Head guard for non-TMA accesses; see pack_gqa.qheads_first_tma_view."""
+        if const_expr(not self.pad_qheads):
+            return Boolean(True)
+        return packed_row % self.qhead_per_kvhead < self.qhead_per_kvhead_valid
 
     def _get_shared_storage_cls(self):
         self.buffer_align_bytes = 1024
@@ -254,7 +306,7 @@ class FlashAttentionMLAForwardSm100:
         def mbar_struct(num_stages):
             return cute.struct.MemRange[Int64, 2 * num_stages]
 
-        sQ_struct, sK_struct, sQv_struct, sV_struct, sP_struct = (
+        (sQ_struct, sK_struct, sQv_struct, sV_struct, sP_struct) = (
             smem_struct_align(dtype, layout, disabled)
             for dtype, layout, disabled in [
                 (self.dtype_Q, self.sQ_layout_staged, not self.has_qk),
@@ -266,9 +318,7 @@ class FlashAttentionMLAForwardSm100:
         )
         sStats_struct = cute.struct.MemRange[Float32, cute.cosize(self.sStats_layout)]
         sScale_struct = cute.struct.MemRange[Float32, cute.cosize(self.sScale_layout)]
-        sBitmask_struct = cute.struct.MemRange[
-            Uint32, cute.cosize(self.sBitmask_layout)
-        ]
+        sBitmask_struct = cute.struct.MemRange[Uint32, cute.cosize(self.sBitmask_layout)]
 
         (
             mbar_ptr_Q_struct,
@@ -296,7 +346,7 @@ class FlashAttentionMLAForwardSm100:
                 self.num_stages_bitmask,
             ]
         )
-        mbar_ptr_tmem_dealloc_struct = Int64
+        tmem_dealloc_mbar_struct = Int64
         tmem_holding_buf_struct = Int32
 
         self.sched_stages = 1
@@ -317,7 +367,7 @@ class FlashAttentionMLAForwardSm100:
             mbar_ptr_V_cpasync: mbar_ptr_V_struct
             mbar_ptr_sm_stats: mbar_sm_stats_struct
             mbar_ptr_bitmask: mbar_bitmask_struct
-            mbar_ptr_tmem_dealloc: mbar_ptr_tmem_dealloc_struct
+            tmem_dealloc_mbar: tmem_dealloc_mbar_struct
             tmem_holding_buf: tmem_holding_buf_struct
             clc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, clc_mbar_size]
             clc_response: cute.struct.MemRange[Int32, clc_response_size]
@@ -337,6 +387,7 @@ class FlashAttentionMLAForwardSm100:
 
         return SharedStorage
 
+    # GQA with 512-dimensional keys and a separate value tensor.
     @cute.jit
     def forward_gqa(
         self,
@@ -378,15 +429,23 @@ class FlashAttentionMLAForwardSm100:
         mSeqUsedK: Optional[cute.Tensor] = None,    # (b)
         mIndexTopk: Optional[cute.Tensor] = None,   # (b, s_q, topk)  or (total_q, topk) if there is cu_seqlens_q
         mPageTable: Optional[cute.Tensor] = None,
+        # Accepted for signature parity with FlashAttentionMLAForward1CtaSm100 (the
+        # interface passes it positionally on the shared qv path); fp8 is 1CTA-only.
+        descale_tensors: Optional[DescaleTensors] = None,
         window_size_left: Int32 | int | None = None,
         window_size_right: Int32 | int | None = None,
-        mValue: Optional[cute.Tensor] = None,
+        learnable_sink: Optional[cute.Tensor] = None,
+        mOlo: Optional[cute.Tensor] = None,          # same shape/dtype as mO: bf16 rounding residual of O
+        mValue: Optional[cute.Tensor] = None,  # Values separate from mV (GQA hd512)
+        # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
         # fmt: on
+        assert descale_tensors is None, "fp8 descales are not supported by 2CTA MLA"
+        self.separate_value = mValue is not None
         self.store_P = mP is not None
         self.store_row_max = mRowMax is not None
-        self.separate_value = mValue is not None
+        self.store_O_residual = mOlo is not None
 
         if const_expr(self.has_qk):
             assert mQ is not None and mK is not None, "has_qk requires mQ and mK"
@@ -403,17 +462,19 @@ class FlashAttentionMLAForwardSm100:
 
         if const_expr(self.store_P):
             assert mP.element_type == self.dtype_P
+        if const_expr(self.store_O_residual):
+            assert mOlo.element_type == self.dtype_O, "O residual must have O's dtype"
 
         # ==== Prepare Tensors ====
         new_stride = lambda mX: (
             *(cute.assume(s, divby=128 // mX.element_type.width) for s in mX.stride[:-1]),
             mX.stride[-1],
         )
-        mQ, mQv, mK, mV, mO, mP, mValue = [
+        mQ, mQv, mK, mV, mO, mP, mOlo, mValue = [
             cute.make_tensor(mX.iterator, cute.make_layout(mX.shape, stride=new_stride(mX)))
             if mX is not None
             else None
-            for mX in (mQ, mQv, mK, mV, mO, mP, mValue)
+            for mX in (mQ, mQv, mK, mV, mO, mP, mOlo, mValue)
         ]
 
         # (b, s, h, d)  -> (s, d, h, b)  or
@@ -421,11 +482,11 @@ class FlashAttentionMLAForwardSm100:
         # (num_pages, page_size, h_k, d) -> (page_size, d, h_k, num_pages)
         QO_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensQ is None) else [0, 2, 1]
         KV_layout_transpose = [1, 3, 2, 0] if const_expr(mCuSeqlensK is None) else [0, 2, 1]
-        mQ, mQv, mO, mP = [
+        mQ, mQv, mO, mP, mOlo = [
             cute.make_tensor(mX.iterator, cute.select(mX.layout, mode=QO_layout_transpose))
             if mX is not None
             else None
-            for mX in (mQ, mQv, mO, mP)
+            for mX in (mQ, mQv, mO, mP, mOlo)
         ]
         mK, mV, mValue = [
             cute.make_tensor(mX.iterator, cute.select(mX.layout, mode=KV_layout_transpose))
@@ -436,7 +497,8 @@ class FlashAttentionMLAForwardSm100:
         # (s_k, dv, h_k, b)  -> (dv, s_k, h_k, b) or
         # (total_k, dv, h_k) -> (dv, total_k, h_k)
         V_layout_transpose = [1, 0, 2, 3] if const_expr(mCuSeqlensK is None) else [1, 0, 2]
-        # MLA uses the same latent for scores and values; GQA supplies separate values.
+        # MLA uses the same latent for scores and values; GQA
+        # supplies separate values.
         value = mV if const_expr(mValue is None) else mValue
         mVt = cute.make_tensor(value.iterator, cute.select(value.layout, mode=V_layout_transpose))
         # (b, s_q, topk) -> (topk, s_q, b) or (total_q, topk) -> (topk, total_q)
@@ -465,22 +527,32 @@ class FlashAttentionMLAForwardSm100:
 
         topk_length_dynamic = mIndexTopk.shape[0] if mIndexTopk is not None else None
 
-        self.o_layout = cutlass.utils.LayoutEnum.from_tensor(mO)
-        self.p_layout = cutlass.utils.LayoutEnum.ROW_MAJOR
+        self.o_layout = LayoutEnum.from_tensor(mO)
+        self.p_layout = LayoutEnum.ROW_MAJOR
         if const_expr(self.store_P):
-            assert cutlass.utils.LayoutEnum.from_tensor(mP) == self.p_layout
+            assert LayoutEnum.from_tensor(mP) == self.p_layout
 
         mO_og = mO
         mP_og = mP
+        # TMA source contract: see pack_gqa.qheads_first_tma_view.
+        if const_expr(self.pad_qheads):
+            mQ_valid, mQv_valid, mO_valid, mP_valid = [
+                qheads_first_tma_view(mX, self.qhead_per_kvhead_valid, head_idx=2)
+                if mX is not None
+                else None
+                for mX in (mQ, mQv, mO, mP)
+            ]
         if const_expr(self.pack_gqa):
-            mQ, mQv, mO, mP, mRowMax = [
+            mQ, mQv, mO, mP, mRowMax, mOlo = [
                 pack_gqa_layout(mX, self.qhead_per_kvhead, self.nheads_kv, head_idx=2)
                 if mX is not None
                 else None
-                for mX in (mQ, mQv, mO, mP, mRowMax)
+                for mX in (mQ, mQv, mO, mP, mRowMax, mOlo)
             ]
             if const_expr(mLSE is not None):
                 mLSE = pack_gqa_layout(mLSE, self.qhead_per_kvhead, self.nheads_kv, head_idx=1)
+        if const_expr(not self.pad_qheads):
+            mQ_valid, mQv_valid, mO_valid, mP_valid = mQ, mQv, mO, mP
 
         # ==== Prepare MMAs ====
         # (local_var, dtype_a, major_a, major_b, mma_tiler, operand_source_a)
@@ -492,7 +564,7 @@ class FlashAttentionMLAForwardSm100:
         ]
         tiled_mma_QK, tiled_mma_QvV, tiled_mma_PVt = (
             sm100_utils.make_trivial_tiled_mma(
-                dtype_a, major_a, major_b, self.dtype_acc, self.cta_group, mma_tiler[:2], operand_source_a,
+                dtype_a, dtype_a, major_a, major_b, self.dtype_acc, self.cta_group, mma_tiler[:2], operand_source_a,
             )
             for _, dtype_a, major_a, major_b, mma_tiler, operand_source_a in _mma_specs
         )
@@ -541,16 +613,19 @@ class FlashAttentionMLAForwardSm100:
         )
         cta_shape = cta_layout_vmnk.shape
 
-        def make_tma(make_fn, mX, smem_layout, mma_tiler, tiled_mma):
-            return make_fn(tma_load_op, mX, smem_layout, mma_tiler, tiled_mma, cta_shape)
+        def make_tma(make_fn, mX, smem_layout, mma_tiler, tiled_mma, packed_qheads):
+            atom, tensor = make_fn(tma_load_op, mX, smem_layout, mma_tiler, tiled_mma, cta_shape)
+            if const_expr(packed_qheads and self.pad_qheads):
+                tensor = regroup_padded_qheads(tensor, self.qhead_per_kvhead, head_idx=2)
+            return atom, tensor
 
         A, B = cute.nvgpu.make_tiled_tma_atom_A, cute.nvgpu.make_tiled_tma_atom_B
 
         # (atom_name, tensor_name, make_fn, m, smem_layout, mma_tiler, tiled_mma, kv_only)
         # fmt: off
         _tma_specs = [
-            ("tma_atom_Q",  "tma_tensor_Q",  A, mQ,  self.sQ_layout,  self.mma_tiler_QK,  tiled_mma_QK,  False),
-            ("tma_atom_Qv", "tma_tensor_Qv", A, mQv, self.sQv_layout, self.mma_tiler_QvV, tiled_mma_QvV, False),
+            ("tma_atom_Q",  "tma_tensor_Q",  A, mQ_valid,  self.sQ_layout,  self.mma_tiler_QK,  tiled_mma_QK,  False),
+            ("tma_atom_Qv", "tma_tensor_Qv", A, mQv_valid, self.sQv_layout, self.mma_tiler_QvV, tiled_mma_QvV, False),
             ("tma_atom_K",  "tma_tensor_K",  B, mK,  self.sK_layout,  self.mma_tiler_QK,  tiled_mma_QK,  True),
             ("tma_atom_V",  "tma_tensor_V",  B, mV,  self.sV_layout,  self.mma_tiler_QvV, tiled_mma_QvV, True),
             ("tma_atom_Vt", "tma_tensor_Vt", B, mVt, self.sVt_layout, self.mma_tiler_PVt, tiled_mma_PVt, True),
@@ -558,7 +633,7 @@ class FlashAttentionMLAForwardSm100:
         _tmas = {}
         for atom_name, tensor_name, make_fn, m, smem_layout, mma_tiler, tiled_mma, kv_only in _tma_specs:
             _tmas[atom_name], _tmas[tensor_name] = (
-                make_tma(make_fn, m, smem_layout, mma_tiler, tiled_mma)
+                make_tma(make_fn, m, smem_layout, mma_tiler, tiled_mma, packed_qheads=not kv_only)
                 if const_expr((not kv_only or self.use_tma_KV) and m is not None)
                 else (None, None)
             )
@@ -577,11 +652,17 @@ class FlashAttentionMLAForwardSm100:
             and self.pack_gqa
             and self.cta_tile_m % self.qhead_per_kvhead == 0
         )
-        make_tiled_tma_atom_fn = (
-            partial(make_packgqa_tiled_tma_atom, qhead_per_kvhead=self.qhead_per_kvhead, head_idx=2)
-            if const_expr(self.ragged_tma_O)
-            else cpasync.make_tiled_tma_atom
-        )
+        assert not (self.ragged_tma_O and self.pad_qheads)
+
+        def make_tiled_tma_atom_fn(op, mX, smem_layout, tiler):
+            if const_expr(self.ragged_tma_O):
+                return make_packgqa_tiled_tma_atom(
+                    op, mX, smem_layout, tiler, qhead_per_kvhead=self.qhead_per_kvhead, head_idx=2
+                )
+            atom, tensor = cpasync.make_tiled_tma_atom(op, mX, smem_layout, tiler)
+            if const_expr(self.pad_qheads):
+                tensor = regroup_padded_qheads(tensor, self.qhead_per_kvhead, head_idx=2)
+            return atom, tensor
 
         # ==== Set up P smem -> gmem tma store ====
 
@@ -592,11 +673,9 @@ class FlashAttentionMLAForwardSm100:
 
         if const_expr(self.store_P):
             # TODO: add asserts
-            mP_tma = mP_og if const_expr(self.ragged_tma_O) else mP
+            mP_tma = mP_og if const_expr(self.ragged_tma_O) else mP_valid
             if const_expr(self.ragged_tma_O):
-                mP_tma = copy_utils.create_ragged_tensor_for_tma(
-                    mP_tma, ragged_dim=0, ptr_shift=True
-                )
+                mP_tma = fa_copy_utils.create_ragged_tensor_for_tma_store(mP_tma, ragged_dim=0)
             tma_atom_P, tma_tensor_P = make_tiled_tma_atom_fn(
                 tma_store_op, mP_tma, cute.select(sP_layout_out, mode=[0, 1]), self.tile_P
             )
@@ -616,11 +695,9 @@ class FlashAttentionMLAForwardSm100:
         )
 
         if const_expr(self.use_tma_O):
-            mO_tma = mO_og if const_expr(self.ragged_tma_O) else mO
+            mO_tma = mO_og if const_expr(self.ragged_tma_O) else mO_valid
             if const_expr(self.ragged_tma_O):
-                mO_tma = copy_utils.create_ragged_tensor_for_tma(
-                    mO_tma, ragged_dim=0, ptr_shift=True
-                )
+                mO_tma = fa_copy_utils.create_ragged_tensor_for_tma_store(mO_tma, ragged_dim=0)
 
             tma_atom_O, tma_tensor_O = make_tiled_tma_atom_fn(
                 tma_store_op, mO_tma, cute.select(sO_layout, mode=[0, 1]), self.epi_tile
@@ -652,13 +729,17 @@ class FlashAttentionMLAForwardSm100:
         # ==== Tile scheduler ====
 
         TileScheduler = self.TileScheduler
+        
+        batch_size_for_sched = (
+            cute.size(mQv.shape[3]) if const_expr(mCuSeqlensQ is None)
+            else cute.size(mCuSeqlensQ.shape[0] - 1) if self.use_varlen_scheduler
+            else 1
+        )
 
         tile_sched_args = TileSchedulerArguments(
-            num_block=cute.ceil_div(cute.size(mQv.shape[0]), self.cta_tile_m),
+            num_block=cute.ceil_div(cute.size(mQv.shape[0]), self.cluster_tile_m),
             num_head=cute.size(mQv.shape[2]),
-            num_batch=cute.size(mQv.shape[3])
-            if const_expr(mCuSeqlensQ is None)
-            else cute.size(mCuSeqlensQ.shape[0] - 1),
+            num_batch=batch_size_for_sched,
             num_splits=1,  # todo: split_kv
             seqlen_k=cute.size(mV.shape[0])
             if const_expr(mPageTable is None)
@@ -668,10 +749,7 @@ class FlashAttentionMLAForwardSm100:
             total_q=cute.size(mQv.shape[0])
             if const_expr(mCuSeqlensQ is not None)
             else cute.size(mQv.shape[0]) * cute.size(mQv.shape[3]),
-            tile_shape_mn=(
-                self.cta_tile_m,
-                self.tile_n,
-            ),
+            tile_shape_mn=(self.cta_tile_m, self.tile_n),
             mCuSeqlensQ=mCuSeqlensQ,
             mSeqUsedQ=mSeqUsedQ,
             qhead_per_kvhead_packgqa=self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1,
@@ -681,7 +759,7 @@ class FlashAttentionMLAForwardSm100:
             lpt=False,
             is_split_kv=False,
             cluster_shape_mn=self.cluster_shape_mn,
-            use_cluster_idx=False,
+            use_cluster_idx=True,
         )
         tile_sched_params = TileScheduler.to_underlying_arguments(
             tile_sched_args, scheduling_mode=self.scheduling_mode
@@ -724,6 +802,7 @@ class FlashAttentionMLAForwardSm100:
             tma_tensor_V if self.use_tma_KV else mV,
             tma_tensor_Vt if self.use_tma_KV else mVt,
             tma_tensor_O if self.use_tma_O else mO,
+            mOlo,
             tma_tensor_P,
             mLSE,
             mRowMax,
@@ -733,6 +812,7 @@ class FlashAttentionMLAForwardSm100:
             mSeqUsedK,
             mIndexTopk,
             mPageTable,
+            learnable_sink,
             tma_atom_Q,
             tma_atom_Qv,
             tma_atom_K,
@@ -781,6 +861,7 @@ class FlashAttentionMLAForwardSm100:
         mV: cute.Tensor,
         mVt: cute.Tensor,
         mO: cute.Tensor,
+        mOlo: Optional[cute.Tensor],
         mP: Optional[cute.Tensor],
         mLSE: Optional[cute.Tensor],
         mRowMax: Optional[cute.Tensor],
@@ -790,6 +871,7 @@ class FlashAttentionMLAForwardSm100:
         mSeqUsedK: Optional[cute.Tensor],
         mIndexTopk: Optional[cute.Tensor],
         mPageTable: Optional[cute.Tensor],
+        learnable_sink: Optional[cute.Tensor],
         tma_atom_Q: cute.CopyAtom,
         tma_atom_Qv: cute.CopyAtom,
         tma_atom_K: Optional[cute.CopyAtom],
@@ -822,14 +904,12 @@ class FlashAttentionMLAForwardSm100:
         cta_layout_vmnk = cute.tiled_divide(
             cute.make_layout(self.cluster_shape_mnk), (tiled_mma_QvV.thr_id.shape,)
         )
-
-        cta_m_block, head_idx, batch_idx = cute.arch.block_idx()
-        cluster_m_block = cta_m_block // self.cta_group_size
-        mma_tile_coord_v = cta_m_block % cute.size(tiled_mma_QvV.thr_id.shape)
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        mma_tile_coord_v = cta_rank_in_cluster % cute.size(tiled_mma_QvV.thr_id.shape)
         is_leader_cta = mma_tile_coord_v == 0
 
         # ==== Allocate SMEM ====
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # ==== TMEM stuff ====
@@ -837,12 +917,12 @@ class FlashAttentionMLAForwardSm100:
             barrier_id=int(NamedBarrierFwdSm100_MLA2CTA.TmemPtr),
             num_threads=self.num_mma_threads + self.num_softmax_threads + self.num_epilogue_threads,
         )
-        tmem = cutlass.utils.TmemAllocator(
-            storage.tmem_holding_buf,
+        tmem = TmemAllocator(
+            storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.mma_warp_id,
             is_two_cta=self.use_2cta_instrs,
-            two_cta_tmem_dealloc_mbar_ptr=storage.mbar_ptr_tmem_dealloc,
+            two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
 
         # ==== Prefetch TMA descriptors ====
@@ -923,7 +1003,7 @@ class FlashAttentionMLAForwardSm100:
 
         sO_empty_mbar_ptr = None
         if const_expr(self.use_tma_O and self.overlap_sO_sV):
-            sO_empty_mbar_ptr = storage.sO_empty_mbar_ptr
+            sO_empty_mbar_ptr = storage.sO_empty_mbar_ptr.ptr
             if warp_idx == 0:
                 cute.arch.mbarrier_init(sO_empty_mbar_ptr, 1)
 
@@ -1010,7 +1090,7 @@ class FlashAttentionMLAForwardSm100:
             clc_pipeline_consumer_group = pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, cute.arch.WARP_SIZE * num_clc_consumer_warps
             )
-            clc = ClcState.create(
+            sched_ctx = SchedulerState.create_clc(
                 hw_scheduler=ClcDynamicPersistentTileScheduler.create(
                     self.tile_scheduler_cls.clc_problem_shape(tile_sched_params),
                     cute.arch.block_idx(),
@@ -1032,7 +1112,7 @@ class FlashAttentionMLAForwardSm100:
                     pipeline.PipelineUserType.Producer, self.sched_stages
                 ),
             )
-            tile_scheduler = self.tile_scheduler_cls.create(tile_sched_params, clc=clc)
+            tile_scheduler = self.tile_scheduler_cls.create(tile_sched_params, ctx=sched_ctx)
         else:
             tile_scheduler = self.tile_scheduler_cls.create(tile_sched_params)
         assert isinstance(tile_scheduler, TileSchedulerProtocol), (
@@ -1043,19 +1123,22 @@ class FlashAttentionMLAForwardSm100:
 
         if const_expr(self.use_clc_scheduler):
             if warp_idx == self.clc_scheduler_warp_id:
-                cute.arch.setmaxregister_decrease(self.num_regs_other)
+                if const_expr(self.num_regs_other < self.num_regs_per_thread):
+                    cute.arch.setmaxregister_decrease(self.num_regs_other)
                 if is_leader_cta:
                     self.clc_scheduler_warp(tile_scheduler)
                 else:
                     self.empty_warp(tile_scheduler)
             for i in cutlass.range_constexpr(len(self.empty_warp_ids)):
                 if warp_idx == self.empty_warp_ids[i] and warp_idx != self.clc_scheduler_warp_id:
-                    cute.arch.setmaxregister_decrease(self.num_regs_other)
+                    if const_expr(self.num_regs_other < self.num_regs_per_thread):
+                        cute.arch.setmaxregister_decrease(self.num_regs_other)
                     self.empty_warp(tile_scheduler)
         else:
             for i in cutlass.range_constexpr(len(self.empty_warp_ids)):
                 if warp_idx == self.empty_warp_ids[i]:
-                    cute.arch.setmaxregister_decrease(self.num_regs_other)
+                    if const_expr(self.num_regs_other < self.num_regs_per_thread):
+                        cute.arch.setmaxregister_decrease(self.num_regs_other)
 
         if const_expr(self.use_cpasync_load_KV):
             if warp_idx == self.relay_warp_id:
@@ -1071,6 +1154,7 @@ class FlashAttentionMLAForwardSm100:
                     block_info,
                     SeqlenInfoCls,
                     tile_scheduler=tile_scheduler,
+                    mCuSeqlensQ=mCuSeqlensQ,
                 )
 
             if warp_idx in self.cpasync_load_warp_indices:
@@ -1096,6 +1180,7 @@ class FlashAttentionMLAForwardSm100:
                     SeqlenInfoCls,
                     tile_scheduler=tile_scheduler,
                     mPageTable=mPageTable,
+                    mCuSeqlensQ=mCuSeqlensQ,
                 )
 
         if warp_idx == self.load_warp_id:
@@ -1130,6 +1215,7 @@ class FlashAttentionMLAForwardSm100:
                 SeqlenInfoCls,
                 tile_scheduler=tile_scheduler,
                 mPageTable=mPageTable,
+                mCuSeqlensQ=mCuSeqlensQ,
             )
 
         if warp_idx == self.mma_warp_id:
@@ -1169,13 +1255,15 @@ class FlashAttentionMLAForwardSm100:
                 block_info,
                 SeqlenInfoCls,
                 tile_scheduler=tile_scheduler,
+                mCuSeqlensQ=mCuSeqlensQ,
             )
             tmem.relinquish_alloc_permit()
             tmem_alloc_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
 
         if warp_idx in self.softmax_warp_indices:
-            cute.arch.setmaxregister_increase(self.num_regs_softmax)
+            if const_expr(self.num_regs_softmax > self.num_regs_per_thread):
+                cute.arch.setmaxregister_increase(self.num_regs_softmax)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.dtype_acc)
             tStS = cute.make_tensor(tmem_ptr, tStS_fake.layout)
@@ -1204,6 +1292,8 @@ class FlashAttentionMLAForwardSm100:
                 tma_atom_P=tma_atom_P,
                 mP=mP,
                 sP_out=sP_out,
+                mCuSeqlensQ=mCuSeqlensQ,
+                learnable_sink=learnable_sink,
             )
             tmem_alloc_barrier.arrive()
 
@@ -1237,6 +1327,9 @@ class FlashAttentionMLAForwardSm100:
                 block_info,
                 SeqlenInfoCls,
                 tile_scheduler=tile_scheduler,
+                mCuSeqlensQ=mCuSeqlensQ,
+                learnable_sink=learnable_sink,
+                mOlo=mOlo,
             )
             tmem_alloc_barrier.arrive()
 
@@ -1249,7 +1342,7 @@ class FlashAttentionMLAForwardSm100:
         while work_tile.is_valid_tile:
             tile_scheduler.prefetch_next_work()
             work_tile = tile_scheduler.advance_to_next_work()
-            cta_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            # cluster_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
             if cute.arch.thread_idx()[0] == self.clc_scheduler_warp_id * cute.arch.WARP_SIZE:
                 fa_printf(
                     3,
@@ -1285,6 +1378,7 @@ class FlashAttentionMLAForwardSm100:
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         tile_scheduler: TileSchedulerProtocol,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
     ):
         # ==== Make pipeline states ====
         # pipeline_{K,V0,V1} producer
@@ -1302,8 +1396,11 @@ class FlashAttentionMLAForwardSm100:
 
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            cta_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
-            cluster_m_block = cta_m_block // self.cta_group_size
+            cluster_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            if const_expr(self.use_packed_varlen_sched):
+                batch_idx = get_batch_from_cu_tensor(cluster_m_block, mCuSeqlensQ)
+                if const_expr(not self.is_topk_gather):
+                    cluster_m_block -= mCuSeqlensQ[batch_idx]
 
             seqlen = SeqlenInfoCls(batch_idx)
             if const_expr(self.is_topk_gather):
@@ -1385,6 +1482,7 @@ class FlashAttentionMLAForwardSm100:
         SeqlenInfoCls: Callable,
         tile_scheduler: TileSchedulerProtocol,
         mPageTable: Optional[cute.Tensor] = None,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
     ):
         # ==== cpasync load warpgroup ====
         # Description: loads tiles of K, V, V0, V1 from gmem to smem using cpasync
@@ -1414,8 +1512,11 @@ class FlashAttentionMLAForwardSm100:
 
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            cta_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
-            cluster_m_block = cta_m_block // self.cta_group_size
+            cluster_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            if const_expr(self.use_packed_varlen_sched):
+                batch_idx = get_batch_from_cu_tensor(cluster_m_block, mCuSeqlensQ)
+                if const_expr(not self.is_topk_gather):
+                    cluster_m_block -= mCuSeqlensQ[batch_idx]
             head_idx_kv = (
                 head_idx // self.qhead_per_kvhead if const_expr(not self.pack_gqa) else head_idx
             )
@@ -1439,11 +1540,14 @@ class FlashAttentionMLAForwardSm100:
                 if const_expr(not seqlen.has_cu_seqlens_q):
                     mIndexTopk_cur = mIndexTopk[None, m_idx, batch_idx]
                 else:
-                    offset_q = seqlen.offset_q
+                    offset_q = seqlen.offset_q if const_expr(not self.use_packed_varlen_sched) else 0
                     mIndexTopk_cur = mIndexTopk[None, m_idx + offset_q]
 
                 if const_expr(self.is_causal):
-                    seqlen_k_limit = m_idx + 1 + seqlen.seqlen_k - seqlen.seqlen_q
+                    m_local_idx = (
+                        m_idx - seqlen.offset_q if const_expr(self.use_packed_varlen_sched) else m_idx
+                    )
+                    seqlen_k_limit = m_local_idx + 1 + seqlen.seqlen_k - seqlen.seqlen_q
                 else:
                     seqlen_k_limit = seqlen.seqlen_k
                 cpasync_gather_kv_manager = CpasyncGatherKVManager.create(
@@ -1567,7 +1671,7 @@ class FlashAttentionMLAForwardSm100:
                     )
             else:
                 # ==== Paged KV cp.async path (page_size != tile_n) ====
-                page_size_divmod = FastDivmodDivisor(cute.size(mV.shape[0]))
+                page_size_divmod = FastDivmodDivisorV2(cute.size(mV.shape[0]))
                 hdimv_split = self.hdimv // self.num_hdimv_splits
                 hdimv_split_per_cta = hdimv_split // self.cta_group_size
 
@@ -1858,6 +1962,7 @@ class FlashAttentionMLAForwardSm100:
         SeqlenInfoCls: Callable,
         tile_scheduler: TileSchedulerProtocol,
         mPageTable: Optional[cute.Tensor] = None,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
     ):
         # ==== Load warp ====
         # Description: loads tiles of Q, Qv, K, V, V0, V1 from gmem to smem using TMA
@@ -1878,8 +1983,10 @@ class FlashAttentionMLAForwardSm100:
 
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            cta_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
-            cluster_m_block = cta_m_block // self.cta_group_size
+            cluster_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            if const_expr(self.use_packed_varlen_sched):
+                batch_idx = get_batch_from_cu_tensor(cluster_m_block, mCuSeqlensQ)
+                cluster_m_block -= mCuSeqlensQ[batch_idx]
             head_idx_kv = (
                 head_idx // self.qhead_per_kvhead if const_expr(not self.pack_gqa) else head_idx
             )
@@ -2172,6 +2279,7 @@ class FlashAttentionMLAForwardSm100:
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         tile_scheduler: TileSchedulerProtocol,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
     ):
         # ==== mma warp ====
         # Description: Computes Q @ K^T, Qv @ V^T, and P @ V
@@ -2181,9 +2289,9 @@ class FlashAttentionMLAForwardSm100:
         pipelines_O = [pipeline_O0, pipeline_O1]
         tOtOs = [tOtO0, tOtO1]
 
-        use_ptx_gemm_QK = not self.is_topk_gather
-        use_ptx_gemm_QvV = not self.is_topk_gather
-        use_ptx_gemm_PVt = not self.is_topk_gather
+        use_ptx_gemm_QK = True
+        use_ptx_gemm_QvV = True
+        use_ptx_gemm_PVt = True
 
         # Operands for S = Q @ K^T
         if const_expr(self.has_qk):
@@ -2287,8 +2395,10 @@ class FlashAttentionMLAForwardSm100:
         work_tile = tile_scheduler.initial_work_tile_info()
         O_should_accumulate = False
         while work_tile.is_valid_tile:
-            cta_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
-            cluster_m_block = cta_m_block // self.cta_group_size
+            cluster_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            if const_expr(self.use_packed_varlen_sched):
+                batch_idx = get_batch_from_cu_tensor(cluster_m_block, mCuSeqlensQ)
+                cluster_m_block -= mCuSeqlensQ[batch_idx]
 
             seqlen = SeqlenInfoCls(batch_idx)
             if const_expr(self.is_topk_gather):
@@ -2493,6 +2603,8 @@ class FlashAttentionMLAForwardSm100:
         tma_atom_P: Optional[cute.CopyAtom] = None,
         mP: Optional[cute.Tensor] = None,
         sP_out: Optional[cute.Tensor] = None,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
+        learnable_sink: Optional[cute.Tensor] = None,
     ):
         # ==== softmax warpgroup ====
         # Description: computes softmax on S and writes the result to P
@@ -2503,6 +2615,7 @@ class FlashAttentionMLAForwardSm100:
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % (
             self.num_softmax_threads // 32
         )
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
 
         tSAcc = tStS[(None, None), 0, 0, 0]
         tSAcc_staged = [tStS[(None, None), 0, 0, stage] for stage in range(self.num_stages_S)]
@@ -2553,8 +2666,11 @@ class FlashAttentionMLAForwardSm100:
 
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            cta_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
-            cluster_m_block = cta_m_block // self.cta_group_size
+            cluster_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            if const_expr(self.use_packed_varlen_sched):
+                batch_idx = get_batch_from_cu_tensor(cluster_m_block, mCuSeqlensQ)
+                cluster_m_block -= mCuSeqlensQ[batch_idx]
+            cta_m_block = cluster_m_block * self.cta_group_size + cta_rank_in_cluster
             seqlen = SeqlenInfoCls(batch_idx)
             if const_expr(self.is_topk_gather):
                 n_block_min = 0
@@ -2614,9 +2730,7 @@ class FlashAttentionMLAForwardSm100:
 
             softmax = SoftmaxSm100.create(
                 softmax_scale_log2,
-                rescale_threshold=8.0
-                if const_expr(self.dtype_Q.width == 16 and not self.separate_value)
-                else 0.0,
+                rescale_threshold=self.rescale_threshold if const_expr(self.dtype_Q.width == 16 and not self.separate_value) else 0.0,
                 softmax_scale=softmax_scale,
             )
             softmax.reset()
@@ -2640,6 +2754,7 @@ class FlashAttentionMLAForwardSm100:
                 warp_idx,
                 store_P=store_P,
                 gRowMax=gRowMax,
+                packed_row0=cta_m_block * self.cta_tile_m,
             )
 
             ### first iteration ###
@@ -2736,7 +2851,7 @@ class FlashAttentionMLAForwardSm100:
 
             # write row max and sum to smem
             sRowSum[tidx % self.cta_tile_m, warp_idx // self.cta_group_size] = softmax.row_sum[0]
-            if const_expr(mLSE is not None):
+            if const_expr(mLSE is not None or learnable_sink is not None):
                 if tidx < self.cta_tile_m:
                     sRowMax[tidx, 0] = softmax.row_max[0]
             self.sm_stats_barrier_full.arrive()
@@ -2776,6 +2891,7 @@ class FlashAttentionMLAForwardSm100:
         is_first: Boolean = False,
         store_P: Optional[Callable] = None,
         gRowMax: Optional[cute.Tensor] = None,
+        packed_row0: Int32 = 0,
     ):
         leader_warp = warp_idx == 0
         tSrP = cute.make_rmem_tensor(tSrS_t2r.shape, self.dtype_P)
@@ -2815,7 +2931,7 @@ class FlashAttentionMLAForwardSm100:
         row_max, acc_scale = softmax.update_row_max_from_local(row_max, is_first)
 
         if const_expr(gRowMax is not None):
-            if tidx < self.cta_tile_m:
+            if tidx < self.cta_tile_m and self.is_valid_qhead_row(packed_row0 + tidx):
                 gRowMax[tidx, n_block] = row_max
 
         # note: acc_scales agree for paired threads
@@ -2881,6 +2997,9 @@ class FlashAttentionMLAForwardSm100:
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         tile_scheduler: TileSchedulerProtocol,
+        mCuSeqlensQ: Optional[cute.Tensor] = None,
+        learnable_sink: Optional[cute.Tensor] = None,
+        mOlo: Optional[cute.Tensor] = None,
     ):
         ### ==== correction/epilogue warpgroup ====
         # Correction: copy scale smem -> rmem, copy O tmem -> rmem, rescale O, store O rmem -> tmem
@@ -2944,8 +3063,11 @@ class FlashAttentionMLAForwardSm100:
 
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
-            cta_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
-            cluster_m_block = cta_m_block // self.cta_group_size
+            cluster_m_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            if const_expr(self.use_packed_varlen_sched):
+                batch_idx = get_batch_from_cu_tensor(cluster_m_block, mCuSeqlensQ)
+                cluster_m_block -= mCuSeqlensQ[batch_idx]
+            cta_m_block = cluster_m_block * self.cta_group_size + cta_rank_in_cluster
 
             seqlen = SeqlenInfoCls(batch_idx)
             if const_expr(self.is_topk_gather):
@@ -2997,6 +3119,19 @@ class FlashAttentionMLAForwardSm100:
                 (cta_m_block, None),
             )
             tOgO = thr_tiled_copy_O_r2g.partition_D(gO)
+            tOgOlo = None
+            if const_expr(mOlo is not None):
+                # O residual (fp32 O minus its bf16 rounding), same layout as O, always a
+                # plain gmem tensor (no TMA): written thread-wise like the non-TMA O path.
+                mOlo_cur = seqlen.offset_batch_Q(mOlo, batch_idx, dim=3, ragged=False)[
+                    None, None, head_idx
+                ]
+                gOlo = cute.local_tile(
+                    mOlo_cur,
+                    (self.cta_tile_m, self.hdimv // self.num_hdimv_splits),
+                    (cta_m_block, None),
+                )
+                tOgOlo = thr_tiled_copy_O_r2g.partition_D(gOlo)
             # ((32, 1), 1, 4)
             tOrOs_t2r = [
                 cute.make_rmem_tensor(tOicOi_t2r.shape, self.dtype_acc)
@@ -3025,8 +3160,30 @@ class FlashAttentionMLAForwardSm100:
             row_sum0 = sRowSum[tidx % self.cta_tile_m, 0]
             row_sum1 = sRowSum[tidx % self.cta_tile_m, 1]
             row_sum = row_sum0 + row_sum1
+
+            row_max_log2 = Float32(0.0)
+            output_correction = Float32(1.0)
+            if const_expr(mLSE is not None or learnable_sink is not None):
+                row_max_log2 = sRowMax[tidx % self.cta_tile_m, 0] * softmax_scale_log2
+            if const_expr(learnable_sink is not None):
+                sink_val = load_learnable_sink(
+                    learnable_sink,
+                    head_idx,
+                    cta_m_block * self.cta_tile_m + tidx % self.cta_tile_m,
+                    self.qhead_per_kvhead,
+                    self.pack_gqa,
+                    self.qhead_per_kvhead_valid if const_expr(self.pad_qheads) else None,
+                )
+                row_max_log2, row_sum, output_correction = apply_learnable_sink(
+                    row_max_log2, row_sum, sink_val
+                )
+
             acc_O_mn_row_is_zero_or_nan = row_sum == 0.0 or row_sum != row_sum
             scale = cute.arch.rcp_approx(row_sum if not acc_O_mn_row_is_zero_or_nan else 1.0)
+            scale = scale * output_correction
+            # seqlen_k == 0 with TMA KV: the fully masked dummy block still loaded a KV tile, and
+            # P = 0 times a NaN V row is NaN (scaling by 0 would keep it): write zeros instead.
+            zero_O = seqlen.seqlen_k == 0 if const_expr(self.use_tma_KV) else False
 
             self.sm_stats_barrier_empty.arrive()
 
@@ -3047,15 +3204,15 @@ class FlashAttentionMLAForwardSm100:
                     mLSE_cur = cute.domain_offset((lse_offset,), mLSE[None, head_idx])
                 gLSE = cute.local_tile(mLSE_cur, (self.cta_tile_m,), (cta_m_block,))
                 if tidx < self.cta_tile_m:
-                    row_max = sRowMax[tidx, 0]
                     LN2 = math.log(2.0)
                     lse = (
-                        (row_max * softmax_scale_log2 + cute.math.log2(row_sum, fastmath=True))
-                        * LN2
+                        (row_max_log2 + cute.math.log2(row_sum, fastmath=True)) * LN2
                         if not acc_O_mn_row_is_zero_or_nan
                         else -Float32.inf
                     )
-                    if tidx < seqlen_q - cta_m_block * self.cta_tile_m:
+                    if tidx < seqlen_q - cta_m_block * self.cta_tile_m and self.is_valid_qhead_row(
+                        cta_m_block * self.cta_tile_m + tidx
+                    ):
                         gLSE[tidx] = lse
 
             row_idx = cta_m_block * self.cta_tile_m + tOicOi[0][0]
@@ -3069,13 +3226,15 @@ class FlashAttentionMLAForwardSm100:
                     tOtOs_t2r[split],
                     tOrOs_t2r[split],
                 )
+                if zero_O:
+                    tOrOs_t2r[split].fill(0.0)
 
                 # scale and downcast Oi
                 tOrOs_r2g[split].store((tOrOs_r2g_f32[split].load() * scale).to(self.dtype_O))
 
                 if const_expr(not self.use_tma_O):
                     # copy Oi rmem -> gmem
-                    if row_idx < seqlen_q:
+                    if row_idx < seqlen_q and self.is_valid_qhead_row(row_idx):
                         cute.copy(
                             thr_tiled_copy_O_r2g,
                             tOrOs_r2g[split],
@@ -3103,6 +3262,40 @@ class FlashAttentionMLAForwardSm100:
                         if const_expr(split == 1 and self.overlap_sO_sV):
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive(sO_empty_mbar_ptr)
+
+                if const_expr(mOlo is not None):
+                    # O residual pass: O_lo = fp32(O) - bf16(O) (exact in fp32, rounded once
+                    # to bf16), stored straight to gmem. The backward preprocess reads
+                    # O + O_lo so dpsum = rowsum(dO * O) is formed from an (almost) fp32 O
+                    # instead of the bf16 output, whose rounding otherwise dominates the dS
+                    # error for peaked attention rows. The fp32 O is re-read from TMEM 32
+                    # columns at a time (as in correction_rescale) rather than kept in
+                    # registers: the epilogue warps run at 128 regs and holding the whole
+                    # fp32 tile across the downcast spills badly.
+                    tOrOres_f32 = cute.make_rmem_tensor_like(tOicOi_t2r[None, None, 0], self.dtype_acc)
+                    tOrOres_lo = cute.make_rmem_tensor_like(tOrOres_f32, self.dtype_O)
+                    # same registers viewed as (8, chunk/8) so each 8-element piece maps to one
+                    # 128-bit r2g copy atom of the thread's contiguous row segment; the r2g
+                    # partition's leading mode is (8, n_atoms_total), so slice its 2nd sub-mode
+                    n_atoms = cute.size(tOrOres_lo) // 8
+                    tOrOres_lo_v = cute.make_tensor(tOrOres_lo.iterator, cute.make_layout((8, n_atoms)))
+                    tOgOlo_cur = tOgOlo[None, None, None, split]
+                    # Non-TMA store: guard padded Q-head rows like the LSE store, or they wrap
+                    # into the next token's residual (see pack_gqa.qheads_first_tma_view).
+                    store_residual = row_idx < seqlen_q and self.is_valid_qhead_row(row_idx)
+                    for i in cutlass.range_constexpr(cute.size(tOtOs_t2r[split], mode=[2])):
+                        cute.copy(thr_tmem_load_O, tOtOs_t2r[split][None, None, i], tOrOres_f32)
+                        if zero_O:
+                            tOrOres_f32.fill(0.0)
+                        o_f32 = tOrOres_f32.load() * scale
+                        tOrOres_lo.store((o_f32 - o_f32.to(self.dtype_O).to(self.dtype_acc)).to(self.dtype_O))
+                        if store_residual:
+                            for j in cutlass.range_constexpr(n_atoms):
+                                cute.copy(
+                                    thr_tiled_copy_O_r2g,
+                                    tOrOres_lo_v[None, j],
+                                    tOgOlo_cur[(None, i * n_atoms + j), 0, 0],
+                                )
 
             consumer_state_O0, consumer_state_O1 = consumer_states_O
 

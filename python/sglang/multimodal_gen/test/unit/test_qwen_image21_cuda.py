@@ -54,6 +54,7 @@ from sglang.multimodal_gen.runtime.server_args import (
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
     ensure_distributed_env_defaults,
 )
+from sglang.srt.model_executor.prefill_only import prefill_only
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform.is_cuda()),
@@ -585,7 +586,7 @@ def test_cached_steps_copy_the_prefix_only_for_text(
 
 
 @pytest.mark.parametrize("kv_pack", ["cuda", "triton", "eager"])
-@torch.no_grad()
+@torch.inference_mode()
 def test_padded_prefix_replays_one_graph_across_prompt_lengths(
     bf16_model_hd128, monkeypatch, kv_pack
 ):
@@ -621,11 +622,23 @@ def test_padded_prefix_replays_one_graph_across_prompt_lengths(
             stage._bcg_run(runner, warmup, model)
         assert len(runner.entries) == 2
         replays.clear()
-        lengths = (2, 7, 8, 13, 16, 2)
+        # Reuse the same 16-row graph for text and image-conditioned prefixes.
+        lengths = (2, 7, 8, 13, None, 16, 2)
         for seed, text_tokens in enumerate(lengths, start=20):
-            kwargs = prompt_inputs_hd128(seed, text_tokens)
+            kwargs = (
+                inputs_hd128(seed, True)
+                if text_tokens is None
+                else prompt_inputs_hd128(seed, text_tokens)
+            )
             with set_forward_context(
-                None, None, Req(sampling_params=QwenImage21SamplingParams())
+                None,
+                None,
+                Req(
+                    sampling_params=QwenImage21SamplingParams(),
+                    extra={
+                        "qwen21_positive": {"prefix_caches": kwargs["prefix_caches"]}
+                    },
+                ),
             ):
                 model(**kwargs)
                 for timestep in (300.0, 100.0):
@@ -637,6 +650,12 @@ def test_padded_prefix_replays_one_graph_across_prompt_lengths(
                     )
                     actual = stage._bcg_run(runner, kwargs, model)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            first, second = replays[-2:]
+            assert first is second
+            assert first.static_kwargs["prefix_pad"].device.type == "cpu"
+            owner, version, _ = first.readonly[id(first.static_kwargs["prefix_kv"])]
+            assert owner() is padded["prefix_kv"]
+            assert version == padded["prefix_kv"]._version
             packed = weakref.ref(padded["prefix_kv"])
             del kwargs, padded
             assert packed() is None  # captured graphs must not retain request storage
@@ -709,6 +728,7 @@ def test_packed_qkv_weights_share_storage_and_survive_in_place_updates(
     assert torch.equal(packed[2 * rows :], attn.to_v.weight)
 
 
+@pytest.mark.usefixtures("srt_runtime")
 @torch.no_grad()
 def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     # A toy text-only forward: the second request of a length captures, later ones
@@ -719,7 +739,12 @@ def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     ).cuda()
 
     def run(inputs):
-        return encoder(inputs["input_ids"]) * inputs["attention_mask"][..., None]
+        ids = inputs["input_ids"]
+        positions = torch.arange(ids.shape[1], device=ids.device)
+        with prefill_only([ids.shape[1]], positions) as batch:
+            assert batch.seq_lens_cpu.device.type == "cpu"
+            assert batch.seq_lens.device == batch.extend_seq_lens.device == ids.device
+            return encoder(ids) * inputs["attention_mask"][..., None]
 
     def request(length, seed):
         generator = torch.Generator(device="cuda").manual_seed(seed)
@@ -739,3 +764,118 @@ def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     inputs = request(7, 10)
     assert torch.equal(graphs(encoder, inputs, run), run(inputs))
     assert not graphs.graphs
+
+
+@pytest.fixture
+def bf16_model_h4096(model):
+    # Production hidden_size=4096 exercises the fused gated residual + LayerNorm path.
+    config = QwenImage21DitConfig(
+        arch_config=QwenImage21ArchConfig(
+            in_channels=4,
+            out_channels=4,
+            num_layers=2,
+            num_attention_heads=32,
+            attention_head_dim=128,
+            context_in_dim=16,
+            mlp_ratio=1,
+            axes_dims_rope=(16, 56, 56),
+        )
+    )
+    torch.manual_seed(17)
+    result = QwenImage21Transformer2DModel(config, {}).cuda().bfloat16().eval()
+    for name, param in result.named_parameters():
+        torch.nn.init.normal_(param, std=0.02)
+        if name.endswith(("norm_q.weight", "norm_k.weight")):
+            torch.nn.init.normal_(param, mean=1.0, std=0.1)
+    result.post_load_weights()
+    return result
+
+
+@torch.no_grad()
+def test_hidden4096_gated_resnorm_matches_eager_hooks_and_bcg(
+    bf16_model_h4096, monkeypatch
+):
+    actual_model = bf16_model_h4096
+    single = inputs_hd128(21, False)
+    batched = batched_inputs([inputs_hd128(22, False), inputs_hd128(23, False)])
+    ref_single = deepcopy(single)
+    ref_batched = deepcopy(batched)
+
+    disabled = BitExactFusionGate("reference")
+    disabled.disable()
+    expected_single = []
+    with monkeypatch.context() as ref, set_forward_context(None, None):
+        ref.setattr(model_module, "_GATED_RESNORM_FUSION", disabled)
+        ref.setattr(model_module, "_GATED_RESNORM_OUTPUT_FUSION", disabled)
+        for timestep in (700, 300):
+            ref_single["timestep"].fill_(timestep)
+            expected_single.append(actual_model(**ref_single))
+        expected_batched = actual_model(**ref_batched)
+
+    resnorm_gate = BitExactFusionGate("test Qwen21 gated resnorm")
+    out_gate = BitExactFusionGate("test Qwen21 output gated resnorm")
+    monkeypatch.setattr(model_module, "_GATED_RESNORM_FUSION", resnorm_gate)
+    monkeypatch.setattr(model_module, "_GATED_RESNORM_OUTPUT_FUSION", out_gate)
+
+    with set_forward_context(None, None):
+        for timestep, expected in zip((700, 300), expected_single, strict=True):
+            single["timestep"].fill_(timestep)
+            torch.testing.assert_close(actual_model(**single), expected, atol=0, rtol=0)
+        torch.testing.assert_close(
+            actual_model(**batched), expected_batched, atol=0, rtol=0
+        )
+
+    assert resnorm_gate.verified and not resnorm_gate.disabled
+    assert out_gate.verified and not out_gate.disabled
+
+    # Attaching a forward_pre_hook must disable block-boundary deferral so hooks
+    # always receive a Tensor with .shape while preserving bit-exact output.
+    seen_shapes = []
+    handle = actual_model.transformer_blocks[1].register_forward_pre_hook(
+        lambda module, args: seen_shapes.append(args[0].shape)
+    )
+    try:
+        with set_forward_context(None, None):
+            hooked_out = actual_model(**single)
+    finally:
+        handle.remove()
+    assert seen_shapes == [torch.Size([1, 16, 4096])]
+    torch.testing.assert_close(hooked_out, expected_single[-1], atol=0, rtol=0)
+
+    # BCG capture and replay must remain bit-exact with fused gated resnorm active.
+    runner = DiffusionBreakableCudaGraphRunner(actual_model, torch.device("cuda"))
+    try:
+        with set_forward_context(None, None):
+            assert runner.capture(**single)
+            single["hidden_states"].add_(0.1)
+            expected_replay = actual_model(**single)
+            torch.testing.assert_close(
+                runner(**single), expected_replay, atol=0, rtol=0
+            )
+    finally:
+        runner.reset()
+
+
+@torch.no_grad()
+def test_hidden4096_gated_resnorm_mismatch_restores_eager(
+    bf16_model_h4096, monkeypatch
+):
+    kwargs = inputs_hd128(25, False)
+    ref_kwargs = deepcopy(kwargs)
+    disabled = BitExactFusionGate("reference")
+    disabled.disable()
+    with monkeypatch.context() as ref, set_forward_context(None, None):
+        ref.setattr(model_module, "_GATED_RESNORM_FUSION", disabled)
+        ref.setattr(model_module, "_GATED_RESNORM_OUTPUT_FUSION", disabled)
+        expected = bf16_model_h4096(**ref_kwargs)
+
+    bad_gate = BitExactFusionGate("test mismatched gated resnorm")
+    monkeypatch.setattr(model_module, "_GATED_RESNORM_FUSION", bad_gate)
+    monkeypatch.setattr(
+        model_module,
+        "qwen21_gated_resnorm_raw",
+        lambda r, u, g, s, eps: (torch.zeros_like(r), torch.zeros_like(r)),
+    )
+    with set_forward_context(None, None):
+        torch.testing.assert_close(bf16_model_h4096(**kwargs), expected, atol=0, rtol=0)
+    assert bad_gate.disabled and not bad_gate.verified

@@ -26,7 +26,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import AMDWMMALayout, rdna3
 
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_gfx115_supported
 
 GROUP = gl.constexpr(128)
 
@@ -517,7 +517,7 @@ GROUP_SIZE = 128
 def covered(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> bool:
     """Whether ``w4a16_small_m_gemm`` takes these operands (gfx115x, 2D bf16 ``x`` with at
     most 16 rows, contiguous, a shape its config table supports)."""
-    if not (use_gfx115_kernels() and x.dim() == 2 and 0 < x.shape[0] <= 16):
+    if not (is_gfx115_supported() and x.dim() == 2 and 0 < x.shape[0] <= 16):
         return False
     n, k8 = w.shape
     k = x.shape[1]

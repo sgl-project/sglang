@@ -34,17 +34,14 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.qwenimage import QwenImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_transformer_block
-from sglang.multimodal_gen.runtime.distributed import (
-    get_local_torch_device,
-    get_tp_world_size,
-)
+from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -85,14 +82,14 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
     is_nunchaku_available,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     apply_convrot_int8_gelu_input,
     apply_convrot_int8_shared_input,
     apply_convrot_int8_shared_input_out,
     convrot_int8_fuses_gelu_input,
     convrot_int8_shares_input,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4LinearMethod,
     apply_nvfp4_gemm_prequantized,
     shared_modelopt_fp8_scale,
@@ -101,7 +98,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     apply_flashinfer_rope_qk_inplace,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -114,7 +111,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.utils import use_intel_amx_backend
+from sglang.srt.utils import is_device_stream_capturing, use_intel_amx_backend
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
 _QWEN_NORM_OUT = BitExactFusionGate("Qwen-Image fused norm_out", per_signature=True)
@@ -158,7 +155,13 @@ def _qwen_norm_out(
         norm_out.norm.eps,
     )
     verified = sig in _QWEN_NORM_OUT_SIGS
-    if not verified and torch.cuda.is_current_stream_capturing():
+    if not verified and (
+        (
+            hidden_states.device.type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        )
+        or is_device_stream_capturing(hidden_states.device)
+    ):
         return (
             norm_out.norm(hidden_states) * (1 + scale)[:, None, :] + shift[:, None, :]
         )
@@ -319,6 +322,7 @@ def _qwen_modulation_cache_key(
         or torch.compiler.is_compiling()
         or is_in_breakable_cuda_graph()
         or (timestep.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        or is_device_stream_capturing(timestep.device)
     ):
         return None
 
@@ -946,6 +950,7 @@ class QwenImageCrossAttention(nn.Module):
         # self-attention: Q/K/V are concatenated before the kernel call.
         self.attn = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=self.num_heads,
             head_size=self.head_dim,
             dropout_rate=0,
             softmax_scale=None,
@@ -1195,7 +1200,7 @@ class QwenImageCrossAttention(nn.Module):
         # The segmented pre-all-to-all emits Ulysses layout; K/V-gather takes
         # the join_seqs path and exchanges inside the attention instead.
         if sp_text_sharded and self.attn.sp_attention_mode == "ulysses":
-            from sglang.multimodal_gen.runtime.layers.usp import (
+            from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
                 _ipc_input_a2a_qkv_segmented,
             )
 
@@ -1536,7 +1541,13 @@ class QwenImageTransformerBlock(nn.Module):
             not nunchaku_enabled
             and dim == 3072
             and capability is not None
-            and capability.major == 10
+            and (
+                capability.major == 10
+                or (
+                    current_platform.is_cuda()
+                    and (capability.major, capability.minor) == (12, 0)
+                )
+            )
         ):
             img_fc1 = self.img_mlp.net[0].proj
             txt_fc1 = self.txt_mlp.net[0].proj
@@ -1687,6 +1698,12 @@ class QwenImageTransformerBlock(nn.Module):
 
         shift, scale, gate = mod_params.chunk(3, dim=-1)
         fc1 = mlp.net[0].proj
+        if x_bias is None and (
+            type(fc1) not in (ColumnParallelLinear, ReplicatedLinear)
+            or not isinstance(fc1.quant_method, ModelOptFp4LinearMethod)
+            or fc1.quant_method.quant_config.dynamic_input_scale
+        ):
+            return None
         result = try_fused_scale_residual_norm_scale_shift_nvfp4(
             residual,
             x,
@@ -2338,10 +2355,6 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             prefix="proj_out",
         )
 
-        self.timestep_zero = torch.zeros(
-            (1,), dtype=torch.int, device=get_local_torch_device()
-        )
-
         self.layer_names = ["transformer_blocks"]
 
     def post_load_weights(self) -> None:
@@ -2450,7 +2463,7 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         timestep = (timestep / 1000).to(hidden_states.dtype)
 
         if self.zero_cond_t:
-            timestep = torch.cat([timestep, self.timestep_zero], dim=0)
+            timestep = torch.cat([timestep, torch.zeros_like(timestep)], dim=0)
             device = timestep.device
             modulate_index = self.build_modulate_index(to_hashable(img_shapes), device)
         else:

@@ -86,13 +86,13 @@ import msgspec
 import torch
 from torch import nn
 
+from sglang.kernels import spec
 from sglang.kernels.kernel_api_logging import debug_kernel_api
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_op
 from sglang.kernels.selector import _platform
 from sglang.kernels.spec import (
     CapabilityRequirement,
     KernelBackend,
-    KernelSpec,
     capabilities_satisfied,
 )
 
@@ -102,21 +102,10 @@ logger = logging.getLogger(__name__)
 # (not ``forward_npu``) so the torch_npu *backend* method never collides with
 # the NPU *platform* method.
 BACKEND_METHODS: Dict[KernelBackend, str] = {
-    KernelBackend.TORCH: "forward_native",
-    KernelBackend.TORCH_COMPILE: "forward_torch_compile",
-    KernelBackend.TRITON: "forward_triton",
-    KernelBackend.JIT: "forward_jit",
-    KernelBackend.AOT: "forward_aot",
-    KernelBackend.CUTE_DSL: "forward_cute_dsl",
-    KernelBackend.FLYDSL: "forward_flydsl",
-    KernelBackend.HELION: "forward_helion",
-    KernelBackend.KDA: "forward_kda",
-    KernelBackend.CAKE: "forward_cake",
-    KernelBackend.PLUGIN: "forward_plugin",
-    KernelBackend.FLASHINFER: "forward_flashinfer",
-    KernelBackend.DEEPGEMM: "forward_deepgemm",
-    KernelBackend.AITER: "forward_aiter",
-    KernelBackend.TORCH_NPU: "forward_torch_npu",
+    backend: "forward_native"
+    if backend is KernelBackend.TORCH
+    else f"forward_{backend.name.lower()}"
+    for backend in KernelBackend
 }
 
 _METHOD_BACKEND_LABELS: Dict[str, str] = {
@@ -125,7 +114,9 @@ _METHOD_BACKEND_LABELS: Dict[str, str] = {
 
 # best -> fallback. ``torch_compile`` is deliberately absent: auto-selection
 # must never trigger a surprise compilation in a serving process; force it
-# explicitly when wanted. Per-op priority overrides this (see BaseFusedOp).
+# explicitly when wanted. ``tlx`` is absent too: it needs facebookexperimental/triton
+# or the uTLX plugin, which capabilities cannot express; ``halops`` likewise
+# needs its optional wheel. Per-op priority overrides this (see BaseFusedOp).
 DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.KDA,
     KernelBackend.CAKE,
@@ -145,24 +136,6 @@ DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
 # Backends every op supports structurally: forward_native is abstract (so a
 # concrete subclass always has it) and forward_torch_compile derives from it.
 _ALWAYS_AVAILABLE = (KernelBackend.TORCH, KernelBackend.TORCH_COMPILE)
-
-# In-tree platform key -> platform forward candidates, best first. A candidate
-# counts only when the subclass actually overrides it; otherwise dispatch
-# falls through to forward_native. Only HIP keeps the implicit CUDA-path
-# fallback (ROCm kernels are hipified CUDA and sgl_kernel builds for both);
-# MUSA deliberately does not chain into forward_cuda — srt module-level
-# kernel imports are gated on is_cuda(), so a CUDA path reached implicitly on
-# a MUSA box can NameError instead of degrading. MUSA ops that want the CUDA
-# path opt in with an explicit forward_musa.
-_PLATFORM_METHODS: Dict[str, Tuple[str, ...]] = {
-    "cuda": ("forward_cuda",),
-    "hip": ("forward_hip", "forward_cuda"),
-    "musa": ("forward_musa",),
-    "npu": ("forward_npu",),
-    "xpu": ("forward_xpu",),
-    "mlu": ("forward_mlu",),
-    "cpu": ("forward_cpu",),
-}
 
 
 @functools.lru_cache(maxsize=1)
@@ -470,6 +443,9 @@ class BaseFusedOp(nn.Module, ABC):
     def forward_helion(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no helion backend")
 
+    def forward_tlx(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no TLX backend")
+
     def forward_kda(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no KDA backend")
 
@@ -487,6 +463,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_aiter(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no aiter backend")
+
+    def forward_halops(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no halops backend")
 
     def forward_torch_npu(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no torch_npu backend")
@@ -563,19 +542,15 @@ class BaseFusedOp(nn.Module, ABC):
         return None
 
     def _platform_method(self, platform_key: str) -> Optional[Callable]:
-        """The platform forward for ``platform_key``, or ``None``.
-
-        In-tree keys use :data:`_PLATFORM_METHODS` (with the HIP → CUDA
-        fallback chain); OOT keys look up ``forward_<key>`` directly.
-        """
+        """Resolve in-tree and out-of-tree platform overrides by name."""
         if not platform_key:
             return None
-        names = _PLATFORM_METHODS.get(platform_key, (f"forward_{platform_key}",))
-        for name in names:
-            method = self._defined_method(name)
-            if method is not None:
-                return method
-        return None
+        method = self._defined_method("forward_" + platform_key)
+        # Only HIP has hipified CUDA kernels. MUSA must opt in explicitly
+        # because CUDA-only imports may be missing on a MUSA installation.
+        if method is None and platform_key == "hip":
+            return self._defined_method("forward_cuda")
+        return method
 
     def _resolve_forward_method(self) -> Callable:
         """Resolve dispatch steps 3-6 (see module docstring) to one callable."""
@@ -603,6 +578,10 @@ class BaseFusedOp(nn.Module, ABC):
             if self._defined_method("backend_eligible") is not None:
                 # Per-call shape/dtype gates: keep selection dynamic.
                 self._dynamic_backend_candidates = candidates
+                fallback = self._platform_method(_platform_key())
+                self._dynamic_fallback_attr = (
+                    fallback.__name__ if fallback is not None else "forward_native"
+                )
                 return self._forward_backend_dynamic
             platform = _platform()
             for backend in candidates:
@@ -627,8 +606,7 @@ class BaseFusedOp(nn.Module, ABC):
                 if _trace_enabled:
                     _record_trace(self, backend.value, args, kwargs)
                 return result
-        method = self._platform_method(_platform_key())
-        method = method or self.forward_native
+        method = getattr(self, self._dynamic_fallback_attr)
         result = method(*args, **kwargs)
         if _trace_enabled:
             _record_trace(self, _dispatch_label(method), args, kwargs)
@@ -750,12 +728,27 @@ def register_fused_op(instance: BaseFusedOp, module: str, attr: str) -> BaseFuse
     ``_SILU_AND_MUL = register_fused_op(SiluAndMulOp(), __name__, "_SILU_AND_MUL")``.
     """
     for backend in instance.available_backends():
-        register_kernel(
-            KernelSpec(
-                op=instance.op,
-                backend=backend,
-                target=f"{module}:{attr}.{BACKEND_METHODS[backend]}",
-                capabilities=frozenset(instance.capabilities.get(backend, ())),
-            )
+        register_op(
+            instance.op,
+            backend,
+            frozenset(instance.capabilities.get(backend, ())),
+            target=f"{module}:{attr}.{BACKEND_METHODS[backend]}",
         )
     return instance
+
+
+def register_cuda_fused_op(op: str, target: str, *cuda_backends: KernelBackend) -> None:
+    """Register a native reference and CUDA variants without importing the op.
+
+    The target names a class or instance in module:attribute form. Unlike
+    register_fused_op, this also works for ops constructed per layer.
+    """
+    for backend in (KernelBackend.TORCH, *cuda_backends):
+        register_op(
+            op,
+            backend,
+            capabilities=frozenset()
+            if backend is KernelBackend.TORCH
+            else spec.CUDA_ONLY,
+            target=f"{target}.{BACKEND_METHODS[backend]}",
+        )

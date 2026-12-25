@@ -49,6 +49,7 @@ struct BlockRecord {
 struct WorkerRecord {
     address: String,
     spec: Option<WorkerCacheSpec>,
+    placement_only: bool,
     /// Reverse index used by CLEAR_ALL_AT_TIER.
     holdings: HashMap<i32, HashSet<i64>>,
     /// Number of non-legacy component placements. A spec-less worker can use
@@ -134,11 +135,22 @@ impl InMemoryKvIndexerBackend {
         let mut recompute_from_graph_roots = false;
         for action in req.actions {
             match ExternalKvActionType::try_from(action.r#type) {
-                Ok(ExternalKvActionType::ActionReport) => {
+                Ok(
+                    ExternalKvActionType::ActionReport
+                    | ExternalKvActionType::ActionReportPlacement,
+                ) => {
                     let has_masks = !action.component_masks.is_empty();
                     let has_sizes = !action.block_sizes.is_empty();
                     let hashes = action.hashes;
-                    apply_report_chain(&mut state, action.parent_block_hash, &hashes);
+                    if action.r#type == ExternalKvActionType::ActionReportPlacement as i32 {
+                        state
+                            .workers
+                            .entry(worker_id.clone())
+                            .or_default()
+                            .placement_only = true;
+                    } else {
+                        apply_report_chain(&mut state, action.parent_block_hash, &hashes);
+                    }
 
                     for (index, hash) in hashes.iter().copied().enumerate() {
                         let mask = if has_masks {
@@ -500,6 +512,9 @@ impl InMemoryKvIndexerBackend {
 }
 
 fn fast_path_kind(worker: &WorkerRecord) -> Option<FastPathKind> {
+    if worker.placement_only {
+        return None;
+    }
     match worker.spec.as_ref() {
         None if worker.component_placement_count == 0 => Some(FastPathKind::Legacy),
         Some(spec) if spec.version <= 1 && spec.components == COMPONENT_FULL => {
@@ -580,7 +595,8 @@ fn validate_actions(state: &State, actions: &[ExternalKvAction]) -> Result<(), S
                 action.parent_block_hash,
                 &action.hashes,
             )?,
-            Ok(ExternalKvActionType::ActionRevoke)
+            Ok(ExternalKvActionType::ActionReportPlacement)
+            | Ok(ExternalKvActionType::ActionRevoke)
             | Ok(ExternalKvActionType::ActionClearAllAtTier) => {}
             Ok(ExternalKvActionType::ActionUnknown) | Err(_) => {
                 return Err(Status::invalid_argument("unsupported action type"));

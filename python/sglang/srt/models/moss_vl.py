@@ -12,7 +12,6 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.activations import ACT2FN
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -51,6 +50,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2_5_vl import Qwen2_5_VisionRotaryEmbedding
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -530,10 +530,7 @@ class MossVLVisionModel(nn.Module):
         x = x.to(device=self.device, dtype=self.dtype)
         x = self.patch_embed(x)
 
-        if (
-            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
-            and grid_thw.shape[0] >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
-        ):
+        if grid_thw.shape[0] >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES:
             pos_embeds = self.fast_pos_embed_interpolate_vectorized(grid_thw)
         else:
             pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
@@ -1632,14 +1629,7 @@ class MossVLForConditionalGeneration(nn.Module):
     # ---- Weight Loading ----
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
+        stacked_params_mapping = LLAMA_STACKED_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
 

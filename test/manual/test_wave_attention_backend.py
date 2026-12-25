@@ -9,13 +9,13 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     is_in_ci,
     popen_launch_server,
-    run_bench_one_batch,
+    run_bench_model_batch,
 )
 
 
 class TestWaveAttnBackend(unittest.TestCase):
     def test_latency(self):
-        _, output_throughput, _ = run_bench_one_batch(
+        _, output_throughput, _ = run_bench_model_batch(
             DEFAULT_MODEL_NAME_FOR_TEST,
             [
                 "--attention-backend",

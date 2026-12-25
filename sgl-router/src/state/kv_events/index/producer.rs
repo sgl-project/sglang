@@ -256,13 +256,22 @@ impl KvEventIndex {
         // Read after the walk, so a rank whose first node lands mid-walk can be
         // reported empty. That errs only toward a consumer settling that rank
         // cold, which is safe, never toward it grafting state that is not here.
-        let empty_ranks: Vec<WireWorker> = self
+        // Collected under the live lock, then narrowed under the workers
+        // lock — never nested. A load-only (decode) rank is left out of both
+        // lists: this producer does not subscribe its KV stream, so "empty"
+        // would be a claim it cannot make.
+        let mut empty: Vec<KvWorkerId> = self
             .live_workers
             .lock()
             .iter()
             .filter(|w| !index_of.contains_key(w))
-            .map(WireWorker::from)
+            .cloned()
             .collect();
+        {
+            let workers = self.workers.lock();
+            empty.retain(|w| workers.get(&w.url).is_none_or(|e| e.subscribe_kv));
+        }
+        let empty_ranks: Vec<WireWorker> = empty.iter().map(WireWorker::from).collect();
         let has_nodes = !nodes.is_empty();
         let workers = worker_table.iter().map(WireWorker::from).collect();
         let mut snap = self.wire_snapshot(has_nodes, workers, cursors, nodes);

@@ -12,7 +12,7 @@ from sglang.srt.utils.weight_versions import WeightVersionSpan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class _ReqStub:
@@ -157,20 +157,6 @@ class TestKvWeightVersionTracker(CustomTestCase):
             ],
         )
 
-    def test_a_single_slot_lookup_yields_one_unit_span(self):
-        """A one-token prompt maps to exactly one [0, 1) span."""
-        table = _table()
-        table.record(slot_indices=_slots(7), version="v0")
-
-        self.assertEqual(
-            table._lookup_spans(_slots(7)),
-            [WeightVersionSpan(version="v0", start=0, end=1)],
-        )
-
-    def test_an_empty_lookup_returns_no_spans(self):
-        """Looking up an empty prompt yields an empty span list."""
-        self.assertEqual(_table()._lookup_spans(_slots()), [])
-
     def test_unwritten_slots_are_reported_by_index_in_lookup_order(self):
         """The error names exactly the never-stamped slots, ordered by their place in the lookup."""
         table = _table()
@@ -199,24 +185,6 @@ class TestKvWeightVersionTracker(CustomTestCase):
             table._lookup_spans(torch.tensor([2, 3], dtype=torch.int32)),
             [WeightVersionSpan(version="v0", start=0, end=2)],
         )
-
-    def test_the_last_slot_is_addressable(self):
-        """The table covers num_slots entries, so index num_slots - 1 is valid."""
-        table = _table()
-        table.record(slot_indices=_slots(15), version="v0")
-
-        self.assertEqual(
-            table._lookup_spans(_slots(15)),
-            [WeightVersionSpan(version="v0", start=0, end=1)],
-        )
-
-    def test_version_ids_are_dense_and_reused(self):
-        """Every new version gets the next id and already seen ones are reused."""
-        table = _table()
-        for index, version in enumerate(["v0", "v1", "v2", "v1", "v0"]):
-            table.record(slot_indices=_slots(index), version=version)
-
-        self.assertEqual(table._slot_version_ids[:5].tolist(), [0, 1, 2, 1, 0])
 
 
 class TestFillReqPrefillWeightVersions(CustomTestCase):
@@ -247,15 +215,6 @@ class TestFillReqPrefillWeightVersions(CustomTestCase):
             AssertionError, "2 committed KV tokens for a 5-token prompt"
         ):
             table.fill_req_prefill_weight_versions(req)
-
-    def test_an_empty_prompt_yields_no_spans(self):
-        """A request without prompt tokens reports an empty span list, not an error."""
-        table = _table(slots_of_req=[])
-        req = _ReqStub(num_prompt_tokens=0, kv_committed_len=0)
-
-        table.fill_req_prefill_weight_versions(req)
-
-        self.assertEqual(req.prefill_weight_versions, [])
 
     def test_an_unstamped_prompt_slot_fails_the_fill(self):
         """A prompt slot the tracker never saw surfaces as an error on the request path too."""

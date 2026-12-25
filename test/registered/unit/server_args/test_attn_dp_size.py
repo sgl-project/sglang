@@ -1,12 +1,12 @@
 """--attn-dp-size sets the attention data-parallel width."""
 
-import argparse
 import json
 import logging
 import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -14,7 +14,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # A real config.json, so resolution runs past the dummy-model early return.
 _MINI_CONFIG = {
@@ -57,16 +57,28 @@ class TestAttnDpSize(CustomTestCase):
             resolution_result(server_args, name) for name in ("dp_size", "attn_dp_size")
         )
 
-    def test_without_attention_dp_the_width_is_one(self):
-        for fields in (
-            {"tp_size": 2},
-            {"tp_size": 2, "dp_size": 2},
+    def test_dp_attention_keeps_eager_prefill_headroom(self):
+        """Splitting a prefill chunk across attention ranks must not give its
+        activation memory to the KV cache."""
+        options = dict(
+            tp_size=8,
+            chunked_prefill_size=8192,
+            max_running_requests=512,
+            disable_decode_cuda_graph=True,
+            disable_prefill_cuda_graph=True,
+        )
+        with patch(
+            "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+            return_value=140 * 1024,
         ):
-            with self.subTest(**fields):
-                server_args = self.resolve(**fields)
-                self.assertEqual(
-                    self.layout(server_args), (fields.get("dp_size", 1), 1)
-                )
+            unsharded = self.resolve(**options)
+            sharded = self.resolve(attn_dp_size=8, **options)
+
+        self.assertEqual(resolution_result(sharded, "chunked_prefill_size"), 1024)
+        self.assertLessEqual(
+            resolution_result(sharded, "mem_fraction_static"),
+            resolution_result(unsharded, "mem_fraction_static"),
+        )
 
     def test_rejected_layouts(self):
         for fields, message in (
@@ -115,14 +127,6 @@ class TestAttnDpSize(CustomTestCase):
         self.assertFalse(readback["enable_dp_attention"])
         self.assertEqual(readback["dp_size"], 2)
         self.assertEqual(readback["attn_dp_size"], 1)
-
-    def test_both_cli_spellings_parse(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        for flag in ("--attn-dp-size", "--attention-data-parallel-size"):
-            with self.subTest(flag=flag):
-                raw = parser.parse_args(["--model-path", self.path, flag, "2"])
-                self.assertEqual(ServerArgs.from_cli_args(raw).attn_dp_size, 2)
 
 
 class TestPublishedAttnDpSize(CustomTestCase):

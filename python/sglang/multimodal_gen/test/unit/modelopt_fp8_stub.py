@@ -3,7 +3,7 @@
 import torch
 import torch.nn as nn
 
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8LinearMethod,
 )
 

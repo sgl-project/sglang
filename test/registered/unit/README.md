@@ -4,32 +4,35 @@ CPU-only component tests that do **not** launch a server, load model weights,
 or require an accelerator. GPU operator correctness belongs under
 `test/registered/kernels/ops/<group>/`.
 
+Before adding any case, read
+[`.claude/rules/unit-test-admission.md`](../../../.claude/rules/unit-test-admission.md).
+**Default to no new unit test.** Do not add tests for line coverage; every new
+case must meet one of the four admission categories, pass the falsification
+check, and avoid all listed counterexamples. Prefer adding cases to an existing
+file in the same subsystem rather than creating a new file.
+
 ## Quick Start
 
-1. Find the source file under `python/sglang/srt/`.
-2. Create the corresponding test here, mirroring the source tree:
+1. Check whether an existing test file under `test/registered/unit/` already
+   covers the subsystem, and add a case there only if it meets
+   [`.claude/rules/unit-test-admission.md`](../../../.claude/rules/unit-test-admission.md).
+2. If a new file is genuinely required (different fixture, dependency, owner, or
+   CI contract), mirror `python/sglang/srt/`:
    ```
-   srt/mem_cache/radix_cache.py       →  unit/mem_cache/test_radix_cache.py
-   srt/sampling/sampling_params.py    →  unit/sampling/test_sampling_params.py
+   srt/mem_cache/radix_cache.py       ->  unit/mem_cache/test_radix_cache.py
+   srt/sampling/sampling_params.py    ->  unit/sampling/test_sampling_params.py
    ```
 3. Register for CI at the **top of the file** (after imports, before test classes):
    ```python
    from sglang.test.ci.ci_register import register_cpu_ci
    register_cpu_ci(est_time=5, suite="base-a-test-cpu")
    ```
+   Niche-hardware tests (`unit/npu/`, `unit/hardware_backend/{musa,mlu,mlx}/`)
+   must register on their own backend suite, not `base-a-test-cpu`.
 4. Run locally:
    ```bash
    pytest test/registered/unit/ -v            # all unit tests
    pytest test/registered/unit/mem_cache/ -v  # one module
-   ```
-5. Run with coverage:
-   ```bash
-   # summary
-   pytest test/registered/unit/ --cov --cov-config=.coveragerc -v
-
-   # PR incremental check (require ≥60% on changed lines)
-   pytest test/registered/unit/ --cov --cov-config=.coveragerc --cov-report=xml
-   diff-cover coverage.xml --compare-branch=origin/main --fail-under=60
    ```
 
 ## Examples
@@ -37,7 +40,7 @@ or require an accelerator. GPU operator correctness belongs under
 ### Basic unit test
 
 ```python
-"""Unit tests for <module> — no server, no model loading."""
+"""<Live black-box invariant or failure mode this file guards>."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -50,7 +53,7 @@ from sglang.test.test_utils import CustomTestCase
 
 
 class TestTargetClass(CustomTestCase):
-    def test_basic_behavior(self):
+    def test_concrete_invariant(self):
         obj = TargetClass(...)
         self.assertEqual(obj.method(), expected)
 
@@ -62,8 +65,8 @@ if __name__ == "__main__":
 ### Stubbing GPU-only imports for CPU tests
 
 Some modules (e.g. `scheduler.py`, `io_struct.py`) transitively import packages like
-`sgl_kernel` that require a GPU to initialize. To run pure-mock tests against these
-modules on CPU-only CI, stub the problematic package **before** importing it.
+`sgl_kernel` that require a GPU to initialize. To run CPU contract tests against
+these modules on CPU-only CI, stub the problematic package **before** importing it.
 
 `maybe_stub_sgl_kernel()` in `test_utils.py` does this for `sgl_kernel`: it's a no-op
 on GPU machines, and on CPU it installs a `sys.meta_path` finder that auto-creates empty
@@ -89,9 +92,14 @@ process. If you must stub, use `patch.dict("sys.modules", ...)` with proper clea
 
 ## Rules
 
-- **No** `popen_launch_server()` or `Engine(...)`.
-- **No** model weight loading.
+- **Default to no new unit test**; every case must satisfy
+  [`.claude/rules/unit-test-admission.md`](../../../.claude/rules/unit-test-admission.md)
+  (and pass `scripts/lint/check_test_anti_patterns.py`).
+- **No** `popen_launch_server()` or `Engine(...)`, and **no** model weight loading.
+- **No** `__new__` constructor bypasses, mock-only assertions (`assert_called*`,
+  `call_args*`, `call_count`, `called`, `mock_calls`, or echoing a mock's own
+  return value), or AST/source-string scans (`ast.parse`, `inspect.getsource`,
+  `.read_text()` on `.py` / `__file__`).
 - Use `CustomTestCase` (from `sglang.test.test_utils`, adds CI retry).
-- Mock external or slow dependency boundaries only when the assertion still
-  checks a result, state transition, protocol output, or error. A test that
-  proves only that its mock was called is not sufficient.
+- State the live black-box invariant in the module/test docstring -- never a
+  boilerplate `"""Unit tests for foo.py."""`.

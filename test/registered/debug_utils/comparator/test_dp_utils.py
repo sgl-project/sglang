@@ -50,6 +50,17 @@ def _make_item(value: object, meta: dict) -> ValueWithMeta:
 # ---------------------------------------------------------------------------
 
 
+def _dp_item(value, *, dp_rank: int) -> ValueWithMeta:
+    return _make_item(value=value, meta=_make_sglang_meta(dp_rank=dp_rank, dp_size=2))
+
+
+def _tp_dp_item(value, *, tp_rank: int, dp_rank: int) -> ValueWithMeta:
+    return _make_item(
+        value=value,
+        meta=_make_sglang_meta(tp_rank=tp_rank, tp_size=2, dp_rank=dp_rank, dp_size=2),
+    )
+
+
 class TestExtractDpInfo:
     def test_sglang_dp(self) -> None:
         meta: dict = _make_sglang_meta(dp_rank=1, dp_size=4)
@@ -125,14 +136,8 @@ class TestFilterToNonEmptyDpRank:
     def test_dp2_all_non_tensor_returns_unchanged(self) -> None:
         """DP=2 with non-tensor values: skip filtering, return unchanged."""
         items: list[ValueWithMeta] = [
-            _make_item(
-                value=["req_A"],
-                meta=_make_sglang_meta(dp_rank=0, dp_size=2),
-            ),
-            _make_item(
-                value=["req_A"],
-                meta=_make_sglang_meta(dp_rank=1, dp_size=2),
-            ),
+            _dp_item(["req_A"], dp_rank=0),
+            _dp_item(["req_A"], dp_rank=1),
         ]
 
         result: list[ValueWithMeta] = filter_to_non_empty_dp_rank(
@@ -144,14 +149,8 @@ class TestFilterToNonEmptyDpRank:
     def test_dp2_one_empty_one_nonempty_sglang(self) -> None:
         """DP=2, rank 0 has data, rank 1 has empty tensor."""
         items: list[ValueWithMeta] = [
-            _make_item(
-                value=torch.tensor([1.0, 2.0]),
-                meta=_make_sglang_meta(dp_rank=0, dp_size=2),
-            ),
-            _make_item(
-                value=torch.tensor([]),
-                meta=_make_sglang_meta(dp_rank=1, dp_size=2),
-            ),
+            _dp_item(torch.tensor([1.0, 2.0]), dp_rank=0),
+            _dp_item(torch.tensor([]), dp_rank=1),
         ]
 
         result: list[ValueWithMeta] = filter_to_non_empty_dp_rank(
@@ -184,14 +183,8 @@ class TestFilterToNonEmptyDpRank:
     def test_dp2_both_nonempty_raises(self) -> None:
         """DP=2, both ranks have data: assertion error."""
         items: list[ValueWithMeta] = [
-            _make_item(
-                value=torch.tensor([1.0]),
-                meta=_make_sglang_meta(dp_rank=0, dp_size=2),
-            ),
-            _make_item(
-                value=torch.tensor([2.0]),
-                meta=_make_sglang_meta(dp_rank=1, dp_size=2),
-            ),
+            _dp_item(torch.tensor([1.0]), dp_rank=0),
+            _dp_item(torch.tensor([2.0]), dp_rank=1),
         ]
 
         with pytest.raises(
@@ -202,22 +195,10 @@ class TestFilterToNonEmptyDpRank:
     def test_dp2_with_tp2_filters_correctly(self) -> None:
         """DP=2 x TP=2: 4 items total, 2 non-empty from dp_rank=0."""
         items: list[ValueWithMeta] = [
-            _make_item(
-                value=torch.tensor([1.0]),
-                meta=_make_sglang_meta(tp_rank=0, tp_size=2, dp_rank=0, dp_size=2),
-            ),
-            _make_item(
-                value=torch.tensor([2.0]),
-                meta=_make_sglang_meta(tp_rank=1, tp_size=2, dp_rank=0, dp_size=2),
-            ),
-            _make_item(
-                value=torch.tensor([]),
-                meta=_make_sglang_meta(tp_rank=0, tp_size=2, dp_rank=1, dp_size=2),
-            ),
-            _make_item(
-                value=torch.tensor([]),
-                meta=_make_sglang_meta(tp_rank=1, tp_size=2, dp_rank=1, dp_size=2),
-            ),
+            _tp_dp_item(torch.tensor([1.0]), tp_rank=0, dp_rank=0),
+            _tp_dp_item(torch.tensor([2.0]), tp_rank=1, dp_rank=0),
+            _tp_dp_item(torch.tensor([]), tp_rank=0, dp_rank=1),
+            _tp_dp_item(torch.tensor([]), tp_rank=1, dp_rank=1),
         ]
 
         result: list[ValueWithMeta] = filter_to_non_empty_dp_rank(
@@ -259,14 +240,8 @@ class TestFilterToNonEmptyDpRankWithAxis:
     def test_dp_axis_unchanged_behavior(self) -> None:
         """dp_axis=ParallelAxis.DP → same behavior as default (regression)."""
         items: list[ValueWithMeta] = [
-            _make_item(
-                value=torch.tensor([1.0, 2.0]),
-                meta=_make_sglang_meta(dp_rank=0, dp_size=2),
-            ),
-            _make_item(
-                value=torch.tensor([]),
-                meta=_make_sglang_meta(dp_rank=1, dp_size=2),
-            ),
+            _dp_item(torch.tensor([1.0, 2.0]), dp_rank=0),
+            _dp_item(torch.tensor([]), dp_rank=1),
         ]
 
         result: list[ValueWithMeta] = filter_to_non_empty_dp_rank(
@@ -279,14 +254,8 @@ class TestFilterToNonEmptyDpRankWithAxis:
     def test_moe_dp_axis_absent_noop(self) -> None:
         """MOE_DP axis fields not in metadata → noop, return items unchanged."""
         items: list[ValueWithMeta] = [
-            _make_item(
-                value=torch.tensor([1.0]),
-                meta=_make_sglang_meta(dp_rank=0, dp_size=2),
-            ),
-            _make_item(
-                value=torch.tensor([2.0]),
-                meta=_make_sglang_meta(dp_rank=1, dp_size=2),
-            ),
+            _dp_item(torch.tensor([1.0]), dp_rank=0),
+            _dp_item(torch.tensor([2.0]), dp_rank=1),
         ]
 
         result: list[ValueWithMeta] = filter_to_non_empty_dp_rank(

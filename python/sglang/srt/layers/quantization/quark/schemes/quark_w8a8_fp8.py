@@ -6,7 +6,6 @@ import torch
 from torch.nn import Parameter
 
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
-from sglang.srt.environ import envs
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
@@ -22,12 +21,13 @@ from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.aiter import use_aiter
 
 __all__ = ["QuarkW8A8Fp8"]
 
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
 

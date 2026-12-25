@@ -88,20 +88,32 @@ def undeclared_routes(app: Any) -> list[str]:
     )
 
 
+def _route_path(scope: dict) -> str:
+    """The path Starlette's router matches: `scope["path"]` without `root_path`.
+
+    Uvicorn puts `--fastapi-root-path` in front of every request path, so the
+    raw path of each request starts with it.
+    """
+    # Import lazily to keep this module unit-test friendly (FastAPI/Starlette are not
+    # required unless you actually use the middleware / route matching).
+    from starlette._utils import get_route_path
+
+    return get_route_path(scope)
+
+
 def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
     """Best-effort resolve the auth level of the route Starlette's router picks,
     a wrong method included, so it is refused at that route's level before 405."""
-    # Import lazily to keep this module unit-test friendly (FastAPI/Starlette are not
-    # required unless you actually use the middleware / route matching).
     from starlette.routing import Match
 
+    path = _route_path(scope)
     partial = None
     for prefix, route in _iter_leaf_routes(app.router.routes):
-        if not scope["path"].startswith(prefix):
+        if not path.startswith(prefix):
             continue
         try:
             match, _ = route.matches(
-                {**scope, "path": scope["path"][len(prefix) :]} if prefix else scope
+                {**scope, "path": path[len(prefix) :], "root_path": ""}
             )
         except Exception:
             continue
@@ -113,6 +125,17 @@ def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
     if partial is None:
         return AuthLevel.NORMAL
     return AUTH_LEVELS.get(partial, AuthLevel.NORMAL)
+
+
+# Probe and scrape routes, which never carry a key.
+PROBE_PATHS = frozenset(
+    {"/health", "/health_generate", "/liveness", "/ready", "/metrics"}
+)
+
+
+def is_probe_path(path: str) -> bool:
+    """Whether the route path `path` is a probe or the metrics scrape."""
+    return path in PROBE_PATHS or path.startswith("/metrics/")
 
 
 def decide_request_auth(
@@ -133,21 +156,19 @@ def decide_request_auth(
     - ADMIN_FORCE: requires admin_api_key; if admin_api_key is NOT configured,
       it must be rejected (403) even if api_key is provided.
 
+    `path` is the route path, without the server's root path.
+
     NOTE :
     - Health/liveness/readiness/metrics endpoints are always allowed (even when
       api_key/admin_api_key is set), to support k8s probes and Prometheus
       scraping without embedding secrets.
-    - We match them by prefix to cover common variants like /health_generate.
+    - They are matched exactly (the metrics app also serves `/metrics/...`): a
+      prefix match would open any route whose path starts the same way.
     """
     if method == "OPTIONS":
         return AuthDecision(allowed=True)
 
-    if (
-        path.startswith("/health")
-        or path.startswith("/liveness")
-        or path.startswith("/ready")
-        or path.startswith("/metrics")
-    ):
+    if is_probe_path(path):
         return AuthDecision(allowed=True)
 
     def _check_bearer_token(
@@ -199,8 +220,9 @@ def decide_request_auth(
 def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
     """Enforce the endpoint auth levels; `get_keys` returns `(api_key, admin_api_key)` per request."""
     # Import lazily so `decide_request_auth()` can be unit-tested without FastAPI installed.
-    from fastapi.responses import ORJSONResponse
     from starlette.datastructures import Headers
+
+    from sglang.srt.utils.json_response import ORJSONResponse
 
     class _ApiKeyASGIMiddleware:
         """ASGI-native middleware to preserve client disconnect events."""
@@ -217,7 +239,7 @@ def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
             api_key, admin_api_key = get_keys()
             decision = decide_request_auth(
                 method=scope.get("method", "GET"),
-                path=scope["path"],
+                path=_route_path(scope),
                 authorization_header=Headers(scope=scope).get("Authorization"),
                 api_key=api_key,
                 admin_api_key=admin_api_key,

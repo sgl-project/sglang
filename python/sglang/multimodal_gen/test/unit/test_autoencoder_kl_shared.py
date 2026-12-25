@@ -98,3 +98,66 @@ def test_kl_encode_decode_matches_diffusers(flux2, quant_conv, mode, dtype):
     model.set_attn_processor(object())
     with pytest.raises(ValueError, match="Cannot call"):
         model.set_default_attn_processor()
+
+
+def _ref_blend_loop(a: torch.Tensor, b: torch.Tensor, blend_extent: int, dim: int):
+    blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
+    for i in range(blend_extent):
+        tail_slice = a.select(dim, a.shape[dim] - blend_extent + i)
+        head_slice = b.select(dim, i)
+        if torch.version.hip is not None and b.dtype == torch.float16:
+            blended = (tail_slice.float() * (1 - i / blend_extent)).to(b.dtype) + (
+                head_slice.float() * (i / blend_extent)
+            ).to(b.dtype)
+        else:
+            blended = tail_slice * (1 - i / blend_extent) + head_slice * (
+                i / blend_extent
+            )
+        head_slice.copy_(blended)
+    return b
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "memory_format", [torch.contiguous_format, torch.channels_last]
+)
+@pytest.mark.parametrize("blend_extent", [0, 1, 7, 64, 128])
+def test_autoencoder_kl_mixin_blend_bitwise_exact(dtype, memory_format, blend_extent):
+    from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl import (
+        AutoencoderKLMixin,
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    a = torch.randn(1, 3, 40, 48, generator=gen).to(
+        device=device, dtype=dtype, memory_format=memory_format
+    )
+    b = torch.randn(1, 3, 40, 48, generator=gen).to(
+        device=device, dtype=dtype, memory_format=memory_format
+    )
+    mixin = AutoencoderKLMixin()
+    for method, dim in ((mixin.blend_v, 2), (mixin.blend_h, 3)):
+        expected = _ref_blend_loop(a, b.clone(), blend_extent, dim)
+        actual = method(a, b.clone(), blend_extent)
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("blend_extent", [0, 1, 5, 16])
+def test_hunyuan_image3_conv3d_blend_bitwise_exact(dtype, blend_extent):
+    from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_conv3d_hunyuan_image3 import (
+        AutoencoderKLConv3D,
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    a = torch.randn(1, 3, 6, 12, 14, generator=gen).to(device=device, dtype=dtype)
+    b = torch.randn(1, 3, 6, 12, 14, generator=gen).to(device=device, dtype=dtype)
+    for fn, dim in (
+        (AutoencoderKLConv3D.blend_t, -3),
+        (AutoencoderKLConv3D.blend_v, -2),
+        (AutoencoderKLConv3D.blend_h, -1),
+    ):
+        expected = _ref_blend_loop(a, b.clone(), blend_extent, dim)
+        actual = fn(None, a, b.clone(), blend_extent)
+        assert torch.equal(actual, expected)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import ctypes
+import errno
 import functools
 import logging
 import math
@@ -31,6 +32,22 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def _memfd_create(name: str) -> int:
+    # Some CPython builds omit both the binding and Linux's MFD_CLOEXEC constant.
+    flags = getattr(os, "MFD_CLOEXEC", 1)
+    native = getattr(os, "memfd_create", None)
+    if native is not None:
+        return native(name, flags)
+    libc = _libc()
+    if libc is None or not hasattr(libc, "memfd_create"):
+        raise OSError(errno.ENOSYS, "Paged experts require Linux memfd_create support")
+    fd = libc.memfd_create(name.encode(), flags)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     """Page-locked host memory of exactly the tensor's size (torch's pinned allocator rounds
     every allocation up to a power of two): shared memory of that size, registered with CUDA
@@ -42,7 +59,7 @@ def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     as their model, so that sync happens only at exit or in tests.
     """
     nbytes = math.prod(shape) * dtype.itemsize
-    fd = os.memfd_create("sglang-paged-experts", os.MFD_CLOEXEC)
+    fd = _memfd_create("sglang-paged-experts")
     try:
         os.ftruncate(fd, nbytes)
         storage = torch.UntypedStorage.from_file(
@@ -66,6 +83,27 @@ def _unregister(data_ptr: int) -> None:
     rc = int(torch.cuda.cudart().cudaHostUnregister(data_ptr))
     if rc != 0:
         logger.warning("Paged experts: cudaHostUnregister failed (error %d)", rc)
+
+
+def pinned_host(shape, dtype: torch.dtype) -> torch.Tensor:
+    """Page-locked host memory for the current accelerator: exact-size registered shared
+    memory (``_pin_until_freed``) on CUDA and ROCm; elsewhere the host allocator sglang's
+    host KV pools use for that device (``ALLOC_MEMORY_FUNCS``)."""
+    device = accelerator_type()
+    if device in ("cuda", "hip"):
+        return _pin_until_freed(shape, dtype)
+    from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
+
+    return ALLOC_MEMORY_FUNCS[device](
+        dims=tuple(shape), dtype=dtype, device="cpu", pin_memory=True, allocator=None
+    )
+
+
+def accelerator_type() -> str:
+    """The current accelerator's device type (cuda, also on ROCm; npu, xpu, ...)."""
+    accelerator = getattr(torch, "accelerator", None)
+    current = accelerator.current_accelerator() if accelerator is not None else None
+    return current.type if current is not None else "cuda"
 
 
 RowsLike = Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
@@ -96,7 +134,7 @@ class HostExpertStore:
     def _alloc(self, shape, dtype: torch.dtype) -> torch.Tensor:
         if math.prod(shape) == 0:
             return torch.empty(shape, dtype=dtype, device="cpu")
-        return _pin_until_freed(shape, dtype)
+        return pinned_host(shape, dtype)
 
     @contextlib.contextmanager
     def host_planned(self):
@@ -147,6 +185,19 @@ class HostExpertStore:
         ``device_planned``, steps are also decided on the GPU (``gather``)."""
         if device_planned:
             self.bind_device_gather(layer)
+
+    def decide_and_gather(
+        self, residency, topk, weights, run_ids, run_w, host_ids: bool = False
+    ):
+        """Plan one device wave and load it. Backends may fuse descriptor preparation."""
+        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
+
+        paged_experts_decide(
+            *residency.decide_args(topk, weights, run_ids, run_w),
+            host_ids=host_ids,
+        )
+        if not host_ids:
+            self.gather(src=residency.src, dst=residency.dst, count=residency.count)
 
     def gather(
         self,
@@ -298,7 +349,8 @@ _MADV_PAGEOUT = getattr(mmap, "MADV_PAGEOUT", 21 if _LINUX else None)
 
 @functools.lru_cache(maxsize=None)
 def _libc():
-    """The C library's ``madvise``, loaded on first use; None where there is none."""
+    """The C library, loaded on first use with prototypes for ``madvise`` and, where the
+    symbol exists, ``memfd_create``; None where there is none."""
     if not _LINUX:
         return None
     try:
@@ -306,6 +358,9 @@ def _libc():
         libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
     except (OSError, AttributeError):
         return None
+    if hasattr(libc, "memfd_create"):
+        libc.memfd_create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+        libc.memfd_create.restype = ctypes.c_int
     return libc
 
 

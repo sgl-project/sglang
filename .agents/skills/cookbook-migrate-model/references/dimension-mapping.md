@@ -234,11 +234,13 @@ Decisions log, in the order they came up:
    sample counts in `notes`) and no `sglang_version`.
 7. **Codegen + audit scripts** (adapt per model): a generator-port script that
    emits the cells literal, and an independent audit that `git show`s the
-   ORIGINAL generator, stubs `useState`/`useEffect`, calls its
-   `generateCommand(values)` per combo via indirect eval, and token-diffs
+   ORIGINAL wrapped-legacy config, imports it, calls its
+   `config.resolveCommand(sel)` per combo, and token-diffs
    against the new cells (expected deltas only). Read the legacy source via
    `git show main:<path>` — NOT `HEAD:` (the migration branch's HEAD has
-   already deleted the file, so the audit breaks after the deletion commit).
+   already rewritten the file in place, so `HEAD:` returns the new cells).
+   The pilot predates the wrapped configs: it read a React picker component
+   and had to stub `useState`/`useEffect`; that step is no longer needed.
    Re-run the audit after ANY later cells revision (renames included). Pilot
    result: 185/185 identical + 1 intentional override. Scripts are archived
    in PR #27848's description (collapsed details block).

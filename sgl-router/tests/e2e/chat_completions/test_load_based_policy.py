@@ -110,6 +110,7 @@ def test_load_based_routes_to_the_cooler_worker(
                 tokenizer_path=spec["model"],
                 worker_urls=worker_urls,
                 policy="load_based",
+                extra_args=["--chat-routing", "legacy"],
                 timeout=120.0,
             )
 

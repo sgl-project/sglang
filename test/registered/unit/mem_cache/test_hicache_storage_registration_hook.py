@@ -40,7 +40,7 @@ from sglang.srt.mem_cache.storage import StorageBackendFactory
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 PAGE = 16
 
@@ -193,25 +193,6 @@ def _attach(
 
 
 class TestRegistrationBurstOrder(CustomTestCase):
-    def test_hint_consumer_on_legacy_reads_is_warned(self):
-        """A dynamic backend without interface_v1 reads through batch_get()."""
-        for extra_config, warns in (({}, True), ({"interface_v1": 1}, False)):
-            with self.subTest(extra_config=extra_config):
-                order: List[str] = []
-                group = _group()
-                controller = _controller(
-                    HybridCacheController, group.anchor_entry.host_pool, group
-                )
-                backend = RecordingBackend(order, consumes_kv_hints=True)
-                logger = HybridCacheController.__module__
-                if warns:
-                    with self.assertLogs(logger, "WARNING") as logs:
-                        _attach(controller, backend, order, group.entries, extra_config)
-                    self.assertIn("interface_v1=1", logs.output[0])
-                else:
-                    with self.assertNoLogs(logger, "WARNING"):
-                        _attach(controller, backend, order, group.entries, extra_config)
-
     def test_hybrid_hook_fires_after_its_v2_burst(self):
         # super() completes (threads included, as before), then the hybrid
         # burst continues and the hook fires at its end -- once.

@@ -432,15 +432,25 @@ class FusedKVMaterializeHelper:
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
 
-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
-        assert self._proj_workspace is not None
-        assert self._k_workspace is not None
-        assert self._v_workspace is not None
+        # A captured graph keeps writing to the buffers it saw at capture, and a later,
+        # larger eager call reallocates the workspace, so capture uses the graph's pool.
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if capturing:
+            proj_out_2d = tmp_k = tmp_v = None
+        else:
+            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+            assert self._proj_workspace is not None
+            assert self._k_workspace is not None
+            assert self._v_workspace is not None
+            proj_out_2d = self._proj_workspace[:total_ctx]
+            tmp_k = self._k_workspace[:, :total_ctx]
+            tmp_v = self._v_workspace[:, :total_ctx]
 
-        proj_out_2d = self._proj_workspace[:total_ctx]
         if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
             proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
-        elif self._mm_out_supported:
+        elif self._mm_out_supported and proj_out_2d is not None:
             try:
                 torch.mm(ctx_hidden, self.flat_kv_weight.t(), out=proj_out_2d)
             except Exception:
@@ -450,8 +460,6 @@ class FusedKVMaterializeHelper:
             proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
 
         proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
-        tmp_k = self._k_workspace[:, :total_ctx]
-        tmp_v = self._v_workspace[:, :total_ctx]
         cache_k, cache_v = _fused_norm_rope_stacked(
             proj_out,
             self.k_norm_weights,

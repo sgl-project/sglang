@@ -39,7 +39,7 @@ def _convert_weights(weights: WeightIterator, dit_config: Any) -> WeightIterator
 
 
 def _quant_markers(safetensors_list: list[str]) -> dict[str, dict[str, Any]]:
-    from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+    from sglang.multimodal_gen.runtime.loader.quantization import (
         inspect_comfy_quant_markers,
     )
 

@@ -22,6 +22,32 @@ def reference(x, alignment=16):
     return (x / s[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn), s
 
 
+def _reference_mm(q, s, w, ws):
+    return torch._scaled_mm(
+        q, w.T, s[:, None], ws[None, :], out_dtype=torch.bfloat16, use_fast_accum=True
+    )
+
+
+def _assert_rowwise_exact(x):
+    q, s = fp8_rowwise(x, 16)
+    rq, rs = reference(x)
+    assert torch.equal(s, rs)
+    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+
+
+def _capture(run):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    return graph, captured
+
+
 @pytest.mark.parametrize(
     "shape",
     [
@@ -49,10 +75,7 @@ def test_rowwise_exact(shape, dtype):
         x[1] *= 1e-13
         x[2] *= 1e3
         x[3, ::2] = -0.0
-    q, s = fp8_rowwise(x, 16)
-    rq, rs = reference(x)
-    assert torch.equal(s, rs)
-    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+    _assert_rowwise_exact(x)
 
 
 def test_linear_and_graph():
@@ -66,21 +89,11 @@ def test_linear_and_graph():
     w, ws = reference(torch.randn((32, 256), device="cuda", dtype=torch.bfloat16))
     linear = Flux3Fp8RowwiseLinear(w, ws, tuple_output=False)
     q, s = reference(x.reshape(17, 256))
-    expected = torch._scaled_mm(
-        q, w.T, s[:, None], ws[None, :], out_dtype=torch.bfloat16, use_fast_accum=True
-    )[:17].reshape(1, 17, 32)
+    expected = _reference_mm(q, s, w, ws)[:17].reshape(1, 17, 32)
     actual = linear(x)
     assert torch.equal(actual, expected)
     # Warm up on a side stream before capture, then change input on replay.
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            linear(x)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = linear(x)
+    graph, captured = _capture(lambda: linear(x))
     x.normal_()
     graph.replay()
     assert torch.equal(captured, linear(x))
@@ -100,10 +113,7 @@ def test_fp32_rounding_boundaries():
     )
     if not can_use_fp8_rowwise(x):
         pytest.skip("SM89+ required")
-    q, s = fp8_rowwise(x, 16)
-    rq, rs = reference(x)
-    assert torch.equal(s, rs)
-    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+    _assert_rowwise_exact(x)
 
 
 class TestPackedSwiGLUFp8(CustomTestCase):
@@ -211,28 +221,13 @@ class TestPackedSwiGLUFp8(CustomTestCase):
                 ),
             )
 
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                chain()
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            q, scales, out = chain()
+        graph, (q, scales, out) = _capture(chain)
         packed.normal_()
         graph.replay()
         rq, rs = self.assert_matches_reference(packed)
         self.assertTrue(torch.equal(q.view(torch.uint8), rq.view(torch.uint8)))
         self.assertTrue(torch.equal(scales, rs))
-        expected = torch._scaled_mm(
-            rq,
-            w.T,
-            rs[:, None],
-            ws[None, :],
-            out_dtype=torch.bfloat16,
-            use_fast_accum=True,
-        )
+        expected = _reference_mm(rq, rs, w, ws)
         self.assertTrue(torch.equal(out, expected))
 
 

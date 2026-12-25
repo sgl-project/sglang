@@ -17,6 +17,7 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 try:
     import aiter  # noqa: F401
@@ -25,6 +26,17 @@ try:
     _HAS_AITER = True
 except Exception:  # noqa: BLE001
     _HAS_AITER = False
+
+
+def _gfx950() -> bool:
+    import torch
+
+    return (
+        _HAS_AITER
+        and bool(torch.version.hip)
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950")
+    )
 
 
 class TestApplyRows(CustomTestCase):
@@ -150,6 +162,116 @@ class TestInTreeTables(CustomTestCase):
                     self.assertEqual(
                         stats[tables.SUPERSEDED] + stats[tables.MISSING], 0, stats
                     )
+
+    def test_bpreshuffle_gemm_takes_a_column_major_x_scale(self):
+        """The gfx950 bpreshuffle GEMM takes a column-major x_scale at N=7168 K=768
+        for every M; at M=177..192 it raised "view size is not compatible"."""
+        import torch
+        from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+        from aiter.ops.shuffle import shuffle_weight
+
+        if (get_gfx(), get_cu_num()) != ("gfx950", 256):
+            self.skipTest("the row is tuned for gfx950 with 256 CUs")
+        table = tables.A8W8_BLOCKSCALE_BPRESHUFFLE
+        tables.install_intree_table(
+            table, table.csv_paths(), out_dir=os.path.join(self.tmp, "out")
+        )
+        n, k = 7168, 768
+        fp8 = aiter.dtypes.fp8
+        torch.manual_seed(0)
+        w = (torch.randn(n, k, device="cuda") * 0.05).to(fp8)
+        w_scale = torch.rand(n // 128, k // 128, device="cuda") + 0.5
+        w_ref = w.float() * w_scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        w_shuffled = shuffle_weight(w, (16, 16))
+        for m in (176, 177, 184, 192, 193):
+            with self.subTest(m=m):
+                x = torch.randn(m, k, device="cuda").to(fp8)
+                x_scale = (torch.rand(k // 128, m, device="cuda") + 0.5).t()
+                out = aiter.gemm_a8w8_blockscale_bpreshuffle(
+                    x, w_shuffled, x_scale, w_scale, dtype=torch.bfloat16
+                )
+                ref = (x.float() * x_scale.repeat_interleave(128, 1)) @ w_ref.t()
+                rel = (out.float() - ref).norm() / ref.norm()
+                self.assertLess(rel.item(), 0.02)
+
+    @unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
+    def test_deepseek_v4_tp8_rows_run_their_own_kernels(self):
+        """aiter drops a row it cannot run (an Opus stage it rejects, a FlyDSL name outside
+        its catalog) for its heuristic, without an error: every applied DeepSeek-V4 row
+        must resolve to its own kernels."""
+        import aiter.fused_moe as fm
+        import aiter.tuned_gemm as tg
+
+        for table, csv_name, check in (
+            (tables.FMOE, "deepseek_v4_tp8.csv", self._check_fmoe_row),
+            (tables.GEMM_BF16, "deepseek_v4.csv", self._check_router_gemm_row),
+        ):
+            csv_path = os.path.join(tables.CONFIG_DIR, table.name, csv_name)
+            tables.install_intree_table(
+                table, table.csv_paths(), out_dir=os.path.join(self.tmp, "out")
+            )
+            resolved = pd.read_csv(getattr(AITER_CONFIGS, table.attr))
+            resolved_kernels = {
+                key: tables.norm_kernel(row, table.kernel_cols)
+                for key, (_, row) in zip(
+                    tables.row_keys(resolved, table.key_cols), resolved.iterrows()
+                )
+            }
+            rows = tables.read_intree_rows(table, [csv_path])
+            self.assertGreater(len(rows), 0, csv_name)
+            for key, (_, row) in zip(
+                tables.row_keys(rows, table.key_cols), rows.iterrows()
+            ):
+                # every in-tree key reaches the merged table, run by our kernel or aiter's
+                # newer one: a key-format mismatch would otherwise skip every row silently
+                self.assertIn(key, resolved_kernels, (table.name, key))
+                # rows aiter superseded (possibly all of them) are aiter's business
+                if resolved_kernels.get(key) == tables.norm_kernel(
+                    row, table.kernel_cols
+                ):
+                    with self.subTest(table=table.name, row=key):
+                        check(fm, tg, row)
+        fm.cfg_2stages = None
+        tg.get_GEMM_A16W16_config_.cache_clear()
+
+    def _check_fmoe_row(self, fm, tg, row):
+        import torch
+        from aiter import ActivationType, QuantType, dtypes
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        fm.cfg_2stages = None
+        md = fm.get_2stage_cfgs(
+            *(
+                int(row[c])
+                for c in ("token", "model_dim", "inter_dim", "expert", "topk")
+            ),
+            torch.bfloat16,
+            dtypes.fp8,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Silu,
+            False,
+            0,
+            0,
+            True,
+            GateMode.INTERLEAVE,  # DeepSeek-V4's gate/up layout
+            opus_weights_shuffled=True,
+            input_dtype=torch.bfloat16,
+        )
+        self.assertEqual(md.stage1.keywords["kernelName"], row["kernelName1"])
+        self.assertEqual(md.stage2.keywords["kernelName"], row["kernelName2"])
+        self.assertEqual(md.block_m, int(row["block_m"]))
+
+    def _check_router_gemm_row(self, fm, tg, row):
+        tg.get_GEMM_A16W16_config_.cache_clear()
+        cfg = tg.get_GEMM_A16W16_tuned_config(
+            int(row["M"]), 384, 7168, False, "torch.bfloat16", "torch.bfloat16"
+        )
+        self.assertEqual(cfg["libtype"], row["libtype"])
+        self.assertEqual(int(cfg["solidx"]), int(row["solidx"]))
+        if row["libtype"] == "flydsl":
+            self.assertEqual(cfg["kernelName"], row["kernelName"])
 
 
 class TestTritonJson(CustomTestCase):

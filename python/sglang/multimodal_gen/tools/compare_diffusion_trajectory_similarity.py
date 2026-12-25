@@ -314,8 +314,8 @@ def _normalize_single_result(result: Any):
 
 
 def _clear_diffusion_fp4_backend_caches() -> None:
-    from sglang.multimodal_gen.runtime.layers.quantization import (
-        modelopt_quant as diffusion_modelopt_quant,
+    from sglang.multimodal_gen.runtime.layers.quantization.modelopt import (
+        config as diffusion_modelopt_quant,
     )
     from sglang.multimodal_gen.runtime.platforms import current_platform
 

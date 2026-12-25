@@ -32,7 +32,6 @@ For SWA-only layers callers pass ``topk=0``, ``compressed_base = 0`` (the
 compressed branch becomes a no-op) and any ``compress_ratio >= 1``.
 """
 
-import os
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
@@ -44,7 +43,6 @@ from sglang.srt.utils.device import async_h2d
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
 # output: 448 fp8 nope (dequanted) + 64 bf16 rope = 512.
 WORKSPACE_DIM = DIM_NOPE + DIM_ROPE
-DSV4_Q8KV8_PREFILL_ENV = "SGLANG_DSV4_Q8KV8_PREFILL"
 
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
     SPARSE_PREFILL_TOPK_ALIGNMENT,
@@ -55,24 +53,6 @@ from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
 
 
 def use_dsv4_q8kv8_sparse_prefill(dsv4_prefill_backend: str = "auto") -> bool:
-    """Return whether DeepSeek-V4 sparse prefill should use Q8KV8.
-
-    ``dsv4_prefill_backend`` is the production configuration. The environment
-    variable remains as a debug override while the runtime path is being
-    hardened: truthy values force Q8 on, falsy values force it off.
-    """
-    # An explicit native-H16 choice takes precedence over the legacy Q8 override.
-    if dsv4_prefill_backend == "cutedsl_h16":
-        return False
-
-    env_value = os.getenv(DSV4_Q8KV8_PREFILL_ENV)
-    if env_value is not None:
-        return env_value.lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
     return dsv4_prefill_backend == "flashmla_sparse_q8"
 
 

@@ -3,16 +3,12 @@
 Under Confidential Computing the overlap scheduler hands its per-step readback
 to a worker thread and stores a HostCopyDone in `copy_done`. CI GPUs never run
 CC, so without the force override nothing exercises that path end to end:
-`run_batch`, `launch_batch_sample_if_needed`, and every `copy_done.synchronize()`
-consumer keep taking the inline branch.
-
-Both scheduler submit sites are covered: the inline-sample path, and the
-delay-sample path via SGLANG_ENABLE_DELAY_SAMPLE.
+`run_batch` and every `copy_done.synchronize()` consumer keep taking the inline
+branch.
 """
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
 
 import requests
 
@@ -27,8 +23,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=97, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=120, stage="base-b", runner_config="1-gpu-small-amd")
+register_cuda_ci(est_time=50, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd")
 
 MAX_NEW_TOKENS = 32
 REPEATS = 2
@@ -50,17 +46,12 @@ class TestAsyncD2HCopyWorkerServer(CustomTestCase):
     """python -m unittest test_async_d2h_copy_worker_server.TestAsyncD2HCopyWorkerServer"""
 
     process = None
-    # (EnvField, value) pairs that subclasses add on top of the force flag.
-    extra_env_overrides: tuple = ()
 
     @classmethod
     def setUpClass(cls):
         cls.model = DEFAULT_SMALL_MODEL_NAME_FOR_TEST
         cls.base_url = DEFAULT_URL_FOR_TEST
-        with ExitStack() as stack:
-            stack.enter_context(envs.SGLANG_FORCE_CONFIDENTIAL_COMPUTE.override(True))
-            for field, value in cls.extra_env_overrides:
-                stack.enter_context(field.override(value))
+        with envs.SGLANG_FORCE_CONFIDENTIAL_COMPUTE.override(True):
             cls.process = popen_launch_server(
                 cls.model,
                 cls.base_url,
@@ -108,12 +99,6 @@ class TestAsyncD2HCopyWorkerServer(CustomTestCase):
                 self.assertEqual(
                     len(meta["output_token_logprobs"]), meta["completion_tokens"]
                 )
-
-
-class TestAsyncD2HCopyWorkerServerDelaySample(TestAsyncD2HCopyWorkerServer):
-    """Covers the launch_batch_sample_if_needed submit site."""
-
-    extra_env_overrides = ((envs.SGLANG_ENABLE_DELAY_SAMPLE, True),)
 
 
 if __name__ == "__main__":

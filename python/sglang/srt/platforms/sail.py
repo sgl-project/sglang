@@ -19,7 +19,13 @@ _ZW_TAG = "ZW"
 @lru_cache(maxsize=1)
 def is_sail_available() -> bool:
     """Return True when the local device is a T-HEAD SAIL (device name holds "ZW")."""
-    return bool(torch.cuda.is_available() and _ZW_TAG in torch.cuda.get_device_name())
+    # A HIP build can answer availability without a context. Asking for its
+    # device name here would initialize GPU 0 in every importing process.
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and _ZW_TAG in torch.cuda.get_device_name()
+    )
 
 
 class SailDeviceMixin(CudaDeviceMixin):
@@ -39,4 +45,17 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
         graph_capture=True,
         piecewise_graph=True,
         supports_pynccl=True,
+        supports_flashinfer=True,
     )
+
+    def get_default_kda_prefill_backend(self):
+        from sglang.srt.environ import envs
+
+        return "flashkda" if envs.SGLANG_SAIL_PLA.get() else None
+
+    def supports_linear_attn_extra_buffer(self, backend, hf_config):
+        from sglang.srt.configs.model_config import uses_kda_attention
+
+        return super().supports_linear_attn_extra_buffer(backend, hf_config) or (
+            backend == "flashkda" and uses_kda_attention(hf_config)
+        )

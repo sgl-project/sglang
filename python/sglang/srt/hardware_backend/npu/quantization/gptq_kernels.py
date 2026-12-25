@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from sgl_kernel_npu.operators import matmul as npu_matmul_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
-
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,7 @@ class GPTQLinearAscendKernel:
         else:
             out_shape = x.shape[:-1] + (qweight.shape[-1],)
 
-        out = torch.ops.npu.npu_weight_quant_batchmatmul(
+        out = npu_matmul_ops.weight_quant_batchmatmul(
             reshaped_x,
             qweight,
             antiquant_scale=scales,

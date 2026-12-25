@@ -26,7 +26,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     apply_flashinfer_rope_qk_inplace,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -238,6 +238,7 @@ class ConditionalCrossAttention(nn.Module):
 
         self.attn = USPAttention(
             num_heads=self.num_heads_per_rank,
+            global_num_heads=self.num_heads,
             head_size=self.head_dim,
             causal=False,
             softmax_scale=None,

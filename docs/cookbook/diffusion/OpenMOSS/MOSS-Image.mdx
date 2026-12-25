@@ -1,14 +1,16 @@
 ---
 title: MOSS-Image
 description: "Serve MOSS-Image with native Qwen3.5 conditioning, FLUX.2 decoding, and request-level guidance."
-tag: NEW
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["Qwen3.5 conditioning", "FLUX.2 decoder"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>Qwen3.5 conditioning</span><span>FLUX.2 decoder</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/OpenMOSS/moss-image.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "Qwen3.5 conditioning", "FLUX.2 decoder"]} />
 
 ## 1. Quick start
 
@@ -26,7 +28,7 @@ image decoder. Its native pipeline accepts natural-language prompts and structur
 layout descriptions through the same Images API. Structured prompts are passed
 to the text encoder as text, not interpreted as a separate rendering language.
 
-Choose Base for reproducing the reference comparison. The SFT identifier resolves
+Choose Base for reproducing the reference comparison. `OpenMOSS-Team/MOSS-Image-SFT` resolves
 to the same pipeline family, but its checkpoint has not been validated here.
 Generation is supported; image editing is not implemented. Keep the scheduler,
 guidance recipe, attention backend, and precision fixed when comparing outputs.
@@ -63,6 +65,14 @@ SLG. Guidance fields are request-scoped and do not require a server restart.
 attention backends identical. `quality=lossless` can additionally enable shared
 VAE fast paths. Compare each configuration against its matched reference rather
 than treating either quality name as a cross-backend guarantee.
+
+For a single image with `quality=lossless`, a resident BF16 DiT on one CUDA
+GPU can run both CFG branches in one eager forward. Attention uses each
+branch's actual text length. Only the feed-forward layers process their
+tokens together. A layer skipped by the negative branch runs on the positive
+branch alone. This path requires enough free memory and stays off for CUDA
+graphs and three-pass SLG. Larger GEMMs can change rounding on other shapes
+or devices. Use `quality=exact` to keep the serial projections.
 
 `quality=high` combines each joint DiT block's Q, K, and V projections into one
 GEMM. This can change BF16 rounding and the generated image. `exact` and `lossless`

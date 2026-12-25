@@ -36,8 +36,24 @@ import torch
 import triton
 import triton.language as tl
 
-# Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
+from sglang.kernels.arch import current_arch
+
+# Measured on GB300 = 8, SM107 (VR200) = 16 (K=V=128); any BV keeps the fold
+# bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
+KDA_FOLD_BLOCK_V_SM107 = 16
+KDA_FOLD_BLOCK_V_HIP = 16
+
+
+def _fold_launch_config() -> tuple[int, bool, int]:
+    """(block_v, transposed_tile, num_stages) of the fold launch on this arch."""
+    arch = current_arch()
+    if arch.hip:
+        # V-major tile: stride-1 K is the inner axis, so gfx950 loads 16 B vectors
+        return KDA_FOLD_BLOCK_V_HIP, True, 2
+    if arch.is_sm(10, 7):
+        return KDA_FOLD_BLOCK_V_SM107, False, 3
+    return KDA_FOLD_BLOCK_V, False, 3
 
 
 @triton.jit
@@ -78,6 +94,7 @@ def kda_replayssm_exact_fold_kernel(
     ring_indices,
     stride_ring: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
+    TRANSPOSED_TILE: tl.constexpr = False,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -123,17 +140,28 @@ def kda_replayssm_exact_fold_kernel(
     o_v = i_v * BV + tl.arange(0, BV)
     mask_k = o_k < K
     mask_v = o_v < V
-    mask_h = mask_k[:, None] & mask_v[None, :]
-
-    # [BK, BV] tile: K rows / V cols, matching the recurrent baseline's memory
-    # offset (v * K + k, K contiguous).
-    p_h0 = (
-        h0
-        + state_idx * stride_state_slot
-        + i_hv * V * K
-        + o_v[None, :] * K
-        + o_k[:, None]
-    )
+    if TRANSPOSED_TILE:
+        # [BV, BK] tile: V rows / K cols so stride-1 K is the inner contiguous
+        # Triton axis for coalesced 16-byte vector loads/stores on gfx950.
+        mask_h = mask_v[:, None] & mask_k[None, :]
+        p_h0 = (
+            h0
+            + state_idx * stride_state_slot
+            + i_hv * V * K
+            + o_v[:, None] * K
+            + o_k[None, :]
+        )
+    else:
+        mask_h = mask_k[:, None] & mask_v[None, :]
+        # [BK, BV] tile: K rows / V cols, matching the recurrent baseline's memory
+        # offset (v * K + k, K contiguous).
+        p_h0 = (
+            h0
+            + state_idx * stride_state_slot
+            + i_hv * V * K
+            + o_v[None, :] * K
+            + o_k[:, None]
+        )
     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
 
     p_k = rawk_cache + ring_idx * stride_rawk_slot + i_h * MAX_CACHE_LEN * K + o_k
@@ -158,20 +186,38 @@ def kda_replayssm_exact_fold_kernel(
         # --- verbatim recurrent update, IS_KDA branch (see module docstring) ---
         if USE_QK_L2NORM_IN_KERNEL:
             b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
-        b_h *= tl.exp(b_gk[:, None])  # per-K gate decay, broadcast over V
-        b_v -= tl.sum(b_h * b_k[:, None], 0)
-        b_v *= b_beta
-        b_h += b_k[:, None] * b_v[None, :]
+        if TRANSPOSED_TILE:
+            b_h *= tl.exp(b_gk[None, :])  # per-K gate decay, broadcast over V
+            b_v -= tl.sum(b_h * b_k[None, :], 1)
+            b_v *= b_beta
+            b_h += b_v[:, None] * b_k[None, :]
+        else:
+            b_h *= tl.exp(b_gk[:, None])  # per-K gate decay, broadcast over V
+            b_v -= tl.sum(b_h * b_k[:, None], 0)
+            b_v *= b_beta
+            b_h += b_k[:, None] * b_v[None, :]
 
         # Interval-crossing snapshot -> track slot (state AFTER step `track_step`).
         if HAS_TRACK:
             if (t == track_step) and (track_idx > NULL_BLOCK_ID):
+                if TRANSPOSED_TILE:
+                    p_track = (
+                        h0
+                        + track_idx * stride_state_slot
+                        + i_hv * V * K
+                        + o_v[:, None] * K
+                        + o_k[None, :]
+                    )
+                else:
+                    p_track = (
+                        h0
+                        + track_idx * stride_state_slot
+                        + i_hv * V * K
+                        + o_v[None, :] * K
+                        + o_k[:, None]
+                    )
                 tl.store(
-                    h0
-                    + track_idx * stride_state_slot
-                    + i_hv * V * K
-                    + o_v[None, :] * K
-                    + o_k[:, None],
+                    p_track,
                     b_h.to(h0.dtype.element_ty),
                     mask=mask_h,
                 )
@@ -206,7 +252,8 @@ def commit_kda_replayssm_spec(
     num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
+    block_v, transposed_tile, num_stages = _fold_launch_config()
+    BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -256,8 +303,9 @@ def commit_kda_replayssm_spec(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
+        TRANSPOSED_TILE=transposed_tile,
         num_warps=1,
-        num_stages=3,
+        num_stages=num_stages,
     )
 
 
@@ -289,7 +337,8 @@ def commit_kda_replayssm_spec_all_layers(
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
+    block_v, transposed_tile, num_stages = _fold_launch_config()
+    BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -339,8 +388,9 @@ def commit_kda_replayssm_spec_all_layers(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
+        TRANSPOSED_TILE=transposed_tile,
         num_warps=1,
-        num_stages=3,
+        num_stages=num_stages,
     )
 
 
@@ -355,8 +405,14 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     ring_indices: torch.Tensor | None = None,
+    ssm_committed_in_verify: bool = False,
+    conv_raw_indices: bool = False,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
+
+    ``ssm_committed_in_verify``: the verify already updated `temporal` in place
+    (see the srt predicate ``kda_replayssm_verify_commits_in_place``), so only
+    the track snapshot is still due.
 
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state
@@ -366,25 +422,39 @@ def commit_kda_replayssm_after_verify(
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
+        track_ssm_states_all_layers,
     )
 
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
-    commit_kda_replayssm_spec_all_layers(
-        checkpoint_state=spec_state.temporal,
-        rawv_cache=spec_state.replayssm_rawv,
-        rawk_cache=spec_state.replayssm_rawk,
-        gk_cache=spec_state.replayssm_g,
-        beta_cache=spec_state.replayssm_beta,
-        ssm_state_indices=state_batch_indices,
-        accept_lens=accept_lens,
-        max_cache_len=L,
-        num_k_heads=num_k_heads,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-        ring_indices=ring_indices,
-    )
+    if ssm_committed_in_verify:
+        if mamba_track_indices is not None and mamba_steps_to_track is not None:
+            # One-token verify: step 0 = snapshot, -1 = skip. Slots <= null_block_id
+            # (-1 padding) are skipped by check_freed_slots.
+            track_ssm_states_all_layers(
+                spec_state.temporal,
+                state_batch_indices,
+                mamba_steps_to_track == 0,
+                mamba_track_indices,
+                state_batch_indices.shape[0],
+                check_freed_slots=True,
+            )
+    else:
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=spec_state.temporal,
+            rawv_cache=spec_state.replayssm_rawv,
+            rawk_cache=spec_state.replayssm_rawk,
+            gk_cache=spec_state.replayssm_g,
+            beta_cache=spec_state.replayssm_beta,
+            ssm_state_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            max_cache_len=L,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).
@@ -397,6 +467,7 @@ def commit_kda_replayssm_after_verify(
             state_batch_indices,
             last_correct_step_indices,
             src_indices_raw,
+            raw_indices=conv_raw_indices,
         )
         if mamba_track_indices is not None and mamba_steps_to_track is not None:
             fused_conv_window_scatter_with_mask(
@@ -405,4 +476,5 @@ def commit_kda_replayssm_after_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                raw_indices=conv_raw_indices,
             )

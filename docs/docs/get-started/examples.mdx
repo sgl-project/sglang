@@ -44,7 +44,7 @@ sglang serve Qwen/Qwen3-0.6B --host 127.0.0.1 --port 30000
 On an Apple Silicon Mac with macOS 14 or newer, first follow the [Apple Silicon installation instructions](/docs/hardware-platforms/apple_metal#install-sglang) to install SGLang with its MLX dependencies. Use that Python environment to launch the model with 4-bit quantization:
 
 ```bash
-SGLANG_USE_MLX=1 python -m sglang.launch_server \
+SGLANG_USE_MLX=1 sglang serve \
   --model-path Qwen/Qwen3-0.6B \
   --quantization mlx_q4 \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph \

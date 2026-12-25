@@ -22,7 +22,7 @@ from sglang.test.synthid_utils import (
     synthid_state,
 )
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _pool(config=None, *, replay=((),)):

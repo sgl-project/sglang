@@ -73,11 +73,10 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> PrecomputedMetadata:
         precomputed = super()._precompute_replay_metadata(
-            bs, req_pool_indices, seq_lens, seq_lens_cpu, forward_mode
+            bs, req_pool_indices, seq_lens, forward_mode
         )
         # The scheduler metadata is regenerated inside the graph on replay;
         # there are no tensors to share across the multi-step backends.

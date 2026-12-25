@@ -655,11 +655,6 @@ class PageUsage:
                 out.add(CLEARANCE[consumer][Hazard.FIXED], None)
         return out
 
-    def take_fences_meeting(self, lo: int, hi: int) -> List:
-        """The signals a copy into bytes ``[lo, hi)`` waits (`take_clearance`
-        for a schedule-stream copy)."""
-        return list(self.take_clearance(lo, hi, (Consumer.SCHEDULE_COPY,)).waits())
-
     def _orders(self, use: PageUse, consumers: Sequence[Consumer]) -> bool:
         """Whether fence ``use`` holds an unretired forward or an unreleased
         network transfer that one of ``consumers`` must clear: what orders a

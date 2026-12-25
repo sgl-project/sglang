@@ -155,7 +155,7 @@ def test_rel_logits_proj_strided_dispatch(t):
     h, d_rel, e = 16, 16, 1024
     m = RelLogitsProj(d_rel, e).cuda()
     m.proj.data = torch.randn(d_rel, e, device="cuda", dtype=torch.bfloat16) * 0.1
-    assert m._proj_dispatch  # default-on flag
+    assert m._proj_dispatch
 
     r = _strided_r(t, h, d_rel)
     ref = torch.einsum("thd,de->the", r.contiguous(), m.proj)
@@ -174,8 +174,7 @@ def test_rel_logits_proj_strided_dispatch(t):
 def test_rel_logits_proj_dispatch_fallbacks():
     """The compact band must fall back to the plain einsum (and stay exact)
     when the JIT copy is ineligible -- e.g. a 2-byte-aligned r slice -- and
-    flag-off must restore the undispatched einsum on every input."""
-    from sglang.srt.environ import envs
+    deterministic inference must use plain einsum on every input."""
     from sglang.srt.models.inkling_common.attn import (
         _REL_PROJ_MATMUL_MAX_T,
         RelLogitsProj,
@@ -191,12 +190,13 @@ def test_rel_logits_proj_dispatch_fallbacks():
     ref = torch.einsum("thd,de->the", r_misaligned.contiguous(), m.proj)
     assert torch.equal(m(r_misaligned), ref)
 
-    with envs.SGLANG_OPT_USE_INKLING_REL_PROJ_DISPATCH.override(False):
-        m_off = RelLogitsProj(d_rel, e).cuda()
-        m_off.proj.data = m.proj.data
-        assert not m_off._proj_dispatch
-        r = _strided_r(t, h, d_rel)
-        assert torch.equal(m_off(r), torch.einsum("thd,de->the", r, m_off.proj))
+    deterministic = RelLogitsProj(d_rel, e, deterministic=True).cuda()
+    deterministic.proj.data = m.proj.data
+    assert not deterministic._proj_dispatch
+    r = _strided_r(t, h, d_rel)
+    assert torch.equal(
+        deterministic(r), torch.einsum("thd,de->the", r, deterministic.proj)
+    )
 
 
 if __name__ == "__main__":

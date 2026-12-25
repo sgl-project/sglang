@@ -34,9 +34,7 @@ class IndexFirstAxis(torch.autograd.Function):
             device=grad_output.device,
             dtype=grad_output.dtype,
         )
-        grad_input.scatter_(
-            0, repeat(indices, "z -> z d", d=grad_output.shape[1]), grad_output
-        )
+        grad_input.scatter_(0, repeat(indices, "z -> z d", d=grad_output.shape[1]), grad_output)
         return grad_input.reshape(ctx.first_axis_dim, *other_shape), None
 
 
@@ -66,9 +64,7 @@ index_put_first_axis = IndexPutFirstAxis.apply
 
 
 def unpad_input(hidden_states, attention_mask, unused_mask=None):
-    all_masks = (
-        (attention_mask + unused_mask) if unused_mask is not None else attention_mask
-    )
+    all_masks = (attention_mask + unused_mask) if unused_mask is not None else attention_mask
     seqlens_in_batch = all_masks.sum(dim=-1, dtype=torch.int32)
     used_seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
     in_fake_mode = active_fake_mode() is not None
@@ -101,9 +97,7 @@ def generate_random_padding_mask(
     assert mode in ["full", "random", "third"]
     min_seqlen = min_seqlen if min_seqlen is not None else 0 if zero_lengths else 1
     if mode == "full":
-        lengths = torch.full(
-            (batch_size, 1), max_seqlen, device=device, dtype=torch.int32
-        )
+        lengths = torch.full((batch_size, 1), max_seqlen, device=device, dtype=torch.int32)
     elif mode == "random":
         lengths = torch.randint(
             max(min_seqlen, max_seqlen - 20),
@@ -125,8 +119,7 @@ def generate_random_padding_mask(
                 lengths[i] = 0
         lengths[-1] = 0
     padding_mask = (
-        repeat(torch.arange(max_seqlen, device=device), "s -> b s", b=batch_size)
-        < lengths
+        repeat(torch.arange(max_seqlen, device=device), "s -> b s", b=batch_size) < lengths
     )
     return padding_mask
 
@@ -160,17 +153,11 @@ def generate_qkv(
         output_pad_fn = lambda output_unpad: pad_input(
             output_unpad, indices_q, batch_size, seqlen_q
         )
-        qv_unpad = (
-            rearrange(qv, "b s ... -> (b s) ...")[indices_q] if qv is not None else None
-        )
+        qv_unpad = rearrange(qv, "b s ... -> (b s) ...")[indices_q] if qv is not None else None
     else:
         q_unpad = rearrange(q, "b s h d -> (b s) h d")
         cu_seqlens_q = torch.arange(
-            0,
-            (batch_size + 1) * seqlen_q,
-            step=seqlen_q,
-            dtype=torch.int32,
-            device=q_unpad.device,
+            0, (batch_size + 1) * seqlen_q, step=seqlen_q, dtype=torch.int32, device=q_unpad.device
         )
         seqused_q = None
         max_seqlen_q = seqlen_q
@@ -188,11 +175,7 @@ def generate_qkv(
         k_unpad = rearrange(k, "b s h d -> (b s) h d")
         v_unpad = rearrange(v, "b s h d -> (b s) h d")
         cu_seqlens_k = torch.arange(
-            0,
-            (batch_size + 1) * seqlen_k,
-            step=seqlen_k,
-            dtype=torch.int32,
-            device=k_unpad.device,
+            0, (batch_size + 1) * seqlen_k, step=seqlen_k, dtype=torch.int32, device=k_unpad.device
         )
         seqused_k = None
         max_seqlen_k = seqlen_k
@@ -203,9 +186,7 @@ def generate_qkv(
         qkv_unpad = torch.stack([q_unpad, k_unpad, v_unpad], dim=1)
         qkv = torch.stack([q, k, v], dim=2)
         if query_padding_mask is not None:
-            dqkv_pad_fn = lambda dqkv_unpad: pad_input(
-                dqkv_unpad, indices_q, batch_size, seqlen_q
-            )
+            dqkv_pad_fn = lambda dqkv_unpad: pad_input(dqkv_unpad, indices_q, batch_size, seqlen_q)
         else:
             dqkv_pad_fn = lambda dqkv_unpad: rearrange(
                 dqkv_unpad, "(b s) t h d -> b s t h d", b=batch_size
@@ -223,9 +204,7 @@ def generate_qkv(
         kv = torch.stack([k, v], dim=2)
         dq_pad_fn = output_pad_fn
         if key_padding_mask is not None:
-            dkv_pad_fn = lambda dkv_unpad: pad_input(
-                dkv_unpad, indices_k, batch_size, seqlen_k
-            )
+            dkv_pad_fn = lambda dkv_unpad: pad_input(dkv_unpad, indices_k, batch_size, seqlen_k)
         else:
             dkv_pad_fn = lambda dkv_unpad: rearrange(
                 dkv_unpad, "(b s) t h d -> b s t h d", b=batch_size
@@ -246,13 +225,9 @@ def generate_qkv(
     else:
         dq_pad_fn = output_pad_fn
         if key_padding_mask is not None:
-            dk_pad_fn = lambda dk_unpad: pad_input(
-                dk_unpad, indices_k, batch_size, seqlen_k
-            )
+            dk_pad_fn = lambda dk_unpad: pad_input(dk_unpad, indices_k, batch_size, seqlen_k)
         else:
-            dk_pad_fn = lambda dk_unpad: rearrange(
-                dk_unpad, "(b s) h d -> b s h d", b=batch_size
-            )
+            dk_pad_fn = lambda dk_unpad: rearrange(dk_unpad, "(b s) h d -> b s h d", b=batch_size)
         return (
             q_unpad.detach().requires_grad_(),
             k_unpad.detach().requires_grad_(),
@@ -284,9 +259,7 @@ def construct_local_mask(
     key_leftpad=None,
     device=None,
 ):
-    row_idx = rearrange(
-        torch.arange(seqlen_q, device=device, dtype=torch.long), "s -> s 1"
-    )
+    row_idx = rearrange(torch.arange(seqlen_q, device=device, dtype=torch.long), "s -> s 1")
     col_idx = torch.arange(seqlen_k, device=device, dtype=torch.long)
     if key_leftpad is not None:
         key_leftpad = rearrange(key_leftpad, "b -> b 1 1 1")
@@ -309,14 +282,11 @@ def construct_local_mask(
         if window_size[1] is None:
             local_mask_left = col_idx > sk
         else:
-            local_mask_left = col_idx > torch.minimum(
-                row_idx + sk - sq + window_size[1], sk
-            )
+            local_mask_left = col_idx > torch.minimum(row_idx + sk - sq + window_size[1], sk)
         return torch.logical_or(
             local_mask_left,
             torch.logical_and(
-                col_idx < row_idx + sk - sq - window_size[0],
-                col_idx >= sink_token_length,
+                col_idx < row_idx + sk - sq - window_size[0], col_idx >= sink_token_length
             ),
         )
 
@@ -330,9 +300,7 @@ def construct_chunk_mask(
     key_leftpad=None,
     device=None,
 ):
-    row_idx = rearrange(
-        torch.arange(seqlen_q, device=device, dtype=torch.long), "s -> s 1"
-    )
+    row_idx = rearrange(torch.arange(seqlen_q, device=device, dtype=torch.long), "s -> s 1")
     col_idx = torch.arange(seqlen_k, device=device, dtype=torch.long)
     if key_leftpad is not None:
         key_leftpad = rearrange(key_leftpad, "b -> b 1 1 1")
@@ -351,8 +319,7 @@ def construct_chunk_mask(
     sk = torch.full_like(col_idx, seqlen_k) if key_padding_mask is None else sk
     col_limit_left_chunk = row_idx + sk - sq - (row_idx + sk - sq) % attention_chunk
     return torch.logical_or(
-        col_idx < col_limit_left_chunk,
-        col_idx >= col_limit_left_chunk + attention_chunk,
+        col_idx < col_limit_left_chunk, col_idx >= col_limit_left_chunk + attention_chunk
     )
 
 
@@ -381,11 +348,6 @@ def attention_ref(
     intermediate_dtype=None,
     return_lse=False,
     gather_kv_indices=None,
-    rel_bias: Optional[torch.Tensor] = None,  # [b, seqlen_q, h, rel_extent]
-    cu_seqlens_q: Optional[torch.Tensor] = None,
-    cu_seqlens_k: Optional[torch.Tensor] = None,
-    seqused_q: Optional[torch.Tensor] = None,
-    seqused_k: Optional[torch.Tensor] = None,
 ):
     assert v is not None
     has_qk = q is not None and k is not None
@@ -395,24 +357,19 @@ def attention_ref(
     dtype_og = v.dtype
     q_shape = q.shape if q is not None else qv.shape
     if upcast:
-        q, k, v, qv = [t.float() if t is not None else None for t in (q, k, v, qv)]
+        q, k, v, qv, learnable_sink = [
+            t.float() if t is not None else None for t in (q, k, v, qv, learnable_sink)
+        ]
     if q_descale is not None:
         q_descale = repeat(q_descale, "b h -> b 1 (h g) 1", g=q_shape[2] // v.shape[2])
-        q, qv = [
-            (t.float() * q_descale).to(t.dtype) if t is not None else None
-            for t in (q, qv)
-        ]
+        q, qv = [(t.float() * q_descale).to(t.dtype) if t is not None else None for t in (q, qv)]
     if k_descale is not None:
         k = (k.float() * rearrange(k_descale, "b h -> b 1 h 1")).to(dtype=k.dtype)
     if v_descale is not None:
         v = (v.float() * rearrange(v_descale, "b h -> b 1 h 1")).to(dtype=v.dtype)
     seqlen_q, seqlen_k = q_shape[1], v.shape[1]
     k, v = [
-        (
-            repeat(t, "b s h d -> b s (h g) d", g=q_shape[2] // t.shape[2])
-            if t is not None
-            else None
-        )
+        repeat(t, "b s h d -> b s (h g) d", g=q_shape[2] // t.shape[2]) if t is not None else None
         for t in (k, v)
     ]
     d = q_shape[-1]  # == dv for qv
@@ -434,9 +391,7 @@ def attention_ref(
     if softcap > 0:
         scores = torch.tanh(scores / softcap) * softcap
     if key_padding_mask is not None:
-        scores.masked_fill_(
-            rearrange(~key_padding_mask, "b s -> b 1 1 s"), float("-inf")
-        )
+        scores.masked_fill_(rearrange(~key_padding_mask, "b s -> b 1 1 s"), float("-inf"))
     local_mask = None
     if window_size[0] is not None or window_size[1] is not None:
         local_mask = construct_local_mask(
@@ -460,58 +415,23 @@ def attention_ref(
             device=v.device,
         )
         local_mask = (
-            torch.logical_or(local_mask, chunk_mask)
-            if local_mask is not None
-            else chunk_mask
+            torch.logical_or(local_mask, chunk_mask) if local_mask is not None else chunk_mask
         )
     if gather_kv_indices is not None:
         batch = q_shape[0]
-        topk_len = gather_kv_indices.shape[2]
-        if topk_len < seqlen_k:
-            topk_index_mask = torch.full(
-                (batch, seqlen_q, seqlen_k), False, device="cuda"
-            ).scatter_(-1, gather_kv_indices, True)
-            scores.masked_fill_(
-                rearrange(~topk_index_mask, "b t s -> b 1 t s"), float("-inf")
-            )
+        # -1 is a sentinel for invalid top-k slots; route sentinels (and any
+        # out-of-range index) to a dummy extra column so they never unmask a
+        # real key
+        gather_idx = gather_kv_indices.long()
+        gather_idx = gather_idx.masked_fill((gather_idx < 0) | (gather_idx >= seqlen_k), seqlen_k)
+        topk_index_mask = torch.full(
+            (batch, seqlen_q, seqlen_k + 1), False, device="cuda"
+        ).scatter_(-1, gather_idx, True)[..., :seqlen_k]
+        scores.masked_fill_(rearrange(~topk_index_mask, "b t s -> b 1 t s"), float("-inf"))
     if local_mask is not None:
         scores.masked_fill_(local_mask, float("-inf"))
     if attn_bias is not None:
         scores = scores + attn_bias
-    if rel_bias is not None:
-        # Reference for Inkling sheared bias: gather rel_bias[i, h, i - j] into the [t, s] score grid.
-        rel_extent = rel_bias.shape[-1]
-        if cu_seqlens_q is not None:
-            seqlens_q = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-        elif seqused_q is not None:
-            seqlens_q = seqused_q
-        else:
-            seqlens_q = torch.full(
-                (q.shape[0],), seqlen_q, device=q.device, dtype=torch.long
-            )
-        if cu_seqlens_k is not None:
-            seqlens_k = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
-        elif seqused_k is not None:
-            seqlens_k = seqused_k
-        else:
-            seqlens_k = torch.full(
-                (q.shape[0],), seqlen_k, device=q.device, dtype=torch.long
-            )
-        seqlen_offset = (seqlens_k - seqlens_q).to(torch.long)  # [b]
-        q_idx = torch.arange(seqlen_q, device=q.device, dtype=torch.long)
-        kv_idx = torch.arange(seqlen_k, device=q.device, dtype=torch.long)
-        rel_dist = (
-            q_idx.unsqueeze(1) - kv_idx.unsqueeze(0) + seqlen_offset.view(-1, 1, 1)
-        )  # [b, seqlen_q, seqlen_k]
-        safe_dist = rel_dist.clamp(0, rel_extent - 1)
-        is_within_window = (rel_dist >= 0) & (rel_dist < rel_extent)
-        idx = safe_dist.unsqueeze(2).expand(-1, -1, rel_bias.shape[2], -1)
-        abs_bias = rel_bias.gather(dim=-1, index=idx)  # [b, seqlen_q, h, seqlen_k]
-        abs_bias = rearrange(abs_bias, "b t h s -> b h t s")
-        abs_bias = abs_bias.masked_fill(
-            rearrange(~is_within_window, "b t s -> b 1 t s"), 0.0
-        )
-        scores = scores + abs_bias
     # After all masks are applied, before softmax:
     # scores shape: [b, h, t, s]
     lse = torch.logsumexp(scores, dim=-1)  # [b, h, t]
@@ -527,22 +447,14 @@ def attention_ref(
             learnable_sink - logits_or_sinks_max
         )
         # LSE with sink: log(Z) = log(normalizer) + max
-        lse = (torch.log(normalizer.squeeze(-1)) + logits_or_sinks_max.squeeze(-1)).to(
-            dtype_og
-        )
+        lse = (torch.log(normalizer.squeeze(-1)) + logits_or_sinks_max.squeeze(-1)).to(dtype_og)
         attention = (unnormalized_scores / normalizer).to(v.dtype)
     if query_padding_mask is not None:
-        attention = attention.masked_fill(
-            rearrange(~query_padding_mask, "b s -> b 1 s 1"), 0.0
-        )
+        attention = attention.masked_fill(rearrange(~query_padding_mask, "b s -> b 1 s 1"), 0.0)
     if key_padding_mask is not None:
-        attention = attention.masked_fill(
-            rearrange(~key_padding_mask, "b s -> b 1 1 s"), 0.0
-        )
+        attention = attention.masked_fill(rearrange(~key_padding_mask, "b s -> b 1 1 s"), 0.0)
     if local_mask is not None:
-        attention = attention.masked_fill(
-            torch.all(local_mask, dim=-1, keepdim=True), 0.0
-        )
+        attention = attention.masked_fill(torch.all(local_mask, dim=-1, keepdim=True), 0.0)
     dropout_scaling = 1.0 / (1 - dropout_p)
     if dropout_mask is not None:
         attention_drop = attention.masked_fill(~dropout_mask, 0.0)
@@ -578,3 +490,22 @@ def maybe_fake_tensor_mode(fake: bool = True):
 
 def is_fake_mode() -> bool:
     return active_fake_mode() is not None
+
+
+def check_tensor_vs_ref(name, actual, ref, pt, rtol=2, atol=None):
+    if actual is None:
+        return
+    if atol is None:
+        atol = 2 * (ref + 0.3 - 0.3 - ref).abs().max().item()
+    diff_max = (actual - ref).abs().max().item()
+    diff_pt_max = (pt - ref).abs().max().item()
+    assert diff_max <= rtol * diff_pt_max + atol, (
+        f"{name}: {diff_max=} too large compared to {diff_pt_max=} for {rtol=}, {atol=}"
+    )
+
+
+def check_dsink_vs_ref(actual, ref, pt, rtol=2, atol=0.0):
+    ulp = torch.nextafter(ref.abs(), torch.full_like(ref, float("inf"))) - ref.abs()
+    diff = (actual - ref).abs()
+    tolerance = rtol * (pt - ref).abs().max().item() + 2 * ulp + atol
+    assert torch.all(diff <= tolerance), f"dSink: {diff=} exceeds {tolerance=}"

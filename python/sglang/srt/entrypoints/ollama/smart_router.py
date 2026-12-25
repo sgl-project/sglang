@@ -114,6 +114,41 @@ Category:"""
         """
         return self._classify_with_llm(prompt, verbose)
 
+    def _route(self, prompt, messages, verbose, force_local, force_remote):
+        if messages is None:
+            messages = [{"role": "user", "content": prompt}]
+            check_prompt = prompt
+        else:
+            check_prompt = ""
+            for msg in reversed(messages):
+                if msg.get("role") == "user":
+                    check_prompt = msg.get("content", "")
+                    break
+
+        if force_remote:
+            return messages, True, "Forced remote"
+        if force_local:
+            return messages, False, "Forced local"
+        use_remote, reason = self.should_use_remote(check_prompt, verbose)
+        return messages, use_remote, reason
+
+    def _backend(self, use_remote: bool, verbose: bool = False):
+        if use_remote:
+            client, model, location = (
+                self.remote_client,
+                self.remote_model,
+                "Remote SGLang",
+            )
+        else:
+            client, model, location = (
+                self.local_client,
+                self.local_model,
+                "Local Ollama",
+            )
+        if verbose:
+            print(f"[Router] -> {location} | Model: {model}")
+        return client, model, location
+
     def chat(
         self,
         prompt: str,
@@ -135,37 +170,10 @@ Category:"""
         Returns:
             Response dict with 'content', 'model', 'location', 'reason' keys
         """
-        # Build messages
-        if messages is None:
-            messages = [{"role": "user", "content": prompt}]
-            check_prompt = prompt
-        else:
-            # Use the last user message for routing decision
-            check_prompt = ""
-            for msg in reversed(messages):
-                if msg.get("role") == "user":
-                    check_prompt = msg.get("content", "")
-                    break
-
-        # Determine routing
-        if force_remote:
-            use_remote, reason = True, "Forced remote"
-        elif force_local:
-            use_remote, reason = False, "Forced local"
-        else:
-            use_remote, reason = self.should_use_remote(check_prompt, verbose)
-
-        if use_remote:
-            client = self.remote_client
-            model = self.remote_model
-            location = "Remote SGLang"
-        else:
-            client = self.local_client
-            model = self.local_model
-            location = "Local Ollama"
-
-        if verbose:
-            print(f"[Router] -> {location} | Model: {model}")
+        messages, use_remote, reason = self._route(
+            prompt, messages, verbose, force_local, force_remote
+        )
+        client, model, location = self._backend(use_remote, verbose)
 
         try:
             response = client.chat(model=model, messages=messages)
@@ -180,11 +188,9 @@ Category:"""
             if verbose:
                 print(f"[Router] {location} failed: {e}, falling back...")
 
-            fallback_client = (
-                self.remote_client if not use_remote else self.local_client
+            fallback_client, fallback_model, fallback_location = self._backend(
+                not use_remote
             )
-            fallback_model = self.remote_model if not use_remote else self.local_model
-            fallback_location = "Remote SGLang" if not use_remote else "Local Ollama"
 
             response = fallback_client.chat(model=fallback_model, messages=messages)
             return {
@@ -208,34 +214,10 @@ Category:"""
         Yields:
             Response chunks
         """
-        if messages is None:
-            messages = [{"role": "user", "content": prompt}]
-            check_prompt = prompt
-        else:
-            check_prompt = ""
-            for msg in reversed(messages):
-                if msg.get("role") == "user":
-                    check_prompt = msg.get("content", "")
-                    break
-
-        if force_remote:
-            use_remote, reason = True, "Forced remote"
-        elif force_local:
-            use_remote, reason = False, "Forced local"
-        else:
-            use_remote, reason = self.should_use_remote(check_prompt, verbose)
-
-        if use_remote:
-            client = self.remote_client
-            model = self.remote_model
-            location = "Remote SGLang"
-        else:
-            client = self.local_client
-            model = self.local_model
-            location = "Local Ollama"
-
-        if verbose:
-            print(f"[Router] -> {location} | Model: {model}")
+        messages, use_remote, _ = self._route(
+            prompt, messages, verbose, force_local, force_remote
+        )
+        client, model, _ = self._backend(use_remote, verbose)
 
         for chunk in client.chat(model=model, messages=messages, stream=True):
             yield chunk

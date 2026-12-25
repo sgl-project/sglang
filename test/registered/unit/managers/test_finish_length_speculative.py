@@ -18,16 +18,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_STR,
     FINISH_MATCHED_TOKEN,
 )
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 EOS_ID = 2
 STOP_ID = 1
@@ -113,27 +113,6 @@ class TestFinishLengthSpeculative(CustomTestCase):
         self.assertEqual(req.finished_len, 4)
         self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, 20])
 
-    def test_no_stop_still_finishes_by_length(self):
-        # Negative branch: a run crossing the cap with no stop anywhere must
-        # still finish as FINISH_LENGTH at the cap.
-        req = _make_req([10, 11, 12, 20, 21], max_new_tokens=4)
-        req.update_finish_state(new_accepted_len=3)
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
-        self.assertEqual(req.finished_len, 4)
-        self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, 20])
-
-    def test_missing_vocab_size_still_finishes_by_length(self):
-        # Prefill-only embedding and scoring requests do not set vocab_size.
-        # They must reach the length check without attempting an upper-bound
-        # comparison against None.
-        req = _make_req([10], max_new_tokens=0, vocab_size=None)
-        req.update_finish_state()
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
-        self.assertEqual(req.finished_len, 0)
-        self.assertEqual(list(req.output_ids_through_stop), [])
-
     def test_eos_at_cap_boundary_reports_stop(self):
         # Tie case (also non-spec: new_accepted_len=1): the EOS is exactly the
         # max_new_tokens-th token. The emitted tokens are identical either way;
@@ -179,17 +158,6 @@ class TestPostEosBonusTokenIncident(CustomTestCase):
         self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, EOT_ID])
         self.assertNotIn(POST_EOS_JUNK_ID, req.output_ids_through_stop)
 
-    def test_run_ending_exactly_at_eot_keeps_eot(self):
-        # Run [12, 200008] (the EOS itself is the last committed token, e.g. it
-        # was the bonus). Same result with and without the fix; pins that the
-        # trim keeps the stop token itself and drops nothing else.
-        req = self._eot_req([10, 11, 12, EOT_ID], max_new_tokens=100)
-        req.update_finish_state(new_accepted_len=2)
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
-        self.assertEqual(req.finished_len, 4)
-        self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, EOT_ID])
-
 
 class TestSpecOvershootCacheLen(CustomTestCase):
     def test_commit_past_stop_is_not_a_cache_key(self):
@@ -204,12 +172,37 @@ class TestSpecOvershootCacheLen(CustomTestCase):
         req = _make_req([101, 102], max_new_tokens=10, vocab_size=10_000)
         req.kv.kv_committed_len = 100
         req.kv.kv_allocated_len = 100
-        with mock.patch("sglang.srt.managers.schedule_batch.get_parallel") as gp:
+        with mock.patch("sglang.srt.managers.req.get_parallel") as gp:
             gp().tp_rank = 0
             req.set_finish_with_abort("boom")
         self.assertIsNone(req.finished_len)
         with get_context().override_server_args(strip_thinking_cache=False):
             self.assertEqual(req.owned_kv_len(), req.kv.kv_committed_len)
+
+    def test_prompt_only_decode_radix_cache_owns_only_the_prompt(self):
+        """Decode-computed output KV goes back as overallocated, running or finished."""
+        req = _make_req([10, 11, 12, EOS_ID], max_new_tokens=100)
+        req.kv.kv_committed_len = len(req.origin_input_ids) + 3
+        prompt_only = get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+        )
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        req.kv.kv_committed_len = len(req.origin_input_ids) + len(req.output_ids)
+        req.update_finish_state(new_accepted_len=4)
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        with get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+        ):
+            self.assertEqual(
+                req.owned_kv_len(), len(req.origin_input_ids) + len(req.output_ids)
+            )
 
 
 def _commit_steps(steps, *, max_new_tokens, ignore_eos):

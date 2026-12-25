@@ -96,6 +96,7 @@ fn report(
                 total_prefill_uncached_tokens: 0,
                 total_prefill_busy_us: 0,
             }),
+            telemetry: None,
         },
         at,
     );
@@ -430,6 +431,7 @@ async fn balanced_affinity_requires_both_thresholds_and_fresh_load() {
 async fn balanced_charges_capped_out_prefix_holders_only_their_uncached_tokens() {
     // The candidate cap keeps only the owner, but the alternative holds 7 of 8
     // tokens: 20 vs 5 + 1 switches, where charging the whole prompt would not.
+    // Pins load_factor so the assertion is about what each side is charged.
     let engines = [engine("owner", 0), engine("warm", 9)];
     let model = ModelId("m".into());
     let table = EngineReportedLoadTable::new();
@@ -440,6 +442,7 @@ async fn balanced_charges_capped_out_prefix_holders_only_their_uncached_tokens()
         table,
         AffinityConfig {
             mode: AffinityMode::Balanced,
+            load_factor: 2.0,
             load_gap: Some(10),
             cache_candidate_min_workers: 1,
             ..config()
@@ -462,6 +465,7 @@ async fn balanced_charges_capped_out_prefix_holders_only_their_uncached_tokens()
 async fn balanced_credits_the_prefix_once_per_batch() {
     // A 16-token batch whose longest prompt the owner fully caches: 30 + 8 vs
     // 0 + 16 switches, where crediting the whole batch (30 vs 16) would not.
+    // Pins load_factor so the assertion is about what each side is charged.
     let engines = [engine("owner", 0), engine("cold", 9)];
     let model = ModelId("m".into());
     let table = EngineReportedLoadTable::new();
@@ -472,6 +476,7 @@ async fn balanced_credits_the_prefix_once_per_batch() {
         table,
         AffinityConfig {
             mode: AffinityMode::Balanced,
+            load_factor: 2.0,
             load_gap: Some(10),
             ..config()
         },
@@ -511,6 +516,7 @@ async fn balanced_by_running_requests_uses_basic_load_and_default_gap() {
                     num_tokens: 10,
                     max_total_num_tokens: 100,
                     native_cache: None,
+                    telemetry: None,
                 },
                 Instant::now(),
             );
@@ -648,4 +654,76 @@ async fn decode_group_and_invalid_configuration_are_rejected() {
         Err(PickError::InvalidConfiguration(_))
     ));
     assert!(BucketResolver::new(vec![pd(policy, load)]).is_ok());
+}
+
+#[tokio::test]
+async fn remembered_media_placement_is_a_hit_below_the_token_floor() {
+    const IMAGE: u32 = 9_999;
+    let prompt: Vec<u32> = vec![
+        1,
+        2,
+        3,
+        IMAGE,
+        sgl_router::tokenizer::MEDIA_TAG_MARK,
+        50,
+        51,
+        60,
+        61,
+        62,
+    ];
+    // The owner is busier, so load alone would pick the other engine.
+    let owner = engine("owner", 5);
+    let other = engine("other", 0);
+    let provider = |remember: bool| {
+        let tree = Arc::new(HashTree::new());
+        tree.media().enable(Duration::from_secs(1_800));
+        tree.media_ranks().enable(Duration::from_secs(1_800));
+        tree.set_media_tokens(vec![IMAGE]);
+        let hashes = compute_block_hashes(&prompt, 1);
+        for (worker, depth) in [(&owner, 3), (&other, 2)] {
+            tree.insert(
+                &KvWorkerId::new(worker.url.clone(), 0),
+                None,
+                &hashes[..depth],
+            );
+        }
+        let provider = RadixTreePrefixProvider::new(tree, oracle());
+        if remember {
+            // Turn 1 went to the owner.
+            let first = provider
+                .match_request_tokens(&prompt, &Default::default())
+                .expect("lookup");
+            provider.record_route(&first, &owner.url);
+        }
+        Arc::new(CacheSource::Local(provider))
+    };
+    let model = ModelId("m".into());
+    let engines = [Arc::clone(&owner), Arc::clone(&other)];
+    let request = PickRequest {
+        token_ids: Some(&prompt),
+        ..PickRequest::new(&model, Stage::Plain, 300)
+    };
+    let policy = |source| {
+        CacheAwarePolicy::new(
+            source,
+            EngineReportedLoadTable::new(),
+            AffinityConfig {
+                cache_affinity_min_matched_tokens: Some(1_024),
+                ..config()
+            },
+        )
+        .unwrap()
+    };
+
+    let pick = policy(provider(true))
+        .pick(&engines, &request)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&pick.engine, &owner), "{}", pick.engine.id.0);
+    // No placement remembered: the shared text alone is under the floor.
+    let pick = policy(provider(false))
+        .pick(&engines, &request)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&pick.engine, &other), "{}", pick.engine.id.0);
 }

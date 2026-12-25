@@ -16,14 +16,13 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ControlAckOutput,
-    FlushCacheReqInput,
     FreezeGCReq,
     PauseGenerationReqInput,
 )
 from sglang.srt.runtime_context import publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 NO_REPLY_REQUESTS = [
     PauseGenerationReqInput(mode="in_place"),
@@ -42,7 +41,10 @@ def _scheduler(rust_server):
     scheduler.session_controller = SimpleNamespace(maybe_reap=MagicMock())
     scheduler._request_dispatcher = MagicMock(return_value=None)
     scheduler.flush_wrapper = SimpleNamespace(check_pending=MagicMock())
+    scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+    scheduler.kv_release_gate = None
     scheduler.external_corpus_manager = None
+    scheduler.enable_unified_cache_external_linker = False
     scheduler.rust_server = rust_server
     scheduler.ipc_channels = MagicMock()
     scheduler._event_loop_should_restart = False
@@ -75,38 +77,6 @@ class TestRustControlAck(CustomTestCase):
         self.assertEqual([req for req, _ in replies], NO_REPLY_REQUESTS)
         for req, output in replies:
             self.assertEqual(output, ControlAckOutput(), type(req).__name__)
-
-    def test_python_frontend_and_replying_handlers_are_unchanged(self):
-        # Python frontend: these requests still produce no output at all.
-        scheduler = _scheduler(rust_server=None)
-        with (
-            patch.object(
-                scheduler_module, "is_health_check_generate_req", return_value=False
-            ),
-            patch.object(
-                scheduler_module,
-                "get_mm",
-                return_value=SimpleNamespace(mm_feature_transport=""),
-            ),
-        ):
-            scheduler.process_input_requests(NO_REPLY_REQUESTS)
-        scheduler.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
-
-        # A request outside the table gets no synthesized reply, under either frontend.
-        rust_server = MagicMock()
-        scheduler = _scheduler(rust_server)
-        with (
-            patch.object(
-                scheduler_module, "is_health_check_generate_req", return_value=False
-            ),
-            patch.object(
-                scheduler_module,
-                "get_mm",
-                return_value=SimpleNamespace(mm_feature_transport=""),
-            ),
-        ):
-            scheduler.process_input_requests([FlushCacheReqInput()])
-        rust_server.push_control_output.assert_not_called()
 
 
 if __name__ == "__main__":

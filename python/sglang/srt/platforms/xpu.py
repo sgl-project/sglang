@@ -15,6 +15,30 @@ from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 logger = logging.getLogger(__name__)
 
 
+def query_xpu_memory_info(device_id: int) -> tuple[int, int]:
+    """Return ``(free_bytes, total_bytes)`` for an XPU device.
+
+    Uses ``torch.xpu.mem_get_info`` so allocations from other processes are
+    reflected, falls back to Level Zero core properties when Sysman is
+    unavailable (e.g. WSL2 GPU-PV), and clamps ``free_bytes`` against
+    ``total_memory - memory_allocated`` to guard against ``torch 2.14.0+xpu``
+    builds that report ``free == total`` with live allocations.
+    """
+    total_memory = int(torch.xpu.get_device_properties(device_id).total_memory)
+    used_memory = int(torch.xpu.memory_allocated(device_id))
+    process_free = max(0, total_memory - used_memory)
+    try:
+        device_free, device_total = torch.xpu.mem_get_info(device_id)
+    except (RuntimeError, AttributeError):
+        logger.warning(
+            "torch.xpu.mem_get_info() failed; falling back to "
+            "get_device_properties().total_memory - memory_allocated()."
+        )
+        return process_free, total_memory
+
+    return min(int(device_free), process_free), int(device_total)
+
+
 class XpuDeviceMixin(DeviceMixin):
     """XPU implementation of the shared device operations."""
 
@@ -55,7 +79,6 @@ class XpuDeviceMixin(DeviceMixin):
         torch.xpu.synchronize()
 
     def get_available_memory(self, device_id: int = 0) -> tuple[int, int]:
-        # TODO: simple return of torch.xpu.mem_get_info
         """Return the available and total device memory in Bytes."""
 
         if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
@@ -73,11 +96,7 @@ class XpuDeviceMixin(DeviceMixin):
                 current,
             )
 
-        used_memory = torch.xpu.memory_allocated(device_id)
-        total_gpu_memory = torch.xpu.get_device_properties(device_id).total_memory
-        free_gpu_memory = total_gpu_memory - used_memory
-
-        return free_gpu_memory, total_gpu_memory
+        return query_xpu_memory_info(device_id)
 
     def is_pin_memory_available(self, device=None) -> bool:
         if device is not None and str(device) == "cpu":

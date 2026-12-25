@@ -30,7 +30,7 @@ def flat_namespace_tool_name(namespace: str | None, name: str) -> str:
     return f"{namespace}__{name}" if namespace is not None else name
 
 
-def flatten_response_tools(tools):
+def flatten_response_tools(tools, *, loaded_names: set[str] | None = None):
     """Return flat tools and a declared-name map for existing function parsers."""
     flat_tools, names = [], {}
     namespaces = set()
@@ -68,6 +68,14 @@ def flatten_response_tools(tools):
             names[alias] = {"name": name}
             if namespace is not None:
                 names[alias]["namespace"] = namespace
+            # Keep declared names for replay and collision checks. A deferred
+            # name can be offered or selected only after a search loads it.
+            if (
+                loaded_names is not None
+                and alias not in loaded_names
+                and (tool.get("defer_loading") or child.get("defer_loading"))
+            ):
+                continue
             flat = {**child, "name": alias}
             if namespace is not None and tool.get("description"):
                 flat["description"] = (
@@ -142,15 +150,23 @@ class BeamToolAdapter:
                 self._add(tool)
 
     @classmethod
-    def from_request(cls, request, *, tool_call_parser):
+    def from_request(
+        cls, request, *, tool_call_parser, input_items=None, loaded_names=None
+    ):
         """Translate tool definitions while retaining their public representation."""
         from sglang.srt.entrypoints.openai.protocol import (
             ResponseTool,
             ResponseToolState,
         )
 
-        flat_tools, names = flatten_response_tools(request.tools)
+        flat_tools, names = flatten_response_tools(
+            request.tools, loaded_names=loaded_names
+        )
         adapter = cls(flat_tools, request.tool_choice)
+        # The public name map also contains deferred tools omitted from flat_tools.
+        for alias in adapter.builtins:
+            if alias in names:
+                raise ValueError(f"Duplicate or colliding tool name: {alias!r}")
         if adapter.builtins and tool_call_parser not in ("beam", "response_template"):
             raise ValueError(
                 "Beam built-in tools require the beam or response_template tool-call parser"

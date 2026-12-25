@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_gfx115_supported
 
 # (BT, warps, HG) = (32, 4, 6) and 20 splits per kv head, swept on gfx1151 with Qwen3.8
 # shapes; HG = 3 avoids the accumulator's register spills but is 2-3x slower
@@ -159,7 +159,7 @@ def covered(q, o, k_buffer, v_buffer, num_tokens_per_req, hq, hkv, d) -> bool:
     tokens per request and 8 q heads per kv head, dense ``[B * T, H, D]`` q and o (the
     kernel addresses them without strides), int32-addressable contiguous caches."""
     return (
-        use_gfx115_kernels()
+        is_gfx115_supported()
         and 0 < num_tokens_per_req <= 8
         and hq % hkv == 0
         and hq // hkv <= 8

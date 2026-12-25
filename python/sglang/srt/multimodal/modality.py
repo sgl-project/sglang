@@ -6,6 +6,11 @@ class Modality(Enum):
     VIDEO = auto()
     AUDIO = auto()
 
+    def __reduce_ex__(self, protocol):
+        # CPython 3.11.0-3.11.4's Enum.__reduce_ex__ serializes by name via
+        # builtins.getattr, which SafeUnpickler blocks; reconstruct by value.
+        return type(self), (self.value,)
+
     @staticmethod
     def from_str(modality_str: str):
         try:

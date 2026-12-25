@@ -1,0 +1,15 @@
+{
+  "_comment": "Read by prefetch_hf_models.py from the workflow's own commit, never from a PR. It downloads every loadable file of a repo at main unless the repo's entry here names `revisions` (instead of main), `patterns` (the only files to fetch), or `skip` (why it is never prefetched).",
+  "repos": {
+    "GensPI/Vidu-S3": {"patterns": ["model_index.json", "*-mini/model_index.json", "avatar-mini/backbone/quantized/*", "editing-mini/backbone/quantized/*", "refiner/*/quantized/*", "audio_vae/*", "lightvae/*"]},
+    "Qwen/Qwen2-1.5B-Instruct-GGUF": {"patterns": ["qwen2-1_5b-instruct-q4_k_m.gguf"]},
+    "Wan-AI/Wan2.2-TI2V-5B": {"patterns": ["Wan2.2_VAE.pth"]},
+    "baidu/Unlimited-OCR": {"revisions": ["07dea832e22aefee32ad281d4b80551282e1c168"]},
+    "baidu/Unlimited-OCR-2": {"revisions": ["5632329a32e103d5f1add270681e0f5c1233c6e4"]},
+    "ideogram-ai/ideogram-4-nf4": {"revisions": ["f664347839e0a87bc495f5c9483cc0014b8e344e"]},
+    "inclusionAI/LLaDA-Image": {"revisions": ["e4e2703f410f7ddb6ee8d6b09dac6a8ec5093039"]},
+    "meta-models/Muse-Spark-Open-816B-A42B-NVFP4": {"skip": "its stage downloads it with HF_MUSE_SPARK_TOKEN, never on PR runs"},
+    "nvidia/Nemotron-3.5-Parse": {"revisions": ["4035ffb1d8f8bafcdb867dfaf6f7514f101464f9"]},
+    "thinkingmachines/Inkling": {"revisions": ["test"]}
+  }
+}

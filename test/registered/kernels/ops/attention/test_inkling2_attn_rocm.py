@@ -251,10 +251,11 @@ def test_decode_gate_sink_epilogue():
 
 @pytest.mark.parametrize("bound,min_tokens", [(4, 64), (128, 32)])
 def test_length_based_decode_splits_through_buffer_views(bound, min_tokens):
-    """Decode with per-request length-based KV splits (the triton backend's
-    SGLANG_TRITON_DECODE_SPLIT_MIN_TOKENS policy), launched over [:, :, :bound] views
-    of a 128-split buffer as the backend does: bitwise equal to the same launch on
-    contiguous bound-split buffers, and float64 attention to BF16 accuracy."""
+    """Check the ROCm backend's per-request KV splits on slices of a 128-split buffer.
+
+    The output must match contiguous buffers bitwise and the float64 attention
+    reference to BF16 accuracy.
+    """
     from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
     from sglang.kernels.ops.attention.metadata_hip import (
         get_num_kv_splits_by_length_triton,

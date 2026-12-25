@@ -61,12 +61,6 @@ class MlxAttentionKVPool:
         """Gather K/V from *slots* for one layer."""
         return self.k_buffer[layer_id][slots], self.v_buffer[layer_id][slots]
 
-    def get_kv_all_layers(self, slots: mx.array) -> tuple[mx.array, mx.array]:
-        """Gather K/V from *slots* across all layers."""
-        k_all = mx.stack([self.k_buffer[i][slots] for i in range(self.num_layers)])
-        v_all = mx.stack([self.v_buffer[i][slots] for i in range(self.num_layers)])
-        return k_all, v_all
-
     def set_kv_all_layers(
         self, slots: mx.array, k_all: mx.array, v_all: mx.array
     ) -> None:

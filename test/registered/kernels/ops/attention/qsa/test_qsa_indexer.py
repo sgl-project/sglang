@@ -262,20 +262,21 @@ def test_tilelang_mqa_matches_torch_reference(dtype):
         pytest.skip("tilelang unavailable")
     device = torch.device("cuda")
     torch.manual_seed(3)
-    # Decode: paged compressed cache. qsa_fast_topk only supports the production
-    # block budget (512).
+    # Exercise an unaligned logical width on the paged compressed cache.
     batch, max_pages, page_size, block_topk = 6, 256, 16, 512
     q = torch.randn(batch, NUM_Q_HEADS, HEAD_DIM, device=device).to(dtype)
     cache = torch.randn(512, page_size, 1, HEAD_DIM, device=device).to(dtype)
     page_table = torch.stack(
         [torch.randperm(512, device=device)[:max_pages] for _ in range(batch)]
     ).to(torch.int32)
-    context_lens = torch.randint(
-        600, max_pages * page_size + 1, (batch,), device=device
-    ).to(torch.int32)
-    max_model_len = max_pages * page_size
+    max_model_len = max_pages * page_size - 1
+    context_lens = torch.randint(600, max_model_len + 1, (batch,), device=device).to(
+        torch.int32
+    )
     ref = torch_qsa_mqa_decode(q, cache, page_table, context_lens, max_model_len)
     out = tilelang_qsa_mqa_decode(q, cache, page_table, context_lens, max_model_len)
+    assert out.shape == ref.shape == (batch, max_model_len)
+    assert out.stride(0) % 4 == ref.stride(0) % 4 == 0
     finite = torch.isfinite(ref)
     assert torch.equal(finite, torch.isfinite(out))
     torch.testing.assert_close(out[finite], ref[finite], rtol=2e-3, atol=2e-3)
@@ -334,7 +335,7 @@ def _packed_prefill_case(
 @pytest.mark.parametrize(
     "lengths, rows_per_block",
     [
-        ([700, 3000, 1500], 37),  # row blocks straddle requests
+        ([700, 3001, 1500], 37),  # row blocks straddle requests
         ([4096] * 6, 64),  # aligned blocks, equal lengths
         ([9000], 8),  # one short request: many key splits
     ],
@@ -356,7 +357,9 @@ def test_relative_prefill_scores_equal_absolute(dtype, lengths, rows_per_block):
     )
     absolute = tilelang_qsa_mqa_prefill(q, k, starts, ends)
     relative = tilelang_qsa_mqa_prefill_relative(q, k, starts, ends, width)
+    assert absolute.shape == (q.shape[0], k.shape[0])
     assert relative.shape == (q.shape[0], width)
+    assert absolute.stride(0) % 4 == relative.stride(0) % 4 == 0
     for row in range(q.shape[0]):
         s, e = int(starts[row]), int(ends[row])
         assert torch.equal(relative[row, : e - s], absolute[row, s:e]), row
@@ -371,7 +374,7 @@ def test_relative_prefill_scores_equal_absolute(dtype, lengths, rows_per_block):
 
 
 @pytest.mark.parametrize(
-    "lengths, rows_per_block", [([700, 3000, 1500], 37), ([2600] * 8, 32)]
+    "lengths, rows_per_block", [([700, 3001, 1500], 37), ([2600] * 8, 32)]
 )
 def test_select_prefill_tokens_relative_matches_absolute(
     lengths, rows_per_block, monkeypatch
@@ -498,9 +501,10 @@ def test_tilelang_mqa_decode_grid_covers_every_group(rows):
 
 def test_tilelang_mqa_decode_skips_rows_that_fit_topk():
     """With min_scored_len = k the kernel leaves rows that fit k unscored and
-    nothing past a row's length is set; fast_topk(k) must still select exactly
-    what it selects on fully scored logits (every block of a row that fits k)."""
-    from sglang.kernels.ops.attention.fast_topk import fast_topk
+    nothing past a row's length is set; the CUDA top-k (topk_unfused_v2) must still
+    select exactly what it selects on fully scored logits (every block of a row
+    that fits k)."""
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
     from sglang.srt.layers.attention.qsa.mqa import (
         HAS_TILELANG,
         tilelang_qsa_mqa_decode,
@@ -526,8 +530,8 @@ def test_tilelang_mqa_decode_skips_rows_that_fit_topk():
     out = tilelang_qsa_mqa_decode(
         q, cache, page_table, lens, max_model_len, min_scored_len=block_topk
     )
-    sel_ref = fast_topk(ref, lens, topk=block_topk)
-    sel_out = fast_topk(out, lens, topk=block_topk)
+    sel_ref = topk_unfused_v2(ref.clone(), lens, block_topk)
+    sel_out = topk_unfused_v2(out, lens, block_topk)
     for row in range(rows):
         length = int(lens[row])
         if length <= block_topk:

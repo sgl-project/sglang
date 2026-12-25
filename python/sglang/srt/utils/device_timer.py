@@ -42,9 +42,6 @@ class DeviceTimer:
         finally:
             self._observer = None
 
-    def add_reporter(self, reporter: Callable):
-        self._reporters.append(reporter)
-
     def is_active(self) -> bool:
         """Observe whether any timed interval has started but not completed.
 

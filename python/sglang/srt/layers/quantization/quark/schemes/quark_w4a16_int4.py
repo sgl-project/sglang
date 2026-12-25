@@ -10,7 +10,7 @@ from torch.nn import Parameter
 
 from sglang.srt.layers.parameter import GroupQuantScaleParameter, PackedvLLMParameter
 from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_gfx115_supported
 
 __all__ = ["QuarkW4A16Int4"]
 
@@ -64,7 +64,7 @@ class QuarkW4A16Int4(QuarkLinearScheme):
     ):
         self.group_size = weight_config.get("group_size")
         self.pack_factor = 8
-        self.use_gfx115 = use_gfx115_kernels() and self.group_size == 128
+        self.use_gfx115 = is_gfx115_supported() and self.group_size == 128
         if self.use_gfx115:
             _gluon_small_m_available()  # decide (and warn) at load, not in the first forward
 

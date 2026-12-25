@@ -17,6 +17,7 @@ import triton.language as tl
 from common_utils import (
     BenchmarkConfig,
     get_config_filename,
+    get_config_n,
     get_configs_compute_bound,
     get_default_batch_sizes,
     get_model_config,
@@ -135,7 +136,8 @@ def load_topk_ids(topk_ids_dir, i: int):
     dense_layers = model_config["dense_layers"]
     moe_layers = num_layers - dense_layers
     return torch.load(
-        f"{topk_ids_dir}/topk_ids_layer{i % moe_layers + dense_layers}_idx{i // moe_layers}.pt"
+        f"{topk_ids_dir}/topk_ids_layer{i % moe_layers + dense_layers}_idx{i // moe_layers}.pt",
+        weights_only=True,
     )
 
 
@@ -904,11 +906,9 @@ def save_configs_sep(
         use_int4_w4a16=use_int4_w4a16,
     )
 
-    # NOTE(woosuk): The current naming convention uses w2.shape[2], which
-    # is the intermediate size after silu_and_mul.
     filename = get_config_file_name(
         num_experts,
-        shard_intermediate_size // 2 if is_gated else shard_intermediate_size,
+        get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
         dtype_str,
         block_shape,
         down_moe=down_moe,

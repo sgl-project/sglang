@@ -20,6 +20,16 @@ class FluxSamplingParams(SamplingParams):
 
 
 @dataclass
+class FluxSchnellSamplingParams(FluxSamplingParams):
+    # Schnell is step-distilled; the card's call uses guidance 0.0 with 4 steps.
+    # The other fields are redeclared because the protected-field merge reads only this class's annotations.
+    num_frames: int = 1
+    guidance_scale: float = 0.0
+    negative_prompt: str = None
+    num_inference_steps: int = 4
+
+
+@dataclass
 class Flux2SamplingParams(FluxSamplingParams):
     guidance_scale: float = 4.0
 

@@ -24,11 +24,11 @@ from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
     ComfyUICheckpointSpec,
     register_comfyui_checkpoint,
 )
-from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
-from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+from sglang.multimodal_gen.runtime.loader.quantization import (
     inspect_comfy_quant_markers,
 )
+from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 PREFIX = "model.diffusion_model."
 CONNECTORS = ("video_embeddings_connector", "audio_embeddings_connector")

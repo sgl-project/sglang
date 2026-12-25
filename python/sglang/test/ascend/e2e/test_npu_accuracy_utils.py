@@ -19,7 +19,6 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
 )
 from sglang.test.ascend.test_ascend_utils import maybe_start_hicache_storage_service
 from sglang.test.test_utils import (
-    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     dump_metric,
     popen_launch_server,

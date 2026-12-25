@@ -171,7 +171,11 @@ class ViTNpuGraphRunner(ViTCudaGraphRunner):
                 dtype=self.dtype,
             )
             if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
-                self.sin_cos_ws[graph_key] = (rotary_pos_emb_cos, rotary_pos_emb_sin)
+                # replay overwrites sin_cos_ws in place; keep caller tensors isolated
+                self.sin_cos_ws[graph_key] = (
+                    rotary_pos_emb_cos.clone(),
+                    rotary_pos_emb_sin.clone(),
+                )
 
         if graph_key not in self.cu_seq_lens:
             # TND fused attention expects cumulative seqlens (cu_seqlens[1:]),

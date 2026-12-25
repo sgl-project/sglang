@@ -9,6 +9,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 logger = logging.getLogger(__name__)
 
+COMPRESS_RATIO_NEXTN_LAYER = 0
+
 
 def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
     """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3) or
