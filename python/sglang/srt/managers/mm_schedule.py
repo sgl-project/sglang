@@ -15,13 +15,12 @@ from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
-from sglang.srt.multimodal.mm_utils import hip_dp_encoder_batches_vit
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     CudaIpcTensorTransportProxy,
 )
-from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
+from sglang.srt.runtime_context import get_exec, get_mm, get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
 from sglang.srt.utils.async_probe import maybe_assert_sum
 
@@ -1331,17 +1330,21 @@ def _encode_frame_group_request(
 
 
 def _batch_vit_across_requests() -> bool:
-    """Whether chunked prefill encodes the images of all requests in one ViT call.
-
-    CUDA and NPU batch across requests. XPU keeps one ViT call per request, and
-    so does ROCm, where one large cross-request batch regressed CI (#32415),
-    except when the DP encoder has more than one rank to split the batch over.
-    """
+    """Whether chunked prefill encodes the images of all requests in one ViT call."""
     if _is_xpu:
         return False
-    if _is_hip:
-        return hip_dp_encoder_batches_vit()
-    return True
+    if not _is_hip:
+        return True
+    # ROCm CI regressed with one large cross-request ViT batch, so ROCm batches
+    # only where the DP encoder splits it over several attention-TP ranks, and not
+    # where outputs must not depend on other requests (deterministic inference) or
+    # where each batch composition would capture its own ViT CUDA graph.
+    return (
+        get_mm().mm_enable_dp_encoder
+        and get_parallel().attn_tp_size > 1
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+    )
 
 
 def _get_chunked_prefill_embedding(

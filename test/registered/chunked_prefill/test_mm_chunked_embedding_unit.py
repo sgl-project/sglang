@@ -26,7 +26,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
-from sglang.srt.runtime_context import get_context, get_mm, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_mm, get_parallel
 from sglang.srt.session.session_controller import SessionController
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -230,6 +230,54 @@ def test_tensor_encoder_chunks_survive_cache_pressure(
     )
     assert torch.equal(chunk, _encoder_tensor(items))
     assert mm_schedule.embedding_cache.current_size <= cache_bytes
+
+
+@pytest.mark.parametrize(
+    "dp_encoder, attn_tp_size, deterministic, vit_cuda_graph, batch_sizes",
+    [
+        (True, 2, False, False, [2]),
+        (True, 1, False, False, [1, 1]),
+        (False, 2, False, False, [1, 1]),
+        (True, 2, True, False, [1, 1]),
+        (True, 2, False, True, [1, 1]),
+    ],
+)
+def test_rocm_batches_vit_across_requests_only_for_the_data_parallel_encoder(
+    monkeypatch, dp_encoder, attn_tp_size, deterministic, vit_cuda_graph, batch_sizes
+):
+    """The DP encoder splits the images of one ViT call over the attention-TP
+    ranks, so one-image requests encoded one by one leave all but one rank idle."""
+    monkeypatch.setattr(mm_schedule, "_is_hip", True)
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    items = _make_items()[:2]
+    calls = []
+
+    def encoder(batch):
+        calls.append(len(batch))
+        return _encoder_tensor(batch)
+
+    with (
+        get_mm().override(mm_enable_dp_encoder=dp_encoder),
+        get_parallel().override(
+            tp_size=attn_tp_size,
+            attn_tp_size=attn_tp_size,
+            moe_tp_size=attn_tp_size,
+        ),
+        get_exec().deterministic.override(enable_deterministic_inference=deterministic),
+        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(vit_cuda_graph),
+    ):
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encoder,
+            items,
+            [0, 1, 2],
+            [0, 0],
+            [TOTAL_LEN, TOTAL_LEN],
+            [[item.offsets[0]] for item in items],
+            torch.zeros(2 * TOTAL_LEN, dtype=torch.long),
+        )
+
+    torch.testing.assert_close(chunk, _encoder_tensor(items), rtol=0, atol=0)
+    assert calls == batch_sizes
 
 
 def test_by_item_mismatched_cache_entry_is_reencoded():
