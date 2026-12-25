@@ -476,6 +476,12 @@ def forward_dsa_prepare_npu(
         )
     elif (
         is_npu_arch35()
+        # SGLANG_NPU_USE_MULTI_STREAM is the single opt-in switch for this
+        # overlap: m.alt_stream alone must not enable it. Stock models may
+        # allocate auxiliary streams unconditionally for their own overlaps
+        # (e.g. KimiK3LinearModel on non-HIP platforms), and those streams
+        # must not silently turn this NPU-specific decode overlap on.
+        and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
         and m.alt_stream is not None
         and m.rotary_emb is None
         # The indexer shares m.alt_stream; if it applies RoPE itself
