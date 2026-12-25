@@ -66,7 +66,8 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
@@ -82,7 +83,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
     stack_or_compose_fused_lora,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
@@ -237,7 +237,6 @@ def _weight_only_fp8_param_map(
 
 
 def _apply_generic_fp8_updates(
-    module: torch.nn.Module,
     entries: list[tuple[str, torch.Tensor, Any]],
     model_params: dict[str, torch.nn.Parameter],
     offload_managers: list,
@@ -400,7 +399,6 @@ def _load_weights_into_module(
         fp8_linears = _weight_only_fp8_linears(module)
         if fp8_linears:
             _apply_generic_fp8_updates(
-                module,
                 list(weights_iter),
                 model_params,
                 offload_managers,

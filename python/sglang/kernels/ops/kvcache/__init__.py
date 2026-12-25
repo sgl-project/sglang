@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import KernelBackend
@@ -59,6 +60,7 @@ _TRITON_KERNELS = [
     ("kv_read_table", "build_kv_read_table"),
     ("kv_read_table", "build_kv_read_table_packed"),
     ("cache_move", "set_kv_buffer_prefix_valid_tiled"),
+    ("cache_move", "store_cache_fp8"),
     ("cache_move", "copy_all_layer_kv_cache_tiled"),
     ("mla_buffer", "set_mla_kv_buffer_triton"),
     ("mla_buffer", "get_mla_kv_buffer_triton"),
@@ -73,4 +75,16 @@ register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
+)
+register_op(
+    "kvcache.gather_pages",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="peer_page_gather",
+)
+register_op(
+    "kvcache.scatter_pages",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="peer_page_gather",
 )

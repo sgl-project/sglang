@@ -799,6 +799,7 @@ class TestTriFactorySizing(_PoolTestCase):
                     kw = self._factory_kwargs(
                         enable_mamba_extra_buffer=True,
                         enable_mamba_extra_buffer_lazy=True,
+                        disable_overlap_schedule=False,
                         lazy_compaction=True,
                     )
                     with get_parallel().override(attn_dcp_size=1):
@@ -945,9 +946,6 @@ class TestTriFactorySizing(_PoolTestCase):
                                 ),
                             ),
                             patch.object(
-                                cfg, "_should_enable_lazy_compaction", return_value=True
-                            ),
-                            patch.object(
                                 cfg, "mamba_cache_chunk_size", return_value=64
                             ),
                             patch.object(
@@ -987,6 +985,10 @@ class TestTriFactorySizing(_PoolTestCase):
                                 ),
                             )
                             pool = storage.requests
+                        self.assertTrue(
+                            storage.allocator.full_attn_allocator.lazy_compaction
+                        )
+                        self.assertIsNotNone(storage.allocator.forward_steps)
                         self.assertEqual(pool.enable_mamba_extra_buffer_lazy, lazy)
                         state = storage.allocator.state
                         allocator = state.slots
@@ -1031,7 +1033,7 @@ class TestTriFactorySizing(_PoolTestCase):
         from types import SimpleNamespace
 
         from sglang.srt.managers.req import ReqKvInfo
-        from sglang.srt.managers.schedule_batch import _gather_mamba_track_indices
+        from sglang.srt.mem_cache.kv.track_slots import resolve_track_slots
         from sglang.srt.runtime_context import get_parallel
 
         for lazy in (True,):
@@ -1064,9 +1066,7 @@ class TestTriFactorySizing(_PoolTestCase):
                 self.assertEqual(mapping[rows].tolist(), buffers())
                 # The device gather returns what the per-request .item() read did.
                 positions = [0, 0, 1]
-                gathered = _gather_mamba_track_indices(
-                    mapping, torch.tensor(rows), torch.tensor(positions)
-                )
+                gathered = resolve_track_slots(pool, torch.tensor(rows), positions)
                 item_reads = [
                     req.kv.mamba_ping_pong_track_buffer[pos].item()
                     for req, pos in zip(reqs, positions)
