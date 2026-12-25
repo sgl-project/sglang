@@ -30,6 +30,7 @@ class NpuDwdpManager:
 
     def _collect_weight_specs(self, model):
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUMXFP8MoEMethod,
             NPUW4A8Int8MoEMethod,
         )
         from sglang.srt.layers.moe.dwdp.layout import build_layer_weight_specs
@@ -53,7 +54,12 @@ class NpuDwdpManager:
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
                 kernel = getattr(experts, name.replace("_weight", "_kernel"), None)
-                if weight.dtype not in _DTYPES and not (
+                if weight.dtype == torch.float8_e4m3fn and isinstance(
+                    kernel, NPUMXFP8MoEMethod
+                ):
+                    # Describe the loader's [E, N, K] storage, not its GMM view.
+                    weight = weight.transpose(1, 2)
+                elif weight.dtype not in _DTYPES and not (
                     weight.dtype == torch.int32
                     and isinstance(kernel, NPUW4A8Int8MoEMethod)
                 ):
@@ -140,7 +146,10 @@ class NpuDwdpManager:
         for li, experts in layers.items():
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
-                data = weight.data.contiguous()
+                data = weight.data
+                if data.dtype == torch.float8_e4m3fn:
+                    data = data.transpose(1, 2)
+                data = data.contiguous()
                 torch.npu.current_stream(self.device).synchronize()
                 local = self._transport.publish((li, name), data, peer_pids)
                 # Drop loader storage one weight at a time. This temporary
@@ -156,10 +165,20 @@ class NpuDwdpManager:
     def _allgather_small_params(self, layers) -> None:
         for experts in layers.values():
             for name, data in experts.named_per_expert_tensors(self._local_experts):
+                # MX GMM requires matching transpose flags on weights and scales.
+                mx_scale = (
+                    name in ("w13_weight_scale", "w2_weight_scale")
+                    and getattr(experts, name.removesuffix("_scale")).dtype
+                    == torch.float8_e4m3fn
+                )
+                if mx_scale:
+                    data = data.transpose(1, 2)
                 data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
                 shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
                 dist.all_gather(shards, data, group=self._group.device_group)
                 full = torch.cat(shards, dim=0)
+                if mx_scale:
+                    full = full.transpose(1, 2)
                 if (
                     name in ("w13_weight_bias", "w2_weight_bias")
                     and experts.w13_weight.dtype == torch.float16

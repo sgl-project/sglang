@@ -85,6 +85,8 @@ def bind_expert_weights(layers, specs, transport):
                 transport.device,
                 fmt,
             )
+            if spec.dtype == torch.float8_e4m3fn:
+                weights[name] = weights[name].transpose(1, 2)
         experts.bind_full_expert_weights(weights)
         tensors[layer] = weights
     return tensors
