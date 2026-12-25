@@ -674,7 +674,7 @@ if get_platform().is_blackwell and is_flashinfer_available():
 
         major, minor = get_device_capability()
         # SM120/121: CUTLASS only.
-        # SM100/103: TRTLLM only.
+        # SM100/103: TRTLLM, see _trtllm_block_fp8_prefers_cutlass for CUTLASS.
         if major >= 12:
             return "cutlass"
         return "trtllm"
