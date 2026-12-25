@@ -333,12 +333,15 @@ sm100_family = pytest.mark.skipif(
 
 
 @sm100_family
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "mxfp8"])
 @pytest.mark.parametrize("window", [None, 511])
-def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
+def test_padded_verify_rel_bias_matches_reference(monkeypatch, window, kv_cache_dtype):
     """MTP verify on the padded FA4 attention (GQA group 6 padded to 8) with the
-    fused prologue's relative bias returns the FP32 reference result."""
+    fused prologue's relative bias returns the FP32 reference result. BF16 and MXFP8
+    caches both get the bias as rel_bias."""
     from sglang.kernels.ops.attention import flash_attention_v4 as fa4
     from sglang.kernels.ops.attention.inkling2_attn import pad_head_groups
+    from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
     from sglang.srt.models.inkling_common import inkling2_attn as model
 
     torch.manual_seed(0)
@@ -362,12 +365,30 @@ def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
     gate = torch.randn(tokens, heads * d, device="cuda").bfloat16()
     sinks = torch.randn(tokens, heads, device="cuda").bfloat16()
 
+    def quantize(x):
+        """Returns the cache data, its block scales and the values they decode to."""
+        if kv_cache_dtype != "mxfp8":
+            return x, None, x
+        data, sf = to_mxfp8(x)
+        sf = sf.view(torch.float8_e8m0fnu)
+        return data, sf, data.float() * sf.float().repeat_interleave(32, dim=-1)
+
+    kq, sfk, k_ref = quantize(kc)
+    vq, sfv, v_ref = quantize(vc)
+    _, _, q_ref = quantize(q)
+
     # The call FlashAttentionBackend.forward_extend makes for the padded layer.
-    def padded_attention(q, k, v, forward_batch, *, return_lse, **kwargs):
+    def padded_attention(
+        q, k, v, forward_batch, *, return_lse, rel_bias, q_descale=None
+    ):
         out, lse = fa4.flash_attn_with_kvcache(
             q=q,
-            k_cache=kc,
-            v_cache=vc,
+            k_cache=kq,
+            v_cache=vq,
+            sfq=q_descale,
+            sfk=sfk,
+            sfv=sfv,
+            rel_bias=rel_bias,
             page_table=page_table,
             cache_seqlens=seqused,
             cu_seqlens_q=torch.arange(
@@ -381,7 +402,6 @@ def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
             num_splits=padded_attention.num_splits,
             out=torch.empty(q.shape, dtype=torch.float32, device="cuda"),
             pack_gqa=True,
-            **kwargs,
         )
         return out, lse.T
 
@@ -392,6 +412,8 @@ def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
         num_tp_heads=heads,
         num_tp_kv_heads=kv_heads,
         padded_group=padded_group,
+        head_dim=d,
+        rel_extent=extent,
         verify_wave_splits=True,
         verify_max_splits=128,
         group_all_reduce=False,
@@ -406,7 +428,7 @@ def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
     )
     monkeypatch.setattr(model, "serving_attention_backend", lambda batch: "fa4")
     monkeypatch.setattr(
-        model, "get_model", lambda: SimpleNamespace(kv_cache_dtype="auto")
+        model, "get_model", lambda: SimpleNamespace(kv_cache_dtype=kv_cache_dtype)
     )
     monkeypatch.setattr(
         model, "get_platform", lambda: SimpleNamespace(is_sm90=False, is_sm120=False)
@@ -437,7 +459,7 @@ def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
     )
 
     ref_out, ref_lse = _rel_bias_attention_ref(
-        q, kc, vc, page_table, seqused, rel, scale, window
+        q_ref, k_ref, v_ref, page_table, seqused, rel, scale, window
     )
     weight = torch.sigmoid(gate.float().view(tokens, heads, d)) * torch.sigmoid(
         ref_lse - sinks.float()

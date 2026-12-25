@@ -41,7 +41,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
     RelLogitsProj,
-    get_inkling_relative_attention_score_mod,
     serving_attention_backend,
 )
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
@@ -753,19 +752,13 @@ class Inkling2Attention(nn.Module):
             if padded:
                 q, rel_bias = self._pad_heads(q), self._pad_heads(rel_bias)
         output_dtype = q.dtype
+        attention_kwargs = dict(rel_bias=rel_bias)
         if fa4_mxfp8:
             from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
 
             quantized_q = to_mxfp8(q.reshape(tokens, -1, self.head_dim))
             q = quantized_q.data
-            # MXFP8 dequant buffers leave no room for shared-memory bias staging.
-            attention_kwargs = dict(
-                score_mod=get_inkling_relative_attention_score_mod(self.rel_extent),
-                aux_tensors=[rel_bias],
-                q_descale=quantized_q.scale.view(torch.float8_e8m0fnu),
-            )
-        else:
-            attention_kwargs = dict(rel_bias=rel_bias)
+            attention_kwargs["q_descale"] = quantized_q.scale.view(torch.float8_e8m0fnu)
         if compact:
             output = attn(
                 q,
