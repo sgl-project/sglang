@@ -658,6 +658,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
+    _info_dumper: Optional[DsparkInfoDumper] = None
+    _sparse_verify: Optional[DFlashSparseVerify] = None
     _aux_pending: bool = False
     _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
@@ -745,6 +747,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker = None
             self.draft_model_runner = None
             self.draft_model = None
+            self._verify_planner = None
+            self._info_dumper = None
+            self._sparse_verify = None
             return
         # The earlier stages returned above: the load must join no all-rank collective.
         load_group = get_pp_stage_load_group()
@@ -1166,15 +1171,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
     def get_confidence_budget_prepare(self):
-        if self._verify_planner is None:
+        if not self._hosts_draft or self._verify_planner is None:
             return None
         return self._verify_planner.confidence_budget_prepare()
 
     def set_dspark_forced_budget_frac(self, frac: Optional[float]) -> None:
-        if self._verify_planner is not None:
-            self._verify_planner.set_forced_budget_frac(frac)
+        if not self._hosts_draft or self._verify_planner is None:
+            return
+        self._verify_planner.set_forced_budget_frac(frac)
 
     def dump_info_records(self) -> Optional[dict]:
+        if not self._hosts_draft or self._info_dumper is None:
+            return None
         dumped = self._info_dumper.dump()
         if dumped is not None:
             dumped["simulate_acc_len"] = (
@@ -1183,12 +1191,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         return dumped
 
     def clear_info_records(self) -> None:
+        if not self._hosts_draft or self._info_dumper is None:
+            return
         self._info_dumper.clear()
 
     @property
     def sparse_verify_ct(self) -> Optional[int]:
         """Verify steps accepted on the top-k support; None when it cannot run."""
-        return None if self._sparse_verify is None else self._sparse_verify.verify_ct
+        if not self._hosts_draft or self._sparse_verify is None:
+            return None
+        return self._sparse_verify.verify_ct
 
     def _maybe_build_fused_select(self) -> Optional[FusedSelect]:
         """The fused selection (SM100), or None when unsupported. Runs here: both models are loaded, and neither the
