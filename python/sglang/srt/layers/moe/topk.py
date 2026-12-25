@@ -189,8 +189,6 @@ def _use_rocm_triton_softmax_topk(
     )
 
 
-_use_aiter_topk_gating = not envs.SGLANG_ROCM_DISABLE_AITER_TOPK_GATING.get()
-
 # Above this, topk_gating is slower than fused_topk on GPU time. On gfx942 aiter's
 # shared-memory kernel (used above 1024 rows) already loses: 17.0 vs 13.5 us at 4096
 # rows, while the E=512 kernel wins at 1024 (6.5 vs 10.8 us).
@@ -214,7 +212,7 @@ def _use_aiter_topk_gating_softmax(
     )
     return (
         _use_aiter
-        and _use_aiter_topk_gating
+        and _aiter_topk_gating is not None
         and (_is_gfx95 or _is_gfx942)
         and hidden_states.shape[1] in (2560, 4096, 8192)
         and hidden_states.dtype == torch.bfloat16
@@ -273,12 +271,15 @@ if _is_cuda or _is_hip or _is_xpu:
         from sgl_kernel import topk_sigmoid, topk_softmax
     else:
         from sglang.kernels.ops.moe import topk_softmax
+_aiter_topk_gating = None
 if _use_aiter:
     try:
+        import aiter
         from aiter import biased_grouped_topk as aiter_biased_grouped_topk
         from aiter.fused_moe import fused_topk as aiter_fused_topk
     except ImportError:
         raise ImportError("aiter is required when SGLANG_USE_AITER is set to True")
+    _aiter_topk_gating = getattr(aiter, "topk_gating", None)
     from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_reduce_partials
     from sglang.kernels.ops.moe.rocm_dsv4_tp_router import (
         RouterSortInput,
@@ -1340,9 +1341,7 @@ def fused_topk(
                 num_fused_shared_experts,
                 packed_out,
             ):
-                from aiter import topk_gating
-
-                topk_gating(
+                _aiter_topk_gating(
                     topk_weights,
                     topk_ids,
                     gating_output,
