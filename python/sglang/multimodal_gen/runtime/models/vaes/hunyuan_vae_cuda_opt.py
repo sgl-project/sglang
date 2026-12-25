@@ -216,10 +216,21 @@ def _decoder_compatible(decoder: nn.Module) -> bool:
     return True
 
 
+def _decoder_runtime_compatible(decoder: nn.Module) -> bool:
+    for m in decoder.modules():
+        if m is not decoder and _has_hooks(m):
+            return False
+        if isinstance(m, nn.Conv3d):
+            w = m.weight
+            if w is None or w.ndim != 5 or not w.is_cuda:
+                return False
+    return True
+
+
 def _set_conv3d_memory_format(module: nn.Module, channels_last_3d: bool) -> None:
     fmt = torch.channels_last_3d if channels_last_3d else torch.contiguous_format
     for m in module.modules():
-        if isinstance(m, nn.Conv3d):
+        if isinstance(m, nn.Conv3d) and m.weight is not None and m.weight.ndim == 5:
             m.weight.data = m.weight.data.to(memory_format=fmt)
 
 
@@ -343,9 +354,9 @@ def _decoder_fast_forward(
 ) -> torch.Tensor:
     gate: VaeFastPathGate = self._sgl_gate
     want_fast = gate.enabled
-    if want_fast != self._sgl_channels_last_3d:
-        _set_conv3d_memory_format(self, want_fast)
-        self._sgl_channels_last_3d = want_fast
+    if not want_fast and self._sgl_channels_last_3d:
+        _set_conv3d_memory_format(self, False)
+        self._sgl_channels_last_3d = False
 
     if (
         not want_fast
@@ -357,6 +368,7 @@ def _decoder_fast_forward(
         or (self.spatial_parallel and not spatial_parallel_decode_disabled())
         or nn.modules.module._global_forward_hooks
         or nn.modules.module._global_forward_pre_hooks
+        or not _decoder_runtime_compatible(self)
     ):
         return HunyuanVideoDecoder3D.forward(self, hidden_states)
 
@@ -367,6 +379,10 @@ def _decoder_fast_forward(
     weight_dtype = self.conv_in.conv.weight.dtype
     if compute_dtype not in _SUPPORTED_DTYPES or compute_dtype != weight_dtype:
         return HunyuanVideoDecoder3D.forward(self, hidden_states)
+
+    if not self._sgl_channels_last_3d:
+        _set_conv3d_memory_format(self, True)
+        self._sgl_channels_last_3d = True
 
     x = hidden_states.to(dtype=compute_dtype).contiguous(
         memory_format=torch.channels_last_3d

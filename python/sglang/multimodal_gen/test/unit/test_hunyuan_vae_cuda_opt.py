@@ -253,3 +253,55 @@ def test_hunyuan_vae_cuda_opt_preserves_autograd_fallback():
         out = vae._decode(z)
     out.sum().backward()
     assert z.grad is not None and torch.isfinite(z.grad).all()
+
+
+def test_hunyuan_vae_cuda_opt_falls_back_on_layerwise_offload_hooks():
+    torch.manual_seed(11)
+    config = HunyuanVAEConfig(
+        arch_config=HunyuanVAEArchConfig(
+            latent_channels=4,
+            block_out_channels=(32, 32, 32, 32),
+            down_block_types=("HunyuanVideoDownBlock3D",) * 4,
+            up_block_types=("HunyuanVideoUpBlock3D",) * 4,
+            layers_per_block=1,
+            norm_num_groups=32,
+            temporal_compression_ratio=4,
+            mid_block_add_attention=False,
+        ),
+        load_encoder=False,
+    )
+    vae = AutoencoderKLHunyuanVideo(config).cuda().to(torch.float16).eval()
+    vae = maybe_optimize_hunyuan_vae(vae)
+    z = torch.randn(1, 4, 2, 4, 4, device="cuda", dtype=torch.float16)
+
+    up0 = vae.decoder.up_blocks[0]
+    target_conv = up0.resnets[0].conv1.conv
+    saved_weight = target_conv.weight.data.clone()
+    hook_called = False
+
+    def _pre_hook(_mod, _inp):
+        nonlocal hook_called
+        hook_called = True
+        target_conv.weight.data = saved_weight
+
+    def _post_hook(_mod, _inp, _out):
+        target_conv.weight.data = torch.empty(
+            0, device=saved_weight.device, dtype=saved_weight.dtype
+        )
+
+    h1 = up0.register_forward_pre_hook(_pre_hook)
+    h2 = up0.register_forward_hook(_post_hook)
+    try:
+        # Simulate layerwise offload replacing up_block conv weight with a 1D empty placeholder.
+        target_conv.weight.data = torch.empty(
+            0, device=saved_weight.device, dtype=saved_weight.dtype
+        )
+        with torch.inference_mode(), use_vae_fast_path(vae, True):
+            out = vae._decode(z)
+        assert hook_called
+        assert out.shape == (1, 3, 5, 32, 32)
+        assert torch.isfinite(out).all()
+    finally:
+        h1.remove()
+        h2.remove()
+        target_conv.weight.data = saved_weight
