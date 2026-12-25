@@ -1,76 +1,42 @@
-# Vendor card logo (new brand only)
+# Vendor provider mark (new brand only)
 
-A new vendor/brand in the cookbook landing grid needs a card logo at
-`docs/cards/logos/<org-slug>.png`. **Ask the user for the brand's logo, then generate
-the conforming PNG** — never invent, copy, or hallucinate one, and never ship a
-non-conforming file. Reference: PR #27400 (added `tencent.png` + `poolside.png`).
+Autoregressive and Diffusion overviews render a provider shelf from `docs/src/snippets/cookbook/model-index.jsx` and `docs/src/snippets/cookbook/provider-marks.jsx`. Every indexed vendor needs either an entry in `provider-marks.jsx` with transparent artwork in `docs/cards/providers/` or an entry in the `unbranded` list in `docs/scripts/tests/cookbook-model-index.test.mjs` when the vendor publishes no mark.
 
-If the org already has a card/logo, do nothing here — only update the `<Card href>`.
+If the vendor already exists in `provider-marks.jsx`, skip this guide.
 
-## Spec (match the existing logos exactly)
+## Spec
 
 | Property | Value |
 |---|---|
-| Path | `docs/cards/logos/<org-slug>.png` — lowercase, matches the `img=` in the `<Card>` |
-| Canvas | **940 × 525** px |
-| Mode | **RGBA**, fully **transparent** background |
-| Content | **Icon-only** — the brand glyph/mark (the "swirl"), **no wordmark text** |
-| Placement | centered; glyph ≈ 0.33 × width and ≈ 0.50 × height of the canvas |
+| Path | `docs/cards/providers/<org-slug>.svg` (or `.png`), or `<org-slug>-light.*` and `<org-slug>-dark.*` when the Light mark has low contrast on `#242424` |
+| Format | Transparent SVG preferred (cropped tight to the ink), or tightly cropped RGBA PNG (`<= 128px` tall) |
+| Safety | SVGs must contain no `<script>`, `<foreignObject>`, `<image>`, `<text>`, or inline `on*` handlers (enforced by `cookbook-model-index.test.mjs`) |
+| Contrast | Strongest ink reaches at least `3:1` against `#ffffff` in Light and `#242424` in Dark |
 
-Why icon-only + transparent: cards render on both light and dark backgrounds, so a baked-in
-(usually black) wordmark vanishes on dark. `deepseek.png` / `ernie.png` are 940×525 RGBA
-exemplars — eyeball your output against them.
+## 1. Source artwork
 
-## 1. Get the source
+Use the vendor's official brand asset (press kit, website SVG, or GitHub org icon). Prefer an icon-only mark cropped tight to its bounding box so wide marks scale evenly at `2rem` height inside `.sgc-mark`. Add a separate `dark` variant when the Light asset uses dark ink that blends into `#242424`.
 
-Ask the user for the brand logo (SVG preferred → crisp + already transparent; else a high-res
-transparent PNG, or a link to the official press/brand asset). Prefer an **icon-only** source;
-if they only have a full lockup, ask them to crop the glyph, or crop it yourself.
+## 2. Register and track
 
-If the user **pasted** an image inline, it may not be on disk — recover the base64 `image`
-block from the session transcript (`~/.claude/projects/<slug>/*.jsonl`) and decode it to a file.
+Add one entry keyed by the exact `docs.json` vendor group name in `docs/src/snippets/cookbook/provider-marks.jsx`:
 
-## 2. Generate (Pillow)
-
-There's no system Pillow — use a venv:
-
-```bash
-python3 -m venv /tmp/logo-venv && /tmp/logo-venv/bin/pip install -q Pillow
+```js
+"VendorName": { light: "/cards/providers/vendor.svg", ratio: 1.0 },
 ```
 
-```python
-from PIL import Image
-src = Image.open("SOURCE").convert("RGBA")        # icon-only, already transparent
-W, H = 940, 525
-target_h = round(H * 0.50)                         # glyph ≈ half the canvas height
-scale = target_h / src.height
-glyph = src.resize((round(src.width * scale), target_h), Image.LANCZOS)
-canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))   # transparent
-canvas.paste(glyph, ((W - glyph.width) // 2, (H - glyph.height) // 2), glyph)
-canvas.save("docs/cards/logos/<org-slug>.png")
+Or with Light and Dark files:
+
+```js
+"VendorName": { light: "/cards/providers/vendor-light.svg", dark: "/cards/providers/vendor-dark.svg", ratio: 1.0 },
 ```
 
-Notes:
-- **Wordmark present?** Crop to the glyph first (or ask the user for an icon-only asset). Don't
-  ship text in the logo.
-- **Solid background?** Don't auto-strip it (risky) — ask the user for a transparent source.
-- **SVG source?** Rasterize at high res first (`cairosvg` / `rsvg-convert`), then run the above.
-- If the glyph is much wider than tall, cap by width instead (≈ 0.33 × W) so it doesn't overflow.
+Track PNG assets with `git add -f docs/cards/providers/<org-slug>.png` because the root `.gitignore` ignores `*.png` repo-wide.
 
-## 3. Verify
+## 3. Validate
 
 ```bash
-sips -g pixelWidth -g pixelHeight -g hasAlpha docs/cards/logos/<org-slug>.png
-# → pixelWidth: 940   pixelHeight: 525   hasAlpha: yes
-```
-
-## 4. Wire + track + validate
-
-```bash
-# Card in the landing grid (keep card order aligned with the docs.json nav order):
-#   <Card title="<NavGroup>" mode="card"
-#         href="/cookbook/<category>/<Vendor>/<Model>"
-#         img="/cards/logos/<org-slug>.png" />
-git add -f docs/cards/logos/<org-slug>.png      # root .gitignore ignores *.png repo-wide
-cd docs && mint validate && mint broken-links    # confirms the card href + img resolve
+node docs/scripts/gen_cookbook_model_index.mjs --check
+node --test docs/scripts/tests/cookbook-model-index.test.mjs
+cd docs && mint validate && mint broken-links
 ```

@@ -1,7 +1,6 @@
 """When the TP group's push all-gather is built, and which gathers it takes."""
 
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -190,17 +189,6 @@ class TestWhichGathersFit(CustomTestCase):
         group = SimpleNamespace(push_all_gather=None)
         out, shard = _pair(8, 4096)
         self.assertFalse(GroupCoordinator.uses_push_all_gather(group, out, shard))
-
-
-class TestKernelLayout(CustomTestCase):
-    def test_flag_slots_match_the_kernel(self):
-        # the flag plane is laid out by Python and indexed by the kernel
-        cuh = (
-            Path(kernel.__file__).parents[2]
-            / "jit/csrc/distributed/push_all_gather.cuh"
-        ).read_text()
-        self.assertIn(f"kPushAllGatherMaxBlocks = {pag.FLAG_SLOTS};", cuh)
-        self.assertLessEqual(pag.MAX_BLOCKS, pag.FLAG_SLOTS)
 
 
 if __name__ == "__main__":

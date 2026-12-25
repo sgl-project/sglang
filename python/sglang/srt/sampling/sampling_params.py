@@ -204,6 +204,12 @@ def validate_custom_params(custom_params: Any) -> None:
     # msgpack IPC, and custom logit processors read it as a dict.
     try:
         msgspec.convert(custom_params, Dict[str, CustomParamValue])
+        # convert accepts arbitrary Python ints, but scheduler IPC cannot.
+        msgspec.msgpack.encode(custom_params)
+    except OverflowError:
+        raise ValueError(
+            "custom_params integers must be in the MessagePack range [-2**63, 2**64 - 1]"
+        ) from None
     except msgspec.ValidationError as e:
         raise ValueError(
             "custom_params must be an object whose values are scalars, "
