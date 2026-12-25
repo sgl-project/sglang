@@ -284,6 +284,82 @@ class Inkling2DecoderLayer(nn.Module):
             norm_eps=self.mlp_norm.eps,
         )[0]
 
+    def _attention_input_fused_cuda(self, state, messages):
+        if (
+            messages is not None
+            or not state.blocks
+            or get_platform().is_hip
+            or get_platform().is_sm120
+        ):
+            return None
+        pre_w = (
+            self.attn_norm.pre_weight if self.is_local else self.q_input_norm.pre_weight
+        )
+        norm_w = self.attn_norm.weight if self.is_local else self._qkv_norm_weight
+        if pre_w is not None or norm_w is None:
+            return None
+        norm_eps = self.attn_norm.eps if self.is_local else self.q_input_norm.eps
+        out_dtype = (
+            self.attn_norm.output_dtype
+            if self.is_local
+            else self.q_input_norm.output_dtype
+        ) or state.partial.dtype
+        sources = [x.contiguous() for x in (*state.blocks, state.partial)]
+        if not sources[0].is_cuda or sources[0].shape[-1] > 4608:
+            return None
+        from sglang.kernels.ops.attention.inkling2_attn_res import attn_res_rmsnorm
+
+        out = attn_res_rmsnorm(
+            sources,
+            None,
+            self._scaled_attn_res_query(state, "attn"),
+            norm_w,
+            normalize_values=state.attn_res.normalize_values,
+            norm_eps=norm_eps,
+            output_dtype=out_dtype,
+        )
+        if self.is_local:
+            return out[0]
+        return AttentionSources(*out.unbind(0))
+
+    def _mlp_input_fused_cuda(self, state, attention, rows, messages):
+        if (
+            messages is not None
+            or self.mlp_norm.pre_weight is not None
+            or self.mlp_norm.weight is None
+            or get_platform().is_hip
+            or get_platform().is_sm120
+        ):
+            return None
+        is_boundary = state.attn_res.is_block_boundary(self.layer_id)
+        if is_boundary:
+            blocks, partial_t, addend_t = [*state.blocks, state.partial], attention, None
+        else:
+            blocks, partial_t, addend_t = state.blocks, state.partial, attention
+        if rows is not None:
+            window = slice(rows[0], rows[0] + rows[1])
+            blocks = [b[window] for b in blocks]
+            partial_t = partial_t[window]
+            if addend_t is not None:
+                addend_t = addend_t[window]
+        sources = [x.contiguous() for x in (*blocks, partial_t)]
+        if not sources[0].is_cuda or sources[0].shape[-1] > 4608:
+            return None
+        if addend_t is not None:
+            addend_t = addend_t.contiguous()
+        from sglang.kernels.ops.attention.inkling2_attn_res import attn_res_rmsnorm
+
+        out = attn_res_rmsnorm(
+            sources,
+            addend_t,
+            self._scaled_attn_res_query(state, "mlp"),
+            self.mlp_norm.weight,
+            normalize_values=state.attn_res.normalize_values,
+            norm_eps=self.mlp_norm.eps,
+            output_dtype=self.mlp_norm.output_dtype or sources[0].dtype,
+        )
+        return out[0]
+
     def forward(self, state, positions, forward_batch, *, pass_idx=0, messages=None):
         conv_layer_id = self.config.conv_layer_id(self.layer_id, pass_idx)
         with (
@@ -298,6 +374,8 @@ class Inkling2DecoderLayer(nn.Module):
             attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
         else:
             attn_input, mlp_msg = self._attention_input_sm120(state, messages)
+        if attn_input is None:
+            attn_input = self._attention_input_fused_cuda(state, messages)
         if attn_input is None:
             attn_input = self._attention_input(
                 state.attention_input(self.layer_id), messages
@@ -324,6 +402,8 @@ class Inkling2DecoderLayer(nn.Module):
             mlp_input = self._mlp_input_sm120(state, attention, messages, mlp_msg)
         else:
             mlp_input = None
+        if mlp_input is None:
+            mlp_input = self._mlp_input_fused_cuda(state, attention, rows, messages)
         if mlp_input is None:
             mlp_input = state.mlp_input(self.layer_id, attention, rows)
             if messages is not None:
@@ -521,6 +601,31 @@ class Inkling2CausalLLM(nn.Module):
                     self.norm.weight,
                     norm_eps=self.norm.eps,
                 )[0]
+        if (
+            hidden is None
+            and not get_platform().is_hip
+            and not get_platform().is_sm120
+            and self.norm.pre_weight is None
+            and self.norm.weight is not None
+            and state.partial.is_cuda
+            and state.partial.shape[-1] <= 4608
+        ):
+            out_q = self.attn_res.scaled_query("output", 0)
+            if out_q is None:
+                raw_q = self.attn_res.output_query
+                out_q = raw_q.float() * (raw_q.shape[-1] ** -0.5)
+            from sglang.kernels.ops.attention.inkling2_attn_res import attn_res_rmsnorm
+
+            sources = [x.contiguous() for x in (*state.blocks, state.partial)]
+            hidden = attn_res_rmsnorm(
+                sources,
+                None,
+                out_q,
+                self.norm.weight,
+                normalize_values=state.attn_res.normalize_values,
+                norm_eps=self.norm.eps,
+                output_dtype=self.norm.output_dtype or state.partial.dtype,
+            )[0]
         if hidden is None:
             hidden = self.norm(state.compute_output())
         if captures is not None:
