@@ -373,6 +373,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 def _handle_dspine2(server_args: ServerArgs) -> None:
     from sglang.srt.configs.dspine2 import Qwen4DSpine2Config
     from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+    from sglang.srt.runtime_context import attn_dcp_size_of
 
     cfg = resolving_view(server_args)
     if not cfg.device.startswith("cuda") or not current_platform.is_cuda():
@@ -382,7 +383,7 @@ def _handle_dspine2(server_args: ServerArgs) -> None:
         or cfg.pp_size != 1
         or attn_dp_enabled_of(cfg)
         or cfg.attn_cp_size != 1
-        or cfg.attn_dcp_size != 1
+        or attn_dcp_size_of(cfg) != 1
         or cfg.disaggregation_mode != "null"
     ):
         raise ValueError("DSPINE2 requires TP-only colocated serving (TP=1/2/4/8/16).")

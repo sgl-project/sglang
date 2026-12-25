@@ -43,7 +43,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import (
     get_exec, get_model, get_parallel, get_schedule, get_spec, mamba_track_grid,
 )
@@ -606,7 +606,11 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self._need_mamba_verify_commit = mambaish_config(
             target_runner.model_config
         ) is not None and hasattr(attn_backend, "update_mamba_state_after_mtp_verify")
-        verify_backend = attn_backend.resolve(ForwardMode.TARGET_VERIFY)
+        verify_backend = (
+            attn_backend.target_verify_backend()
+            if hasattr(attn_backend, "target_verify_backend")
+            else attn_backend
+        )
         linear_backend = getattr(verify_backend, "linear_attn_backend", verify_backend)
         if not hasattr(linear_backend, "state_layer_cache") or not self._need_mamba_verify_commit:
             raise ValueError("DSPINE2 requires a target GDN backend with verify-state commit support.")
@@ -1724,7 +1728,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                     num_correct_drafts_out=accept_len,
                     num_accept_tokens_out=commit_lens,
                     bonus_tokens_out=bonus,
-                    out_tokens_out=out_tokens,
+                    out_tokens=out_tokens,
                     prefix_lens=prefix_lens[:bs],
                     new_seq_lens_out=new_seq_lens,
                 )
