@@ -2157,6 +2157,9 @@ class Envs:
     # None = unset = 1280; 0 = no total, only the per-source caps.
     SGLANG_MM_RS_MAX_REQUEST_MB = EnvInt(None)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
+    # Replay a single Gemma 4 audio clip's encoder from a CUDA graph (per
+    # frame-count bucket, TP 1).
+    SGLANG_GEMMA4_AUDIO_CUDA_GRAPH = EnvBool(True)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
     # Name every media identity of a request in its KV namespace, even those its
     # padded prompt binds; requests then share KV only with identical media lists.
