@@ -890,6 +890,7 @@ class Scheduler(
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
+        self.init_qsa_truncation_align()
         self.init_mamba_truncation_align()
         self.check_truncation_align_fits_chunk()
 
@@ -2269,6 +2270,21 @@ class Scheduler(
                 self.truncation_align_size, dsa_index_kpool
             )
 
+    def init_qsa_truncation_align(self):
+        """Compressed QSA asserts that every extend's prefix is a whole number
+        of compress groups, so a chunk cut short of its prompt must end on that
+        grid. Use the LCM to preserve any existing alignment."""
+        ratio = getattr(
+            self.token_to_kv_pool_allocator.get_kvcache(), "qsa_compress_ratio", 1
+        )
+        if ratio <= 1:
+            return
+
+        if self.truncation_align_size is None:
+            self.truncation_align_size = ratio
+        else:
+            self.truncation_align_size = math.lcm(self.truncation_align_size, ratio)
+
     def init_mamba_truncation_align(self):
         """Fold the prefill cut grid into the truncation alignment."""
         self.truncation_align_size = prefill_alignment(
@@ -2303,6 +2319,24 @@ class Scheduler(
             f"under deterministic inference, lowering "
             f"SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE also helps."
         )
+
+    def chunked_prefill_size_for_next_batch(self) -> Optional[int]:
+        """The chunked request's dynamic chunk size when it can make progress,
+        else the static `--chunked-prefill-size`."""
+        static_size = self.chunked_prefill_size
+        req = self.chunked_req
+        if req is None or self.dynamic_chunk_sizer is None:
+            return static_size
+        dynamic_size = self.dynamic_chunk_sizer.predict(req.prefix_len)
+        if dynamic_size is None:
+            return static_size
+        align = self.truncation_align_size
+        remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if align is not None and dynamic_size < min(align, remaining):
+            # The cut is floored onto the alignment and would admit nothing;
+            # `check_truncation_align_fits_chunk` keeps the static size at one unit.
+            return static_size
+        return dynamic_size
 
     def _validate_bidir_prompt_cut(self, req: Req) -> Optional[str]:
         if req.bidir_prefix_len < 0:
@@ -5694,6 +5728,16 @@ class Scheduler(
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+            elif adder.chunked_req_unschedulable:
+                # Waiting would stall the queue forever: abort it at the next
+                # step, as a client abort.
+                self._pending_chunked_abort_req = resumed_req
+                self._pending_chunked_abort_reason = FINISH_ABORT(
+                    "The request cannot be scheduled: its next prefill chunk "
+                    "does not fit the sliding-window KV pool beside the rows "
+                    "it holds. Use a larger pool or a smaller chunk size.",
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
 
         running_loras = (
             self._prefill_running_loras(adder=adder, running_batch=running_batch)
@@ -5784,13 +5828,7 @@ class Scheduler(
         running_batch: ScheduleBatch,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
     ) -> PrefillAdder:
-        # Determine chunked_prefill_size for this batch
-        chunked_prefill_size = self.chunked_prefill_size
-        if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
-            history_len = self.chunked_req.prefix_len
-            dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
-            if dynamic_size is not None:
-                chunked_prefill_size = dynamic_size
+        chunked_prefill_size = self.chunked_prefill_size_for_next_batch()
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = len(running_batch.reqs) if self.is_mixed_chunk else 0
 

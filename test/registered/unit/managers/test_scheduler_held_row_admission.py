@@ -220,6 +220,40 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertEqual(built.exception.args[0], ["first", "third"])
         self.assertEqual(list(s.waiting_queue), [second])
 
+    def test_a_continuation_that_can_never_fit_is_aborted_next_step(self):
+        for unschedulable in (False, True):
+            with self.subTest(unschedulable=unschedulable):
+
+                class _Waits(_Adder):
+                    def add_chunked_req(self, req, chunk_tokens, align=None):
+                        self.chunked_req_waits = True
+                        self.chunked_req_unschedulable = unschedulable
+                        return req
+
+                chunked = _Req(holds_row=True, rid="chunked", input_len=4)
+                s = self._scheduler(
+                    running=[], final_chunk=chunked, waiting=[], adder_class=_Waits
+                )
+                s._pending_chunked_abort_req = None
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    batch, _ = s._get_new_batch_prefill_raw(
+                        prefill_delayer_single_pass=None,
+                        running_batch=ScheduleBatch(reqs=[]),
+                    )
+                self.assertIsNone(batch)
+                if unschedulable:
+                    self.assertIs(s._pending_chunked_abort_req, chunked)
+                    reason = s._pending_chunked_abort_reason
+                    self.assertIn("sliding-window KV pool", reason.message)
+                    self.assertEqual(reason.status_code, 503)
+                else:
+                    self.assertIsNone(s._pending_chunked_abort_req)
+
 
 if __name__ == "__main__":
     unittest.main()

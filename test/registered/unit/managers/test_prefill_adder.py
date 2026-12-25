@@ -17,6 +17,7 @@ from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     BlockConstraint,
@@ -34,6 +35,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
 )
 from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.kv.advance import retire_window_rows
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite, WindowRetirement
 from sglang.srt.mem_cache.page_interleave import PageShardSpec
 from sglang.srt.mem_cache.prefill_budget import (
@@ -46,7 +48,9 @@ from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -79,6 +83,7 @@ def tearDownModule():
 def setUpModule():
     for target in (
         "sglang.srt.mem_cache.prefill_budget.window_retirement",
+        "sglang.srt.mem_cache.window_retirement.window_retirement",
         "sglang.srt.managers.scheduler.window_retirement",
     ):
         patcher = patch(target, return_value=WindowRetirement(0, 0, 1))
@@ -602,6 +607,274 @@ class TestPrefillAdder(CustomTestCase):
                 req.full_untruncated_fill_ids = list(range(300))
                 _add_req(adder, req)
                 self.assertEqual(req.extend_len, expected)
+
+    def test_qsa_chunk_cuts_land_on_the_compress_ratio_grid(self):
+        # Compressed QSA asserts that every extend's prefix is a whole number of
+        # compress groups. Exact chunk fill bills raw lengths, so a cut's budget
+        # can be off that grid; the cut still lands on it.
+        kv_pool = SimpleNamespace(qsa_compress_ratio=4)
+        scheduler = SimpleNamespace(
+            truncation_align_size=None,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kv_pool),
+        )
+        Scheduler.init_qsa_truncation_align(scheduler)
+        align = scheduler.truncation_align_size
+        self.assertEqual(align, 4)
+        # Radix cache off: no prefix sharing, so exact chunk fill stays on.
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 32768
+        # ignore_eos requests (sent by bench_serving) take the same cut.
+        for site in ("admission", "ignore_eos"):
+            with (
+                self.subTest(site=site),
+                patch.object(
+                    prefill_admission, "_use_exact_chunk_fill", return_value=True
+                ),
+            ):
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=102
+                )
+                req = self.create_shared_req(site)
+                req.sampling_params.ignore_eos = site == "ignore_eos"
+                req.full_untruncated_fill_ids = list(range(300))
+                req.origin_input_ids = req.full_untruncated_fill_ids
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=align
+                )
+                self.assertEqual(req.extend_len, 100)
+
+    def test_continuation_cut_by_free_memory_lands_on_the_alignment(self):
+        # The next chunk's prefix starts where a continuation is cut, so a cut
+        # at the free-memory cap lands on the alignment too (compressed QSA
+        # asserts it), and one the floor empties waits. A running decode
+        # reserves 27 tokens of the free pages (page size 4).
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = [self.create_mock_req("decode", priority=0, max_new_tokens=27)]
+        cases = (
+            # (alignment, free tokens, shortest-prefill-first limit,
+            #  prompt tokens after the prefix, chunk or None to wait)
+            (4, 132, None, 300, 104),  # budget 105: floored onto the grid
+            (4, 132, None, 103, 103),  # the last chunk may end anywhere
+            (4, 28, None, 300, None),  # budget 1: floored to nothing, so it waits
+            # The room kept for shorter requests still leaves one unit; waiting
+            # would keep them out too.
+            (8, 4096, 4, 300, 8),
+        )
+        for align, available, limit, rest, expected in cases:
+            with self.subTest(align=align, available=available, limit=limit):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(running),
+                    page_size=4,
+                    rem_chunk_tokens=16384,
+                )
+                req = self.create_shared_req("continuation")
+                req.prefix_len = 128
+                req.full_untruncated_fill_ids = list(range(128 + rest))
+                chunk_tokens = adder.chunk_budget(req) if limit is None else limit
+                adder.add_chunked_req(req, chunk_tokens, align)
+                if expected is None:
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertTrue(adder.chunked_req_waits)
+                else:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(req.extend_len, expected)
+
+    def test_dynamic_chunk_below_the_alignment_falls_back_to_the_static_size(self):
+        # Under pipeline parallelism the predictor rounds to max(page_size, 64),
+        # so it can return less than one alignment unit (here a 4,096-token
+        # FlashInfer tile); floored onto the alignment, that chunk would admit
+        # nothing and stall the queue every pass.
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        cases = (
+            # (predicted, alignment, prompt tokens after the prefix, free KV
+            #  tokens, chunk size, extend or None to wait)
+            (3328, 4096, 8192, 65536, 4096, 4096),  # below one unit: static size
+            (3328, 4096, 8192, 4000, 4096, None),  # free KV below one unit: waits
+            (1024, 4096, 3000, 65536, 4096, 3000),  # below the final tail: static
+            (3328, 4096, 3000, 65536, 3328, 3000),  # covers the final tail: kept
+            (5120, 4096, 8192, 65536, 5120, 4096),  # at least one unit: kept
+            (3328, None, 8192, 65536, 3328, 3328),  # nothing to align to
+            (None, 4096, 8192, 65536, 4096, 4096),  # no prediction: static size
+        )
+        for predicted, align, rest, available, chunk, extend in cases:
+            with self.subTest(predicted=predicted, align=align, rest=rest):
+                req = self.create_shared_req("continuation")
+                req.prefix_len = 4096
+                req.full_untruncated_fill_ids = list(range(4096 + rest))
+                scheduler = SimpleNamespace(
+                    chunked_prefill_size=4096,
+                    truncation_align_size=align,
+                    chunked_req=req,
+                    dynamic_chunk_sizer=SimpleNamespace(predict=lambda _: predicted),
+                )
+                chunk_size = Scheduler.chunked_prefill_size_for_next_batch(scheduler)
+                self.assertEqual(chunk_size, chunk)
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=chunk_size,
+                )
+                adder.add_chunked_req(req, adder.chunk_budget(req), align)
+                if extend is None:
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertTrue(adder.chunked_req_waits)
+                else:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(req.extend_len, extend)
+
+    def test_lone_prompt_on_a_small_window_pool_finishes_on_the_alignment(self):
+        # Deterministic FlashInfer aligns cuts to 4,096 tokens. A continuation's
+        # extend first retires its window rows behind the frontier; priced with
+        # them held, an aligned chunk never fits a small window pool, and the
+        # lone prompt waits forever.
+        window, align, prompt = 1024, 4096, 65536
+        for pool, chunk, overlap in (
+            (12288, 8192, False),
+            (20480, 8192, True),
+            (36864, 16384, True),
+        ):
+            with self.subTest(pool=pool, chunk=chunk, overlap=overlap):
+                cuts, unschedulable = self._run_lone_window_prompt(
+                    pool, chunk, align, window, prompt, overlap
+                )
+                self.assertEqual(cuts[-1], prompt)
+                self.assertEqual([c % align for c in cuts], [0] * len(cuts))
+                self.assertFalse(unschedulable)
+
+    def test_continuation_no_holder_can_make_room_for_is_unschedulable(self):
+        # With overlap the second chunk retires nothing. Beside the 8,192 rows
+        # the first chunk holds, no 4,096-token chunk fits a 12,288-row window
+        # pool, so waiting cannot help. Rows another request holds come back:
+        # then one unit and a page are enough, also below the window's length.
+        prompt, chunk = 65536, 8192
+        for pool, window, align, overlap, others, unschedulable in (
+            (12288, 1024, 4096, True, 0, True),
+            (20480, 1024, 4096, True, 8192, False),
+            (12289, 1024, 4096, True, 1, False),
+            (16384, 8192, 4096, False, 8192, False),
+            (16384, 8192, None, False, 8192, False),
+            (12288, 1024, 8192, False, 4096, False),  # 1,024 rows left after retiring
+        ):
+            with self.subTest(pool=pool, window=window, align=align, others=others):
+                cuts, verdict = self._run_lone_window_prompt(
+                    pool, chunk, align, window, prompt, overlap, others=others
+                )
+                self.assertEqual(cuts, [chunk])
+                self.assertEqual(verdict, unschedulable)
+
+    def test_waiting_continuation_of_a_prefix_cache_is_not_unschedulable(self):
+        # Its published rows become evictable, so the rows it holds now do not
+        # show that waiting cannot help.
+        self.mock_token_allocator.swa_available_size.return_value = 64
+        self.mock_token_allocator.full_available_size.return_value = 100_000
+        self.mock_token_allocator.available_size.return_value = 100_000
+        self.mock_token_allocator.size_swa = 128
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_tree_cache.sliding_window_size = 128
+        req = self.create_mock_req("chunked", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(500))
+        req.kv.set_row_len(64)
+        req.prefix_len = 64
+        adder = self._swa_budget_adder(page_size=64, rem_chunk_tokens=128)
+        adder.add_chunked_req(req, adder.chunk_budget(req))
+        self.assertTrue(adder.chunked_req_waits)
+        self.assertFalse(adder.chunked_req_unschedulable)
+
+    def _run_lone_window_prompt(
+        self, pool, chunk, align, window, prompt, overlap, *, others=0
+    ):
+        """The cut after each chunk of a lone prompt whose first chunk ran, and
+        whether the pass it waits in finds it unschedulable: each pass admits
+        its continuation, which then extends as the scheduler does. Another
+        request holds ``others`` window rows."""
+        free = {"swa": pool - chunk - others}
+        allocator = self.mock_token_allocator
+        allocator.swa_available_size.side_effect = lambda: free["swa"]
+        allocator.full_available_size.return_value = 1_000_000
+        allocator.available_size.return_value = 1_000_000
+        allocator.size_swa = pool
+        cache = self.mock_tree_cache
+        cache.supports_swa.return_value = True
+        cache.supports_prefix_sharing.return_value = False
+        cache.sliding_window_size = window
+        cache.window_retention.side_effect = lambda req: (("swa", window, None),)
+        rows = torch.arange(prompt).reshape(1, -1)
+
+        def advance(req, frontier, *, window, window_sub_pool, **kwargs):
+            def release(ids, start_pos):
+                free["swa"] += len(ids)
+
+            retire_window_rows(
+                req,
+                frontier,
+                window_sub_pool=window_sub_pool,
+                sliding_window_size=window,
+                page_size=1,
+                req_to_token_pool=SimpleNamespace(req_to_token=rows),
+                token_to_kv_pool_allocator=None,
+                supports_prefix_sharing=False,
+                retain_floor=kwargs["retain_floor"],
+                eviction_interval=kwargs["eviction_interval"],
+                reprefill_tail_tokens=kwargs["reprefill_tail_tokens"],
+                free_segment=release,
+            )
+
+        cache.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=SimpleNamespace(advance=advance)
+        )
+        req = self.create_mock_req("lone", priority=0, max_new_tokens=16)
+        req.full_untruncated_fill_ids = list(range(prompt))
+        req.kv.req_pool_idx = 0
+        req.kv.set_row_len(chunk)
+        req.prefix_len = chunk
+        req.extend_batch_idx = 1
+        # With overlap the previous chunk may still run: retirement lags a chunk.
+        retirement = WindowRetirement(
+            chunk if overlap else 0,
+            0,
+            1,
+            shares_prefixes=False,
+            prefill_waits_for_result=overlap,
+        )
+        cuts = [chunk]
+        with (
+            patch(
+                "sglang.srt.mem_cache.prefill_budget.window_retirement",
+                return_value=retirement,
+            ),
+            patch(
+                "sglang.srt.mem_cache.window_retirement.window_retirement",
+                return_value=retirement,
+            ),
+        ):
+            while req.prefix_len < prompt:
+                adder = self._swa_budget_adder(page_size=1, rem_chunk_tokens=chunk)
+                adder.add_chunked_req(req, adder.chunk_budget(req), align)
+                if adder.chunked_req_waits:
+                    return cuts, adder.chunked_req_unschedulable
+                self.assertFalse(adder.chunked_req_unschedulable)
+                # The extend retires window rows, then takes its own.
+                retire_batch_windows(
+                    SimpleNamespace(
+                        tree_cache=cache,
+                        token_to_kv_pool_allocator=allocator,
+                        forward_mode=ForwardMode.EXTEND,
+                        reqs=[req],
+                        prefix_lens=[req.prefix_len],
+                    )
+                )
+                free["swa"] -= req.extend_len
+                self.assertGreaterEqual(free["swa"], 0)
+                req.kv.set_row_len(req.extend_end)
+                req.prefix_len = req.extend_end
+                req.extend_batch_idx += 1
+                cuts.append(req.prefix_len)
+        return cuts, False
 
     def test_mamba_branch_cut_respects_prefill_alignment(self):
         """A branch below the cut alignment must not admit an empty chunk;

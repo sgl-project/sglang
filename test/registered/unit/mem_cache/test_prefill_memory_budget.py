@@ -383,6 +383,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             full_evictable_size=lambda: 0,
             window_evictable_size=lambda component: 0,
             supports_prefix_sharing=lambda: False,
+            supports_swa=lambda: False,
             window_checkpoint_interval=lambda: 0,
             window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
