@@ -162,6 +162,8 @@ pub async fn serve(
     http_layer: Option<HttpLayer>,
     generate_hook: Option<Arc<dyn GenerateHook>>,
     generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
+    // Whether native `/generate` keeps the bodies the MM processor asks for.
+    keep_received_body: bool,
     // The runtime's shutdown signal, shared with every worker stage: it fires
     // (disconnects) when `Runtime::request_shutdown` drops the sender, at
     // which point `serve` stops accepting and its in-flight handlers are
@@ -235,16 +237,20 @@ pub async fn serve(
 
     // No body limit, matching the Python server.
     let core = state.core.clone();
+    let processing = super::multimodal_processing::MultimodalProcessing(state.clone());
     let responses_state = state.clone();
     let mut app = router
         .with_state(state)
         .merge(hicache::routes(hicache_manager))
         .layer(axum::extract::DefaultBodyLimit::disable());
     if let Some(http_layer) = http_layer {
-        app = pre_generate::apply(app, &http_layer, core);
+        app = pre_generate::apply(app, &http_layer, core.clone(), processing);
     }
     // Outside the embedding package's layers, so they read decompressed bodies.
     app = request_decompression::apply(app, &server_args);
+    if keep_received_body {
+        app = request_decompression::keep_received_bodies(app, core);
+    }
     // Python's generation wrappers (`/vertex_generate`, `/invocations`)
     // rewrite the request and send it back through everything above, so a
     // wrapped generate is relayed and parsed like a direct one.

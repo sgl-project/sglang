@@ -385,8 +385,8 @@ def _validate_config(*, kv_pool, context_len: int, max_context_len: int) -> None
         raise ValueError("Step5 sparse attention requires the hybrid SWA KV pool")
     if kv_pool.page_size != STEP5_PAGE_SIZE:
         raise ValueError(f"Step5 indexer kernels require page size {STEP5_PAGE_SIZE}")
-    if kv_pool.full_kv_pool.dtype != torch.bfloat16:
-        raise ValueError("Step5 sparse attention requires BF16 KV cache")
+    if kv_pool.full_kv_pool.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        raise ValueError("Step5 sparse attention requires BF16 or FP8 E4M3 KV cache")
     if kv_pool.post_capture_active:
         raise ValueError("Step5 indexer state requires an allocated full KV pool")
     if not is_deep_select_supported():
@@ -830,4 +830,6 @@ class Step5AttnBackend(AttentionBackend):
             out=out,
             scale=layer.scaling,
             region_size=self.region_size,
+            k_scale=layer.k_scale_float,
+            v_scale=layer.v_scale_float,
         )

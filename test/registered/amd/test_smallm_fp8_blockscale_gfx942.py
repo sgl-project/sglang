@@ -3,16 +3,14 @@ import unittest
 from unittest import mock
 
 import torch
-
 from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx942 as B
+from sglang.kernels.ops.gemm.smallm_fp8_blockscale_gfx942 import prebuilt as P
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
 
-MS = (1, 2, 7, 15, 16, 17, 31, 32, 33, 40, 47, 48, 49, 63, 64, 65, 69, 70, 89, 90)
-MS += (96, 97, 128, 129, 144, 145, 160, 161, 191, 192, 193, 200, 233, 255, 256, 257)
 OFF = {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}
 
 
@@ -21,25 +19,43 @@ def _x(m, k, kind):
         return torch.randn(m, k, device="cuda").bfloat16()
     # every 128-wide group gets its own magnitude, 2^-10 .. 2^10
     e = torch.randint(-10, 11, (m, k // 128, 1), device="cuda").float()
-    return (
-        (torch.randn(m, k // 128, 128, device="cuda") * torch.exp2(e))
-        .view(m, k)
-        .bfloat16()
-    )
+    x = torch.randn(m, k // 128, 128, device="cuda") * torch.exp2(e)
+    return x.view(m, k).bfloat16()
 
 
 def _w(n, k):
     from aiter.ops.shuffle import shuffle_weight
 
     wq = (torch.randn(n, k, device="cuda") * 0.5).to(torch.float8_e4m3fnuz)
-    ws = torch.rand(n // 128, k // 128, device="cuda") * 1e-2 + 1e-3
+    ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2 + 1e-3
     return shuffle_weight(wq, (16, 16)), ws
 
 
-def _linear(x, wq, ws):
+def _linear(x, wq, ws, xs=None):
     return fp8_utils.aiter_w8a8_block_fp8_linear(
-        x, wq, [128, 128], ws, bpreshuffled=True
+        x, wq, [128, 128], ws, input_scale=xs, bpreshuffled=True
     )
+
+
+def _default(x, wq, ws, xs=None):
+    with mock.patch.dict(os.environ, OFF):
+        return _linear(x, wq, ws, xs)
+
+
+def _taken(nk):
+    """The row counts the tables give a kernel for a bf16 input."""
+    ms = {m for top, _ in P.SHAPES.get(nk, ()) for m in range(1, top + 1)}
+    for table in (P.SHAPES_TWO_STEP, P.SHAPES_TILED):
+        ms |= {m for row in table.get(nk, ()) for m in range(row[0], row[1] + 1)}
+    return ms
+
+
+def _edges(nk):
+    """Both ends of every range in the tables, and the row counts next to them."""
+    ends = {1, 257} | {top for top, _ in P.SHAPES.get(nk, ())}
+    for table in (P.SHAPES_TWO_STEP, P.SHAPES_TILED, P.SHAPES_TILED_QUANTIZED):
+        ends |= {m for row in table.get(nk, ()) for m in row[:2]}
+    return sorted({m + d for m in ends for d in (-1, 0, 1)} - {0})
 
 
 @unittest.skipUnless(
@@ -49,26 +65,61 @@ def _linear(x, wq, ws):
     and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx942"),
     "gfx942 (MI300X / MI325X) with AITER only",
 )
-class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
+class TestSmallMFp8PrebuiltGfx942(CustomTestCase):
     def setUp(self):
         torch.manual_seed(0)
 
+    def test_tables_do_not_overlap(self):
+        shapes = {*P.SHAPES, *P.SHAPES_TILED, *P.SHAPES_TILED_QUANTIZED}
+        self.assertFalse(shapes & {*B.SHAPES})
+
     def test_bit_identical_to_default(self):
-        for (n, k), tiles in B.SHAPES.items():
-            two = B.SHAPES_TWO_STEP.get((n, k), ())
-            taken = set(range(1, tiles[-1][0] + 1))
-            taken |= {m for lo, hi, _ in two for m in range(lo, hi + 1)}
+        for n, k in (*P.SHAPES, *P.SHAPES_TILED):
             wq, ws = _w(n, k)
-            for m in MS:
+            taken = _taken((n, k))
+            for m in _edges((n, k)):
                 for kind in ("randn", "range"):
-                    x = _x(m, k, kind)
+                    x, tag = _x(m, k, kind), f"{n=} {k=} {m=} {kind}"
                     out = B.try_smallm_fp8_bs_linear(x, wq, ws)
-                    self.assertEqual(out is None, m not in taken, f"{n=} {k=} {m=}")
-                    with mock.patch.dict(os.environ, OFF):
-                        ref = _linear(x, wq, ws)
-                    self.assertTrue(torch.equal(_linear(x, wq, ws), ref))
+                    self.assertEqual(out is not None, m in taken, tag)
+                    ref = _default(x, wq, ws)
+                    self.assertTrue(torch.equal(_linear(x, wq, ws), ref), tag)
                     if out is not None:
-                        self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=} {kind}")
+                        self.assertTrue(torch.equal(out, ref), tag)
+
+    def test_quantized_input_bit_identical(self):
+        for (n, k), tiles in P.SHAPES_TILED_QUANTIZED.items():
+            wq, ws = _w(n, k)
+            for m in _edges((n, k)):
+                for kind in ("randn", "range"):
+                    q, s = P._per1x128_quant()(_x(m, k, kind))
+                    xs = torch.as_strided(s.t().flatten(), s.shape, (1, m))
+                    tag = f"{n=} {k=} {m=} {kind}"
+                    out = B.try_smallm_fp8_bs_linear(q, wq, ws, xs)
+                    self.assertEqual(out is not None, m <= tiles[-1].max_m, tag)
+                    ref = _default(q, wq, ws, xs)
+                    self.assertTrue(torch.equal(_linear(q, wq, ws, xs), ref), tag)
+                    if out is not None:
+                        self.assertTrue(torch.equal(out, ref), tag)
+                    # the scale as the quant writes it, one row per token
+                    out = B.try_smallm_fp8_bs_linear(q, wq, ws, s.clone())
+                    if m > 1 and not tiles[0].any_scale:
+                        self.assertIsNone(out, tag)
+                    if out is not None:
+                        self.assertTrue(torch.equal(out, ref), tag)
+
+    def test_graph_replay(self):
+        for n, k in ((4096, 4096), (7168, 2048), (2560, 4096)):
+            wq, ws = _w(n, k)
+            for m in (4, 40, 200):
+                x = _x(m, k, "randn")
+                B.try_smallm_fp8_bs_linear(x, wq, ws)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out = B.try_smallm_fp8_bs_linear(x, wq, ws)
+                x.copy_(_x(m, k, "range"))
+                graph.replay()
+                self.assertTrue(torch.equal(out, _default(x, wq, ws)), f"{n=} {m=}")
 
     def test_fallback(self):
         n, k = 4096, 4096
@@ -80,11 +131,27 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
             (unaligned, wq, ws),
             (x, wq.view(torch.float8_e4m3fn), ws),
             (x, wq, ws.t()),
-            (_x(4, k, "randn"), wq[:1024], ws[:8]),
+            (x, wq[:, : k // 2].contiguous(), ws),
+            (x.cpu(), wq, ws),
+            (x, wq.cpu(), ws),
+            (x, wq, ws.cpu()),
+            (_x(4, k, "randn"), wq[:1024], ws[:7]),
+            (x[:0], wq, ws),
         ):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, bad_ws))
         with mock.patch.dict(os.environ, OFF):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
+        n, k = 4096, 256
+        wq, ws = _w(n, k)
+        q, s = P._per1x128_quant()(_x(4, k, "randn"))
+        for bad_q, bad_s in (
+            (q, s.half()),
+            (q, s[:, :1]),
+            (q.view(torch.uint8), s),
+            (q.cpu(), s),
+            (q, s.cpu()),
+        ):
+            self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_q, wq, ws, bad_s))
 
     def test_only_preshuffled_weight(self):
         wq, ws = _w(4096, 4096)
