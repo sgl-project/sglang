@@ -1,4 +1,7 @@
+import os
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -10,22 +13,36 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.parameter import PerTensorScaleParameter, RowvLLMParameter
+from sglang.srt.layers.quantization import modelopt_quant
+from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptMixedPrecisionConfig,
+    ModelOptNvFp4FusedMoEMethod,
 )
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.deepseek_common.utils import fuse_qkv_a_proj_tensors
+from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLM
-from sglang.srt.runtime_context import SpawnRanks, reset_context
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_context,
+    get_flags,
+    get_parallel,
+    override_platform,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import parallel_scope, publish
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestModelOptNvfp4(CustomTestCase):
@@ -122,6 +139,19 @@ class TestModelOptNvfp4(CustomTestCase):
         self.assertFalse(bf16_shared.can_fuse_shared_expert())
         # Only the gate is BF16 (Qwen3-Next NVFP4): the FP4 body still fuses.
         self.assertTrue(gate_only_bf16.can_fuse_shared_expert())
+        awq = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            is_awq=True,
+        )
+        awq_gate_excluded = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            exclude_modules=["model.layers.*.mlp.shared_expert_gate"],
+            is_awq=True,
+        )
+        self.assertFalse(awq.can_fuse_shared_expert())
+        self.assertFalse(awq_gate_excluded.can_fuse_shared_expert())
 
     def test_mixed_shared_expert_fusion_requires_matching_precision(self):
         layer = "model.layers.3.mlp"
@@ -360,6 +390,274 @@ class TestModelOptNvfp4(CustomTestCase):
                         lm_head.pre_quant_scale, scale
                     )
                     torch.testing.assert_close(lm_head.pre_quant_scale, scale)
+
+    def test_nvfp4_awq_fused_moe_method_raises_not_implemented(self):
+        """NVFP4_AWQ FusedMoE must fail at construction because pre_quant_scale is unsupported."""
+        awq_config = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            packed_modules_mapping={},
+            use_per_token_activation=False,
+            is_awq=True,
+        )
+        non_awq_config = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            packed_modules_mapping={},
+            use_per_token_activation=False,
+            is_awq=False,
+        )
+
+        with (
+            get_context().override_server_args(model_path="dummy", device="cpu"),
+            get_parallel().override(
+                tp_size=1,
+                tp_rank=0,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                moe_tp_size=1,
+                moe_tp_rank=0,
+                moe_ep_size=1,
+                moe_ep_rank=0,
+            ),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.MARLIN,
+                a2a_backend=MoeA2ABackend.NONE,
+            ),
+            override_platform(is_blackwell=True, is_sm100=True),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "NVFP4_AWQ"):
+                ModelOptNvFp4FusedMoEMethod(awq_config)
+
+            with self.assertRaisesRegex(NotImplementedError, "NVFP4_AWQ"):
+                FusedMoE(
+                    num_experts=2,
+                    top_k=1,
+                    hidden_size=32,
+                    intermediate_size=32,
+                    layer_id=0,
+                    quant_config=awq_config,
+                    prefix="model.layers.0.mlp.experts",
+                )
+
+            method = ModelOptNvFp4FusedMoEMethod(non_awq_config)
+            self.assertIsInstance(method, ModelOptNvFp4FusedMoEMethod)
+
+    def test_nvfp4_awq_linear_apply_rejects_prequantized_fp4(self):
+        """NVFP4_AWQ linear layers must reject pre-quantized FP4 tuples that bypass pre_quant_scale."""
+        x_fp4 = torch.zeros((2, 8), dtype=torch.uint8)
+        x_sf = torch.zeros((128, 4), dtype=torch.uint8)
+
+        for is_awq in (True, False):
+            with self.subTest(is_awq=is_awq):
+                config = ModelOptFp4Config(
+                    is_checkpoint_nvfp4_serialized=True,
+                    group_size=16,
+                    packed_modules_mapping={},
+                    use_per_token_activation=False,
+                    is_awq=is_awq,
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "0"},
+                    ),
+                    patch.object(
+                        modelopt_quant,
+                        "get_fp4_gemm_runner_backend",
+                        return_value=Fp4GemmRunnerBackend.FLASHINFER_CUTEDSL,
+                    ),
+                ):
+                    layer = ColumnParallelLinear(
+                        input_size=16,
+                        output_size=16,
+                        bias=False,
+                        params_dtype=torch.bfloat16,
+                        quant_config=config,
+                        parallel_group="replicated",
+                    )
+                    self.assertIsInstance(layer.quant_method, ModelOptFp4LinearMethod)
+                    self.assertEqual(layer.quant_method.quant_mode, "w4a4")
+                    layer._accepts_prequantized_fp4 = True
+                    layer.weight_scale_interleaved = torch.zeros(
+                        (128, 4), dtype=torch.float8_e4m3fn
+                    )
+                    layer.alpha = torch.ones(1, dtype=torch.float32)
+
+                    expected = torch.full((2, 16), 3.0, dtype=torch.bfloat16)
+                    with patch.object(
+                        modelopt_quant,
+                        "fp4_gemm",
+                        return_value=expected,
+                    ):
+                        if is_awq:
+                            with self.assertRaisesRegex(ValueError, "pre_quant_scale"):
+                                layer.quant_method.apply(layer, (x_fp4, x_sf))
+                        else:
+                            out = layer.quant_method.apply(layer, (x_fp4, x_sf))
+                            torch.testing.assert_close(out, expected)
+
+    def test_nvfp4_awq_disables_deepseek_v2_shared_expert_swiglu_fusion(self):
+        """SM100 shared-expert NVFP4 GEMM+SwiGLU fusion must stay disabled for NVFP4_AWQ."""
+        hf_config = SimpleNamespace(
+            model_type="deepseek_v3",
+            hidden_size=128,
+            moe_intermediate_size=64,
+            n_shared_experts=1,
+            n_routed_experts=2,
+            num_experts_per_tok=1,
+            routed_scaling_factor=1.0,
+            n_group=1,
+            topk_group=1,
+            norm_topk_prob=True,
+            scoring_func="sigmoid",
+            topk_method="noaux_tc",
+            hidden_act="silu",
+            architectures=["DeepseekV3ForCausalLM"],
+        )
+
+        for is_awq, expected_fused in ((False, True), (True, False)):
+            with self.subTest(is_awq=is_awq):
+                # Exclude routed experts so only shared_experts use NVFP4 linears.
+                quant_config = ModelOptFp4Config(
+                    is_checkpoint_nvfp4_serialized=True,
+                    group_size=16,
+                    exclude_modules=["experts"],
+                    packed_modules_mapping={},
+                    use_per_token_activation=False,
+                    is_awq=is_awq,
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "0"},
+                    ),
+                    get_context().override_server_args(
+                        model_path="dummy", device="cpu"
+                    ),
+                    get_parallel().override(
+                        tp_size=1,
+                        tp_rank=0,
+                        attn_tp_size=1,
+                        attn_tp_rank=0,
+                        moe_tp_size=1,
+                        moe_tp_rank=0,
+                        moe_ep_size=1,
+                        moe_ep_rank=0,
+                    ),
+                    get_flags().moe.override(
+                        runner_backend=MoeRunnerBackend.TRITON,
+                        a2a_backend=MoeA2ABackend.NONE,
+                    ),
+                    override_platform(is_blackwell=True, is_sm100=True),
+                    patch.object(
+                        modelopt_quant,
+                        "get_fp4_gemm_runner_backend",
+                        return_value=Fp4GemmRunnerBackend.FLASHINFER_CUTEDSL,
+                    ),
+                    patch(
+                        "sglang.srt.layers.quantization.fp4_utils.get_fp4_gemm_runner_backend",
+                        return_value=Fp4GemmRunnerBackend.FLASHINFER_CUTEDSL,
+                    ),
+                ):
+                    moe = DeepseekV2MoE(
+                        config=hf_config,
+                        layer_id=0,
+                        quant_config=quant_config,
+                        prefix="model.layers.0.mlp",
+                    )
+
+                self.assertIsInstance(
+                    moe.shared_experts.gate_up_proj.quant_method,
+                    ModelOptFp4LinearMethod,
+                )
+                self.assertEqual(
+                    moe.shared_experts.gate_up_proj.quant_method.quant_mode,
+                    "w4a4",
+                )
+                self.assertIsInstance(
+                    moe.shared_experts.down_proj.quant_method,
+                    ModelOptFp4LinearMethod,
+                )
+                self.assertEqual(
+                    getattr(
+                        moe.shared_experts,
+                        "_enable_nvfp4_gemm_swiglu_fusion",
+                        False,
+                    ),
+                    expected_fused,
+                )
+                self.assertEqual(
+                    getattr(
+                        moe.shared_experts.gate_up_proj,
+                        "_interleave_for_swiglu_fusion",
+                        False,
+                    ),
+                    expected_fused,
+                )
+                self.assertEqual(
+                    getattr(
+                        moe.shared_experts.down_proj,
+                        "_accepts_prequantized_fp4",
+                        False,
+                    ),
+                    expected_fused,
+                )
+
+    def test_fuse_qkv_a_proj_tensors_preserves_1d_pre_quant_scale(self):
+        """MLA QKV fusion must preserve identical 1D pre_quant_scale instead of concatenating."""
+        awq_config = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            packed_modules_mapping={},
+            use_per_token_activation=False,
+            is_awq=True,
+        )
+        name = "model.layers.0.self_attn.q_a_proj.pre_quant_scale"
+        scale = torch.arange(1, 33, dtype=torch.bfloat16)
+
+        fused = fuse_qkv_a_proj_tensors(
+            name,
+            q_a=scale,
+            kv_a=scale.clone(),
+            quant_config=awq_config,
+        )
+        self.assertEqual(fused.shape, (32,))
+        torch.testing.assert_close(fused, scale)
+
+        fused_linear = ReplicatedLinear(
+            input_size=32,
+            output_size=48,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=awq_config,
+        )
+        fused_linear.pre_quant_scale.weight_loader(fused_linear.pre_quant_scale, fused)
+        torch.testing.assert_close(fused_linear.pre_quant_scale, scale)
+
+        for bad_q, bad_kv in (
+            (scale, scale * 2),
+            (scale, scale[:16]),
+            (scale, scale.to(torch.float32)),
+            (scale.reshape(4, 8), scale.reshape(4, 8).clone()),
+        ):
+            with self.assertRaisesRegex(ValueError, "pre_quant_scale"):
+                fuse_qkv_a_proj_tensors(
+                    name,
+                    q_a=bad_q,
+                    kv_a=bad_kv,
+                    quant_config=awq_config,
+                )
+
+        q_w = torch.ones((16, 16), dtype=torch.uint8)
+        kv_w = torch.full((32, 16), 2, dtype=torch.uint8)
+        fused_w = fuse_qkv_a_proj_tensors(
+            "model.layers.0.self_attn.q_a_proj.weight",
+            q_a=q_w,
+            kv_a=kv_w,
+            quant_config=awq_config,
+        )
+        self.assertEqual(fused_w.shape, (48, 16))
 
 
 if __name__ == "__main__":

@@ -1746,6 +1746,10 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         return 80
 
     def can_fuse_shared_expert(self) -> bool:
+        # NVFP4_AWQ shared experts carry per-channel pre_quant_scale that
+        # FusedMoE cannot apply.
+        if self.is_awq:
+            return False
         # A shared-expert body kept BF16 via exclude_modules cannot share the packed
         # FP4 FusedMoE buffers. The shared_expert_gate is a separate linear (kept
         # BF16 by e.g. Qwen3-Next NVFP4 checkpoints) and must not veto fusion.
@@ -2350,6 +2354,12 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
             if getattr(layer, "_accepts_prequantized_fp4", False) and isinstance(
                 x, tuple
             ):
+                if self.quant_config.is_awq:
+                    raise ValueError(
+                        "Pre-quantized FP4 activations are not supported for "
+                        "NVFP4_AWQ layers because layer.pre_quant_scale cannot "
+                        "be applied after quantization."
+                    )
                 x_fp4, x_scale_interleaved = x
                 x_m = x_fp4.shape[0]
                 output_dtype = layer.params_dtype
@@ -2681,6 +2691,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     """
 
     def __init__(self, quant_config: ModelOptFp4Config):
+        if quant_config.is_awq:
+            raise NotImplementedError(
+                "NVFP4_AWQ is not supported for FusedMoE layers because "
+                "ModelOptNvFp4FusedMoEMethod does not load or apply "
+                "pre_quant_scale."
+            )
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
         capability = _worker_device_capability() if is_cuda() else None
