@@ -6,6 +6,11 @@ BV=64 at batch >= 16) against the shared
 multi-step decode chain: nonzero asymmetric initial state, nonconsecutive
 slot IDs, ``-1`` padding slots. Asserts the outputs, the updated state
 pool, and that untouched slots keep their exact initial values.
+
+Both state tiles are exercised (n=8 -> BV=32, n=16 -> BV=64), including
+through pitch-strided split views of a fused QKV row — the exact layout
+the serving path produces and the wrapper's token-stride handling
+exists for.
 """
 
 import sys
@@ -16,7 +21,7 @@ import torch
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=5, suite="extra-a-test-npu")
+register_npu_ci(est_time=5, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 if not (is_npu() and torch.npu.is_available()):
     pytest.skip("requires Ascend NPU", allow_module_level=True)
@@ -36,22 +41,39 @@ H = HV = 8
 K = V = 128
 SLOTS = 24
 DECODE_STEPS = 4
-N_ACTIVE = 5
-# Nonconsecutive active slots with -1 padding between and after them.
-ACTIVE_SLOTS = [3, 7, 11, 18, 22] + [-1] * 3
+# Batch sizes covering both state tiles: n=8 keeps the narrow default
+# (BV=32, batch < 16), n=16 widens to BV=64.
+BATCH_SIZES = [8, 16]
 
 
-def _decode_inputs(step: int) -> dict:
-    torch.manual_seed(100 + step)
-    tokens = N_ACTIVE + 3  # 3 padded rows the kernels must skip
+def _active_slots(n: int) -> list:
+    """`n` distinct nonconsecutive slot IDs in [0, SLOTS), then -1 padding.
+
+    The (i * 5 + 3) % SLOTS walk never repeats or lands on neighbors for
+    the sizes used here, matching real serving's sparse slot reuse.
+    """
+    return [(i * 5 + 3) % SLOTS for i in range(n)] + [-1] * 3
+
+
+def _decode_inputs(step: int, *, n: int = 8) -> dict:
+    """Varlen decode inputs for `n` active rows plus 3 padded rows."""
+    tokens = n + 3  # 3 padded rows the kernels must skip
+    g = torch.Generator(device="cpu").manual_seed(100 + step)
+
+    def randn(*shape, bf16=True):
+        t = torch.randn(*shape, generator=g)
+        if bf16:
+            t = t.to(torch.bfloat16)
+        return t.to("npu")
+
     return dict(
-        A_log=torch.randn(HV, device="npu") * 0.1,
-        a=torch.randn(1, tokens, HV * K, dtype=torch.bfloat16, device="npu"),
-        dt_bias=torch.randn(HV * K, device="npu") * 0.1,
-        q=torch.randn(1, tokens, H, K, dtype=torch.bfloat16, device="npu"),
-        k=torch.randn(1, tokens, H, K, dtype=torch.bfloat16, device="npu"),
-        v=torch.randn(1, tokens, HV, V, dtype=torch.bfloat16, device="npu"),
-        b=torch.randn(1, tokens, HV, dtype=torch.bfloat16, device="npu"),
+        A_log=randn(HV, bf16=False) * 0.1,
+        dt_bias=randn(HV * K, bf16=False) * 0.1,
+        a=randn(1, tokens, HV * K),
+        q=randn(1, tokens, H, K),
+        k=randn(1, tokens, H, K),
+        v=randn(1, tokens, HV, V),
+        b=randn(1, tokens, HV),
         cu_seqlens=torch.arange(0, tokens + 1, dtype=torch.int32, device="npu"),
     )
 
@@ -64,13 +86,13 @@ def _initial_state() -> torch.Tensor:
     return state.to(torch.float32).to("npu")
 
 
-def _run(steps: int, *, dedicated: bool) -> tuple[torch.Tensor, torch.Tensor]:
+def _run(steps: int, *, dedicated: bool, n: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Run `steps` chained decodes; return (outputs, final state)."""
     state = _initial_state()
-    indices = torch.tensor(ACTIVE_SLOTS, dtype=torch.int32, device="npu")
+    indices = torch.tensor(_active_slots(n), dtype=torch.int32, device="npu")
     outs = []
     for step in range(steps):
-        inputs = _decode_inputs(step)
+        inputs = _decode_inputs(step, n=n)
         if dedicated:
             # The dedicated kernel's decode contract is [B, T=1, ...]
             # (one token per sequence, B = number of sequences), while the
@@ -102,14 +124,19 @@ def _run(steps: int, *, dedicated: bool) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.stack(outs), state
 
 
-def test_dedicated_kernel_matches_shared_default():
+@pytest.mark.parametrize("n", BATCH_SIZES)
+def test_dedicated_kernel_matches_shared_default(n):
     """The dedicated arch35 decode matches the shared default orientation.
+
+    Parameterized over the batch size so both state tiles are covered:
+    n=8 exercises the narrow BV=32 default and n=16 the widened BV=64
+    tile (see the wrapper's batch >= 16 floor).
 
     ~1 ulp fp32 is expected (the K-axis reduction order flips); a wrong
     orientation, slot read, or padding handling would blow far past this.
     """
-    dedicated_out, dedicated_state = _run(DECODE_STEPS, dedicated=True)
-    shared_out, shared_state = _run(DECODE_STEPS, dedicated=False)
+    dedicated_out, dedicated_state = _run(DECODE_STEPS, dedicated=True, n=n)
+    shared_out, shared_state = _run(DECODE_STEPS, dedicated=False, n=n)
 
     torch.testing.assert_close(dedicated_out, shared_out, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(
@@ -118,7 +145,7 @@ def test_dedicated_kernel_matches_shared_default():
 
     # Untouched slots keep their exact initial values (bit-exact no-op).
     initial = _initial_state()
-    touched = torch.tensor(ACTIVE_SLOTS[:N_ACTIVE], device="npu")
+    touched = torch.tensor(_active_slots(n)[:n], device="npu")
     untouched = torch.ones(SLOTS, dtype=torch.bool, device="npu")
     untouched[touched] = False
     assert torch.equal(dedicated_state[untouched], initial[untouched])
@@ -127,10 +154,11 @@ def test_dedicated_kernel_matches_shared_default():
 def test_dedicated_kernel_safe_gate_matches_shared():
     """The safe gate (lower_bound) path matches the shared kernel too."""
     # Full index list (active + -1 padding) to match the varlen batch:
-    # query_start_loc covers all 8 rows, so cache_indices must have one
+    # query_start_loc covers all rows, so cache_indices must have one
     # entry per row; a truncated list would make the kernels read past it.
-    indices = torch.tensor(ACTIVE_SLOTS, dtype=torch.int32, device="npu")
-    inputs = _decode_inputs(0)
+    n = 8
+    indices = torch.tensor(_active_slots(n), dtype=torch.int32, device="npu")
+    inputs = _decode_inputs(0, n=n)
 
     # Both kernels update the state pool in place, so each path gets its
     # own copy of the same initial state; sharing one tensor would make the
@@ -160,6 +188,93 @@ def test_dedicated_kernel_safe_gate_matches_shared():
         use_qk_l2norm_in_kernel=True,
         is_kda=True,
         lower_bound=-5.0,
+    )
+    torch.testing.assert_close(dedicated_out, shared_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        dedicated_state, shared_state, rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("n", BATCH_SIZES)
+def test_split_qkv_views_match_contiguous(n):
+    """Pitch-strided split views of a fused QKV row drive the kernel.
+
+    The serving path carves q/k/v out of the fused projection output
+    ``[1, total, q_dim + k_dim + v_dim]`` and reshapes them to the decode
+    contract exactly like ``_AscendKDADecodeKernel.decode`` does; PyTorch
+    keeps that a view, so the token stride stays the full qkv pitch while
+    the size-1 dim gets a contiguous-like stride. This is the layout the
+    wrapper's ``q.stride(0)`` handling exists for — ``stride()[1]`` would
+    silently read wrong rows for every sequence but the first.
+
+    The dedicated kernel on these views must match the shared kernel on
+    logically identical contiguous copies, for both state tiles (n=8 keeps
+    BV=32, n=16 widens to BV=64).
+    """
+    tokens = n + 3
+    q_dim = k_dim = H * K
+    v_dim = HV * V
+    pitch = q_dim + k_dim + v_dim
+    g = torch.Generator(device="cpu").manual_seed(321)
+
+    def randn(*shape, bf16=True):
+        t = torch.randn(*shape, generator=g)
+        if bf16:
+            t = t.to(torch.bfloat16)
+        return t.to("npu")
+
+    a = randn(1, tokens, HV * K)
+    b = randn(1, tokens, HV)
+    fused = randn(1, tokens, pitch)
+
+    # Split views + the backend's varlen->decode reshape (kept as a view).
+    q = fused[..., :q_dim].view(1, tokens, H, K).reshape(tokens, 1, H, K)
+    k = fused[..., q_dim : q_dim + k_dim].view(1, tokens, H, K).reshape(tokens, 1, H, K)
+    v = fused[..., q_dim + k_dim :].view(1, tokens, HV, V).reshape(tokens, 1, HV, V)
+
+    # Layout contract: if a reshape silently copied (or a refactor made
+    # these contiguous), the token stride would collapse to the slice width
+    # and this test would stop exercising the pitch path it exists for.
+    assert not q.is_contiguous() and q.stride(0) == pitch
+    assert not k.is_contiguous() and k.stride(0) == pitch
+    assert not v.is_contiguous() and v.stride(0) == pitch
+
+    indices = torch.tensor(_active_slots(n), dtype=torch.int32, device="npu")
+    cu_seqlens = torch.arange(0, tokens + 1, dtype=torch.int32, device="npu")
+    A_log = randn(HV, bf16=False) * 0.1
+    dt_bias = randn(HV * K, bf16=False) * 0.1
+
+    # Each path gets its own state copy: both kernels update in place.
+    dedicated_state = _initial_state()
+    shared_state = _initial_state()
+
+    dedicated_out = kda_decode_arch35(
+        q,
+        k,
+        v,
+        a.view(-1, 1, HV * K),
+        b.view(-1, 1, HV),
+        A_log=A_log,
+        dt_bias=dt_bias,
+        ssm_states=dedicated_state,
+        cache_indices=indices,
+        query_start_loc=cu_seqlens,
+    ).view(1, -1, HV, V)
+    shared_out = fused_sigmoid_gating_delta_rule_update(
+        q.contiguous().view(1, tokens, H, K),
+        k.contiguous().view(1, tokens, H, K),
+        v.contiguous().view(1, tokens, HV, V),
+        a,
+        b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        cu_seqlens=cu_seqlens,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        initial_state_source=shared_state,
+        initial_state_indices=indices,
+        use_qk_l2norm_in_kernel=True,
+        is_kda=True,
     )
     torch.testing.assert_close(dedicated_out, shared_out, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(
