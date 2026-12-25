@@ -109,6 +109,30 @@ def find_xml_parameter_end(
     next structural tag (or the end of a complete non-streaming body). Return
     ``(end_pos, consume_len)`` or ``None`` when more streamed text is needed.
     """
+    next_param = value.find(parameter_prefix)
+
+    # A structural </function> is both the missing-</parameter> fallback and a
+    # hard boundary: never let a later call's <parameter= win over it.
+    structure_end = None
+    search = 0
+    while True:
+        pos = value.find(function_end, search)
+        if pos == -1:
+            break
+        if _xml_tag_followed_by(
+            value,
+            pos + len(function_end),
+            (parameter_prefix, "</tool_call>", "<tool_call>"),
+            allow_end,
+        ):
+            structure_end = pos
+            break
+        search = pos + len(function_end)
+
+    next_param_is_inside_function = next_param != -1 and (
+        structure_end is None or next_param < structure_end
+    )
+
     search = 0
     while True:
         pos = value.find(parameter_end, search)
@@ -121,37 +145,18 @@ def find_xml_parameter_end(
             (parameter_prefix, function_end, "</tool_call>", "<tool_call>"),
             allow_end,
         ):
+            if next_param_is_inside_function and next_param < pos:
+                return next_param, 0
             return pos, len(parameter_end)
         search = after
 
-    # Fallback for malformed calls that omit </parameter>: wait until a
-    # structural </function> proves there is no later real parameter close.
-    function_end_pos = None
-    search = 0
-    while True:
-        pos = value.find(function_end, search)
-        if pos == -1:
-            break
-        if _xml_tag_followed_by(
-            value,
-            pos + len(function_end),
-            (parameter_prefix, "</tool_call>", "<tool_call>"),
-            allow_end,
-        ):
-            function_end_pos = pos
-            break
-        search = pos + len(function_end)
-
-    if function_end_pos is None:
-        if not allow_end:
-            return None
-        next_param = value.find(parameter_prefix)
-        return (next_param, 0) if next_param != -1 else (len(value), 0)
-
-    next_param = value.find(parameter_prefix)
-    if next_param != -1 and next_param < function_end_pos:
+    if next_param_is_inside_function:
         return next_param, 0
-    return function_end_pos, 0
+    if structure_end is not None:
+        return structure_end, 0
+    if allow_end:
+        return len(value), 0
+    return None
 
 
 def iter_xml_function_bodies(

@@ -2495,7 +2495,7 @@ null
     def test_supports_structural_tag(self):
         self.assertTrue(self.detector.supports_structural_tag())
 
-    def test_xml_parameter_values_preserve_nested_closing_tags(self):
+    def test_xml_parameter_boundaries_preserve_nested_tags_and_missing_close(self):
         tools = [
             function_tool(
                 name="write_file",
@@ -2515,35 +2515,47 @@ null
             '  <parameter name="two">desc two</parameter>\n'
             "</functions>"
         )
-        text = (
+        nested_text = (
             "<tool_call>\n<function=write_file>\n"
             "<parameter=path>\nfunctions.xml\n</parameter>\n"
             f"<parameter=text>\n{file_text}\n</parameter>\n"
             "</function>\n</tool_call>"
         )
-        expected = {"path": "functions.xml", "text": file_text}
+        missing_close_text = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\na.txt\n"
+            "<parameter=text>\nhi\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        cases = [
+            ("nested_tags", nested_text, {"path": "functions.xml", "text": file_text}),
+            ("missing_close", missing_close_text, {"path": "a.txt", "text": "hi"}),
+        ]
 
-        for chunk_size in (0, 1, 5):
-            with self.subTest(chunk_size=chunk_size):
-                parser = FunctionCallParser(tools, "qwen3_coder")
-                if chunk_size == 0:
-                    normal, calls = parser.parse_non_stream(text)
-                else:
-                    normal, calls = "", []
-                    for offset in range(0, len(text), chunk_size):
-                        chunk_text, chunk_calls = parser.parse_stream_chunk(
-                            text[offset : offset + chunk_size]
-                        )
+        for case_name, text, expected in cases:
+            for chunk_size in (0, 1, 5):
+                with self.subTest(case=case_name, chunk_size=chunk_size):
+                    parser = FunctionCallParser(tools, "qwen3_coder")
+                    if chunk_size == 0:
+                        normal, calls = parser.parse_non_stream(text)
+                    else:
+                        normal, calls = "", []
+                        for offset in range(0, len(text), chunk_size):
+                            chunk_text, chunk_calls = parser.parse_stream_chunk(
+                                text[offset : offset + chunk_size]
+                            )
+                            normal += chunk_text
+                            calls.extend(chunk_calls)
+                        chunk_text, chunk_calls = parser.parse_stream_end()
                         normal += chunk_text
                         calls.extend(chunk_calls)
-                    chunk_text, chunk_calls = parser.parse_stream_end()
-                    normal += chunk_text
-                    calls.extend(chunk_calls)
 
-                self.assertEqual(normal, "")
-                self.assertEqual(calls[0].name, "write_file")
-                arguments = json.loads("".join(call.parameters or "" for call in calls))
-                self.assertEqual(arguments, expected)
+                    self.assertEqual(normal, "")
+                    self.assertEqual(calls[0].name, "write_file")
+                    arguments = json.loads(
+                        "".join(call.parameters or "" for call in calls)
+                    )
+                    self.assertEqual(arguments, expected)
 
     def test_get_model_structural_tag(self):
         _check_structural_tags(self, "get_current_weather")
