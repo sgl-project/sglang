@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Praxis-1 rotary tables and eager RoPE + RMSNorm references for kernel tests and benchmarks."""
 
+from contextlib import nullcontext
+
 import torch
 
 from sglang.multimodal_gen.runtime.models.dits.praxis_layers import (
@@ -27,6 +29,15 @@ def praxis_rope_table(
         # Distinct positions per batch row; the offset is arbitrary.
         positions = positions + torch.arange(batch, device=device)[:, None] * 129_600
     return rope(positions)
+
+
+def aten_rms_norm():
+    """Context that keeps ``F.rms_norm`` on ATen's kernel, as a serving worker does."""
+    try:
+        from torch.backends import python_native
+    except ImportError:
+        return nullcontext()
+    return python_native.operations_disabled("_fused_rms_norm")
 
 
 def eager_gated_qk(

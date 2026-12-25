@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.models.dits.praxis_layers import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.praxis import (
+    aten_rms_norm,
     eager_expert_qk,
     eager_gated_qk,
     praxis_rope_table,
@@ -31,14 +32,6 @@ from sglang.test.kernels.praxis import (
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-
-
-def _worker_rms_norm():
-    try:
-        from torch.backends import python_native
-    except ImportError:
-        return nullcontext()
-    return python_native.operations_disabled("_fused_rms_norm")
 
 
 @pytest.fixture
@@ -75,7 +68,7 @@ def test_praxis_qk_rope_rmsnorm_matches_eager(b, s, b_rope, hq, hkv, w_dtype, sc
     q_got, k_got = praxis_qk_rope_rmsnorm(q, k, rope, q_norm.weight, k_norm.weight)
     # The kernel implements ATen's reduction order, not PyTorch's optional
     # Quack replacement. Change only the oracle, not the kernel under test.
-    with _worker_rms_norm():
+    with aten_rms_norm():
         q_ref, k_ref = eager_gated_qk(q, k, rope, q_norm, k_norm)
     assert q_got.is_contiguous() and k_got.is_contiguous()
     assert torch.equal(q_got, q_ref)
@@ -120,7 +113,7 @@ def test_praxis_gated_attention_fast_path(worker_policy, fresh_gates):
     device = torch.device("cuda")
 
     # GatedAttention (production head_dim=128, GQA 24:8)
-    with _worker_rms_norm() if worker_policy else nullcontext():
+    with aten_rms_norm() if worker_policy else nullcontext():
         attn = (
             GatedAttention(dim=3072, head_dim=128, num_kv_heads=8, backend="triton")
             .to(device=device, dtype=torch.bfloat16)
@@ -267,7 +260,7 @@ def test_praxis_replay_launches_and_cuda_graph(monkeypatch):
         q_got, k_got = praxis_qk_rope_rmsnorm(
             q2, k2, rope128, q_norm.weight, k_norm.weight
         )
-    with _worker_rms_norm():
+    with aten_rms_norm():
         q_ref, k_ref = eager_gated_qk(q2, k2, rope128, q_norm, k_norm)
     assert torch.equal(q_got, q_ref)
     assert torch.equal(k_got, k_ref)
@@ -300,7 +293,7 @@ def test_praxis_gate_skips_first_sight_verify_during_graph_capture(
     monkeypatch, fresh_gates
 ):
     device = torch.device("cuda")
-    with _worker_rms_norm():
+    with aten_rms_norm():
         attn = (
             GatedAttention(dim=3072, head_dim=128, num_kv_heads=8, backend="triton")
             .to(device=device, dtype=torch.bfloat16)
@@ -332,7 +325,7 @@ def test_praxis_oom_propagates_and_keeps_fusion(fresh_gates):
     k = torch.randn(1, 16, 1024, device=device, dtype=torch.bfloat16)
     rope128 = praxis_rope_table(1, 16, 128, device)
     rope64 = praxis_rope_table(1, 16, 64, device)
-    with _worker_rms_norm():
+    with aten_rms_norm():
         attn = GatedAttention(
             dim=3072, head_dim=128, num_kv_heads=8, backend="triton"
         ).to(device=device, dtype=torch.bfloat16)

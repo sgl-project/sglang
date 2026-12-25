@@ -14,6 +14,7 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen.runtime.models.dits.praxis_layers import Fp32RMSNorm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.praxis import (
+    aten_rms_norm,
     eager_expert_qk,
     eager_gated_qk,
     praxis_rope_table,
@@ -83,7 +84,10 @@ def benchmark(case: str, provider: str):
                 q, k, rope, q_norm.weight, k_norm.weight
             )
         out_bytes = (q.numel() + k.numel()) * q.element_size()
-        return marker.do_bench(_rotate_outputs(fn, out_bytes), input_args=(q, k, rope))
+        with aten_rms_norm():
+            return marker.do_bench(
+                _rotate_outputs(fn, out_bytes), input_args=(q, k, rope)
+            )
 
     width = _EXPERT_HEADS * 64
     if kind == "expert_q":
