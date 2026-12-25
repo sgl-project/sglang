@@ -124,29 +124,20 @@ class _ControlHandler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             message = _read_json_line(self.rfile)
-        except (OSError, EOFError):
-            return
-        except ValueError as exc:
-            logger.debug("Peer control frame refused: %s", exc)
-            try:
-                _write_json_line(self.wfile, {"error": "Peer control request refused"})
-            except OSError:
-                pass
-            return
-        try:
             response = self.server.dispatch(message)
         except (KeyError, TypeError, ValueError) as exc:
             logger.debug("Peer control request refused: %s", exc)
             response = {"error": "Peer control request refused"}
         except (OSError, EOFError):
             return
+
         try:
             _write_json_line(self.wfile, response)
         except (OSError, ValueError):
+            # A rejected duplicate Pin must not release the original lease.
             on_reply_failed = self.server.on_reply_failed
             if on_reply_failed is not None and "error" not in response:
                 on_reply_failed(message)
-            return
 
 
 class _TlsTcpServer(socketserver.TCPServer):
