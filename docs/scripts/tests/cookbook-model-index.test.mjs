@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -26,6 +26,29 @@ test("the committed index matches the page tags", () => {
   assert.deepEqual(failures, []);
   const committed = readFileSync(new URL("../../src/snippets/cookbook/model-index.jsx", import.meta.url), "utf8");
   assert.equal(committed, source, "run node docs/scripts/gen_cookbook_model_index.mjs");
+});
+
+test("every provider on a section overview has a mark that ships with the docs", () => {
+  const load = (path, name) => {
+    const source = readFileSync(new URL(`../../src/snippets/${path}`, import.meta.url), "utf8");
+    return Function(`${source.replace(/^export const/m, "const")}\nreturn ${name}`)();
+  };
+  const { models } = load("cookbook/model-index.jsx", "cookbookModelIndex");
+  const marks = load("cookbook/provider-marks.jsx", "providerMarks");
+  // These publish no brand mark, so the shelf shows their initial.
+  const unbranded = ["CircleStone", "Kev"];
+  const vendors = [...new Set(models.map((m) => m.vendor))].sort();
+  assert.deepEqual([...Object.keys(marks), ...unbranded].sort(), vendors,
+    "add the vendor to src/snippets/cookbook/provider-marks.jsx, or to `unbranded` if it publishes no mark");
+  for (const [vendor, { light, dark }] of Object.entries(marks)) {
+    for (const path of [light, dark].filter(Boolean)) {
+      const file = new URL(`../../${path.slice(1)}`, import.meta.url);
+      assert.ok(existsSync(file), `${vendor}: ${path} is missing`);
+      if (!path.endsWith(".svg")) continue;
+      const svg = readFileSync(file, "utf8");
+      assert.doesNotMatch(svg, /<(?:script|foreignObject|image|text)\b|\son\w+\s*=/i, `${vendor}: ${path}`);
+    }
+  }
 });
 
 test("frontmatter lists parse in flow and block form", () => {

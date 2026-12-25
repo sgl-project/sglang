@@ -1,385 +1,125 @@
+# Modeled on smallm_fp8_blockscale_gfx950.
+# The package path, entry name, switch and dtype guards are, on purpose,
+# those of https://github.com/sgl-project/sglang/pull/59216.
 """gfx942 small-M FP8 block-scale GEMM with fused activation quant."""
 
-import collections
 import ctypes
-import functools
 import logging
 import os
+import subprocess
 
 import torch
 
-from sglang.kernels.jit.utils.hipcc import HipKernel, check_hip, hip_lib
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils.hipcc import (
+    HipKernel,
+    build_hip_module,
+    check_hip,
+    hip_lib,
+)
 from sglang.srt.environ import envs
 
-_DIR = os.path.dirname(__file__)
-KERNELS = {
-    (4096, 1): ("smallm_fp8_bs_gfx942_k4096.co", "m3l_fx_o16_sh", 1024),
-    (4096, 2): ("smallm_fp8_bs_gfx942_k4096_t2.co", "m3l_fx_o16_t2_sh", 1024),
-    (3072, 1): ("smallm_fp8_bs_gfx942_k3072.co", "m3l_fx_k3072_sh", 768),
-    (1536, 1): ("smallm_fp8_bs_gfx942_k1536.co", "m3l_fx_k1536_sh", 768),
-}
-# (N, K) -> (max M, tiles per workgroup); bit-identical and faster on MI300X
+_SRC = os.path.join(os.path.dirname(__file__), "smallm_fp8_blockscale_gemm.hip")
+# (N, K) -> (max M, N tiles/block, waves) for one rank's linears: GLM-5.3 at TP8, then
+# MiniMax-M3.1-Flash at TP4. Measured on MI300X: the fastest tiling, and the largest of
+# M = 16, 24, 32, 48, 64 where it is still 1.4x the quant + CK GEMM pair; re-measure
+# when either changes.
 SHAPES = {
-    (4096, 4096): (16, 1),
-    (2048, 4096): (16, 1),
-    (4096, 1536): (16, 1),
-    (4096, 3072): (16, 1),
-    (6144, 4096): (16, 2),
+    (2624, 6144): (24, 1, 16),  # fused_qkv_a_proj_with_mqa
+    (2048, 2048): (64, 1, 16),  # q_b_proj
+    (6144, 2048): (16, 2, 16),  # o_proj
+    (4096, 2048): (32, 2, 16),  # DSA indexer wq_b
+    (128, 6144): (64, 1, 16),  # DSA indexer wk
+    (3072, 6144): (24, 1, 16),  # dense MLP gate_up_proj
+    (6144, 1536): (24, 2, 12),  # dense MLP down_proj
+    # MiniMax-M3.1-Flash, one TP4 rank; its o_proj is the (6144, 2048) row above
+    (2560, 6144): (24, 1, 16),  # fused_qkv_index_proj
+    (1536, 6144): (48, 1, 16),  # shared expert gate_up_proj
+    (6144, 768): (32, 2, 6),  # shared expert down_proj
+    (6144, 3072): (16, 2, 12),  # dense MLP and DSpark draft down_proj
+    (2304, 6144): (32, 1, 16),  # DSpark draft qkv_proj
 }
-Tile = collections.namedtuple(
-    "Tile",
-    "min_m max_m co block_n threads d quant_in_kernel per_m symbol block_m packed",
-    defaults=(None, 16, False),
-)
-SHAPES_TILED = {
-    (7168, 2048): (
-        Tile(1, 16, "smallm_fp8_bs_gfx942_n7168_k2048_q.co", 32, 512, 2, True, True),
-        Tile(
-            17,
-            32,
-            "smallm_fp8_bs_gfx942_n7168_k2048_dx32.co",
-            32,
-            128,
-            0,
-            False,
-            False,
-            "m3l_hb_d612hLbiKU_k2048",
-            32,
-            True,
-        ),
-        Tile(
-            33,
-            64,
-            "smallm_fp8_bs_gfx942_n7168_k2048_dx64.co",
-            32,
-            256,
-            0,
-            False,
-            False,
-            "m3l_hb_d612LbisK_k2048",
-            64,
-            True,
-        ),
-        Tile(
-            65,
-            80,
-            "smallm_fp8_bs_gfx942_n7168_k2048_m80.co",
-            128,
-            256,
-            0,
-            False,
-            False,
-            "fmu_dsr1_o_x16k2",
-            16,
-        ),
-        Tile(
-            81,
-            160,
-            "smallm_fp8_bs_gfx942_n7168_k2048_m160.co",
-            128,
-            256,
-            0,
-            False,
-            False,
-            "fmu_dsr1_o_x128",
-            32,
-        ),
-        Tile(
-            161,
-            256,
-            "smallm_fp8_bs_gfx942_n7168_k2048_m256.co",
-            256,
-            512,
-            0,
-            True,
-            False,
-            "fmu_dsr1_o_f256",
-            32,
-        ),
-    ),
-    (3072, 1536): (
-        Tile(1, 16, "smallm_fp8_bs_gfx942_n3072_k1536_q.co", 16, 768, 1, True, True),
-        Tile(
-            17, 32, "smallm_fp8_bs_gfx942_n3072_k1536_q_m32.co", 32, 768, 1, True, False
-        ),
-        Tile(33, 64, "smallm_fp8_bs_gfx942_n3072_k1536.co", 16, 256, 2, False, False),
-        Tile(
-            65,
-            256,
-            "smallm_fp8_bs_gfx942_n3072_k1536_m256.co",
-            128,
-            256,
-            0,
-            True,
-            False,
-            "fmu_dsr1_b_f16",
-            16,
-        ),
-    ),
-    (2112, 7168): (
-        Tile(
-            17, 32, "smallm_fp8_bs_gfx942_n2112_k7168_m32.co", 16, 512, 2, False, False
-        ),
-        Tile(
-            33,
-            64,
-            "smallm_fp8_bs_gfx942_n2112_k7168_m128.co",
-            32,
-            512,
-            2,
-            False,
-            False,
-        ),
-        Tile(
-            65,
-            144,
-            "smallm_fp8_bs_gfx942_n2112_k7168_m144.co",
-            64,
-            256,
-            0,
-            False,
-            False,
-            "fmu_dsr1_a_x16k2",
-            16,
-        ),
-        Tile(
-            145,
-            256,
-            "smallm_fp8_bs_gfx942_n2112_k7168_m256.co",
-            64,
-            256,
-            0,
-            False,
-            False,
-            "fmu_dsr1_a_x64k4",
-            32,
-        ),
-    ),
-}
-_mods = {}
+_mod = None
 _fns = {}
 logger = logging.getLogger(__name__)
 
 
 class Args(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_void_p),
-        ("unused_xs", ctypes.c_void_p),
-        ("unused_xs_row", ctypes.c_int64),
-        ("unused_xs_col", ctypes.c_int64),
-        ("w", ctypes.c_void_p),
-        ("ws", ctypes.c_void_p),
-        ("out", ctypes.c_void_p),
-        ("M", ctypes.c_int32),
-        ("N", ctypes.c_int32),
-        ("unused_dbg", ctypes.c_void_p),
+    _fields_ = [(n, ctypes.c_void_p) for n in ("x", "w", "ws", "out")] + [
+        (n, ctypes.c_int32) for n in ("M", "N", "lda")
     ]
 
 
-class TiledArgs(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_void_p),
-        ("xs", ctypes.c_void_p),
-        ("xs_row", ctypes.c_int32),
-        ("xs_col", ctypes.c_int32),
-        ("w", ctypes.c_void_p),
-        ("ws", ctypes.c_void_p),
-        ("out", ctypes.c_void_p),
-        ("M", ctypes.c_int32),
-        ("unused", ctypes.c_void_p),
-    ]
+def _config(M, N, K):
+    max_m, *cfg = SHAPES.get((N, K), (0,))
+    return cfg if 0 < M <= max_m else None
 
 
-class PackedArgs(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_void_p),
-        ("xs", ctypes.c_void_p),
-        ("xs_row", ctypes.c_int64),
-        ("xs_col", ctypes.c_int64),
-        ("w", ctypes.c_void_p),
-        ("ws", ctypes.c_void_p),
-        ("out", ctypes.c_void_p),
-        ("M", ctypes.c_int32),
-        ("N", ctypes.c_int32),
-    ]
-
-
-class PackArgs(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_void_p),
-        ("q", ctypes.c_void_p),
-        ("xs", ctypes.c_void_p),
-        ("M", ctypes.c_int32),
-        ("Mp", ctypes.c_int32),
-    ]
-
-
-_PACK_CO = "smallm_fp8_bs_gfx942_n7168_k2048_qpk.co"
-
-
-def _launch_2d(fn, grid, args, stream, block):
-    size = ctypes.c_size_t(ctypes.sizeof(args))
-    extra = (ctypes.c_void_p * 5)(
-        1,
-        ctypes.cast(ctypes.byref(args), ctypes.c_void_p).value,
-        2,
-        ctypes.cast(ctypes.byref(size), ctypes.c_void_p).value,
-        3,
-    )
-    check_hip(
-        hip_lib().hipModuleLaunchKernel(
-            fn.fn,
-            grid[0],
-            grid[1],
-            1,
-            block,
-            1,
-            1,
-            0,
-            ctypes.c_void_p(stream),
-            None,
-            ctypes.cast(extra, ctypes.c_void_p),
-        ),
-        "hipModuleLaunchKernel",
-    )
-
-
-@functools.cache
-def _per1x128_quant():
-    import aiter
-
-    quant = aiter.get_hip_quant(aiter.QuantType.per_1x128)
-    return functools.partial(quant, quant_dtype=aiter.dtypes.fp8, transpose_scale=False)
-
-
-def _kernel(key, co, name, device):
-    fn = _fns.get(key)
-    if fn is None:
-        try:
-            arch = torch.cuda.get_device_properties(device).gcnArchName
-            if arch.split(":")[0] != "gfx942":
-                _fns[key] = False
-                return None
-            mod = _mods.get(co)
-            if mod is None:
-                mod = ctypes.c_void_p()
-                path = os.path.join(_DIR, co).encode()
-                check_hip(
-                    hip_lib().hipModuleLoad(ctypes.byref(mod), path), "hipModuleLoad"
-                )
-                _mods[co] = mod
-            fn = _fns[key] = HipKernel(mod, name)
-        except (OSError, RuntimeError) as e:
-            _fns[key] = False
-            logger.warning("smallm_fp8_bs_gfx942 %s disabled: %s", key, e)
-            return None
-    return fn or None
+def _disable(reason):
+    global _mod
+    _mod = False
+    logger.warning("smallm_fp8_bs disabled: %s", reason)
 
 
 def try_smallm_fp8_bs_linear(x, WQ, w_scale):
-    """Run the fused kernel on a preshuffled weight, or return None for fallback."""
-    if not (x.dim() == 2 and WQ.dim() == 2 and x.is_cuda):
-        return None
+    """Run the fused kernel, or return None for fallback.
+
+    Covers gfx942 only, the (N, K) of SHAPES up to their max M rows: a bf16 ``x``, an
+    e4m3fnuz weight in aiter's ``shuffle_weight(W, (16, 16))`` layout and fp32 128x128
+    block scales of ceil(N / 128) rows. The output has the bits of
+    ``aiter_per1x128_quant`` + ``gemm_a8w8_blockscale_bpreshuffle``, NaN and Inf in
+    ``x`` included; a signaling NaN is skipped in the amax as AITER d02f9d058 and
+    later do (older AITER restarts the amax there). Rejects every other shape, dtype
+    and scale layout, a strided or unaligned operand, and torch.compile tracing.
+    """
+    global _mod
     (M, K), N = x.shape, WQ.shape[0]
-    max_m, t = SHAPES.get((N, K), (0, 1))
-    tiles = SHAPES_TILED.get((N, K), ())
-    tile = next((e for e in tiles if e.min_m <= M <= e.max_m), None)
+    cfg = _config(M, N, K)
     if not (
-        0 < M
-        and (M <= max_m or tile is not None)
+        _mod is not False
+        and cfg is not None
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
-        and x.stride(0) == K
+        and x.stride(0) % 8 == 0
         and x.data_ptr() % 16 == 0
         and WQ.dtype == torch.float8_e4m3fnuz
-        and WQ.is_contiguous()
         and WQ.shape[1] == K
-        and WQ.device == x.device
-        and w_scale.device == x.device
+        and WQ.is_contiguous()
+        and WQ.data_ptr() % 16 == 0
         and w_scale.dtype == torch.float32
+        # ceil: a layer fused from two checkpoint matrices can end on a partial block
         and w_scale.shape == ((N + 127) // 128, K // 128)
         and w_scale.is_contiguous()
         and not torch.compiler.is_compiling()
     ):
         return None
-    stream = torch.cuda.current_stream().cuda_stream
-    if tile is None:
-        co, name, block = KERNELS[K, t]
-        fn = _kernel((K, t), co, name, x.device)
-        if fn is None:
-            return None
-        out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
-        args = Args(
-            x.data_ptr(),
-            None,
-            0,
-            0,
-            WQ.data_ptr(),
-            w_scale.data_ptr(),
-            out.data_ptr(),
-            M,
-            N,
-            None,
-        )
-        fn.launch(N // (16 * t), args, stream, block=block)
-        return out
-    if tile.packed:
-        pack = _kernel(_PACK_CO, _PACK_CO, "fmu_dsr1_o_qpk", x.device)
-        fn = _kernel((tile.co, 0), tile.co, tile.symbol, x.device)
-        if pack is None or fn is None:
-            return None
-        bm = tile.block_m
-        mp = (M + bm - 1) // bm * bm
-        q = torch.empty(mp, K, dtype=torch.uint8, device=x.device)
-        xs = torch.empty(K // 128, mp, dtype=torch.float32, device=x.device)
-        pack.launch(
-            (mp + 3) // 4,
-            PackArgs(x.data_ptr(), q.data_ptr(), xs.data_ptr(), M, mp),
-            stream,
-            block=512,
-        )
-        out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
-        args = PackedArgs(
-            q.data_ptr(),
-            xs.data_ptr(),
-            1,
-            mp,
-            WQ.data_ptr(),
-            w_scale.data_ptr(),
-            out.data_ptr(),
-            M,
-            N,
-        )
-        _launch_2d(fn, (N // tile.block_n, mp // bm), args, stream, tile.threads)
-        return out
-    rq = next(r for r in (1, 2, 4, 8, 16) if r >= M) if tile.per_m else 16
-    p = tile.threads // 64
-    name = (
-        tile.symbol
-        or f"_Z2kpILi16ELi{tile.block_n}ELi{p}ELi{tile.d}ELi{rq}EEvPKhPKfiiS1_S3_PtiPf"
-    )
-    fn = _kernel((tile.co, rq), tile.co, name, x.device)
+    # x layout of 4, 8 or 16 rows per block; M > 16 takes one block row per 16 rows
+    key = (4 if M <= 4 else 8 if M <= 8 else 16, cfg[0], K, cfg[1])
+    fn = _fns.get(key)
     if fn is None:
-        return None
+        try:
+            if _mod is None:
+                hip = current_arch().hip
+                if hip is None or hip.gcn_arch != "gfx942":
+                    _disable("not a gfx942 device")
+                    return None
+                _mod = build_hip_module(_SRC, "sglang_smallm_fp8_bs_", "gfx942")
+            name = "smallm_fp8_bs_r{}_n{}_k{}_w{}".format(*key)
+            fn = _fns[key] = HipKernel(_mod, name).fn
+        except subprocess.CalledProcessError as e:
+            _disable(f"hipcc failed: {e.stderr}")
+            return None
+        except (OSError, RuntimeError) as e:
+            _disable(e)
+            return None
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
-    if tile.quant_in_kernel:
-        a, xs, xs_row, xs_col = x, None, 0, 0
-    else:
-        a, xs = _per1x128_quant()(x)
-        xs_row, xs_col = xs.stride(0), xs.stride(1)
-        xs = xs.data_ptr()
-    args = TiledArgs(
-        a.data_ptr(),
-        xs,
-        xs_row,
-        xs_col,
-        WQ.data_ptr(),
-        w_scale.data_ptr(),
-        out.data_ptr(),
-        M,
-        None,
+    args = Args(*(t.data_ptr() for t in (x, WQ, w_scale, out)), M, N, x.stride(0))
+    params = (ctypes.c_void_p * 1)(ctypes.addressof(args))
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    grid_x, grid_y, block = N // (16 * key[1]), (M + 15) // 16, 64 * key[3]
+    rc = hip_lib().hipModuleLaunchKernel(
+        fn, grid_x, grid_y, 1, block, 1, 1, 0, stream, params, None
     )
-    nt = (N // tile.block_n) * ((M + tile.block_m - 1) // tile.block_m)
-    fn.launch(8 * ((nt + 7) // 8), args, stream, block=tile.threads)
+    check_hip(rc, "launch")
     return out

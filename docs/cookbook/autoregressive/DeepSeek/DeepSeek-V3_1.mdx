@@ -30,9 +30,10 @@ This section provides a progressive guide from quick deployment to performance o
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model variant, deployment strategy, and thinking capabilities.
 
-import { DeepSeekV31Deployment } from "/src/snippets/autoregressive/deepseek-v31-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/deepseek-ai/deepseek-v31.jsx";
 
-<DeepSeekV31Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -96,7 +97,7 @@ For basic API usage and request examples, please refer to:
 DeepSeek-V3.1 supports reasoning mode. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model deepseek-ai/DeepSeek-V3.1-Terminus \
   --reasoning-parser deepseek-v3 \
   --tp 8 \
@@ -199,7 +200,7 @@ DeepSeek-V3.1 and DeepSeek-V3.1-Terminus support tool calling capabilities. Enab
 **Deployment Command:**
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model deepseek-ai/DeepSeek-V3.1-Terminus \
   --tool-call-parser deepseekv31 \
   --reasoning-parser deepseek-v3 \
@@ -457,7 +458,7 @@ For each concurrency level, configure `num_prompts` to simulate realistic user l
 - **Model Deployment**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3.1 \
   --tp 8
 ```

@@ -33,7 +33,7 @@ const DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT: usize = sgl_kv_indexer::DEFAULT_QUE
     name = "sgl-router",
     version,
     about = "Slim KV-aware OpenAI-compatible router for SGLang workers",
-    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nChoose exactly one discovery backend. Policy-specific options name their required policy in the descriptions."
+    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nWorker URLs are optional; omit discovery options to manage workers through the Worker API. Policy-specific options name their required policy in the descriptions."
 )]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Model, tokenizer and sampling")]
@@ -198,7 +198,7 @@ pub struct ServerArgs {
     /// PD: at most N requests per prefill DP rank go to decode before their
     /// first token; the rest wait and get their decode DP rank when sent.
     /// Needs prefill engines with --optimistic-prefill-attempts above 0 or
-    /// --disaggregation-decode-allocation-policy prefill_complete; others are refused.
+    /// --disaggregation-decode-allocation-policy set to prefill_complete or prefill_start.
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
 
@@ -557,13 +557,27 @@ pub struct AffinityArgs {
     #[arg(long, value_enum)]
     pub affinity_balanced_by: Option<BalancedBy>,
 
-    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 2).
+    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 4).
+    /// The alternative's load includes the whole prompt, so the bar scales with
+    /// prompt length; long-prompt or agentic traffic wants a higher value.
     #[arg(long)]
     pub affinity_load_factor: Option<f64>,
 
-    /// Reorg balanced affinity: minimum load difference (default 1024 tokens or 4 requests).
+    /// Reorg balanced affinity: minimum load difference (default 1024 tokens, 4 requests or 1500 ms).
     #[arg(long)]
     pub affinity_load_gap: Option<u64>,
+
+    /// This router replica's 0-based position among --replica-count identical
+    /// replicas. Cold prefill dispatch then stripes across workers from an
+    /// offset of replica-index * pool / replica-count on Router-local load
+    /// alone, so independent replicas spread a cold burst deterministically
+    /// instead of colliding on the same workers.
+    #[arg(long, requires = "replica_count")]
+    pub replica_index: Option<usize>,
+
+    /// How many identical router replicas share this fleet; see --replica-index.
+    #[arg(long, requires = "replica_index")]
+    pub replica_count: Option<usize>,
 
     /// Session lookup mode (--policy session_aware). Defaults to bucket (search the target bucket).
     #[arg(long, value_enum)]
@@ -653,6 +667,11 @@ impl Cli {
                     && self.affinity.affinity_load_gap.is_none(),
                 "prefer, balanced, --affinity-balanced-by and --affinity-load-* are not \
                  available with --chat-routing legacy"
+            );
+            ensure!(
+                self.affinity.replica_index.is_none(),
+                "--replica-index/--replica-count stripe cold prefill in the default \
+                 routing and are not available with --chat-routing legacy"
             );
             ensure!(
                 self.routing.max_kv_usage.is_none()
@@ -840,13 +859,7 @@ impl DiscoveryArgs {
                     "--worker-urls and --service-discovery are mutually exclusive; pass exactly one"
                 ));
             }
-            (false, false) => {
-                return Err(anyhow!(
-                    "no discovery backend selected; pass --worker-urls <URL...> (static) \
-                     or --service-discovery (kubernetes)"
-                ));
-            }
-            (true, false) => {
+            (_, false) => {
                 ensure!(
                     self.service_discovery_namespace.is_none()
                         && self.selector.is_empty()
@@ -1174,6 +1187,11 @@ impl AffinityArgs {
             "cache candidate tuning flags require --policy cache_aware"
         );
         ensure!(
+            self.replica_index.is_none() || policy == PolicyKind::CacheAware,
+            "--replica-index/--replica-count stripe cold prefill and require \
+             --policy cache_aware"
+        );
+        ensure!(
             affinity_policy
                 || (self.pressure_abs_threshold_tokens.is_none()
                     && self.pressure_abs_threshold_ms.is_none()
@@ -1184,6 +1202,12 @@ impl AffinityArgs {
             return Ok(None);
         }
         let defaults = AffinityConfig::default();
+        ensure!(
+            self.replica_index
+                .zip(self.replica_count)
+                .is_none_or(|(index, count)| index < count),
+            "--replica-index must be less than --replica-count"
+        );
         let load_factor = self.affinity_load_factor.unwrap_or(defaults.load_factor);
         let session_id_header = self
             .session_id_header
@@ -1282,6 +1306,8 @@ impl AffinityArgs {
                 .or(defaults.saturation_queue_floor),
             min_load_choices: cache.min_load_choices.unwrap_or(defaults.min_load_choices),
             route_by_uncached_tokens: self.route_by_uncached_tokens,
+            replica_index: self.replica_index,
+            replica_count: self.replica_count,
         }))
     }
 
@@ -1509,6 +1535,11 @@ mod tests {
             for (metric, balanced_by, gap) in [
                 ("", BalancedBy::PrefillTokens, 1_024),
                 (
+                    "--affinity-balanced-by queue-ms",
+                    BalancedBy::QueueMs,
+                    1_500,
+                ),
+                (
                     "--affinity-balanced-by running-requests",
                     BalancedBy::RunningRequests,
                     4,
@@ -1607,7 +1638,7 @@ mod tests {
                 }
             }
             assert!(help.contains("Examples:"));
-            assert!(help.contains("Choose exactly one discovery backend"));
+            assert!(help.contains("Worker URLs are optional"));
         }
     }
 
@@ -1792,9 +1823,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_no_discovery_backend() {
-        let err = into_config_owned(with_model(&[])).unwrap_err().to_string();
-        assert!(err.contains("no discovery backend"), "got: {err}");
+    fn defaults_to_empty_static_discovery() {
+        let config = into_config_owned(with_model(&[])).unwrap();
+        let DiscoveryBackend::StaticUrls(static_urls) = config.discovery else {
+            panic!("expected static discovery");
+        };
+        assert!(static_urls.urls.is_empty());
     }
 
     #[test]
@@ -1811,15 +1845,20 @@ mod tests {
 
     #[test]
     fn rejects_k8s_flags_without_service_discovery() {
-        let err = into_config_owned(with_model(&[
-            "--worker-urls",
-            "http://x:30000",
-            "--selector",
-            "app=sglang",
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("require --service-discovery"), "got: {err}");
+        for args in [
+            vec![
+                "--worker-urls",
+                "http://x:30000",
+                "--selector",
+                "app=sglang",
+            ],
+            vec!["--selector", "app=sglang"],
+        ] {
+            let err = into_config_owned(with_model(&args))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("require --service-discovery"), "got: {err}");
+        }
     }
 
     // ---- peer bootstrap ----
@@ -3676,6 +3715,48 @@ mod tests {
                 l1_cache_mb: 4096,
             }
         );
+    }
+
+    #[test]
+    fn replica_coordinates_are_plumbed_and_validated() {
+        let affinity = cfg_of("--policy cache_aware --replica-index 1 --replica-count 3")
+            .unwrap()
+            .model
+            .affinity
+            .expect("cache-aware needs affinity config");
+        assert_eq!(affinity.replica_index, Some(1));
+        assert_eq!(affinity.replica_count, Some(3));
+
+        // Unset keeps the sampled fallback (unless peer discovery positions it).
+        let defaults = cfg_of("--policy cache_aware").unwrap();
+        let affinity = defaults.model.affinity.expect("default affinity config");
+        assert_eq!(affinity.replica_index, None);
+        assert_eq!(affinity.replica_count, None);
+
+        let err = cfg_of("--policy cache_aware --replica-index 3 --replica-count 3")
+            .expect_err("an index at the count has no stripe")
+            .to_string();
+        assert!(err.contains("--replica-index"), "got: {err}");
+
+        let err = cfg_of("--policy power_of_two --replica-index 0 --replica-count 2")
+            .expect_err("replica coordinates require cache_aware")
+            .to_string();
+        assert!(err.contains("--policy cache_aware"), "got: {err}");
+
+        // Either flag alone is refused by clap.
+        for flags in [
+            "--policy cache_aware --replica-index 0",
+            "--policy cache_aware --replica-count 3",
+        ] {
+            cfg_of(flags).expect_err("the flags require each other");
+        }
+
+        // Only the default (reorg) routing implements the stripe: legacy
+        // routing must refuse the flags rather than accept-and-ignore them.
+        let err = legacy_cfg_of("--policy cache_aware --replica-index 1 --replica-count 3")
+            .expect_err("legacy routing never reads the replica coordinates")
+            .to_string();
+        assert!(err.contains("--chat-routing legacy"), "got: {err}");
     }
 
     #[test]

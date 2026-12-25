@@ -13,7 +13,11 @@ import torch
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.utils.weight_versions import WeightVersionSpan
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    run_in_child,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -40,6 +44,20 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _run_detokenizer_router_child(worker_ipcs, server_args, port_args):
+    from sglang.srt.managers import io_struct
+    from sglang.srt.managers.multi_tokenizer_mixin import (
+        run_multi_detokenizer_router_process,
+    )
+    from sglang.srt.runtime_context import reset_context
+
+    reset_context()
+    io_struct._USE_PICKLE_IPC = True
+    run_multi_detokenizer_router_process(
+        worker_ipcs, server_args, port_args, enable_metrics=False
+    )
 
 
 def _request_stats(prompt_tokens, cached_tokens, cached_tokens_details=None):
@@ -556,6 +574,104 @@ class TestMultiTokenizerMixin(CustomTestCase):
             worker.multi_http_worker_event_loop()
 
         self.assertEqual(sent, [("worker-a", ["rid-0", "rid-1"])])
+
+    def test_detokenizer_router_process_uses_multimodal_msgpack_ipc(self):
+        """With detokenizer_worker_num=2 and default SGLANG_USE_PICKLE_IPC=1, a
+        MultiDetokenizerRouter child must publish server_args so it decodes
+        and forwards MessagePack frames instead of calling recv_pyobj."""
+        import multiprocessing as mp
+        import tempfile
+        import zlib
+
+        import zmq
+
+        from sglang.srt.managers import io_struct
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.server_args import ServerArgs
+        from sglang.srt.utils.network import get_zmq_socket
+
+        server_args = ServerArgs(model_path="dummy", detokenizer_worker_num=2)
+        server_args.resolve_once()
+        server_args._model_config = SimpleNamespace(is_multimodal=True)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            router_ipc = f"ipc://{tmpdir}/detok_router"
+            worker_ipcs = [f"ipc://{tmpdir}/detok_w0", f"ipc://{tmpdir}/detok_w1"]
+            port_args = SimpleNamespace(detokenizer_ipc_name=router_ipc)
+
+            # Pick two rids that hash to distinct detokenizer workers.
+            rid_by_worker = {}
+            idx = 0
+            while len(rid_by_worker) < 2:
+                rid = f"mm-rid-{idx}"
+                rid_by_worker.setdefault(zlib.crc32(rid.encode()) % 2, rid)
+                idx += 1
+            rids = [rid_by_worker[0], rid_by_worker[1]]
+
+            # Fork before creating zmq.Context so libzmq threads are not
+            # inherited by the child.
+            proc = mp.get_context("fork").Process(
+                target=run_in_child,
+                args=(
+                    _run_detokenizer_router_child,
+                    worker_ipcs,
+                    server_args,
+                    port_args,
+                ),
+            )
+            proc.start()
+            ctx = None
+            workers = []
+            sched_tx = None
+            try:
+                ctx = zmq.Context()
+                workers = [
+                    get_zmq_socket(ctx, zmq.PULL, ipc, bind=True) for ipc in worker_ipcs
+                ]
+                for sock in workers:
+                    sock.setsockopt(zmq.RCVTIMEO, 15000)
+                sched_tx = get_zmq_socket(ctx, zmq.PUSH, router_ipc, bind=False)
+
+                batch = _make_batch_token_id_output()
+                batch.rids = rids
+                with (
+                    get_context().override_server_args(
+                        _model_config=SimpleNamespace(is_multimodal=True)
+                    ),
+                    patch.object(io_struct, "_USE_PICKLE_IPC", True),
+                    patch("pickle.dumps", side_effect=AssertionError),
+                    patch("pickle.loads", side_effect=AssertionError),
+                ):
+                    io_struct.sock_send(sched_tx, batch)
+                    io_struct.sock_send(
+                        sched_tx, ConfigureLoggingReq(log_level="warning")
+                    )
+
+                    received_rids = []
+                    for worker_idx, sock in enumerate(workers):
+                        out = io_struct.sock_recv(sock)
+                        self.assertIsInstance(out, BatchTokenIDOutput)
+                        self.assertEqual(out.rids, [rids[worker_idx]])
+                        received_rids.extend(out.rids)
+                        ctrl = io_struct.sock_recv(sock)
+                        self.assertIsInstance(ctrl, ConfigureLoggingReq)
+                        self.assertEqual(ctrl.log_level, "warning")
+
+                    self.assertEqual(received_rids, rids)
+                    self.assertTrue(proc.is_alive())
+            finally:
+                if proc.is_alive():
+                    proc.terminate()
+                proc.join(timeout=10)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=5)
+                if sched_tx is not None:
+                    sched_tx.close(linger=0)
+                for sock in workers:
+                    sock.close(linger=0)
+                if ctx is not None:
+                    ctx.term()
 
 
 if __name__ == "__main__":
