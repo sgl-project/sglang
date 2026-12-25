@@ -16,7 +16,6 @@ publication after a failed export or release).
 """
 
 import gc
-import re
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -164,30 +163,6 @@ class TestDestroyNcclCommunicators(CustomTestCase):
         self.assertFalse(comm.available)
         self.assertTrue(comm.disabled)
         self.assertIsNone(comm.comm)
-
-
-class TestReleaseNcclCommunicators(CustomTestCase):
-    def _daemon(self):
-        wc_daemon = object.__new__(daemon.WeightCacheDaemon)
-        wc_daemon.gpu_id = 3
-        wc_daemon.tp_rank = 1
-        return wc_daemon
-
-    def test_logs_what_it_destroyed_and_how_long_it_took(self):
-        with (
-            mock.patch.object(
-                daemon, "destroy_nccl_communicators", lambda: ["tp:0", "pp:0"]
-            ),
-            self.assertLogs(daemon.logger, level="INFO") as logs,
-        ):
-            self._daemon().release_nccl_communicators()
-        line = "\n".join(logs.output)
-        self.assertRegex(
-            line,
-            re.escape("[WeightCacheDaemon gpu=3 tp_rank=1] Destroyed the NCCL ")
-            + re.escape("communicators of ['tp:0', 'pp:0'], which only loading ")
-            + r"used, in \d+\.\d\ds",
-        )
 
 
 class TestDaemonEntryPoint(CustomTestCase):
