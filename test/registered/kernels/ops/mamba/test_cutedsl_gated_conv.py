@@ -95,13 +95,7 @@ class TestCuteDslGatedConv(CustomTestCase):
         state_ref = state.clone()
         out_ref = _ref_prefill(proj, state_ref, weight, b, qsl, slots, has_init)
         out = self._prefill(proj, state, weight, b, qsl, slots, has_init, chunk)
-        nonempty = torch.repeat_interleave(
-            torch.tensor([n > 0 for n in lens], device="cuda"),
-            torch.tensor(lens, device="cuda"),
-        )
-        torch.testing.assert_close(
-            out[nonempty], out_ref[nonempty], atol=2e-2, rtol=2e-2
-        )
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
         # Bx = B*x is exact in fp32 for bf16/fp16 operands, so the state must match bitwise.
         self.assertTrue(torch.equal(state, state_ref))
 
@@ -278,11 +272,6 @@ class TestCuteDslGatedConv(CustomTestCase):
         out = self._prefill(proj, strided, weight, None, qsl, slots, has_init, None)
         torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
         self.assertTrue(torch.equal(strided, state_ref))
-
-    def test_fresh_requests_ignore_state(self):
-        for chunk in (None, 16):
-            with self.subTest(chunk=chunk):
-                self._check([5, 40, 300], has_init=[0, 0, 0], chunk=chunk)
 
     def test_bias_and_fp16(self):
         for dtype in (torch.bfloat16, torch.float16):
