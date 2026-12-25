@@ -24,6 +24,7 @@ from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disable
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
     get_exec,
+    get_memory,
     get_parallel,
 )
 from sglang.srt.utils.device import get_device_capability
@@ -1027,7 +1028,8 @@ def ensure_cutedsl_wrapper(
             output_dtype=layer.moe_runner_config.params_dtype,
             device=str(layer.w13_weight.device),
             use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
-            and not get_exec().deterministic.enable_deterministic_inference,
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not (quant_mode == "w4a8" and get_memory().enable_hierarchical_cache),
             activation_type=_cutedsl_wrapper_activation_type(
                 layer.moe_runner_config.activation, ActivationType, relu2_clamp
             ),

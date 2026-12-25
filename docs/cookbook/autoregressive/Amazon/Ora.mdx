@@ -1431,11 +1431,11 @@ Measured on `Ora-NVFP4` (`real` preset) where each robot holds a unique retained
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
       <td style={{padding: "10px 12px", fontWeight: 600}}>B200 deterministic session isolation (<code>C=4</code> &amp; <code>C=6</code>)</td>
-      <td style={{padding: "10px 12px"}}><strong>1,770 / 1,770 (100.00%)</strong> bit-exact solo-vs-concurrent token parity (0 diffs, exact <code>cached_tokens</code>) across <code>Ora-BF16</code>, <code>Ora-FP8</code>, and <code>Ora-NVFP4</code> at <code>C=4</code> (236/236, 32/32 steps each) and <code>C=6</code> (354/354, 48/48 steps each) with <code>--enable-deterministic-inference</code> and mixed eviction / deferred <code>&lt;think&gt;</code> (<code>248068</code>) retention</td>
+      <td style={{padding: "10px 12px"}}><strong>1,770 / 1,770 (100.00%)</strong> bit-exact solo-vs-concurrent token parity (0 diffs, exact <code>cached_tokens</code>) across <code>Ora-BF16</code>, <code>Ora-FP8</code>, and <code>Ora-NVFP4</code> at <code>C=4</code> (236/236, 32/32 steps each) and <code>C=6</code> (354/354, 48/48 steps each) with <code>{"--enable-deterministic-inference"}</code> and mixed eviction / deferred <code>&lt;think&gt;</code> (<code>248068</code>) retention</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
       <td style={{padding: "10px 12px", fontWeight: 600}}>SM120 deterministic session isolation (<code>C=4</code>)</td>
-      <td style={{padding: "10px 12px"}}><strong>376 / 376 (100.0%)</strong> tokens and <strong>32 / 32 (100.0%)</strong> turns bit-exact solo-vs-concurrent on <code>Ora-NVFP4</code> with <code>--enable-deterministic-inference</code> (2 retained 32-token <code>&lt;think&gt;</code> turns + 6 evicted action turns per client); default fast mode has 0 cross-session bleed (97.6% token match, expected FP4 batch tie-breaks only)</td>
+      <td style={{padding: "10px 12px"}}><strong>376 / 376 (100.0%)</strong> tokens and <strong>32 / 32 (100.0%)</strong> turns bit-exact solo-vs-concurrent on <code>Ora-NVFP4</code> with <code>{"--enable-deterministic-inference"}</code> (2 retained 32-token <code>&lt;think&gt;</code> turns + 6 evicted action turns per client); default fast mode has 0 cross-session bleed (97.6% token match, expected FP4 batch tie-breaks only)</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
       <td style={{padding: "10px 12px", fontWeight: 600}}>B200 50-step eviction soak &amp; 3-cycle session churn</td>
