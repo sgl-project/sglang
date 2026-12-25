@@ -1512,8 +1512,9 @@ def gdn_replayssm_spec_decode(
 
     batch_size = query_start_loc.shape[0] - 1
     # At the Qwen3.5 MTP shape on gfx950, one pipeline stage is faster at every
-    # batch size, and one wide V tile avoids duplicating q/k and gate work across
-    # two programs once the grid has enough (request, value head) programs.
+    # batch size (so SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES does not apply), and
+    # one wide V tile avoids duplicating q/k and gate work across two programs
+    # once the grid has enough (request, value head) programs.
     if (
         _IS_GFX95
         and max_cache_len == 16
