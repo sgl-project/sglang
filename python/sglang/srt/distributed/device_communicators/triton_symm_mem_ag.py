@@ -589,3 +589,128 @@ class MultimemAllGatherer:
         except Exception as e:
             logger.warning("multimem all-gather disabled (%s)", e)
             return None
+
+
+class MultimemDPSlotComm:
+    @classmethod
+    def try_create(
+        cls,
+        group,
+        rank_in_group: int,
+        max_rows: int,
+        hidden_size: int,
+        max_blocks: int = 128,
+        skip_gather_entry_sync: bool = False,
+    ) -> "MultimemDPSlotComm | None":
+        world_size = group.size()
+        if world_size <= 1 or (world_size & (world_size - 1)) != 0:
+            return None
+        max_numel = max_rows * hidden_size
+        symm_mem.set_signal_pad_size(
+            max(symm_mem.get_signal_pad_size(), max_blocks * world_size * 4)
+        )
+        gather_state = create_state(
+            group=group,
+            rank_in_group=rank_in_group,
+            max_tokens=1,
+            hidden_size=max_numel,
+        )
+        if gather_state.symm_mem_hdl.multicast_ptr == 0:
+            logger.warning(
+                "multimem DP slot comm disabled (no multicast for world_size=%d)",
+                world_size,
+            )
+            return None
+        obj = cls.__new__(cls)
+        obj.world_size = world_size
+        obj.max_numel = max_numel
+        obj.max_blocks = max_blocks
+        obj.skip_gather_entry_sync = skip_gather_entry_sync
+        obj.gather_state = gather_state
+        obj.rank_in_group = rank_in_group
+        return obj
+
+    def __init__(
+        self,
+        group,
+        rank_in_group: int,
+        max_rows: int,
+        hidden_size: int,
+        max_blocks: int = 128,
+        skip_gather_entry_sync: bool = False,
+    ):
+        created = self.try_create(
+            group=group,
+            rank_in_group=rank_in_group,
+            max_rows=max_rows,
+            hidden_size=hidden_size,
+            max_blocks=max_blocks,
+            skip_gather_entry_sync=skip_gather_entry_sync,
+        )
+        if created is None:
+            raise RuntimeError(
+                f"MultimemDPSlotComm unavailable for world_size={group.size()}"
+            )
+        self.__dict__.update(created.__dict__)
+
+    def fits(self, global_rows: int, hidden: int, num_slots: int) -> bool:
+        if (
+            global_rows <= 0
+            or hidden <= 0
+            or num_slots <= 0
+            or (self.world_size & (self.world_size - 1)) != 0
+            or self.world_size % num_slots != 0
+            or global_rows % num_slots != 0
+        ):
+            return False
+        numel = global_rows * hidden
+        return (
+            numel <= self.max_numel
+            and numel % self.world_size == 0
+            and (numel // self.world_size) % _NUMEL_PER_THREAD == 0
+            and (numel // num_slots) % _NUMEL_PER_THREAD == 0
+        )
+
+    def gather(self, local: torch.Tensor, num_slots: int) -> torch.Tensor:
+        state = self.gather_state
+        hdl = state.symm_mem_hdl
+        if not local.is_contiguous():
+            local = local.contiguous()
+        rows, hidden = local.shape
+        piece = rows * hidden * num_slots // self.world_size
+        chunks = piece // _NUMEL_PER_THREAD
+        num_blocks = min(
+            self.max_blocks, max(_MIN_BLOCKS, triton.cdiv(chunks, _BLOCK_THREADS))
+        )
+        per_slot_ranks = self.world_size // num_slots
+        src = local.view(-1)[
+            (self.rank_in_group % per_slot_ranks) * piece : (
+                self.rank_in_group % per_slot_ranks + 1
+            )
+            * piece
+        ]
+        if src.data_ptr() % 16 != 0:
+            src = src.clone()
+        _all_gather_kernel_inner[(num_blocks, 1, 1)](
+            input_ptr=src,
+            multicast_ptr=hdl.multicast_ptr,
+            signal_pad_ptr=hdl.signal_pad_ptrs_dev,
+            total_tokens=1,
+            hidden_offset=piece * self.rank_in_group,
+            LOCAL_HIDDEN=piece,
+            TOTAL_HIDDEN=state.hidden_dim,
+            BLOCK_SIZE=_BLOCK_THREADS,
+            NUMEL_PER_THREAD=_NUMEL_PER_THREAD,
+            RANK=hdl.rank,
+            WORLD_SIZE=hdl.world_size,
+            SKIP_ENTRY_SYNC=1 if self.skip_gather_entry_sync else 0,
+            num_warps=_BLOCK_THREADS // 32,
+        )
+        return state.comm_buff[0, : rows * hidden * num_slots].view(
+            rows * num_slots, hidden
+        )
+
+    def gather_into(
+        self, output: torch.Tensor, local: torch.Tensor, num_slots: int
+    ) -> None:
+        output.copy_(self.gather(local, num_slots))
