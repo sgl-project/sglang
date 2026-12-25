@@ -90,6 +90,27 @@ def _disable_overlap_schedule_for_cpu(server_args: ServerArgs) -> None:
     )
 
 
+def _validate_block_speculation_on_cpu(server_args: ServerArgs, algorithm: str) -> None:
+    """On CPU only intel_amx runs the block verify and the draft block, both eager."""
+    cfg = resolving_view(server_args)
+    if cfg.device != "cpu" or current_platform.is_out_of_tree():
+        return
+
+    prefill, decode = attention_backends_of(resolved_view(server_args))
+    draft = cfg.speculative_draft_attention_backend or prefill
+    if {prefill, decode, draft} != {"intel_amx"}:
+        raise ValueError(
+            f"{algorithm} speculative decoding on CPU requires the intel_amx "
+            f"attention backend, got prefill={prefill!r}, decode={decode!r}, "
+            f"draft={draft!r}."
+        )
+    if cfg.enable_torch_compile:
+        raise ValueError(
+            f"{algorithm} speculative decoding on CPU does not support "
+            "--enable-torch-compile."
+        )
+
+
 def _resolve_speculative_algorithm_alias(
     speculative_algorithm: Optional[str],
     speculative_draft_model_path: Optional[str],
@@ -368,13 +389,19 @@ def _handle_dflash(server_args: ServerArgs) -> None:
         is_supported = current_platform.supports_speculative_algorithm(algorithm)
     else:
         is_supported = (
-            cfg.device.startswith("cuda") or cfg.device == "npu" or cfg.device == "xpu"
+            cfg.device.startswith("cuda")
+            or cfg.device == "npu"
+            or cfg.device == "xpu"
+            or cfg.device == "cpu"
         )
     if not is_supported:
         raise ValueError(
             f"{algorithm} speculative decoding is not supported by "
             f"{type(current_platform).__name__} on device {cfg.device!r}."
         )
+
+    _validate_block_speculation_on_cpu(server_args, algorithm)
+    _disable_overlap_schedule_for_cpu(server_args)
 
     if attn_dp_enabled_of(cfg) and cfg.device != "npu":
         if not cfg.device.startswith("cuda"):
@@ -922,10 +949,12 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")
-    if not cfg.device.startswith(("cuda", "npu", "xpu")):
+    if not cfg.device.startswith(("cuda", "npu", "xpu", "cpu")):
         raise ValueError(
-            "DSpark speculative decoding only supports CUDA, NPU or XPU device."
+            "DSpark speculative decoding only supports CUDA, NPU, XPU or CPU device."
         )
+    _validate_block_speculation_on_cpu(server_args, "DSpark")
+    _disable_overlap_schedule_for_cpu(server_args)
     _resolve_dspark_lm_head_dtype(server_args)
 
     if cfg.attn_dp_size > 1:
@@ -1084,6 +1113,9 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             e,
         )
     if draft_config is not None:
+        # MLA drafts slice projection rows, which AMX packing reorders.
+        if cfg.device == "cpu" and draft_config.is_mla:
+            raise ValueError("DSpark on CPU does not support MLA drafts.")
         _publish_dspark_mla_draft_backend(server_args, draft_config)
 
     gamma: Optional[int] = None
@@ -1156,6 +1188,12 @@ def _handle_dspark(server_args: ServerArgs) -> None:
     )
 
     ragged_mode = read_ragged_verify_mode()
+    if cfg.device == "cpu" and ragged_mode is RaggedVerifyMode.COMPACT:
+        raise ValueError(
+            "SGLANG_RAGGED_VERIFY_MODE=compact verifies packed per-request token "
+            "runs, which the intel_amx attention backend does not support; use "
+            "SGLANG_RAGGED_VERIFY_MODE=static."
+        )
     if (
         cfg.speculative_dspark_align_verify_tokens_to_graph_tier
         and ragged_mode is not RaggedVerifyMode.COMPACT

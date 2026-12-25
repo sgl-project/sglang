@@ -108,6 +108,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
 )
 from sglang.srt.utils import (
+    is_cpu,
     is_cuda,
     is_cuda_alike,
     is_hip,
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_is_cpu = is_cpu()
 _is_npu = is_npu()
 
 
@@ -243,6 +245,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
 
         self._draft_is_moe = draft_uses_compressed_kv_attention()
+        if _is_cpu and self._draft_is_moe:
+            raise ValueError(
+                "DSpark on CPU does not support DeepSeek-V4 or ERNIE 5.5 drafts."
+            )
         draft_spec = model_draft_parallel_spec(
             target_worker.model_runner.spec_aux_config.draft_model_config,
             spec_algorithm=target_worker.model_runner.spec_algorithm,
@@ -252,9 +258,11 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._draft_requires_dp_sync = _draft_requires_dp_sync(draft_spec)
         self.draft_parallel_layout = resolve_draft_parallel_layout(draft_spec)
         self._is_pd_prefill = get_disagg().disaggregation_mode == "prefill"
+        # CPUGraphRunner does not run speculative batches - the draft stays eager
         self._decode_graph_allowed = (
             get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and not self._is_pd_prefill
+            and not _is_cpu
         )
         if (
             get_parallel().attn_dp_enabled
@@ -1216,9 +1224,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
             return self._decode_idle_result(on_publish=on_publish)
 
-        batch.seq_lens.record_stream(
-            torch.get_device_module(self.device).current_stream()
-        )
+        if not _is_cpu:
+            batch.seq_lens.record_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
         bs = len(batch.seq_lens)
         device = self.device
         prefix_lens = batch.seq_lens

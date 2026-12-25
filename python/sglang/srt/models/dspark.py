@@ -34,7 +34,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_cpu, is_npu, use_intel_amx_backend
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 if TYPE_CHECKING:
@@ -186,6 +186,14 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     if should_apply_lm_head_quant_method(lm_head, quant_method):
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
+    if use_intel_amx_backend(lm_head):
+        # An AMX-packed weight keeps its shape but not its row layout
+        return torch.ops.sgl_kernel.weight_packed_linear(
+            hidden.to(weight.dtype),
+            weight,
+            None,  # bias
+            True,  # is_vnni
+        )
     dtype = get_spec().speculative_dspark_lm_head_dtype
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
@@ -934,6 +942,9 @@ class DSparkDraftMixin:
         """
         layers = list(self.layers)
         if not layers:
+            return None
+        # The fused write is a Triton kernel.
+        if is_cpu():
             return None
         # The fused kernel shares one location vector across every layer.
         if any(

@@ -20,7 +20,7 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
 )
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils import is_cpu, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
@@ -39,9 +39,13 @@ if _is_npu:
     from sgl_kernel_npu.operators.speculative import (
         chain_speculative_sampling as chain_speculative_sampling_triton,
     )
-else:
+elif not is_cpu():
     from sglang.kernels.ops.speculative.reject_sampling import (
         chain_speculative_sampling_triton,
+    )
+else:
+    from sglang.kernels.ops.speculative.reject_sampling import (
+        chain_speculative_sampling_torch as chain_speculative_sampling_triton,
     )
 
 

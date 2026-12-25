@@ -848,6 +848,41 @@ LiLiCorr composes with the grouped dynamic convolutions that wrap each DFlash su
 
 Both keys default to `0`, so a checkpoint whose config lost them builds no convolution modules and the backbone loader then drops every convolution tensor it cannot resolve. That is correct for rotary caches and the worst case here, because the draft would serve as its convolution-free parent at a lower but entirely believable acceptance length. The loader therefore refuses any checkpoint whose convolution tensors and built modules disagree, in either direction.
 
+### DFlash on CPU
+
+DFLASH runs on x86 CPUs with AMX, through the `intel_amx` attention backend, which
+is the default there:
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model Qwen/Qwen3-4B \
+    --device cpu \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path z-lab/Qwen3-4B-DFlash-b16
+```
+
+- Scheduling is synchronous: the overlap scheduler is turned off.
+- Only plain DFlash drafts are supported. Drafts with a selector (DFlash2), a
+  Domino or LiLiCorr head, or MLA attention fail at startup.
+- `--enable-torch-compile` fails at startup.
+
+### DSpark on CPU
+
+DSPARK also runs on x86 CPUs with AMX, through the `intel_amx` attention backend:
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model Qwen/Qwen3-4B \
+    --device cpu \
+    --speculative-algorithm DSPARK \
+    --speculative-draft-model-path deepseek-ai/dspark_qwen3_4b_block7
+```
+
+- Scheduling is synchronous: the overlap scheduler is turned off.
+- MLA, DeepSeek-V4 and ERNIE 5.5 drafts fail at startup, and so does
+  `SGLANG_RAGGED_VERIFY_MODE=compact`.
+- `--enable-torch-compile` fails at startup.
+
 ---
 
 ## DSpine decoding
