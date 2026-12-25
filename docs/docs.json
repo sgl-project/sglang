@@ -924,18 +924,19 @@
     "dark": "#9e3908"
   },
   "background": {
+    "decoration": "grid",
     "color": {
       "dark": "#1d1d1d",
-      "light": "#ffffff"
+      "light": "#fffcfb"
     }
   },
   "fonts": {
     "heading": {
-      "family": "Plus Jakarta Sans",
+      "family": "Inter",
       "weight": 600
     },
     "body": {
-      "family": "Hanken Grotesk",
+      "family": "Inter",
       "weight": 400
     }
   },
