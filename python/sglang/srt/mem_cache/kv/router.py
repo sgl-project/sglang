@@ -11,11 +11,17 @@ never a lifetime.
 
 from __future__ import annotations
 
+from functools import cached_property
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import msgspec
 
 from sglang.srt.mem_cache.kv.decl import KV_PART
+from sglang.srt.mem_cache.kv.memory.views import MHAKVView
+
+# MHA layouts that keep a token's heads as one row; unified MHA views label
+# their token-major rows page_major.
+_FLAT_MHA_LAYOUTS = ("nhd", "page_major")
 
 
 class PartRoute(msgspec.Struct, frozen=True, kw_only=True):
@@ -160,6 +166,16 @@ class KVLayer(msgspec.Struct, frozen=True, kw_only=True):
         return self.view.get_mla_kv_buffer(
             layer, loc, dst_dtype, layer_id_override=self.view_layer_id
         )
+
+
+def paged_row_layout(view) -> Optional[str]:
+    """The layout in which ``view`` keeps a layer's K and V rows by page: an MHA
+    pool's ``kv_cache_layout`` such as head-major ``"hnd"`` or AITER's
+    ``"vectorized_5d"``. None when `KVLayer.key` and `KVLayer.value` give one
+    row per token."""
+    if isinstance(view, MHAKVView) and view.kv_cache_layout not in _FLAT_MHA_LAYOUTS:
+        return view.kv_cache_layout
+    return None
 
 
 class PublicSubPool(msgspec.Struct, frozen=True, kw_only=True):
@@ -361,6 +377,15 @@ class KVLayerRouter:
     def layer_ids(self) -> Tuple[int, ...]:
         """Every routed model layer id, ascending."""
         return tuple(sorted(lid for sp in self.sub_pools() for lid in sp.layer_ids))
+
+    @cached_property
+    def flat_token_rows(self) -> bool:
+        """Whether every token KV sub-pool keeps each layer's K and V as one row
+        per token in the buffers `KVLayer.key` and `KVLayer.value` give, so a
+        writer may address a token's row by its slot (`paged_row_layout`)."""
+        return all(
+            paged_row_layout(self.view(sp.name)) is None for sp in self.sub_pools()
+        )
 
 
 class PlainPoolRouter(KVLayerRouter):
