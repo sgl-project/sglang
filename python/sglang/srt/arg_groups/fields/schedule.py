@@ -114,6 +114,20 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    max_mm_patch_tokens_per_request: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw image/video ViT patches per request, excluding precomputed embeddings.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
+    max_prefill_mm_patch_tokens: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw ViT patches per prefill batch. Oversized requests are rejected.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
     prefill_chunk_share_min_tokens: A[
         int,
         "While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short requests behind a long uncached prompt. Not for --schedule-policy uniboost, which reserves room for shorter prefills itself. With --schedule-policy shortest-prefill-first it only sets the chunked prompt's floor, and only when --shortest-prefill-small-bypass-tokens or --shortest-prefill-age-cap-s is set; that policy reserves room for shorter prefills itself. 0 disables.",

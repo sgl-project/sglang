@@ -80,6 +80,7 @@ class _Adder(PrefillAdder):
         self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
+        self.remaining_mm_patches = None
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
 
