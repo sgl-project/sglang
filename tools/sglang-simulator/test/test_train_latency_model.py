@@ -394,7 +394,7 @@ def test_pp_rank_filter_aligns_latency_training_and_draft_profile(tmp_path):
                     "forward_mode": 2,
                     "pp_rank": 1,
                     "pp_size": 2,
-                    "verify_width": 4,
+                    "verify_width": 6,
                     "request_infos": [
                         {
                             "rid": f"pp1-{i}",
@@ -429,3 +429,36 @@ def test_pp_rank_filter_aligns_latency_training_and_draft_profile(tmp_path):
     assert summary["final_fit_rows"] == 16
     assert summary["draft_profile"]["num_steps"] == 16
     assert summary["draft_profile"]["spec_correct_drafts_histogram"] == [0, 0, 0, 16]
+
+
+def test_mixed_verify_widths_rejected_before_training(tmp_path):
+    paths = []
+    for width in (4, 6):
+        path = tmp_path / f"width-{width}.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "forward_mode": 2,
+                    "verify_width": width,
+                    "request_infos": [{"rid": f"r-{width}"}],
+                    "committed": [width],
+                    "verify_ct": [1],
+                }
+            )
+        )
+        paths.append(str(path))
+
+    example = Path(trainer.__file__).with_name("example_steps.jsonl")
+    output = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"verify_width.*4.*6"):
+        trainer.main(
+            [
+                "--data-root",
+                str(example),
+                "--out-dir",
+                str(output),
+                "--draft-profile-data-root",
+                *paths,
+            ]
+        )
+    assert not list(output.glob("*"))

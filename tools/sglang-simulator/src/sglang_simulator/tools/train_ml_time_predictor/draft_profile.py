@@ -276,7 +276,8 @@ def extract_committed_step_maps(
     remain independent requests. Plain non-speculative decode rows are excluded
     so they never contaminate the zero-accept bin. When ``pp_rank`` is given,
     rows are filtered with the same ``row.get("pp_rank", file_pp_rank)`` rule
-    used by latency model training.
+    used by latency model training. Retained rows must agree on one verify
+    width. Infer from committed counts only if no width is available.
     """
     if width is not None and width < 2:
         raise ValueError(f"draft profile width must be >= 2; got {width}")
@@ -286,7 +287,7 @@ def extract_committed_step_maps(
     unindexed: dict[tuple[Path, str], list[tuple[tuple[int, int], int]]] = defaultdict(
         list
     )
-    inferred_width = width or 0
+    max_committed = 0
     row_seq = 0
     for path in sorted(schedule_batch_paths):
         run_dir = path.parent.resolve()
@@ -335,10 +336,14 @@ def extract_committed_step_maps(
                     c = int(committed)
                     if c <= 0:
                         continue
-                    if row_width > inferred_width:
-                        inferred_width = row_width
-                    if c > inferred_width:
-                        inferred_width = c
+                    if row_width:
+                        if width is not None and row_width != width:
+                            raise ValueError(
+                                f"Conflicting verify_width values {width} and "
+                                f"{row_width} in {path}. Fit one width at a time."
+                            )
+                        width = row_width
+                    max_committed = max(max_committed, c)
                     req_key = (run_dir, rid)
                     if vc > 0:
                         per_req[req_key].setdefault(vc - 1, c)
@@ -352,7 +357,11 @@ def extract_committed_step_maps(
         per_req[req_key] = {i: c for i, c in enumerate(ordered)}
 
     step_maps = [steps for _, steps in sorted(per_req.items()) if steps]
-    return step_maps, inferred_width
+    if width is not None and max_committed > width:
+        raise ValueError(
+            f"Committed count {max_committed} exceeds verify_width {width}"
+        )
+    return step_maps, width or max_committed
 
 
 def load_rids_file(path: Path | str) -> set[str]:

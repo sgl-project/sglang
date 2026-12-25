@@ -407,3 +407,25 @@ def test_draft_profile_preserves_width_excludes_plain_decode_and_filters_rids_fi
     assert fit_mixed.width == 4
     assert fit_mixed.num_steps == 1
     assert fit_mixed.config == [0, 0, 0, 1]
+
+
+@pytest.mark.parametrize("recorded, committed", [(6, 2), (None, 5)])
+def test_draft_profile_rejects_conflicting_width(tmp_path, recorded, committed):
+    import json
+
+    from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+        fit_draft_profile_from_root,
+    )
+
+    row = {
+        "forward_mode": 2,
+        "request_infos": [{"rid": "r"}],
+        "verify_ct": [1],
+        "committed": [committed],
+    }
+    if recorded is not None:
+        row["verify_width"] = recorded
+    path = tmp_path / "TP0.schedule_batch.jsonl"
+    path.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="verify_width"):
+        fit_draft_profile_from_root(path, width=4)

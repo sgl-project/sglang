@@ -14,16 +14,16 @@ import joblib
 import numpy as np
 import sklearn
 from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
-from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
-    fit_draft_profile_from_root,
-    load_rids_file,
-)
 from sglang_simulator.time_predictor.ml_features import (
     ML_FEATURE_NAMES,
     ML_FEATURE_NAMES_V2,
     STEP_FEATURE_NAMES,
     extract_ml_features_for_schema,
     extract_step_features,
+)
+from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+    fit_draft_profile_from_root,
+    load_rids_file,
 )
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
@@ -524,7 +524,6 @@ def main(argv=None):
         )
     if len(train[0][1]) != len(test[0][1]):
         raise ValueError("training and evaluation cases use different feature schemas")
-    output.mkdir(parents=True, exist_ok=True)
     summary = {
         "seed": args.seed,
         "fit": fit,
@@ -541,21 +540,6 @@ def main(argv=None):
         summary["pp_rank"] = args.pp_rank
     for phase, sizes in graph_sizes.items():
         summary[f"cuda_graph_bs_{phase}"] = list(sizes)
-    options = dict(feature_names=feature_names, graph_sizes=graph_sizes)
-    features, latency = as_arrays(test)
-    losses = ("l2", "p50") if args.loss in (None, "both") else (args.loss,)
-    for loss in ("dp",) if grouped else losses:
-        bundle = train_bundle(train, loss, args.seed, fit, **options)
-        errors = np.abs(predict_bundle(bundle, features) - latency)
-        summary["metrics"][loss] = {
-            "MAE_ms": float(errors.mean() * 1000),
-            "MAPE_pct": float((errors / latency).mean() * 100),
-        }  # codespell:ignore mape
-        if not args.test_data_root:
-            bundle = train_bundle(rows, loss, args.seed, fit, **options)
-        suffix = "dp" if grouped else f"hgbmono_{loss}"
-        with (output / f"latency_model_{suffix}.pkl").open("xb") as destination:
-            joblib.dump(bundle, destination)
     if (
         args.draft_profile_data_root
         or not args.forward_modes
@@ -584,6 +568,22 @@ def main(argv=None):
         )
         if draft_fit is not None:
             summary["draft_profile"] = draft_fit.to_summary_dict()
+    output.mkdir(parents=True, exist_ok=True)
+    options = dict(feature_names=feature_names, graph_sizes=graph_sizes)
+    features, latency = as_arrays(test)
+    losses = ("l2", "p50") if args.loss in (None, "both") else (args.loss,)
+    for loss in ("dp",) if grouped else losses:
+        bundle = train_bundle(train, loss, args.seed, fit, **options)
+        errors = np.abs(predict_bundle(bundle, features) - latency)
+        summary["metrics"][loss] = {
+            "MAE_ms": float(errors.mean() * 1000),
+            "MAPE_pct": float((errors / latency).mean() * 100),
+        }  # codespell:ignore mape
+        if not args.test_data_root:
+            bundle = train_bundle(rows, loss, args.seed, fit, **options)
+        suffix = "dp" if grouped else f"hgbmono_{loss}"
+        with (output / f"latency_model_{suffix}.pkl").open("xb") as destination:
+            joblib.dump(bundle, destination)
     with (output / "summary.json").open("x") as destination:
         json.dump(summary, destination, indent=2)
         destination.write("\n")

@@ -534,22 +534,23 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self._last_deadline = None
             self.conclude_state = KVPoll.Failed
             if self._last_sock is not None:
-                _try_send(self._last_sock, [b"abort", self.room])
+                # An abort can hit the same backpressure as the expired frame.
+                abort = [b"abort", self.room]
+                if not _try_send(self._last_sock, abort):
+                    self._last_pending.append(abort)
 
-        def _flush_last_stage(self) -> bool:
-            if self._last_sock is None or self._last_failed:
-                return False
+        def flush_last_stage(self) -> None:
             while self._last_pending:
+                if (
+                    self._last_deadline is not None
+                    and time.monotonic() >= self._last_deadline
+                ):
+                    self._fail_last_stage()
+                    return
                 if not _try_send(self._last_sock, self._last_pending[0]):
-                    if (
-                        self._last_deadline is not None
-                        and time.monotonic() >= self._last_deadline
-                    ):
-                        self._fail_last_stage()
-                    return False
+                    return
                 self._last_pending.popleft()
             self._last_deadline = None
-            return True
 
         def _enqueue_last_stage(self, frames: list[bytes]) -> None:
             if self._last_sock is None or self._last_failed:
@@ -559,7 +560,7 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     time.monotonic() + envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
                 )
             self._last_pending.append(frames)
-            self._flush_last_stage()
+            self.flush_last_stage()
 
         def clear(self):
             if self._last_sock is not None and self._last_pending:
@@ -608,11 +609,11 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                 self._last_finish_queued = True
                 self._enqueue_last_stage([b"last_finish", self.room])
             else:
-                self._flush_last_stage()
+                self.flush_last_stage()
 
         def poll(self):
             if self._last_sock is not None:
-                self._flush_last_stage()
+                self.flush_last_stage()
                 if self._last_failed:
                     return KVPoll.Failed
                 if self._last_pending:

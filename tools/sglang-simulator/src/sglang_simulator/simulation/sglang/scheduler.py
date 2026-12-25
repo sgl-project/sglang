@@ -713,6 +713,21 @@ class C_SchedulerHook(BaseHook):
 
             target._send_kv = wrapped_send_kv
         if not offline:
+            original_transfer = target.process_disagg_prefill_transfer_queue
+
+            def process_disagg_prefill_transfer_queue(self):
+                # PP0 waits for last_finish. Native PP only polls followers
+                # after PP0 has already decided to release the request.
+                if self.pp_group.is_last_rank and not self.pp_group.is_first_rank:
+                    for req in self.disagg_prefill_transfer_queue:
+                        flush = getattr(req.disagg_kv_sender, "flush_last_stage", None)
+                        if flush is not None:
+                            flush()
+                return original_transfer(self)
+
+            target.process_disagg_prefill_transfer_queue = (
+                process_disagg_prefill_transfer_queue
+            )
             return
 
         original_prefetch_kvcache = target._prefetch_kvcache

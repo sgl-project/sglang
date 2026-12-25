@@ -177,6 +177,7 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
     monkeypatch,
 ):
     import zmq
+
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
     from sglang.srt.runtime_context import get_parallel
@@ -253,7 +254,74 @@ def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
         assert sock3.sent == []
         last_stage3._last_deadline = 0.0
         assert last_stage3.poll() == KVPoll.Failed
+        # The abort itself can hit backpressure. Never retry the expired wave.
+        assert sock3.sent == []
+        assert last_stage3.poll() == KVPoll.Failed
         assert sock3.sent == [[b"abort", b"303"]]
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_last_finish_progresses_on_native_pp_transfer_pass(monkeypatch, expired):
+    import zmq
+    from sglang_simulator.simulation.sglang import scheduler
+    from sglang_simulator.simulation.types import SimulationMode
+
+    from sglang.srt.disaggregation import utils
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
+    from sglang.srt.runtime_context import get_parallel
+
+    class Scheduler:
+        _create_generation_req = init_req_max_new_tokens = None
+        run_batch = process_batch_result = None
+        pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+
+        def process_disagg_prefill_transfer_queue(self):
+            return utils.poll_and_all_reduce_transfer_release_pp(
+                [req.disagg_kv_sender for req in self.disagg_prefill_transfer_queue],
+                None,
+                None,
+                self.pp_group,
+                1,
+                2,
+                None,
+                None,
+            )
+
+    monkeypatch.setattr(scheduler.C_SchedulerHook, "SIM_MODE", SimulationMode.BLOCKING)
+    monkeypatch.setattr(scheduler.request_stats_manager, "retain_history", False)
+    sched = Scheduler()
+    scheduler.C_SchedulerHook.hook(Scheduler)
+    # PP0 has not seen last_finish yet. Nonzero stages do not poll the sender
+    # while this decision is Transferring.
+    monkeypatch.setattr(
+        utils, "pp_sync_polls", lambda *args: ([KVPoll.Transferring], frozenset())
+    )
+    sent = []
+    writable = False
+
+    def send(frames, flags):
+        if not writable:
+            raise zmq.Again()
+        sent.append(frames)
+
+    monkeypatch.setattr(pd, "_connect", lambda _: SimpleNamespace(send_multipart=send))
+    sender, _ = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
+    mgr = SimpleNamespace(estimator=None, page_bytes=0, pp_local_result=True)
+    with get_parallel().override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+        last = sender(mgr, "127.0.0.1:8997", 304)
+        last.send([0])
+        last.notify_last_stage_done()
+        writable = True
+        if expired:
+            last._last_deadline = 0.0
+        sched.disagg_prefill_transfer_queue = [
+            SimpleNamespace(disagg_kv_sender=last, pending_bootstrap=False)
+        ]
+        for _ in range(2):
+            polls, _ = sched.process_disagg_prefill_transfer_queue()
+            assert polls == [KVPoll.Transferring]
+        assert sent == [[b"abort" if expired else b"last_finish", b"304"]]
 
 
 def test_install_load_utils_stub_adds_cpu_mamba_stubs(monkeypatch):

@@ -293,28 +293,33 @@ class TokenizerManagerCollectionHook(BaseHook):
         target._send_batch_request = send_batch
 
 
-def _resolve_verify_width(scheduler: Any, batch: Any) -> int:
-    """Return the effective speculative verify width (>=2), or 0 for plain decode."""
-    spec_algo = getattr(scheduler, "spec_algorithm", None)
-    if spec_algo is not None:
-        is_none = getattr(spec_algo, "is_none", None)
-        if callable(is_none) and is_none():
-            return 0
-    server_args = getattr(scheduler, "server_args", None)
-    if server_args is None:
+def _resolve_verify_width(scheduler: Any, result: Any) -> int | None:
+    """Reserve 0 for plain decode. Unknown speculative widths stay unset."""
+    from sglang.srt.runtime_context import get_spec
+
+    algo = getattr(scheduler, "spec_algorithm", None)
+    if algo is not None and algo.is_none():
         return 0
-    if spec_algo is None and not getattr(server_args, "speculative_algorithm", None):
+    # A batch can use a different width from the current adaptive settings.
+    width = getattr(result, "speculative_num_draft_tokens", None)
+    if width is not None and int(width) >= 2:
+        return int(width)
+
+    # PP followers may have no width on the result. The resolved config
+    # includes automatic choices that are absent from raw ServerArgs.
+    spec = get_spec()
+    if algo is None and not spec.speculative_algorithm:
         return 0
-    draft_tokens = getattr(server_args, "speculative_num_draft_tokens", None)
-    if draft_tokens is not None and int(draft_tokens) >= 2:
-        return int(draft_tokens)
-    block_size = getattr(server_args, "speculative_dspark_block_size", None)
+    width = spec.speculative_num_draft_tokens
+    if width is not None and int(width) >= 2:
+        return int(width)
+    block_size = getattr(spec, "speculative_dspark_block_size", None)
     if block_size is not None and int(block_size) >= 1:
         return int(block_size) + 1
-    steps = getattr(server_args, "speculative_num_steps", None)
+    steps = getattr(spec, "speculative_num_steps", None)
     if steps is not None and int(steps) >= 1:
         return int(steps) + 1
-    return 0
+    return None
 
 
 def _pop_pending_batch(batch: Any, rids: list[str]) -> dict[str, Any] | None:
@@ -425,7 +430,9 @@ class SchedulerCollectionHook(BaseHook):
                 batch.forward_mode.is_decode() or int(batch.forward_mode) in (5, 6)
             )
             if requests and is_decode_mode:
-                row["verify_width"] = _resolve_verify_width(self, batch)
+                width = _resolve_verify_width(self, result)
+                if width is not None:
+                    row["verify_width"] = width
             accepted = getattr(result, "accept_lens", None)
             if accepted is not None and requests and is_decode_mode:
                 values = (
