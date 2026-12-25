@@ -5,28 +5,29 @@ Verifies that weights loaded with prefetch enabled are bit-identical
 to weights loaded without prefetch.
 """
 
+import argparse
 import os
 import tempfile
+import threading
 import unittest
 from concurrent.futures import Future
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import safetensors.torch
 import torch
 
-from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import (
     _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
     fastsafetensors_weights_iterator,
     safetensors_weights_iterator,
+    should_auto_prefetch_checkpoints,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 class _InlineThread:
@@ -36,6 +37,12 @@ class _InlineThread:
 
     def start(self):
         self.target()
+
+    def join(self, timeout=None):
+        pass
+
+    def is_alive(self):
+        return False
 
 
 class _InlineExecutor:
@@ -63,6 +70,12 @@ def _wait_all(fs, return_when):
 
 class TestPrefetchCheckpoints(CustomTestCase):
     """Verify coordinated checkpoint prefetch behavior."""
+
+    def setUp(self):
+        # The fastsafetensors iterator asks for the current CUDA device; keep CPU runners off CUDA.
+        current_device = patch("torch.cuda.current_device", return_value=0)
+        current_device.start()
+        self.addCleanup(current_device.stop)
 
     def _create_safetensors_files(self, tmpdir, num_shards=3):
         """Create real safetensors files with known tensor content."""
@@ -95,9 +108,27 @@ class TestPrefetchCheckpoints(CustomTestCase):
             for name in without:
                 torch.testing.assert_close(without[name], with_pf[name])
 
-    def test_prefetch_rejects_invalid_thread_count(self):
-        with self.assertRaisesRegex(ValueError, "num_threads"):
-            _prefetch_all_checkpoints(["dummy.safetensors"], num_threads=0)
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_wait_returns_after_worker_thread_failure(self, _):
+        worker_errors = []
+        with (
+            patch(
+                "concurrent.futures.ThreadPoolExecutor",
+                side_effect=RuntimeError("worker failed"),
+            ),
+            patch(
+                "threading.excepthook",
+                side_effect=lambda args: worker_errors.append(args.exc_value),
+            ),
+        ):
+            handle = _prefetch_all_checkpoints(["dummy.safetensors"], num_threads=1)
+            handle.wait(timeout=5)
+
+        self.assertTrue(handle.done)
+        self.assertTrue(handle.failed)
+        self.assertEqual(handle.errors, ())
+        self.assertEqual(len(worker_errors), 1)
+        self.assertIsInstance(worker_errors[0], RuntimeError)
 
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_prefetch_keeps_bounded_pending_window(self, _):
@@ -106,9 +137,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
         submitted_paths = []
 
         class RecordingExecutor(_InlineExecutor):
-            def submit(self, fn, path):
+            def submit(self, fn, path, *args):
                 submitted_paths.append(path)
-                return super().submit(fn, path)
+                return super().submit(fn, path, *args)
 
         def record_pending_size(fs, return_when):
             pending_sizes.append(len(fs))
@@ -125,80 +156,59 @@ class TestPrefetchCheckpoints(CustomTestCase):
         self.assertEqual(submitted_paths, paths)
         self.assertLessEqual(max(pending_sizes), 4)
 
-    @patch("torch.distributed.is_initialized", return_value=False)
-    def test_prefetch_logs_failed_futures(self, _):
-        paths = ["bad.safetensors"]
-
-        def fail_prefetch(path):
-            raise OSError(f"failed {path}")
-
-        with (
-            patch("threading.Thread", _InlineThread),
-            patch("concurrent.futures.ThreadPoolExecutor", _InlineExecutor),
-            patch("concurrent.futures.wait", side_effect=_wait_all),
-            patch(
-                "sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file",
-                side_effect=fail_prefetch,
-            ),
-            patch("sglang.srt.model_loader.weight_utils.logger.warning") as warning,
-        ):
-            _prefetch_all_checkpoints(paths, num_threads=1)
-
-        warning.assert_called_once()
-        self.assertEqual(
-            warning.call_args.args[0],
-            "Failed to prefetch checkpoint file %r.",
-        )
-        self.assertEqual(warning.call_args.args[1], paths[0])
-        self.assertTrue(warning.call_args.kwargs["exc_info"])
-
-    @patch("torch.distributed.is_initialized", return_value=False)
-    def test_prefetch_progress_logs_all_crossed_buckets(self, _):
-        paths = [f"model-{i:05d}.safetensors" for i in range(3)]
-
-        with (
-            patch("threading.Thread", _InlineThread),
-            patch("concurrent.futures.ThreadPoolExecutor", _InlineExecutor),
-            patch("concurrent.futures.wait", side_effect=_wait_all),
-            patch("sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file"),
-            patch("sglang.srt.model_loader.weight_utils.logger.info") as log_info,
-        ):
-            _prefetch_all_checkpoints(paths, num_threads=1)
-
-        progress_pcts = [
-            call.args[2]
-            for call in log_info.call_args_list
-            if call.args
-            and call.args[0] == "Rank %d: prefetching checkpoint files: %d%% (%d/%d)"
-        ]
-        self.assertEqual(progress_pcts, list(range(10, 101, 10)))
-
     @patch("torch.distributed.is_initialized", return_value=True)
     def test_prefetch_uses_node_local_rank_partitioning(self, _):
         paths = [f"model-{i:05d}.safetensors" for i in range(10)]
         loaded_paths = []
 
+        # Rank 9 of 4 nodes x 4 ranks, with LOCAL_SIZE unset as on GPU.
         class FakeWorldGroup:
+            rank = 9
             local_rank = 1
-            local_size = 3
-            world_size = 99
+            local_size = 0
 
         with (
             patch("threading.Thread", _InlineThread),
             patch("concurrent.futures.ThreadPoolExecutor", _InlineExecutor),
             patch("concurrent.futures.wait", side_effect=_wait_all),
-            patch(
-                "sglang.srt.model_loader.weight_utils.get_world_group",
-                return_value=FakeWorldGroup(),
+            get_parallel().override(
+                world_group=FakeWorldGroup(), nnodes=4, launch_world_size=16
             ),
             patch(
                 "sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file",
-                side_effect=loaded_paths.append,
+                side_effect=lambda path, cancel_event: loaded_paths.append(path),
             ),
         ):
             _prefetch_all_checkpoints(paths, num_threads=2)
 
-        self.assertEqual(sorted(loaded_paths), sorted(paths[1::3]))
+        self.assertEqual(sorted(loaded_paths), paths[1::4])
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_prefetch_handle_cancels_before_scheduling_next_shard(self, _):
+        paths = [f"model-{i:05d}.safetensors" for i in range(3)]
+        started = threading.Event()
+        release = threading.Event()
+        loaded_paths = []
+
+        def block_first_prefetch(path, cancel_event):
+            loaded_paths.append(path)
+            started.set()
+            self.assertTrue(release.wait(timeout=5))
+
+        with patch(
+            "sglang.srt.model_loader.weight_utils._prefetch_checkpoint_file",
+            side_effect=block_first_prefetch,
+        ):
+            handle = _prefetch_all_checkpoints(paths, num_threads=1)
+            self.assertTrue(started.wait(timeout=5))
+            with self.assertRaisesRegex(TimeoutError, "checkpoint prefetching"):
+                handle.wait(timeout=0)
+            handle.cancel()
+            release.set()
+            handle.wait(timeout=5)
+
+        self.assertTrue(handle.cancelled)
+        self.assertEqual(loaded_paths, paths[:1])
 
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_buffered_loader_drops_cache_after_each_loaded_shard(self, _):
@@ -221,6 +231,36 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 [call.args[0] for call in drop_cache.call_args_list],
                 paths,
             )
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_buffered_loader_caps_inflight_bytes(self, _):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._create_safetensors_files(tmpdir, num_shards=5)
+            shard_bytes = os.path.getsize(paths[0])
+            reference = dict(safetensors_weights_iterator(paths))
+            # max_workers=3: a window of 4 shards unless the byte cap is lower;
+            # one shard is always admitted.
+            for cap, window in ((None, 4), (2 * shard_bytes, 2), (1, 1)):
+                submitted = []
+
+                class _RecordingExecutor(_InlineExecutor):
+                    def submit(self, fn, path):
+                        submitted.append(path)
+                        return super().submit(fn, path)
+
+                loaded, peak = {}, 0
+                weights = buffered_multi_thread_safetensors_weights_iterator(
+                    paths, max_workers=3, disable_mmap=True, max_inflight_bytes=cap
+                )
+                with patch("concurrent.futures.ThreadPoolExecutor", _RecordingExecutor):
+                    for name, tensor in weights:
+                        shard = int(name.split(".")[0].removeprefix("layer"))
+                        peak = max(peak, len(submitted) - (shard + 1))
+                        loaded[name] = tensor
+                self.assertEqual(peak, window, f"max_inflight_bytes={cap}")
+                self.assertEqual(loaded.keys(), reference.keys())
+                for name, tensor in reference.items():
+                    self.assertTrue(torch.equal(loaded[name], tensor))
 
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_fastsafetensors_drops_only_the_rank_owned_file(self, _):
@@ -283,243 +323,97 @@ class TestPrefetchCheckpoints(CustomTestCase):
         torch.testing.assert_close(loaded[0][1], torch.tensor([1.0]))
         self.assertEqual(events, ["close", "drop:model.safetensors"])
 
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_fastsafetensors_uses_local_device_not_group_rank(self, _):
+        """On multi-node TP the group rank exceeds the node's GPU count;
+        the loader must copy to this process's current device, not cuda:{rank}."""
+        devices = []
 
-class TestPrefetchDispatch(CustomTestCase):
-    """Verify _get_weights_iterator dispatches to the right safetensors
-    iterator based on prefetch / multi-thread config.
+        class FakeGroup:
+            def rank(self):
+                return 3
 
-    Prefetch + default (multi-thread on) must fall back to the
-    single-threaded iterator; an explicit enable_multithread_load=true is
-    honored as an opt-out; FASTSAFETENSORS and disable_mmap bypass the
-    override.
-    """
+            def size(self):
+                return 1
 
-    def _make_loader(self, extra_config, load_format=LoadFormat.SAFETENSORS):
-        load_config = LoadConfig(
-            load_format=load_format,
-            model_loader_extra_config=extra_config,
-        )
-        return DefaultModelLoader(load_config)
+        class FakeBuffer:
+            key_to_rank_lidx = {}
 
-    def _make_source(self):
-        # model_config=None skips maybe_add_mtp_safetensors.
-        return SimpleNamespace(
-            model_or_path="/dummy",
-            revision=None,
-            fall_back_to_pt=False,
-            model_config=None,
-            prefix="",
-        )
+        class FakeLoader:
+            def __init__(self, group, device, nogds):
+                devices.append(device)
 
-    def _server_args(self, prefetch, disable_mmap=False, drop_cache=False):
-        return SimpleNamespace(
-            weight_loader_disable_mmap=disable_mmap,
-            weight_loader_prefetch_checkpoints=prefetch,
-            weight_loader_prefetch_num_threads=4,
-            weight_loader_drop_cache_after_load=drop_cache,
-        )
+            def add_filenames(self, rank_file_map):
+                pass
 
-    def _run(self, loader):
-        # _get_weights_iterator returns a generator wrapping the chosen
-        # iterator; consuming it forces the eager dispatch (the if/elif/else
-        # that calls the iterator factory) to execute.
-        list(loader._get_weights_iterator(self._make_source()))
+            def copy_files_to_device(self):
+                return FakeBuffer()
 
-    def _patch_dispatch(self, prefetch, disable_mmap=False, drop_cache=False):
+            def close(self):
+                pass
+
+        with (
+            patch("sglang.srt.model_loader.weight_utils.SingleGroup", FakeGroup),
+            patch(
+                "sglang.srt.model_loader.weight_utils.SafeTensorsFileLoader",
+                FakeLoader,
+            ),
+            patch("torch.cuda.current_device", return_value=1),
+        ):
+            list(fastsafetensors_weights_iterator(["model.safetensors"]))
+
+        self.assertEqual(devices, [torch.device("cuda", 1)])
+
+
+class TestAutoPrefetch(CustomTestCase):
+    _MOUNTS = [("/data/local", "ext4"), ("/data", "lustre"), ("/", "ext4")]
+
+    def _patch_env(self, total_bytes, avail_bytes):
         return (
-            patch.object(
-                DefaultModelLoader,
-                "_prepare_weights",
-                return_value=("/dummy", ["f.safetensors"], True),
+            patch(
+                "sglang.srt.utils.weight_page_cache_prefetch._mount_table",
+                return_value=self._MOUNTS,
             ),
+            patch("os.path.getsize", return_value=total_bytes),
             patch(
-                "sglang.srt.model_loader.loader.get_server_args",
-                return_value=self._server_args(
-                    prefetch,
-                    disable_mmap,
-                    drop_cache,
-                ),
+                "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
+                return_value=avail_bytes,
             ),
-            patch(
-                "sglang.srt.model_loader.loader.get_model",
-                return_value=self._server_args(prefetch, disable_mmap, drop_cache),
-            ),
-            patch(
-                "sglang.srt.model_loader.loader."
-                "buffered_multi_thread_safetensors_weights_iterator",
-                return_value=iter([]),
-            ),
-            patch(
-                "sglang.srt.model_loader.loader.safetensors_weights_iterator",
-                return_value=iter([]),
-            ),
-            patch("sglang.srt.model_loader.loader.logger.warning"),
         )
 
-    def test_prefetch_uses_single_thread_for_default_config(self):
-        """Prefetch on + no explicit multithread config -> single-threaded,
-        and the opt-out warning fires once."""
-        loader = self._make_loader({})
-        p_prep, p_args, p_model, p_buffered, p_single, p_warn = self._patch_dispatch(
-            prefetch=True
-        )
-        with (
-            p_prep,
-            p_args,
-            p_model,
-            p_buffered as mock_buffered,
-            p_single as mock_single,
-            p_warn as mock_warning,
-        ):
-            self._run(loader)
-        mock_single.assert_called_once()
-        mock_buffered.assert_not_called()
-        mock_warning.assert_called_once()
-
-    def test_explicit_enable_multithread_keeps_buffered_with_prefetch(self):
-        """Explicit enable_multithread_load=true is the escape hatch; the
-        override and its warning must not fire."""
-        loader = self._make_loader({"enable_multithread_load": True})
-        p_prep, p_args, p_model, p_buffered, p_single, p_warn = self._patch_dispatch(
-            prefetch=True
-        )
-        with (
-            p_prep,
-            p_args,
-            p_model,
-            p_buffered as mock_buffered,
-            p_single as mock_single,
-            p_warn as mock_warning,
-        ):
-            self._run(loader)
-        mock_buffered.assert_called_once()
-        mock_single.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_num_threads_only_keeps_buffered_with_prefetch(self):
-        """num_threads alone (relying on the enable_multithread_load=True
-        default) also signals multi-thread intent, so the override must not
-        fire and num_threads stays live."""
-        loader = self._make_loader({"num_threads": 64})
-        p_prep, p_args, p_model, p_buffered, p_single, p_warn = self._patch_dispatch(
-            prefetch=True
-        )
-        with (
-            p_prep,
-            p_args,
-            p_model,
-            p_buffered as mock_buffered,
-            p_single as mock_single,
-            p_warn as mock_warning,
-        ):
-            self._run(loader)
-        mock_buffered.assert_called_once()
-        # num_threads is forwarded as max_workers to the buffered iterator.
-        self.assertEqual(mock_buffered.call_args.kwargs["max_workers"], 64)
-        mock_single.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_no_prefetch_uses_multithread(self):
-        """Prefetch off -> multi-threaded iterator is used (default), no
-        override warning."""
-        loader = self._make_loader({})
-        p_prep, p_args, p_model, p_buffered, p_single, p_warn = self._patch_dispatch(
-            prefetch=False
-        )
-        with (
-            p_prep,
-            p_args,
-            p_model,
-            p_buffered as mock_buffered,
-            p_single as mock_single,
-            p_warn as mock_warning,
-        ):
-            self._run(loader)
-        mock_buffered.assert_called_once()
-        mock_single.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_prefetch_does_not_override_when_mmap_disabled(self):
-        """Prefetch is a no-op without mmap, so the override and its warning
-        must not fire."""
-        loader = self._make_loader({})
-        p_prep, p_args, p_model, p_buffered, p_single, p_warn = self._patch_dispatch(
-            prefetch=True, disable_mmap=True
-        )
-        with (
-            p_prep,
-            p_args,
-            p_model,
-            p_buffered as mock_buffered,
-            p_single as mock_single,
-            p_warn as mock_warning,
-        ):
-            self._run(loader)
-        mock_buffered.assert_called_once()
-        mock_single.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_prefetch_does_not_override_for_fastsafetensors(self):
-        """FASTSAFETENSORS ignores both flags; override + warning must not
-        fire."""
-        loader = self._make_loader({}, load_format=LoadFormat.FASTSAFETENSORS)
-        p_prep, p_args, p_model, p_buffered, p_single, p_warn = self._patch_dispatch(
-            prefetch=True
-        )
-        with (
-            patch(
-                "sglang.srt.model_loader.loader.fastsafetensors_weights_iterator",
-                return_value=iter([]),
-            ) as mock_fast,
-            p_prep,
-            p_args,
-            p_model,
-            p_buffered as mock_buffered,
-            p_single as mock_single,
-            p_warn as mock_warning,
-        ):
-            self._run(loader)
-        mock_fast.assert_called_once_with(
-            ["f.safetensors"],
-            enable_gds=True,
-            drop_cache_after_load=False,
-        )
-        mock_buffered.assert_not_called()
-        mock_single.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_fastsafetensors_gds_can_be_disabled(self):
-        loader = self._make_loader(
-            {"enable_gds": False}, load_format=LoadFormat.FASTSAFETENSORS
-        )
-        p_prep, p_args, p_model, p_buffered, p_single, p_warn = self._patch_dispatch(
-            prefetch=False,
-            drop_cache=True,
-        )
-        with (
-            patch(
-                "sglang.srt.model_loader.loader.fastsafetensors_weights_iterator",
-                return_value=iter([]),
-            ) as mock_fast,
-            p_prep,
-            p_args,
-            p_model,
-            p_buffered,
-            p_single,
-            p_warn,
-        ):
-            self._run(loader)
-        mock_fast.assert_called_once_with(
-            ["f.safetensors"],
-            enable_gds=False,
-            drop_cache_after_load=True,
-        )
-
-    def test_fastsafetensors_enable_gds_requires_boolean(self):
-        with self.assertRaisesRegex(ValueError, "enable_gds.*must be a boolean"):
-            self._make_loader(
-                {"enable_gds": "false"}, load_format=LoadFormat.FASTSAFETENSORS
+    def test_auto_enables_only_on_shared_fs_fitting_headroom(self):
+        p_mounts, p_size, p_mem = self._patch_env(10 * 1024**3, 100 * 1024**3)
+        with p_mounts, p_size, p_mem:
+            self.assertTrue(
+                should_auto_prefetch_checkpoints(["/data/model/f.safetensors"])
             )
+            self.assertFalse(
+                should_auto_prefetch_checkpoints(["/data/local/model/f.safetensors"])
+            )
+
+        p_mounts, p_size, p_mem = self._patch_env(95 * 1024**3, 100 * 1024**3)
+        with p_mounts, p_size, p_mem:
+            self.assertFalse(
+                should_auto_prefetch_checkpoints(["/data/model/f.safetensors"])
+            )
+
+    def test_cli_flag_supports_unset_enable_and_disable(self):
+        from sglang.srt.server_args import ServerArgs
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        base = ["--model-path", "dummy"]
+        self.assertIsNone(parser.parse_args(base).weight_loader_prefetch_checkpoints)
+        self.assertTrue(
+            parser.parse_args(
+                base + ["--weight-loader-prefetch-checkpoints"]
+            ).weight_loader_prefetch_checkpoints
+        )
+        self.assertFalse(
+            parser.parse_args(
+                base + ["--no-weight-loader-prefetch-checkpoints"]
+            ).weight_loader_prefetch_checkpoints
+        )
 
 
 if __name__ == "__main__":

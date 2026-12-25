@@ -23,20 +23,33 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
-from sglang.srt.environ import envs
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+import msgspec
+
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.scheduler_stage_metrics import (
+    FORWARD_OVERLAP_CATEGORIES,
+    FORWARD_OVERLAP_NONE,
+    SCHEDULER_STAGE_CATEGORIES,
+)
 from sglang.srt.observability.utils import exponential_buckets, generate_buckets
+from sglang.srt.runtime_context import (
+    exports_expert_balancedness_to_prometheus,
+    get_context,
+    get_disagg,
+    get_observability,
+    get_parallel,
+    get_schedule,
+    get_serving,
+)
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.gauge_histogram import GaugeHistogram
 
 if TYPE_CHECKING:
     from prometheus_client import Gauge
 
-    from sglang.srt.managers.schedule_batch import Req
-
-SGLANG_TEST_REQUEST_TIME_STATS = get_bool_env_var("SGLANG_TEST_REQUEST_TIME_STATS")
+    from sglang.srt.disaggregation.kv_events import KVSnapshotStats
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
@@ -74,15 +87,24 @@ class SchedulerStats:
     # Memory pool usage ratios (0.0–1.0).
     # Each pool tracks: used = total - available - evictable, usage = used / total.
     #
-    # token_usage:      max(full, swa, mamba) — the bottleneck across all pools.
-    #                   FIXME: misleadingly named "token_usage"; rename requires API deprecation.
-    # full_token_usage: full-attention KV cache pool usage (always active).
-    # swa_token_usage:  sliding-window attention KV cache pool usage (hybrid SWA models only, e.g. Gemma2).
-    # mamba_usage:      Mamba SSM state pool usage (hybrid SSM models only, e.g. Jamba).
+    # token_usage:        max(full, every window, mamba) — the bottleneck across all pools.
+    #                     FIXME: misleadingly named "token_usage"; rename requires API deprecation.
+    # full_token_usage:   full-attention KV cache pool usage (always active).
+    # window_token_usage: each sliding-window KV pool's usage, by the window's
+    #                     name (`window_<length>`); empty without window layers.
+    # swa_token_usage:    the target's own window's usage (the longest window
+    #                     its layers declare); 0 without one. Kept for readers
+    #                     of the single-window name.
+    # mamba_usage:        Mamba SSM state pool usage (hybrid SSM models only, e.g. Jamba).
+    # total_kv_bytes_usage: share of the unified memory pool's bytes in used (non-evictable) full and swa
+    #                   pages; None (no sample) unless the pool is unified with a full band, exactly
+    #                   one swa band and no state band.
     token_usage: float = 0.0
     full_token_usage: float = 0.0
+    window_token_usage: Dict[str, float] = field(default_factory=dict)
     swa_token_usage: float = 0.0
     mamba_usage: float = 0.0
+    total_kv_bytes_usage: Optional[float] = None
 
     # Absolute token counts for the full-attention KV cache pool.
     # Invariant: kv_available_tokens + kv_evictable_tokens + kv_used_tokens <= max_total_num_tokens
@@ -92,13 +114,18 @@ class SchedulerStats:
     # kv_available_tokens:  free (unallocated) slots in the pool.
     # kv_evictable_tokens:  slots holding radix-cached KV data that can be evicted for new requests.
     # kv_used_tokens:       actively used slots (locked by running requests). Equals full_num_used.
-    # num_used_tokens:      max(full_num_used, swa_num_used) for hybrid-SWA models, else full_num_used.
-    #                       Does NOT include the mamba pool.
+    # num_used_tokens:      max(full_num_used, every window's num_used); full_num_used
+    #                       without windows. Does NOT include the mamba pool.
     num_used_tokens: int = 0
     kv_available_tokens: int = 0
     kv_evictable_tokens: int = 0
     kv_used_tokens: int = 0
 
+    # The same three counts for each window pool, by the window's name.
+    window_available_tokens: Dict[str, int] = field(default_factory=dict)
+    window_evictable_tokens: Dict[str, int] = field(default_factory=dict)
+    window_used_tokens: Dict[str, int] = field(default_factory=dict)
+    # The three counts of the target's own window, as `swa_token_usage`.
     swa_available_tokens: int = 0
     swa_evictable_tokens: int = 0
     swa_used_tokens: int = 0
@@ -122,14 +149,27 @@ class SchedulerStats:
     # PD disaggregation
     num_prefill_bootstrap_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_prefill_inflight_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    # Bootstrap requests decode reserved KV for, waiting on a prefill metadata buffer.
+    num_prefill_bootstrap_reserved_reqs: int = 0
     num_decode_prealloc_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_transfer_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    num_decode_host_receive_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    num_decode_deferred_kv_release_reqs: int = 0
     kv_transfer_speed_gb_s: float = 0.0
     kv_transfer_latency_ms: float = 0.0
     pending_prealloc_token_usage: float = 0.0
+    # Share of the full / each window KV pool held by decode requests whose KV
+    # transfer is still pending (preallocated, not yet running), on the capacity
+    # basis of full_token_usage / window_token_usage; the difference is the
+    # running batch's share.
+    prealloc_full_token_usage: float = 0.0
+    prealloc_window_token_usage: Dict[str, float] = field(default_factory=dict)
+    # The target's own window's share, as `swa_token_usage`.
+    prealloc_swa_token_usage: float = 0.0
 
     # Utilization
     utilization: float = 0.0
+    max_running_requests: int = 0
     fwd_occupancy: float = float("nan")
 
     # Scheduler policy
@@ -146,6 +186,9 @@ class SchedulerStats:
     # HiCache metrics
     hicache_host_used_tokens: int = 0
     hicache_host_total_tokens: int = 0
+    # Host Mamba state pool of hybrid-SSM models; stays 0/0 when there is none.
+    hicache_host_mamba_used_states: int = 0
+    hicache_host_mamba_total_states: int = 0
 
     # Streaming session metrics
     num_streaming_sessions: int = 0
@@ -188,6 +231,76 @@ class DPCooperationInfo:
         return dataclasses.asdict(self)
 
 
+class DPBalanceStats(msgspec.Struct, frozen=True):
+    """Token balance across the attention-DP ranks of one MLP-sync step.
+
+    DP attention runs the ranks in lockstep, so the step costs what the
+    busiest rank costs. ``max_tokens - local_tokens`` is the capacity this
+    rank gives up on the step: computed as padding rows under MAX_LEN
+    padding, or spent waiting for the busiest rank under SUM_LEN. Counts are
+    the gathered MLP-sync values, so on speculative-decode steps they are
+    batch rows (requests); the verify width is uniform across ranks, which
+    leaves the ratios unchanged.
+
+    ``*_attention_pairs`` are the causal (query, key) pairs the step attends
+    (``dp_attn._local_attention_pairs``). Tokens price the MoE and the
+    projections, which run on the gathered padded rows; pairs price attention,
+    which runs on local rows, so pair skew is what shows up as sync wait.
+    """
+
+    local_tokens: int
+    max_tokens: int
+    sum_tokens: int
+    local_attention_pairs: int
+    max_attention_pairs: int
+    num_ranks: int
+    # Wall time of this rank's scheduler MLP-sync all-gather. On the gloo path
+    # (the default with overlap scheduling) this is waiting for the slowest
+    # rank; on the device-group paths it also includes the gather's stream sync.
+    sync_wait_seconds: float
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        local_tokens: int,
+        global_num_tokens: List[int],
+        local_attention_pairs: int,
+        global_attention_pairs: List[int],
+        sync_wait_seconds: float,
+    ) -> DPBalanceStats:
+        max_tokens = max(global_num_tokens)
+        if max_tokens == 0:
+            raise ValueError("DP balance stats need a rank with tokens")
+        max_attention_pairs = max(global_attention_pairs)
+        if max_attention_pairs == 0:
+            # Every row attends at least one key, so this is a gather or
+            # pair-count bug, not a quiet step.
+            raise ValueError("A rank with tokens attends at least one pair")
+        return cls(
+            local_tokens=local_tokens,
+            max_tokens=max_tokens,
+            sum_tokens=sum(global_num_tokens),
+            local_attention_pairs=local_attention_pairs,
+            max_attention_pairs=max_attention_pairs,
+            num_ranks=len(global_num_tokens),
+            sync_wait_seconds=sync_wait_seconds,
+        )
+
+    @property
+    def imbalance_tokens(self) -> int:
+        return self.max_tokens - self.local_tokens
+
+    @property
+    def imbalance_attention_pairs(self) -> int:
+        return self.max_attention_pairs - self.local_attention_pairs
+
+    @property
+    def max_over_mean(self) -> float:
+        """Busiest rank's tokens over the per-rank mean; 1.0 is perfectly balanced."""
+        return self.max_tokens * self.num_ranks / self.sum_tokens
+
+
 # Role keys used by ServerArgs.stat_loggers to look up collector overrides.
 # Embedded-use callers (e.g. Ray Serve LLM) pass {"scheduler": MyClass, ...} on
 # ServerArgs and the five collector instantiation sites pick the right class.
@@ -198,15 +311,16 @@ STAT_LOGGER_ROLE_RADIX_CACHE = "radix_cache"
 STAT_LOGGER_ROLE_EXPERT_DISPATCH = "expert_dispatch"
 
 
-def resolve_collector_class(
-    server_args: Optional[ServerArgs], role: str, default_cls: type
-) -> type:
-    """Return the subclass registered for `role` on `server_args.stat_loggers`,
-    or `default_cls` if none is registered. Tolerates `server_args=None` and
-    `stat_loggers=None`."""
-    if server_args is None:
+def resolve_collector_class(role: str, default_cls: type) -> type:
+    """Return the subclass registered for `role` in the published
+    ``observability`` bag, or `default_cls` if none is registered.
+
+    An unpublished ``observability`` namespace answers with the default.
+    """
+
+    if not get_context().is_config_namespace_published("observability"):
         return default_cls
-    stat_loggers = getattr(server_args, "stat_loggers", None)
+    stat_loggers = get_observability().stat_loggers
     if not stat_loggers:
         return default_cls
     return stat_loggers.get(role, default_cls)
@@ -231,19 +345,21 @@ class SchedulerMetricsCollectorContext:
     enable_metrics: bool
     is_stats_logging_rank: bool
     current_scheduler_metrics_enabled: bool
-    enable_kv_cache_events: bool
     collector: Optional[SchedulerMetricsCollector]
 
 
 class SchedulerMetricsCollector(_StatLoggerDIMixin):
+    # The KV snapshot series exist once a publisher with a snapshot endpoint
+    # reports (observe_kv_snapshot_stats).
+    _kv_snapshot_metrics_initialized = False
 
     def __init__(
         self,
         labels: Dict[str, str],
+        server_args: ServerArgs,
         enable_lora: bool = False,
         enable_hierarchical_cache: bool = False,
         enable_streaming_session: bool = False,
-        server_args: Optional[ServerArgs] = None,
     ) -> None:
         # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
         from prometheus_client import Counter as _PromCounter
@@ -262,137 +378,129 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.enable_streaming_session = enable_streaming_session
         self.last_log_time = time.perf_counter()
         self._known_priorities: Set[int] = set()
+        # Window pool series carry the window's name (`window_<length>`); a
+        # custom label of that name is overridden on them (`_log_window_gauge`).
+        window_labelnames = [name for name in labels if name != "window"] + ["window"]
+
+        def recent_gauge(name: str, documentation: str):
+            return Gauge(
+                name=name,
+                documentation=documentation,
+                labelnames=labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+
+        def counter(name: str, documentation: str):
+            return Counter(
+                name=name, documentation=documentation, labelnames=labels.keys()
+            )
 
         # =================================================================
         # Basics
         # =================================================================
-        self.num_running_reqs = Gauge(
-            name="sglang:num_running_reqs",
-            documentation="The number of running requests.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_running_reqs = recent_gauge(
+            "sglang:num_running_reqs", "The number of running requests."
         )
-        self.num_queue_reqs = Gauge(
-            name="sglang:num_queue_reqs",
-            documentation="The number of requests in the waiting queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_queue_reqs = recent_gauge(
+            "sglang:num_queue_reqs", "The number of requests in the waiting queue."
         )
-        self.num_grammar_queue_reqs = Gauge(
-            name="sglang:num_grammar_queue_reqs",
-            documentation="The number of requests in the grammar waiting queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_grammar_queue_reqs = recent_gauge(
+            "sglang:num_grammar_queue_reqs",
+            "The number of requests in the grammar waiting queue.",
         )
-        self.gen_throughput = Gauge(
-            name="sglang:gen_throughput",
-            documentation="The generation throughput (token/s).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.gen_throughput = recent_gauge(
+            "sglang:gen_throughput", "The generation throughput (token/s)."
         )
-        self.cache_hit_rate = Gauge(
-            name="sglang:cache_hit_rate",
-            documentation="The prefix cache hit rate.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.cache_hit_rate = recent_gauge(
+            "sglang:cache_hit_rate", "The prefix cache hit rate."
         )
-        self.decode_sum_seq_lens = Gauge(
-            name="sglang:decode_sum_seq_lens",
-            documentation="The sum of all sequence lengths in decode.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.decode_sum_seq_lens = recent_gauge(
+            "sglang:decode_sum_seq_lens", "The sum of all sequence lengths in decode."
         )
 
         # =================================================================
         # Memory pool usage ratios
         # =================================================================
-        self.token_usage = Gauge(
-            name="sglang:token_usage",
-            documentation="The token usage.",
-            labelnames=labels.keys(),
+        self.token_usage = recent_gauge("sglang:token_usage", "The token usage.")
+        self.full_token_usage = recent_gauge(
+            "sglang:full_token_usage", "The token usage for full attention layers."
+        )
+        self.window_token_usage = Gauge(
+            name="sglang:window_token_usage",
+            documentation="The token usage of each sliding-window KV pool, by window.",
+            labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.full_token_usage = Gauge(
-            name="sglang:full_token_usage",
-            documentation="The token usage for full attention layers.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_token_usage = recent_gauge(
+            "sglang:swa_token_usage", "The token usage for SWA layers."
         )
-        self.swa_token_usage = Gauge(
-            name="sglang:swa_token_usage",
-            documentation="The token usage for SWA layers.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_usage = recent_gauge(
+            "sglang:mamba_usage", "The token usage for Mamba layers."
         )
-        self.mamba_usage = Gauge(
-            name="sglang:mamba_usage",
-            documentation="The token usage for Mamba layers.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.total_kv_bytes_usage = recent_gauge(
+            "sglang:total_kv_bytes_usage",
+            "The share of the unified memory pool's bytes in used (non-evictable) full and SWA pages; only for unified pools of a full band and exactly one SWA band, with no state band.",
         )
 
         # =================================================================
         # Absolute token counts
         # =================================================================
-        self.num_used_tokens = Gauge(
-            name="sglang:num_used_tokens",
-            documentation="The number of used tokens.",
-            labelnames=labels.keys(),
+        self.num_used_tokens = recent_gauge(
+            "sglang:num_used_tokens", "The number of used tokens."
+        )
+        self.kv_available_tokens = recent_gauge(
+            "sglang:kv_available_tokens",
+            "Number of free token slots in the KV cache pool.",
+        )
+        self.kv_evictable_tokens = recent_gauge(
+            "sglang:kv_evictable_tokens",
+            "Number of evictable (radix-cached) token slots in the KV cache pool.",
+        )
+        self.kv_used_tokens = recent_gauge(
+            "sglang:kv_used_tokens",
+            "Number of actively used token slots in the KV cache pool.",
+        )
+        self.window_available_tokens = Gauge(
+            name="sglang:window_available_tokens",
+            documentation="Number of free token slots in each sliding-window KV pool, by window.",
+            labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.kv_available_tokens = Gauge(
-            name="sglang:kv_available_tokens",
-            documentation="Number of free token slots in the KV cache pool.",
-            labelnames=labels.keys(),
+        self.window_evictable_tokens = Gauge(
+            name="sglang:window_evictable_tokens",
+            documentation="Number of evictable (radix-cached) token slots in each sliding-window KV pool, by window.",
+            labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.kv_evictable_tokens = Gauge(
-            name="sglang:kv_evictable_tokens",
-            documentation="Number of evictable (radix-cached) token slots in the KV cache pool.",
-            labelnames=labels.keys(),
+        self.window_used_tokens = Gauge(
+            name="sglang:window_used_tokens",
+            documentation="Number of actively used token slots in each sliding-window KV pool, by window.",
+            labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.kv_used_tokens = Gauge(
-            name="sglang:kv_used_tokens",
-            documentation="Number of actively used token slots in the KV cache pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_available_tokens = recent_gauge(
+            "sglang:swa_available_tokens",
+            "Number of free token slots in the SWA pool (hybrid-SWA only).",
         )
-        self.swa_available_tokens = Gauge(
-            name="sglang:swa_available_tokens",
-            documentation="Number of free token slots in the SWA pool (hybrid-SWA only).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_evictable_tokens = recent_gauge(
+            "sglang:swa_evictable_tokens",
+            "Number of evictable (radix-cached) token slots in the SWA pool.",
         )
-        self.swa_evictable_tokens = Gauge(
-            name="sglang:swa_evictable_tokens",
-            documentation="Number of evictable (radix-cached) token slots in the SWA pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_used_tokens = recent_gauge(
+            "sglang:swa_used_tokens",
+            "Number of actively used token slots in the SWA pool.",
         )
-        self.swa_used_tokens = Gauge(
-            name="sglang:swa_used_tokens",
-            documentation="Number of actively used token slots in the SWA pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_available_tokens = recent_gauge(
+            "sglang:mamba_available_tokens",
+            "Number of free state slots in the mamba SSM pool (hybrid-SSM only).",
         )
-        self.mamba_available_tokens = Gauge(
-            name="sglang:mamba_available_tokens",
-            documentation="Number of free state slots in the mamba SSM pool (hybrid-SSM only).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_evictable_tokens = recent_gauge(
+            "sglang:mamba_evictable_tokens",
+            "Number of evictable (radix-cached) state slots in the mamba SSM pool.",
         )
-        self.mamba_evictable_tokens = Gauge(
-            name="sglang:mamba_evictable_tokens",
-            documentation="Number of evictable (radix-cached) state slots in the mamba SSM pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.mamba_used_tokens = Gauge(
-            name="sglang:mamba_used_tokens",
-            documentation="Number of actively used state slots in the mamba SSM pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_used_tokens = recent_gauge(
+            "sglang:mamba_used_tokens",
+            "Number of actively used state slots in the mamba SSM pool.",
         )
 
         # =================================================================
@@ -413,41 +521,28 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Speculative decoding
         # =================================================================
-        self.spec_accept_length = Gauge(
-            name="sglang:spec_accept_length",
-            documentation="Mean acceptance length of speculative decoding (accepted drafts + bonus token per forward).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_accept_length = recent_gauge(
+            "sglang:spec_accept_length",
+            "Mean acceptance length of speculative decoding (accepted drafts + bonus token per forward).",
         )
-        self.spec_accept_rate = Gauge(
-            name="sglang:spec_accept_rate",
-            documentation="Speculative acceptance rate (`accepted drafts / proposed drafts` in batch).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_accept_rate = recent_gauge(
+            "sglang:spec_accept_rate",
+            "Speculative acceptance rate (`accepted drafts / proposed drafts` in batch).",
         )
-        self.spec_cap_length = Gauge(
-            name="sglang:spec_cap_length",
-            documentation="Mean DSpark confidence-scheduled verify window per verify step, incl the bonus slot (0 when no cap is scheduled).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_cap_length = recent_gauge(
+            "sglang:spec_cap_length",
+            "Mean DSpark confidence-scheduled verify window per verify step, incl the bonus slot (0 when no cap is scheduled).",
         )
-        self.spec_block_accept_length = Gauge(
-            name="sglang:spec_block_accept_length",
-            documentation="Mean uncapped full-block accept length per verify step (accept + cap-trimmed drafts; exact only in DSpark cap-accept mode).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_block_accept_length = recent_gauge(
+            "sglang:spec_block_accept_length",
+            "Mean uncapped full-block accept length per verify step (accept + cap-trimmed drafts; exact only in DSpark cap-accept mode).",
         )
-        self.spec_num_steps = Gauge(
-            name="sglang:spec_num_steps",
-            documentation="Currently active speculative_num_steps.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_num_steps = recent_gauge(
+            "sglang:spec_num_steps", "Currently active speculative_num_steps."
         )
-        self.spec_num_draft_tokens = Gauge(
-            name="sglang:spec_num_draft_tokens",
-            documentation="Currently active speculative_num_draft_tokens (decouples from steps under topk>1).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_num_draft_tokens = recent_gauge(
+            "sglang:spec_num_draft_tokens",
+            "Currently active speculative_num_draft_tokens (decouples from steps under topk>1).",
         )
 
         # =================================================================
@@ -465,15 +560,18 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="Total number of retracted requests.",
             labelnames=labels.keys(),
         )
-        self.num_retracted_input_tokens_total = Counter(
-            name="sglang:num_retracted_input_tokens_total",
-            documentation="Total number of retracted input tokens.",
-            labelnames=labels.keys(),
+        self.num_retracted_input_tokens_total = counter(
+            "sglang:num_retracted_input_tokens_total",
+            "Total number of retracted input tokens.",
         )
-        self.num_retracted_output_tokens_total = Counter(
-            name="sglang:num_retracted_output_tokens_total",
-            documentation="Total number of retracted output tokens.",
-            labelnames=labels.keys(),
+        self.num_retracted_output_tokens_total = counter(
+            "sglang:num_retracted_output_tokens_total",
+            "Total number of retracted output tokens.",
+        )
+        self.num_retraction_aborted_reqs_total = counter(
+            "sglang:num_retraction_aborted_requests_total",
+            "Total number of requests that a retraction aborted with HTTP "
+            "503: no KV backup or recompute can resume them.",
         )
         self.num_paused_reqs = Gauge(
             name="sglang:num_paused_reqs",
@@ -484,29 +582,68 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # PD disaggregation
         # =================================================================
-        self.num_prefill_bootstrap_queue_reqs = Gauge(
-            name="sglang:num_prefill_bootstrap_queue_reqs",
-            documentation="The number of requests in the prefill bootstrap queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_prefill_bootstrap_queue_reqs = recent_gauge(
+            "sglang:num_prefill_bootstrap_queue_reqs",
+            "The number of requests in the prefill bootstrap queue.",
         )
-        self.num_prefill_inflight_queue_reqs = Gauge(
-            name="sglang:num_prefill_inflight_queue_reqs",
-            documentation="The number of requests in the prefill inflight queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_prefill_inflight_queue_reqs = recent_gauge(
+            "sglang:num_prefill_inflight_queue_reqs",
+            "The number of requests in the prefill inflight queue.",
         )
-        self.num_decode_prealloc_queue_reqs = Gauge(
-            name="sglang:num_decode_prealloc_queue_reqs",
-            documentation="The number of requests in the decode prealloc queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_prefill_bootstrap_reserved_reqs = recent_gauge(
+            "sglang:num_prefill_bootstrap_reserved_reqs",
+            "The number of prefill bootstrap requests decode has "
+            "reserved KV for, waiting on a prefill metadata buffer.",
         )
-        self.num_decode_transfer_queue_reqs = Gauge(
-            name="sglang:num_decode_transfer_queue_reqs",
-            documentation="The number of requests in the decode transfer queue.",
+        self.scheduler_iterations = counter(
+            "sglang:scheduler_iterations_total",
+            "Cumulative number of scheduler loop iterations.",
+        )
+        self.num_decode_prealloc_queue_reqs = recent_gauge(
+            "sglang:num_decode_prealloc_queue_reqs",
+            "The number of requests in the decode prealloc queue.",
+        )
+        self.num_decode_transfer_queue_reqs = recent_gauge(
+            "sglang:num_decode_transfer_queue_reqs",
+            "The number of requests in the decode transfer queue.",
+        )
+        self.num_decode_host_receive_queue_reqs = recent_gauge(
+            "sglang:num_decode_host_receive_queue_reqs",
+            "Requests in the decode transfer queue receiving into host memory or waiting for device admission.",
+        )
+        self.num_decode_host_receive_reqs = counter(
+            "sglang:num_decode_host_receive_reqs_total",
+            "Total requests admitted to receive prefill KV in host memory.",
+        )
+        self.num_decode_deferred_kv_release_reqs = recent_gauge(
+            "sglang:num_decode_deferred_kv_release_reqs",
+            "The number of failed decode requests whose KV allocations are "
+            "held pending transfer drain acknowledgement or timeout.",
+        )
+        self.decode_deferred_kv_release_seconds = Histogram(
+            name="sglang:decode_deferred_kv_release_seconds",
+            documentation="Histogram of time spent holding deferred decode KV releases.",
             labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+            buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60),
+        )
+        self.decode_deferred_kv_release_total = Counter(
+            name="sglang:decode_deferred_kv_release_total",
+            documentation="Total deferred decode KV release resolution attempts.",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        self.prefill_release_drain_seconds = Histogram(
+            name="sglang:prefill_release_drain_seconds",
+            documentation=(
+                "Histogram of time the prefill scheduler waited for a failed or "
+                "aborted request's KV transfer to drain before freeing its rows."
+            ),
+            labelnames=labels.keys(),
+            buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10),
+        )
+        self.prefill_release_drain_total = Counter(
+            name="sglang:prefill_release_drain_total",
+            documentation="Total prefill KV release waits for a transfer drain.",
+            labelnames=list(labels.keys()) + ["outcome"],
         )
         self.kv_transfer_speed_gb_s = Histogram(
             name="sglang:kv_transfer_speed_gb_s",
@@ -520,26 +657,34 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             buckets=(1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000),
         )
-        self.pending_prealloc_token_usage = Gauge(
-            name="sglang:pending_prealloc_token_usage",
-            documentation="The token usage for pending preallocated tokens (not preallocated yet).",
-            labelnames=labels.keys(),
+        self.pending_prealloc_token_usage = recent_gauge(
+            "sglang:pending_prealloc_token_usage",
+            "The token usage for pending preallocated tokens (not preallocated yet).",
+        )
+        self.prealloc_full_token_usage = recent_gauge(
+            "sglang:prealloc_full_token_usage",
+            "Share of the full-attention KV pool held by decode requests whose KV transfer is pending (preallocated, not yet running); same capacity basis as sglang:full_token_usage.",
+        )
+        self.prealloc_window_token_usage = Gauge(
+            name="sglang:prealloc_window_token_usage",
+            documentation="Share of each sliding-window KV pool held by decode requests whose KV transfer is pending, by window; same capacity basis as sglang:window_token_usage.",
+            labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.num_bootstrap_failed_reqs = Counter(
-            name="sglang:num_bootstrap_failed_reqs_total",
-            documentation="The number of bootstrap failed requests.",
-            labelnames=labels.keys(),
+        self.prealloc_swa_token_usage = recent_gauge(
+            "sglang:prealloc_swa_token_usage",
+            "Share of the SWA KV pool held by decode requests whose KV transfer is pending; same capacity basis as sglang:swa_token_usage.",
         )
-        self.num_transfer_failed_reqs = Counter(
-            name="sglang:num_transfer_failed_reqs_total",
-            documentation="The number of transfer failed requests.",
-            labelnames=labels.keys(),
+        self.num_bootstrap_failed_reqs = counter(
+            "sglang:num_bootstrap_failed_reqs_total",
+            "The number of bootstrap failed requests.",
         )
-        self.num_prefill_retries_total = Counter(
-            name="sglang:num_prefill_retries_total",
-            documentation="Total number of prefill retries.",
-            labelnames=labels.keys(),
+        self.num_transfer_failed_reqs = counter(
+            "sglang:num_transfer_failed_reqs_total",
+            "The number of transfer failed requests.",
+        )
+        self.num_prefill_retries_total = counter(
+            "sglang:num_prefill_retries_total", "Total number of prefill retries."
         )
         self.kv_transfer_bootstrap_ms = Histogram(
             name="sglang:kv_transfer_bootstrap_ms",
@@ -563,38 +708,24 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Utilization
         # =================================================================
-        self.utilization = Gauge(
-            name="sglang:utilization",
-            documentation="The utilization.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.fwd_occupancy = Gauge(
-            name="sglang:fwd_occupancy",
-            documentation="Forward pass GPU occupancy percentage.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.utilization = recent_gauge("sglang:utilization", "The utilization.")
+        self.fwd_occupancy = recent_gauge(
+            "sglang:fwd_occupancy", "Forward pass GPU occupancy percentage."
         )
 
         # =================================================================
         # Scheduler policy
         # =================================================================
-        self.new_token_ratio = Gauge(
-            name="sglang:new_token_ratio",
-            documentation="The new token ratio.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.new_token_ratio = recent_gauge(
+            "sglang:new_token_ratio", "The new token ratio."
         )
 
         # =================================================================
         # CUDA graph
         # =================================================================
         # TODO maybe remove this old gauge in favor of the new counter
-        self.is_cuda_graph = Gauge(
-            name="sglang:is_cuda_graph",
-            documentation="Whether the batch is using CUDA graph.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.is_cuda_graph = recent_gauge(
+            "sglang:is_cuda_graph", "Whether the batch is using CUDA graph."
         )
         self.cuda_graph_passes_total = Counter(
             name="sglang:cuda_graph_passes_total",
@@ -606,67 +737,58 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # LoRA pool metrics (only created when LoRA is enabled)
         # =================================================================
         if self.enable_lora:
-            self.lora_pool_slots_used = Gauge(
-                name="sglang:lora_pool_slots_used",
-                documentation="Number of LoRA adapter slots currently occupied in GPU memory.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.lora_pool_slots_used = recent_gauge(
+                "sglang:lora_pool_slots_used",
+                "Number of LoRA adapter slots currently occupied in GPU memory.",
             )
-            self.lora_pool_slots_total = Gauge(
-                name="sglang:lora_pool_slots_total",
-                documentation="Total number of LoRA adapter slots available (max_loras_per_batch).",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.lora_pool_slots_total = recent_gauge(
+                "sglang:lora_pool_slots_total",
+                "Total number of LoRA adapter slots available (max_device_loras).",
             )
-            self.lora_pool_utilization = Gauge(
-                name="sglang:lora_pool_utilization",
-                documentation="LoRA pool utilization ratio (used/total). 1.0 means pool is full.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.lora_pool_utilization = recent_gauge(
+                "sglang:lora_pool_utilization",
+                "LoRA pool utilization ratio (used/total). 1.0 means pool is full.",
             )
 
         # =================================================================
         # HiCache metrics (only created when hierarchical cache is enabled)
         # =================================================================
         if self.enable_hierarchical_cache:
-            self.hicache_host_used_tokens = Gauge(
-                name="sglang:hicache_host_used_tokens",
-                documentation="Number of tokens currently used in the host KV cache.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.hicache_host_used_tokens = recent_gauge(
+                "sglang:hicache_host_used_tokens",
+                "Number of tokens currently used in the host KV cache.",
             )
-            self.hicache_host_total_tokens = Gauge(
-                name="sglang:hicache_host_total_tokens",
-                documentation="Total capacity of the host KV cache in tokens.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.hicache_host_total_tokens = recent_gauge(
+                "sglang:hicache_host_total_tokens",
+                "Total capacity of the host KV cache in tokens.",
+            )
+            self.hicache_host_mamba_used_states = recent_gauge(
+                "sglang:hicache_host_mamba_used_states",
+                "Number of state slots currently used in the host Mamba cache (hybrid-SSM models only).",
+            )
+            self.hicache_host_mamba_total_states = recent_gauge(
+                "sglang:hicache_host_mamba_total_states",
+                "Total capacity of the host Mamba cache in state slots (hybrid-SSM models only).",
             )
 
         # =================================================================
         # Streaming session metrics (only created when streaming sessions are enabled)
         # =================================================================
         if self.enable_streaming_session:
-            self.num_streaming_sessions = Gauge(
-                name="sglang:num_streaming_sessions",
-                documentation="The number of streaming sessions.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.num_streaming_sessions = recent_gauge(
+                "sglang:num_streaming_sessions", "The number of streaming sessions."
             )
-            self.streaming_session_held_tokens = Gauge(
-                name="sglang:streaming_session_held_tokens",
-                documentation="The number of KV tokens currently held by streaming session slots.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.streaming_session_held_tokens = recent_gauge(
+                "sglang:streaming_session_held_tokens",
+                "The number of KV tokens currently held by streaming session slots.",
             )
 
         # =================================================================
         # Routing key metrics
         # =================================================================
-        self.num_unique_running_routing_keys = Gauge(
-            name="sglang:num_unique_running_routing_keys",
-            documentation="Number of unique routing keys in running batch.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_unique_running_routing_keys = recent_gauge(
+            "sglang:num_unique_running_routing_keys",
+            "Number of unique routing keys in running batch.",
         )
         self.routing_key_running_req_count = GaugeHistogram(
             name="sglang:routing_key_running_req_count",
@@ -738,6 +860,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             buckets=exponential_buckets(start=0.001, width=1.62, length=30),
             labelnames=list(labels.keys()) + ["stage"],
         )
+        # Observed for every request at every stage; `labels()` rebuilds and
+        # stringifies the label tuple on each call.
+        self._per_stage_req_latency_children: Dict[str, Any] = {}
 
         # =================================================================
         # Grammar
@@ -766,25 +891,17 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 240,
             ],
         )
-        self.num_grammar_cache_hit = Counter(
-            name="sglang:num_grammar_cache_hit_total",
-            documentation="Number of grammar cache hits.",
-            labelnames=labels.keys(),
+        self.num_grammar_cache_hit = counter(
+            "sglang:num_grammar_cache_hit_total", "Number of grammar cache hits."
         )
-        self.num_grammar_aborted = Counter(
-            name="sglang:num_grammar_aborted_total",
-            documentation="Number of grammar aborted requests.",
-            labelnames=labels.keys(),
+        self.num_grammar_aborted = counter(
+            "sglang:num_grammar_aborted_total", "Number of grammar aborted requests."
         )
-        self.num_grammar_timeout = Counter(
-            name="sglang:num_grammar_timeout_total",
-            documentation="Number of grammar timeouts.",
-            labelnames=labels.keys(),
+        self.num_grammar_timeout = counter(
+            "sglang:num_grammar_timeout_total", "Number of grammar timeouts."
         )
-        self.num_grammar_total = Counter(
-            name="sglang:num_grammar_total",
-            documentation="Number of the total grammar requests.",
-            labelnames=labels.keys(),
+        self.num_grammar_total = counter(
+            "sglang:num_grammar_total", "Number of the total grammar requests."
         )
         self.grammar_schema_count = Histogram(
             name="sglang:grammar_schema_count",
@@ -872,9 +989,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Execution
         # =================================================================
-        if (
-            labels["moe_ep_rank"] == 0
-        ) and envs.SGLANG_ENABLE_EPLB_BALANCEDNESS_METRIC.get():
+        if labels["moe_ep_rank"] == 0 and exports_expert_balancedness_to_prometheus():
             self.eplb_balancedness = Summary(
                 name="sglang:eplb_balancedness",
                 documentation="Balancedness of MoE in expert parallelism.",
@@ -888,6 +1003,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 "mode: prefill_compute, prefill_cache, decode."
             ),
             labelnames=list(labels.keys()) + ["mode"],
+        )
+        self.realtime_spec_verify_calls_total = counter(
+            "sglang:realtime_spec_verify_calls_total",
+            "Request rows verified by speculative decoding, counted on every "
+            "decode pass (sglang:spec_verify_calls_total counts them when a "
+            "request finishes).",
         )
         self.prefill_effective_tokens_total = Counter(
             name="sglang:prefill_effective_tokens_total",
@@ -911,29 +1032,44 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["category"],
         )
-        self.estimated_flops_per_gpu_total = Counter(
-            name="sglang:estimated_flops_per_gpu_total",
-            documentation=(
-                "Estimated number of floating point operations per GPU "
-                "(for Model FLOPs Utilization calculations)."
-            ),
-            labelnames=labels.keys(),
+        self.scheduler_idle_seconds_total = counter(
+            "sglang:scheduler_idle_seconds_total",
+            "Total wall time while the scheduler has no runnable or queued work.",
         )
-        self.estimated_read_bytes_per_gpu_total = Counter(
-            name="sglang:estimated_read_bytes_per_gpu_total",
-            documentation=(
-                "Estimated number of bytes read from memory per GPU "
-                "(for Model FLOPs Utilization calculations)."
-            ),
-            labelnames=labels.keys(),
+        self.scheduler_process_cpu_seconds_total = counter(
+            "sglang:scheduler_process_cpu_seconds_total",
+            "Total CPU time consumed by the scheduler process across all threads.",
         )
-        self.estimated_write_bytes_per_gpu_total = Counter(
-            name="sglang:estimated_write_bytes_per_gpu_total",
+        self.scheduler_stage_seconds_total = Counter(
+            name="sglang:scheduler_stage_seconds_total",
             documentation=(
-                "Estimated number of bytes written to memory per GPU "
-                "(for Model FLOPs Utilization calculations)."
+                "Total scheduler-loop wall time exclusively attributed to each stage."
+                f" forward_overlap ({', '.join(FORWARD_OVERLAP_CATEGORIES)}):"
+                " full=both endpoints active, partial=one, none=no observed overlap"
+                " (including unavailable timing). Not exact overlapped/exposed seconds."
             ),
-            labelnames=labels.keys(),
+            labelnames=list(labels.keys()) + ["category", "forward_overlap"],
+        )
+        self.scheduler_idle_seconds_total.labels(**labels)
+        self.scheduler_process_cpu_seconds_total.labels(**labels)
+        for category in SCHEDULER_STAGE_CATEGORIES:
+            self.scheduler_stage_seconds_total.labels(
+                **labels, category=category, forward_overlap=FORWARD_OVERLAP_NONE
+            )
+        self.estimated_flops_per_gpu_total = counter(
+            "sglang:estimated_flops_per_gpu_total",
+            "Estimated number of floating point operations per GPU "
+            "(for Model FLOPs Utilization calculations).",
+        )
+        self.estimated_read_bytes_per_gpu_total = counter(
+            "sglang:estimated_read_bytes_per_gpu_total",
+            "Estimated number of bytes read from memory per GPU "
+            "(for Model FLOPs Utilization calculations).",
+        )
+        self.estimated_write_bytes_per_gpu_total = counter(
+            "sglang:estimated_write_bytes_per_gpu_total",
+            "Estimated number of bytes written to memory per GPU "
+            "(for Model FLOPs Utilization calculations).",
         )
 
         self.dp_cooperation_realtime_tokens_total = Counter(
@@ -953,11 +1089,116 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["category", "num_prefill_ranks"],
         )
+        self.dp_attention_tokens_total = Counter(
+            name="sglang:dp_attention_tokens_total",
+            documentation=(
+                "Tokens of MLP-sync steps on this DP rank. kind=scheduled: tokens "
+                "this rank ran; kind=imbalance: tokens the busiest rank ran beyond "
+                "this rank, i.e. capacity lost to DP imbalance on this rank. "
+                "On speculative-decode steps the unit is batch rows (requests)."
+            ),
+            labelnames=list(labels.keys()) + ["kind"],
+        )
+        self.dp_attention_steps_total = Counter(
+            name="sglang:dp_attention_steps_total",
+            documentation=(
+                "MLP-sync steps on this DP rank. rank_state=idle: this rank had no "
+                "tokens and only ran to keep the DP collectives in lockstep."
+            ),
+            labelnames=list(labels.keys()) + ["rank_state"],
+        )
+        self.dp_attention_pairs_total = Counter(
+            name="sglang:dp_attention_pairs_total",
+            documentation=(
+                "Causal (query, key) pairs attended by MLP-sync steps on this DP "
+                "rank, pricing every layer as full attention: a decode row reads "
+                "its sequence, a prefill chunk its prefix plus the pairs within "
+                "the chunk. kind=scheduled: this rank; kind=imbalance: the busiest "
+                "rank's excess over this rank. The context-length counterpart of "
+                "sglang:dp_attention_tokens_total; like it, speculative-decode "
+                "steps count one query per row. Sliding-window layers execute "
+                "fewer pairs than counted, so on hybrid-SWA models long rows are "
+                "overstated."
+            ),
+            labelnames=list(labels.keys()) + ["kind"],
+        )
+        self.dp_attention_token_imbalance_ratio = Histogram(
+            name="sglang:dp_attention_token_imbalance_ratio",
+            documentation=(
+                "Per MLP-sync step, max tokens over mean tokens across the DP "
+                "ranks (1.0 = balanced, num_dp_ranks = one busy rank). Reported "
+                "once per engine, by the scheduler of DP rank 0."
+            ),
+            labelnames=labels.keys(),
+            # Coarse, widely supported boundaries: downstream metrics gateways
+            # with a fixed bucket preset drop the series when a boundary is not in it.
+            buckets=(
+                1.0,
+                1.5,
+                2.0,
+                2.5,
+                3.0,
+                4.0,
+                5.0,
+                7.5,
+                10.0,
+                15.0,
+                20.0,
+                30.0,
+                45.0,
+                60.0,
+            ),
+        )
+        self.dp_attention_sync_wait_seconds = Histogram(
+            name="sglang:dp_attention_sync_wait_seconds",
+            documentation=(
+                "Wall time of this DP rank's scheduler MLP-sync all-gather per step. "
+                "On the gloo path (the default with overlap scheduling) this is "
+                "waiting for the slowest rank; on the device-group paths it also "
+                "includes the gather's stream sync."
+            ),
+            labelnames=labels.keys(),
+            buckets=(
+                0.0001,
+                0.00025,
+                0.0005,
+                0.001,
+                0.0025,
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1.0,
+            ),
+        )
+        # Pre-seed and cache the children: every step observes them, and a
+        # ratio chart needs both kinds / states present from the start.
+        self._dp_attention_tokens = {
+            kind: self.dp_attention_tokens_total.labels(**labels, kind=kind)
+            for kind in ("scheduled", "imbalance")
+        }
+        self._dp_attention_steps = {
+            state: self.dp_attention_steps_total.labels(**labels, rank_state=state)
+            for state in ("active", "idle")
+        }
+        self._dp_attention_pairs = {
+            kind: self.dp_attention_pairs_total.labels(**labels, kind=kind)
+            for kind in ("scheduled", "imbalance")
+        }
+        self._dp_attention_token_imbalance_ratio = (
+            self.dp_attention_token_imbalance_ratio.labels(**labels)
+        )
+        self._dp_attention_sync_wait_seconds = (
+            self.dp_attention_sync_wait_seconds.labels(**labels)
+        )
 
         # =================================================================
         # Prefill delayer
         # =================================================================
-        max_delay = server_args.prefill_delayer_max_delay_passes
+        max_delay = get_schedule().prefill_delayer_max_delay_passes
         self.prefill_delayer_wait_forward_passes = Histogram(
             name="sglang:prefill_delayer_wait_forward_passes",
             documentation="Histogram of forward passes waited by prefill delayer.",
@@ -966,7 +1207,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 set(
                     x
                     for x in (
-                        server_args.prefill_delayer_forward_passes_buckets
+                        get_schedule().prefill_delayer_forward_passes_buckets
                         or [5, 20, 50, 100, 200]
                     )
                     if x < max_delay
@@ -981,7 +1222,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             buckets=sorted(
                 set(
-                    server_args.prefill_delayer_wait_seconds_buckets
+                    get_schedule().prefill_delayer_wait_seconds_buckets
                     or [1, 2, 5, 10, 20, 50, 100, 200, 500]
                 )
                 # Need bucket "<=0" for zero-delay cases
@@ -1003,29 +1244,26 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Constants (set once at startup via emit_constants)
         # =================================================================
-        self.max_total_num_tokens = Gauge(
-            name="sglang:max_total_num_tokens",
-            documentation="Maximum total number of tokens in the KV cache pool.",
-            labelnames=labels.keys(),
+        self.max_total_num_tokens = recent_gauge(
+            "sglang:max_total_num_tokens",
+            "Maximum total number of tokens in the KV cache pool.",
+        )
+        self.max_total_num_tokens_window = Gauge(
+            name="sglang:max_total_num_tokens_window",
+            documentation="Maximum total number of tokens in each sliding-window KV cache pool, by window.",
+            labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.max_total_num_tokens_swa = Gauge(
-            name="sglang:max_total_num_tokens_swa",
-            documentation="Maximum total number of tokens in the SWA KV cache pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.max_total_num_tokens_swa = recent_gauge(
+            "sglang:max_total_num_tokens_swa",
+            "Maximum total number of tokens in the SWA KV cache pool.",
         )
-        self.weight_memory_usage_gb = Gauge(
-            name="sglang:weight_memory_usage_gb",
-            documentation="Memory used by model weights in GB.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.weight_memory_usage_gb = recent_gauge(
+            "sglang:weight_memory_usage_gb", "Memory used by model weights in GB."
         )
-        self.kv_cache_memory_usage_gb = Gauge(
-            name="sglang:kv_cache_memory_usage_gb",
-            documentation="Memory used by the KV cache pools in GB.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.kv_cache_memory_usage_gb = recent_gauge(
+            "sglang:kv_cache_memory_usage_gb",
+            "Memory used by the KV cache pools in GB.",
         )
         self.graph_memory_usage_gb = Gauge(
             name="sglang:graph_memory_usage_gb",
@@ -1033,35 +1271,18 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["phase"],
             multiprocess_mode="mostrecent",
         )
-        self.max_running_requests_under_SLO = Gauge(
-            name="sglang:max_running_requests_under_SLO",
-            documentation="The maximum number of running requests under SLO.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.max_running_requests_under_SLO = recent_gauge(
+            "sglang:max_running_requests_under_SLO",
+            "The maximum number of running requests under SLO.",
         )
-        self.page_size = Gauge(
-            name="sglang:page_size",
-            documentation="KV cache page size in tokens.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.page_size = recent_gauge(
+            "sglang:page_size", "KV cache page size in tokens."
         )
-        self.num_pages = Gauge(
-            name="sglang:num_pages",
-            documentation="Number of KV cache pages.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.context_len = Gauge(
-            name="sglang:context_len",
-            documentation="Maximum context length.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.startup_available_gpu_memory_gb = Gauge(
-            name="sglang:startup_available_gpu_memory_gb",
-            documentation="Available GPU memory in GB at startup.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_pages = recent_gauge("sglang:num_pages", "Number of KV cache pages.")
+        self.context_len = recent_gauge("sglang:context_len", "Maximum context length.")
+        self.startup_available_gpu_memory_gb = recent_gauge(
+            "sglang:startup_available_gpu_memory_gb",
+            "Available GPU memory in GB at startup.",
         )
 
     @classmethod
@@ -1069,64 +1290,67 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         cls,
         *,
         server_args: ServerArgs,
-        ps: Any,
-        tp_rank: int,
-        pp_rank: int,
-        dp_rank: Optional[int],
         enable_priority_scheduling: bool,
         enable_lora: bool,
         enable_hierarchical_cache: bool,
     ) -> SchedulerMetricsCollectorContext:
-        enable_metrics = server_args.enable_metrics
-        is_stats_logging_rank = ps.attn_tp_rank == 0
-        current_scheduler_metrics_enabled = enable_metrics and (
-            is_stats_logging_rank or server_args.enable_metrics_for_all_schedulers
+        enable_metrics = get_observability().enable_metrics
+        parallel = get_parallel()
+        is_stats_logging_rank = (
+            parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
         )
-        enable_kv_cache_events = bool(
-            server_args.kv_events_config
-            and ps.pp_rank == 0
-            and ps.attn_tp_rank == 0
-            and ps.attn_cp_rank == 0
+        current_scheduler_metrics_enabled = enable_metrics and (
+            is_stats_logging_rank
+            or get_observability().enable_metrics_for_all_schedulers
         )
         collector: Optional[SchedulerMetricsCollector] = None
         if enable_metrics:
-            engine_type = DisaggregationMode.to_engine_type(
-                server_args.disaggregation_mode
+            # Keep one metric series across role flips.
+            engine_type = (
+                "dynamic"
+                if get_disagg().enable_pd_role_switch
+                else DisaggregationMode.to_engine_type(get_disagg().disaggregation_mode)
             )
             labels = {
-                "model_name": server_args.served_model_name,
+                "model_name": get_serving().served_model_name,
                 "engine_type": engine_type,
-                "tp_rank": tp_rank,
-                "pp_rank": pp_rank,
-                "moe_ep_rank": ps.moe_ep_rank,
+                "tp_rank": parallel.tp_rank,
+                "pp_rank": parallel.pp_rank,
+                "moe_ep_rank": parallel.moe_ep_rank,
             }
             if enable_priority_scheduling:
                 labels["priority"] = ""
-            if dp_rank is not None:
-                labels["dp_rank"] = dp_rank
-            if server_args.extra_metric_labels:
-                labels.update(server_args.extra_metric_labels)
+            if parallel.dp_rank is not None:
+                labels["dp_rank"] = parallel.dp_rank
+            if get_observability().extra_metric_labels:
+                labels.update(get_observability().extra_metric_labels)
             scheduler_collector_cls = resolve_collector_class(
-                server_args, STAT_LOGGER_ROLE_SCHEDULER, cls
+                STAT_LOGGER_ROLE_SCHEDULER, cls
             )
             collector = scheduler_collector_cls(
                 labels=labels,
                 enable_lora=enable_lora,
                 enable_hierarchical_cache=enable_hierarchical_cache,
-                enable_streaming_session=server_args.enable_streaming_session,
+                enable_streaming_session=get_serving().enable_streaming_session,
                 server_args=server_args,
             )
         return SchedulerMetricsCollectorContext(
             enable_metrics=enable_metrics,
             is_stats_logging_rank=is_stats_logging_rank,
             current_scheduler_metrics_enabled=current_scheduler_metrics_enabled,
-            enable_kv_cache_events=enable_kv_cache_events,
             collector=collector,
         )
 
     def _log_gauge(self, gauge: Gauge, data: Union[int, float]) -> None:
         # Convenience function for logging a scalar to gauge.
         gauge.labels(**self.labels).set(data)
+
+    def _log_window_gauge(self, gauge: Gauge, data: Mapping[str, float]) -> None:
+        # One sample per window pool, under the window's name.
+        labels = dict(self.labels)
+        for window, value in data.items():
+            labels["window"] = window
+            gauge.labels(**labels).set(value)
 
     def _log_gauge_queue_count(self, gauge: Gauge, data: QueueCount) -> None:
         # Log a QueueCount to gauge: total under default labels, per-priority breakdown under priority="<int>".
@@ -1151,6 +1375,25 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
     def increment_transfer_failed_reqs(self) -> None:
         self.num_transfer_failed_reqs.labels(**self.labels).inc(1)
 
+    def increment_decode_host_receive_reqs(self) -> None:
+        self.num_decode_host_receive_reqs.labels(**self.labels).inc(1)
+
+    def observe_decode_deferred_kv_release(
+        self, duration_seconds: float, outcome: str
+    ) -> None:
+        if outcome not in ("drained", "timeout", "error"):
+            raise ValueError(f"Invalid deferred KV release outcome: {outcome}")
+        self._log_histogram(self.decode_deferred_kv_release_seconds, duration_seconds)
+        self.decode_deferred_kv_release_total.labels(
+            **self.labels, outcome=outcome
+        ).inc(1)
+
+    def observe_prefill_release_drain(
+        self, duration_seconds: float, outcome: str
+    ) -> None:
+        self._log_histogram(self.prefill_release_drain_seconds, duration_seconds)
+        self.prefill_release_drain_total.labels(**self.labels, outcome=outcome).inc(1)
+
     def increment_prefill_retries(self, count: int) -> None:
         if count > 0:
             self.num_prefill_retries_total.labels(**self.labels).inc(count)
@@ -1174,8 +1417,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self._log_histogram(self.kv_transfer_alloc_ms, alloc_ms)
 
     def observe_per_stage_req_latency(self, stage: str, latency: float) -> None:
-        labels_with_stage = {**self.labels, "stage": stage}
-        self.per_stage_req_latency_seconds.labels(**labels_with_stage).observe(latency)
+        child = self._per_stage_req_latency_children.get(stage)
+        if child is None:
+            child = self.per_stage_req_latency_seconds.labels(
+                **{**self.labels, "stage": stage}
+            )
+            self._per_stage_req_latency_children[stage] = child
+        child.observe(latency)
 
     def observe_queue_time(self, latency: float) -> None:
         self._log_histogram(self.queue_time, latency)
@@ -1225,6 +1473,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             num_retracted_output_tokens
         )
 
+    def increment_retraction_aborts(self, num_reqs: int) -> None:
+        self.num_retraction_aborted_reqs_total.labels(**self.labels).inc(num_reqs)
+
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"
         self.cuda_graph_passes_total.labels(**self.labels, mode=mode).inc(1)
@@ -1239,6 +1490,22 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.eplb_balancedness.labels(**self.labels, forward_mode=forward_mode).observe(
             balancedness
         )
+
+    def observe_dp_balance(self, stats: DPBalanceStats) -> None:
+        if stats.local_tokens:
+            self._dp_attention_tokens["scheduled"].inc(stats.local_tokens)
+        if stats.imbalance_tokens:
+            self._dp_attention_tokens["imbalance"].inc(stats.imbalance_tokens)
+        if stats.local_attention_pairs:
+            self._dp_attention_pairs["scheduled"].inc(stats.local_attention_pairs)
+        if stats.imbalance_attention_pairs:
+            self._dp_attention_pairs["imbalance"].inc(stats.imbalance_attention_pairs)
+        rank_state = "idle" if stats.local_tokens == 0 else "active"
+        self._dp_attention_steps[rank_state].inc(1)
+        self._dp_attention_sync_wait_seconds.observe(stats.sync_wait_seconds)
+
+    def observe_dp_token_imbalance_ratio(self, stats: DPBalanceStats) -> None:
+        self._dp_attention_token_imbalance_ratio.observe(stats.max_over_mean)
 
     def increment_realtime_tokens(
         self,
@@ -1261,6 +1528,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                     mode=mode,
                     **dp_cooperation_info.to_labels(),
                 ).inc(delta)
+
+    def increment_realtime_spec_verify_calls(self, num_calls: int) -> None:
+        if num_calls:
+            self.realtime_spec_verify_calls_total.labels(**self.labels).inc(num_calls)
 
     def increment_effective_prefill_tokens(
         self,
@@ -1296,6 +1567,22 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 **dp_cooperation_info.to_labels(),
             ).inc(t)
 
+    def increment_scheduler_iterations(self) -> None:
+        self.scheduler_iterations.labels(**self.labels).inc()
+
+    def increment_scheduler_idle_seconds(self, t: float) -> None:
+        self.scheduler_idle_seconds_total.labels(**self.labels).inc(t)
+
+    def increment_scheduler_process_cpu_seconds(self, t: float) -> None:
+        self.scheduler_process_cpu_seconds_total.labels(**self.labels).inc(t)
+
+    def increment_scheduler_stage_seconds(
+        self, stage: str, seconds: float, forward_overlap: str = FORWARD_OVERLAP_NONE
+    ) -> None:
+        self.scheduler_stage_seconds_total.labels(
+            **self.labels, category=stage, forward_overlap=forward_overlap
+        ).inc(seconds)
+
     def increment_estimated_perf(
         self,
         num_flops_per_gpu: float = 0.0,
@@ -1315,6 +1602,78 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 num_write_bytes_per_gpu
             )
 
+    def observe_kv_snapshot_stats(self, stats: KVSnapshotStats) -> None:
+        """Record what the KV event publisher's snapshot endpoint reported
+        since its previous report."""
+        if not self._kv_snapshot_metrics_initialized:
+            self._init_kv_snapshot_metrics()
+        self._log_gauge(
+            gauge=self.kv_events_snapshot_shadow_blocks, data=stats.shadow_blocks
+        )
+        self._log_gauge(
+            gauge=self.kv_events_snapshot_waiting_requests, data=stats.waiting_requests
+        )
+        for duration in stats.export_durations:
+            self._log_histogram(
+                histogram=self.kv_events_snapshot_export_duration_seconds,
+                data=duration,
+            )
+        for status, count in stats.requests.items():
+            if count:
+                self.kv_events_snapshot_requests.labels(
+                    **self.labels, status=status
+                ).inc(count)
+
+    def _init_kv_snapshot_metrics(self) -> None:
+        from prometheus_client import Counter as _PromCounter
+        from prometheus_client import Gauge as _PromGauge
+        from prometheus_client import Histogram as _PromHistogram
+
+        from sglang.srt.disaggregation.kv_events import SNAPSHOT_REQUEST_STATUSES
+
+        Counter = self._counter_cls or _PromCounter
+        Gauge = self._gauge_cls or _PromGauge
+        Histogram = self._histogram_cls or _PromHistogram
+        labelnames = list(self.labels.keys())
+
+        # One publisher per DP rank reports these.
+        self.kv_events_snapshot_shadow_blocks = Gauge(
+            name="sglang:kv_events_snapshot_shadow_blocks",
+            documentation="Blocks the KV event publisher's snapshot state "
+            "holds, counted as snapshot_max_blocks counts them (a block in two "
+            "media counts twice); 0 once the state is dropped.",
+            labelnames=labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self.kv_events_snapshot_waiting_requests = Gauge(
+            name="sglang:kv_events_snapshot_waiting_requests",
+            documentation="KV snapshot requests waiting for an export: for a "
+            "free reply slot or for snapshot_min_interval to pass.",
+            labelnames=labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self.kv_events_snapshot_export_duration_seconds = Histogram(
+            name="sglang:kv_events_snapshot_export_duration_seconds",
+            documentation="Time to export the KV snapshot state on the "
+            "publisher thread; requests at one cursor share an export.",
+            labelnames=labelnames,
+            # Keep the boundaries to a coarse, widely supported set: downstream
+            # metrics gateways with a fixed bucket preset drop the series when a
+            # boundary is not in it.
+            buckets=[0.001, 0.005, 0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0],
+        )
+        self.kv_events_snapshot_requests = Counter(
+            name="sglang:kv_events_snapshot_requests_total",
+            documentation="KV snapshot requests by status: ok, busy (too many "
+            "waiting), failed (the state was dropped on an error), too_large "
+            "(it outgrew snapshot_max_blocks) or expired (unanswered past the "
+            "idle timeout). Cursor requests are not counted.",
+            labelnames=labelnames + ["status"],
+        )
+        for status in SNAPSHOT_REQUEST_STATUSES:
+            self.kv_events_snapshot_requests.labels(**self.labels, status=status)
+        self._kv_snapshot_metrics_initialized = True
+
     def log_stats(self, stats: SchedulerStats) -> None:
         # Basics
         self._log_gauge_queue_count(self.num_running_reqs, stats.num_running_reqs)
@@ -1327,14 +1686,24 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # Memory pool usage ratios
         self._log_gauge(self.token_usage, stats.token_usage)
         self._log_gauge(self.full_token_usage, stats.full_token_usage)
+        self._log_window_gauge(self.window_token_usage, stats.window_token_usage)
         self._log_gauge(self.swa_token_usage, stats.swa_token_usage)
         self._log_gauge(self.mamba_usage, stats.mamba_usage)
+        if stats.total_kv_bytes_usage is not None:
+            self._log_gauge(self.total_kv_bytes_usage, stats.total_kv_bytes_usage)
 
         # Absolute token counts
         self._log_gauge(self.num_used_tokens, stats.num_used_tokens)
         self._log_gauge(self.kv_available_tokens, stats.kv_available_tokens)
         self._log_gauge(self.kv_evictable_tokens, stats.kv_evictable_tokens)
         self._log_gauge(self.kv_used_tokens, stats.kv_used_tokens)
+        self._log_window_gauge(
+            self.window_available_tokens, stats.window_available_tokens
+        )
+        self._log_window_gauge(
+            self.window_evictable_tokens, stats.window_evictable_tokens
+        )
+        self._log_window_gauge(self.window_used_tokens, stats.window_used_tokens)
         self._log_gauge(self.swa_available_tokens, stats.swa_available_tokens)
         self._log_gauge(self.swa_evictable_tokens, stats.swa_evictable_tokens)
         self._log_gauge(self.swa_used_tokens, stats.swa_used_tokens)
@@ -1362,18 +1731,36 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self._log_gauge_queue_count(
             self.num_prefill_inflight_queue_reqs, stats.num_prefill_inflight_queue_reqs
         )
+        self._log_gauge(
+            self.num_prefill_bootstrap_reserved_reqs,
+            stats.num_prefill_bootstrap_reserved_reqs,
+        )
         self._log_gauge_queue_count(
             self.num_decode_prealloc_queue_reqs, stats.num_decode_prealloc_queue_reqs
         )
         self._log_gauge_queue_count(
             self.num_decode_transfer_queue_reqs, stats.num_decode_transfer_queue_reqs
         )
+        self._log_gauge_queue_count(
+            self.num_decode_host_receive_queue_reqs,
+            stats.num_decode_host_receive_queue_reqs,
+        )
+        self._log_gauge(
+            self.num_decode_deferred_kv_release_reqs,
+            stats.num_decode_deferred_kv_release_reqs,
+        )
         self._log_gauge(
             self.pending_prealloc_token_usage, stats.pending_prealloc_token_usage
         )
+        self._log_gauge(self.prealloc_full_token_usage, stats.prealloc_full_token_usage)
+        self._log_window_gauge(
+            self.prealloc_window_token_usage, stats.prealloc_window_token_usage
+        )
+        self._log_gauge(self.prealloc_swa_token_usage, stats.prealloc_swa_token_usage)
 
         # Utilization
         self._log_gauge(self.utilization, stats.utilization)
+        self._log_gauge(self.max_running_requests_under_SLO, stats.max_running_requests)
         self._log_gauge(self.fwd_occupancy, stats.fwd_occupancy)
 
         # Scheduler policy
@@ -1396,6 +1783,17 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self._log_gauge(
                 self.hicache_host_total_tokens, stats.hicache_host_total_tokens
             )
+            # Non-hybrid models have no host Mamba pool; skip the series rather
+            # than exporting a permanent 0/0.
+            if stats.hicache_host_mamba_total_states > 0:
+                self._log_gauge(
+                    self.hicache_host_mamba_used_states,
+                    stats.hicache_host_mamba_used_states,
+                )
+                self._log_gauge(
+                    self.hicache_host_mamba_total_states,
+                    stats.hicache_host_mamba_total_states,
+                )
 
         # Streaming session metrics
         if self.enable_streaming_session:
@@ -1417,45 +1815,23 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         self.last_log_time = time.perf_counter()
 
-    def log_grammar_stats(self, grammar_stats) -> None:
-        if grammar_stats.compilation_time is not None:
-            self._log_histogram(
-                self.grammar_compilation_time, grammar_stats.compilation_time
-            )
-        if grammar_stats.schema_count is not None:
-            self._log_histogram(self.grammar_schema_count, grammar_stats.schema_count)
-        if grammar_stats.ebnf_size is not None:
-            self._log_histogram(self.grammar_ebnf_size, grammar_stats.ebnf_size)
-        tree_times = grammar_stats.tree_traversal_time
-        if tree_times:
-            max_time = max(tree_times)
-            avg_time = sum(tree_times) / len(tree_times)
-            self._log_histogram(self.grammar_tree_traversal_time_max, max_time)
-            self._log_histogram(self.grammar_tree_traversal_time_avg, avg_time)
-        if grammar_stats.is_cache_hit:
-            self.num_grammar_cache_hit.labels(**self.labels).inc(1)
-        if grammar_stats.is_grammar_aborted:
-            self.num_grammar_aborted.labels(**self.labels).inc(1)
-        if grammar_stats.num_timeout > 0:
-            self.num_grammar_timeout.labels(**self.labels).inc(
-                grammar_stats.num_timeout
-            )
-        self.num_grammar_total.labels(**self.labels).inc(1)
-
     def emit_constants(
         self,
         max_total_num_tokens: int,
+        max_total_num_tokens_window: Mapping[str, int],
         max_total_num_tokens_swa: Optional[int],
         weight_memory_usage_gb: float,
         kv_cache_memory_usage_gb: float,
         graph_memory_usage_gb: Mapping[str, float],
-        max_running_requests_under_SLO: Optional[int],
         page_size: int,
         num_pages: int,
         context_len: int,
         startup_available_gpu_memory_gb: float,
     ) -> None:
         self._log_gauge(self.max_total_num_tokens, max_total_num_tokens)
+        self._log_window_gauge(
+            self.max_total_num_tokens_window, max_total_num_tokens_window
+        )
         if max_total_num_tokens_swa is not None:
             self._log_gauge(self.max_total_num_tokens_swa, max_total_num_tokens_swa)
         self._log_gauge(self.weight_memory_usage_gb, weight_memory_usage_gb)
@@ -1465,16 +1841,30 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 **self.labels,
                 phase=phase,
             ).set(memory_usage_gb)
-        if max_running_requests_under_SLO is not None:
-            self._log_gauge(
-                self.max_running_requests_under_SLO, max_running_requests_under_SLO
-            )
         self._log_gauge(self.page_size, page_size)
         self._log_gauge(self.num_pages, num_pages)
         self._log_gauge(self.context_len, context_len)
         self._log_gauge(
             self.startup_available_gpu_memory_gb, startup_available_gpu_memory_gb
         )
+
+
+def tokenizer_metric_labels() -> Dict[str, str]:
+    """The labels on every ``TokenizerMetricsCollector`` metric. The priority
+    and custom labels start empty; each request fills them in."""
+    labels = {
+        "model_name": get_serving().served_model_name,
+        "engine_type": DisaggregationMode.to_engine_type(
+            get_disagg().disaggregation_mode
+        ),
+    }
+    if get_schedule().enable_priority_scheduling:
+        labels["priority"] = ""
+    for label in get_observability().tokenizer_metrics_allowed_custom_labels or ():
+        labels[label] = ""
+    if get_observability().extra_metric_labels:
+        labels.update(get_observability().extra_metric_labels)
+    return labels
 
 
 class TokenizerMetricsCollector(_StatLoggerDIMixin):
@@ -1568,7 +1958,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             documentation="Histogram of prompt token length.",
             labelnames=labels.keys(),
             buckets=generate_buckets(
-                server_args.prompt_tokens_buckets, default_bucket_prompt_tokens
+                get_observability().prompt_tokens_buckets, default_bucket_prompt_tokens
             ),
         )
         self.uncached_prompt_tokens_histogram = Histogram(
@@ -1576,7 +1966,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             documentation="Histogram of uncached (compute) prompt token length.",
             labelnames=labels.keys(),
             buckets=generate_buckets(
-                server_args.prompt_tokens_buckets, default_bucket_prompt_tokens
+                get_observability().prompt_tokens_buckets, default_bucket_prompt_tokens
             ),
         )
         self.generation_tokens_histogram = Histogram(
@@ -1584,7 +1974,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             documentation="Histogram of generation token length.",
             labelnames=labels.keys(),
             buckets=generate_buckets(
-                server_args.generation_tokens_buckets,
+                get_observability().generation_tokens_buckets,
                 default_bucket_prompt_tokens,
             ),
         )
@@ -1712,6 +2102,16 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             buckets=bucket_inter_token_latency,
         )
 
+        self.histogram_request_time_per_output_token = Histogram(
+            name="sglang:request_time_per_output_token_seconds",
+            documentation=(
+                "Per-request TPOT in seconds: (finished_time - "
+                "first_token_time) / (completion_tokens - 1)."
+            ),
+            labelnames=[*labels.keys(), "is_streaming"],
+            buckets=bucket_inter_token_latency,
+        )
+
         self.histogram_e2e_request_latency = Histogram(
             name="sglang:e2e_request_latency_seconds",
             documentation="Histogram of End-to-end request latency in seconds",
@@ -1748,6 +2148,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         cached_tokens_details: Optional[Dict[str, Any]] = None,
         spec_verify_ct: int = 0,
         is_streaming: bool = False,
+        time_per_output_token: Optional[float] = None,
     ):
         stream_labels = {
             **labels,
@@ -1774,10 +2175,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
                 if "storage" in cached_tokens_details:
                     storage_tokens = cached_tokens_details.get("storage", 0)
                     if storage_tokens > 0:
-                        backend = (
-                            cached_tokens_details.get("storage_backend") or "unknown"
-                        )
-                        report_cache_source(f"storage_{backend}", storage_tokens)
+                        report_cache_source("storage", storage_tokens)
             else:
                 # Fallback for backward compatibility
                 labels_total = {**labels, "cache_source": "total"}
@@ -1789,6 +2187,10 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         self.histogram_e2e_request_latency.labels(**stream_labels).observe(
             float(e2e_latency)
         )
+        if time_per_output_token is not None:
+            self.histogram_request_time_per_output_token.labels(
+                **stream_labels
+            ).observe(float(time_per_output_token))
         self.prompt_tokens_histogram.labels(**labels).observe(float(prompt_tokens))
         self.uncached_prompt_tokens_histogram.labels(**labels).observe(
             float(prompt_tokens - cached_tokens)
@@ -1804,35 +2206,47 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             **labels, is_streaming="true" if stream else "false"
         ).observe(value)
 
-    def check_time_to_first_token_straggler(self, value: float) -> bool:
-        his = self.histogram_time_to_first_token.labels(
-            **self.labels, is_streaming="true"
-        )
-        total_observations = sum(bucket._value for bucket in his._buckets)
-        if total_observations < 100:
-            return False
-        p99_threshold = total_observations * 0.99
-        cumulative_count = 0
-        for i, bucket in enumerate(his._buckets):
-            cumulative_count += bucket._value
-            if cumulative_count > p99_threshold:
-                return value >= his._upper_bounds[i]
-        return False
-
     def observe_inter_token_latency(
         self, labels: Dict[str, str], internval: float, num_new_tokens: int
     ):
+        if num_new_tokens <= 0:
+            return
         adjusted_interval = internval / num_new_tokens
+        his = self.histogram_inter_token_latency.labels(**labels)
+
+        if self._histogram_cls is not None:
+            # Injected backend (e.g. Ray): the bucket internals below don't
+            # exist, so use the public observe() API.
+            for _ in range(num_new_tokens):
+                his.observe(adjusted_interval)
+            return
 
         # A faster version of the Histogram::observe which observes multiple values at the same time.
         # reference: https://github.com/prometheus/client_python/blob/v0.21.1/prometheus_client/metrics.py#L639
-        his = self.histogram_inter_token_latency.labels(**labels)
         his._sum.inc(internval)
 
         for i, bound in enumerate(his._upper_bounds):
             if adjusted_interval <= bound:
                 his._buckets[i].inc(num_new_tokens)
                 break
+
+    def observe_inter_token_latency_batch(
+        self,
+        labels: Dict[str, str],
+        total_interval: float,
+        bucket_counts: Dict[int, int],
+        histogram=None,
+    ):
+        """Batched Prometheus ITL update: 1 label lookup + 1 sum update + K bucket updates."""
+        his = (
+            histogram
+            if histogram is not None
+            else self.histogram_inter_token_latency.labels(**labels)
+        )
+        his._sum.inc(total_interval)
+        buckets = his._buckets
+        for bucket_idx, count in bucket_counts.items():
+            buckets[bucket_idx].inc(count)
 
     def observe_one_aborted_request(self, labels: Dict[str, str]):
         self.num_aborted_requests_total.labels(**labels).inc(1)
@@ -1861,13 +2275,100 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
 
         self.prefetched_tokens_total = Counter(
             name="sglang:prefetched_tokens_total",
-            documentation="Number of prefetched prompt tokens.",
+            documentation="Prompt tokens successfully transferred from L3 "
+            "storage into host memory, before admission-time reuse or discard.",
             labelnames=labels.keys(),
         )
 
         self.backuped_tokens_total = Counter(
             name="sglang:backuped_tokens_total",
             documentation="Number of backuped tokens.",
+            labelnames=labels.keys(),
+        )
+
+        self.storage_prefetch_hit_tokens_total = Counter(
+            name="sglang:storage_prefetch_hit_tokens_total",
+            documentation="Storage-hit tokens returned by an L3 query before "
+            "host allocation, transfer, or cache insertion.",
+            labelnames=labels.keys(),
+        )
+        # Plain copies of the storage-prefetch and backup token counters for the
+        # load report (/v1/loads), which routers difference.
+        self.total_storage_prefetch_hit_tokens = 0
+        self.total_storage_prefetch_unfulfilled_tokens: Dict[str, int] = {}
+        self.total_backuped_tokens = 0
+        self.total_backup_dropped_tokens = 0
+
+        self.storage_prefetch_unfulfilled_tokens_total = Counter(
+            name="sglang:storage_prefetch_unfulfilled_tokens_total",
+            documentation="Attempt-level storage-hit tokens that did not become "
+            "a usable prefetch result, by diagnostic reason. This is not a "
+            "final prefill cache-miss counter. anchor_lost means the original "
+            "device prefix was no longer present when the prefetch needed it; "
+            "aux_window_trim means a staged aux trailing window could not be "
+            "trimmed to the shorter splice, so the loaded span was released; "
+            "device_overlap means the live device prefix diverged from the "
+            "request's view at splice time, so the span beyond it was released; "
+            "cache_admission_shortfall means an L3-loaded L2 span was no longer "
+            "reusable when cache-mode admission ran; deadline means the "
+            "storage prefetch stop policy ended the read before it completed; "
+            "already_cached means another request cached the span while the "
+            "read was in flight, so the loaded copy was freed as a duplicate.",
+            labelnames=list(labels.keys()) + ["reason"],
+        )
+        for reason in (
+            "below_threshold",
+            "host_capacity",
+            "device_capacity",
+            "device_covered",
+            "storage_transfer",
+            "deadline",
+            "anchor_lost",
+            "aux_window_trim",
+            "device_overlap",
+            "cache_admission_shortfall",
+            "dropped",
+            "already_cached",
+        ):
+            self.storage_prefetch_unfulfilled_tokens_total.labels(
+                **self.labels, reason=reason
+            )
+
+        self.storage_prefetch_deferred_tokens_total = Counter(
+            name="sglang:storage_prefetch_deferred_tokens_total",
+            documentation="Storage-prefetch token-attempts deferred for later "
+            "reuse, by transient capacity reason.",
+            labelnames=list(labels.keys()) + ["reason"],
+        )
+        for reason in ("host_capacity", "device_capacity"):
+            self.storage_prefetch_deferred_tokens_total.labels(
+                **self.labels, reason=reason
+            )
+
+        self.backup_dropped_tokens_total = Counter(
+            name="sglang:hicache_backup_dropped_tokens_total",
+            documentation="Buffer-mode backup tokens that never reached L3 "
+            "because admission rejected them or the source became stale "
+            "before the D2H staging launched; the write path lagging device "
+            "churn is the common cause, and the span rewrites only on a "
+            "later recompute.",
+            labelnames=labels.keys(),
+        )
+
+        self.prefetch_aux_alloc_failed_tokens_total = Counter(
+            name="sglang:hicache_prefetch_aux_alloc_failed_tokens_total",
+            documentation="Prefetch tokens abandoned because an aux pool "
+            "(e.g. the SWA trailing window) could not allocate host staging "
+            "— the whole storage fetch is forfeited, not just the aux part.",
+            labelnames=labels.keys(),
+        )
+
+        self.storage_backup_failed_tokens_total = Counter(
+            name="sglang:hicache_storage_backup_failed_tokens_total",
+            documentation="Tokens of a storage backup span that were not "
+            "written when the span was settled at its rank-agreed written "
+            "prefix. The tail stays un-backed until a later write-through "
+            "covers it.",
             labelnames=labels.keys(),
         )
 
@@ -1905,16 +2406,52 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
 
         self.histogram_prefetch_bandwidth = Histogram(
             name="sglang:prefetch_bandwidth",
-            documentation="Histogram of prefetch bandwidth in GB/s.",
+            documentation="Histogram of per-op L3 prefetch wire bandwidth in "
+            "GB/s: transferred bytes (compressed size when KV compression is "
+            "on) over the op's IO wall time.",
             labelnames=labels.keys(),
             buckets=bucket_bandwidth,
         )
 
         self.histogram_backup_bandwidth = Histogram(
             name="sglang:backup_bandwidth",
-            documentation="Histogram of backup bandwidth in GB/s.",
+            documentation="Histogram of per-op L3 backup wire bandwidth in "
+            "GB/s: transferred bytes over the op's IO wall time, excluding "
+            "pages the backend already held (the log line's "
+            "processing_throughput includes them).",
             labelnames=labels.keys(),
             buckets=bucket_bandwidth,
+        )
+
+        # Enqueue-to-ack spans include IO-thread queue wait, so like the D->H
+        # backup histogram the range runs to tens of seconds. Keep the
+        # boundaries to a coarse, widely supported set: downstream metrics
+        # gateways with a fixed bucket preset drop the series when a boundary
+        # is not in it.
+        bucket_backup_storage_duration = [
+            0.001,
+            0.005,
+            0.01,
+            0.05,
+            0.1,
+            0.2,
+            0.5,
+            1.0,
+            2.0,
+            5.0,
+            10.0,
+            30.0,
+            60.0,
+        ]
+
+        self.backup_storage_duration_seconds = Histogram(
+            name="sglang:hicache_backup_storage_duration_seconds",
+            documentation="End-to-end time of a host (L2) to storage backend "
+            "(L3) backup, from write enqueue to completion ack, including "
+            "IO-thread queue wait. Distinct from the GPU-to-host "
+            "sglang:hicache_backup_duration_seconds.",
+            labelnames=labels.keys(),
+            buckets=bucket_backup_storage_duration,
         )
 
     def log_prefetched_tokens(self, prefetched_tokens: int):
@@ -1924,6 +2461,52 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
     def log_backuped_tokens(self, backuped_tokens: int):
         if backuped_tokens > 0:
             self.backuped_tokens_total.labels(**self.labels).inc(backuped_tokens)
+            self.total_backuped_tokens += backuped_tokens
+
+    def observe_backup_storage_duration(self, duration_seconds: float) -> None:
+        self.backup_storage_duration_seconds.labels(**self.labels).observe(
+            duration_seconds
+        )
+
+    def log_storage_prefetch_hit_tokens(self, num_tokens: int) -> None:
+        if num_tokens > 0:
+            self.storage_prefetch_hit_tokens_total.labels(**self.labels).inc(num_tokens)
+            self.total_storage_prefetch_hit_tokens += num_tokens
+
+    def log_storage_prefetch_unfulfilled_tokens(
+        self, num_tokens: int, reason: str
+    ) -> None:
+        if num_tokens > 0:
+            self.storage_prefetch_unfulfilled_tokens_total.labels(
+                **self.labels, reason=reason
+            ).inc(num_tokens)
+            unfulfilled = self.total_storage_prefetch_unfulfilled_tokens
+            unfulfilled[reason] = unfulfilled.get(reason, 0) + num_tokens
+
+    def log_storage_prefetch_deferred_tokens(
+        self, num_tokens: int, reason: str
+    ) -> None:
+        if num_tokens > 0:
+            self.storage_prefetch_deferred_tokens_total.labels(
+                **self.labels, reason=reason
+            ).inc(num_tokens)
+
+    def log_backup_dropped_tokens(self, dropped_tokens: int):
+        if dropped_tokens > 0:
+            self.backup_dropped_tokens_total.labels(**self.labels).inc(dropped_tokens)
+            self.total_backup_dropped_tokens += dropped_tokens
+
+    def log_prefetch_aux_alloc_failed_tokens(self, num_tokens: int):
+        if num_tokens > 0:
+            self.prefetch_aux_alloc_failed_tokens_total.labels(**self.labels).inc(
+                num_tokens
+            )
+
+    def log_storage_backup_failed_tokens(self, num_tokens: int) -> None:
+        if num_tokens > 0:
+            self.storage_backup_failed_tokens_total.labels(**self.labels).inc(
+                num_tokens
+            )
 
     def _log_histogram(self, histogram, data: Union[int, float]):
         histogram.labels(**self.labels).observe(data)
@@ -1959,6 +2542,25 @@ class ExpertDispatchCollector(_StatLoggerDIMixin):
         )
 
 
+def radix_cache_metric_labels(
+    cache_type: str, parallel: Any, dp_attention_enabled: bool
+) -> Dict[str, Any]:
+    # Every scheduler rank runs its own cache over its own KV shard; without
+    # rank labels the multiprocess registry sums ranks into TP x the count.
+    # Same rank keys as the storage collector (cache_controller's storage
+    # config), so one rank's L2 and L3 series line up.
+    if dp_attention_enabled:
+        tp_rank, dp_rank = parallel.attn_tp_rank, parallel.attn_dp_rank
+    else:
+        tp_rank, dp_rank = parallel.tp_rank, 0
+    return {
+        "cache_type": cache_type,
+        "tp_rank": tp_rank,
+        "pp_rank": parallel.pp_rank,
+        "dp_rank": dp_rank,
+    }
+
+
 class RadixCacheMetricsCollector(_StatLoggerDIMixin):
     def __init__(
         self,
@@ -1977,6 +2579,11 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "SGLANG_BUCKET_EVICTION_DURATION"
         )
         if bucket_eviction_duration is None:
+            # Keep within a 1.0s ceiling: downstream metrics gateways with a
+            # fixed bucket preset silently drop the series when a boundary
+            # falls outside it. The >1s regime is covered by the
+            # backup-duration histogram, and the env override widens this
+            # where no such preset applies.
             bucket_eviction_duration = [
                 0.001,
                 0.002,
@@ -1996,11 +2603,6 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
                 0.2,
                 0.5,
                 1.0,
-                2.0,
-                5.0,
-                10.0,
-                30.0,
-                60.0,
             ]
         bucket_load_back_duration = get_histogram_conf_from_env(
             "SGLANG_BUCKET_LOAD_BACK_DURATION"
@@ -2029,12 +2631,13 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         # D->H backups include blocking merged ops issued during eviction under
         # --hicache-write-policy write_back, which can run for seconds -- hence
         # the wider default range than load-back.
+        # Keep the boundaries to a coarse, widely supported set: downstream
+        # metrics gateways with a fixed bucket preset drop the series when a
+        # boundary is not in it.
         bucket_backup_duration = [
             0.001,
-            0.002,
             0.005,
             0.01,
-            0.02,
             0.05,
             0.1,
             0.2,
@@ -2068,7 +2671,9 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
         self.load_back_duration_seconds = Histogram(
             name="sglang:load_back_duration_seconds",
-            documentation="Time taken to load KV cache from CPU back to GPU in seconds.",
+            documentation="GPU-stream span of a merged host-to-device load-back "
+            "copy loop, including gaps between per-layer I/O submissions but "
+            "excluding pre-transfer queue and fence waits.",
             labelnames=labels.keys(),
             buckets=bucket_load_back_duration,
         )
@@ -2076,7 +2681,9 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.load_back_num_tokens = Counter(
             name="sglang:load_back_tokens_total",
             documentation="The number of tokens loaded back from local host "
-            "DRAM (L2) to GPU, by host pool (kv, swa, mamba, ...).",
+            "DRAM (L2) to GPU, by host pool (kv, mamba, each window's, ...). Every TP "
+            "rank reports the same logical count under its own rank labels; "
+            "read one rank rather than summing ranks.",
             labelnames=list(labels.keys()) + ["pool"],
         )
 
@@ -2094,9 +2701,11 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             name="sglang:hicache_backup_bytes_total",
             documentation="Bytes backed up from GPU to local host DRAM (L2), "
             "all pools combined, including draft/sidecar transfers that the "
-            "token counter excludes. Divided by the rate of "
-            "hicache_backup_duration_seconds_sum, gives the achieved D->H "
-            "bandwidth while transferring.",
+            "token counter excludes. Each rank reports its own KV shard; sum "
+            "ranks for the physical total. A window's byte delta divided by "
+            "the same window's hicache_backup_duration_seconds sum is the "
+            "bytes-weighted active bandwidth; the plain rate is wall-clock "
+            "payload traffic that includes idle time.",
             labelnames=labels.keys(),
         )
 
@@ -2104,26 +2713,32 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             name="sglang:load_back_bytes_total",
             documentation="Bytes loaded back from local host DRAM (L2) to "
             "GPU, all pools combined, including draft/sidecar transfers that "
-            "the token counter excludes. Divided by the rate of "
-            "load_back_duration_seconds_sum, gives the achieved H->D "
-            "bandwidth while transferring.",
+            "the token counter excludes. Each rank reports its own KV shard; "
+            "sum ranks for the physical total. A window's byte delta divided "
+            "by the same window's load_back_duration_seconds sum is the "
+            "bytes-weighted active bandwidth; the plain rate is wall-clock "
+            "payload traffic that includes idle time.",
             labelnames=labels.keys(),
         )
 
         self.backup_num_tokens = Counter(
             name="sglang:hicache_backup_tokens_total",
             documentation="The number of tokens backed up from GPU to local "
-            "host DRAM (L2), by host pool (kv, swa, mamba, ...). Covers all "
+            "host DRAM (L2), by host pool (kv, mamba, each window's, ...). Covers all "
             "D->H backups regardless of --hicache-write-policy. Distinct from "
-            "the host-to-storage (L3) sglang:backuped_tokens_total.",
+            "the host-to-storage (L3) sglang:backuped_tokens_total. Every TP "
+            "rank reports the same logical count under its own rank labels; "
+            "read one rank rather than summing ranks.",
             labelnames=list(labels.keys()) + ["pool"],
         )
 
         self.hicache_dropped_tokens = Counter(
             name="sglang:hicache_dropped_tokens_total",
-            documentation="The number of device KV tokens destroyed without a "
-            "host backup, by pool (kv, swa, ...) and reason (e.g. write-back "
-            "backup failure under host memory pressure).",
+            documentation="The number of logical device KV tokens destroyed "
+            "without a host backup. The pool label is always kv; reason is "
+            "host_pressure for write-back failure, or "
+            "write_through_unbacked_eviction when "
+            "eager write-through did not complete before eviction.",
             labelnames=list(labels.keys()) + ["reason", "pool"],
         )
 
@@ -2155,6 +2770,141 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.hicache_dropped_tokens.labels(**self.labels, reason=reason, pool=pool).inc(
             num_tokens
         )
+
+    def init_linker_metrics(self) -> None:
+        """Create the external cache linker series; only caches with a linker call this."""
+        # The cache and its collectors outlive individual linker attachments.
+        if getattr(self, "_linker_metrics_initialized", False):
+            return
+        from prometheus_client import Counter as _PromCounter
+        from prometheus_client import Gauge as _PromGauge
+        from prometheus_client import Histogram as _PromHistogram
+
+        Counter = self._counter_cls or _PromCounter
+        Gauge = self._gauge_cls or _PromGauge
+        Histogram = self._histogram_cls or _PromHistogram
+        labels = self.labels
+
+        self.linker_lookup_tokens = Counter(
+            name="sglang:linker_lookup_tokens_total",
+            documentation="Device-uncached prefix tokens probed in the external "
+            "store, per lookup. A waiting request is probed again on each "
+            "scheduling pass that matches it.",
+            labelnames=labels.keys(),
+        )
+        self.linker_hit_tokens = Counter(
+            name="sglang:linker_hit_tokens_total",
+            documentation="Probed tokens every rank can restore from the external "
+            "store, per lookup.",
+            labelnames=labels.keys(),
+        )
+        self.linker_load_tokens = Counter(
+            name="sglang:linker_load_tokens_total",
+            documentation="External-store KV tokens successfully restored by load "
+            "mode: layer_wise counts tokens after all ranks confirm loading "
+            "succeeded; prefetch counts tokens successfully published into "
+            "the cache. Cancelled and failed loads are excluded.",
+            labelnames=list(labels.keys()) + ["mode"],
+        )
+        for mode in ("layer_wise", "prefetch"):
+            self.linker_load_tokens.labels(**labels, mode=mode)
+        self.linker_offload_tokens = Counter(
+            name="sglang:linker_offload_tokens_total",
+            documentation="KV tokens queued for writing to the external store.",
+            labelnames=labels.keys(),
+        )
+        self.linker_failures = Counter(
+            name="sglang:linker_failures_total",
+            documentation="External store operations that failed, by stage: lookup "
+            "(a prefetch lookup raised), load (requests aborted because their "
+            "layer-wise load did not land), offload (accepted writes whose "
+            "asynchronous completion failed).",
+            labelnames=list(labels.keys()) + ["stage"],
+        )
+        for stage in ("lookup", "load", "offload"):
+            self.linker_failures.labels(**labels, stage=stage)
+        self.linker_prefetch_requests = Counter(
+            name="sglang:linker_prefetch_requests_total",
+            documentation="Prefetch-mode reads that ended, by outcome: published "
+            "(joined the cache), stopped (the prefetch stop policy ended the wait), "
+            "rejected (a rank could not submit the read), released (the request "
+            "left the queue or the cache reset), failed (the read did not land).",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("published", "stopped", "rejected", "released", "failed"):
+            self.linker_prefetch_requests.labels(**labels, outcome=outcome)
+
+        # Same coarse boundaries as the backup histogram: downstream metrics
+        # gateways with a fixed bucket preset drop series with other boundaries.
+        bucket_wait = [0.001, 0.005, 0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0]
+        self.linker_forward_wait_seconds = Histogram(
+            name="sglang:linker_forward_wait_seconds",
+            documentation="Per batch, the time the forward pass blocked on "
+            "layer-wise loads that had not landed yet: the load-back cost the "
+            "forward actually pays.",
+            labelnames=labels.keys(),
+            buckets=bucket_wait,
+        )
+        self.linker_finish_wait_seconds = Histogram(
+            name="sglang:linker_finish_wait_seconds",
+            documentation="Per batch, the time spent after the forward waiting for "
+            "its layer-wise loads to stop writing device memory.",
+            labelnames=labels.keys(),
+            buckets=bucket_wait,
+        )
+        self.linker_offload_duration_seconds = Histogram(
+            name="sglang:linker_offload_duration_seconds",
+            documentation="Time from queuing a write to the external store until "
+            "the cache consumes its completion.",
+            labelnames=labels.keys(),
+            buckets=bucket_wait + [30.0, 60.0],
+        )
+        self.linker_offloads_in_flight = Gauge(
+            name="sglang:linker_offloads_in_flight",
+            documentation="Writes to the external store queued and not yet "
+            "completed; each pins its tree node until it lands.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
+        self._linker_metrics_initialized = True
+
+    def increment_linker_lookup_tokens(
+        self, lookup_tokens: int, hit_tokens: int
+    ) -> None:
+        self.linker_lookup_tokens.labels(**self.labels).inc(lookup_tokens)
+        if hit_tokens > 0:
+            self.linker_hit_tokens.labels(**self.labels).inc(hit_tokens)
+
+    def increment_linker_load_tokens(self, num_tokens: int, mode: str) -> None:
+        self.linker_load_tokens.labels(**self.labels, mode=mode).inc(num_tokens)
+
+    def increment_linker_offload_tokens(self, num_tokens: int) -> None:
+        self.linker_offload_tokens.labels(**self.labels).inc(num_tokens)
+
+    def increment_linker_failures(self, stage: str, count: int = 1) -> None:
+        self.linker_failures.labels(**self.labels, stage=stage).inc(count)
+
+    def increment_linker_prefetch_requests(self, outcome: str) -> None:
+        self.linker_prefetch_requests.labels(**self.labels, outcome=outcome).inc()
+
+    def observe_linker_load_waits(
+        self, forward_wait_seconds: Optional[float], finish_wait_seconds: float
+    ) -> None:
+        if forward_wait_seconds is not None:
+            self.linker_forward_wait_seconds.labels(**self.labels).observe(
+                forward_wait_seconds
+            )
+        self.linker_finish_wait_seconds.labels(**self.labels).observe(
+            finish_wait_seconds
+        )
+
+    def observe_linker_offload_duration(self, duration_seconds: float) -> None:
+        self.linker_offload_duration_seconds.labels(**self.labels).observe(
+            duration_seconds
+        )
+
+    def set_linker_offloads_in_flight(self, count: int) -> None:
+        self.linker_offloads_in_flight.labels(**self.labels).set(count)
 
 
 class EncoderMetricsCollector(_StatLoggerDIMixin):

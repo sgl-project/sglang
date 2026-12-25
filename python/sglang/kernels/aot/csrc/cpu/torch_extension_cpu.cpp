@@ -22,13 +22,14 @@ limitations under the License.
 
 // silu_and_mul
 at::Tensor silu_and_mul_cpu(at::Tensor& input);
+void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double swiglu_limit);
 
 // gelu_and_mul
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input);
 at::Tensor gelu_and_mul_cpu(const at::Tensor& input);
 
 // fused_sigmoid_mul
-at::Tensor fused_sigmoid_mul_cpu(at::Tensor& input, const at::Tensor& gate, bool inplace);
+void fused_sigmoid_mul_cpu(at::Tensor& input, const at::Tensor& gate);
 
 // l2norm
 at::Tensor l2norm_cpu(at::Tensor& input, double eps);
@@ -43,12 +44,96 @@ at::Tensor gemma4_rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps,
 at::Tensor
 layernorm_cpu(const at::Tensor& input, const at::Tensor& weight, const std::optional<at::Tensor>& bias, double eps);
 
+// mhc
+std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre_cpu(
+    const at::Tensor& residual,
+    const at::Tensor& fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double hc_post_mult_value,
+    int64_t sinkhorn_repeat,
+    const std::optional<at::Tensor>& norm_weight,
+    const std::optional<double>& norm_eps,
+    bool eps_outside_sqrt,
+    int64_t n_splits_pre);
+
+at::Tensor mhc_post_cpu(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor& post_layer_mix, const at::Tensor& comb_res_mix);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mhc_fused_post_pre_cpu(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor& post_layer_mix,
+    const at::Tensor& comb_res_mix,
+    const at::Tensor& fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double hc_post_mult_value,
+    int64_t sinkhorn_repeat,
+    const std::optional<at::Tensor>& norm_weight,
+    const std::optional<double>& norm_eps,
+    bool eps_outside_sqrt);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
+    const at::Tensor& mixes, const at::Tensor& hc_scale, const at::Tensor& hc_base, int64_t sinkhorn_iters, double eps);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
+    const at::Tensor& x_flat,
+    const at::Tensor& fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    int64_t sinkhorn_iters,
+    double rms_eps,
+    double hc_eps);
+
+at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre);
+
+// fused_scale_shift
+at::Tensor
+fused_scale_shift_cpu(const at::Tensor& input, const at::Tensor& scale, const at::Tensor& shift, double scale_constant);
+
+// fused_norm_scale_shift
+at::Tensor fused_norm_scale_shift_cpu(
+    const at::Tensor& input,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias,
+    const at::Tensor& scale,
+    const at::Tensor& shift,
+    const std::string& norm_type,
+    double eps);
+
+// fused_scale_residual_norm_scale_shift
+std::tuple<at::Tensor, at::Tensor> fused_scale_residual_norm_scale_shift_cpu(
+    const at::Tensor& residual,
+    const at::Tensor& input,
+    const std::optional<at::Tensor>& gate,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias,
+    const at::Tensor& scale,
+    const at::Tensor& shift,
+    const std::string& norm_type,
+    double eps);
+
 // qwen3_next_rmsnorm_gated
-at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps);
+at::Tensor fused_rmsnorm_gated_cpu(
+    at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps, const std::string& activation);
+
+// mamba2 gated rmsnorm (gate applied before grouped norm)
+at::Tensor mamba_gated_rmsnorm_cpu(
+    const at::Tensor& input, const at::Tensor& gate, const at::Tensor& weight, int64_t group_size, double eps);
 
 // fused_add_rmsnorm
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
 void gemma_fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
+
+std::tuple<at::Tensor, at::Tensor> fused_dual_residual_rmsnorm_cpu(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor& weight1, const at::Tensor& weight2, double eps);
 
 // fused_add_layernorm
 at::Tensor fused_add_layernorm_cpu(
@@ -56,6 +141,33 @@ at::Tensor fused_add_layernorm_cpu(
     at::Tensor& residual,
     const at::Tensor& weight,
     const std::optional<at::Tensor>& bias,
+    double eps);
+
+// fused_qk_norm (per-head, in place)
+void fused_qk_norm_cpu(
+    at::Tensor& q, at::Tensor& k, const at::Tensor& q_weight, const at::Tensor& k_weight, double eps);
+void fused_qk_norm_rope_cpu(
+    at::Tensor& q,
+    at::Tensor& k,
+    const at::Tensor& q_weight,
+    const at::Tensor& k_weight,
+    double eps,
+    bool is_neox,
+    const at::Tensor& position_ids,
+    const at::Tensor& cos_sin_cache,
+    int64_t rotary_dim);
+
+// fused_qk_rmsnorm
+std::tuple<at::Tensor, at::Tensor> fused_qk_rmsnorm_cpu(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& q_weight, const at::Tensor& k_weight, double eps);
+at::Tensor fused_qk_rmsnorm_sumsq_cpu(const at::Tensor& q, const at::Tensor& k);
+std::tuple<at::Tensor, at::Tensor> fused_qk_rmsnorm_apply_from_stats_cpu(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& q_weight,
+    const at::Tensor& k_weight,
+    const at::Tensor& sum_sq,
+    int64_t tp_world_size,
     double eps);
 
 // fused_qk_gemma_rmsnorm
@@ -74,7 +186,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qk_gemma_rmsnorm_with_gate_
     double eps,
     int64_t head_dim,
     int64_t num_head);
-
 // speculative decoding
 void verify_tree_greedy_cpu(
     at::Tensor predicts,
@@ -157,10 +268,25 @@ void rotate_input_ids_cpu(
     const std::optional<at::Tensor>& select_index_opt);
 
 // topk
-std::tuple<at::Tensor, at::Tensor>
-topk_sigmoid_cpu(at::Tensor& hidden_states, at::Tensor& gating_output, int64_t topk, bool renormalize);
-std::tuple<at::Tensor, at::Tensor>
-topk_softmax_cpu(at::Tensor& hidden_states, at::Tensor& gating_output, int64_t topk, bool renormalize);
+std::tuple<at::Tensor, at::Tensor> topk_sigmoid_cpu(
+    at::Tensor& hidden_states,
+    at::Tensor& gating_output,
+    int64_t topk,
+    bool renormalize,
+    const std::optional<at::Tensor>& correction_bias);
+std::tuple<at::Tensor, at::Tensor> topk_softmax_cpu(
+    at::Tensor& hidden_states,
+    at::Tensor& gating_output,
+    int64_t topk,
+    bool renormalize,
+    const std::optional<at::Tensor>& correction_bias);
+std::tuple<at::Tensor, at::Tensor> fused_moe_router_cpu(
+    double moe_softcapping,
+    at::Tensor& hidden_states,
+    at::Tensor& gating_output,
+    int64_t topk,
+    bool renormalize,
+    const std::optional<at::Tensor>& correction_bias);
 
 std::tuple<at::Tensor, at::Tensor> grouped_topk_cpu(
     at::Tensor& hidden_states,
@@ -183,13 +309,23 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     int64_t topk_group,
     int64_t num_fused_shared_experts,
     std::optional<double> routed_scaling_factor,
-    std::optional<at::Tensor> num_token_non_padded);
+    std::optional<at::Tensor> num_token_non_padded,
+    double shared_expert_weight);
+
+std::tuple<at::Tensor, at::Tensor> topk_sqrtsoftplus_cpu(
+    const at::Tensor& hidden_states,
+    const at::Tensor& gating_output,
+    int64_t topk,
+    bool renormalize,
+    const std::optional<at::Tensor>& correction_bias);
 
 // attention
 void decode_attention_cpu(
     at::Tensor& query,
     at::Tensor& k_cache,
     at::Tensor& v_cache,
+    double k_cache_scale,
+    double v_cache_scale,
     at::Tensor& output,
     const std::optional<at::Tensor>& key,
     const std::optional<at::Tensor>& value,
@@ -212,6 +348,8 @@ void extend_attention_cpu(
     at::Tensor& o_extend,
     at::Tensor& k_buffer,
     at::Tensor& v_buffer,
+    double k_buf_scale,
+    double v_buf_scale,
     at::Tensor& req_to_token,
     at::Tensor& req_pool_indices,
     at::Tensor& seq_lens,
@@ -224,7 +362,8 @@ void extend_attention_cpu(
     int64_t sliding_window_size,
     std::optional<at::Tensor> encoder_lens,
     std::optional<at::Tensor> sinks,
-    std::optional<at::Tensor> tree_mask);
+    std::optional<at::Tensor> tree_mask,
+    bool is_causal = true);
 
 // flash attention
 at::Tensor flash_attn_varlen_func(
@@ -235,10 +374,11 @@ at::Tensor flash_attn_varlen_func(
     const at::Tensor& cu_seqlens_k,
     int64_t max_seqlen_q,
     int64_t max_seqlen_k,
-    bool causal);
+    bool causal,
+    const std::optional<double>& sm_scale);
 
 // linear attention
-std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
+at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& query,
     const at::Tensor& key,
     const at::Tensor& value,
@@ -252,14 +392,94 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
     const at::Tensor& initial_state_indices,
     double eps = 1e-6);
 
+at::Tensor selective_state_update_cpu(
+    at::Tensor& state,
+    const at::Tensor& x,
+    const at::Tensor& dt,
+    const at::Tensor& A,
+    const at::Tensor& B,
+    const at::Tensor& C,
+    const std::optional<at::Tensor>& D,
+    const std::optional<at::Tensor>& z,
+    const std::optional<at::Tensor>& dt_bias,
+    bool dt_softplus,
+    const std::optional<at::Tensor>& state_batch_indices,
+    int64_t pad_slot_id,
+    bool disable_state_update,
+    const std::optional<at::Tensor>& out);
+
+std::tuple<at::Tensor, at::Tensor> mamba_chunk_scan_combined_cpu(
+    const at::Tensor& x,
+    const at::Tensor& dt,
+    const at::Tensor& A,
+    const at::Tensor& B,
+    const at::Tensor& C,
+    int64_t chunk_size,
+    const std::optional<at::Tensor>& D,
+    const std::optional<at::Tensor>& z,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<at::Tensor>& initial_states,
+    bool dt_softplus,
+    double dt_min,
+    double dt_max,
+    const std::optional<at::ScalarType>& state_dtype,
+    const std::optional<at::Tensor>& out);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> mamba_chunk_scan_combined_varlen_cpu(
+    const at::Tensor& x,
+    const at::Tensor& dt,
+    const at::Tensor& A,
+    const at::Tensor& B,
+    const at::Tensor& C,
+    int64_t chunk_size,
+    const std::optional<at::Tensor>& D,
+    const std::optional<at::Tensor>& z,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<at::Tensor>& initial_states,
+    const at::Tensor& cu_seqlens,
+    const std::optional<at::Tensor>& state_seq_idx,
+    const std::optional<at::Tensor>& state_pos,
+    bool dt_softplus,
+    double dt_min,
+    double dt_max,
+    const std::optional<at::ScalarType>& state_dtype,
+    const std::optional<at::Tensor>& out);
+
+at::Tensor chunk_kda_cpu(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& g,
+    const at::Tensor& beta,
+    const std::optional<double>& scale,
+    at::Tensor& initial_state,
+    const at::Tensor& initial_state_indices,
+    const at::Tensor& cu_seqlens,
+    bool use_qk_l2norm_in_kernel,
+    const std::optional<at::Tensor>& A_log,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<double>& lower_bound,
+    bool beta_is_raw,
+    const std::optional<at::Tensor>& track_state,
+    const std::optional<at::Tensor>& track_chunk_idx,
+    double eps = 1e-6,
+    const std::optional<at::Tensor>& out = std::nullopt);
+
 // weight prepack
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
-// scale prepack for mxfp4
-at::Tensor convert_scale_packed(at::Tensor& scale);
+// unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>>
+convert_mxfp4_weight_packed(at::Tensor& weight, at::Tensor& scale, int64_t quant_method);
 
 // quant
 std::tuple<at::Tensor, at::Tensor> per_token_quant_int8_cpu(at::Tensor& A);
+std::tuple<at::Tensor, at::Tensor>
+sgl_per_token_group_quant_8bit_cpu(const at::Tensor& input, int64_t group_size, double eps);
+std::tuple<at::Tensor, at::Tensor> sgl_per_token_quant_fp8_cpu(const at::Tensor& input);
+std::tuple<at::Tensor, at::Tensor>
+sgl_per_tensor_quant_fp8_cpu(const at::Tensor& input, const std::optional<at::Tensor>& scale);
+std::tuple<at::Tensor, at::Tensor> mxfp8_group_quantize_cpu(const at::Tensor& input);
 
 // igemm
 at::Tensor int8_scaled_mm_cpu(
@@ -279,11 +499,27 @@ at::Tensor fp8_scaled_mm_cpu(
     std::vector<int64_t> block_size,
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
+    bool is_vnni,
+    const std::optional<at::Tensor>& input_scale);
+
+at::Tensor fp8_per_tensor_scaled_mm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype,
     bool is_vnni);
 
 // mxfp4 gemm
 at::Tensor mxfp4_scaled_mm_cpu(
     at::Tensor& mat1, at::Tensor& mat2, at::Tensor& scales2, const std::optional<at::Tensor>& bias, bool is_vnni);
+
+at::Tensor mxfp4_w4a8_scaled_mm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    at::Tensor& shifts2,
+    const std::optional<at::Tensor>& bias);
 
 // quant + igemm
 at::Tensor int8_scaled_mm_with_quant(
@@ -304,7 +540,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
     at::Tensor qweight,  // awq: (*, K, N / 8)  ||  gptq: (*, K / 8, N) , int32
     at::Tensor qzeros,   // awq: (*, K / group_size, N / 8) ||  gptq: (*, K / group_size, N / 8) , int32
     at::Tensor scales,   // awq: (*, K / group_size, N) ||  gptq: (*, K / group_size, N) , bfloat16
-    int64_t quant_method_4bit);
+    int64_t quant_method_4bit,
+    bool is_symmetric);
+
+std::tuple<at::Tensor, at::Tensor> per_token_quant_fp8_cpu(at::Tensor& input);
 #endif
 
 // gemm
@@ -340,7 +579,8 @@ at::Tensor fused_experts_cpu(
     const std::optional<at::Tensor>& w2_bias,
     const std::optional<double>& alpha,
     const std::optional<double>& limit,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<std::string>& activation);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
 at::Tensor shared_expert_cpu(
@@ -355,7 +595,8 @@ at::Tensor shared_expert_cpu(
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<double>& limit);
 
 // weight absorption
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
@@ -423,7 +664,12 @@ at::Tensor causal_conv1d_update_cpu(
     const std::optional<at::Tensor>& cache_seqlens,
     const std::optional<at::Tensor>& conv_state_indices,
     int64_t pad_slot_id,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<at::Tensor>& intermediate_conv_window,
+    const std::optional<at::Tensor>& intermediate_state_indices,
+    const std::optional<at::Tensor>& retrieve_next_token,
+    const std::optional<at::Tensor>& retrieve_next_sibling,
+    const std::optional<at::Tensor>& retrieve_parent_token);
 #endif
 
 // conv3d fast path for patch embedding
@@ -431,34 +677,64 @@ at::Tensor conv3d_embed_weight_pack(const at::Tensor& weight);
 
 at::Tensor conv3d_embed_cpu(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, bool is_vnni);
 
+// conv1d
+at::Tensor conv1d_weight_pack(const at::Tensor& weight);
+
+at::Tensor conv1d_cpu(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const std::optional<at::Tensor>& bias,
+    int64_t stride,
+    int64_t padding,
+    bool is_vnni);
+
 // shared memory init
 void initialize(int64_t size, int64_t rank);
 
-// shared mmeory all_reduce
-void shm_allreduce(at::Tensor& data, int64_t op);
+// group shared memory init
+int64_t shm_group_initialize(const std::string& group_name, int64_t group_size, int64_t group_rank);
+
+// shared memory all_reduce
+void shm_allreduce(at::Tensor& data, int64_t op, int64_t handle = -1);
 
 // shared memory all_gather
-at::Tensor shm_allgather(at::Tensor& data, int64_t dim);
+at::Tensor shm_allgather(at::Tensor& data, int64_t dim, int64_t handle = -1);
+
+// group shared memory all_to_all
+void shm_alltoall(at::Tensor& output_tensor, at::Tensor& data, int64_t handle);
 
 // shared memory all_gather_into_tensor
-void shm_allgather_into_tensor(at::Tensor& output_tensor, at::Tensor& data);
+void shm_allgather_into_tensor(at::Tensor& output_tensor, at::Tensor& data, int64_t handle = -1);
 
 // shared memory reduce_scatter_tensor
-void shm_reduce_scatter_tensor(at::Tensor& output_tensor, at::Tensor& data, int64_t op);
+void shm_reduce_scatter_tensor(at::Tensor& output_tensor, at::Tensor& data, int64_t op, int64_t handle = -1);
+
+// pack qkv
+at::Tensor pack_qkv_destination_major_cpu(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, int64_t world_size, at::Tensor& out);
 
 // rope
-std::tuple<at::Tensor, at::Tensor> rotary_embedding_cpu(
+void rotary_embedding_cpu(
     at::Tensor& positions,
     at::Tensor& query,
     at::Tensor& key,
     int64_t head_size,
     at::Tensor& cos_sin_cache,
     bool is_neox);
-std::tuple<at::Tensor, at::Tensor>
-apply_rotary_pos_emb_cpu(at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin);
+void apply_rotary_pos_emb_cpu(
+    at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin, int64_t unsqueeze_dim);
+void apply_rotary_emb_cpu(
+    at::Tensor& query,
+    std::optional<at::Tensor> key,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    const bool inverse);
+
+// multidimensional rope
+void apply_multidimensional_rope_cpu(at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin);
 
 // mrope
-std::tuple<at::Tensor, at::Tensor> multimodal_rotary_embedding_cpu(
+void multimodal_rotary_embedding_cpu(
     at::Tensor& positions,
     at::Tensor& query,
     at::Tensor& key,
@@ -471,6 +747,8 @@ std::tuple<at::Tensor, at::Tensor> multimodal_rotary_embedding_cpu(
 // CPU and memory binding
 std::string init_cpu_threads_env(const std::string& cpu_ids);
 
+// murmur_hash32
+at::Tensor murmur_hash32_cpu(const at::Tensor& seed, const at::Tensor& positions, const at::Tensor& col_indices);
 // fused_sigmoid_gating_delta_rule_update
 at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const at::Tensor& A_log,
@@ -484,8 +762,21 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const at::Tensor& initial_state_indices,
     const at::Tensor& cu_seqlens,
     bool use_qk_l2norm_in_kernel,
-    double softplus_beta = 1.0,
-    double softplus_threshold = 20.0);
+    double softplus_beta,
+    double softplus_threshold,
+    bool is_kda,
+    std::optional<double> lower_bound,
+    bool disable_state_update,
+    const std::optional<at::Tensor>& intermediate_states_buffer,
+    const std::optional<at::Tensor>& intermediate_state_indices,
+    std::optional<int64_t> cache_steps,
+    const std::optional<at::Tensor>& retrieve_parent_token,
+    bool cache_ring,
+    const std::optional<at::Tensor>& replayssm_rawv,
+    const std::optional<at::Tensor>& replayssm_rawk,
+    const std::optional<at::Tensor>& replayssm_g,
+    const std::optional<at::Tensor>& replayssm_beta,
+    const std::optional<at::Tensor>& ring_indices);
 // fused_gdn_gating
 std::tuple<at::Tensor, at::Tensor>
 fused_gdn_gating_cpu(const at::Tensor& A_log, const at::Tensor& a, const at::Tensor& b, const at::Tensor& dt_bias);
@@ -511,6 +802,42 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_qkvzba_split_re
 // fused_input_proj_cpu
 std::tuple<at::Tensor, at::Tensor>
 fused_input_proj_cpu(at::Tensor& hidden_states, at::Tensor& qkvz_weight, at::Tensor& ba_weight, bool is_vnni);
+
+std::tuple<at::Tensor, at::Tensor>
+gemma4_fused_routing_cpu(const at::Tensor& gating_output, const at::Tensor& per_expert_scale, int64_t topk);
+
+std::tuple<at::Tensor, at::Tensor> gemma_routing_post_topk_cpu(
+    const at::Tensor& topk_logits, const at::Tensor& topk_ids, const at::Tensor& per_expert_scale);
+
+void gemma_qkv_rmsnorm_cpu(
+    at::Tensor q,
+    const std::optional<at::Tensor>& k,
+    const std::optional<at::Tensor>& v,
+    const at::Tensor& q_weight,
+    const std::optional<at::Tensor>& k_weight,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    double eps);
+
+at::Tensor gemma_rmsnorm_residual_scalar_cpu(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const at::Tensor& residual,
+    const at::Tensor& scalar,
+    double eps);
+
+at::Tensor gemma_dual_rmsnorm_residual_scalar_cpu(
+    const at::Tensor& x1,
+    const at::Tensor& weight1,
+    const at::Tensor& x2,
+    const at::Tensor& weight2,
+    const at::Tensor& weight3,
+    const at::Tensor& residual,
+    const at::Tensor& scalar,
+    double eps1,
+    double eps2,
+    double eps3);
 
 // image preprocessor
 std::tuple<at::Tensor, at::Tensor> image_preprocess_cpu(
@@ -543,6 +870,11 @@ void store_cache_cpu(
 void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
 
+#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+std::tuple<at::Tensor, at::Tensor>
+fp8_linear_prepack_cpu(at::Tensor& weight, const at::Tensor& scales, std::vector<int64_t> block_size, bool weight_only);
+#endif
+
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
 // will be modified in-place to avoid incorrect fusing and execution order on graph mode.
@@ -550,12 +882,21 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("silu_and_mul_cpu", torch::kCPU, &silu_and_mul_cpu);
+  m.def("silu_and_mul_clamp_cpu(Tensor input, Tensor(a!) output, float swiglu_limit) -> ()");
+  m.impl("silu_and_mul_clamp_cpu", torch::kCPU, &silu_and_mul_clamp_cpu);
   m.def("gelu_tanh_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("gelu_tanh_and_mul_cpu", torch::kCPU, &gelu_tanh_and_mul_cpu);
   m.def("gelu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("gelu_and_mul_cpu", torch::kCPU, &gelu_and_mul_cpu);
-  m.def("fused_sigmoid_mul_cpu(Tensor(a!) input, Tensor gate, bool inplace) -> Tensor(a!)");
+  m.def("fused_sigmoid_mul_cpu(Tensor(a!) input, Tensor gate) -> ()");
   m.impl("fused_sigmoid_mul_cpu", torch::kCPU, &fused_sigmoid_mul_cpu);
+
+#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+  m.def(
+      "fp8_linear_prepack_cpu(Tensor weight, Tensor scales, int[] block_size, bool weight_only=False) -> (Tensor, "
+      "Tensor)");
+  m.impl("fp8_linear_prepack_cpu", torch::kCPU, &fp8_linear_prepack_cpu);
+#endif
 
   // norm
   m.def("rmsnorm_cpu(Tensor input, Tensor weight, float eps) -> Tensor");
@@ -568,18 +909,69 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("gemma4_rmsnorm_cpu", torch::kCPU, &gemma4_rmsnorm_cpu);
   m.def("layernorm_cpu(Tensor input, Tensor weight, Tensor? bias, float eps) -> Tensor");
   m.impl("layernorm_cpu", torch::kCPU, &layernorm_cpu);
+
+  // mhc
+  m.def(
+      "mhc_pre_cpu(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, "
+      "float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, "
+      "int sinkhorn_repeat, Tensor? norm_weight=None, float? norm_eps=None, "
+      "bool eps_outside_sqrt=False, int n_splits_pre=32) -> (Tensor, Tensor, Tensor)");
+  m.impl("mhc_pre_cpu", torch::kCPU, &mhc_pre_cpu);
+  m.def("mhc_post_cpu(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix) -> Tensor");
+  m.impl("mhc_post_cpu", torch::kCPU, &mhc_post_cpu);
+  m.def(
+      "mhc_fused_post_pre_cpu(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix, "
+      "Tensor fn, Tensor hc_scale, Tensor hc_base, "
+      "float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, "
+      "int sinkhorn_repeat, Tensor? norm_weight=None, float? norm_eps=None, "
+      "bool eps_outside_sqrt=False) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.impl("mhc_fused_post_pre_cpu", torch::kCPU, &mhc_fused_post_pre_cpu);
+  m.def(
+      "hc_split_sinkhorn_cpu(Tensor mixes, Tensor hc_scale, Tensor hc_base, "
+      "int sinkhorn_iters, float eps) -> (Tensor, Tensor, Tensor)");
+  m.impl("hc_split_sinkhorn_cpu", torch::kCPU, &hc_split_sinkhorn_cpu);
+  m.def(
+      "hc_mix_stats_sinkhorn_cpu(Tensor x_flat, Tensor fn, Tensor hc_scale, Tensor hc_base, "
+      "int sinkhorn_iters, float rms_eps, float hc_eps) -> (Tensor, Tensor, Tensor)");
+  m.impl("hc_mix_stats_sinkhorn_cpu", torch::kCPU, &hc_mix_stats_sinkhorn_cpu);
+  m.def("hc_combine_cpu(Tensor x_flat, Tensor pre) -> Tensor");
+  m.impl("hc_combine_cpu", torch::kCPU, &hc_combine_cpu);
   m.def("l2norm_cpu(Tensor input, float eps) -> Tensor");
   m.impl("l2norm_cpu", torch::kCPU, &l2norm_cpu);
-  m.def("fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps) -> Tensor");
+  m.def(
+      "fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps, str activation=\"silu\") -> "
+      "Tensor");
   m.impl("fused_rmsnorm_gated_cpu", torch::kCPU, &fused_rmsnorm_gated_cpu);
+  m.def("mamba_gated_rmsnorm_cpu(Tensor input, Tensor gate, Tensor weight, int group_size, float eps) -> Tensor");
+  m.impl("mamba_gated_rmsnorm_cpu", torch::kCPU, &mamba_gated_rmsnorm_cpu);
   m.def("fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm_cpu", torch::kCPU, &fused_add_rmsnorm_cpu);
   m.def("gemma_fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
   m.impl("gemma_fused_add_rmsnorm_cpu", torch::kCPU, &gemma_fused_add_rmsnorm_cpu);
   m.def(
+      "fused_dual_residual_rmsnorm_cpu(Tensor x, Tensor residual, Tensor w1, Tensor w2, float eps) -> "
+      "(Tensor, Tensor)");
+  m.impl("fused_dual_residual_rmsnorm_cpu", torch::kCPU, &fused_dual_residual_rmsnorm_cpu);
+  m.def(
       "fused_add_layernorm_cpu(Tensor input, Tensor residual, Tensor weight, Tensor? bias, float eps) -> "
       "Tensor");
   m.impl("fused_add_layernorm_cpu", torch::kCPU, &fused_add_layernorm_cpu);
+  m.def("fused_qk_norm_cpu(Tensor(a!) q, Tensor(b!) k, Tensor q_weight, Tensor k_weight, float eps) -> ()");
+  m.impl("fused_qk_norm_cpu", torch::kCPU, &fused_qk_norm_cpu);
+  m.def(
+      "fused_qk_norm_rope_cpu(Tensor(a!) q, Tensor(b!) k, Tensor q_weight, Tensor k_weight, float eps, "
+      "bool is_neox, Tensor position_ids, Tensor cos_sin_cache, int rotary_dim) -> ()");
+  m.impl("fused_qk_norm_rope_cpu", torch::kCPU, &fused_qk_norm_rope_cpu);
+  m.def(
+      "fused_qk_rmsnorm_cpu(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, float eps) -> "
+      "(Tensor, Tensor)");
+  m.impl("fused_qk_rmsnorm_cpu", torch::kCPU, &fused_qk_rmsnorm_cpu);
+  m.def("fused_qk_rmsnorm_sumsq_cpu(Tensor q, Tensor k) -> Tensor");
+  m.impl("fused_qk_rmsnorm_sumsq_cpu", torch::kCPU, &fused_qk_rmsnorm_sumsq_cpu);
+  m.def(
+      "fused_qk_rmsnorm_apply_from_stats_cpu(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, Tensor sum_sq, int "
+      "tp_world_size, float eps) -> (Tensor, Tensor)");
+  m.impl("fused_qk_rmsnorm_apply_from_stats_cpu", torch::kCPU, &fused_qk_rmsnorm_apply_from_stats_cpu);
   m.def(
       "fused_qk_gemma_rmsnorm_cpu(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, float eps, int head_dim) -> "
       "(Tensor, Tensor)");
@@ -589,6 +981,34 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "head_dim, int num_head) -> "
       "(Tensor, Tensor, Tensor)");
   m.impl("fused_qk_gemma_rmsnorm_with_gate_cpu", torch::kCPU, &fused_qk_gemma_rmsnorm_with_gate_cpu);
+  m.def("fused_scale_shift_cpu(Tensor input, Tensor scale, Tensor shift, float scale_constant) -> Tensor");
+  m.impl("fused_scale_shift_cpu", torch::kCPU, &fused_scale_shift_cpu);
+  m.def(
+      "fused_norm_scale_shift_cpu("
+      "Tensor input, "
+      "Tensor? weight, "
+      "Tensor? bias, "
+      "Tensor scale, "
+      "Tensor shift, "
+      "str norm_type, "
+      "float eps"
+      ") -> Tensor");
+
+  m.impl("fused_norm_scale_shift_cpu", torch::kCPU, &fused_norm_scale_shift_cpu);
+  m.def(
+      "fused_scale_residual_norm_scale_shift_cpu("
+      "Tensor residual, "
+      "Tensor input, "
+      "Tensor? gate, "
+      "Tensor? weight, "
+      "Tensor? bias, "
+      "Tensor scale, "
+      "Tensor shift, "
+      "str norm_type, "
+      "float eps"
+      ") -> (Tensor, Tensor)");
+
+  m.impl("fused_scale_residual_norm_scale_shift_cpu", torch::kCPU, &fused_scale_residual_norm_scale_shift_cpu);
 
   // speculative decoding
   m.def(
@@ -649,10 +1069,19 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("reconstruct_indices_from_tree_mask_cpu", torch::kCPU, &reconstruct_indices_from_tree_mask_cpu);
 
   // topk
-  m.def("topk_sigmoid_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize) -> (Tensor, Tensor)");
+  m.def(
+      "topk_sigmoid_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize, "
+      "Tensor? correction_bias=None) -> (Tensor, Tensor)");
   m.impl("topk_sigmoid_cpu", torch::kCPU, &topk_sigmoid_cpu);
-  m.def("topk_softmax_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize) -> (Tensor, Tensor)");
+  m.def(
+      "topk_softmax_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize, "
+      "Tensor? correction_bias=None) -> (Tensor, Tensor)");
   m.impl("topk_softmax_cpu", torch::kCPU, &topk_softmax_cpu);
+  m.def(
+      "fused_moe_router_cpu(float moe_softcapping, Tensor hidden_states, Tensor gating_output, int topk, bool "
+      "renormalize, "
+      "Tensor? correction_bias=None) -> (Tensor, Tensor)");
+  m.impl("fused_moe_router_cpu", torch::kCPU, &fused_moe_router_cpu);
   m.def(
       "grouped_topk_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize, int num_expert_group, "
       "int topk_group, int num_fused_shared_experts, float? routed_scaling_factor, Tensor? num_token_non_padded) -> "
@@ -663,13 +1092,18 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "biased_grouped_topk_cpu(Tensor hidden_states, Tensor gating_output, Tensor correction_bias, int topk, bool "
       "renormalize, int num_expert_group, int topk_group, int num_fused_shared_experts, float? routed_scaling_factor, "
-      "Tensor? num_token_non_padded) -> (Tensor, Tensor)");
+      "Tensor? num_token_non_padded, float shared_expert_weight=1.0) -> (Tensor, Tensor)");
   m.impl("biased_grouped_topk_cpu", torch::kCPU, &biased_grouped_topk_cpu);
+
+  m.def(
+      "topk_sqrtsoftplus_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize, "
+      "Tensor? correction_bias=None) -> (Tensor, Tensor)");
+  m.impl("topk_sqrtsoftplus_cpu", torch::kCPU, &topk_sqrtsoftplus_cpu);
 
   // decode
   m.def(
-      "decode_attention_cpu(Tensor query, Tensor k_cache, Tensor v_cahce, Tensor(a!) output, Tensor? key, Tensor? "
-      "value, "
+      "decode_attention_cpu(Tensor query, Tensor k_cache, Tensor v_cahce, float k_cache_scale, float "
+      "v_cache_scale, Tensor(a!) output, Tensor? key, Tensor? value, "
       "Tensor loc, Tensor attn_logits, Tensor req_to_token, Tensor req_pool_indices, Tensor seq_lens, float sm_scale, "
       "float logit_cap, bool is_cross_attn, int sliding_window_size, Tensor? encoder_lens, Tensor? sinks) -> ()");
   m.impl("decode_attention_cpu", torch::kCPU, &decode_attention_cpu);
@@ -677,36 +1111,78 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // extend
   m.def(
       "extend_attention_cpu(Tensor q_extend, Tensor? k_extend, Tensor? v_extend, Tensor(a!) o_extend, Tensor k_buffer, "
-      "Tensor v_buffer, Tensor req_to_token, Tensor req_pool_indices, Tensor seq_lens, Tensor extend_seq_lens, Tensor "
+      "Tensor v_buffer, float k_buf_scale, float v_buf_scale, Tensor req_to_token, Tensor req_pool_indices, Tensor "
+      "seq_lens, Tensor extend_seq_lens, Tensor "
       "extend_start_loc, int max_len_extend, float sm_scale, float logit_cap, bool is_cross_attn, int "
       "sliding_window_size, Tensor? "
-      "encoder_lens, Tensor? sinks, Tensor? tree_mask=None) -> ()");
+      "encoder_lens, Tensor? sinks, Tensor? tree_mask=None, bool is_causal=True) -> ()");
   m.impl("extend_attention_cpu", torch::kCPU, &extend_attention_cpu);
 
   // flash attn
   m.def(
       "flash_attn_varlen_func(Tensor q, Tensor k, Tensor v, Tensor cu_seqlens_q, Tensor cu_seqlens_k, "
-      "int max_seqlen_q, int max_seqlen_k, bool causal) -> Tensor");
+      "int max_seqlen_q, int max_seqlen_k, bool causal, float? sm_scale=None) -> Tensor");
   m.impl("flash_attn_varlen_func", torch::kCPU, &flash_attn_varlen_func);
 
   // linear attn
   m.def(
       "chunk_gated_delta_rule_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
-      "Tensor initial_state, bool output_final_state, Tensor cu_seqlens, bool head_first, "
-      "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6) -> (Tensor, Tensor)");
+      "Tensor(a!) initial_state, bool output_final_state, Tensor cu_seqlens, bool head_first, "
+      "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6) -> Tensor");
   m.impl("chunk_gated_delta_rule_cpu", torch::kCPU, &chunk_gated_delta_rule_cpu);
+
+  m.def(
+      "selective_state_update_cpu(Tensor(a!) state, Tensor x, Tensor dt, Tensor A, Tensor B, Tensor C, "
+      "Tensor? D, Tensor? z, Tensor? dt_bias, bool dt_softplus, Tensor? state_batch_indices, "
+      "int pad_slot_id, bool disable_state_update, Tensor? out) -> Tensor");
+  m.impl("selective_state_update_cpu", torch::kCPU, &selective_state_update_cpu);
+
+  m.def(
+      "mamba_chunk_scan_combined_cpu(Tensor x, Tensor dt, Tensor A, Tensor B, Tensor C, int chunk_size, "
+      "Tensor? D, Tensor? z, Tensor? dt_bias, Tensor? initial_states, bool dt_softplus, float dt_min, "
+      "float dt_max, ScalarType? state_dtype, Tensor? out) -> (Tensor, Tensor)");
+  m.impl("mamba_chunk_scan_combined_cpu", torch::kCPU, &mamba_chunk_scan_combined_cpu);
+
+  m.def(
+      "mamba_chunk_scan_combined_varlen_cpu(Tensor x, Tensor dt, Tensor A, Tensor B, Tensor C, int chunk_size, "
+      "Tensor? D, Tensor? z, Tensor? dt_bias, Tensor? initial_states, Tensor cu_seqlens, Tensor? state_seq_idx, "
+      "Tensor? state_pos, bool dt_softplus, float dt_min, float dt_max, ScalarType? state_dtype, Tensor? out) "
+      "-> (Tensor, Tensor, Tensor)");
+  m.impl("mamba_chunk_scan_combined_varlen_cpu", torch::kCPU, &mamba_chunk_scan_combined_varlen_cpu);
+
+  m.def(
+      "chunk_kda_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
+      "float? scale, Tensor(a!) initial_state, Tensor initial_state_indices, "
+      "Tensor cu_seqlens, bool use_qk_l2norm_in_kernel=False, "
+      "Tensor? A_log=None, Tensor? dt_bias=None, float? lower_bound=None, "
+      "bool beta_is_raw=False, Tensor(b!)? track_state=None, "
+      "Tensor? track_chunk_idx=None, float eps=1e-6, Tensor(c!)? out=None) -> Tensor");
+  m.impl("chunk_kda_cpu", torch::kCPU, &chunk_kda_cpu);
 
   // weight prepack
   m.def("convert_weight_packed(Tensor weight) -> Tensor");
   m.impl("convert_weight_packed", torch::kCPU, &convert_weight_packed);
 
-  // scale prepack for mxfp4
-  m.def("convert_scale_packed(Tensor scale) -> Tensor");
-  m.impl("convert_scale_packed", torch::kCPU, &convert_scale_packed);
+  // unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
+  m.def("convert_mxfp4_weight_packed(Tensor weight, Tensor scale, int quant_method) -> (Tensor, Tensor, Tensor?)");
+  m.impl("convert_mxfp4_weight_packed", torch::kCPU, &convert_mxfp4_weight_packed);
 
   // quant
   m.def("per_token_quant_int8_cpu(Tensor A) -> (Tensor, Tensor)");
   m.impl("per_token_quant_int8_cpu", torch::kCPU, &per_token_quant_int8_cpu);
+  m.def("sgl_per_token_group_quant_8bit_cpu(Tensor input, int group_size, float eps) -> (Tensor, Tensor)");
+  m.impl("sgl_per_token_group_quant_8bit_cpu", torch::kCPU, &sgl_per_token_group_quant_8bit_cpu);
+  m.def("sgl_per_token_quant_fp8_cpu(Tensor input) -> (Tensor, Tensor)");
+  m.impl("sgl_per_token_quant_fp8_cpu", torch::kCPU, &sgl_per_token_quant_fp8_cpu);
+  m.def("sgl_per_tensor_quant_fp8_cpu(Tensor input, Tensor? scale) -> (Tensor, Tensor)");
+  m.impl("sgl_per_tensor_quant_fp8_cpu", torch::kCPU, &sgl_per_tensor_quant_fp8_cpu);
+  m.def("mxfp8_group_quantize_cpu(Tensor input) -> (Tensor, Tensor)");
+  m.impl("mxfp8_group_quantize_cpu", torch::kCPU, &mxfp8_group_quantize_cpu);
+
+#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+  m.def("per_token_quant_fp8_cpu(Tensor input) -> (Tensor, Tensor)");
+  m.impl("per_token_quant_fp8_cpu", torch::kCPU, &per_token_quant_fp8_cpu);
+#endif
 
   // igemm
   m.def(
@@ -717,12 +1193,18 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // fp8 gemm
   m.def(
       "fp8_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, int[] block_size, Tensor? bias, ScalarType "
-      "out_dtype, bool is_vnni) -> Tensor");
+      "out_dtype, bool is_vnni, Tensor? input_scale=None) -> Tensor");
   m.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_cpu);
+  m.def(
+      "fp8_per_tensor_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, ScalarType "
+      "out_dtype, bool is_vnni) -> Tensor");
+  m.impl("fp8_per_tensor_scaled_mm_cpu", torch::kCPU, &fp8_per_tensor_scaled_mm_cpu);
 
   // mxfp4 gemm
   m.def("mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, bool is_vnni) -> Tensor");
   m.impl("mxfp4_scaled_mm_cpu", torch::kCPU, &mxfp4_scaled_mm_cpu);
+  m.def("mxfp4_w4a8_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor shifts2, Tensor? bias) -> Tensor");
+  m.impl("mxfp4_w4a8_scaled_mm_cpu", torch::kCPU, &mxfp4_w4a8_scaled_mm_cpu);
 
   // quant + igemm
   m.def(
@@ -737,7 +1219,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 
   // weight prepack for int4 weights
   m.def(
-      "convert_weight_packed_scale_zp(Tensor weight, Tensor qzeros, Tensor scales, int quant_method_4bit) -> (Tensor, "
+      "convert_weight_packed_scale_zp(Tensor weight, Tensor qzeros, Tensor scales, int quant_method_4bit, "
+      "bool is_symmetric=False) -> (Tensor, "
       "Tensor, Tensor)");
   m.impl("convert_weight_packed_scale_zp", torch::kCPU, &convert_weight_packed_scale_zp);
 #endif
@@ -759,8 +1242,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "fused_experts_cpu(Tensor hidden_states, Tensor w1, Tensor w2, Tensor topk_weights, Tensor topk_ids, bool "
       "inplace, int moe_comp_method, Tensor? w1_scale, Tensor? w2_scale, "
-      "Tensor? w1_zero, Tensor? w2_zero, int[]? block_size, Tensor? w1_bias, Tensor? w2_bias, float? alpha, float? "
-      "limit, bool is_vnni) -> Tensor");
+      "Tensor? w1_zero, Tensor? w2_zero, int[]? block_size, Tensor? w1_bias, Tensor? w2_bias, "
+      "float? alpha, float? "
+      "limit, bool is_vnni, str? activation=None) -> Tensor");
   m.impl("fused_experts_cpu", torch::kCPU, &fused_experts_cpu);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
@@ -785,7 +1269,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "shared_expert_cpu(Tensor hidden_states, Tensor w1, Tensor w2, Tensor? fused_experts_out, float? "
       "routed_scaling_factor, bool inplace, bool use_int8_w8a8, bool use_fp8_w8a16, Tensor? w1_scale, Tensor? "
-      "w2_scale, int[]? block_size, bool is_vnni) -> Tensor");
+      "w2_scale, int[]? block_size, bool is_vnni, float? limit=None) -> Tensor");
   m.impl("shared_expert_cpu", torch::kCPU, &shared_expert_cpu);
 
   // causal conv1d
@@ -793,14 +1277,17 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("causal_conv1d_weight_pack", torch::kCPU, &causal_conv1d_weight_pack);
 
   m.def(
-      "causal_conv1d_fwd_cpu(Tensor x, Tensor weight, Tensor? bias, Tensor? conv_states, Tensor? query_start_loc,"
+      "causal_conv1d_fwd_cpu(Tensor x, Tensor weight, Tensor? bias, Tensor(a!)? conv_states, Tensor? query_start_loc,"
       "Tensor? cache_indices, Tensor? has_initial_state, bool silu_activation, int pad_slot_id, bool is_vnni) -> "
       "Tensor");
   m.impl("causal_conv1d_fwd_cpu", torch::kCPU, &causal_conv1d_fwd_cpu);
 
   m.def(
       "causal_conv1d_update_cpu(Tensor x, Tensor(a!) conv_states, Tensor weight, Tensor? bias, bool silu_activation,"
-      "Tensor? cache_seqlens, Tensor? conv_state_indices, int pad_slot_id, bool is_vnni) -> Tensor");
+      "Tensor? cache_seqlens, Tensor? conv_state_indices, int pad_slot_id, bool is_vnni,"
+      "Tensor(b!)? intermediate_conv_window=None, Tensor? intermediate_state_indices=None,"
+      "Tensor? retrieve_next_token=None, Tensor? retrieve_next_sibling=None,"
+      "Tensor? retrieve_parent_token=None) -> Tensor");
   m.impl("causal_conv1d_update_cpu", torch::kCPU, &causal_conv1d_update_cpu);
 #endif
 
@@ -810,39 +1297,81 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("conv3d_embed_cpu(Tensor input, Tensor weight, Tensor bias, bool is_vnni) -> Tensor");
   m.impl("conv3d_embed_cpu", torch::kCPU, &conv3d_embed_cpu);
 
+  // conv1d
+  m.def("conv1d_weight_pack(Tensor weight) -> Tensor");
+  m.impl("conv1d_weight_pack", torch::kCPU, &conv1d_weight_pack);
+  m.def("conv1d_cpu(Tensor input, Tensor weight, Tensor? bias, int stride, int padding, bool is_vnni) -> Tensor");
+  m.impl("conv1d_cpu", torch::kCPU, &conv1d_cpu);
+
   // all reduce
+  // shared memory
   m.def("initialize(int size, int rank) -> ()");
-  m.def("shm_allreduce(Tensor(a!) data, int reduce_op) -> ()");
+
+  // all_reduce
+  m.def("shm_allreduce(Tensor(a!) data, int reduce_op, int handle=-1) -> ()");
   m.impl("shm_allreduce", torch::kCPU, &shm_allreduce);
-  m.def("shm_allgather(Tensor data, int dim) -> Tensor");
+
+  // all_gather
+  m.def("shm_allgather(Tensor data, int dim, int handle=-1) -> Tensor");
   m.impl("shm_allgather", torch::kCPU, &shm_allgather);
-  m.def("shm_allgather_into_tensor(Tensor(a!) output_tensor, Tensor data) -> ()");
+
+  // all_gather_into_tensor
+  m.def("shm_allgather_into_tensor(Tensor(a!) output_tensor, Tensor data, int handle=-1) -> ()");
   m.impl("shm_allgather_into_tensor", torch::kCPU, &shm_allgather_into_tensor);
-  m.def("shm_reduce_scatter_tensor(Tensor(a!) output_tensor, Tensor data, int reduce_op) -> ()");
+
+  // reduce_scatter_tensor
+  m.def("shm_reduce_scatter_tensor(Tensor(a!) output_tensor, Tensor data, int reduce_op, int handle=-1) -> ()");
   m.impl("shm_reduce_scatter_tensor", torch::kCPU, &shm_reduce_scatter_tensor);
+
+  // pack qkv
+  m.def("pack_qkv_destination_major_cpu(Tensor q, Tensor k, Tensor v, int world_size, Tensor(a!) out) -> Tensor(a!)");
+  m.impl("pack_qkv_destination_major_cpu", torch::kCPU, &pack_qkv_destination_major_cpu);
+  // explicit group context initialization
+  m.def("shm_group_initialize(str group_name, int group_size, int group_rank) -> int");
+
+  // all_to_all
+  m.def("shm_alltoall(Tensor(a!) output_tensor, Tensor data, int handle) -> ()");
+  m.impl("shm_alltoall", torch::kCPU, &shm_alltoall);
 
   // rope
   m.def(
-      "rotary_embedding_cpu(Tensor positions, Tensor query, Tensor key, int head_size, Tensor cos_sin_cache, "
-      "bool is_neox) -> (Tensor, Tensor)");
+      "rotary_embedding_cpu(Tensor positions, Tensor(a!) query, Tensor(b!) key, int head_size, Tensor cos_sin_cache, "
+      "bool is_neox) -> ()");
   m.impl("rotary_embedding_cpu", torch::kCPU, &rotary_embedding_cpu);
-  m.def("apply_rotary_pos_emb_cpu(Tensor query, Tensor key, Tensor cos, Tensor sin) -> (Tensor, Tensor)");
+  m.def(
+      "apply_rotary_pos_emb_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin, int unsqueeze_dim=1) -> ()");
   m.impl("apply_rotary_pos_emb_cpu", torch::kCPU, &apply_rotary_pos_emb_cpu);
+  m.def(
+      "apply_rotary_emb_cpu(Tensor(a!) query, Tensor(b!)? key, Tensor freqs_cis, Tensor positions, bool inverse=False) "
+      "-> ()");
+  m.impl("apply_rotary_emb_cpu", torch::kCPU, &apply_rotary_emb_cpu);
+
+  // multidimensional rope
+  m.def("apply_multidimensional_rope_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin) -> ()");
+  m.impl("apply_multidimensional_rope_cpu", torch::kCPU, &apply_multidimensional_rope_cpu);
 
   // multimodal rope
   m.def(
-      "multimodal_rotary_embedding_cpu(Tensor positions, Tensor query, Tensor key, int head_size, Tensor "
-      "cos_sin_cache, int[]? mrope_section, bool mrope_interleaved, bool is_neox) -> (Tensor, Tensor)");
+      "multimodal_rotary_embedding_cpu(Tensor positions, Tensor(a!) query, Tensor(b!) key, int head_size, Tensor "
+      "cos_sin_cache, int[]? mrope_section, bool mrope_interleaved, bool is_neox) -> ()");
   m.impl("multimodal_rotary_embedding_cpu", torch::kCPU, &multimodal_rotary_embedding_cpu);
 
   // CPU and memory binding
   m.def("init_cpu_threads_env(str cpu_ids) -> str");
 
+  // murmur_hash32
+  m.def("murmur_hash32_cpu(Tensor seed, Tensor positions, Tensor col_indices) -> Tensor");
+  m.impl("murmur_hash32_cpu", torch::kCPU, &murmur_hash32_cpu);
+
   // fused_sigmoid_gating_delta_rule_update
   m.def(
       "fused_sigmoid_gating_delta_rule_update_cpu(Tensor A_log, Tensor dt_bias, Tensor q, Tensor k, Tensor v, Tensor "
       "a, Tensor b, Tensor(a!) initial_state_source, Tensor initial_state_indices, Tensor cu_seqlens, bool "
-      "use_qk_l2norm_in_kernel, float softplus_beta=1.0, float softplus_threshold=20.0) -> Tensor");
+      "use_qk_l2norm_in_kernel, float softplus_beta=1.0, float softplus_threshold=20.0, bool is_kda=False, "
+      "float? lower_bound=None, bool disable_state_update=False, Tensor(b!)? intermediate_states_buffer=None, "
+      "Tensor? intermediate_state_indices=None, int? cache_steps=None, Tensor? retrieve_parent_token=None, "
+      "bool cache_ring=False, Tensor? replayssm_rawv=None, Tensor? replayssm_rawk=None, "
+      "Tensor? replayssm_g=None, Tensor? replayssm_beta=None, Tensor? ring_indices=None) -> Tensor");
   m.impl("fused_sigmoid_gating_delta_rule_update_cpu", torch::kCPU, &fused_sigmoid_gating_delta_rule_update_cpu);
   // fused_gdn_gating
   m.def("fused_gdn_gating_cpu(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias) -> (Tensor, Tensor)");
@@ -863,6 +1392,28 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "fused_input_proj_cpu(Tensor hidden_states, Tensor qkvz_weight, Tensor ba_weight, bool is_vnni) -> (Tensor, "
       "Tensor)");
   m.impl("fused_input_proj_cpu", torch::kCPU, &fused_input_proj_cpu);
+
+  m.def("gemma4_fused_routing_cpu(Tensor gating_output, Tensor per_expert_scale, int topk) -> (Tensor, Tensor)");
+  m.impl("gemma4_fused_routing_cpu", torch::kCPU, &gemma4_fused_routing_cpu);
+
+  m.def(
+      "gemma_routing_post_topk_cpu(Tensor topk_logits, Tensor topk_ids, Tensor per_expert_scale) -> (Tensor, Tensor)");
+  m.impl("gemma_routing_post_topk_cpu", torch::kCPU, &gemma_routing_post_topk_cpu);
+
+  m.def(
+      "gemma_qkv_rmsnorm_cpu(Tensor(a!) q, Tensor(b!)? k, Tensor(c!)? v, Tensor q_weight, Tensor? k_weight, "
+      "int num_q_heads, int num_kv_heads, int head_dim, float eps) -> ()");
+  m.impl("gemma_qkv_rmsnorm_cpu", torch::kCPU, &gemma_qkv_rmsnorm_cpu);
+
+  m.def(
+      "gemma_rmsnorm_residual_scalar_cpu(Tensor input, Tensor weight, Tensor residual, Tensor scalar, float eps) -> "
+      "Tensor");
+  m.impl("gemma_rmsnorm_residual_scalar_cpu", torch::kCPU, &gemma_rmsnorm_residual_scalar_cpu);
+
+  m.def(
+      "gemma_dual_rmsnorm_residual_scalar_cpu(Tensor x1, Tensor weight1, Tensor x2, Tensor weight2, "
+      "Tensor weight3, Tensor residual, Tensor scalar, float eps1, float eps2, float eps3) -> Tensor");
+  m.impl("gemma_dual_rmsnorm_residual_scalar_cpu", torch::kCPU, &gemma_dual_rmsnorm_residual_scalar_cpu);
 
   // image preprocessor
   m.def(
@@ -887,6 +1438,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 TORCH_LIBRARY_IMPL(sgl_kernel, CatchAll, m) {
   m.impl("init_cpu_threads_env", init_cpu_threads_env);
   m.impl("initialize", &initialize);
+  m.impl("shm_group_initialize", &shm_group_initialize);
 }
 
 REGISTER_EXTENSION(common_ops)

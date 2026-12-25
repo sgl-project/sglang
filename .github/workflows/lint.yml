@@ -8,6 +8,8 @@ on:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    env:
+      MINT_VERSION: 4.2.559
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,11 +35,19 @@ jobs:
         uses: actions/setup-python@v4
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .pre-commit-config.yaml
 
       - name: Install pre-commit hook
         run: |
-          python -m pip install pre-commit
+          python -m pip install pre-commit pyyaml
           pre-commit install
+
+      - name: Cache pre-commit environments
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-3|${{ env.pythonLocation }}|${{ hashFiles('.pre-commit-config.yaml') }}
 
       # The clippy-rust-workspace pre-commit hook compiles the rust/ workspace
       # (debug profile); cache cargo registry + target across runs.
@@ -47,6 +57,18 @@ jobs:
           workspaces: rust
           shared-key: "rust-workspace-lint"
 
+      # The export-cookbook-commands pre-commit hook runs node.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Test rootless CI and runner execution profiles
+        run: |
+          python -m unittest discover -s scripts/ci/cuda -p 'test_*.py' -v
+          python scripts/ci/test_nvidia_gb300_profile.py
+          python scripts/ci/test_partition_execution_profiles.py
+
       - name: Run pre-commit checks
         run: SKIP=no-commit-to-branch pre-commit run --all-files --show-diff-on-failure
 
@@ -55,27 +77,40 @@ jobs:
         with:
           args: --config .github/linters/lychee.toml README.md
 
+      - name: Check cookbook authoring contracts
+        run: |
+          node docs/scripts/check_cookbook_configs.mjs
+          node --test docs/scripts/tests/*.test.mjs
+
+      - name: Test PR title check
+        run: node --test .github/scripts/pr-title.test.cjs
+
+      - name: Test PR health action
+        run: node --test .github/actions/check-pr-test-health/action.test.cjs
+
+      - name: Test PR early-failure cancellation
+        run: node --test .github/scripts/cancel-pr-test.test.cjs
+
+      - name: Test stage waits
+        run: node --test .github/actions/wait-for-jobs/action.test.cjs
+
       # docs/ (Mintlify) internal-link check. Runs only in CI — contributors
       # are NOT required to install `mint` for local pre-commit. External links
       # are covered separately by the nightly lychee job (no --check-external here).
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - name: Cache mint
+        uses: actions/cache@v4
         with:
-          node-version: "20"
+          path: ~/.mint-cli
+          key: mint-${{ runner.os }}-${{ env.MINT_VERSION }}
 
       # Hard gate: docs internal links/anchors/redirects must resolve.
       # mint is pinned for reproducibility (its heading-slug rules are
       # version-sensitive); bump deliberately after re-verifying locally.
       - name: Check docs links (Mintlify broken-links)
         run: |
-          npm install -g mint@4.2.559
+          if [ ! -x "$HOME/.mint-cli/node_modules/.bin/mint" ]; then
+            npm install --prefix "$HOME/.mint-cli" "mint@${MINT_VERSION}"
+          fi
+          export PATH="$HOME/.mint-cli/node_modules/.bin:$PATH"
           cd docs
           mint broken-links --check-anchors --check-redirects
-
-      - name: Run sgl-kernel clang-format checks
-        uses: DoozyX/clang-format-lint-action@v0.20
-        with:
-          source: python/sglang/kernels/aot
-          extensions: h,c,cpp,hpp,cu,cuh,cc
-          clangFormatVersion: 20
-          style: file

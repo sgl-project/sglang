@@ -16,7 +16,7 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
 
 DOUBLED = "get_weather.get_weather"
 
@@ -400,8 +400,7 @@ class TestMuseGlimmerDetector(CustomTestCase):
         it never will. Goes red if the tool parser loses its stream-end flush
         (``parse_stream_end`` / detector ``finish``)."""
         raw = (
-            " to=self<|message|>r<|eom|>"
-            "<|start|>assistant to=user<|message|>answer<|st"
+            " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>answer<|st"
         )
         for chunk_size in (1, 7, 100):
             _, content, calls = self.pipeline_stream(raw, chunk_size)

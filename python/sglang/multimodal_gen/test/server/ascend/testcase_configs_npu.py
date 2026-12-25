@@ -1,11 +1,15 @@
 import os
+import shlex
+from dataclasses import replace
 
 from sglang.multimodal_gen.test.server.testcase_configs import (
     T2V_PROMPT,
     DiffusionSamplingParams,
     DiffusionServerArgs,
     DiffusionTestCase,
+    MULTI_IMAGE_TI2I_sampling_params,
     T2I_sampling_params,
+    TI2I_sampling_params,
     TI2V_sampling_params,
 )
 
@@ -16,9 +20,7 @@ def use_modelscope(name: str):
     return os.path.join(MODELSCOPE_MODEL_WEIGHTS_DIR, name)
 
 
-COSMOS3_NANO_WEIGHTS_PATH = use_modelscope("nv-community/Cosmos3-Nano")
 ERNIE_IMAGE_WEIGHTS_PATH = use_modelscope("PaddlePaddle/ERNIE-Image")
-FLUX_1_DEV_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.1-dev")
 FLUX_2_DEV_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.2-dev")
 FLUX_2_KLEIN_4B_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.2-klein-4B")
 GLM_IMAGE_WEIGHTS_PATH = use_modelscope("ZhipuAI/GLM-Image")
@@ -27,7 +29,9 @@ JOYAI_IMAGE_EDIT_WEIGHTS_PATH = use_modelscope(
 )
 LTX_2_WEIGHTS_PATH = use_modelscope("Lightricks/LTX-2")
 MOVA_360_WEIGHTS_PATH = use_modelscope("openmoss/MOVA-360p")
+MINIMAX_H3_WEIGHTS_PATH = use_modelscope("MiniMax/MiniMax-H3")
 QWEN_IMAGE_WEIGHTS_PATH = use_modelscope("Qwen/Qwen-Image")
+QWEN_IMAGE_21_WEIGHTS_PATH = use_modelscope("Qwen/Qwen-Image-2.1")
 WAN2_1_T2V_1_3B_DIFFUSERS_WEIGHTS_PATH = use_modelscope(
     "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
 )
@@ -37,6 +41,20 @@ WAN2_2_T2V_A14B_DIFFUSERS_W8A8_WEIGHTS_PATH = use_modelscope(
 Z_IMAGE_WEIGHTS_PATH = use_modelscope("Tongyi-MAI/Z-Image")
 
 EXTRAS_DISABLE_WARMUP = ["--warmup-mode", "request"]
+
+QWEN_IMAGE21_TRANSPARENT_PROMPT = (
+    "A single fluffy orange cat sitting, full body, isolated on a transparent "
+    "background. A clean cutout with an alpha channel, transparent outside the "
+    "cat, no floor, no shadow, no background."
+)
+
+
+def _multi_image_inputs():
+    """Both references are staged by prefetch_input_image.py in CI."""
+    first = os.environ.get("SGLANG_TEST_MULTI_IMAGE_INPUT_IMAGE_1")
+    second = os.environ.get("SGLANG_TEST_MULTI_IMAGE_INPUT_IMAGE_2")
+    return [first, second] if first and second else None
+
 
 ONE_NPU_CASES: list[DiffusionTestCase] = [
     # === Text to Image (T2I) ===
@@ -59,14 +77,6 @@ ONE_NPU_CASES: list[DiffusionTestCase] = [
         run_consistency_check=False,
     ),
     DiffusionTestCase(
-        "flux_image_t2i_npu",
-        DiffusionServerArgs(
-            model_path=FLUX_1_DEV_WEIGHTS_PATH,
-            extras=EXTRAS_DISABLE_WARMUP,
-        ),
-        T2I_sampling_params,
-    ),
-    DiffusionTestCase(
         "flux_2_klein_4b_t2i_1npu",
         DiffusionServerArgs(
             model_path=FLUX_2_KLEIN_4B_WEIGHTS_PATH,
@@ -83,6 +93,32 @@ ONE_NPU_CASES: list[DiffusionTestCase] = [
         ),
         T2I_sampling_params,
         run_consistency_check=False,
+    ),
+    DiffusionTestCase(
+        "qwen_image21_t2i_1npu",
+        DiffusionServerArgs(
+            model_path=QWEN_IMAGE_21_WEIGHTS_PATH,
+            extras=EXTRAS_DISABLE_WARMUP,
+        ),
+        # Pins the sampling contract the Ascend GT image is recorded with.
+        # Every NPU fast path verifies itself bit-exact against the eager chain
+        # on first use, so the cases request the exact tier.
+        replace(
+            T2I_sampling_params,
+            output_size="1024x1024",
+            output_format="png",
+            extras={
+                "num_inference_steps": 40,
+                "guidance_scale": 1,
+                "seed": 42,
+                "quality": "exact",
+            },
+        ),
+        # Enabled together with the NPU GT pin once the GT-gen workflow has
+        # published the image; keeping it off avoids blocking this PR on a GT
+        # that does not exist yet.
+        run_consistency_check=False,
+        run_component_accuracy_check=False,
     ),
     # === Text to Video (T2V) ===
     DiffusionTestCase(
@@ -105,7 +141,82 @@ ONE_NPU_CASES: list[DiffusionTestCase] = [
         run_consistency_check=False,
         run_component_accuracy_check=False,
     ),
+    DiffusionTestCase(
+        "qwen_image21_edit_ti2i_1npu",
+        DiffusionServerArgs(
+            model_path=QWEN_IMAGE_21_WEIGHTS_PATH,
+            extras=EXTRAS_DISABLE_WARMUP,
+        ),
+        # Reuses the CI-prefetched edit input, like the other TI2I NPU cases.
+        # Names quality explicitly so a later consistency check would compare on
+        # the same path the GT was recorded on.
+        replace(
+            TI2I_sampling_params,
+            output_size="1024x1024",
+            output_format="png",
+            extras={
+                "num_inference_steps": 40,
+                "guidance_scale": 1,
+                "seed": 42,
+                "quality": "exact",
+            },
+        ),
+        run_consistency_check=False,
+        run_component_accuracy_check=False,
+    ),
+    # === Qwen-Image 2.1 feature coverage ===
+    DiffusionTestCase(
+        "qwen_image21_transparent_t2i_1npu",
+        DiffusionServerArgs(
+            model_path=QWEN_IMAGE_21_WEIGHTS_PATH,
+            extras=EXTRAS_DISABLE_WARMUP,
+        ),
+        replace(
+            T2I_sampling_params,
+            prompt=QWEN_IMAGE21_TRANSPARENT_PROMPT,
+            output_size="1024x1024",
+            output_format="png",
+            extras={
+                "num_inference_steps": 40,
+                "guidance_scale": 1,
+                "seed": 42,
+                "quality": "exact",
+                "background": "transparent",
+            },
+        ),
+        run_consistency_check=False,
+        run_component_accuracy_check=False,
+    ),
+    DiffusionTestCase(
+        "qwen_image21_edit_multi_image_ti2i_1npu",
+        DiffusionServerArgs(
+            model_path=QWEN_IMAGE_21_WEIGHTS_PATH,
+            extras=EXTRAS_DISABLE_WARMUP,
+        ),
+        # Same prompt and reference pair as the GPU multi-image case; the NPU
+        # runner stages both files locally because the server has no direct
+        # egress.
+        replace(
+            MULTI_IMAGE_TI2I_sampling_params,
+            image_path=_multi_image_inputs(),
+            direct_url_test=False,
+            output_size="1024x1024",
+            output_format="png",
+            extras={
+                "num_inference_steps": 40,
+                "guidance_scale": 1,
+                "seed": 42,
+                "quality": "exact",
+            },
+        ),
+        run_consistency_check=False,
+        run_component_accuracy_check=False,
+    ),
 ]
+
+# NPU CI reaches the image host through a proxy. Use multipart upload because
+# server-side URL downloads require a direct connection.
+TI2VA_IMAGE_UPLOAD_PARAMS = replace(TI2V_sampling_params, direct_url_test=False)
 
 TWO_NPU_CASES: list[DiffusionTestCase] = [
     # === Text to Image (T2I) ===
@@ -145,7 +256,77 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             prompt=T2V_PROMPT,
         ),
     ),
-    # === Text+Image to Video+Audio (TI2V)
+    # === Text to Video+Audio (T2VA)
+    DiffusionTestCase(
+        "minimax_h3_t2va_2npu",
+        DiffusionServerArgs(
+            model_path=MINIMAX_H3_WEIGHTS_PATH,
+            modality="video",
+            num_gpus=2,
+            tp_size=2,
+            extras=[
+                "--model-variant",
+                "fl2va",
+                "--dit-cpu-offload",
+                "false",
+                "--sp-degree",
+                "1",
+                "--attention-backend",
+                "ascend_sparse_attn",
+                "--attention-backend-config",
+                shlex.quote(
+                    '{"sparse_type":"rf_v3","precision":"bf16","sparsity":0.6,'
+                    '"skip_first_steps":10,"skip_last_steps":5,'
+                    '"dense_kwargs":{"precision":"bf16"}}'
+                ),
+                "--component-residency",
+                "text_encoder=layerwise-offload",
+            ],
+            env_vars={
+                "SGLANG_CACHE_DIT_ENABLED": "true",
+                "SGLANG_CACHE_DIT_FN": "2",
+                "SGLANG_CACHE_DIT_BN": "1",
+                "SGLANG_CACHE_DIT_WARMUP": "4",
+                "SGLANG_CACHE_DIT_RDT": "0.4",
+                "SGLANG_CACHE_DIT_MC": "4",
+                "SGLANG_CACHE_DIT_TAYLORSEER": "true",
+                "SGLANG_CACHE_DIT_TS_ORDER": "2",
+                "HCCL_BUFFSIZE": "256",
+                "SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB": "64",
+            },
+        ),
+        DiffusionSamplingParams(
+            prompt=(
+                "At night, while their owner sleeps in a bedroom, three cats "
+                "march in loudly playing tiny brass instruments, then abruptly "
+                "file out."
+            ),
+            output_size="1344x768",
+            seconds=5,
+            output_format="mp4",
+            num_outputs_per_prompt=1,
+            extras={
+                "task": "t2va",
+                "conditions": [],
+                "target": {
+                    "short_edge": 768,
+                    "aspect_ratio": "16:9",
+                    "duration_seconds": 5.0,
+                },
+                "num_inference_steps": 50,
+                "flow_shift": 12.0,
+                "audio_flow_shift": 3.0,
+                "seed": 1101,
+            },
+        ),
+        pin_consistency_quality=False,
+        run_perf_check=True,
+        run_consistency_check=True,
+        run_component_accuracy_check=False,
+        run_models_api_check=False,
+        run_t2v_input_reference_check=False,
+    ),
+    # === Text+Image to Video+Audio (TI2VA)
     DiffusionTestCase(
         "ltx_2_ti2va_2npu",
         DiffusionServerArgs(
@@ -154,7 +335,7 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             ulysses_degree=2,
             extras=EXTRAS_DISABLE_WARMUP,
         ),
-        TI2V_sampling_params,
+        TI2VA_IMAGE_UPLOAD_PARAMS,
         run_consistency_check=False,
     ),
     DiffusionTestCase(
@@ -164,8 +345,12 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             num_gpus=2,
             tp_size=2,
             dit_layerwise_offload=True,
+            env_vars={
+                "SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB": "96",
+            },
             extras=EXTRAS_DISABLE_WARMUP,
         ),
+        TI2VA_IMAGE_UPLOAD_PARAMS,
         run_consistency_check=False,
     ),
 ]
@@ -174,14 +359,26 @@ DEFAULT_EST_TIME_SECONDS = 300.0
 STARTUP_OVERHEAD_SECONDS = 120.0
 DEFAULT_STANDALONE_EST_TIME_SECONDS = 300.0
 
+STANDALONE_FILES = {
+    "2-npu": [
+        "ascend/test_glm_image_distributed.py",
+    ],
+}
+
+STANDALONE_FILE_EST_TIMES = {
+    "2-npu": {
+        "ascend/test_glm_image_distributed.py": 900.0,
+    },
+}
+
 SUITES = {
     "1-npu": [
         "ascend/test_server_1_npu.py",
-        # add new 1-npu test files here
+        *STANDALONE_FILES.get("1-npu", []),
     ],
     "2-npu": [
         "ascend/test_server_2_npu.py",
-        # add new 2-npu test files here
+        *STANDALONE_FILES.get("2-npu", []),
     ],
 }
 
@@ -195,6 +392,5 @@ PARAMETRIZED_CASE_GROUPS = {
 }
 
 FILE_SUITES = {}
-STANDALONE_FILES = {}
 COMPONENT_ACCURACY_SUITES = {}
 _UPDATE_WEIGHTS_FROM_DISK_TEST_FILE = None

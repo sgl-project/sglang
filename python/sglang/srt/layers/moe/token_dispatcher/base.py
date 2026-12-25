@@ -7,6 +7,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterator,
     Optional,
     OrderedDict,
     Protocol,
@@ -16,19 +17,28 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import torch
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
     from sglang.srt.layers.moe.token_dispatcher import (
-        AscendTPCombineInput,
-        AscendTPDispatchOutput,
+        AscendOpsCombineInput,
+        AscendOpsDispatchOutput,
         DeepEPLLCombineInput,
         DeepEPLLDispatchOutput,
         DeepEPNormalCombineInput,
         DeepEPNormalDispatchOutput,
+        DeepEPv2CombineInput,
+        DeepEPv2DispatchOutput,
         FlashinferCombineInput,
         FlashinferDispatchOutput,
+        MSCCLPPExpertMajorLatencyCombineInput,
+        MSCCLPPExpertMajorLatencyDispatchOutput,
+        MSCCLPPLatencyCombineInput,
+        MSCCLPPLatencyDispatchOutput,
+        MSCCLPPRankMajorLatencyCombineInput,
+        MSCCLPPRankMajorLatencyDispatchOutput,
         StandardCombineInput,
         StandardDispatchOutput,
     )
@@ -39,7 +49,6 @@ if TYPE_CHECKING:
 
 
 class _RemovableDispatcherHandle:
-
     next_id = 0  # Global counter for unique IDs
 
     def __init__(self, hooks_dict: OrderedDict):
@@ -54,7 +63,6 @@ class _RemovableDispatcherHandle:
 
 
 class DispatcherBaseHooks:
-
     def __init__(self):
         self.hook_dict = OrderedDict[int, Callable]()
 
@@ -68,7 +76,6 @@ class DispatcherBaseHooks:
 
 
 class _PreDispatchHooks(DispatcherBaseHooks):
-
     def __call__(
         self,
         dispatcher: BaseDispatcher,
@@ -83,7 +90,6 @@ class _PreDispatchHooks(DispatcherBaseHooks):
 
 
 class _PostDispatchHooks(DispatcherBaseHooks):
-
     def __call__(
         self, dispatcher: BaseDispatcher, dispatch_output: DispatchOutput
     ) -> Optional[DispatchOutput]:
@@ -95,7 +101,6 @@ class _PostDispatchHooks(DispatcherBaseHooks):
 
 
 class _PreCombineHooks(DispatcherBaseHooks):
-
     def __call__(
         self, dispatcher: BaseDispatcher, combine_input: CombineInput
     ) -> Optional[CombineInput]:
@@ -107,7 +112,6 @@ class _PreCombineHooks(DispatcherBaseHooks):
 
 
 class _PostCombineHooks(DispatcherBaseHooks):
-
     def __call__(
         self, dispatcher: BaseDispatcher, hidden_states: torch.Tensor
     ) -> Optional[torch.Tensor]:
@@ -122,7 +126,6 @@ class _PostCombineHooks(DispatcherBaseHooks):
 
 
 class DispatchOutputChecker:
-
     @staticmethod
     def format_is_standard(
         dispatch_output: DispatchOutput,
@@ -130,16 +133,10 @@ class DispatchOutputChecker:
         return dispatch_output.format.is_standard()
 
     @staticmethod
-    def format_is_triton_kernels(
+    def format_is_ascend_ops(
         dispatch_output: DispatchOutput,
-    ) -> TypeGuard[StandardDispatchOutput]:
-        return dispatch_output.format.is_standard()
-
-    @staticmethod
-    def format_is_ascend_tp(
-        dispatch_output: DispatchOutput,
-    ) -> TypeGuard[AscendTPDispatchOutput]:
-        return dispatch_output.format.is_ascend_tp()
+    ) -> TypeGuard[AscendOpsDispatchOutput]:
+        return dispatch_output.format.is_ascend_ops()
 
     @staticmethod
     def format_is_deepep_normal(
@@ -165,20 +162,46 @@ class DispatchOutputChecker:
     ) -> TypeGuard[FlashinferDispatchOutput]:
         return dispatch_output.format.is_flashinfer()
 
+    @staticmethod
+    def format_is_deepep_v2(
+        dispatch_output: DispatchOutput,
+    ) -> TypeGuard[DeepEPv2DispatchOutput]:
+        return dispatch_output.format.is_deepep_v2()
+
+    @staticmethod
+    def format_is_mscclpp_latency(
+        dispatch_output: DispatchOutput,
+    ) -> TypeGuard[MSCCLPPLatencyDispatchOutput]:
+        return dispatch_output.format.is_mscclpp_latency()
+
+    @staticmethod
+    def format_is_mscclpp_latency_expert_major(
+        dispatch_output: DispatchOutput,
+    ) -> TypeGuard[MSCCLPPExpertMajorLatencyDispatchOutput]:
+        return dispatch_output.format.is_mscclpp_latency_expert_major()
+
+    @staticmethod
+    def format_is_mscclpp_latency_rank_major(
+        dispatch_output: DispatchOutput,
+    ) -> TypeGuard[MSCCLPPRankMajorLatencyDispatchOutput]:
+        return dispatch_output.format.is_mscclpp_latency_rank_major()
+
 
 class DispatchOutputFormat(Enum):
-
     STANDARD = "standard"
     DEEPEP_NORMAL = "deepep_normal"
     DEEPEP_LL = "deepep_ll"
     FLASHINFER = "flashinfer"
-    ASCEND_TP = "ascend_tp"
+    DEEPEP_V2 = "deepep_v2"
+    ASCEND_OPS = "ascend_ops"
+    MSCCLPP_LATENCY_EXPERT_MAJOR = "mscclpp_latency_expert_major"
+    MSCCLPP_LATENCY_RANK_MAJOR = "mscclpp_latency_rank_major"
 
     def is_standard(self) -> bool:
         return self == DispatchOutputFormat.STANDARD
 
-    def is_ascend_tp(self) -> bool:
-        return self == DispatchOutputFormat.ASCEND_TP
+    def is_ascend_ops(self) -> bool:
+        return self == DispatchOutputFormat.ASCEND_OPS
 
     def is_deepep_normal(self) -> bool:
         return self == DispatchOutputFormat.DEEPEP_NORMAL
@@ -194,6 +217,21 @@ class DispatchOutputFormat(Enum):
 
     def is_flashinfer(self) -> bool:
         return self == DispatchOutputFormat.FLASHINFER
+
+    def is_deepep_v2(self) -> bool:
+        return self == DispatchOutputFormat.DEEPEP_V2
+
+    def is_mscclpp_latency(self) -> bool:
+        return self in [
+            DispatchOutputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR,
+            DispatchOutputFormat.MSCCLPP_LATENCY_RANK_MAJOR,
+        ]
+
+    def is_mscclpp_latency_expert_major(self) -> bool:
+        return self == DispatchOutputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
+
+    def is_mscclpp_latency_rank_major(self) -> bool:
+        return self == DispatchOutputFormat.MSCCLPP_LATENCY_RANK_MAJOR
 
 
 @runtime_checkable
@@ -211,16 +249,26 @@ class DispatchOutput(Protocol):
 
 class CombineInputChecker:
     @staticmethod
+    def needs_model_route_finalization(
+        combine_input: CombineInput,
+    ) -> TypeGuard[RoutewiseCombineInput]:
+        """Whether expert output still needs routewise model finalization."""
+        return (
+            isinstance(combine_input, RoutewiseCombineInput)
+            and combine_input.routewise_layout is not None
+        )
+
+    @staticmethod
     def format_is_standard(
         combine_input: CombineInput,
     ) -> TypeGuard[StandardCombineInput]:
         return combine_input.format == CombineInputFormat.STANDARD
 
     @staticmethod
-    def format_is_ascend_tp(
+    def format_is_ascend_ops(
         combine_input: CombineInput,
-    ) -> TypeGuard[AscendTPCombineInput]:
-        return combine_input.format == CombineInputFormat.ASCEND_TP
+    ) -> TypeGuard[AscendOpsCombineInput]:
+        return combine_input.format == CombineInputFormat.ASCEND_OPS
 
     @staticmethod
     def format_is_deepep_normal(
@@ -249,13 +297,60 @@ class CombineInputChecker:
     ) -> TypeGuard[FlashinferCombineInput]:
         return combine_input.format == CombineInputFormat.FLASHINFER
 
+    @staticmethod
+    def format_is_deepep_v2(
+        combine_input: CombineInput,
+    ) -> TypeGuard[DeepEPv2CombineInput]:
+        return combine_input.format == CombineInputFormat.DEEPEP_V2
+
+    @staticmethod
+    def format_is_mscclpp_latency(
+        combine_input: CombineInput,
+    ) -> TypeGuard[MSCCLPPLatencyCombineInput]:
+        return combine_input.format in [
+            CombineInputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR,
+            CombineInputFormat.MSCCLPP_LATENCY_RANK_MAJOR,
+        ]
+
+    @staticmethod
+    def format_is_mscclpp_latency_expert_major(
+        combine_input: CombineInput,
+    ) -> TypeGuard[MSCCLPPExpertMajorLatencyCombineInput]:
+        return combine_input.format == CombineInputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
+
+    @staticmethod
+    def format_is_mscclpp_latency_rank_major(
+        combine_input: CombineInput,
+    ) -> TypeGuard[MSCCLPPRankMajorLatencyCombineInput]:
+        return combine_input.format == CombineInputFormat.MSCCLPP_LATENCY_RANK_MAJOR
+
 
 class CombineInputFormat(Enum):
     STANDARD = "standard"
     DEEPEP_NORMAL = "deepep_normal"
     DEEPEP_LL = "deepep_ll"
     FLASHINFER = "flashinfer"
-    ASCEND_TP = "ascend_tp"
+    DEEPEP_V2 = "deepep_v2"
+    ASCEND_OPS = "ascend_ops"
+    MSCCLPP_LATENCY_EXPERT_MAJOR = "mscclpp_latency_expert_major"
+    MSCCLPP_LATENCY_RANK_MAJOR = "mscclpp_latency_rank_major"
+
+
+class RoutewiseLayout(Enum):
+    """Layout of unweighted routes awaiting model finalization; H is hidden size.
+
+    TOKEN_TOPK: outputs [T, K, H], router weights [T, K]. T counts received
+    token rows on this EP rank; K is router top-k. Model finalization reduces
+    K to produce [T, H] before dispatcher combine.
+
+    EXPANDED: outputs [R, H], router weights [R]. Each valid row is one
+    token-expert route; R includes alignment padding and unused capacity.
+    Model finalization preserves row positions; dispatcher combine maps and
+    sums valid routes back to the original sender's tokens.
+    """
+
+    TOKEN_TOPK = "token_topk"
+    EXPANDED = "expanded"
 
 
 @runtime_checkable
@@ -266,6 +361,24 @@ class CombineInput(Protocol):
 
     @property
     def format(self) -> CombineInputFormat: ...
+
+
+@runtime_checkable
+class RoutewiseCombineInput(CombineInput, Protocol):
+    """Combine input whose router weighting is deferred to the model layer."""
+
+    hidden_states: torch.Tensor
+    topk_weights: torch.Tensor
+    routewise_layout: RoutewiseLayout
+
+
+class PermutedRoutes(msgspec.Struct, frozen=True):
+    hidden_states: torch.Tensor
+    route_rows: torch.Tensor
+    route_experts: torch.Tensor
+    route_weights: torch.Tensor
+    top_k: int
+    num_out_rows: int
 
 
 # ------------------------------ Base Dispatcher -------------------------------------
@@ -282,6 +395,7 @@ class BaseDispatcher(ABC):
 
     def __init__(self):
         self.quant_config: dict = {}
+        self.runner_backend = None
 
         # Overlap args
         self.overlap_args: Optional[CombineOverlapArgs] = None
@@ -389,3 +503,64 @@ class BaseDispatcher(ABC):
     def clear_overlap_args(self) -> None:
         self.overlap_args = None
         self.meta_overlap_args = None
+
+    @property
+    def prebuild_pending(self) -> bool:
+        """True while ``prebuild()`` would still create state;
+        the first dispatch otherwise creates it lazily."""
+        return False
+
+    def prebuild(self) -> None:
+        """Create the lazy dispatch state (comm buffers, expert maps) outside capture;
+        idempotent, a no-op by default."""
+
+    @property
+    def implements_prebuild(self) -> bool:
+        """Without a ``prebuild`` override,
+        CUDA graph persistence falls back to native capture."""
+        return type(self).prebuild is not BaseDispatcher.prebuild
+
+
+def iter_dispatchers(model: torch.nn.Module) -> Iterator[BaseDispatcher]:
+    """Each distinct dispatcher that a module of ``model`` holds as an attribute;
+    models name the attribute differently and LoRA wrappers share their base's."""
+    seen = set()
+    for module in model.modules():
+        for value in vars(module).values():
+            if isinstance(value, BaseDispatcher) and id(value) not in seen:
+                seen.add(id(value))
+                yield value
+
+
+def prebuild_dispatchers(model: torch.nn.Module) -> int:
+    """Prebuild every dispatcher of ``model``; returns how many had state pending."""
+    num_prebuilt = 0
+    for dispatcher in iter_dispatchers(model):
+        if dispatcher.implements_prebuild and dispatcher.prebuild_pending:
+            dispatcher.prebuild()
+            num_prebuilt += 1
+    return num_prebuilt
+
+
+def build_dispatcher_quant_config(
+    layer: torch.nn.Module,
+    weight_dtype: Optional[torch.dtype],
+    quant_type: Optional[Any] = None,
+    gate_up_interleaved: Optional[bool] = None,
+) -> dict:
+    """Describe a MoE layer's numerics to its dispatcher.
+
+    ``quant_type`` is the ``AiterQuantType`` the layer will hand AITER; it is
+    what separates the two fp8 activation formats. ``weight_dtype`` is semantic,
+    not storage: MXFP4 is stored as uint8 but reported as float4_e2m1fn_x2.
+    Consumers must tolerate every key but ``weight_dtype`` being absent.
+    """
+    runner_config = getattr(layer, "moe_runner_config", None)
+    return {
+        "weight_dtype": weight_dtype,
+        "quant_type": quant_type,
+        "runner_config": runner_config,
+        "gate_up_interleaved": gate_up_interleaved,
+        "swiglu_limit": getattr(runner_config, "swiglu_limit", None)
+        or getattr(runner_config, "gemm1_clamp_limit", None),
+    }

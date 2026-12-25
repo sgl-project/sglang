@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import logging
+from array import array
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -26,14 +28,10 @@ from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternTokenPairs,
     general_mm_embed_routine,
+    pad_mm_token_pairs,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_janus_pro import DropPath
@@ -46,11 +44,14 @@ from sglang.srt.multimodal.internvl_vit_cuda_graph_runner import (
     InternViTCudaGraphRunner,
 )
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_vision_model
-from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import is_cuda
-from sglang.utils import logger
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_mm
+from sglang.srt.utils import is_cuda, is_xpu
+
+logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
+_is_xpu = is_xpu()
 
 
 class InternAttention(nn.Module):
@@ -82,6 +83,8 @@ class InternAttention(nn.Module):
             or getattr(config, "use_qk_norm", False),
             flatten_batch=False,
             use_data_parallel=use_data_parallel,
+            # run_dp_sharded_vision_model pads tiles to TP width before encoding.
+            dp_warms_all_ranks=use_data_parallel,
             aux_stream=aux_stream,
         )
 
@@ -199,8 +202,7 @@ class InternMLP(nn.Module):
         use_data_parallel: bool = False,
     ):
         super().__init__()
-        self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
-        self.tp_rank = 0 if use_data_parallel else get_parallel().tp_rank
+        parallel_group = "replicated" if use_data_parallel else "tp"
         self.config = config
         self.act = get_act_fn(config.hidden_act)
         self.fc1 = ColumnParallelLinear(
@@ -208,16 +210,14 @@ class InternMLP(nn.Module):
             config.intermediate_size,
             bias=True,
             quant_config=None,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
+            parallel_group=parallel_group,
         )
         self.fc2 = RowParallelLinear(
             config.intermediate_size,
             config.hidden_size,
             bias=True,
             quant_config=None,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
+            parallel_group=parallel_group,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -234,7 +234,6 @@ NORM2FN = {
 
 
 class InternVisionEncoderLayer(nn.Module):
-
     def __init__(
         self,
         config: PretrainedConfig,
@@ -372,15 +371,21 @@ class InternVisionEncoder(nn.Module):
         encoder_states = () if output_hidden_states else None
         hidden_states = inputs_embeds
 
+        vision_max_seqlen = None
         if cu_seqlens is None:
             bsz, seq_len, _ = inputs_embeds.shape
             cu_seqlens = _get_cu_seqlens_for_shape(
                 bsz, seq_len, device=inputs_embeds.device
             )
+            # XPU only: pass max_seqlen so the backend skips a device->host
+            # .item() on cu_seqlens (that sync deadlocks Level Zero at tp>1).
+            # Other backends recompute it, matching upstream behavior exactly.
+            if _is_xpu:
+                vision_max_seqlen = seq_len
         forward_metadata = None
         if isinstance(cu_seqlens, torch.Tensor):
             forward_metadata = prepare_vision_attention_metadata(
-                cu_seqlens, device=inputs_embeds.device
+                cu_seqlens, device=inputs_embeds.device, max_seqlen=vision_max_seqlen
             )
         elif cu_seqlens is None:
             cu_seqlens = SingletonCache()
@@ -425,29 +430,6 @@ class InternVisionModel(PreTrainedModel):
             config,
         )
         self.encoder = InternVisionEncoder(config, quant_config, use_data_parallel)
-
-    def resize_pos_embeddings(self, old_size, new_size, patch_size):
-        pos_emb = self.embeddings.position_embedding
-        _, num_positions, embed_dim = pos_emb.shape
-        cls_emb = pos_emb[:, :1, :]
-        pos_emb = (
-            pos_emb[:, 1:, :]
-            .reshape(1, old_size // patch_size, old_size // patch_size, -1)
-            .permute(0, 3, 1, 2)
-        )
-        pos_emb = F.interpolate(
-            pos_emb.float(),
-            size=new_size // patch_size,
-            mode="bicubic",
-            align_corners=False,
-        )
-        pos_emb = pos_emb.to(cls_emb.dtype).reshape(1, embed_dim, -1).permute(0, 2, 1)
-        pos_emb = torch.cat([cls_emb, pos_emb], dim=1)
-        self.embeddings.position_embedding = nn.Parameter(pos_emb)
-        self.embeddings.image_size = new_size
-        logger.info(
-            "Resized position embeddings from {} to {}".format(old_size, new_size)
-        )
 
     def get_input_embeddings(self):
         return self.embeddings
@@ -516,7 +498,6 @@ class InternVLChatModel(nn.Module):
         self,
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
-        use_flash_attn=True,
     ) -> None:
         super().__init__()
         self.config = config
@@ -527,17 +508,11 @@ class InternVLChatModel(nn.Module):
         patch_size = config.vision_config.patch_size
         self.patch_size = patch_size
         self.select_layer = config.select_layer
-        self.template = config.template
         self.num_image_token = int(
             (image_size // patch_size) ** 2 * (config.downsample_ratio**2)
         )
         self.downsample_ratio = config.downsample_ratio
         self.ps_version = config.ps_version
-
-        config.vision_config.use_flash_attn = True if use_flash_attn else False
-        config.llm_config._attn_implementation = (
-            "flash_attention_2" if use_flash_attn else "eager"
-        )
 
         logger.info(f"num_image_token: {self.num_image_token}")
         logger.info(f"ps_version: {self.ps_version}")
@@ -642,7 +617,19 @@ class InternVLChatModel(nn.Module):
         # Normal pixel_values are 4D [N, C, H, W]; precomputed embeddings are 2D or 3D.
         if pixel_values.dim() != 4:
             return pixel_values
-        image_features = self.extract_feature(pixel_values)
+        # XPU: chunk the ViT forward to <= max_tiles for stable tp>1 execution;
+        # tiles are independent, so concat is bit-exact.
+        max_tiles = envs.SGLANG_VIT_MAX_TILES.get()
+        if _is_xpu and max_tiles > 0 and pixel_values.shape[0] > max_tiles:
+            image_features = torch.cat(
+                [
+                    self.extract_feature(pixel_values[i : i + max_tiles])
+                    for i in range(0, pixel_values.shape[0], max_tiles)
+                ],
+                dim=0,
+            )
+        else:
+            image_features = self.extract_feature(pixel_values)
         return image_features
 
     def get_video_feature(self, items: List[MultimodalDataItem]):
@@ -675,15 +662,16 @@ class InternVLChatModel(nn.Module):
 
         return hidden_states
 
-    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         # Get all special token IDs
         im_start_id: int = mm_inputs.im_start_id
         im_end_id: int = mm_inputs.im_end_id
 
         media_token_pairs = [(im_start_id, im_end_id)]
-        helper = MultiModalityDataPaddingPatternTokenPairs(media_token_pairs)
 
-        return helper.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_token_pairs(
+            input_ids, mm_inputs, data_token_pairs=media_token_pairs
+        )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         expert_params_mapping = []
@@ -716,7 +704,9 @@ class InternVLChatModel(nn.Module):
                 ckpt_gate_proj_name="gate_proj",
                 ckpt_down_proj_name="down_proj",
                 ckpt_up_proj_name="up_proj",
-                num_experts=self.config.num_experts,
+                # InternVLChatConfig has no top-level num_experts; the MoE config lives on
+                # the nested llm_config (the Qwen3MoE text backbone).
+                num_experts=self.config.llm_config.num_experts,
             )
         elif "Qwen3ForCausalLM" in self.config.llm_config.architectures:
             stacked_params_mapping = [

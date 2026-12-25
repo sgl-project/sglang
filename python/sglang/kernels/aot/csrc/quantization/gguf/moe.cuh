@@ -25,13 +25,15 @@ static __device__ __forceinline__ void moe_q(
     const int* __restrict__ sorted_token_ids,
     const int* __restrict__ expert_ids,
     const int* __restrict__ num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
     const int nrows_y,
     const int nrows_dst,
     const int top_k) {
+  if (blockIdx.y * mmq_x >= num_tokens_post_padded[0]) return;
+
   const int blocks_per_row_x = ncols_x / qk;
   const int blocks_per_col_y = nrows_y / QK8_1;
   const int blocks_per_warp = WARP_SIZE_GGUF / qi;
@@ -49,10 +51,25 @@ static __device__ __forceinline__ void moe_q(
   }
 
   const int exp_idx = expert_ids[blockIdx.y];
-  if (exp_idx > 255 || exp_idx < 0) return;
-  if (blockIdx.y * mmq_x > num_tokens_post_padded[0]) return;
+  if (exp_idx < 0) {
+#pragma unroll
+    for (int j = 0; j < mmq_x; j += nwarps) {
+      const int col_dst = token_offs[j / nwarps];
+      if (col_dst >= ncols_dst) continue;
+#pragma unroll
+      for (int i = 0; i < mmq_y; i += WARP_SIZE_GGUF) {
+        const auto row_dst = row_dst_0 + threadIdx.x + i;
+        if (row_dst < nrows_dst) {
+          dst[col_dst * nrows_dst + row_dst] = scalar_t(0.0f);
+        }
+      }
+    }
+    return;
+  }
+  if (exp_idx > 255) return;
 
-  const block_q_t* x = (const block_q_t*)((char*)vx + exp_idx * exp_stride);
+  // The byte offset can exceed 2 GiB even when a single expert fits.
+  const auto* x = reinterpret_cast<const block_q_t*>(static_cast<const char*>(vx) + exp_idx * exp_stride);
   const block_q8_1* y = (const block_q8_1*)(vy);
 
   int* tile_x_ql = nullptr;
@@ -98,18 +115,21 @@ static __device__ __forceinline__ void moe_q(
 
       if (threadIdx.x < n_per_r / QK8_1) {
         const auto kby = threadIdx.x % (WARP_SIZE_GGUF / QI8_1);
-        const int col_y_eff = token_offs[threadIdx.y] / top_k;
         const int block_x = ib0 * (qk / QK8_1) + ir * (WARP_SIZE_GGUF / QI8_1) + kby;
 
-        if (col_y_eff < ncols_y && block_x < blocks_per_col_y) {
-          const half2* dsi_src = &y[col_y_eff * blocks_per_col_y + block_x].ds;
-          half2* dsi_dst = &tile_y_ds[threadIdx.y * (WARP_SIZE_GGUF / QI8_1) + kby];
+#pragma unroll
+        for (int i = 0; i < mmq_x; i += nwarps) {
+          const int col_y_eff = token_offs[i / nwarps] / top_k;
+          if (col_y_eff < ncols_y && block_x < blocks_per_col_y) {
+            const half2* dsi_src = &y[col_y_eff * blocks_per_col_y + block_x].ds;
+            half2* dsi_dst = &tile_y_ds[(threadIdx.y + i) * (WARP_SIZE_GGUF / QI8_1) + kby];
 
-          if (need_sum) {
-            *dsi_dst = *dsi_src;
-          } else {
-            float* dfi_dst = (float*)dsi_dst;
-            *dfi_dst = __low2float(*dsi_src);
+            if (need_sum) {
+              *dsi_dst = *dsi_src;
+            } else {
+              float* dfi_dst = (float*)dsi_dst;
+              *dfi_dst = __low2float(*dsi_src);
+            }
           }
         }
       }
@@ -170,7 +190,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q4_0, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -218,7 +238,7 @@ static void ggml_moe_q4_0_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -293,7 +313,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q4_1, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -341,7 +361,7 @@ static void ggml_moe_q4_1_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -416,7 +436,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q5_0, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -464,7 +484,7 @@ static void ggml_moe_q5_0_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -539,7 +559,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q5_1, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -587,7 +607,7 @@ static void ggml_moe_q5_1_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -662,7 +682,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q8_0, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -710,7 +730,7 @@ static void ggml_moe_q8_0_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -785,7 +805,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q2_K, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -833,7 +853,7 @@ static void ggml_moe_q2_K_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -908,7 +928,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q3_K, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -956,7 +976,7 @@ static void ggml_moe_q3_K_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -1031,7 +1051,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q4_K, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -1079,7 +1099,7 @@ static void ggml_moe_q4_K_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -1154,7 +1174,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q5_K, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -1202,7 +1222,7 @@ static void ggml_moe_q5_K_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,
@@ -1277,7 +1297,7 @@ __launch_bounds__(WARP_SIZE_GGUF* NWARPS_Q6_K, 2)
         const int* sorted_token_ids,
         const int* expert_ids,
         const int* num_tokens_post_padded,
-        const int exp_stride,
+        const int64_t exp_stride,
         const int ncols_x,
         const int nrows_x,
         const int ncols_y,
@@ -1325,7 +1345,7 @@ static void ggml_moe_q6_K_q8_1_cuda(
     const int* sorted_token_ids,
     const int* expert_ids,
     const int* num_tokens_post_padded,
-    const int exp_stride,
+    const int64_t exp_stride,
     const int ncols_x,
     const int nrows_x,
     const int ncols_y,

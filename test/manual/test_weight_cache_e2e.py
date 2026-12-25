@@ -20,6 +20,12 @@ import socket
 import sys
 import time
 
+from sglang.srt.weight_cache.protocol import (
+    load_spec_mismatches,
+    recv_msg,
+    send_msg,
+)
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -54,20 +60,24 @@ def run_single_daemon(
     """Run a single daemon process for one (pp_rank, tp_rank)."""
     import traceback
 
+    from sglang.srt.server_args import ServerArgs
     from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 
-    daemon = WeightCacheDaemon(
+    server_args = ServerArgs(
         model_path=model_path,
-        gpu_id=gpu_id,
         tp_size=tp_size,
-        tp_rank=tp_rank,
         pp_size=pp_size,
-        pp_rank=pp_rank,
         dp_size=1,
         load_format=load_format,
         dtype=dtype,
         quantization=quantization,
         trust_remote_code=trust_remote_code,
+    )
+    daemon = WeightCacheDaemon(
+        server_args=server_args,
+        gpu_id=gpu_id,
+        tp_rank=tp_rank,
+        pp_rank=pp_rank,
         dist_init_method=dist_init_method,
     )
     daemon.socket_path = socket_path
@@ -95,8 +105,6 @@ def run_single_daemon(
         flush=True,
     )
 
-    from sglang.srt.weight_cache.protocol import CacheConfig, recv_msg, send_msg
-
     if os.path.exists(socket_path):
         os.unlink(socket_path)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -111,17 +119,14 @@ def run_single_daemon(
                 try:
                     req = recv_msg(conn)
                     if req.get("type") == "query_config":
-                        send_msg(
-                            conn, {"status": "ok", "config": daemon.config.to_dict()}
-                        )
+                        send_msg(conn, {"status": "ok", "config": daemon.config})
                     elif req.get("type") == "fetch_state":
-                        engine_config = CacheConfig.from_dict(req["config"])
-                        if daemon.config.matches(engine_config):
+                        if not load_spec_mismatches(daemon.config, req.get("config")):
                             send_msg(
                                 conn,
                                 {
                                     "status": "ok",
-                                    "config": daemon.config.to_dict(),
+                                    "config": daemon.config,
                                     "entries": daemon.state_entries,
                                 },
                             )
@@ -130,7 +135,7 @@ def run_single_daemon(
                                 conn,
                                 {
                                     "status": "mismatch",
-                                    "daemon_config": daemon.config.to_dict(),
+                                    "daemon_config": daemon.config,
                                 },
                             )
                     elif req.get("type") == "ping":
@@ -262,7 +267,7 @@ def main():
 
             print(
                 f"Daemon pp_rank={pp_rank} tp_rank={tp_rank} ready "
-                f"({time.time()-start:.0f}s)"
+                f"({time.time() - start:.0f}s)"
             )
         if error_found:
             break
@@ -274,12 +279,11 @@ def main():
         sys.exit(1)
 
     print(
-        f"\nAll {total_ranks} daemons ready! Total load time: {time.time()-start:.1f}s"
+        f"\nAll {total_ranks} daemons ready! Total load time: {time.time() - start:.1f}s"
     )
 
     # Query config from daemon (pp_rank=0, tp_rank=0)
     from sglang.srt.utils import MultiprocessingSerializer
-    from sglang.srt.weight_cache.protocol import recv_msg, send_msg
 
     socket_path_0 = _temp_path(tp_size, 0, 0, ".sock")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -290,7 +294,7 @@ def main():
     s.close()
     daemon_config = result.get("config", {})
     print(
-        f"\nDaemon (0,0) config: model={daemon_config.get('model_path')}, "
+        f"\nDaemon (0,0) config: model={daemon_config.get('checkpoint_id')}, "
         f"arch={daemon_config.get('model_arch')}, "
         f"tp_size={daemon_config.get('tp_size')}, "
         f"dtype={daemon_config.get('dtype')}"

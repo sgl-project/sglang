@@ -1,5 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Optional, Tuple, Union
 
 import torch
@@ -14,6 +16,7 @@ from diffusers.models.autoencoders.vae import (
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 
 from sglang.multimodal_gen.configs.models.vaes.qwenimage import QwenImageVAEConfig
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_decode_parallel_rank,
@@ -37,11 +40,91 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     has_decode_parallel_world,
     should_run_spatial_shard_parallel_decode,
 )
+from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
+    remap_official_wan_vae_state_key,
+)
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+if current_platform.is_cuda():
+    try:
+        from sglang.kernels.ops.diffusion import cat_pad_channels_last_3d
+    except ImportError:  # pragma: no cover
+        cat_pad_channels_last_3d = None
+else:
+    cat_pad_channels_last_3d = None
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
 
 CACHE_T = 2
+
+
+def _fused_conv_cache_supported(conv: nn.Module, x: torch.Tensor) -> bool:
+    """The fused cat+pad writes channels_last_3d, so it only pays off (and is
+    only exercised) when the conv weights are channels_last_3d too; the kernel
+    symbol being present already implies a CUDA platform."""
+    return (
+        cat_pad_channels_last_3d is not None
+        and type(conv) is QwenImageCausalConv3d
+        and x.dim() == 5
+        and x.is_cuda
+        and conv.weight.is_contiguous(memory_format=torch.channels_last_3d)
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _run_cached_causal_conv(
+    conv: nn.Module,
+    x: torch.Tensor,
+    cache_list: list,
+    idx: int,
+) -> torch.Tensor:
+    """Run one causal conv, consuming and refreshing its feature-cache slot.
+
+    Same contract as the Wan VAE helper (this VAE is the Wan 2.1 VAE): the
+    fast path builds the conv input (cache frames + hidden state + padding)
+    directly in channels_last_3d with one kernel and takes the next cache
+    entry as one compact copy of that input's unpadded tail, instead of the
+    per-chunk ``clone``/``cat``/``F.pad``/relayout bookkeeping. The compact
+    cache holds exactly the reference cache values, so fused and fallback
+    chunks can interleave. Pure data movement plus zero fill, so the conv
+    input is bit-identical to the aten chain. Falls back to the original op
+    chain whenever the fused kernel does not support the request.
+    """
+    cache = cache_list[idx]
+    is_rep = isinstance(cache, str)  # "Rep" marker from QwenImageResample
+    payload = None if is_rep else cache
+    if _fused_conv_cache_supported(conv, x) and (
+        payload is None or (payload.device == x.device and payload.dtype == x.dtype)
+    ):
+        # Emit exactly the frames the reference bookkeeping would keep: the
+        # first chunk of a clip stores only its own tail (``x[:, :, -CACHE_T:]``),
+        # later chunks and the "Rep" slot always hold ``CACHE_T`` frames. This
+        # keeps single-frame (image) decodes from pinning a second full-size
+        # frame per conv site.
+        keep_t = (
+            CACHE_T if (payload is not None or is_rep) else min(CACHE_T, x.shape[2])
+        )
+        pair = cat_pad_channels_last_3d(x, payload, conv._padding, keep_cache_t=keep_t)
+        if pair is not None:
+            inp, cache_list[idx] = pair
+            return nn.Conv3d.forward(conv, inp)
+    # Original aten path (bit-identical bookkeeping).
+    cache_x = x[:, :, -CACHE_T:, :, :].clone()
+    if cache_x.shape[2] < 2 and payload is not None:
+        # cache last frame of last two chunk
+        cache_x = torch.cat(
+            [payload[:, :, -1, :, :].unsqueeze(2).to(cache_x.device), cache_x],
+            dim=2,
+        )
+    elif cache_x.shape[2] < 2 and is_rep:
+        cache_x = torch.cat(
+            [torch.zeros_like(cache_x).to(cache_x.device), cache_x],
+            dim=2,
+        )
+    out = conv(x) if payload is None else conv(x, payload)
+    cache_list[idx] = cache_x
+    return out
 
 
 class QwenImageCausalConv3d(nn.Conv3d):
@@ -88,6 +171,18 @@ class QwenImageCausalConv3d(nn.Conv3d):
 
     def forward(self, x, cache_x=None):
         padding = list(self._padding)
+        if (
+            any(padding)
+            and _fused_conv_cache_supported(self, x)
+            and (
+                cache_x is None
+                or (cache_x.device == x.device and cache_x.dtype == x.dtype)
+            )
+        ):
+            # Bit-exact: cat + pad + channels_last_3d relayout in one pass.
+            inp = cat_pad_channels_last_3d(x, cache_x, padding)
+            if inp is not None:
+                return super().forward(inp)
         x = causal_conv3d_cat_pad(x, cache_x, padding)
         return super().forward(x)
 
@@ -138,6 +233,10 @@ class QwenImageUpsample(nn.Upsample):
     """
 
     def forward(self, x):
+        if current_platform.is_amp_supported():
+            # nearest-exact is a pure gather, so bf16/fp16 is bit-identical to
+            # the fp32 round trip; skip its three full-size copies.
+            return super().forward(x)
         return super().forward(x.float()).type_as(x)
 
 
@@ -220,36 +319,7 @@ class QwenImageResample(nn.Module):
                     feat_cache[idx] = "Rep"
                     feat_idx[0] += 1
                 else:
-                    cache_x = x[:, :, -CACHE_T:, :, :].clone()
-                    if (
-                        cache_x.shape[2] < 2
-                        and feat_cache[idx] is not None
-                        and feat_cache[idx] != "Rep"
-                    ):
-                        # cache last frame of last two chunk
-                        cache_x = torch.cat(
-                            [
-                                feat_cache[idx][:, :, -1, :, :]
-                                .unsqueeze(2)
-                                .to(cache_x.device),
-                                cache_x,
-                            ],
-                            dim=2,
-                        )
-                    if (
-                        cache_x.shape[2] < 2
-                        and feat_cache[idx] is not None
-                        and feat_cache[idx] == "Rep"
-                    ):
-                        cache_x = torch.cat(
-                            [torch.zeros_like(cache_x).to(cache_x.device), cache_x],
-                            dim=2,
-                        )
-                    if feat_cache[idx] == "Rep":
-                        x = self.time_conv(x)
-                    else:
-                        x = self.time_conv(x, feat_cache[idx])
-                    feat_cache[idx] = cache_x
+                    x = _run_cached_causal_conv(self.time_conv, x, feat_cache, idx)
                     feat_idx[0] += 1
 
                     x = x.reshape(b, 2, c, t, h, w)
@@ -327,18 +397,7 @@ class QwenImageResidualBlock(nn.Module):
 
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
-            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                cache_x = torch.cat(
-                    [
-                        feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
-                        cache_x,
-                    ],
-                    dim=2,
-                )
-
-            x = self.conv1(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
+            x = _run_cached_causal_conv(self.conv1, x, feat_cache, idx)
             feat_idx[0] += 1
         else:
             x = self.conv1(x)
@@ -352,18 +411,7 @@ class QwenImageResidualBlock(nn.Module):
 
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
-            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                cache_x = torch.cat(
-                    [
-                        feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
-                        cache_x,
-                    ],
-                    dim=2,
-                )
-
-            x = self.conv2(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
+            x = _run_cached_causal_conv(self.conv2, x, feat_cache, idx)
             feat_idx[0] += 1
         else:
             x = self.conv2(x)
@@ -421,7 +469,16 @@ class QwenImageAttentionBlock(nn.Module):
         x = x.view(batch_size, time, channels, height, width)
         x = x.permute(0, 2, 1, 3, 4)
 
-        x = x + identity
+        gate = getattr(self, "_sgl_gate", None)
+        if gate is not None and gate.enabled and not torch.compiler.is_compiling():
+            # ``identity`` carries the decoder's channels_last_3d layout;
+            # putting it first makes the sum inherit that layout so the next
+            # block's fused RMSNorm+SiLU applies. The add is commutative, but
+            # the layout changes the reduction order of an eager norm that
+            # follows under fp32 autocast, so this stays quality-gated.
+            x = identity + x
+        else:
+            x = x + identity
         if self.spatial_parallel:
             x = chunk_height_for_parallel_decode(x)
         return x
@@ -463,8 +520,6 @@ class QwenImageMidBlock(nn.Module):
             )
         self.attentions = nn.ModuleList(attentions)
         self.resnets = nn.ModuleList(resnets)
-
-        self.gradient_checkpointing = False
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         # First residual block
@@ -510,14 +565,6 @@ class QwenImageEncoder3d(nn.Module):
         super().__init__()
         dim_mult = list(dim_mult)
         temperal_downsample = list(temperal_downsample)
-        # dim = config.arch_config.dim
-        # z_dim = config.arch_config.z_dim
-        # dim_mult = config.arch_config.dim_mult
-        # num_res_blocks = config.arch_config.num_res_blocks
-        # attn_scales = config.arch_config.attn_scales
-        # temperal_downsample = config.arch_config.temperal_downsample
-        # dropout = config.arch_config.dropout
-        # non_linearity = config.arch_config.non_linearity
         self.dim = dim
         self.z_dim = z_dim
         self.dim_mult = dim_mult
@@ -560,23 +607,10 @@ class QwenImageEncoder3d(nn.Module):
         self.norm_out = QwenImageRMS_norm(out_dim, images=False)
         self.conv_out = QwenImageCausalConv3d(out_dim, z_dim, 3, padding=1)
 
-        self.gradient_checkpointing = False
-
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
-            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                # cache last frame of last two chunk
-                cache_x = torch.cat(
-                    [
-                        feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
-                        cache_x,
-                    ],
-                    dim=2,
-                )
-            x = self.conv_in(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
+            x = _run_cached_causal_conv(self.conv_in, x, feat_cache, idx)
             feat_idx[0] += 1
         else:
             x = self.conv_in(x)
@@ -596,18 +630,7 @@ class QwenImageEncoder3d(nn.Module):
         x = self.nonlinearity(x)
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
-            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                # cache last frame of last two chunk
-                cache_x = torch.cat(
-                    [
-                        feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
-                        cache_x,
-                    ],
-                    dim=2,
-                )
-            x = self.conv_out(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
+            x = _run_cached_causal_conv(self.conv_out, x, feat_cache, idx)
             feat_idx[0] += 1
         else:
             x = self.conv_out(x)
@@ -675,8 +698,6 @@ class QwenImageUpBlock(nn.Module):
                     )
                 ]
             )
-
-        self.gradient_checkpointing = False
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         """
@@ -816,8 +837,6 @@ class QwenImageDecoder3d(nn.Module):
         self.norm_out = QwenImageRMS_norm(out_dim, images=False)
         self.conv_out = CausalConv3d(out_dim, input_channels, 3, padding=1)
 
-        self.gradient_checkpointing = False
-
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         expected_height = None
         if self.use_parallel_decode and self.world_size > 1:
@@ -828,18 +847,7 @@ class QwenImageDecoder3d(nn.Module):
         ## conv1
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
-            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                # cache last frame of last two chunk
-                cache_x = torch.cat(
-                    [
-                        feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
-                        cache_x,
-                    ],
-                    dim=2,
-                )
-            x = self.conv_in(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
+            x = _run_cached_causal_conv(self.conv_in, x, feat_cache, idx)
             feat_idx[0] += 1
         else:
             x = self.conv_in(x)
@@ -856,18 +864,7 @@ class QwenImageDecoder3d(nn.Module):
         x = self.nonlinearity(x)
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
-            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                # cache last frame of last two chunk
-                cache_x = torch.cat(
-                    [
-                        feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
-                        cache_x,
-                    ],
-                    dim=2,
-                )
-            x = self.conv_out(x, feat_cache[idx])
-            feat_cache[idx] = cache_x
+            x = _run_cached_causal_conv(self.conv_out, x, feat_cache, idx)
             feat_idx[0] += 1
         else:
             x = self.conv_out(x)
@@ -884,7 +881,8 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
     for all models (such as downloading or saving).
     """
 
-    _supports_gradient_checkpointing = False
+    # Single-file checkpoints (e.g. ComfyUI VAEs) keep the original Wan key layout.
+    checkpoint_key_mapper = staticmethod(remap_official_wan_vae_state_key)
 
     # fmt: off
     def __init__(
@@ -943,18 +941,6 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         self.tile_sample_stride_height = 192
         self.tile_sample_stride_width = 192
 
-        # Precompute and cache conv counts for encoder and decoder for clear_cache speedup
-        self._cached_conv_counts = {
-            "decoder": sum(
-                isinstance(m, (QwenImageCausalConv3d, SpatialParallelCausalConv3d))
-                for m in self.decoder.modules()
-            )
-            if self.decoder is not None
-            else 0,
-            "encoder": sum(isinstance(m, QwenImageCausalConv3d) for m in self.encoder.modules())
-            if self.encoder is not None
-            else 0,
-        }
         cuda_device = get_local_torch_device()
         dtype = torch.get_default_dtype()
         latent_channels = config.arch_config.z_dim
@@ -962,6 +948,8 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         self.shift_factor = (
             torch.tensor(
                 config.arch_config.latents_mean
+                if config.arch_config.latents_mean is not None
+                else [config.arch_config.shift_factor or 0.0] * latent_channels
             )
             .view(1, latent_channels, 1, 1, 1)
             .to(cuda_device, dtype)
@@ -999,13 +987,6 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         self.tile_sample_stride_height = tile_sample_stride_height or self.tile_sample_stride_height
         self.tile_sample_stride_width = tile_sample_stride_width or self.tile_sample_stride_width
 
-    def disable_tiling(self) -> None:
-        r"""
-        Disable tiled VAE decoding. If `enable_tiling` was previously enabled, this method will go back to computing
-        decoding in one step.
-        """
-        self.use_tiling = False
-
     def enable_slicing(self) -> None:
         r"""
         Enable sliced VAE decoding. When this option is enabled, the VAE will split the input tensor in slices to
@@ -1036,30 +1017,39 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         self._enc_conv_idx = [0]
         self._enc_feat_map = [None] * self._enc_conv_num
 
+    @contextmanager
+    def _fresh_feature_cache(self) -> Iterator[None]:
+        """Run on empty causal caches and empty them again, also on error."""
+        self.clear_cache()
+        try:
+            yield
+        finally:
+            self.clear_cache()
+
     def _encode(self, x: torch.Tensor):
         _, _, num_frame, height, width = x.shape
 
         if self.use_tiling and (width > self.tile_sample_min_width or height > self.tile_sample_min_height):
             return self.tiled_encode(x)
 
-        self.clear_cache()
         iter_ = 1 + (num_frame - 1) // 4
-        for i in range(iter_):
-            self._enc_conv_idx = [0]
-            if i == 0:
-                out = self.encoder(x[:, :, :1, :, :], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-            else:
-                out_ = self.encoder(
-                    x[:, :, 1 + 4 * (i - 1): 1 + 4 * i, :, :],
-                    feat_cache=self._enc_feat_map,
-                    feat_idx=self._enc_conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
+        with self._fresh_feature_cache():
+            for i in range(iter_):
+                self._enc_conv_idx = [0]
+                if i == 0:
+                    out = self.encoder(x[:, :, :1, :, :], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+                else:
+                    out_ = self.encoder(
+                        x[:, :, 1 + 4 * (i - 1): 1 + 4 * i, :, :],
+                        feat_cache=self._enc_feat_map,
+                        feat_idx=self._enc_conv_idx,
+                    )
+                    out = torch.cat([out, out_], 2)
 
-        enc = self.quant_conv(out)
-        self.clear_cache()
+            enc = self.quant_conv(out)
         return enc
 
+    @cached_vae_encode
     def encode(
         self, x: torch.Tensor, return_dict: bool = True
     ) -> DiagonalGaussianDistribution:
@@ -1119,25 +1109,24 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         if self.use_tiling and (width > tile_latent_min_width or height > tile_latent_min_height):
             return self.tiled_decode(z).sample
 
-        self.clear_cache()
-        x = self.post_quant_conv(z)
-        for i in range(num_frame):
-            self._conv_idx = [0]
-            if i == 0:
-                out = self.decoder(
-                    x[:, :, i : i + 1, :, :],
-                    feat_cache=self._feat_map,
-                    feat_idx=self._conv_idx,
-                )
-            else:
-                out_ = self.decoder(
-                    x[:, :, i : i + 1, :, :],
-                    feat_cache=self._feat_map,
-                    feat_idx=self._conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
-        out = torch.clamp(out, min=-1.0, max=1.0)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            x = self.post_quant_conv(z)
+            for i in range(num_frame):
+                self._conv_idx = [0]
+                if i == 0:
+                    out = self.decoder(
+                        x[:, :, i : i + 1, :, :],
+                        feat_cache=self._feat_map,
+                        feat_idx=self._conv_idx,
+                    )
+                else:
+                    out_ = self.decoder(
+                        x[:, :, i : i + 1, :, :],
+                        feat_cache=self._feat_map,
+                        feat_idx=self._conv_idx,
+                    )
+                    out = torch.cat([out, out_], 2)
+            out = torch.clamp(out, min=-1.0, max=1.0)
         return out
 
     def decode(self, z: torch.Tensor, return_dict: bool = True) -> Union[DecoderOutput, torch.Tensor]:
@@ -1219,31 +1208,31 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
 
         # Split x into overlapping tiles and encode them separately.
         # The tiles have an overlap to avoid seams between tiles.
-        rows = []
-        for i in range(0, height, self.tile_sample_stride_height):
-            row = []
-            for j in range(0, width, self.tile_sample_stride_width):
-                self.clear_cache()
-                time = []
-                frame_range = 1 + (num_frames - 1) // 4
-                for k in range(frame_range):
-                    self._enc_conv_idx = [0]
-                    if k == 0:
-                        tile = x[:, :, :1, i: i + self.tile_sample_min_height, j: j + self.tile_sample_min_width]
-                    else:
-                        tile = x[
-                            :,
-                            :,
-                            1 + 4 * (k - 1): 1 + 4 * k,
-                            i: i + self.tile_sample_min_height,
-                            j: j + self.tile_sample_min_width,
-                        ]
-                    tile = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-                    tile = self.quant_conv(tile)
-                    time.append(tile)
-                row.append(torch.cat(time, dim=2))
-            rows.append(row)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            rows = []
+            for i in range(0, height, self.tile_sample_stride_height):
+                row = []
+                for j in range(0, width, self.tile_sample_stride_width):
+                    self.clear_cache()
+                    time = []
+                    frame_range = 1 + (num_frames - 1) // 4
+                    for k in range(frame_range):
+                        self._enc_conv_idx = [0]
+                        if k == 0:
+                            tile = x[:, :, :1, i: i + self.tile_sample_min_height, j: j + self.tile_sample_min_width]
+                        else:
+                            tile = x[
+                                :,
+                                :,
+                                1 + 4 * (k - 1): 1 + 4 * k,
+                                i: i + self.tile_sample_min_height,
+                                j: j + self.tile_sample_min_width,
+                            ]
+                        tile = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+                        tile = self.quant_conv(tile)
+                        time.append(tile)
+                    row.append(torch.cat(time, dim=2))
+                rows.append(row)
 
         result_rows = []
         for i, row in enumerate(rows):
@@ -1289,21 +1278,21 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
 
         # Split z into overlapping tiles and decode them separately.
         # The tiles have an overlap to avoid seams between tiles.
-        rows = []
-        for i in range(0, height, tile_latent_stride_height):
-            row = []
-            for j in range(0, width, tile_latent_stride_width):
-                self.clear_cache()
-                time = []
-                for k in range(num_frames):
-                    self._conv_idx = [0]
-                    tile = z[:, :, k: k + 1, i: i + tile_latent_min_height, j: j + tile_latent_min_width]
-                    tile = self.post_quant_conv(tile)
-                    decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
-                    time.append(decoded)
-                row.append(torch.cat(time, dim=2))
-            rows.append(row)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            rows = []
+            for i in range(0, height, tile_latent_stride_height):
+                row = []
+                for j in range(0, width, tile_latent_stride_width):
+                    self.clear_cache()
+                    time = []
+                    for k in range(num_frames):
+                        self._conv_idx = [0]
+                        tile = z[:, :, k: k + 1, i: i + tile_latent_min_height, j: j + tile_latent_min_width]
+                        tile = self.post_quant_conv(tile)
+                        decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
+                        time.append(decoded)
+                    row.append(torch.cat(time, dim=2))
+                rows.append(row)
 
         result_rows = []
         for i, row in enumerate(rows):
@@ -1323,28 +1312,6 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         if not return_dict:
             return (dec,)
         return DecoderOutput(sample=dec)
-
-    def forward(
-        self,
-        sample: torch.Tensor,
-        sample_posterior: bool = False,
-        return_dict: bool = True,
-        generator: Optional[torch.Generator] = None,
-    ) -> Union[DecoderOutput, torch.Tensor]:
-        """
-        Args:
-            sample (`torch.Tensor`): Input sample.
-            return_dict (`bool`, *optional*, defaults to `True`):
-                Whether or not to return a [`DecoderOutput`] instead of a plain tuple.
-        """
-        x = sample
-        posterior = self.encode(x).latent_dist
-        if sample_posterior:
-            z = posterior.sample(generator=generator)
-        else:
-            z = posterior.mode()
-        dec = self.decode(z, return_dict=return_dict)
-        return dec
 
 
 EntryClass = AutoencoderKLQwenImage

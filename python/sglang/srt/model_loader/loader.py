@@ -7,6 +7,7 @@ from __future__ import annotations
 # ruff: noqa: SIM117
 import collections
 import concurrent.futures
+import copy
 import dataclasses
 import fnmatch
 import gc
@@ -27,32 +28,42 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
     List,
     Optional,
+    Protocol,
     Tuple,
-    Union,
     cast,
+    runtime_checkable,
 )
 
 import huggingface_hub
 import numpy as np
 import torch
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.constants import GIB_BYTES
+from sglang.srt.kernel_plugins.amd.binding import (
+    monokernel_weights_iterator,
+)
+from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    trigger_transferring_weights_request,
 )
+from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
-    configured_moe_dp_size,
     get_exec,
     get_model,
     get_parallel,
     get_server_args,
+    get_spec,
+    is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -74,6 +85,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.connector import (
     ConnectorType,
     create_remote_connector,
@@ -83,54 +95,72 @@ from sglang.srt.connector.utils import parse_model_name
 from sglang.srt.distributed import (
     model_parallel_is_initialized,
 )
+from sglang.srt.layers.layer_boundary.stage import check_stage_producers
+from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.modelopt_utils import QUANT_CFG_CHOICES
 from sglang.srt.layers.moe.utils import (
-    install_shared_experts_fusion_decision,
+    resolve_shared_experts_config,
+    shared_experts_fusion_reads_quant_config,
 )
-from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    trigger_transferring_weights_request,
+from sglang.srt.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.row_fp8_weights import (
+    expand_row_scale_weights,
+    get_row_fp8_precision,
+    read_safetensors_tensor_names,
+    row_fp8_safetensors_weights_iterator,
+    should_apply_row_fp8_w8a8_corrections,
+)
+from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
+from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
 )
-from sglang.srt.utils.common import is_cuda_alike
+from sglang.srt.utils.device import is_cuda_alike
 
 # Constants for memory management
 DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
     0.8  # Reserve 20% GPU memory headroom for ModelOpt calibration
 )
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers.common import check_gguf_file
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import (
+    CheckpointFilePrefetchHandle,
+    _drop_file_cache_after_load,
+    _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
+    filter_safetensors_files_by_weight_name,
     get_gguf_extra_tensor_names,
     get_quant_config,
     gguf_quant_weights_iterator,
+    initialize_capture_safe_weights,
     initialize_dummy_weights,
+    instanttensor_weights_iterator,
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
+    should_auto_prefetch_checkpoints,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
     get_bool_env_var,
     get_device_capability,
     is_npu,
     is_pin_memory_available,
     rank0_log,
-    set_weight_attrs,
 )
-from sglang.srt.utils.common import temp_set_env
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -144,67 +174,48 @@ _is_npu = is_npu()
 logger = logging.getLogger(__name__)
 
 
+def _registered_data_ptrs(module: torch.nn.Module) -> set[int]:
+    return {
+        tensor.data_ptr()
+        for tensor in (*module.parameters(), *module.buffers())
+        if not tensor.is_meta
+        and tensor.layout == torch.strided
+        and not isinstance(tensor, torch.nn.parameter.UninitializedTensorMixin)
+    }
+
+
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
     if target_device.type == "cpu":
-        # If target is CPU, no need to move anything
         yield module
         return
 
-    original_infos: Dict[str, Dict] = {}
-
-    # Store original device states and move parameters to GPU if they're on CPU
-    for name, p in module.named_parameters():
-        if p.device.type == "cpu":
-            original_data = p.data
-            device_data = p.data.to(target_device)
-            original_infos[name] = dict(
-                device=p.device,
-                original_data=original_data,
-                device_data=device_data,
-            )
-            p.data = device_data
-        # Parameters already on target device are not touched
-
-    try:
+    data_ptrs_before = _registered_data_ptrs(module)
+    with stage_module_for_post_load(
+        module,
+        target_device,
+        pin_memory=target_device.type != "cpu" and is_pin_memory_available(),
+    ):
         yield module
-
-    finally:
-        # Restore parameters to their original devices, ignoring new parameters
-        pin_memory = is_pin_memory_available()
-        for name, p in module.named_parameters():
-            if name in original_infos:
-                original_info = original_infos[name]
-                device_data = original_info["device_data"]
-                original_data = original_info["original_data"]
-                original_device: torch.device = original_info["device"]
-
-                if (
-                    (device_data.device == p.data.device)
-                    and (device_data.data_ptr() == p.data.data_ptr())
-                    and (device_data.shape == p.data.shape)
-                    and (device_data.dtype == p.data.dtype)
-                ):
-                    original_data.copy_(p.data.to(original_data.device))
-                    p.data = original_data
-                elif original_device.type == "cpu":
-                    # `torch.empty_like` does not support `pin_memory` argument
-                    cpu_data = torch.empty_strided(
-                        size=p.data.size(),
-                        stride=p.data.stride(),
-                        dtype=p.data.dtype,
-                        layout=p.data.layout,
-                        device="cpu",
-                        pin_memory=pin_memory,
-                    )
-                    cpu_data.copy_(p.data)
-                    p.data = cpu_data
-                else:
-                    p.data = p.data.to(original_device)
-        # New parameters or parameters already on target device are untouched
+    # The staging context held every tensor the hook dropped until this point;
+    # return their memory before the next module's tensors land in it and pin it.
+    if data_ptrs_before - _registered_data_ptrs(module):
+        current_platform.empty_cache()
 
 
-logger = logging.getLogger(__name__)
+# The checkpoint files the default loader read, as (folder, files), by the weight source's
+# (model id or path, revision): state derived from the loaded weights (Paged Experts' expert
+# cache) keys on the files this start read, wherever they were found (a hub cache,
+# --download-dir, ModelScope).
+_checkpoint_files: Dict[Tuple[str, Optional[str]], Tuple[str, Tuple[str, ...]]] = {}
+
+
+def loaded_checkpoint_files(
+    model_or_path: str, revision: Optional[str]
+) -> Optional[Tuple[str, Tuple[str, ...]]]:
+    """The folder and the files the default loader read the weights of ``model_or_path`` at
+    ``revision`` from in this process, or None if it did not load them."""
+    return _checkpoint_files.get((model_or_path, revision))
 
 
 def _get_quantization_config(
@@ -224,28 +235,6 @@ def _get_quantization_config(
             }
         )
 
-    if _is_npu:
-        packed_modules_mapping.update(
-            {
-                "visual": {
-                    "qkv_proj": ["qkv"],
-                    "gate_up_proj": ["gate_proj", "up_proj"],
-                },
-                "vision_model": {
-                    "qkv_proj": ["q_proj", "k_proj", "v_proj"],
-                    "proj": ["out_proj"],
-                },
-                "model": {
-                    "qkv_proj": ["q_proj", "k_proj", "v_proj"],
-                    "gate_up_proj": ["gate_proj", "up_proj"],
-                    "fused_qkv_a_proj_with_mqa": [
-                        "q_a_proj",
-                        "kv_a_proj_with_mqa",
-                    ],
-                },
-            }
-        )
-
     if model_config.quantization is not None:
         quant_config = get_quant_config(
             model_config, load_config, packed_modules_mapping, remap_prefix
@@ -253,11 +242,35 @@ def _get_quantization_config(
         # (yizhang2077) workaround for nvidia/Llama-4-Maverick-17B-128E-Eagle3
         if quant_config is None:
             return None
-        # Carry DSV4 expert layout into quant configs so downstream readers don't read env.
+        if _is_npu and model_config.quantization == "modelslim":
+            from sglang.srt.mem_cache.kv_cache_dtype import draft_reads_packed_dsa_kv
+
+            draft_kv_cache_dtype = get_spec().speculative_draft_kv_cache_dtype
+            requested_dtype = (
+                draft_kv_cache_dtype
+                if model_config.is_draft_model and draft_kv_cache_dtype is not None
+                else get_model().kv_cache_dtype
+            )
+            if (
+                model_config.is_draft_model
+                and requested_dtype == "int8"
+                and not draft_reads_packed_dsa_kv(
+                    draft_model_config=model_config,
+                    draft_attention_backend=(
+                        get_spec().speculative_draft_attention_backend
+                    ),
+                )
+            ):
+                # The draft keeps its compute dtype (configure_kv_cache_dtype).
+                requested_dtype = "auto"
+            quant_config.configure_kv_cache_quantization(requested_dtype)
         from sglang.srt.layers.quantization.fp8 import Fp8Config
 
         if isinstance(quant_config, Fp8Config):
             quant_config.is_fp4_experts = model_config.is_fp4_experts
+            from sglang.srt.configs.model_config import is_deepseek_v4
+
+            quant_config.is_dsv4_fp4_experts = is_deepseek_v4(model_config.hf_config)
             quant_config.dequant_fp4_to_fp8 = envs.SGLANG_DSV4_FP4_DEQUANT.get()
             # Handle hybrid NVFP4 moe (nvidia/DeepSeek-V4-Pro-NVFP4)
             nvfp4_meta = model_config.nvfp4_moe_meta
@@ -303,7 +316,11 @@ def _get_quantization_config(
                 f"method {model_config.quantization}. Supported dtypes: "
                 f"{supported_dtypes}"
             )
-        hf_to_sglang_mapper = getattr(model_class, "hf_to_sglang_mapper", None)
+        get_hf_to_sglang_mapper = getattr(model_class, "get_hf_to_sglang_mapper", None)
+        if get_hf_to_sglang_mapper is not None:
+            hf_to_sglang_mapper = get_hf_to_sglang_mapper(model_config.hf_config)
+        else:
+            hf_to_sglang_mapper = getattr(model_class, "hf_to_sglang_mapper", None)
         # pass mappings by reference to quant_config
         if hf_to_sglang_mapper is not None and quant_config is not None:
             quant_config.apply_weight_name_mapper(hf_to_sglang_mapper)
@@ -311,20 +328,61 @@ def _get_quantization_config(
     return None
 
 
+def built_quant_config(
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+) -> Optional[QuantizationConfig]:
+    """The quant config the built model keeps: the loader's, unless its class
+    narrows it with ``own_quant_config(hf_config, quant_config)``, which the
+    constructor must apply too."""
+    quant_config = _get_quantization_config(model_config, load_config)
+    model_class, _ = get_model_architecture(model_config)
+    own_quant_config = getattr(model_class, "own_quant_config", None)
+    if own_quant_config is None:
+        return quant_config
+    return own_quant_config(model_config.hf_config, quant_config)
+
+
+def model_build_quant_config(
+    model_config: ModelConfig, load_config: LoadConfig
+) -> Optional[QuantizationConfig]:
+    """The quant config a model is constructed with when ``load_config`` loads
+    it, as the loader that format selects decides it."""
+    # Copy both: loaders may annotate the config or rewrite the load config.
+    model_config = copy.copy(model_config)
+    load_config = copy.copy(load_config)
+    return get_model_loader(load_config, model_config).model_quant_config(model_config)
+
+
+def resolve_model_shared_experts(
+    model_config: ModelConfig, load_config: LoadConfig
+) -> SharedExpertsConfig:
+    """The shared-expert layout of the model ``load_config`` loads, decided by
+    its class from its checkpoint and the current MoE choices. The quant config
+    is built only for a class whose fusion gate reads it."""
+    model_class, _ = get_model_architecture(model_config)
+    quant_config = (
+        model_build_quant_config(model_config, load_config)
+        if shared_experts_fusion_reads_quant_config(model_class)
+        else None
+    )
+    return resolve_shared_experts_config(
+        model_class, model_config.hf_config, quant_config
+    )
+
+
 def _initialize_model(
     model_config: ModelConfig,
     load_config: LoadConfig,
     quant_config: Optional[QuantizationConfig] = None,
 ) -> nn.Module:
-    """Initialize a model with the given configurations."""
+    """Initialize a model with the given configurations.
+
+    The caller selects the model's shared-expert layout
+    (``get_model().shared_experts``): a runner through its model scope, a
+    loader caller without a runner by binding ``resolve_model_shared_experts``.
+    """
     model_class, _ = get_model_architecture(model_config)
-    # Decide the shared-experts-fusion question here, once per runner, before any
-    # layer exists: this is the only place a model class is instantiated, and it
-    # is the last point that still knows both the checkpoint's quantization and
-    # (through the build scope) whether this runner is a draft.
-    install_shared_experts_fusion_decision(
-        model_class, model_config.hf_config, quant_config
-    )
     kwargs = {
         "config": model_config.hf_config,
         "quant_config": quant_config,
@@ -338,23 +396,65 @@ def _initialize_model(
     if load_config.draft_model_idx is not None:
         kwargs["draft_model_idx"] = load_config.draft_model_idx
 
-    return model_class(**kwargs)
+    model = model_class(**kwargs)
+    check_stage_producers(model)
+    return model
 
 
-def _post_load_weights(model: nn.Module) -> None:
+def _skipped_vision_weight_prefixes(
+    model: nn.Module,
+    model_config: ModelConfig,
+    state_dict: Dict[str, torch.Tensor],
+) -> tuple[str, ...]:
+    prefixes = getattr(type(model), "vision_weight_prefixes", None)
+    if prefixes is None:
+        prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
+    if (
+        not prefixes
+        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or any(key.startswith(prefixes) for key in state_dict)
+    ):
+        return ()
+    return prefixes
+
+
+def post_load_weights(model: nn.Module) -> None:
     # Loaders that bypass `model.load_weights()` (dummy / sharded state / remote instance /
     # remote fs) must trigger the model's post-load fixup explicitly; `model.load_weights()`
     # would normally do it internally. NextN subclasses override the method to fill in
     # `is_nextn=True`, so the loader doesn't need to know.
     if hasattr(model, "post_load_weights"):
         model.post_load_weights()
+    clear_vision_geometry_caches(model)
+
+
+def _modules_with_quant_method(model: nn.Module):
+    from sglang.srt.lora.layers import BaseLayerWithLoRA
+
+    for _, module in model.named_modules():
+        # LoRA wrappers forward quant_method but do not own the packed params
+        if isinstance(module, BaseLayerWithLoRA):
+            continue
+        quant_method = getattr(module, "quant_method", None)
+        if quant_method is not None:
+            yield module, quant_method
 
 
 class BaseModelLoader(ABC):
     """Base class for model loaders."""
 
+    # Rank-local weight memory already resident when ModelRunner sampled its
+    # pre-load baseline. Shared allocations must be reported by only one loader.
+    preloaded_weights_bytes: int = 0
+
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
+
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        """The quant config this loader constructs ``model_config``'s model with."""
+        return _get_quantization_config(model_config, self.load_config)
 
     @abstractmethod
     def download_model(self, model_config: ModelConfig) -> None:
@@ -370,6 +470,126 @@ class BaseModelLoader(ABC):
     ) -> nn.Module:
         """Load a model with the given configurations."""
         raise NotImplementedError
+
+
+_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS = frozenset(
+    {"enable_multithread_load", "num_threads"}
+)
+_DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
+    "max_inflight_bytes": frozenset(
+        {
+            LoadFormat.AUTO,
+            LoadFormat.SAFETENSORS,
+            LoadFormat.MISTRAL,
+            LoadFormat.FLASH_RL,
+            LoadFormat.PRESHARDED,
+            LoadFormat.LAYERED,
+        }
+    ),
+    "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
+}
+
+
+def default_loader_allowed_extra_config_keys(load_format: LoadFormat) -> set[str]:
+    allowed = set(_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS)
+    for key, formats in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS.items():
+        if load_format in formats:
+            allowed.add(key)
+    return allowed
+
+
+def filter_extra_config_for_load_format(
+    extra_config: dict | str | None, load_format: str | LoadFormat
+) -> dict | str | None:
+    """Drop known format-specific keys that belong only to another load format.
+
+    Used when a secondary runner (for example, a draft runner using
+    ``--speculative-draft-load-format auto``) overrides the target's
+    ``--load-format`` (for example, ``fastsafetensors`` with
+    ``{"enable_gds": false}``). Unknown keys stay intact so validation still
+    rejects typos.
+    """
+    if not extra_config:
+        return extra_config
+    try:
+        resolved = (
+            load_format
+            if isinstance(load_format, LoadFormat)
+            else LoadFormat(load_format)
+        )
+    except ValueError:
+        return extra_config
+    if resolved == LoadFormat.INSTANTTENSOR:
+        return extra_config
+    was_str = isinstance(extra_config, str)
+    parsed = json.loads(extra_config) if was_str else extra_config
+    if not isinstance(parsed, dict):
+        return extra_config
+    filtered = {
+        key: value
+        for key, value in parsed.items()
+        if key not in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS
+        or resolved in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS[key]
+    }
+    if len(filtered) == len(parsed):
+        return extra_config
+    return json.dumps(filtered) if was_str else filtered
+
+
+def _validate_default_loader_extra_config(
+    *, extra_config: dict, load_format: LoadFormat
+) -> None:
+    if load_format == LoadFormat.INSTANTTENSOR:
+        # Pass extra config directly to InstantTensor and let it report invalid
+        # options, so newer versions can add parameters without a SGLang update.
+        return
+
+    allowed_keys = default_loader_allowed_extra_config_keys(load_format)
+    if load_format == LoadFormat.FASTSAFETENSORS:
+        if "enable_gds" in extra_config and not isinstance(
+            extra_config["enable_gds"], bool
+        ):
+            raise ValueError(
+                "enable_gds in --model-loader-extra-config must be a boolean"
+            )
+
+    max_inflight_bytes = extra_config.get("max_inflight_bytes")
+    if max_inflight_bytes is not None and (
+        not isinstance(max_inflight_bytes, int)
+        or isinstance(max_inflight_bytes, bool)
+        or max_inflight_bytes <= 0
+    ):
+        raise ValueError(
+            "max_inflight_bytes in --model-loader-extra-config must be a "
+            "positive integer"
+        )
+    unexpected_keys = set(extra_config.keys()) - allowed_keys
+    if unexpected_keys:
+        raise ValueError(
+            f"Unexpected extra config keys for load format "
+            f"{load_format}: "
+            f"{unexpected_keys}"
+        )
+
+
+@runtime_checkable
+class _FullWeightLoadValidatedModel(Protocol):
+    def begin_full_weight_load(self) -> None: ...
+    def validate_loaded_weights(self) -> None: ...
+
+
+def _load_validated_weights(
+    model: nn.Module,
+    weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    validate_complete: bool = True,
+) -> None:
+    validate = validate_complete and isinstance(model, _FullWeightLoadValidatedModel)
+    if validate:
+        model.begin_full_weight_load()
+    model.load_weights(weights)
+    if validate:
+        model.validate_loaded_weights()
 
 
 class DefaultModelLoader(BaseModelLoader):
@@ -396,8 +616,23 @@ class DefaultModelLoader(BaseModelLoader):
         fall_back_to_pt: bool = True
         """Whether .pt weights can be used."""
 
+        allow_patterns_overrides: Optional[list[str]] = None
+        """If defined, weights will load exclusively using these patterns.
+
+        Used by checkpoints whose weights live in subfolders (e.g. the Cosmos3
+        diffusers-style layout with ``transformer/`` and ``vision_encoder/``)."""
+
         model_config: Optional[ModelConfig] = None
         """The model configuration (for checking architecture, etc)."""
+
+        safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
+
+        is_unused_weight: Optional[Callable[[str], bool]] = None
+        """Optional model rule over original checkpoint names, before remapping.
+
+        True must mean the weight is unused. False may conservatively retain
+        extra weights; the model's load_weights still owns mapping and loading.
+        """
 
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
@@ -406,32 +641,31 @@ class DefaultModelLoader(BaseModelLoader):
                 model_config.revision,
                 prefix="",
                 fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
+                allow_patterns_overrides=getattr(
+                    model, "allow_patterns_overrides", None
+                ),
                 model_config=model_config,
+                safetensors_index_file=getattr(
+                    model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
+                ),
+                is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
             )
 
-    counter_before_loading_weights: float = 0.0
-    counter_after_loading_weights: float = 0.0
+    @dataclasses.dataclass(frozen=True)
+    class ResolvedSource:
+        """A weight source whose local checkpoint files are already resolved."""
+
+        source: DefaultModelLoader.Source
+        hf_folder: str
+        weight_files: Tuple[str, ...]
+        use_safetensors: bool
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        extra_config = load_config.model_loader_extra_config
-        allowed_keys = {"enable_multithread_load", "num_threads"}
-        if load_config.load_format == LoadFormat.FASTSAFETENSORS:
-            allowed_keys.add("enable_gds")
-            if "enable_gds" in extra_config and not isinstance(
-                extra_config["enable_gds"], bool
-            ):
-                raise ValueError(
-                    "enable_gds in --model-loader-extra-config must be a boolean"
-                )
-        unexpected_keys = set(extra_config.keys()) - allowed_keys
-
-        if unexpected_keys:
-            raise ValueError(
-                f"Unexpected extra config keys for load format "
-                f"{load_config.load_format}: "
-                f"{unexpected_keys}"
-            )
+        _validate_default_loader_extra_config(
+            extra_config=load_config.model_loader_extra_config,
+            load_format=load_config.load_format,
+        )
 
     def _maybe_download_from_modelscope(
         self, model: str, revision: Optional[str]
@@ -460,7 +694,14 @@ class DefaultModelLoader(BaseModelLoader):
         return model
 
     def _prepare_weights(
-        self, model_name_or_path: str, revision: Optional[str], fall_back_to_pt: bool
+        self,
+        model_name_or_path: str,
+        revision: Optional[str],
+        fall_back_to_pt: bool,
+        allow_patterns_overrides: Optional[list[str]] = None,
+        safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str], bool]:
         """Prepare weights for the model.
 
@@ -472,20 +713,22 @@ class DefaultModelLoader(BaseModelLoader):
         is_local = os.path.isdir(model_name_or_path)
         load_format = self.load_config.load_format
         use_safetensors = False
-        index_file = SAFE_WEIGHTS_INDEX_NAME
+        index_file = safetensors_index_file
         # Some quantized models use .pt files for storing the weights.
         if load_format == LoadFormat.AUTO:
             allow_patterns = ["*.safetensors", "*.bin"]
-        elif (
-            load_format == LoadFormat.SAFETENSORS
-            or load_format == LoadFormat.FASTSAFETENSORS
+        elif load_format in (
+            LoadFormat.SAFETENSORS,
+            LoadFormat.FASTSAFETENSORS,
+            LoadFormat.INSTANTTENSOR,
         ):
             use_safetensors = True
             allow_patterns = ["*.safetensors"]
         elif load_format == LoadFormat.MISTRAL:
             use_safetensors = True
             allow_patterns = ["consolidated*.safetensors"]
-            index_file = "consolidated.safetensors.index.json"
+            if index_file is not None:
+                index_file = "consolidated.safetensors.index.json"
         elif load_format == LoadFormat.PT:
             allow_patterns = ["*.pt"]
         elif load_format == LoadFormat.NPCACHE:
@@ -500,6 +743,9 @@ class DefaultModelLoader(BaseModelLoader):
         if fall_back_to_pt:
             allow_patterns += ["*.pt"]
 
+        if allow_patterns_overrides is not None:
+            allow_patterns = allow_patterns_overrides
+
         if not is_local:
             hf_folder = download_weights_from_hf(
                 model_name_or_path,
@@ -511,8 +757,11 @@ class DefaultModelLoader(BaseModelLoader):
         else:
             hf_folder = model_name_or_path
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
@@ -520,13 +769,17 @@ class DefaultModelLoader(BaseModelLoader):
 
         hf_weights_files: List[str] = []
         for pattern in allow_patterns:
-            hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
+            hf_weights_files = [
+                path
+                for path in glob.glob(os.path.join(hf_folder, pattern))
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+            ]
             if len(hf_weights_files) > 0:
-                if pattern == "*.safetensors":
+                if pattern.endswith(".safetensors"):
                     use_safetensors = True
                 break
 
-        if use_safetensors:
+        if use_safetensors and index_file is not None:
             # For models like Mistral-7B-Instruct-v0.3
             # there are both sharded safetensors files and a consolidated
             # safetensors file. Using both breaks.
@@ -540,7 +793,12 @@ class DefaultModelLoader(BaseModelLoader):
                     revision,
                 )
             hf_weights_files = filter_duplicate_safetensors_files(
-                hf_weights_files, hf_folder, index_file
+                hf_weights_files,
+                hf_folder,
+                index_file,
+                allow_patterns=(
+                    allow_patterns if allow_patterns_overrides is not None else None
+                ),
             )
         else:
             hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
@@ -569,23 +827,67 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
+    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+        # Prefixing and draft layer remapping happen after file iteration.
+        if source.prefix or self.load_config.draft_model_idx is not None:
+            return files
+        return filter_safetensors_files_by_weight_name(
+            hf_weights_files=files,
+            is_unused_weight=source.is_unused_weight,
+        )
+
     def _get_weights_iterator(
-        self, source: Source
+        self,
+        source: Source,
+        *,
+        resolved_source: Optional[ResolvedSource] = None,
+        startup_prefetch_started: bool = False,
+        startup_prefetch_active: bool = False,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
-        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
-            source.model_or_path, source.revision, source.fall_back_to_pt
+
+        if resolved_source is None:
+            hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
+                source.model_or_path,
+                source.revision,
+                source.fall_back_to_pt,
+                source.allow_patterns_overrides,
+                source.safetensors_index_file,
+            )
+            if use_safetensors and source.model_config is not None:
+                hf_weights_files = maybe_add_mtp_safetensors(
+                    hf_weights_files,
+                    hf_folder,
+                    "model.safetensors.index.json",
+                    source.model_config.hf_config,
+                )
+            if use_safetensors:
+                hf_weights_files = self._select_safetensors_files(
+                    source=source, files=hf_weights_files
+                )
+        else:
+            hf_folder = resolved_source.hf_folder
+            hf_weights_files = list(resolved_source.weight_files)
+            use_safetensors = resolved_source.use_safetensors
+        _checkpoint_files[(source.model_or_path, source.revision)] = (
+            hf_folder,
+            tuple(hf_weights_files),
         )
 
-        if use_safetensors and source.model_config is not None:
-            hf_weights_files = maybe_add_mtp_safetensors(
-                hf_weights_files,
-                hf_folder,
-                "model.safetensors.index.json",
-                source.model_config.hf_config,
+        row_fp8_precision = (
+            get_row_fp8_precision(source.model_config.hf_config)
+            if source.model_config is not None
+            else None
+        )
+        apply_w8a8 = (
+            should_apply_row_fp8_w8a8_corrections(
+                row_fp8_precision, source.model_config.quantization
             )
+            if row_fp8_precision == "fp8" and source.model_config is not None
+            else False
+        )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -596,9 +898,29 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_folder,
                 hf_weights_files,
             )
+        elif self.load_config.load_format == LoadFormat.INSTANTTENSOR:
+            weights_iterator = instanttensor_weights_iterator(
+                hf_weights_files,
+                extra_config=extra_config,
+                load_group=self.load_config.load_group,
+            )
+            if row_fp8_precision in ("fp8", "nvfp4") and use_safetensors:
+                weights_iterator = expand_row_scale_weights(
+                    weights_iterator,
+                    apply_w8a8_corrections=apply_w8a8,
+                    known_tensor_names=read_safetensors_tensor_names(hf_weights_files),
+                )
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
-            weight_loader_prefetch = get_model().weight_loader_prefetch_checkpoints
+            configured_prefetch = get_model().weight_loader_prefetch_checkpoints
+            if configured_prefetch is None:
+                configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
+            start_iterator_prefetch = (
+                configured_prefetch and not startup_prefetch_started
+            )
+            concurrent_prefetch_active = (
+                startup_prefetch_active or start_iterator_prefetch
+            )
             prefetch_num_threads = get_model().weight_loader_prefetch_num_threads
             weight_loader_drop_cache_after_load = (
                 get_model().weight_loader_drop_cache_after_load
@@ -615,7 +937,7 @@ class DefaultModelLoader(BaseModelLoader):
             # e.g. local NVMe, where prefetch is a no-op and multi-threading
             # helps.
             if (
-                weight_loader_prefetch
+                concurrent_prefetch_active
                 and not weight_loader_disable_mmap
                 and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
                 and use_multithread
@@ -623,8 +945,8 @@ class DefaultModelLoader(BaseModelLoader):
                     {"enable_multithread_load", "num_threads"} & extra_config.keys()
                 )
             ):
-                logger.warning(
-                    "--weight-loader-prefetch-checkpoints is enabled; falling "
+                logger.debug(
+                    "Checkpoint prefetching is active; falling "
                     "back to single-threaded weight loading to avoid I/O "
                     "oversubscription with the prefetch threads. Set "
                     "enable_multithread_load=true in --model-loader-extra-config "
@@ -639,6 +961,35 @@ class DefaultModelLoader(BaseModelLoader):
                     enable_gds=enable_gds,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                 )
+                if row_fp8_precision in ("fp8", "nvfp4"):
+                    weights_iterator = expand_row_scale_weights(
+                        weights_iterator,
+                        apply_w8a8_corrections=apply_w8a8,
+                        known_tensor_names=read_safetensors_tensor_names(
+                            hf_weights_files
+                        ),
+                    )
+            elif row_fp8_precision in ("fp8", "nvfp4"):
+                prefetch_fn = (
+                    (
+                        lambda files=sorted(hf_weights_files), n=prefetch_num_threads: (
+                            _prefetch_all_checkpoints(files, num_threads=n)
+                        )
+                    )
+                    if start_iterator_prefetch and not weight_loader_disable_mmap
+                    else None
+                )
+                weights_iterator = row_fp8_safetensors_weights_iterator(
+                    hf_weights_files,
+                    apply_w8a8_corrections=apply_w8a8,
+                    disable_mmap=weight_loader_disable_mmap,
+                    prefetch_fn=prefetch_fn,
+                    drop_cache_fn=(
+                        _drop_file_cache_after_load
+                        if weight_loader_drop_cache_after_load
+                        else None
+                    ),
+                )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
                     hf_weights_files,
@@ -646,21 +997,32 @@ class DefaultModelLoader(BaseModelLoader):
                         "num_threads", self.DEFAULT_NUM_THREADS
                     ),
                     disable_mmap=weight_loader_disable_mmap,
-                    prefetch=weight_loader_prefetch,
+                    prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    max_inflight_bytes=extra_config.get("max_inflight_bytes"),
                 )
             else:
+                if "max_inflight_bytes" in extra_config:
+                    logger.warning(
+                        "max_inflight_bytes applies to the multithreaded loader "
+                        "only; ignored because it is not in use."
+                    )
                 weights_iterator = safetensors_weights_iterator(
                     hf_weights_files,
                     disable_mmap=weight_loader_disable_mmap,
-                    prefetch=weight_loader_prefetch,
+                    prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                 )
 
         else:
             if use_multithread:
+                if "max_inflight_bytes" in extra_config:
+                    logger.warning(
+                        "max_inflight_bytes applies to safetensors checkpoints "
+                        "only; ignored for .bin weights."
+                    )
                 weights_iterator = multi_thread_pt_weights_iterator(
                     hf_weights_files,
                     max_workers=extra_config.get(
@@ -675,8 +1037,6 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator, source.prefix, self.load_config.draft_model_idx
             )
 
-        if self.counter_before_loading_weights == 0.0:
-            self.counter_before_loading_weights = time.perf_counter()
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
@@ -715,6 +1075,143 @@ class DefaultModelLoader(BaseModelLoader):
         for source in secondary_weights:
             yield from self._get_weights_iterator(source)
 
+    def resolve_model_weights(
+        self,
+        model_config: ModelConfig,
+        model: nn.Module,
+    ) -> Tuple[ResolvedSource, ...]:
+        """Resolve all checkpoint files before background startup prefetching."""
+        sources = [DefaultModelLoader.Source.init_new(model_config, model)]
+        sources.extend(
+            cast(
+                Iterable[DefaultModelLoader.Source],
+                getattr(model, "secondary_weights", ()),
+            )
+        )
+
+        resolved_sources = []
+        for source in sources:
+            hf_folder, weight_files, use_safetensors = self._prepare_weights(
+                source.model_or_path,
+                source.revision,
+                source.fall_back_to_pt,
+                source.allow_patterns_overrides,
+                source.safetensors_index_file,
+            )
+            if use_safetensors and source.model_config is not None:
+                weight_files = maybe_add_mtp_safetensors(
+                    weight_files,
+                    hf_folder,
+                    "model.safetensors.index.json",
+                    source.model_config.hf_config,
+                )
+            if use_safetensors:
+                weight_files = self._select_safetensors_files(
+                    source=source, files=weight_files
+                )
+            resolved_sources.append(
+                DefaultModelLoader.ResolvedSource(
+                    source=source,
+                    hf_folder=hf_folder,
+                    weight_files=tuple(weight_files),
+                    use_safetensors=use_safetensors,
+                )
+            )
+        return tuple(resolved_sources)
+
+    @staticmethod
+    def start_checkpoint_prefetch(
+        resolved_sources: Tuple[ResolvedSource, ...],
+        *,
+        num_threads: int,
+    ) -> CheckpointFilePrefetchHandle:
+        """Start CPU-only page-cache staging for already-resolved sources."""
+        if not all(source.use_safetensors for source in resolved_sources):
+            raise ValueError(
+                "Startup weight-loading overlap requires safetensors checkpoints"
+            )
+        weight_files = sorted(
+            {path for source in resolved_sources for path in source.weight_files}
+        )
+        return _prefetch_all_checkpoints(weight_files, num_threads=num_threads)
+
+    def initialize_model_for_startup(
+        self,
+        *,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+    ) -> nn.Module:
+        """Build the final model structure and GPU parameter storage."""
+        target_device = torch.device(device_config.device)
+        quant_config = self.model_quant_config(model_config)
+        with set_default_torch_dtype(model_config.dtype):
+            with target_device:
+                model = _initialize_model(
+                    model_config,
+                    self.load_config,
+                    quant_config,
+                )
+        return model
+
+    def prepare_model_for_capture(
+        self,
+        *,
+        model: nn.Module,
+        model_config: ModelConfig,
+    ) -> nn.Module:
+        """Initialize final storage with values safe for graph warmup.
+
+        Mirrors the post-initialization sequence of ``DummyModelLoader``, except
+        that parameters are filled with a detectable sentinel instead of random
+        values so ``commit_model_weights`` can prove every one of them was
+        replaced.
+
+        Note that this runs ``process_weights_after_loading`` on the sentinel
+        values, and ``commit_model_weights`` runs it again on the real weights,
+        so overlap invokes it once more than the serial path. That is safe for
+        the currently supported matrix, where the CUDA unquantized path is a
+        no-op, and it is not covered by the storage manifest, which proves
+        tensor identity rather than idempotence. Any quantization method that
+        mutates weights in place therefore has to be evaluated here before its
+        configuration is added to the supported set.
+        """
+        with set_default_torch_dtype(model_config.dtype):
+            initialize_capture_safe_weights(model)
+            post_load_weights(model)
+            for _, module in model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+                if quant_method is None:
+                    continue
+                quant_method.process_weights_after_loading(module)
+        return model.eval()
+
+    def commit_model_weights(
+        self,
+        *,
+        model: nn.Module,
+        model_config: ModelConfig,
+        resolved_sources: Tuple[ResolvedSource, ...],
+        target_device: torch.device,
+        startup_prefetch_active: bool,
+    ) -> None:
+        """Load real checkpoint values into a capture-ready model."""
+
+        def weights_iterator():
+            for resolved_source in resolved_sources:
+                yield from self._get_weights_iterator(
+                    resolved_source.source,
+                    resolved_source=resolved_source,
+                    startup_prefetch_started=True,
+                    startup_prefetch_active=startup_prefetch_active,
+                )
+
+        with set_default_torch_dtype(model_config.dtype):
+            self.load_weights_and_postprocess(
+                model,
+                weights_iterator(),
+                target_device,
+            )
+
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
             model_config.model_path, model_config.revision, fall_back_to_pt=True
@@ -735,20 +1232,22 @@ class DefaultModelLoader(BaseModelLoader):
         try:
             hf_config = AutoConfig.from_pretrained(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
                 local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             )
         except (KeyError, ValueError):
-            from sglang.srt.utils.hf_transformers_utils import get_config
+            from sglang.srt.hf_transformers import get_config
 
             hf_config = get_config(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
             )
         with init_empty_weights():
             torch_dtype = getattr(hf_config, "torch_dtype", torch.float16)
             model = AutoModelForCausalLM.from_config(
-                hf_config, torch_dtype=torch_dtype, trust_remote_code=True
+                hf_config,
+                torch_dtype=torch_dtype,
+                trust_remote_code=model_config.trust_remote_code,
             )
         max_memory = get_max_memory()
         inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
@@ -776,7 +1275,7 @@ class DefaultModelLoader(BaseModelLoader):
             config=hf_config,
             device_map=device_map,
             **model_kwargs,
-            trust_remote_code=True,
+            trust_remote_code=model_config.trust_remote_code,
             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
         )
         # Handle both legacy modelopt_quant and unified quantization flags
@@ -799,6 +1298,37 @@ class DefaultModelLoader(BaseModelLoader):
 
         return model
 
+    def construct_model(
+        self,
+        *,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+    ) -> nn.Module:
+        """Construct the model on ``device_config.device`` before loading weights."""
+        target_device = torch.device(device_config.device)
+        quant_config = self.model_quant_config(model_config)
+        with set_default_torch_dtype(model_config.dtype), target_device:
+            return _initialize_model(
+                model_config,
+                self.load_config,
+                quant_config,
+            )
+
+    def load_weights(
+        self,
+        *,
+        model: nn.Module,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+    ) -> nn.Module:
+        """Load checkpoint weights into a constructed ``model`` and post-process."""
+        target_device = torch.device(device_config.device)
+        with set_default_torch_dtype(model_config.dtype):
+            self.load_weights_and_postprocess(
+                model, self._get_all_weights(model_config, model), target_device
+            )
+        return model.eval()
+
     def load_model(
         self,
         *,
@@ -813,25 +1343,22 @@ class DefaultModelLoader(BaseModelLoader):
             # For full ModelOpt quantization, use ModelOptModelLoader
             return model.eval()
 
-        target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = _initialize_model(
-                    model_config,
-                    self.load_config,
-                    quant_config,
-                )
-
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
-
-        self.counter_after_loading_weights = time.perf_counter()
-        return model.eval()
+        model = self.construct_model(
+            model_config=model_config, device_config=device_config
+        )
+        return self.load_weights(
+            model=model, model_config=model_config, device_config=device_config
+        )
 
     @staticmethod
     def load_weights_and_postprocess(model, weights, target_device):
+        DefaultModelLoader.load_weights_only(model, weights, target_device)
+        DefaultModelLoader.postprocess_weights(model, target_device)
+
+    @staticmethod
+    def load_weights_only(
+        model, weights, target_device, *, validate_complete: bool = True
+    ):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
             peak_memory = torch.cuda.max_memory_allocated()
@@ -860,22 +1387,11 @@ class DefaultModelLoader(BaseModelLoader):
                 for name, loaded_weight in weights
             )
 
-        if is_nvfp4_online or is_modelopt_fp4_online:
-            # Scope exact FP4 quantization math to load-time conversion only;
-            # restore the original environment before serving starts.
-            with temp_set_env(
-                FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH="1",
-                FLASHINFER_NVFP4_4OVER6="1",
-                FLASHINFER_NVFP4_4OVER6_E4M3_USE_256="0",
-                FLASHINFER_NVFP4_4OVER6_ERR_MODE="MSE",
-                FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH="1",
-            ):
-                model.load_weights(weights)
-            if target_device.type == "cuda":
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-        else:
-            model.load_weights(weights)
+        weights = monokernel_weights_iterator(model=model, weights=weights)
+        _load_validated_weights(model, weights, validate_complete=validate_complete)
+        if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
@@ -887,16 +1403,30 @@ class DefaultModelLoader(BaseModelLoader):
                 f"{memory_start - memory_end:.3f}",
             )
 
-        for _, module in model.named_modules():
-            quant_method = getattr(module, "quant_method", None)
-            if quant_method is not None:
-                # When quant methods need to process weights after loading
-                # (for repacking, quantizing, etc), they expect parameters
-                # to be on the global target device. This scope is for the
-                # case where cpu offloading is used, where we will move the
-                # parameters onto device for processing and back off after.
+    @staticmethod
+    def postprocess_weights(model, target_device):
+        if QuantizedRLModelLoader.is_reload_scenario(model):
+            return
+        for module, quant_method in _modules_with_quant_method(model):
+            # When quant methods need to process weights after loading
+            # (for repacking, quantizing, etc), they expect parameters
+            # to be on the global target device. This scope is for the
+            # case where cpu offloading is used, where we will move the
+            # parameters onto device for processing and back off after.
+            with device_loading_context(module, target_device):
+                quant_method.process_weights_after_loading(module)
+        finalize_gfx115_weight_padding(model)
+
+    @staticmethod
+    def restore_weights_before_loading(model, target_device):
+        """Undo in-place quant packing so fresh weights can be loaded."""
+        if QuantizedRLModelLoader.is_reload_scenario(model):
+            return
+        for module, quant_method in _modules_with_quant_method(model):
+            # AMX packing and the MXFP4 backend wrappers are duck-typed and cannot restore
+            if isinstance(quant_method, QuantizeMethodBase):
                 with device_loading_context(module, target_device):
-                    quant_method.process_weights_after_loading(module)
+                    quant_method.restore_weights_before_loading(module)
 
 
 class LayeredModelLoader(DefaultModelLoader):
@@ -914,11 +1444,8 @@ class LayeredModelLoader(DefaultModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-        from sglang.srt.layers.torchao_utils import apply_torchao_config_to_model
-
-        torchao_config = get_exec().graph.torchao_config
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             # Create model on meta device
@@ -957,30 +1484,20 @@ class LayeredModelLoader(DefaultModelLoader):
                     fqn_path,
                     weights,
                 )
-                # Quantize weights if applicable
-                if torchao_config and "proj" in fqn_path:
-                    # Note: `None` here is needed to indicate no filter, see
-                    # `apply_torchao_config_to_model` for details.
-                    apply_torchao_config_to_model(module, torchao_config, None)
 
             # Start calling on root module
             fill_module(model, [], weights)
-
-        if torchao_config:
-            model.torchao_applied = True
 
         return model.eval()
 
 
 class QuantizedRLModelLoader(DefaultModelLoader):
-    """
-    Model loader for RL training with FP8 quantization (profile-free, native SGLang).
+    """FP8 RL loader for audited Qwen2 (legacy/v2) and Qwen3 native loaders.
 
-    Workflow:
-      1. Initial load: Load base model → Record state → Apply FP8 quantization
-      2. Training Actor in full precision
-      3. Reload: Trainer sends full precision weights → Quantize to FP8 → Copy to original memory
-      4. Use torch.as_strided to preserve memory locations across reloads
+    Initial loads record native parameter loaders before quantization. Reloads
+    invoke the native loader once, deferring FP8 writes; each local destination
+    is staged and quantized into its existing FP8 weight and scale buffers.
+    Unsupported native loaders are rejected before initialization loads weights.
 
     Usage:
       --model-path Qwen/Qwen2.5-7B --quantization fp8 --load-format flash_rl
@@ -998,23 +1515,6 @@ class QuantizedRLModelLoader(DefaultModelLoader):
         "_assert_and_load",
     ]
 
-    # Parameters to skip during FP8 quantization (matches FlashRL's exclude_list)
-    SKIP_QUANTIZATION_PARAMS = [
-        "weight_scale",
-        "input_scale",
-        "output_scale",
-        ".bias",
-        "lm_head.weight",
-        "model.norm.weight",
-        "embed_tokens",  # BF16 params
-        "rotary_emb.inv_freq",
-        "rotary_emb.cos_cached",
-        "rotary_emb.sin_cached",
-        "projector",
-        "input_layernorm.weight",
-        "post_attention_layernorm.weight",  # LayerNorms
-    ]
-
     # Stacked parameters (Qwen2): shards loaded separately, then combined
     STACKED_PARAMS_MAPPING = [
         ("qkv_proj", ["q_proj", "k_proj", "v_proj"]),
@@ -1029,17 +1529,25 @@ class QuantizedRLModelLoader(DefaultModelLoader):
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         logger.info("[QuantizedRL] Profile-free FP8 quantization enabled")
-        self._initial_load_complete = False
 
     def _prepare_weights(
-        self, model_name_or_path: str, revision: Optional[str], fall_back_to_pt: bool
+        self,
+        model_name_or_path: str,
+        revision: Optional[str],
+        fall_back_to_pt: bool,
+        allow_patterns_overrides: Optional[list[str]] = None,
+        safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
     ):
         """Standard weight preparation using base model path."""
         logger.info(f"[QuantizedRL] Loading from base model: {model_name_or_path}")
         temp_config = LoadConfig(load_format=LoadFormat.AUTO)
         temp_loader = DefaultModelLoader(temp_config)
         return temp_loader._prepare_weights(
-            model_name_or_path, revision, fall_back_to_pt
+            model_name_or_path,
+            revision,
+            fall_back_to_pt,
+            allow_patterns_overrides,
+            safetensors_index_file,
         )
 
     @staticmethod
@@ -1059,6 +1567,14 @@ class QuantizedRLModelLoader(DefaultModelLoader):
         logger.info("[QuantizedRL] Initial load with FP8 quantization")
 
         original_load_weights = model.load_weights
+        native = getattr(original_load_weights, "__func__", original_load_weights)
+        if getattr(native, "_supports_quantized_rl_reload", None) is not native:
+            raise ValueError(
+                f"FlashRL does not support {type(model).__name__}.load_weights: "
+                "the native loader has not declared the deferred FP8-write contract. "
+                "Supported native loaders are Qwen2ForCausalLM (legacy/v2) and "
+                "Qwen3ForCausalLM; use a regular load format for other models."
+            )
 
         def load_weights_proxy(weights):
             if QuantizedRLModelLoader.is_reload_scenario(model):
@@ -1109,7 +1625,6 @@ class QuantizedRLModelLoader(DefaultModelLoader):
                     quant_method.process_weights_after_loading(module)
 
         model.flash_rl_initial_load_complete = True
-        self._initial_load_complete = True
         logger.info("[QuantizedRL] Initial load complete")
 
     @staticmethod
@@ -1118,331 +1633,179 @@ class QuantizedRLModelLoader(DefaultModelLoader):
         return (
             hasattr(model, "original_weights_rebuild_keys")
             and hasattr(model, "recorded_loader")
-            and getattr(model, "flash_rl_initial_load_complete", False)
+            and getattr(model, "flash_rl_initial_load_complete", False) is True
         )
-
-    @staticmethod
-    def _is_stacked_param(name):
-        """Check if parameter is stacked (qkv_proj, gate_up_proj)."""
-        for stacked_name, _ in QuantizedRLModelLoader.STACKED_PARAMS_MAPPING:
-            if stacked_name in name:
-                return True
-        return False
 
     @staticmethod
     def _resolve_stacked_info(name: str) -> Tuple[str, Optional[str], Optional[Any]]:
         for target, shard_names in QuantizedRLModelLoader.STACKED_PARAMS_MAPPING:
             for idx, shard in enumerate(shard_names):
-                if shard in name:
+                components = name.split(".")
+                if shard in components:
+                    components[components.index(shard)] = target
                     shard_id = (
-                        QuantizedRLModelLoader._QKV_SHARD_ALIASES.get(shard, shard)
+                        QuantizedRLModelLoader._QKV_SHARD_ALIASES[shard]
                         if target == "qkv_proj"
                         else idx
                     )
-                    return name.replace(shard, target), target, shard_id
+                    return ".".join(components), target, shard_id
         return name, None, None
 
     @staticmethod
-    def _store_quantized_scale(
-        scale_store: Dict[str, Union[torch.Tensor, Dict[Any, torch.Tensor]]],
-        name: str,
-        scale: torch.Tensor,
-    ) -> None:
-        param_name, stacked_key, shard_id = (
-            QuantizedRLModelLoader._resolve_stacked_info(name)
-        )
-        if stacked_key is None:
-            scale_store[param_name] = scale
-        else:
-            shard_dict = scale_store.setdefault(param_name, {})
-            assert isinstance(shard_dict, dict)
-            shard_dict[shard_id] = scale
-
-    @staticmethod
-    def _apply_scale_update(
-        all_params: Dict[str, torch.nn.Parameter],
-        param_name: str,
-        scale_info: Union[torch.Tensor, Dict[Any, torch.Tensor], None],
-    ) -> None:
-        if scale_info is None:
-            return
-        # Get tp rank and size
-        tp_rank = get_parallel().tp_rank
-        tp_size = get_parallel().tp_size
-
-        def _get_tp_sharded_scale(full_scale_tensor):
-            """Get tp sharded scale from full scale tensor"""
-            if tp_size == 1:
-                return full_scale_tensor
-
-            full_dim = full_scale_tensor.shape[0]
-            shard_dim = full_dim // tp_size
-            start_idx = tp_rank * shard_dim
-            end_idx = start_idx + shard_dim
-            return full_scale_tensor[start_idx:end_idx]
-
-        if param_name.endswith(".weight"):
-            scale_param_name = f"{param_name[:-7]}.weight_scale"
-        else:
-            scale_param_name = f"{param_name}.weight_scale"
-
-        scale_param = all_params.get(scale_param_name)
-        if scale_param is None:
-            logger.warning(
-                "[QuantizedRL] Scale parameter not found: %s", scale_param_name
-            )
-            return
-        if isinstance(scale_info, torch.Tensor):
-            new_scale = scale_info.t().contiguous()
-            if scale_param.data.shape == new_scale.shape:
-                scale_param.data.copy_(new_scale)
-            else:
-                logger.warning(
-                    "[QuantizedRL] Scale shape mismatch for %s: expected %s, got %s",
-                    scale_param_name,
-                    scale_param.data.shape,
-                    new_scale.shape,
-                )
-        else:
-            stacked_key = next(
-                (
-                    target
-                    for target, _ in QuantizedRLModelLoader.STACKED_PARAMS_MAPPING
-                    if target in param_name
-                ),
-                None,
-            )
-            shard_names = next(
-                (
-                    names
-                    for target, names in QuantizedRLModelLoader.STACKED_PARAMS_MAPPING
-                    if target == stacked_key
-                ),
-                [],
-            )
-            rows_per_shard = scale_param.data.shape[-1] // max(len(shard_names), 1)
-            if rows_per_shard * len(shard_names) != scale_param.data.shape[-1]:
-                logger.warning(
-                    f"Scale param shape {scale_param.data.shape[-1]} not divisible by {len(shard_names)}"
-                )
-            offset = 0
-            for idx, shard in enumerate(shard_names):
-                shard_id = (
-                    QuantizedRLModelLoader._QKV_SHARD_ALIASES.get(shard, shard)
-                    if stacked_key == "qkv_proj"
-                    else idx
-                )
-                shard_scale = scale_info.get(shard_id)
-                shard_scale = _get_tp_sharded_scale(shard_scale)
-                if shard_scale is None:
-                    offset += rows_per_shard
-                    continue
-                shard_rows = shard_scale.shape[0]
-                start = offset
-                end = start + shard_rows
-                scale_param.data[..., start:end] = shard_scale.t().contiguous()
-                offset = end
-
-    @staticmethod
     def rebinding_and_load_weights(model, first_time_load_weights, weights):
-        """
-        Reload: VERL sends BF16 → Quantize to FP8 → Copy to original memory.
-
-        Flow: Reset params → Restore attributes → Quantize in iterator → Load → Copy back
-        """
-        logger.info("[QuantizedRL] Reload: Updating weights with FP8 quantization")
+        """Shard new BF16 weights natively, then quantize into their original buffers."""
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            per_token_group_quant_fp8,
+        )
+        from sglang.srt.layers.quantization.fp8_utils import input_to_float8
 
         weights_list = list(weights)
+        for name, _ in weights_list:
+            if name.startswith(("layers.", "embed_tokens.", "norm.")):
+                raise ValueError(
+                    f"FlashRL reload requires canonical checkpoint names: {name!r} "
+                    "must include the 'model.' prefix."
+                )
         updated_param_names, is_last_update = (
             QuantizedRLModelLoader._get_updated_params(weights_list, model)
         )
-
-        # Save current FP8 parameter data pointers
-        existing_params = dict(model.named_parameters())
-        current_param_data = {}
-        for name in updated_param_names:
-            if name in existing_params:
-                current_param_data[name] = existing_params[name].data
-
-        # Reset to pre-quantization shape using torch.as_strided
-        # Keeps same storage, just changes view - critical for memory preservation
-        for name, rebuild_info in model.original_weights_rebuild_keys.items():
-            if name in updated_param_names and name in existing_params:
-                existing_params[name].data = torch.as_strided(
-                    # Note: avoid clone here
-                    existing_params[name].data.clone(),
-                    rebuild_info["shape"],
-                    rebuild_info["stride"],
-                )
-
-        # Restore weight loader attributes (only if missing)
-        for k, loader_dict in model.recorded_loader.items():
-            for param_name, loader in loader_dict.items():
-                if param_name in updated_param_names and param_name in existing_params:
-                    param = existing_params[param_name]
-                    if not hasattr(param, k):
-                        if callable(loader):
-                            if hasattr(loader, "__self__"):
-                                setattr(param, k, loader)
-                            else:
-                                setattr(
-                                    param,
-                                    k,
-                                    QuantizedRLModelLoader._bind_method_to_cls(
-                                        loader, param
-                                    ),
-                                )
-                        else:
-                            setattr(param, k, loader)
-
-        del existing_params
-
-        # Quantize BF16 weights to FP8 in iterator (before weight_loader)
-        # Store scales for later update
-        quantized_scales: Dict[str, Union[torch.Tensor, Dict[Any, torch.Tensor]]] = {}
-
-        def quantize_weights_iterator(weights_iter):
-            """Quantize individual shards before weight_loader stacks them."""
-            from sglang.kernels.ops.quantization.fp8_kernel import (
-                per_token_group_quant_fp8,
+        params = dict(model.named_parameters())
+        grouped = collections.defaultdict(list)
+        complete_params = set()
+        for source_name, weight in weights_list:
+            name, _, shard_id = QuantizedRLModelLoader._resolve_stacked_info(
+                source_name
             )
+            grouped[name].append((source_name, weight))
+            if shard_id is None:
+                complete_params.add(name)
 
-            for name, weight in weights_iter:
-                if any(
-                    skip in name
-                    for skip in QuantizedRLModelLoader.SKIP_QUANTIZATION_PARAMS
-                ):
-                    logger.info(f"[QuantizedRL] Skip: {name} ({weight.dtype})")
-                    yield (name, weight)
-                elif weight.dtype in [torch.bfloat16, torch.float32, torch.float16]:
-                    qweight, scale = per_token_group_quant_fp8(weight, weight.shape[-1])
-                    logger.info(f"[QuantizedRL] Quantize: {name} {weight.dtype}→FP8")
-                    QuantizedRLModelLoader._store_quantized_scale(
-                        quantized_scales, name, scale
+        row_masks = {}
+        # Check coverage before modifying any model parameter. Per-tensor
+        # quantization needs the original BF16 values for every destination row.
+        for name, sources in grouped.items():
+            if name not in params or params[name].dtype not in (
+                torch.float8_e4m3fn,
+                torch.float8_e4m3fnuz,
+            ):
+                continue
+            rebuild = model.original_weights_rebuild_keys[name]
+            layer = model.get_submodule(name.rpartition(".")[0])
+            per_channel = layer.weight_scale.shape == (1, rebuild["shape"][0])
+            if name in complete_params:
+                row_masks[name] = (None, per_channel)
+                continue
+            marker = nn.Parameter(
+                torch.zeros((rebuild["shape"][0], 1), device="cpu"), requires_grad=False
+            )
+            marker.output_dim = 0
+            for source_name, weight in sources:
+                _, _, shard_id = QuantizedRLModelLoader._resolve_stacked_info(
+                    source_name
+                )
+                args = () if shard_id is None else (shard_id,)
+                layer.weight_loader(
+                    marker, torch.ones((weight.shape[0], 1), device="cpu"), *args
+                )
+            rows = marker.data[:, 0].bool()
+            if not per_channel and not rows.all():
+                raise ValueError(
+                    f"Partial per-tensor FP8 update for {name}: supply all destination "
+                    "rows in the same update call, including inside a weight-update session."
+                )
+            row_masks[name] = (rows, per_channel)
+
+        # Defer only FP8 writes so one native call preserves cross-key lookups
+        # and the order of non-FP8 loads, including tied embeddings.
+        writes = collections.defaultdict(list)
+        native_loaders = {}
+        for name in row_masks:
+            param = params[name]
+            for key, loaders in model.recorded_loader.items():
+                if name in loaders and not hasattr(param, key):
+                    loader = loaders[name]
+                    setattr(
+                        param,
+                        key,
+                        QuantizedRLModelLoader._bind_method_to_cls(loader, param)
+                        if callable(loader)
+                        else loader,
                     )
-                    yield (name, qweight)
+            native_loaders[name] = param.weight_loader
+
+            def record_write(*args, _name=name, **kwargs):
+                writes[_name].append((args, kwargs))
+
+            param.weight_loader = record_write
+        try:
+            first_time_load_weights(weights_list)
+        finally:
+            for name, loader in native_loaders.items():
+                params[name].weight_loader = loader
+
+        for name, calls in writes.items():
+            param = params[name]
+            data = param.data
+            rebuild = model.original_weights_rebuild_keys[name]
+            layer = model.get_submodule(name.rpartition(".")[0])
+            rows, per_channel = row_masks[name]
+            complete = rows is None or bool(rows.all())
+            staging = torch.empty_strided(
+                rebuild["shape"],
+                rebuild["stride"],
+                dtype=rebuild["dtype"],
+                device=data.device,
+            )
+            param.data = staging
+            try:
+                for args, kwargs in calls:
+                    native_loaders[name](*args, **kwargs)
+                local_weight = torch.as_strided(
+                    data, rebuild["shape"], rebuild["stride"]
+                )
+                if per_channel:
+                    # Untouched rows never pass through dequantization.
+                    if complete:
+                        ranges = [(0, staging.shape[0])]
+                    else:
+                        padded = torch.cat((rows.new_zeros(1), rows, rows.new_zeros(1)))
+                        edges = (padded[1:] != padded[:-1]).nonzero().flatten().tolist()
+                        ranges = zip(edges[::2], edges[1::2])
+                    for begin, end in ranges:
+                        per_token_group_quant_fp8(
+                            staging[begin:end],
+                            staging.shape[-1],
+                            output_q=local_weight[begin:end],
+                            output_s=layer.weight_scale.data[:, begin:end].t(),
+                        )
                 else:
-                    logger.info(f"[QuantizedRL] Keep: {name} ({weight.dtype})")
-                    yield (name, weight)
+                    _, scale = input_to_float8(
+                        staging, dtype=data.dtype, out=local_weight
+                    )
+                    layer.weight_scale.data.copy_(scale)
+            finally:
+                param.data = data
+                # No BF16 destination survives to the next destination or call.
+                del staging
 
-        # Load quantized weights (weight_loader stacks FP8 shards)
-        first_time_load_weights(quantize_weights_iterator(iter(weights_list)))
-
-        # Copy back to original FP8 memory locations and update scales
-        all_params = dict(model.named_parameters())
-
-        for name in updated_param_names:
-            if name not in all_params or name not in current_param_data:
-                continue
-            if any(
-                skip in name for skip in QuantizedRLModelLoader.SKIP_QUANTIZATION_PARAMS
-            ):
-                continue
-
-            new_param = all_params[name]
-            old_fp8_data = current_param_data[name]
-
-            # Handle embeddings/lm_head (BF16) and quantized weights (FP8)
-            if "embed_tokens" in name or "lm_head" in name:
-                old_fp8_data.copy_(new_param.data)
-                new_param.data = old_fp8_data
-            elif (
-                new_param.dtype == torch.float8_e4m3fn
-                and old_fp8_data.dtype == torch.float8_e4m3fn
-            ):
-                # FP8: Use strided view for transposed storage
-                strided_data = torch.as_strided(
-                    new_param.data, old_fp8_data.shape, old_fp8_data.stride()
-                )
-                old_fp8_data.copy_(strided_data)
-                new_param.data = old_fp8_data
-                QuantizedRLModelLoader._apply_scale_update(
-                    all_params,
-                    name,
-                    quantized_scales.get(name),
-                )
-            elif new_param.dtype == old_fp8_data.dtype:
-                # Same dtype (LayerNorm, etc.): Direct copy
-                old_fp8_data.copy_(new_param.data)
-                new_param.data = old_fp8_data
-            else:
-                raise RuntimeError(
-                    f"Unexpected dtype mismatch for {name}: "
-                    f"new={new_param.dtype}, old={old_fp8_data.dtype}"
-                )
-
-        # Cleanup
-        del current_param_data
         if is_last_update:
             gc.collect()
             current_platform.empty_cache()
-
-        logger.info("[QuantizedRL] Reload complete")
         return updated_param_names, is_last_update
 
     @staticmethod
     def _get_updated_params(weights_list, model):
-        """Identify which parameters need updating from incoming weights."""
-        stacked_params_mapping = [
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
-
-        params_dict = dict(model.named_parameters())
-        updated_params = set()
+        """Resolve checkpoint names to parameters owned by this model shard."""
+        params = dict(model.named_parameters())
+        updated = set()
         is_last_update = False
-
         for name, _ in weights_list:
             if name == "lm_head.weight":
                 is_last_update = True
-
-            if any(
-                skip in name for skip in QuantizedRLModelLoader.SKIP_QUANTIZATION_PARAMS
-            ):
-                continue
-
-            from sglang.srt.layers.utils import get_layer_id
-
-            # Skip params outside layer range (for pipeline parallelism)
-            layer_id = get_layer_id(name)
-            if (
-                layer_id is not None
-                and hasattr(model, "start_layer")
-                and (layer_id < model.start_layer or layer_id >= model.end_layer)
-            ):
-                continue
-
-            # Skip tied embeddings and vision tower params
-            if (
-                hasattr(model, "config")
-                and model.config.tie_word_embeddings
-                and "lm_head.weight" in name
-            ):
-                continue
-            if name.startswith("model.vision_tower") and name not in params_dict:
-                continue
-
-            # Map stacked param shards (q/k/v_proj → qkv_proj)
-            mapped = False
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name in name:
-                    name = name.replace(weight_name, param_name)
-                    if name.endswith(".bias") and name not in params_dict:
-                        continue
-                    updated_params.add(name)
-                    mapped = True
-                    break
-
-            if not mapped:
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if name in params_dict:
-                    updated_params.add(name)
-
-        return list(updated_params), is_last_update
+            name, _, _ = QuantizedRLModelLoader._resolve_stacked_info(name)
+            if name in params:
+                updated.add(name)
+        return sorted(updated), is_last_update
 
 
 class DummyModelLoader(BaseModelLoader):
@@ -1466,12 +1829,12 @@ class DummyModelLoader(BaseModelLoader):
         device_config: DeviceConfig,
     ) -> nn.Module:
 
-        if get_bool_env_var("SGL_CPU_QUANTIZATION"):
+        if envs.SGLANG_CPU_QUANTIZATION.get():
             return load_model_with_cpu_quantization(
                 self, model_config=model_config, device_config=device_config
             )
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -1485,20 +1848,21 @@ class DummyModelLoader(BaseModelLoader):
             # random values to the weights.
             initialize_dummy_weights(model)
 
-            _post_load_weights(model)
+            post_load_weights(model)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
                 if quant_method is not None:
-                    # Skip FusedMoE layers already quantized during init (FP8 or FP4)
-                    if (
-                        hasattr(module, "is_weights_quantized")
-                        and module.is_weights_quantized()
-                    ):
-                        continue
                     quant_method.process_weights_after_loading(module)
 
         return model.eval()
+
+
+def _checkpoint_shard_rank() -> int:
+    """The shard index of this rank's weights in a sharded or remote checkpoint:
+    the TP rank, offset by the pipeline stage so stages do not collide."""
+    parallel = get_parallel()
+    return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
 
 
 class ShardedStateLoader(BaseModelLoader):
@@ -1593,62 +1957,156 @@ class ShardedStateLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-        from safetensors.torch import safe_open
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
 
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
-                for _, module in model.named_modules():
+                padded_weights = {}
+                for module_name, module in model.named_modules():
                     quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        quant_method.process_weights_after_loading(module)
-            rank = get_parallel().tp_rank
-            pattern = os.path.join(
-                local_model_path,
-                self.pattern.format(rank=rank, part="*"),
+                    if quant_method is None:
+                        continue
+                    modelopt_fp8_triton = (
+                        isinstance(quant_method, ModelOptFp8MoEMethod)
+                        and quant_method.get_moe_runner_backend(module).is_triton()
+                    )
+                    if modelopt_fp8_triton:
+                        original_shapes = {
+                            name: module.get_parameter(name).shape
+                            for name in ("w13_weight", "w2_weight")
+                        }
+                    quant_method.process_weights_after_loading(module)
+                    if modelopt_fp8_triton:
+                        # Old Triton shards have no intermediate padding. Only
+                        # record weights whose physical layout actually changed.
+                        num_parts = 2 if module.moe_runner_config.is_gated else 1
+                        for name, split_dim, parts in (
+                            ("w13_weight", 1, num_parts),
+                            ("w2_weight", 2, 1),
+                        ):
+                            if (
+                                module.get_parameter(name).shape
+                                != original_shapes[name]
+                            ):
+                                key = f"{module_name}.{name}" if module_name else name
+                                padded_weights[key] = (
+                                    original_shapes[name],
+                                    split_dim,
+                                    parts,
+                                )
+                model._sharded_padded_weights = padded_weights
+            self._load_sharded_state_files(
+                model, model_config, local_model_path, padded_weights
             )
-            filepaths = glob.glob(pattern)
-            if not filepaths:
-                # TODO: support un-sharded checkpoints too
-                raise ValueError(
-                    f"Could not find checkpoint files '{pattern}', only "
-                    f"pre-sharded checkpoints are currently supported!"
-                )
-            state_dict = self._filter_subtensors(model.state_dict())
-            for path in filepaths:
-                with safe_open(path, framework="pt") as f:
-                    for key in f.keys():  # noqa: SIM118
-                        tensor = f.get_tensor(key)
-                        # If loading with LoRA enabled, additional padding may
-                        # be added to certain parameters. We only load into a
-                        # narrowed view of the parameter data.
-                        param_data = state_dict[key].data
-                        param_shape = state_dict[key].shape
-                        for dim, size in enumerate(tensor.shape):
-                            if size < param_shape[dim]:
-                                param_data = param_data.narrow(dim, 0, size)
-                        if tensor.shape != param_shape:
-                            logger.warning(
-                                "loading tensor of shape %s into "
-                                "parameter '%s' of shape %s",
-                                tensor.shape,
-                                key,
-                                param_shape,
-                            )
-                        param_data.copy_(tensor)
-                        state_dict.pop(key)
-            if state_dict:
-                raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
-
-            _post_load_weights(model)
 
         return model.eval()
+
+    def _load_sharded_state_files(
+        self,
+        model: nn.Module,
+        model_config: ModelConfig,
+        local_model_path: str,
+        padded_weights: Dict[str, tuple[torch.Size, int, int]],
+    ) -> None:
+        from safetensors.torch import safe_open
+
+        rank = _checkpoint_shard_rank()
+        pattern = os.path.join(
+            local_model_path,
+            self.pattern.format(rank=rank, part="*"),
+        )
+        filepaths = glob.glob(pattern)
+        if not filepaths:
+            # TODO: support un-sharded checkpoints too
+            raise ValueError(
+                f"Could not find checkpoint files '{pattern}', only "
+                f"pre-sharded checkpoints are currently supported!"
+            )
+        state_dict = self._filter_subtensors(model.state_dict())
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, state_dict
+        )
+        for path in filepaths:
+            with safe_open(path, framework="pt") as f:
+                for key in f.keys():  # noqa: SIM118
+                    if skipped_vision_prefixes and key.startswith(
+                        skipped_vision_prefixes
+                    ):
+                        continue
+                    tensor = f.get_tensor(key)
+                    if key in padded_weights and tensor.shape != state_dict[key].shape:
+                        original_shape, split_dim, num_parts = padded_weights[key]
+                        self._copy_padded_shard(
+                            destination=state_dict[key],
+                            source=tensor,
+                            original_shape=original_shape,
+                            split_dim=split_dim,
+                            num_parts=num_parts,
+                        )
+                        state_dict.pop(key)
+                        continue
+                    # If loading with LoRA enabled, additional padding may
+                    # be added to certain parameters. We only load into a
+                    # narrowed view of the parameter data.
+                    param_data = state_dict[key].data
+                    param_shape = state_dict[key].shape
+                    for dim, size in enumerate(tensor.shape):
+                        if size < param_shape[dim]:
+                            param_data = param_data.narrow(dim, 0, size)
+                    if tensor.shape != param_shape:
+                        logger.warning(
+                            "loading tensor of shape %s into "
+                            "parameter '%s' of shape %s",
+                            tensor.shape,
+                            key,
+                            param_shape,
+                        )
+                    param_data.copy_(tensor)
+                    state_dict.pop(key)
+        if state_dict:
+            raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
+
+        post_load_weights(model)
+
+    def reload_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
+        """Reload pre-sharded safetensors weights into an existing model in place."""
+        local_model_path = self._prepare_weights(
+            model_config.model_path, model_config.revision
+        )
+        # Only a model loaded from sharded state has a known, safe rollback
+        # layout. Never infer the unpadded dimensions from a replacement file.
+        self._load_sharded_state_files(
+            model, model_config, local_model_path, model._sharded_padded_weights
+        )
+
+    @staticmethod
+    def _copy_padded_shard(
+        destination: torch.Tensor,
+        source: torch.Tensor,
+        *,
+        original_shape: torch.Size,
+        split_dim: int,
+        num_parts: int,
+    ) -> None:
+        """Restore projections independently into a post-load-padded buffer."""
+        if source.shape != original_shape:
+            raise ValueError(
+                f"Unexpected processed shard shape {tuple(source.shape)}; "
+                f"expected {tuple(original_shape)} or {tuple(destination.shape)}"
+            )
+        destination.zero_()
+        for src, dst in zip(
+            source.chunk(num_parts, dim=split_dim),
+            destination.chunk(num_parts, dim=split_dim),
+        ):
+            dst.narrow(split_dim, 0, src.shape[split_dim]).copy_(src)
 
     @staticmethod
     def save_model(
@@ -1661,7 +2119,7 @@ class ShardedStateLoader(BaseModelLoader):
 
         if pattern is None:
             pattern = ShardedStateLoader.DEFAULT_PATTERN
-        rank = get_parallel().tp_rank
+        rank = _checkpoint_shard_rank()
         part_idx = 0
         total_size = 0
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
@@ -1732,7 +2190,9 @@ class PreshardedModelLoader(DefaultModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-        shard_config = self._collect_shard_config(model_config)
+        shard_config = self._collect_shard_config(
+            model_config, torch.device(device_config.device)
+        )
         presharded_dir = self._presharded_dir(model_config, shard_config)
         if self._presharded_ready(presharded_dir) and self._shard_config_matches(
             presharded_dir, shard_config
@@ -1769,21 +2229,30 @@ class PreshardedModelLoader(DefaultModelLoader):
             root = os.path.join(model_config.model_path, self.DEFAULT_SUBDIR)
         return os.path.join(root, subfolder)
 
-    def _collect_shard_config(self, model_config: ModelConfig) -> Dict[str, Any]:
+    def _collect_shard_config(
+        self, model_config: ModelConfig, target_device: Optional[torch.device] = None
+    ) -> Dict[str, Any]:
         def _safe(fn) -> int:
             try:
                 return fn()
-            except (AssertionError, AttributeError, RuntimeError):
+            except (AssertionError, AttributeError, RuntimeError, ValueError):
                 return 1
 
+        from sglang.srt.layers.dp_attention import get_moe_cp_size
+        from sglang.srt.layers.moe.utils import (
+            MoeRunnerBackend,
+            get_moe_a2a_backend,
+            get_moe_runner_backend,
+        )
+
         parallel = get_parallel()
-        return {
+        shard_config = {
             "tp": _safe(lambda: parallel.tp_size),
-            "dp": _safe(lambda: parallel.moe_dp_size),
+            "dp": _safe(get_moe_cp_size),
             "ep": _safe(lambda: parallel.moe_ep_size),
             "pp": _safe(lambda: parallel.pp_size),
             "moe_dense_tp_size": parallel.moe_dense_tp_size,
-            "moe_dp_size": configured_moe_dp_size(),
+            "moe_dp_size": get_parallel().moe_dp_size,
             "enable_dp_lm_head": parallel.enable_dp_lm_head,
             "enable_fp32_lm_head": get_exec().features.enable_fp32_lm_head,
             "quantization": model_config.quantization,
@@ -1795,6 +2264,30 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
+        if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
+            # The meta-model signature precedes post-load padding. Include the
+            # layout revision even when Triton is selected via a backend fallback.
+            shard_config["modelopt_fp8_moe_layout_version"] = 1
+        a2a_backend = get_moe_a2a_backend()
+        runner_backend = get_moe_runner_backend()
+        if runner_backend.is_flashinfer_cutedsl() and (
+            a2a_backend.is_none() or a2a_backend.is_flashinfer()
+        ):
+            from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+                use_cutedsl_moe_swap_ab,
+            )
+
+            # Presharded files contain processed rows; equal shapes do not
+            # distinguish old up64/gate64 weights from swap-AB up16/gate16.
+            shard_config["flashinfer_cutedsl_swap_ab"] = use_cutedsl_moe_swap_ab(
+                target_device or torch.device(current_platform.device_type)
+            )
+        elif runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+            # Presharded files store post-processed scales; equal shapes do not
+            # distinguish raw canonical scales from in-place swizzled atoms.
+            # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
+            shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        return shard_config
 
     @staticmethod
     def _normalize_init_expert_location(value: Optional[str]) -> Optional[str]:
@@ -1855,7 +2348,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 del _ROPE_DICT[k]
 
         try:
-            quant_config = _get_quantization_config(model_config, self.load_config)
+            quant_config = self.model_quant_config(model_config)
             with set_default_torch_dtype(model_config.dtype):
                 with torch.device("meta"):
                     meta_model = _initialize_model(
@@ -1886,9 +2379,9 @@ class PreshardedModelLoader(DefaultModelLoader):
         cls, local_sig: Optional[str]
     ) -> Optional[str]:
         try:
-            from sglang.srt.distributed import get_world_group
+            from sglang.srt.runtime_context import get_parallel
 
-            group = get_world_group()
+            group = get_parallel().world_group
             if group.world_size <= 1:
                 return local_sig
             all_sigs = group.all_gather_object(local_sig)
@@ -1908,21 +2401,21 @@ class PreshardedModelLoader(DefaultModelLoader):
 
     @staticmethod
     def _world_rank_and_size() -> Tuple[int, int]:
-        from sglang.srt.distributed import get_world_group
+        from sglang.srt.runtime_context import get_parallel
 
         try:
-            g = get_world_group()
+            g = get_parallel().world_group
             return g.rank_in_group, g.world_size
-        except (AssertionError, AttributeError):
+        except (AssertionError, AttributeError, RuntimeError):
             return 0, 1
 
     @staticmethod
     def _world_barrier() -> None:
-        from sglang.srt.distributed import get_world_group
+        from sglang.srt.runtime_context import get_parallel
 
         try:
-            get_world_group().barrier()
-        except (AssertionError, AttributeError):
+            get_parallel().world_group.barrier()
+        except (AssertionError, AttributeError, RuntimeError):
             pass
 
     @staticmethod
@@ -2018,14 +2511,8 @@ class PreshardedModelLoader(DefaultModelLoader):
     @staticmethod
     def _rebind_parameter_aliases(model: nn.Module) -> None:
         for _, module in model.named_modules():
-            gemma_w = getattr(module, "gemma_weight", None)
-            weight = getattr(module, "weight", None)
-            if (
-                isinstance(gemma_w, torch.Tensor)
-                and isinstance(weight, torch.nn.Parameter)
-                and gemma_w.shape == weight.shape
-            ):
-                torch.add(weight.data, 1.0, out=gemma_w)
+            if isinstance(module, GemmaRMSNorm):
+                module.refresh_gemma_weight()
 
             attn = getattr(module, "attn", None)
             conv1d = getattr(module, "conv1d", None)
@@ -2038,13 +2525,8 @@ class PreshardedModelLoader(DefaultModelLoader):
             if conv1d is None:
                 continue
             cweight = getattr(conv1d, "weight", None)
-            if cweight is not None and hasattr(attn, "conv_weights"):
-                if cweight.dim() == 3 and cweight.size(1) == 1:
-                    attn.conv_weights = cweight.view(cweight.size(0), cweight.size(2))
-                else:
-                    attn.conv_weights = (
-                        cweight.squeeze() if cweight.dim() > 2 else cweight
-                    )
+            if cweight is not None and isinstance(attn, RadixLinearAttention):
+                attn.refresh_conv_weights(cweight)
             if hasattr(conv1d, "bias") and hasattr(attn, "bias"):
                 attn.bias = conv1d.bias
 
@@ -2087,7 +2569,7 @@ class PreshardedModelLoader(DefaultModelLoader):
     ) -> nn.Module:
         self._ensure_presharded_dir_writable(presharded_dir)
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
@@ -2104,7 +2586,6 @@ class PreshardedModelLoader(DefaultModelLoader):
             del extras
             gc.collect()
 
-        self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
 
     def _dump_state_to_disk(
@@ -2443,7 +2924,7 @@ class PreshardedModelLoader(DefaultModelLoader):
         presharded_dir: str,
     ) -> nn.Module:
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
@@ -2515,7 +2996,6 @@ class PreshardedModelLoader(DefaultModelLoader):
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
 
-        self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
 
 
@@ -2774,7 +3254,6 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         for weight_name, weight_tensor in self._hf_weight_iter(
             hf_weights_files, use_safetensors
         ):
-
             if self._is_4bit_weight_name(weight_name):
                 continue
 
@@ -2798,7 +3277,6 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         for weight_name, weight_tensor in self._hf_weight_iter(
             hf_weights_files, use_safetensors
         ):
-
             if any(
                 target_module in weight_name for target_module in self.target_modules
             ) and weight_name.endswith(".weight"):
@@ -2808,7 +3286,6 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                     module in weight_name
                     for module in self.column_parallel_weights_modules
                 ):
-
                     total_size = weight_tensor.size(-1)
                     start_index = total_size // tp_size * tp_rank
                     end_index = total_size // tp_size * (tp_rank + 1)
@@ -2866,10 +3343,8 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         else:
             self.column_parallel_weights_modules = []
 
-        self.model_type = type(model).__name__
-
         logger.info(
-            "Loading weights with BitsAndBytes quantization. " " May take a while ..."
+            "Loading weights with BitsAndBytes quantization.  May take a while ..."
         )
 
         quant_config = getattr(model_config.hf_config, "quantization_config", None)
@@ -2881,8 +3356,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 pre_quant = True
             else:
                 raise ValueError(
-                    f"BitsAndBytes loader does not support {quant_method} "
-                    "quantization"
+                    f"BitsAndBytes loader does not support {quant_method} quantization"
                 )
 
         # The quant_states in pre_quantized models cannot work with a split
@@ -2901,11 +3375,14 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             model_config.model_path, model_config.revision, pre_quant, load_8bit
         )
 
-        model.load_weights(qweight_iterator)
+        _load_validated_weights(model, qweight_iterator)
 
         current_platform.empty_cache()
 
         param_dict = dict(model.named_parameters())
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, param_dict
+        )
         stacked_quant_state_dict: Dict[str, Dict[int, Any]] = {}
         model_type = model_config.hf_config.model_type
         for quant_param_name in quant_state_dict:
@@ -2939,6 +3416,13 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 )
 
             if quant_param_name not in param_dict:
+                if skipped_vision_prefixes and (
+                    non_stacked_param_name.startswith(skipped_vision_prefixes)
+                    or non_stacked_param_name.removeprefix("model.").startswith(
+                        skipped_vision_prefixes
+                    )
+                ):
+                    continue
                 raise ValueError(
                     f"Parameter {quant_param_name} not found in the model."
                 )
@@ -2983,7 +3467,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         device_config: DeviceConfig,
     ) -> nn.Module:
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(
@@ -2997,11 +3481,28 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         return model.eval()
 
 
+class LiLiCorrGGUFModelLoader(DefaultModelLoader):
+    """Load LiLiCorr GGUF weights through the existing ModelOpt NVFP4 methods."""
+
+    def download_model(self, model_config: ModelConfig) -> None:
+        if not os.path.isfile(model_config.model_path):
+            raise ValueError("LiLiCorr GGUF loading requires a local file")
+
+    def _get_all_weights(self, model_config: ModelConfig, model: nn.Module):
+        from sglang.srt.hf_transformers.lilicorr_gguf import lilicorr_gguf_weights
+
+        yield from lilicorr_gguf_weights(
+            model_config.model_path, model_config.hf_config
+        )
+
+
 class GGUFModelLoader(BaseModelLoader):
     """
     Model loader that can load GGUF files. This is useful for loading models
     that are quantized with GGUF and saved in the GGUF format. This loader
-    supports loading both full models and sharded models.
+    supports loading both full models and sharded models. Plain DFlash drafts
+    with F32/F16/BF16 weights share the target embedding and output head and
+    are loaded without quantization.
     """
 
     def __init__(self, load_config: LoadConfig):
@@ -3049,6 +3550,8 @@ class GGUFModelLoader(BaseModelLoader):
         # hack: ggufs have a different name than transformers
         if model_type == "cohere":
             model_type = "command-r"
+        elif model_type == "gemma4_text":
+            model_type = "gemma4"
         elif model_type == "qwen3_moe":
             model_type = "qwen3moe"
         arch = None
@@ -3060,13 +3563,20 @@ class GGUFModelLoader(BaseModelLoader):
             raise RuntimeError(f"Unknown gguf model_type: {model_type}")
         num_layers = config.num_hidden_layers
         name_map = gguf.get_tensor_name_map(arch, num_layers)
+        dummy_config = config
+        if model_type == "gemma4":
+            dummy_config = copy.deepcopy(config)
+            # SGLang keeps K/V projections in shared-KV layers.
+            dummy_config.num_kv_shared_layers = 0
         with torch.device("meta"):
-            dummy_model = AutoModelForCausalLM.from_config(config)
+            dummy_model = AutoModelForCausalLM.from_config(dummy_config)
         state_dict = dummy_model.state_dict()
 
         gguf_to_hf_name_map = {}
         for hf_name in state_dict:
             name, suffix = hf_name.rsplit(".", 1)
+            if model_type == "gemma4" and suffix == "layer_scalar":
+                name, suffix = hf_name, "weight"
             gguf_name = name_map.get_name(name)
             gguf_to_hf_name_map[f"{gguf_name}.{suffix}"] = hf_name
         return gguf_to_hf_name_map
@@ -3086,22 +3596,34 @@ class GGUFModelLoader(BaseModelLoader):
         device_config: DeviceConfig,
     ) -> nn.Module:
 
+        from sglang.srt.hf_transformers.dflash_gguf import (
+            is_plain_dflash_gguf,
+            plain_dflash_gguf_weights,
+        )
+
         local_model_path = self._prepare_weights(model_config.model_path)
-        gguf_weights_map = self._get_gguf_weights_map(model_config)
-        # we can only know if tie word embeddings after mapping weights
-        if "lm_head.weight" in get_gguf_extra_tensor_names(
-            local_model_path, gguf_weights_map
-        ):
-            model_config.hf_config.update({"tie_word_embeddings": True})
+        plain_dflash = model_config.hf_config.architectures == [
+            "DFlashDraftModel"
+        ] and is_plain_dflash_gguf(local_model_path)
+        if not plain_dflash:
+            gguf_weights_map = self._get_gguf_weights_map(model_config)
+            # we can only know if tie word embeddings after mapping weights
+            if "lm_head.weight" in get_gguf_extra_tensor_names(
+                local_model_path, gguf_weights_map
+            ):
+                model_config.hf_config.update({"tie_word_embeddings": True})
+            quant_config = self.model_quant_config(model_config)
+            weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
+        else:
+            # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
+            quant_config = None
+            weights = plain_dflash_gguf_weights(local_model_path)
 
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
-            model.load_weights(
-                self._get_weights_iterator(local_model_path, gguf_weights_map)
-            )
+            _load_validated_weights(model, weights)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3117,10 +3639,27 @@ class RemoteInstanceModelLoader(BaseModelLoader):
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         if load_config.model_loader_extra_config:
-            raise ValueError(
-                f"Model loader extra config is not supported for "
-                f"load format {load_config.load_format}"
-            )
+            if (
+                load_config.remote_instance_weight_loader_backend
+                == RemoteInstanceWeightLoaderBackend.MODELEXPRESS
+            ):
+                # ModelExpress falls back to a DefaultModelLoader whenever no
+                # peer holds the weights, so it consumes this config; validate
+                # the keys here so a bad one fails on every rank instead of only
+                # on the ranks that end up taking the fallback.
+                _validate_default_loader_extra_config(
+                    extra_config=load_config.model_loader_extra_config,
+                    load_format=load_config.load_format,
+                )
+            else:
+                # nccl and transfer_engine replace the native loader outright,
+                # so nothing would ever read the config.
+                raise ValueError(
+                    f"Model loader extra config is not supported for "
+                    f"load format {load_config.load_format} with "
+                    f"remote instance weight loader backend "
+                    f"{load_config.remote_instance_weight_loader_backend}"
+                )
         self.remote_instance_transfer_engine_weight_info = None
 
     def download_model(self, model_config: ModelConfig) -> None:
@@ -3140,10 +3679,20 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             f"load format {load_config.load_format}"
         )
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
+
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
+
+        if get_moe_runner_backend() == MoeRunnerBackend.LORA_CUTEDSL:
+            # A receiver skips weight prep; its parameters must match the seed's.
+            from sglang.srt.lora.moe.quant_info import (
+                bind_swizzled_blockscales_on_receiver,
+            )
+
+            bind_swizzled_blockscales_on_receiver(model)
 
         if (
             load_config.remote_instance_weight_loader_backend
@@ -3245,15 +3794,18 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
-            for _, tensor in model.named_parameters():
+            post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
+            for name, tensor in model.named_parameters():
                 torch.distributed.broadcast(
                     tensor.data,
                     src=0,
                     group=client._model_update_group,
                 )
+                if post_recv is not None:
+                    post_recv(name, tensor.data)
             current_platform.synchronize()
 
-            _post_load_weights(model)
+            post_load_weights(model)
         end_get_weights_tic = time.time()
         logger.debug(
             f"finish getting all weights from remote instance, time used: {(end_get_weights_tic - start_get_weights_tic):.4f}s"
@@ -3316,7 +3868,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             logger.error(f"batch transfer failed, error: {ret}")
             return False
 
-        _post_load_weights(model)
+        post_load_weights(model)
 
         return True
 
@@ -3335,7 +3887,7 @@ class RemoteModelLoader(BaseModelLoader):
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights from remote storage."""
         assert get_connector_type(client) == ConnectorType.KV
-        rank = get_parallel().tp_rank
+        rank = _checkpoint_shard_rank()
         return client.weight_iterator(rank)
 
     def _get_weights_iterator_fs(
@@ -3358,7 +3910,7 @@ class RemoteModelLoader(BaseModelLoader):
         with create_remote_connector(url) as client:
             assert get_connector_type(client) == ConnectorType.KV
             model_name = parse_model_name(url)
-            rank = get_parallel().tp_rank
+            rank = _checkpoint_shard_rank()
             state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
             for key, tensor in state_dict.items():
                 r_key = f"{model_name}/keys/rank_{rank}/{key}"
@@ -3385,7 +3937,12 @@ class RemoteModelLoader(BaseModelLoader):
                 quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, state_dict
+        )
         for key, tensor in weights_iterator:
+            if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
+                continue
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a
             # narrowed view of the parameter data.
@@ -3396,7 +3953,7 @@ class RemoteModelLoader(BaseModelLoader):
                     param_data = param_data.narrow(dim, 0, size)
             if tensor.shape != param_shape:
                 logger.warning(
-                    "loading tensor of shape %s into " "parameter '%s' of shape %s",
+                    "loading tensor of shape %s into parameter '%s' of shape %s",
                     tensor.shape,
                     key,
                     param_shape,
@@ -3406,7 +3963,7 @@ class RemoteModelLoader(BaseModelLoader):
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
-        _post_load_weights(model)
+        post_load_weights(model)
 
     def _load_model_from_remote_fs(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
@@ -3414,7 +3971,7 @@ class RemoteModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
-            model.load_weights(self._get_weights_iterator_fs(client))
+            _load_validated_weights(model, self._get_weights_iterator_fs(client))
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3446,7 +4003,7 @@ class RemoteModelLoader(BaseModelLoader):
         if hasattr(model_config, "model_weights"):
             model_weights = model_config.model_weights
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
@@ -3475,7 +4032,7 @@ def load_model_with_cpu_quantization(
     device_config: DeviceConfig,
 ) -> nn.Module:
     target_device = torch.device(device_config.device)
-    quant_config = _get_quantization_config(model_config, self.load_config)
+    quant_config = self.model_quant_config(model_config)
     with set_default_torch_dtype(model_config.dtype):
         model = _initialize_model(
             model_config,
@@ -3484,7 +4041,7 @@ def load_model_with_cpu_quantization(
         )
 
         if not isinstance(self, DummyModelLoader):
-            model.load_weights(self._get_all_weights(model_config, model))
+            _load_validated_weights(model, self._get_all_weights(model_config, model))
 
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
@@ -3507,8 +4064,15 @@ class IncModelLoader(DefaultModelLoader):
     Model loader that applies Intel AutoRound quantization
     """
 
-    def __init__(self, load_config: LoadConfig):
-        super().__init__(load_config)
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        # An unquantized checkpoint is quantized by AutoRound, which builds its
+        # own model rather than one of sglang's model classes, so no sglang
+        # quant config applies.
+        if not model_config._is_already_quantized():
+            return None
+        return super().model_quant_config(model_config)
 
     def load_model(
         self,
@@ -3537,7 +4101,7 @@ class IncModelLoader(DefaultModelLoader):
             return quant_model.eval()
 
         model_config.hf_config = quant_model.config
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
 
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
@@ -3611,9 +4175,15 @@ class ModelOptModelLoader(DefaultModelLoader):
     Model loader that applies NVIDIA Model Optimizer quantization
     """
 
-    def __init__(self, load_config: LoadConfig):
-        super().__init__(load_config)
-        # Any ModelOpt specific initialization if needed
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        # An unquantized checkpoint is calibrated and exported as a Transformers
+        # model, not built from sglang's model classes, so no sglang quant
+        # config applies (and its ModelOpt metadata does not exist yet).
+        if not model_config._is_already_quantized():
+            return None
+        return super().model_quant_config(model_config)
 
     def _setup_modelopt_quantization(
         self,
@@ -3890,37 +4460,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
     ObjectStorageModel.download_and_get_path() before instantiation.
     """
 
-    @dataclasses.dataclass
-    class Source:
-        """A source for weights."""
-
-        model_or_path: str
-        """The model ID or path."""
-
-        revision: Optional[str]
-        """The optional model revision."""
-
-        prefix: str = ""
-        """A prefix to prepend to all weights."""
-
-        fall_back_to_pt: bool = True
-        """Whether .pt weights can be used."""
-
-        model_config: Optional[ModelConfig] = None
-        """The model configuration (for checking architecture, etc)."""
-
-        @classmethod
-        def init_new(cls, model_config: ModelConfig, model):
-            model_weights = model_config.model_path
-            if hasattr(model_config, "model_weights"):
-                model_weights = model_config.model_weights
-            return cls(
-                model_weights,
-                model_config.revision,
-                prefix="",
-                fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
-                model_config=model_config,
-            )
+    Source = DefaultModelLoader.Source
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
@@ -3947,19 +4487,37 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 self._is_distributed = extra_config.get("distributed")
 
     def _prepare_weights(
-        self, model_name_or_path: str, revision: Optional[str]
+        self,
+        model_name_or_path: str,
+        revision: Optional[str],
+        allow_patterns_overrides: Optional[list[str]] = None,
+        safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str]]:
-        """Prepare weights for the model.
-
-        If the model is not local, it will be downloaded."""
-        from sglang.srt.utils.runai_utils import is_runai_obj_uri, list_safetensors
+        """Resolve weight files, preserving object-storage URIs for streaming."""
+        from sglang.srt.utils.runai_utils import (
+            ObjectStorageModel,
+            is_runai_obj_uri,
+            list_safetensors,
+        )
 
         is_object_storage_path = is_runai_obj_uri(model_name_or_path)
         if self._is_distributed is None:
             self._is_distributed = is_object_storage_path
         is_local = os.path.isdir(model_name_or_path)
-        safetensors_pattern = "*.safetensors"
-        index_file = SAFE_WEIGHTS_INDEX_NAME
+        allow_patterns = (
+            allow_patterns_overrides
+            if allow_patterns_overrides is not None
+            else ["*.safetensors"]
+        )
+        for pattern in allow_patterns:
+            if glob.has_magic(os.path.dirname(pattern)):
+                raise ValueError(
+                    "RunAI streamer loading does not support directory wildcards "
+                    f"in weight pattern: {pattern!r}"
+                )
+        index_file = safetensors_index_file
 
         hf_folder = (
             model_name_or_path
@@ -3967,36 +4525,58 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             else download_weights_from_hf(
                 model_name_or_path,
                 self.load_config.download_dir,
-                [safetensors_pattern],
+                allow_patterns,
                 revision,
                 ignore_patterns=self.load_config.ignore_patterns,
             )
         )
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
             verify(model_path=hf_folder, checksums_source=checksums_source)
 
-        hf_weights_files = list_safetensors(path=hf_folder)
+        hf_weights_files = []
+        for pattern in allow_patterns:
+            subfolder = os.path.dirname(pattern)
+            search_path = os.path.join(hf_folder, subfolder) if subfolder else hf_folder
+            hf_weights_files = [
+                path
+                for path in list_safetensors(path=search_path)
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+                and fnmatch.fnmatch(os.path.basename(path), os.path.basename(pattern))
+            ]
+            if hf_weights_files:
+                break
 
         # For models like Mistral-7B-Instruct-v0.3
         # there are both sharded safetensors files and a consolidated
         # safetensors file. Using both breaks.
         # Here, we download the `model.safetensors.index.json` and filter
         # any files not found in the index.
-        if not is_local and not is_object_storage_path:
-            download_safetensors_index_file_from_hf(
-                model_name_or_path,
+        if index_file is not None:
+            if not is_local and not is_object_storage_path:
+                download_safetensors_index_file_from_hf(
+                    model_name_or_path,
+                    index_file,
+                    self.load_config.download_dir,
+                    revision,
+                )
+            if is_object_storage_path:
+                index_file = os.path.abspath(
+                    os.path.join(ObjectStorageModel.get_path(hf_folder), index_file)
+                )
+            hf_weights_files = filter_duplicate_safetensors_files(
+                hf_weights_files,
+                hf_folder,
                 index_file,
-                self.load_config.download_dir,
-                revision,
+                allow_patterns=allow_patterns_overrides,
             )
-        hf_weights_files = filter_duplicate_safetensors_files(
-            hf_weights_files, hf_folder, index_file
-        )
 
         if len(hf_weights_files) == 0:
             raise RuntimeError(
@@ -4014,7 +4594,10 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         )
 
         hf_folder, hf_weights_files = self._prepare_weights(
-            source.model_or_path, source.revision
+            source.model_or_path,
+            source.revision,
+            source.allow_patterns_overrides,
+            source.safetensors_index_file,
         )
 
         if source.model_config is not None:
@@ -4026,7 +4609,10 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             )
 
         weights_iterator = runai_safetensors_weights_iterator(
-            hf_weights_files, self._is_distributed, self.target_device_str
+            hf_weights_files,
+            self._is_distributed,
+            self.target_device_str,
+            load_group=self.load_config.load_group,
         )
 
         if self.load_config.draft_model_idx is not None:
@@ -4061,14 +4647,21 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
-        primary_weights = RunaiModelStreamerLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
-
-        secondary_weights = cast(
-            Iterable[RunaiModelStreamerLoader.Source],
-            getattr(model, "secondary_weights", ()),
+        sources = [self.Source.init_new(model_config, model)]
+        sources.extend(
+            cast(
+                Iterable[RunaiModelStreamerLoader.Source],
+                getattr(model, "secondary_weights", ()),
+            )
         )
-        for source in secondary_weights:
+        for source in sources:
+            if (
+                hasattr(model_config, "model_weights")
+                and source.model_or_path == model_config.model_path
+            ):
+                source = dataclasses.replace(
+                    source, model_or_path=model_config.model_weights
+                )
             yield from self._get_weights_iterator(source)
 
     def download_model(self, model_config: ModelConfig) -> None:
@@ -4087,12 +4680,12 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 "Runai Model Streamer Loader does not support ModelOpt quantization yet"
             )
 
-        assert device_config.device_type in ("cuda", "cpu"), (
-            f"Runai Model Streamer only supports CUDA and CPU, "
+        assert device_config.device_type in ("cuda", "xpu", "cpu"), (
+            f"Runai Model Streamer only supports CUDA, XPU and CPU, "
             f"got {device_config.device_type}"
         )
 
-        if device_config.device_type == "cuda":
+        if device_config.device_type in ("cuda", "xpu"):
             self.target_device_str = (
                 device_config.device_type + ":" + str(device_config.gpu_id)
             )
@@ -4100,7 +4693,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             self.target_device_str = "cpu"
 
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
+        quant_config = self.model_quant_config(model_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(
@@ -4124,9 +4717,20 @@ def get_model_loader(
     if load_config.load_format == LoadFormat.DUMMY:
         return DummyModelLoader(load_config)
 
+    if isinstance(load_config.load_format, type):
+        return load_config.load_format(load_config)
+
     if model_config and model_config.quantization in ["auto-round-int8"]:
         logger.info("Using IncModelLoader due to AutoRound quantization config.")
         return IncModelLoader(load_config)
+
+    if (
+        model_config is not None
+        and load_config.load_format in (LoadFormat.AUTO, LoadFormat.GGUF)
+        and model_config.hf_config.architectures == ["LiLiCorrDraftModel"]
+        and check_gguf_file(model_config.model_path)
+    ):
+        return LiLiCorrGGUFModelLoader(load_config)
 
     modelopt_config = load_config.modelopt_config
     modelopt_workflow_requested = modelopt_config is not None and any(
@@ -4139,7 +4743,8 @@ def get_model_loader(
 
     # Online modelopt_fp4 converts weights through DefaultModelLoader unless the
     # caller explicitly requests ModelOpt calibration/checkpoint/export work.
-    # Non-local loaders still own their weight transport path.
+    # Non-local loaders still own their weight transport path, and so does a
+    # weight-cache client (IPC_CACHE), which receives the daemon's weights.
     modelopt_fp4_online = (
         model_config
         and model_config.quantization == "modelopt_fp4"
@@ -4150,36 +4755,46 @@ def get_model_loader(
         model_config
         and not modelopt_fp4_online
         and load_config.load_format
-        not in (LoadFormat.RUNAI_STREAMER, LoadFormat.REMOTE_INSTANCE)
+        not in (
+            LoadFormat.RUNAI_STREAMER,
+            LoadFormat.REMOTE_INSTANCE,
+            LoadFormat.IPC_CACHE,
+        )
     )
 
-    if model_optloader_allowed and (
+    modelopt_quantization = model_config and (
         (hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant)
         or model_config.quantization
         in ["modelopt_fp8", "modelopt_fp4", "modelopt_mixed", "modelopt"]
-    ):
-        logger.info("Using ModelOptModelLoader due to ModelOpt quantization config.")
-        return ModelOptModelLoader(load_config)
-
-    # Use ModelOptModelLoader for unified quantization flags
+    )
+    # A weight-cache client cannot run ModelOpt's load-time quantization
+    # (calibration, checkpoint restore or export); its disk fallback skips it too.
     if (
-        model_optloader_allowed
-        and hasattr(model_config, "quantization")
-        and model_config.quantization
-        in ["modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
+        load_config.load_format == LoadFormat.IPC_CACHE
+        and modelopt_quantization
+        and not modelopt_fp4_online
+        and not model_config._is_already_quantized()
     ):
-        if model_config._is_already_quantized():
-            logger.info(
-                f"Using ModelOptModelLoader for pre-quantized model: {model_config.quantization}"
-            )
-        else:
-            logger.info(
-                f"Using ModelOptModelLoader for quantization: {model_config.quantization}"
-            )
-        return ModelOptModelLoader(load_config)
+        raise ValueError(
+            "The weight cache serves a daemon's loaded weights and cannot "
+            "quantize this checkpoint with ModelOpt at load time (calibration, "
+            "checkpoint restore or export). Set --weight-cache-mode off to load "
+            "and quantize it from disk."
+        )
 
-    if isinstance(load_config.load_format, type):
-        return load_config.load_format(load_config)
+    if model_optloader_allowed and modelopt_quantization:
+        # Only serialized checkpoints can bypass ModelOpt for a shard loader.
+        # Raw checkpoints still need calibration/checkpoint restore/export, even
+        # when the caller specifies a shard load format.
+        is_processed_shard = (
+            load_config.load_format in (LoadFormat.SHARDED_STATE, LoadFormat.PRESHARDED)
+            and model_config._is_already_quantized()
+        )
+        if not is_processed_shard:
+            logger.info(
+                "Using ModelOptModelLoader due to ModelOpt quantization config."
+            )
+            return ModelOptModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.SHARDED_STATE:
         return ShardedStateLoader(load_config)
@@ -4192,6 +4807,11 @@ def get_model_loader(
 
     if load_config.load_format == LoadFormat.GGUF:
         return GGUFModelLoader(load_config)
+
+    if load_config.load_format == LoadFormat.EXPERT_PACK:
+        from sglang.srt.model_loader.expert_pack_loader import ExpertPackModelLoader
+
+        return ExpertPackModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.LAYERED:
         return LayeredModelLoader(load_config)
@@ -4207,13 +4827,13 @@ def get_model_loader(
             "Same model path for both training and inference."
         )
 
-        # Set quantization to FP8 for native SGLang support
+        # ModelConfig already resolved this load format's quantization.
         if model_config and not model_config.quantization:
-            logger.info(
-                "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
-                "Model will be loaded with FP8 infrastructure"
+            raise ValueError(
+                "load_format=flash_rl builds the model with FP8, but its model "
+                "config resolved no quantization method; build the ModelConfig "
+                "with load_format='flash_rl'."
             )
-            model_config.quantization = "fp8"
 
         return QuantizedRLModelLoader(load_config)
 
@@ -4236,25 +4856,14 @@ def get_model_loader(
         return RunaiModelStreamerLoader(load_config)
 
     if load_config.load_format == LoadFormat.IPC_CACHE:
-        from sglang.srt.weight_cache.ipc_loader import IpcModelLoader
-        from sglang.srt.weight_cache.protocol import (
-            compute_global_rank,
-            get_socket_path,
-        )
+        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 
-        if load_config.weight_cache_socket:
-            socket_path = load_config.weight_cache_socket
-        else:
-            from sglang.srt.runtime_context import get_parallel
-
-            ps = get_parallel()
-            global_rank = compute_global_rank(ps.tp_size, ps.pp_rank, ps.tp_rank)
-            socket_path = get_socket_path(global_rank=global_rank)
-        return IpcModelLoader(
+        return WeightCacheModelLoader(
             load_config=load_config,
-            socket_path=socket_path,
+            socket_path=load_config.weight_cache_socket,
             weight_cache_mode=load_config.weight_cache_mode,
             fallback_load_format=load_config.fallback_load_format,
+            weight_cache_transport=load_config.weight_cache_transport,
         )
 
     return DefaultModelLoader(load_config)

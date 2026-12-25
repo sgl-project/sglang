@@ -10,27 +10,36 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2StateShape,
 )
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.distributed.parallel_state_wrapper import ParallelState
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
-from sglang.srt.layers.attention.linear.utils import initialize_linear_attn_config
+from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
+    LinearAttnLaunch,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+    select_linear_attn_backends,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-from sglang.srt.mem_cache.memory_pool import (
-    HybridReqToTokenPool,
-    MHATokenToKVPool,
-)
-from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
-    CudaGraphConfig,
-    PhaseConfig,
-)
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import (
+    get_model,
+    get_parallel,
+    get_server_args,
+)
+from sglang.test.kits.attention_unittest.attention_methods.linear_cases import (
+    make_linear_cases,
+)
+from sglang.test.kits.attention_unittest.attention_methods.linear_fixture import (
+    LinearAttentionCase,
+    MockLinearModelRunner,
+    PackedQKVModule,
+    make_linear_forward_batch,
+)
 
 _parallel_override = get_parallel().override(attn_tp_size=1)
 _parallel_override.__enter__()
@@ -46,7 +55,7 @@ GDN_TREE_ATOL = 5e-2
 
 
 @dataclass(frozen=True)
-class GDNAttentionCase:
+class GDNAttentionCase(LinearAttentionCase):
     name: str
     backend: str
     forward_mode: ForwardMode
@@ -56,107 +65,97 @@ class GDNAttentionCase:
     prefix_lens: tuple[int, ...]
     extend_lens: tuple[int, ...] = ()
     linear_attn_prefill_backend: str | None = None
-
-    @property
-    def batch_size(self) -> int:
-        return len(self.prefix_lens)
-
-    @property
-    def input_lens(self) -> tuple[int, ...]:
-        if self.forward_mode.is_decode():
-            return (1,) * self.batch_size
-        return self.extend_lens
-
-    @property
-    def seq_lens(self) -> tuple[int, ...]:
-        return tuple(p + q for p, q in zip(self.prefix_lens, self.input_lens))
-
-    @property
-    def num_input_tokens(self) -> int:
-        return sum(self.input_lens)
+    linear_attn_verify_backend: str | None = None
+    mis_delimiter_indices: tuple[tuple[int, ...], ...] = ()
+    conv_history_weight: float = 0.0
 
 
 def make_gdn_cases(backend: str) -> tuple[GDNAttentionCase, ...]:
-    common = dict(backend=backend, num_k_heads=2, num_v_heads=2)
+    return make_linear_cases(
+        GDNAttentionCase, "gdn", backend, num_k_heads=2, num_v_heads=2
+    )
+
+
+def make_gdn_cuda_graph_cases(backend: str):
     return (
         GDNAttentionCase(
-            name="gdn_extend_page_size_1",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=1,
-            prefix_lens=(2, 4),
-            extend_lens=(3, 1),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_zero_prefix_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0,),
-            extend_lens=(16,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_zero_prefix_input_page_edges",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0, 0, 0),
-            extend_lens=(15, 16, 17),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_prefix_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(16,),
-            extend_lens=(2,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_total_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(8,),
-            extend_lens=(8,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_cross_page_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(15,),
-            extend_lens=(2,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_ragged_page_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0, 8, 16),
-            extend_lens=(15, 8, 1),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_page32_cross_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=32,
-            prefix_lens=(31,),
-            extend_lens=(2,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_decode_page_boundary",
+            name="runner_cuda_graph_gdn_decode_page_boundary",
+            backend=backend,
             forward_mode=ForwardMode.DECODE,
+            num_k_heads=2,
+            num_v_heads=2,
             page_size=16,
             prefix_lens=(14, 15, 16),
-            **common,
+        ),
+    )
+
+
+def make_gdn_split_op_cases(backend: str):
+    return (
+        (
+            GDNAttentionCase(
+                name="runner_split_op_gdn_extend_ragged_page_boundary",
+                backend=backend,
+                forward_mode=ForwardMode.EXTEND,
+                num_k_heads=2,
+                num_v_heads=2,
+                page_size=16,
+                prefix_lens=(0, 8, 16),
+                extend_lens=(15, 8, 1),
+            ),
+            32,
+        ),
+    )
+
+
+def make_gdn_layout_cases(backend: str):
+    return (
+        GDNAttentionCase(
+            name="layout_gdn_extend_two_request",
+            backend=backend,
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=4,
+            num_v_heads=4,
+            page_size=16,
+            prefix_lens=(0, 0),
+            extend_lens=(16, 16),
         ),
         GDNAttentionCase(
-            name="gdn_decode_bsz1_nonzero_prefix",
+            name="layout_gdn_decode_page_boundary",
+            backend=backend,
             forward_mode=ForwardMode.DECODE,
+            num_k_heads=4,
+            num_v_heads=4,
             page_size=16,
-            prefix_lens=(7,),
-            **common,
+            prefix_lens=(14, 15, 16),
         ),
+    )
+
+
+def make_gdn_verify_cases(backend: str, *, cuda_graph: bool = False):
+    runner = "runner_cuda_graph" if cuda_graph else "runner"
+    return tuple(
+        (
+            GDNAttentionCase(
+                name=f"{runner}_{kind}_verify_gdn_{shape}",
+                backend=backend,
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                num_k_heads=2,
+                num_v_heads=2,
+                page_size=16,
+                prefix_lens=prefix,
+                extend_lens=(3, 3),
+            ),
+            topk,
+            kind,
+        )
+        for kind, shape, topk, prefix in (
+            ("eagle", "chain", 1, (4, 7)),
+            ("eagle", "tree", 2, (5, 6)),
+            ("frozen_kv_mtp", "chain", 1, (4, 7)),
+            ("dflash", "chain", 1, (4, 7)),
+            ("ngram", "chain", 1, (4, 7)),
+        )
     )
 
 
@@ -177,6 +176,7 @@ class TinyGDNModelConfig:
         self.swa_v_head_dim = head_dim
         self.is_encoder_decoder = False
         self.is_multimodal = False
+        self.model_is_mrope = False
         self.is_generation = True
         self.quantization = None
         self.is_hybrid_swa = False
@@ -197,7 +197,7 @@ class TinyGDNModelConfig:
         return self.num_key_value_heads // kv_tp_size
 
 
-class MockGDNModelRunner(ModelRunner):
+class MockGDNModelRunner(MockLinearModelRunner):
     def __init__(
         self,
         *,
@@ -214,61 +214,19 @@ class MockGDNModelRunner(ModelRunner):
         runner_batch_size: int | None = None,
     ):
         pool_batch_size = runner_batch_size or case.batch_size
-        self.device = device
-        self.dtype = dtype
-        self.kv_cache_dtype = dtype
-        self.kv_cache_dtype_str = "auto"
-        # This runner's own resolved backends (production stamps these in
-        # ModelRunner.initialize); a draft runner would carry its own.
-        self.prefill_attention_backend_str = case.backend
-        self.decode_attention_backend_str = case.backend
-        self.draft_attention_backend = None
-        self.gpu_id = 0
-        self.ps = ParallelState.trivial()
-        self.canary_manager = None
-        self.page_size = case.page_size
-        self.model_config = model_config
-        speculative_num_draft_tokens = (
-            case.input_lens[0]
-            if case.forward_mode.is_target_verify()
-            or case.forward_mode.is_draft_extend_v2()
-            else 0
-        )
-        self._server_args_override = get_context().override_server_args(
-            attention_backend=case.backend,
-            chunked_prefill_size=-1,
-            cuda_graph_config=CudaGraphConfig(
-                decode=PhaseConfig(
-                    backend=Backend.DISABLED if disable_cuda_graph else Backend.FULL,
-                ),
-                prefill=PhaseConfig(
-                    backend=(
-                        Backend.DISABLED
-                        if (disable_cuda_graph or disable_piecewise_cuda_graph)
-                        else Backend.TC_PIECEWISE
-                    ),
-                ),
-            ),
-            dllm_algorithm=None,
-            dllm_algorithm_config=None,
-            enable_deterministic_inference=False,
-            enable_mis=False,
-            linear_attn_backend="triton",
-            linear_attn_decode_backend=None,
+        speculative_num_draft_tokens = self._init_linear_runner(
+            case,
+            model_config,
+            dtype=dtype,
+            device=device,
+            disable_cuda_graph=disable_cuda_graph,
+            disable_piecewise_cuda_graph=disable_piecewise_cuda_graph,
+            enable_mis=bool(case.mis_delimiter_indices),
             linear_attn_prefill_backend=case.linear_attn_prefill_backend,
-            max_running_requests=None,
-            revision=None,
-            speculative_algorithm=None,
-            speculative_eagle_topk=1 if case.forward_mode.is_target_verify() else 0,
-            speculative_num_draft_tokens=speculative_num_draft_tokens,
-            speculative_num_steps=max(0, speculative_num_draft_tokens - 1),
-            triton_attention_num_kv_splits=8,
-            triton_attention_split_tile_size=None,
-            # Pin the lazy mamba_cache_chunk_size property cache: production
-            # derives it from hf_config + page_size, which needs a real model.
-            _mamba_cache_chunk_size=64,
+            linear_attn_verify_backend=case.linear_attn_verify_backend,
         )
-        self.server_args = self._server_args_override.install()
+        self._server_args_override.install()
+        self.server_args = get_server_args()
         cache_shape = Mamba2StateShape.create(
             tp_world_size=1,
             intermediate_size=case.num_v_heads * head_v_dim,
@@ -289,44 +247,14 @@ class MockGDNModelRunner(ModelRunner):
             layers=[0],
             dtype=Mamba2StateDType(conv=dtype, temporal=temporal_state_dtype),
         )
-        self.req_to_token_pool = HybridReqToTokenPool(
-            size=pool_batch_size,
-            mamba_size=pool_batch_size,
-            mamba_spec_state_size=pool_batch_size,
+        self._init_linear_pools(
+            cache_params,
+            pool_batch_size=pool_batch_size,
             max_context_len=max_context_len,
-            device=device,
-            enable_memory_saver=False,
-            cache_params=cache_params,
-            mamba_layer_ids=[0],
-            enable_mamba_extra_buffer=False,
-            speculative_num_draft_tokens=speculative_num_draft_tokens or None,
-            enable_overlap_schedule=False,
-        )
-        max_token_loc = case.page_size + pool_batch_size * max_context_len
-        self.token_to_kv_pool = MHATokenToKVPool(
-            size=max_token_loc + case.page_size,
-            page_size=case.page_size,
-            dtype=dtype,
-            head_num=model_config.num_key_value_heads,
             head_dim=head_dim,
-            layer_num=1,
-            device=device,
-            enable_memory_saver=False,
-            enable_alt_stream=False,
-        )
-        self.token_to_kv_pool_allocator = SimpleNamespace(
-            page_size=case.page_size,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
             get_kvcache=lambda: self.token_to_kv_pool,
         )
-        self.attn_cp_size = 1
-        self.attention_chunk_size = None
-        self.hisparse_coordinator = None
-        self.init_new_workspace = False
-        self.is_hybrid_swa = False
-        self.sliding_window_size = None
-        self.use_mla_backend = False
-        self.is_draft_worker = False
-        self._kernel_warmed_up = True
 
     @property
     def hybrid_gdn_config(self):
@@ -353,7 +281,7 @@ class MockGDNModelRunner(ModelRunner):
         return None
 
 
-class ProjectedGDNAttention(nn.Module):
+class ProjectedGDNAttention(PackedQKVModule):
     def __init__(
         self,
         *,
@@ -363,14 +291,11 @@ class ProjectedGDNAttention(nn.Module):
         head_v_dim: int,
         dtype: torch.dtype,
         device: str,
+        conv_history_weight: float = 0.0,
     ):
-        super().__init__()
-        self.num_k_heads = num_k_heads
-        self.num_v_heads = num_v_heads
-        self.head_k_dim = head_k_dim
-        self.head_v_dim = head_v_dim
-        mixed_qkv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
-        conv_weights = torch.zeros(mixed_qkv_dim, 2, dtype=dtype, device=device)
+        super().__init__(num_k_heads, num_v_heads, head_k_dim, head_v_dim)
+        conv_weights = torch.zeros(self.mixed_qkv_dim, 2, dtype=dtype, device=device)
+        conv_weights[:, 0] = conv_history_weight
         conv_weights[:, 1] = 1
         self.A_log = nn.Parameter(
             torch.randn(num_v_heads, dtype=torch.float32, device=device) * 0.1
@@ -393,27 +318,6 @@ class ProjectedGDNAttention(nn.Module):
             dt_bias=self.dt_bias,
         )
 
-    @property
-    def mixed_qkv_dim(self) -> int:
-        return (
-            2 * self.num_k_heads * self.head_k_dim + self.num_v_heads * self.head_v_dim
-        )
-
-    def split_qkv(self, mixed_qkv: torch.Tensor):
-        q, k, v = torch.split(
-            mixed_qkv,
-            [
-                self.num_k_heads * self.head_k_dim,
-                self.num_k_heads * self.head_k_dim,
-                self.num_v_heads * self.head_v_dim,
-            ],
-            dim=-1,
-        )
-        q = q.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        k = k.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        v = v.view(1, mixed_qkv.shape[0], self.num_v_heads, self.head_v_dim)
-        return q, k, v
-
     def forward(
         self,
         forward_batch: ForwardBatch,
@@ -424,7 +328,7 @@ class ProjectedGDNAttention(nn.Module):
         return self.attn(forward_batch, mixed_qkv=mixed_qkv, a=a, b=b)
 
 
-class ReferenceGDNAttention(nn.Module):
+class ReferenceGDNAttention(PackedQKVModule):
     def __init__(
         self,
         *,
@@ -435,38 +339,13 @@ class ReferenceGDNAttention(nn.Module):
         dtype: torch.dtype,
         device: str,
     ):
-        super().__init__()
-        self.num_k_heads = num_k_heads
-        self.num_v_heads = num_v_heads
-        self.head_k_dim = head_k_dim
-        self.head_v_dim = head_v_dim
+        super().__init__(num_k_heads, num_v_heads, head_k_dim, head_v_dim)
         self.A_log = nn.Parameter(
             torch.empty(num_v_heads, dtype=torch.float32, device=device)
         )
         self.dt_bias = nn.Parameter(
             torch.empty(num_v_heads, dtype=dtype, device=device)
         )
-
-    @property
-    def mixed_qkv_dim(self) -> int:
-        return (
-            2 * self.num_k_heads * self.head_k_dim + self.num_v_heads * self.head_v_dim
-        )
-
-    def split_qkv(self, mixed_qkv: torch.Tensor):
-        q, k, v = torch.split(
-            mixed_qkv,
-            [
-                self.num_k_heads * self.head_k_dim,
-                self.num_k_heads * self.head_k_dim,
-                self.num_v_heads * self.head_v_dim,
-            ],
-            dim=-1,
-        )
-        q = q.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        k = k.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        v = v.view(1, mixed_qkv.shape[0], self.num_v_heads, self.head_v_dim)
-        return q, k, v
 
 
 @dataclass
@@ -486,82 +365,6 @@ class GDNAttentionFixture:
 class GDNReferenceOutput:
     output: torch.Tensor
     final_states: torch.Tensor
-
-
-def _token_loc(req_idx: int, pos: int, *, page_size: int, max_context_len: int) -> int:
-    return page_size + req_idx * max_context_len + pos
-
-
-def _make_forward_batch(
-    case: GDNAttentionCase,
-    runner: MockGDNModelRunner,
-    *,
-    max_context_len: int,
-    device: str,
-    loc_fn=None,
-) -> ForwardBatch:
-    seq_lens = case.seq_lens
-    input_lens = case.input_lens
-    req_pool_indices = torch.arange(case.batch_size, dtype=torch.int32, device=device)
-    out_cache_locs: list[int] = []
-    positions: list[int] = []
-
-    if loc_fn is None:
-
-        def loc_fn(req_idx: int, pos: int) -> int:
-            return _token_loc(
-                req_idx,
-                pos,
-                page_size=case.page_size,
-                max_context_len=max_context_len,
-            )
-
-    mamba_indices = torch.arange(
-        1, case.batch_size + 1, dtype=torch.int32, device=device
-    )
-    runner.req_to_token_pool.req_index_to_mamba_index_mapping[req_pool_indices] = (
-        mamba_indices
-    )
-
-    for req_idx, seq_len in enumerate(seq_lens):
-        for pos in range(seq_len):
-            runner.req_to_token_pool.req_to_token[req_idx, pos] = loc_fn(req_idx, pos)
-
-        if case.forward_mode.is_decode():
-            positions.append(seq_len - 1)
-            out_cache_locs.append(loc_fn(req_idx, seq_len - 1))
-        else:
-            prefix_len = case.prefix_lens[req_idx]
-            for offset in range(input_lens[req_idx]):
-                positions.append(prefix_len + offset)
-                out_cache_locs.append(loc_fn(req_idx, prefix_len + offset))
-
-    batch = ForwardBatch(
-        forward_mode=case.forward_mode,
-        batch_size=case.batch_size,
-        input_ids=torch.arange(case.num_input_tokens, dtype=torch.int64, device=device),
-        req_pool_indices=req_pool_indices,
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
-        seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32, device="cpu"),
-        out_cache_loc=torch.tensor(out_cache_locs, dtype=torch.int64, device=device),
-        seq_lens_sum=sum(seq_lens),
-        positions=torch.tensor(positions, dtype=torch.int64, device=device),
-    )
-
-    if case.forward_mode.is_extend(include_draft_extend_v2=True):
-        extend_seq_lens = torch.tensor(input_lens, dtype=torch.int32, device=device)
-        batch.extend_prefix_lens = torch.tensor(
-            case.prefix_lens, dtype=torch.int32, device=device
-        )
-        batch.extend_prefix_lens_cpu = list(case.prefix_lens)
-        batch.extend_seq_lens = extend_seq_lens
-        batch.extend_seq_lens_cpu = list(input_lens)
-        batch.extend_start_loc = torch.zeros_like(extend_seq_lens)
-        if case.batch_size > 1:
-            batch.extend_start_loc[1:] = torch.cumsum(extend_seq_lens[:-1], dim=0)
-        batch.extend_num_tokens = case.num_input_tokens
-
-    return batch
 
 
 def build_gdn_attention_fixture(
@@ -605,8 +408,15 @@ def build_gdn_attention_fixture(
     except (AssertionError, ImportError, ModuleNotFoundError) as exc:
         testcase.skipTest(f"{case.backend} backend is not available: {exc}")
 
-    initialize_linear_attn_config(runner.server_args)
-    linear_backend = GDNAttnBackend(runner)
+    # Standing in for a runner's model scope: the configured kernels, without
+    # a model's auto-default.
+    configured = select_linear_attn_backends(
+        launch=LinearAttnLaunch.from_published(),
+        model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
+        platform=LinearAttnPlatformFacts.probe(),
+    )
+    with get_model().override(linear_attn_backends=configured):
+        linear_backend = GDNAttnBackend(runner)
     if case.linear_attn_prefill_backend == "flashinfer":
         from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
             FlashInferGDNKernel,
@@ -623,6 +433,7 @@ def build_gdn_attention_fixture(
         head_v_dim=head_v_dim,
         dtype=dtype,
         device=device,
+        conv_history_weight=case.conv_history_weight,
     )
     reference_module = ReferenceGDNAttention(
         num_k_heads=case.num_k_heads,
@@ -633,6 +444,13 @@ def build_gdn_attention_fixture(
         device=device,
     )
     _copy_gdn_parameters(actual_module, reference_module)
+    if case.mis_delimiter_indices:
+        # Keep recurrent history strong so cross-item state leakage cannot hide
+        # behind the normal random gate decay in short focused test sequences.
+        with torch.no_grad():
+            actual_module.A_log.fill_(-4.0)
+            actual_module.dt_bias.fill_(-4.0)
+        _copy_gdn_parameters(actual_module, reference_module)
     from .dense_attention import make_loc_fn as _dense_make_loc_fn
 
     loc_fn = _dense_make_loc_fn(
@@ -644,7 +462,7 @@ def build_gdn_attention_fixture(
         max_context_len=max_context_len,
         seed=seed,
     )
-    forward_batch = _make_forward_batch(
+    forward_batch = make_linear_forward_batch(
         case,
         runner,
         max_context_len=max_context_len,
@@ -689,11 +507,11 @@ def _copy_gdn_parameters(
 
 
 def _ssm_states(fixture: GDNAttentionFixture) -> torch.Tensor:
-    return fixture.runner.req_to_token_pool.mamba2_layer_cache(0).temporal
+    return fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0).temporal
 
 
 def _conv_states(fixture: GDNAttentionFixture) -> torch.Tensor:
-    return fixture.runner.req_to_token_pool.mamba2_layer_cache(0).conv[0]
+    return fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0).conv[0]
 
 
 def _populate_gdn_prefix_state(fixture: GDNAttentionFixture) -> None:
@@ -782,14 +600,15 @@ def _pure_torch_gdn_reference(
     initial_ssm_states: torch.Tensor,
 ) -> GDNReferenceOutput:
     module = fixture.reference_module
-    q, k, v = module.split_qkv(fixture.mixed_qkv)
+    mixed_qkv = _pure_torch_mis_conv_reference(fixture)
+    q, k, v = module.split_qkv(mixed_qkv)
     cache_indices = _cache_indices(fixture)
     g, beta = _pure_torch_gdn_gating(module, fixture.a, fixture.b)
     q = q.float()
     k = k.float()
     v = v.float()
 
-    outputs = torch.empty(
+    outputs = torch.zeros(
         1,
         fixture.case.num_input_tokens,
         fixture.case.num_v_heads,
@@ -805,35 +624,107 @@ def _pure_torch_gdn_reference(
         state_idx = cache_indices[req_idx]
         state = initial_ssm_states[state_idx].float().clone()
 
-        for offset in range(input_len):
-            token_idx = start + offset
-            for v_head in range(fixture.case.num_v_heads):
-                k_head = v_head // q_head_ratio
-                q_vec = q[0, token_idx, k_head]
-                k_vec = k[0, token_idx, k_head]
-                v_vec = v[0, token_idx, v_head]
-
-                q_norm = q_vec / torch.sqrt(torch.sum(q_vec * q_vec) + 1e-6)
-                k_norm = k_vec / torch.sqrt(torch.sum(k_vec * k_vec) + 1e-6)
-                q_norm = q_norm * (module.head_k_dim**-0.5)
-
-                head_state = state[v_head]
-                head_state = head_state * torch.exp(g[token_idx, v_head])
-                residual_v = v_vec - torch.sum(head_state * k_norm.unsqueeze(0), dim=1)
-                residual_v = residual_v * beta[token_idx, v_head]
-                head_state = head_state + residual_v.unsqueeze(1) * k_norm.unsqueeze(0)
-                state[v_head] = head_state
-                outputs[0, token_idx, v_head] = torch.sum(
-                    head_state * q_norm.unsqueeze(0), dim=1
+        if fixture.case.mis_delimiter_indices:
+            delimiters = fixture.case.mis_delimiter_indices[req_idx]
+            segments = [(0, delimiters[0])]
+            for start_pos, end_pos in zip(delimiters[:-1], delimiters[1:]):
+                segments.append(
+                    (start_pos + 1, end_pos)
+                    if end_pos > start_pos + 1
+                    else (start_pos, end_pos)
                 )
+        else:
+            segments = [(0, input_len)]
 
-        final_states[state_idx] = state.to(final_states.dtype)
+        query_final_state = state.clone()
+        for segment_idx, (segment_start, segment_end) in enumerate(segments):
+            state = (
+                query_final_state.clone()
+                if segment_idx > 0
+                else initial_ssm_states[state_idx].float().clone()
+            )
+            for offset in range(segment_start, segment_end):
+                token_idx = start + offset
+                for v_head in range(fixture.case.num_v_heads):
+                    k_head = v_head // q_head_ratio
+                    q_vec = q[0, token_idx, k_head]
+                    k_vec = k[0, token_idx, k_head]
+                    v_vec = v[0, token_idx, v_head]
+
+                    q_norm = q_vec / torch.sqrt(torch.sum(q_vec * q_vec) + 1e-6)
+                    k_norm = k_vec / torch.sqrt(torch.sum(k_vec * k_vec) + 1e-6)
+                    q_norm = q_norm * (module.head_k_dim**-0.5)
+
+                    head_state = state[v_head]
+                    head_state = head_state * torch.exp(g[token_idx, v_head])
+                    residual_v = v_vec - torch.sum(
+                        head_state * k_norm.unsqueeze(0), dim=1
+                    )
+                    residual_v = residual_v * beta[token_idx, v_head]
+                    head_state = head_state + residual_v.unsqueeze(
+                        1
+                    ) * k_norm.unsqueeze(0)
+                    state[v_head] = head_state
+                    outputs[0, token_idx, v_head] = torch.sum(
+                        head_state * q_norm.unsqueeze(0), dim=1
+                    )
+
+            if segment_idx == 0:
+                query_final_state = state.clone()
+
+        final_states[state_idx] = (
+            query_final_state if fixture.case.mis_delimiter_indices else state
+        ).to(final_states.dtype)
         start += input_len
 
     return GDNReferenceOutput(
         output=outputs.to(fixture.mixed_qkv.dtype),
         final_states=final_states,
     )
+
+
+def _pure_torch_mis_conv_reference(fixture: GDNAttentionFixture) -> torch.Tensor:
+    """Token-by-token causal-conv reference with MIS query-state branching."""
+    if fixture.case.conv_history_weight == 0:
+        return fixture.mixed_qkv
+
+    weights = fixture.actual_module.attn.conv_weights.float()
+    width = weights.shape[1]
+    result = torch.zeros_like(fixture.mixed_qkv)
+    request_start = 0
+    for request_idx, input_len in enumerate(fixture.case.input_lens):
+        request_input = fixture.mixed_qkv[
+            request_start : request_start + input_len
+        ].float()
+        delimiters = fixture.case.mis_delimiter_indices[request_idx]
+        segments = [(0, delimiters[0])]
+        for start_pos, end_pos in zip(delimiters[:-1], delimiters[1:]):
+            segments.append(
+                (start_pos + 1, end_pos)
+                if end_pos > start_pos + 1
+                else (start_pos, end_pos)
+            )
+
+        query_state = torch.zeros(
+            width - 1,
+            request_input.shape[1],
+            dtype=torch.float32,
+            device=request_input.device,
+        )
+        for segment_idx, (segment_start, segment_end) in enumerate(segments):
+            state = query_state.clone()
+            for token_offset in range(segment_start, segment_end):
+                window = torch.cat(
+                    [state, request_input[token_offset : token_offset + 1]]
+                )
+                result[request_start + token_offset] = torch.sum(
+                    window.transpose(0, 1) * weights, dim=1
+                ).to(result.dtype)
+                state = window[1:]
+            if segment_idx == 0:
+                query_state = state
+        request_start += input_len
+    return result
 
 
 def make_gdn_case_with_prefix_lens(
@@ -861,6 +752,8 @@ def make_gdn_case_with_prefix_lens(
         page_size=case.page_size,
         prefix_lens=prefix_lens,
         extend_lens=extend_lens,
+        mis_delimiter_indices=case.mis_delimiter_indices,
+        conv_history_weight=case.conv_history_weight,
     )
 
 
@@ -1114,7 +1007,7 @@ def run_gdn_attention_case(
     expected = _pure_torch_gdn_reference(fixture, initial_ssm_states)
 
     torch.testing.assert_close(actual, expected.output, atol=GDN_ATOL, rtol=GDN_RTOL)
-    if case.forward_mode.is_decode():
+    if case.forward_mode.is_decode() or case.mis_delimiter_indices:
         torch.testing.assert_close(
             _ssm_states(fixture)[_cache_indices(fixture)],
             expected.final_states[_cache_indices(fixture)],

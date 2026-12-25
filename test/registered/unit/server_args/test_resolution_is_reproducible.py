@@ -30,9 +30,16 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
+import msgspec
+import msgspec.structs
 import torch
 
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    resolution_result,
+)
 from sglang.srt.environ import EnvField, envs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_cuda
@@ -43,16 +50,14 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 # Also on a GPU runner: the resolution branches that matter most (backend
 # defaults, DeepSeek handlers, capability gates) go through `is_cuda()` /
 # `is_hip()` / device capability, which inspect the actual hardware -- passing
 # device="cuda" on a CPU box does not reach them, so a leak confined to a GPU
 # handler would never fail the CPU registration alone.
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
-# ROCm too: `is_hip()` gates its own set of backend and DeepSeek handlers, which
-# neither the CPU suite nor a CUDA runner reaches.
-register_amd_ci(est_time=10, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 _MINI_CONFIG = {
     "architectures": ["LlamaForCausalLM"],
@@ -130,8 +135,7 @@ _SHAPES = (
             speculative_num_draft_tokens=3,
         ),
     ),
-    # The multimodal transport handler is the one that writes
-    # SGLANG_USE_CUDA_IPC_TRANSPORT and reads `is_set()` on the way in, so the
+    # The multimodal transport handler auto-selects the transport, so the
     # shape that exercises it belongs in the dual-resolve matrix.
     ("multimodal", _MULTIMODAL_MINI_CONFIG, {}),
     # device="cpu" is the one device every host can resolve, and it is what
@@ -151,15 +155,22 @@ _SHAPES = (
 if torch.cuda.is_available():
     _SHAPES = _SHAPES + (("deepseek_dsa", _DEEPSEEK_MINI_CONFIG, {}),)
 
-# The one field a previous resolution genuinely dictates for the next one in
-# this process: `_handle_multimodal_feature_transport` writes
-# SGLANG_USE_CUDA_IPC_TRANSPORT so tokenizer workers inherit the decision, and
-# the next resolution reads `is_set()` and adopts it -- even for a text-only
-# model, and even across Engines. That is main's behaviour (reproduced on the
-# stack's base commit), it is inert for a text model, and pinning it here is
-# deliberate: the assertion below states the exception explicitly so a *new*
-# sticky field fails this case instead of hiding behind it.
-_STICKY_ACROSS_RESOLUTIONS = frozenset({"mm_feature_transport"})
+# Since #34662 made cuda_ipc opt-in, no auto-resolution reaches the handler's
+# cuda_ipc arm any more -- an explicit request is the only way in, so without
+# this shape that arm (two raises and the pool-budget logging) is resolved by
+# nothing in this file. Gated on `is_cuda()` rather than
+# `torch.cuda.is_available()`: the handler raises for cuda_ipc off NVIDIA CUDA,
+# ROCm included.
+_CUDA_IPC_SHAPES = ()
+if is_cuda():
+    _CUDA_IPC_SHAPES = (
+        (
+            "multimodal_cuda_ipc",
+            _MULTIMODAL_MINI_CONFIG,
+            dict(mm_feature_transport="cuda_ipc"),
+        ),
+    )
+    _SHAPES = _SHAPES + _CUDA_IPC_SHAPES
 
 # `random_seed` is pinned by `_resolved` so it would compare equal anyway; it
 # stays listed because a case that stops pinning it must not silently start
@@ -167,13 +178,9 @@ _STICKY_ACROSS_RESOLUTIONS = frozenset({"mm_feature_transport"})
 _NOT_COMPARABLE = frozenset({"random_seed"})
 
 
-class TestResolutionIsReproducible(CustomTestCase):
-    def _config_dir(self, config: dict = None) -> str:
-        config_dir = tempfile.mkdtemp(prefix="resolution_repro_")
-        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
-        with open(os.path.join(config_dir, "config.json"), "w") as handle:
-            json.dump(config or _MINI_CONFIG, handle)
-        return config_dir
+class _RestoresProcessState:
+    """Resolution may leave process state behind, so a case that resolves
+    has to put it back."""
 
     def _process_state(self):
         """What a resolution may leave behind: the environment and the
@@ -199,13 +206,9 @@ class TestResolutionIsReproducible(CustomTestCase):
             getattr(type(envs), name)._set_to_none = was_none
 
     def setUp(self):
-        # Resolution writes process state on the way through --
-        # `_handle_multimodal_feature_transport` sets SGLANG_USE_CUDA_IPC_TRANSPORT
-        # so tokenizer workers inherit the decision, and the same handler reads
-        # `is_set()` on the way in. One resolution is therefore visible to the
-        # next one in this process. These cases restore what they touched, and
-        # it is a standing caveat on the determinism pinned here: the guarantee
-        # holds per raw input *and* the process state a previous resolution left.
+        # Resolution can write process state on the way through, which would
+        # make one resolution visible to the next one in this process. These
+        # cases restore what they touched.
         self._pristine_state = self._process_state()
         self.addCleanup(self._restore_process_state, self._pristine_state)
 
@@ -216,13 +219,24 @@ class TestResolutionIsReproducible(CustomTestCase):
         # to catch, turned into a pass.
         unittest.TestCase._callTestMethod(self, method)
 
+
+class TestResolutionIsReproducible(_RestoresProcessState, CustomTestCase):
+    def _config_dir(self, config: dict = None) -> str:
+        config_dir = tempfile.mkdtemp(prefix="resolution_repro_")
+        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
+        with open(os.path.join(config_dir, "config.json"), "w") as handle:
+            json.dump(config or _MINI_CONFIG, handle)
+        return config_dir
+
     def _resolved(self, model_path: str, **kwargs) -> ServerArgs:
         # device="cuda" keeps the golden path host-independent: an
         # accelerator-less runner resolves only the base platform, where
         # get_device() raises.
         kwargs.setdefault("device", "cuda")
         kwargs.setdefault("random_seed", 42)
-        return ServerArgs(model_path=model_path, **kwargs)
+        server_args = ServerArgs(model_path=model_path, **kwargs)
+        server_args.resolve_once()
+        return server_args
 
     def _comparable(self, server_args: ServerArgs) -> dict:
         """The dataclass fields, and only those.
@@ -233,10 +247,13 @@ class TestResolutionIsReproducible(CustomTestCase):
         the one of those that a shared mutable could corrupt.
         """
         out = {}
-        for field in dataclasses.fields(server_args):
+        for field in msgspec.structs.fields(server_args):
             if field.name in _NOT_COMPARABLE:
                 continue
-            value = getattr(server_args, field.name)
+            # The resolution result, not the field: a declaration-only resolver
+            # never writes the field, so comparing fields would miss exactly
+            # the decisions a leak would shift.
+            value = resolution_result(server_args, field.name)
             # Nested dataclasses (cuda_graph_config) compare structurally, and
             # everything else is deep-copied: a snapshot that stored the live
             # list/dict would follow an in-place mutation, which is exactly the
@@ -287,60 +304,31 @@ class TestResolutionIsReproducible(CustomTestCase):
         )
 
         # A backend probe only diverges on the kernel fields. The shapes whose
-        # handlers write process state on the way through -- the multimodal
-        # transport one sets SGLANG_USE_CUDA_IPC_TRANSPORT and reads `is_set()`
-        # on the way in, DSA fans out the furthest -- are the ones that can
-        # leave something the *next* default reads, so each gets its own turn as
-        # the intermediate. Whether those writes actually fire is
+        # handlers branch on the most state -- the multimodal transport one,
+        # DSA fans out the furthest -- are the ones that could leave something
+        # the *next* default reads, so each gets its own turn as the
+        # intermediate. Whether those writes actually fire is
         # device-dependent, which is why this case is registered on the GPU
         # runners as well as CPU.
         intermediates = (
             ("multimodal", _MULTIMODAL_MINI_CONFIG, {}),
             ("torch_compile", _MINI_CONFIG, dict(enable_torch_compile=True)),
         )
+        intermediates += _CUDA_IPC_SHAPES
         if torch.cuda.is_available():
             # Same device gate as _SHAPES: the DSA arm probes the device
             # capability during resolution.
             intermediates += (("deepseek_dsa", _DEEPSEEK_MINI_CONFIG, {}),)
         for label, config, kwargs in intermediates:
             with self.subTest(intermediate=label):
-                # Each intermediate starts from the pristine process, for two
-                # reasons: it must not inherit what the previous iteration left,
-                # and the handlers under test branch on *unset* state -- the
-                # multimodal one auto-selects the transport only when
-                # SGLANG_USE_CUDA_IPC_TRANSPORT is not set, and any earlier
-                # resolution in this process has already set it. `default_before`
-                # is the control precisely because it was taken on this state.
+                # Each intermediate starts from the pristine process: it must
+                # not inherit what the previous iteration left.
                 self._restore_process_state(self._pristine_state)
-                # The auto-selection branch under test requires the legacy
-                # variable UNSET; a runner that exports it (a supported
-                # deployment setting) would otherwise pin every resolution to
-                # its value and this subtest would assert the environment
-                # rather than the handler. `_STICKY_ACROSS_RESOLUTIONS`
-                # already excludes the affected field from the equality
-                # against `default_before`, so clearing it here does not skew
-                # that comparison.
-                envs.SGLANG_USE_CUDA_IPC_TRANSPORT.clear()
                 self._resolved(self._config_dir(config), **kwargs)
                 after = self._resolved(model_path)
-                without_sticky = lambda snapshot: {
-                    k: v
-                    for k, v in snapshot.items()
-                    if k not in _STICKY_ACROSS_RESOLUTIONS
-                }
                 self.assertEqual(
-                    without_sticky(self._comparable(after)),
-                    without_sticky(self._comparable(default_before)),
+                    self._comparable(after), self._comparable(default_before)
                 )
-                if label == "multimodal":
-                    # And the documented exception, asserted rather than
-                    # assumed: the multimodal handler's env write does reach
-                    # the next resolution. What it carries is the
-                    # intermediate's own device-dependent selection — cuda_ipc
-                    # on single-node CUDA, cpu on the CPU/ROCm runners (the
-                    # same `is_cuda()` gate the handler branches on).
-                    expected = "cuda_ipc" if is_cuda() else "cpu"
-                    self.assertEqual(after.mm_feature_transport, expected)
 
     def test_resolving_a_sibling_leaves_the_first_alone(self):
         for label, config, kwargs in _SHAPES:
@@ -353,6 +341,64 @@ class TestResolutionIsReproducible(CustomTestCase):
                     model_path, tp_size=2, chunked_prefill_size=1024, **kwargs
                 )
                 self.assertEqual(self._comparable(first), snapshot)
+
+    def test_the_gate_refuses_a_second_resolution(self):
+        """A record that has been resolved is left exactly as it was.
+
+        Every publishing process calls the gate, and in a child the record
+        arrived already resolved -- so this is the property that keeps the
+        child agreeing with the parent. The handlers are not written to survive
+        a second pass over their own output (the DP-attention step derives the
+        chunked prefill size *from* the chunked prefill size), which is why the
+        gate refuses rather than re-deriving.
+        """
+        for label, config, kwargs in _SHAPES:
+            with self.subTest(shape=label):
+                self._restore_process_state(self._pristine_state)
+                model_path = self._config_dir(config)
+                resolved = self._resolved(model_path, **kwargs)
+                snapshot = self._comparable(resolved)
+                declarations = list(getattr(resolved, "_resolved_overrides", []))
+                resolved.resolve_once()
+                self.assertEqual(self._comparable(resolved), snapshot)
+                self.assertEqual(
+                    list(getattr(resolved, "_resolved_overrides", [])), declarations
+                )
+
+    def test_the_gate_closes_on_the_dummy_path_too(self):
+        """The dummy model leaves the pipeline early, and the gate still shuts.
+
+        That exit is above the materialization the gate reads, so a dummy
+        record answered "not resolved yet" forever and every publish of one ran
+        the handlers again. Nothing about the early exit makes a second pass
+        safe -- the handlers above it declare and apply like any other -- and
+        the four that do run happening to be idempotent today is what the gate
+        exists to stop depending on. So this counts entries rather than
+        comparing values: the values agree either way.
+        """
+        self._restore_process_state(self._pristine_state)
+        record = ServerArgs(model_path="dummy")
+        record.resolve_once()
+
+        entries = []
+        from sglang.srt.arg_groups import pipeline as pipeline_module
+
+        original = pipeline_module.run_resolution_pipeline
+
+        def counted(server_args):
+            entries.append(1)
+            return original(server_args)
+
+        with unittest.mock.patch.object(
+            pipeline_module, "run_resolution_pipeline", counted
+        ):
+            record.resolve_once()
+        self.assertEqual(
+            entries,
+            [],
+            "a resolved dummy record entered the pipeline again, so every "
+            "publish of one re-runs the handlers",
+        )
 
     def test_the_declaration_provenance_is_reproducible(self):
         model_path = self._config_dir()
@@ -369,6 +415,112 @@ class TestResolutionIsReproducible(CustomTestCase):
         # And the first record's own list is untouched by the second
         # resolution -- a shared mutable would show up here.
         self.assertEqual(getattr(first, "_resolved_overrides", None), first_provenance)
+
+
+class TestALateDeclarationKeepsTheResolution(_RestoresProcessState, CustomTestCase):
+    """A resolved record copied with `dataclasses.replace` loses what makes it
+    resolved, and the next publish resolves it a second time -- over values it
+    already decided. The Ray paths declare `dist_init_addr` on a record that
+    has already resolved, which is how they reach this.
+    """
+
+    def _resolved(self):
+        config_dir = tempfile.mkdtemp(prefix="late_declaration_")
+        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
+        with open(os.path.join(config_dir, "config.json"), "w") as handle:
+            json.dump(_MINI_CONFIG, handle)
+        # Two steps that are not repeatable on their own output.
+        server_args = ServerArgs(
+            model_path=config_dir,
+            device="cuda",
+            attn_dp_size=2,
+            tp_size=2,
+            random_seed=42,
+        )
+        server_args.resolve_once()
+        return server_args
+
+    def test_a_bare_replace_resolves_again_and_lands_in_the_same_place(self):
+        """A bare copy resolves to the same place: the fields are the raw input.
+
+        `dataclasses.replace` copies the fields, so a bare copy re-runs
+        resolution over the *same input* the parent got -- the DP-attention
+        halving and the conservativeness scaling apply once. This is why the Ray
+        paths declare on the record they were handed instead of copying it: the
+        record arrives resolved, and a copy would throw that away.
+        """
+        parent = self._resolved()
+        bare = msgspec.structs.replace(parent, dist_init_addr="1.2.3.4:5000")
+        self.assertFalse(
+            getattr(bare, "_resolution_finished", False),
+            "a bare replace carried the flag; then this test proves nothing",
+        )
+        bare.resolve_once()
+        drifted = {
+            field.name: (
+                resolution_result(parent, field.name),
+                resolution_result(bare, field.name),
+            )
+            for field in msgspec.structs.fields(parent)
+            if field.name not in ("dist_init_addr", "random_seed")
+            and repr(resolution_result(parent, field.name))
+            != repr(resolution_result(bare, field.name))
+        }
+        self.assertEqual(
+            drifted,
+            {},
+            "resolving a bare copy landed somewhere else, so the pipeline is "
+            "reading its own output again",
+        )
+
+    def test_a_late_change_leaves_the_rest_of_the_resolution_alone(self):
+        """What the Ray paths do: declare one field on a record that has already
+        resolved, then hand it to the process that will publish it.
+
+        The record stays resolved, so nothing re-derives; the field stays the
+        operator's input, because resolution does not write fields; and the
+        decision is what `resolution_result` answers.
+        """
+        parent = self._resolved()
+        declare_resolution(parent, "ray.test", dist_init_addr="1.2.3.4:5000")
+
+        self.assertTrue(getattr(parent, "_resolution_finished", False))
+        self.assertIsNone(
+            parent.dist_init_addr,
+            "the declaration wrote the field; the record is the operator's input",
+        )
+        self.assertEqual(resolution_result(parent, "dist_init_addr"), "1.2.3.4:5000")
+
+    def test_the_change_reaches_the_bags(self):
+        """The projection reads the raw snapshot plus the declarations, so a
+        change written only to the field would publish the raw value instead.
+
+        This is the Ray hop: the actor receives the record by pickle, declares
+        its own `dist_init_addr`, and publishes. Nothing else may move --
+        publishing must not re-run resolution.
+        """
+        import pickle
+
+        from sglang.srt.runtime_context import (
+            get_parallel,
+            get_schedule,
+            publish,
+            reset_context,
+        )
+
+        parent = self._resolved()
+        arrived = pickle.loads(pickle.dumps(parent))
+        declare_resolution(arrived, "ray.test", dist_init_addr="1.2.3.4:5000")
+        self.addCleanup(reset_context)
+        reset_context()
+        publish(arrived, role="scheduler")
+        self.assertEqual(get_parallel().dist_init_addr, "1.2.3.4:5000")
+        self.assertEqual(
+            get_schedule().chunked_prefill_size,
+            resolution_result(parent, "chunked_prefill_size"),
+            "publishing re-ran resolution; the bag disagrees with what the "
+            "parent's resolution decided",
+        )
 
 
 if __name__ == "__main__":

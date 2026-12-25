@@ -13,43 +13,105 @@ import torch
 import torch.distributed as dist
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_classifier_free_guidance_world_size,
     get_ring_parallel_world_size,
     get_tp_world_size,
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
 
 import cache_dit
-from cache_dit import (
-    BlockAdapter,
-    DBCacheConfig,
-    ForwardPattern,
-    ParamsModifier,
-    TaylorSeerCalibratorConfig,
-    steps_mask,
-)
-from cache_dit.caching.block_adapters import BlockAdapterRegister
-from cache_dit.parallelism import ParallelismBackend, ParallelismConfig
 
+try:
+    from cache_dit import (
+        BlockAdapter,
+        BlockAdapterRegister,
+        DBCacheConfig,
+        DMDCalibratorConfig,
+        ForwardPattern,
+        ParallelismBackend,
+        ParallelismConfig,
+        ParamsModifier,
+        TaylorSeerCalibratorConfig,
+        steps_mask,
+    )
+except ImportError:
+    # cache-dit < 1.5.0 exports BlockAdapterRegister only via submodules;
+    # DMDCalibratorConfig does not exist at all before 1.5.0
+    from cache_dit import (
+        BlockAdapter,
+        DBCacheConfig,
+        ForwardPattern,
+        ParamsModifier,
+        TaylorSeerCalibratorConfig,
+        steps_mask,
+    )
+    from cache_dit.caching.block_adapters import BlockAdapterRegister
+    from cache_dit.parallelism import ParallelismBackend, ParallelismConfig
+
+    # DMD calibrator requires cache-dit >= 1.5.0; guarded at enable time
+    DMDCalibratorConfig = None
+
+from sglang.multimodal_gen.runtime.cache.adaptive_rdt import AdaptiveRDT
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_dit_group
 
 _original_similarity = None
+
+
+def _mount_cache_adapter(
+    *,
+    transformer: torch.nn.Module,
+    adapter: BlockAdapter,
+    cache_config: Optional[DBCacheConfig] = None,
+    calibrator_config=None,
+) -> None:
+    # cache-dit <= 1.5.1 marks the pipe's class as cached, blocking later mounts
+    # drop once the pinned cache-dit marks the pipe instance instead
+    pipe_cls = type(adapter.pipe)
+    adapter.pipe.__class__ = type(pipe_cls.__name__, (pipe_cls,), {})
+    mounted = cache_dit.enable_cache(
+        adapter,
+        cache_config=cache_config,
+        calibrator_config=calibrator_config,
+        parallelism_config=None,
+    )
+    transformer._sglang_cache_dit_adapter = adapter if mounted is None else mounted
 
 
 def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Module:
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
+    patch = getattr(transformer, "_adaptive_rdt_original_set_Bn_buffer", None)
+    if patch is not None:
+        manager, original_set_buffer = patch
+        manager.set_Bn_buffer = original_set_buffer
+        if hasattr(manager, "_adaptive_rdt"):
+            del manager._adaptive_rdt
+        del transformer._adaptive_rdt_original_set_Bn_buffer
+    for hook in getattr(transformer, "_adaptive_rdt_hooks", ()):
+        hook.remove()
+    if hasattr(transformer, "_adaptive_rdt_hooks"):
+        del transformer._adaptive_rdt_hooks
+    if hasattr(transformer, "_adaptive_rdt"):
+        transformer._adaptive_rdt.reset()
+        del transformer._adaptive_rdt
+    # Only the primary records a dual mount; its adapter releases both transformers
     target = getattr(transformer, "_sglang_cache_dit_adapter", transformer)
     cache_dit.disable_cache(target)
     if target is not transformer:
         del transformer._sglang_cache_dit_adapter
-    for name in ("_is_parallelized", "_parallelism_config"):
-        if hasattr(transformer, name):
-            delattr(transformer, name)
     return transformer
+
+
+def _release_existing_mounts(*transformers: torch.nn.Module) -> None:
+    # Remounting in place keeps the old hooks and silently drops the new config
+    for module in transformers:
+        if hasattr(module, "_sglang_cache_dit_adapter"):
+            disable_cache_on_transformer(module)
 
 
 def _patch_cache_dit_similarity():
@@ -61,7 +123,24 @@ def _patch_cache_dit_similarity():
 
     _original_similarity = cache_manager.CachedContextManager.similarity
 
-    def patched_similarity(self, t1, t2, *, threshold, parallelized=False, prefix="Fn"):
+    def patched_similarity(
+        self: cache_manager.CachedContextManager,
+        t1: torch.Tensor,
+        t2: torch.Tensor,
+        *,
+        threshold: float,
+        parallelized: bool = False,
+        prefix: str = "Fn",
+    ) -> bool:
+        controller = getattr(self, "_adaptive_rdt", None)
+        if (
+            controller is not None
+            and controller.current_g is not None
+            and controller.current_scale is not None
+            and torch.is_tensor(controller.B)
+        ):
+            return (controller.B < controller.rdt).item()
+
         if not parallelized:
             return _original_similarity(
                 self,
@@ -77,13 +156,14 @@ def _patch_cache_dit_similarity():
         tp_sp_group = getattr(self, "_sglang_tp_sp_group", None)
         target_group = tp_sp_group or sp_group or tp_group
 
-        if target_group is None:
+        # CFG/DP peers are independent; never fall back to the global group
+        if target_group is None or dist.get_world_size(target_group) == 1:
             return _original_similarity(
                 self,
                 t1,
                 t2,
                 threshold=threshold,
-                parallelized=parallelized,
+                parallelized=False,
                 prefix=prefix,
             )
 
@@ -141,7 +221,7 @@ def _build_parallelism_config(
     )
 
 
-def _mark_transformer_parallelized(transformer, config, sp_group, tp_group):
+def _mark_transformer_parallelized(transformer, config):
     if config is None:
         return
 
@@ -192,6 +272,80 @@ def get_scm_mask(
     return mask
 
 
+# Keys accepted in SamplingParams.cache_dit_params; "secondary" nests the
+# DBCache knobs for the second transformer of dual-DiT models.
+CACHE_DIT_REQUEST_KNOB_KEYS = frozenset(
+    {
+        "Fn_compute_blocks",
+        "Bn_compute_blocks",
+        "max_warmup_steps",
+        "residual_diff_threshold",
+        "max_continuous_cached_steps",
+        "enable_taylorseer",
+        "taylorseer_order",
+        "enable_dmd",
+        "dmd_history",
+        "dmd_rank",
+        "dmd_ridge",
+        "dmd_svd_precision",
+    }
+)
+CACHE_DIT_REQUEST_SCM_KEYS = frozenset(
+    {
+        "scm_preset",
+        "scm_compute_bins",
+        "scm_cache_bins",
+        "scm_policy",
+    }
+)
+CACHE_DIT_REQUEST_PARAM_KEYS = (
+    CACHE_DIT_REQUEST_KNOB_KEYS | CACHE_DIT_REQUEST_SCM_KEYS | {"secondary"}
+)
+
+
+def resolve_cache_dit_request_overrides(raw: dict | None) -> dict:
+    """Validate cache_dit_params and return a copy; unknown keys fail the request."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"cache_dit_params must be a dict, got {type(raw).__name__}.")
+    unknown = set(raw) - CACHE_DIT_REQUEST_PARAM_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown cache_dit_params keys: {sorted(unknown)}. "
+            f"Valid keys: {sorted(CACHE_DIT_REQUEST_PARAM_KEYS)}."
+        )
+    overrides = dict(raw)
+    secondary = overrides.get("secondary")
+    if secondary is not None:
+        if not isinstance(secondary, dict):
+            raise ValueError(
+                "cache_dit_params['secondary'] must be a dict, got "
+                f"{type(secondary).__name__}."
+            )
+        unknown = set(secondary) - CACHE_DIT_REQUEST_KNOB_KEYS
+        if unknown:
+            raise ValueError(
+                f"Unknown cache_dit_params['secondary'] keys: {sorted(unknown)}. "
+                f"Valid keys: {sorted(CACHE_DIT_REQUEST_KNOB_KEYS)}."
+            )
+        overrides["secondary"] = dict(secondary)
+    return overrides
+
+
+def cache_dit_overrides_key(overrides: dict) -> tuple:
+    """Hashable snapshot of request overrides, for mount-change detection."""
+
+    def _freeze(value):
+        if isinstance(value, dict):
+            return tuple(sorted((k, _freeze(v)) for k, v in value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(_freeze(v) for v in value)
+        return value
+
+    return _freeze(overrides)
+
+
 @dataclass
 class CacheDitConfig:
     """Configuration for cache-dit integration.
@@ -205,6 +359,17 @@ class CacheDitConfig:
         max_continuous_cached_steps: Maximum consecutive cached steps (DBCache MC).
         enable_taylorseer: Whether to enable TaylorSeer calibrator.
         taylorseer_order: Order of Taylor expansion (1 or 2).
+        enable_dmd: Whether to enable DMD (Dynamic Mode Decomposition) calibrator.
+            Mutually exclusive with enable_taylorseer; enabling both raises
+            ValueError at cache-enable time. DMD forecasts Bn residuals via an
+            exponential basis.
+        dmd_history: DMD snapshot window length (>= 4 uniformly spaced snapshots
+            are needed before the exponential fit engages; below the floor DMD
+            falls back to Taylor expansion automatically).
+        dmd_rank: SVD truncation rank of the DMD snapshot matrix; 0 selects it
+            from the spectrum automatically.
+        dmd_ridge: Tikhonov term added to the inverted singular values.
+        dmd_svd_precision: SVD precision mode for DMD ("low", "medium", "high").
         num_inference_steps: Total number of inference steps (required for transformer-only mode).
         steps_computation_mask: Binary mask for step-level caching (1=compute, 0=cache).
             Generated by get_scm_mask() (wrapper around cache_dit.steps_mask()).
@@ -230,6 +395,13 @@ class CacheDitConfig:
     #   Diffusion Transformers, https://arxiv.org/pdf/2508.16211
     enable_taylorseer: bool = False
     taylorseer_order: int = 1
+    # DMD calibrator (mutually exclusive with TaylorSeer). DMD forecasts the Bn
+    # residual with an exponential basis. See cache_dit.DMDCalibratorConfig.
+    enable_dmd: bool = False
+    dmd_history: int = 6
+    dmd_rank: int = 0
+    dmd_ridge: float = 1e-8
+    dmd_svd_precision: str = "medium"
     num_inference_steps: Optional[int] = None
     # SCM fields (generated by _maybe_enable_cache_dit from env configuration)
     steps_computation_mask: Optional[List[int]] = None
@@ -273,16 +445,48 @@ DUAL_TRANSFORMER_BLOCK_ADAPTER_SPECS: dict[str, DualTransformerBlockAdapterSpec]
 }
 
 
-# Custom BlockAdapter for DiT models absent from cache-dit's BlockAdapterRegister.
-# Value: (blocks attr, forward_pattern). forward_pattern must
-# match the block's forward signature (see cache_dit.ForwardPattern; e.g., ERNIE
-# uses Pattern_3). has_separate_cfg follows the run (passed by
-# enable_cache_on_transformer); cache-dit auto-resolves the remaining
-# fields.
-_CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, tuple[str, ForwardPattern]] = {
-    "ErnieImageTransformer2DModel": ("layers", ForwardPattern.Pattern_3),
-    "Krea2Transformer2DModel": ("transformer_blocks", ForwardPattern.Pattern_3),
-    "MiniMaxH3DiTModel": ("blocks", ForwardPattern.Pattern_3),
+@dataclass(frozen=True)
+class CustomBlockAdapterSpec:
+    blocks_attr: str
+    forward_pattern: ForwardPattern
+
+
+# Custom BlockAdapter metadata for models absent from cache-dit's registry.
+_CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
+    "AnimaTransformer3DModel": CustomBlockAdapterSpec(
+        blocks_attr="transformer_blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    "MingImageTransformer2DModel": CustomBlockAdapterSpec(
+        blocks_attr="layers",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    "QwenImage21Transformer2DModel": CustomBlockAdapterSpec(
+        blocks_attr="transformer_blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    "ErnieImageTransformer2DModel": CustomBlockAdapterSpec(
+        blocks_attr="layers",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    "Krea2Transformer2DModel": CustomBlockAdapterSpec(
+        blocks_attr="transformer_blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    "MiniMaxH3DiTModel": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    # The joint single-stream trunk; the per-modality mode blocks before it run
+    # depth-major over a ModuleDict, which a BlockAdapter cannot express.
+    "Flux3ImageDiT": CustomBlockAdapterSpec(
+        blocks_attr="single_blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    "LingBotVideoTransformer3DModel": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
 }
 
 
@@ -292,22 +496,91 @@ def _build_custom_block_adapter(
 ) -> Optional[BlockAdapter]:
     """Build a manual BlockAdapter for a model absent from cache-dit's registry,
     or None if the class is unknown."""
-    spec = _CUSTOM_BLOCK_ADAPTER_SPECS.get(transformer.__class__.__name__)
+    # FSDP adds a runtime subclass; retain the native model's adapter contract.
+    model_name = next(
+        (
+            cls.__name__
+            for cls in type(transformer).__mro__
+            if cls.__name__ == "Kandinsky6Transformer3DModel"
+            or cls.__name__ in _CUSTOM_BLOCK_ADAPTER_SPECS
+        ),
+        None,
+    )
+    if model_name == "Kandinsky6Transformer3DModel":
+        # the second stream is evolving audio, not static text conditioning
+        return BlockAdapter(
+            transformer=transformer,
+            blocks=transformer.visual_transformer_blocks,
+            forward_pattern=(
+                ForwardPattern.Pattern_0
+                if transformer.config.is_multimodal
+                else ForwardPattern.Pattern_2
+            ),
+            has_separate_cfg=has_separate_cfg,
+        )
+    spec = _CUSTOM_BLOCK_ADAPTER_SPECS.get(model_name)
     if spec is None:
         return None
-    blocks_attr, forward_pattern = spec
-    blocks = getattr(transformer, blocks_attr, None)
+    blocks = getattr(transformer, spec.blocks_attr, None)
     if blocks is None:
         raise ValueError(
             f"Transformer {transformer.__class__.__name__} has no attribute "
-            f"{blocks_attr!r} for cache-dit blocks."
+            f"{spec.blocks_attr!r} for cache-dit blocks."
         )
     return BlockAdapter(
         transformer=transformer,
         blocks=blocks,
-        forward_pattern=forward_pattern,
+        forward_pattern=spec.forward_pattern,
         has_separate_cfg=has_separate_cfg,
     )
+
+
+def _assert_calibrator_exclusive(config: CacheDitConfig, label: str = "transformer"):
+    """Ensure at most one calibrator is enabled on a CacheDitConfig.
+
+    cache-dit accepts a single ``calibrator_config`` per transformer, so DMD and
+    TaylorSeer cannot run at the same time. ``enabled=False`` configs are skipped
+    by the callers before reaching here, so this only guards real enable paths.
+
+    Args:
+        config: The CacheDitConfig to validate.
+        label: Human-readable label (e.g. "primary"/"secondary") for the error
+            message when both calibrators are enabled.
+
+    Raises:
+        ValueError: If both ``enable_dmd`` and ``enable_taylorseer`` are True.
+    """
+    if config.enable_dmd and config.enable_taylorseer:
+        raise ValueError(
+            f"DMD and TaylorSeer calibrators are mutually exclusive on "
+            f"{label}, but both are enabled. Please set only one of "
+            f"SGLANG_CACHE_DIT_DMD / SGLANG_CACHE_DIT_TAYLORSEER (or their "
+            f"SECONDARY_ variants) to true."
+        )
+
+
+def _assert_dmd_supported(config: CacheDitConfig, label: str = "transformer"):
+    """Reject DMD requests when the installed cache-dit predates DMD support.
+
+    DMDCalibratorConfig only exists since cache-dit 1.5.0; environments
+    pinning older cache-dit (e.g. the CI base jobs with 1.3.0) import this
+    module via the fallback import path where it is None.
+
+    Args:
+        config: The CacheDitConfig to validate.
+        label: Human-readable label for the error message.
+
+    Raises:
+        ValueError: If ``enable_dmd`` is True but cache-dit < 1.5.0 is installed.
+    """
+    if config.enable_dmd and DMDCalibratorConfig is None:
+        raise ValueError(
+            f"DMD calibrator requires cache-dit >= 1.5.0, but cache-dit "
+            f"{getattr(cache_dit, '__version__', 'unknown')} is installed on "
+            f"{label}. Please upgrade cache-dit (e.g. pip install "
+            f"'cache-dit>=1.5.1') or disable DMD (SGLANG_CACHE_DIT_DMD / "
+            f"enable_dmd knob)."
+        )
 
 
 def enable_cache_on_transformer(
@@ -317,6 +590,7 @@ def enable_cache_on_transformer(
     sp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     has_separate_cfg: bool = False,
+    joint_cfg_decision: bool = False,
 ) -> torch.nn.Module:
     """Enable cache-dit on a transformer module, by wrapping the module with cache-dit
 
@@ -330,10 +604,16 @@ def enable_cache_on_transformer(
         has_separate_cfg: Whether the run issues separate conditional/unconditional
             passes per step (CFG). Used by custom adapters (ERNIE, Krea-2); a
             mismatch only disables caching, never corrupts output.
+        joint_cfg_decision: The model batches its CFG pair into one forward, so
+            one cache decision covers both; CFG-parallel ranks then decide
+            together instead of independently.
 
     """
     if not config.enabled:
         return transformer
+
+    _assert_calibrator_exclusive(config, label=model_name)
+    _assert_dmd_supported(config, label=model_name)
 
     if config.num_inference_steps is None:
         raise ValueError(
@@ -341,26 +621,53 @@ def enable_cache_on_transformer(
             "Please provide it in CacheDitConfig."
         )
 
-    # Prefer the standard path (transformer pre-registered in cache-dit). For
-    # models absent from the registry, fall back to a manual BlockAdapter (see
-    # _build_custom_block_adapter).
-    custom_adapter = None
-    if not BlockAdapterRegister.is_supported(transformer):
+    # Native forward contracts take precedence over cache-dit's family-name matching.
+    custom_adapter = _build_custom_block_adapter(
+        transformer, has_separate_cfg=has_separate_cfg
+    )
+    # TODO: Remove the temporary Adaptive RDT flag once threshold tuning is stable.
+    adaptive_rdt = config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
+    if adaptive_rdt:
+        blocks = getattr(transformer, "blocks", None)
+        if (
+            custom_adapter is None
+            or custom_adapter.forward_pattern != ForwardPattern.Pattern_3
+            or custom_adapter.blocks is not blocks
+            or blocks is None
+            or has_separate_cfg
+        ):
+            raise ValueError(
+                "Adaptive RDT requires a single-stream Pattern_3 adapter using "
+                "transformer.blocks without separate CFG passes. "
+                "Disable SGLANG_CACHE_DIT_ADAPTIVE_RDT for this adapter."
+            )
+        if not (
+            config.Fn_compute_blocks > 0
+            and config.Bn_compute_blocks >= 0
+            and config.Fn_compute_blocks + config.Bn_compute_blocks < len(blocks)
+        ):
+            raise ValueError(
+                "Adaptive RDT requires Fn > 0, Bn >= 0, and a nonempty middle group."
+            )
+
+    if hasattr(transformer, "_adaptive_rdt"):
+        disable_cache_on_transformer(transformer)
         custom_adapter = _build_custom_block_adapter(
             transformer, has_separate_cfg=has_separate_cfg
         )
-        if custom_adapter is None:
-            transformer_cls_name = transformer.__class__.__name__
-            raise ValueError(
-                f"{transformer_cls_name} is not officially supported by cache-dit. "
-                "Supported cache-dit DiT families include Flux, QwenImage, HunyuanDiT, "
-                "HunyuanVideo, Wan, CogVideoX, Mochi, and others. "
-                "Please ensure your transformer belongs to one of these families or "
-                "define a custom BlockAdapter."
-            )
+    if custom_adapter is None and not BlockAdapterRegister.is_supported(transformer):
+        transformer_cls_name = transformer.__class__.__name__
+        raise ValueError(
+            f"{transformer_cls_name} is not officially supported by cache-dit. "
+            "Supported cache-dit DiT families include Flux, QwenImage, HunyuanDiT, "
+            "HunyuanVideo, Wan, CogVideoX, Mochi, and others. "
+            "Please ensure your transformer belongs to one of these families or "
+            "define a custom BlockAdapter."
+        )
 
     # Build cache config (including SCM fields if provided)
     cache_config = DBCacheConfig(
+        enable_separate_cfg=has_separate_cfg,
         num_inference_steps=config.num_inference_steps,
         Fn_compute_blocks=config.Fn_compute_blocks,
         Bn_compute_blocks=config.Bn_compute_blocks,
@@ -372,9 +679,17 @@ def enable_cache_on_transformer(
         steps_computation_policy=config.steps_computation_policy,
     )
 
-    # Build calibrator config if TaylorSeer is enabled
+    # Build calibrator config. DMD and TaylorSeer are mutually exclusive
+    # (validated above); DMD takes the calibrator slot when enabled.
     calibrator_config = None
-    if config.enable_taylorseer:
+    if config.enable_dmd:
+        calibrator_config = DMDCalibratorConfig(
+            dmd_history=config.dmd_history,
+            dmd_rank=config.dmd_rank,
+            dmd_ridge=config.dmd_ridge,
+            dmd_svd_precision=config.dmd_svd_precision,
+        )
+    elif config.enable_taylorseer:
         calibrator_config = TaylorSeerCalibratorConfig(
             taylorseer_order=config.taylorseer_order,
         )
@@ -382,13 +697,17 @@ def enable_cache_on_transformer(
     # Enable cache-dit on the transformer
     logger.info(
         "Enabling cache-dit on %s with config: Fn=%d, Bn=%d, W=%d, R=%.2f, MC=%d, "
-        "TaylorSeer=%s (order=%d), steps=%d",
+        "DMD=%s (history=%d, rank=%d, svd=%s), TaylorSeer=%s (order=%d), steps=%d",
         model_name,
         config.Fn_compute_blocks,
         config.Bn_compute_blocks,
         config.max_warmup_steps,
         config.residual_diff_threshold,
         config.max_continuous_cached_steps,
+        config.enable_dmd,
+        config.dmd_history,
+        config.dmd_rank,
+        config.dmd_svd_precision,
         config.enable_taylorseer,
         config.taylorseer_order,
         config.num_inference_steps,
@@ -406,29 +725,72 @@ def enable_cache_on_transformer(
         )
 
     parallelism_config = _build_parallelism_config(sp_group, tp_group)
-    if parallelism_config is not None:
+    if (
+        adaptive_rdt
+        or parallelism_config is not None
+        or (dist.is_initialized() and dist.get_world_size() > 1)
+    ):
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config, sp_group, tp_group)
+    _release_existing_mounts(transformer)
 
-    # Custom path: pass a pre-built BlockAdapter, bypassing the registry.
-    # Standard path: let enable_cache discover the registered adapter.
-    target = transformer
     if custom_adapter is not None:
-        target = custom_adapter
+        adapter = custom_adapter
         logger.info(
             "Enabling cache-dit on %s via custom BlockAdapter (%s).",
             model_name,
             custom_adapter.forward_pattern,
         )
-    cache_dit.enable_cache(
-        target,
+    else:
+        adapter = BlockAdapterRegister.get_adapter(transformer)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=adapter,
         cache_config=cache_config,
         calibrator_config=calibrator_config,
-        parallelism_config=None,
     )
-    if custom_adapter is not None:
-        transformer._sglang_cache_dit_adapter = custom_adapter
+
+    if adaptive_rdt:
+        blocks = transformer.blocks
+        fn = config.Fn_compute_blocks
+        bn = config.Bn_compute_blocks
+
+        manager = transformer._context_manager
+        controller = AdaptiveRDT(initial_rdt=config.residual_diff_threshold)
+        transformer._adaptive_rdt = controller
+        manager._adaptive_rdt = controller
+        transformer._adaptive_rdt_hooks = []
+        transformer._adaptive_rdt_hooks.append(
+            blocks[fn - 1].register_forward_hook(controller.capture_input)
+        )
+        transformer._adaptive_rdt_hooks.append(
+            blocks[len(blocks) - bn - 1].register_forward_hook(
+                controller.capture_output
+            )
+        )
+        original_set_buffer = manager.set_Bn_buffer
+        transformer._adaptive_rdt_original_set_Bn_buffer = (
+            manager,
+            original_set_buffer,
+        )
+
+        def patched_set_Bn_buffer(buffer, prefix="Bn"):
+            calibrator, _ = manager.get_calibrator()
+            state = calibrator.states.get(prefix) if calibrator is not None else None
+            derivatives = state.state.get("dY_current", ()) if state is not None else ()
+            r_hat = (
+                manager.get_Bn_buffer(prefix=prefix)
+                if derivatives
+                and derivatives[0] is not None
+                and torch.is_tensor(controller.last_B)
+                else None
+            )
+            if not manager.is_in_warmup():
+                controller.observe_prediction(r_hat, buffer)
+            return original_set_buffer(buffer, prefix=prefix)
+
+        manager.set_Bn_buffer = patched_set_Bn_buffer
+    _mark_transformer_parallelized(transformer, parallelism_config)
 
     if parallelism_config is not None:
         context_manager = getattr(transformer, "_context_manager", None)
@@ -443,6 +805,16 @@ def enable_cache_on_transformer(
                 tp_sp_group = get_dit_group()
 
             context_manager._sglang_tp_sp_group = tp_sp_group
+            if hasattr(transformer, "_adaptive_rdt"):
+                controller.tp_sp_group = tp_sp_group or sp_group or tp_group
+
+    if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
+        context_manager = getattr(transformer, "_context_manager", None)
+        if context_manager is not None:
+            # The DiT group spans the CFG ranks (and any TP ranks within them).
+            context_manager._sglang_tp_sp_group = get_dit_group()
+            if hasattr(transformer, "_adaptive_rdt"):
+                controller.tp_sp_group = context_manager._sglang_tp_sp_group
 
     return transformer
 
@@ -455,6 +827,7 @@ def enable_cache_on_dual_transformer(
     model_name: str = "wan2.2",
     sp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    has_separate_cfg: bool = True,
 ) -> tuple[torch.nn.Module, torch.nn.Module]:
     """Enable cache-dit on dual transformers using BlockAdapter.
 
@@ -478,6 +851,11 @@ def enable_cache_on_dual_transformer(
 
     if not primary_config.enabled:
         return transformer, transformer_2
+
+    _assert_calibrator_exclusive(primary_config, label="primary")
+    _assert_calibrator_exclusive(secondary_config, label="secondary")
+    _assert_dmd_supported(primary_config, label="primary")
+    _assert_dmd_supported(secondary_config, label="secondary")
 
     if primary_config.num_inference_steps is None:
         raise ValueError(
@@ -509,15 +887,30 @@ def enable_cache_on_dual_transformer(
         steps_computation_policy=secondary_config.steps_computation_policy,
     )
 
-    # Build calibrator configs if TaylorSeer is enabled
+    # Build calibrator configs. DMD and TaylorSeer are mutually exclusive
+    # (validated above); DMD takes the calibrator slot when enabled.
     primary_calibrator = None
-    if primary_config.enable_taylorseer:
+    if primary_config.enable_dmd:
+        primary_calibrator = DMDCalibratorConfig(
+            dmd_history=primary_config.dmd_history,
+            dmd_rank=primary_config.dmd_rank,
+            dmd_ridge=primary_config.dmd_ridge,
+            dmd_svd_precision=primary_config.dmd_svd_precision,
+        )
+    elif primary_config.enable_taylorseer:
         primary_calibrator = TaylorSeerCalibratorConfig(
             taylorseer_order=primary_config.taylorseer_order,
         )
 
     secondary_calibrator = None
-    if secondary_config.enable_taylorseer:
+    if secondary_config.enable_dmd:
+        secondary_calibrator = DMDCalibratorConfig(
+            dmd_history=secondary_config.dmd_history,
+            dmd_rank=secondary_config.dmd_rank,
+            dmd_ridge=secondary_config.dmd_ridge,
+            dmd_svd_precision=secondary_config.dmd_svd_precision,
+        )
+    elif secondary_config.enable_taylorseer:
         secondary_calibrator = TaylorSeerCalibratorConfig(
             taylorseer_order=secondary_config.taylorseer_order,
         )
@@ -538,21 +931,31 @@ def enable_cache_on_dual_transformer(
         model_name,
     )
     logger.info(
-        "  Primary (transformer): Fn=%d, Bn=%d, W=%d, R=%.2f, MC=%d, TaylorSeer=%s",
+        "  Primary (transformer): Fn=%d, Bn=%d, W=%d, R=%.2f, MC=%d, "
+        "DMD=%s (history=%d, rank=%d, svd=%s), TaylorSeer=%s",
         primary_config.Fn_compute_blocks,
         primary_config.Bn_compute_blocks,
         primary_config.max_warmup_steps,
         primary_config.residual_diff_threshold,
         primary_config.max_continuous_cached_steps,
+        primary_config.enable_dmd,
+        primary_config.dmd_history,
+        primary_config.dmd_rank,
+        primary_config.dmd_svd_precision,
         primary_config.enable_taylorseer,
     )
     logger.info(
-        "  Secondary transformer: Fn=%d, Bn=%d, W=%d, R=%.2f, MC=%d, TaylorSeer=%s",
+        "  Secondary (transformer_2): Fn=%d, Bn=%d, W=%d, R=%.2f, MC=%d, "
+        "DMD=%s (history=%d, rank=%d, svd=%s), TaylorSeer=%s",
         secondary_config.Fn_compute_blocks,
         secondary_config.Bn_compute_blocks,
         secondary_config.max_warmup_steps,
         secondary_config.residual_diff_threshold,
         secondary_config.max_continuous_cached_steps,
+        secondary_config.enable_dmd,
+        secondary_config.dmd_history,
+        secondary_config.dmd_rank,
+        secondary_config.dmd_svd_precision,
         secondary_config.enable_taylorseer,
     )
 
@@ -580,11 +983,6 @@ def enable_cache_on_dual_transformer(
     if parallelism_config is not None:
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config, sp_group, tp_group)
-    _mark_transformer_parallelized(
-        transformer_2, parallelism_config, sp_group, tp_group
-    )
-
     transformer_blocks_attr, transformer_2_blocks_attr = adapter_spec.blocks_attr
     transformer_blocks = getattr(transformer, transformer_blocks_attr, None)
     transformer_2_blocks = getattr(transformer_2, transformer_2_blocks_attr, None)
@@ -597,8 +995,10 @@ def enable_cache_on_dual_transformer(
             f"{transformer_2_blocks_attr}: {transformer_2_blocks is not None}"
         )
 
-    cache_dit.enable_cache(
-        BlockAdapter(
+    _release_existing_mounts(transformer, transformer_2)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=BlockAdapter(
             transformer=[transformer, transformer_2],
             blocks=[transformer_blocks, transformer_2_blocks],
             blocks_name=adapter_spec.blocks_name,
@@ -606,10 +1006,11 @@ def enable_cache_on_dual_transformer(
             params_modifiers=[primary_modifier, secondary_modifier],
             check_forward_pattern=adapter_spec.check_forward_pattern,
             check_num_outputs=adapter_spec.check_num_outputs,
-            has_separate_cfg=adapter_spec.has_separate_cfg,
+            has_separate_cfg=adapter_spec.has_separate_cfg and has_separate_cfg,
         ),
-        parallelism_config=None,
     )
+    _mark_transformer_parallelized(transformer, parallelism_config)
+    _mark_transformer_parallelized(transformer_2, parallelism_config)
 
     if parallelism_config is not None:
         for t in [transformer, transformer_2]:
@@ -633,22 +1034,29 @@ def refresh_context_on_transformer(
     num_inference_steps: int,
     scm_preset: str | None = None,
     verbose: bool = False,
+    steps_computation_mask: Optional[List[int]] = None,
+    steps_computation_policy: str | None = None,
 ) -> None:
     """Refresh cache-dit context for transformer."""
-    steps_computation_mask = None
-    if scm_preset is not None:
+    if steps_computation_mask is None and scm_preset is not None:
         steps_computation_mask = cache_dit.steps_mask(
             mask_policy=scm_preset, total_steps=num_inference_steps
         )
+    policy = (
+        steps_computation_policy if steps_computation_policy is not None else scm_preset
+    )
     cache_dit.refresh_context(
         transformer,
         cache_config=DBCacheConfig().reset(
             num_inference_steps=num_inference_steps,
             steps_computation_mask=steps_computation_mask,
-            steps_computation_policy=scm_preset,
+            steps_computation_policy=policy,
         ),
         verbose=verbose,
     )
+    controller = getattr(transformer, "_adaptive_rdt", None)
+    if controller is not None:
+        controller.reset()
     logger.debug(f"cache-dit refreshed on transformer (steps={num_inference_steps})")
 
 
