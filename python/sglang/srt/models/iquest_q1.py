@@ -49,7 +49,10 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+# FA3 returns LSE as a transposed [num_heads, num_tokens].T view whose head
+# stride equals num_tokens; keep LSE strides as unspecialized runtime arguments
+# to avoid JIT recompilation on every unseen token count.
+@triton.jit(do_not_specialize=["num_tokens", "lse_stride_t", "lse_stride_h"])
 def _apply_learned_sink_kernel(
     query,
     sink_key,
@@ -65,8 +68,8 @@ def _apply_learned_sink_kernel(
     output_stride_t: tl.constexpr,
     output_stride_h: tl.constexpr,
     output_stride_d: tl.constexpr,
-    lse_stride_t: tl.constexpr,
-    lse_stride_h: tl.constexpr,
+    lse_stride_t,
+    lse_stride_h,
     NUM_HEADS: tl.constexpr,
     QUERIES_PER_KV: tl.constexpr,
     HEAD_DIM: tl.constexpr,
