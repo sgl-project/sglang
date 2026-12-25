@@ -763,6 +763,12 @@ def _aiter_fp8_asm_gqa_repeat(num_q_heads: int, num_kv_heads: int) -> int:
 # (4 KV heads x 3 x 256 B x 2 = 6 KiB per token).
 _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES = 2 << 30
 
+# Fewest new tokens each request must bring for the repeated-KV path. Its gather
+# copies whole contexts, so short extends are faster on the paged path (MI355X
+# TP1, Qwen3.8-27B shapes, against AITER's FlyDSL batch prefill: up to 2.4x
+# slower per layer at 512 new tokens, level at 2048, faster from 3072).
+_FP8_ASM_GQA_REPEAT_MIN_NEW_TOKENS = 4096
+
 
 def _fp8_prefill_out_args(
     forward_batch: ForwardBatch, layer: RadixAttention, num_tokens: int
@@ -2432,8 +2438,12 @@ class AiterAttnBackend(AttentionBackend):
         k_descale: torch.Tensor,
         v_descale: torch.Tensor,
     ) -> Optional[torch.Tensor]:
-        """_fp8_asm_gqa_repeat_prefill on this batch's KV. Returns None when the
-        batch has no usable gather indices or its gather is over the cap."""
+        """_fp8_asm_gqa_repeat_prefill on this batch's KV. Returns None when a
+        request brings fewer than _FP8_ASM_GQA_REPEAT_MIN_NEW_TOKENS new tokens,
+        the batch has no usable gather indices, or its gather is over the cap."""
+        new_tokens = forward_batch.extend_seq_lens_cpu
+        if not new_tokens or min(new_tokens) < _FP8_ASM_GQA_REPEAT_MIN_NEW_TOKENS:
+            return None
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         tok_idx, cu_k = self._asm_context_prefill_indices(
             forward_batch, forward_batch.batch_size, k_cache.shape[0]
