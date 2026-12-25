@@ -106,15 +106,20 @@ class FakeStagingAllocator:
 
 
 class TestNixlEmptyStateTransfer(CustomTestCase):
+    def _manager(self) -> NixlKVManager:
+        mgr = object.__new__(NixlKVManager)
+        mgr.is_mla_backend = False
+        mgr.pp_size = 1
+        return mgr
+
     def test_prepared_mamba_rejects_stride_mismatch_before_fallback(self):
         """Different SSM dtypes must not write into the wrong decode request slot."""
         for src_stride, dst_stride in ((32, 16), (16, 32)):
             with self.subTest(src_stride=src_stride, dst_stride=dst_stride):
-                mgr = object.__new__(NixlKVManager)
+                mgr = self._manager()
                 agent = MagicMock()
                 mgr.transport = NixlTransport(agent=agent)
-                mgr.pp_size = mgr.state_tp_size = 1
-                mgr.is_mla_backend = False
+                mgr.state_tp_size = 1
                 mgr._prepared_state_components = frozenset({0})
                 mgr._prepared_state_plans = weakref.WeakKeyDictionary()
                 mgr._state_layout_indices = itertools.count()
@@ -154,11 +159,9 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
         # TP1 copies a whole tensor, TP2 a slice. Neither may write to base zero.
         for tp, width, src_dims, dst_dims in ((1, 64, [], []), (2, 32, [4, 4], [8, 8])):
             with self.subTest(tp=tp):
-                mgr = object.__new__(NixlKVManager)
+                mgr = self._manager()
                 agent = StagingFakeAgent()
-                mgr.pp_size = 1
                 mgr.state_tp_size = tp
-                mgr.is_mla_backend = False
                 mgr._prepared_state_plans = weakref.WeakKeyDictionary()
                 mgr.kv_args = SimpleNamespace(
                     engine_rank=0,
@@ -190,13 +193,11 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 np.testing.assert_array_equal(dst[0], [[0x40000 + 5 * 64, width, 1]])
 
     def test_paired_state_entries_reject_item_length_mismatch(self):
-        mgr = object.__new__(NixlKVManager)
+        mgr = self._manager()
         agent = StagingFakeAgent()
         attach_nixl_transport(
             mgr, agent, state=[[10]], peers=("decode",), peer_state=[[20]]
         )
-        mgr.is_mla_backend = False
-        mgr.pp_size = 1
         mgr.kv_args = SimpleNamespace(prefill_start_layer=0, kv_data_ptrs=[1])
 
         with self.assertRaisesRegex(RuntimeError, "item length mismatch"):
