@@ -367,7 +367,10 @@ def test_hooks_backend_deterministic_and_layout_guards_bypass_fusion():
                     rope,
                     "forward_cuda",
                     side_effect=lambda positions, query, key, **kw: (query, key),
-                ),
+                ) as m_rope,
+                # A host without CUDA resolves the op to forward_native, which rejects
+                # the fused KV-store argument: pin dispatch to the stubbed CUDA path.
+                patch.object(rope, "_forward_method", m_rope),
                 patch.object(
                     qrs, "apply_qknorm_rope_inplace_with_kvcache", return_value=None
                 ) as m_fused,
