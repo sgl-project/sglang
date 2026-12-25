@@ -14,12 +14,14 @@ from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.vision import resolve_vision_quant_config
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -37,6 +39,8 @@ from sglang.srt.models.minimax_m3 import (
     MiniMaxM3SparseForCausalLM,
     build_minimax_fused_qkv_index,
     get_spec_layer_idx_from_weight_name,
+    minimax_m3_expert_quantization_disable_reason,
+    minimax_m3_stacked_params_mapping,
 )
 from sglang.srt.models.minimax_vl_common import (
     CLIPVisionConfig,
@@ -47,7 +51,11 @@ from sglang.srt.models.minimax_vl_common import (
     merge_vit_qkv_weights,
 )
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
@@ -66,6 +74,11 @@ _device_sm = get_device_sm()
 
 
 class MiniMaxM3SparseForConditionalGeneration(nn.Module):
+    vision_weight_prefixes = (
+        "vision_tower.",
+        "multi_modal_projector.",
+        "patch_merge_mlp.",
+    )
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
     )
@@ -112,14 +125,15 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         projector_hidden_size = getattr(config, "projector_hidden_size", None)
 
         self.vision_tower = None
-        if not self.language_model_only:
-            # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
-            # compatible with MXFP8 kernel alignment requirements (128).
+        if not should_skip_vision_tower(config):
+            # skip MXFP8 (CLIP head_dim=80 is incompatible with MXFP8 128-wide
+            # alignment) and serialized checkpoints whose vision weights stay BF16
+            vision_quant_config = resolve_vision_quant_config(quant_config)
             self.vision_tower = MiniMaxVLVisionModel(
                 config=vision_config,
                 text_hidden_size=text_hidden_size,
                 projector_hidden_size=projector_hidden_size,
-                quant_config=None,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("vision_tower", prefix),
                 multimodal_projector_bias=getattr(
                     config, "multimodal_projector_bias", True
@@ -175,22 +189,11 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         the loader before any layer is built; the experts live on the text
         config."""
         text_config = getattr(hf_config, "text_config", hf_config)
-        if not getattr(text_config, "n_shared_experts", None):
-            return "No shared experts are defined in the config."
-        if quant_config is not None and quant_config.get_name() in (
-            "modelopt_mixed",
-            "minimax_m3_nvfp4",
-        ):
-            return (
-                "Shared and routed experts may use different quantization formats "
-                "in mixed-precision checkpoints."
-            )
-        if quant_config is not None and not quant_config.can_fuse_shared_expert():
-            return (
-                "Quantization keeps shared experts at a higher precision than the "
-                "routed experts, so they cannot be fused into the quantized "
-                "routed-expert path."
-            )
+        reason = minimax_m3_expert_quantization_disable_reason(
+            text_config, quant_config
+        )
+        if reason is not None:
+            return reason
         if not (_is_cuda or _is_hip):
             return "Shared experts fusion currently requires CUDA or ROCm devices."
         if _is_cuda and (_device_sm is not None) and (_device_sm < 80):
@@ -244,10 +247,12 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        return get_image_feature(self.vision_tower, items, self.use_data_parallel)
+        vision_tower = require_vision_tower(self.vision_tower, type(self).__name__)
+        return get_image_feature(vision_tower, items, self.use_data_parallel)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        return get_video_feature(self.vision_tower, items, self.use_data_parallel)
+        vision_tower = require_vision_tower(self.vision_tower, type(self).__name__)
+        return get_video_feature(vision_tower, items, self.use_data_parallel)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -346,25 +351,9 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-        # ``.qkv_proj`` (with the leading dot) prevents matching e.g.
-        # ``index_q_proj`` in the sparse-attention branch.
-        llm_stacked_params_mapping = [
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
-
-        if (
-            getattr(self.config.text_config, "sparse_attention_config", None)
-            is not None
-        ):
-            llm_stacked_params_mapping += [
-                (".index_qkv_proj", ".index_q_proj", "q"),
-                (".index_qkv_proj", ".index_k_proj", "k"),
-                (".index_qkv_proj", ".index_v_proj", "v"),
-            ]
+        llm_stacked_params_mapping = minimax_m3_stacked_params_mapping(
+            self.config.text_config
+        )
 
         num_experts = getattr(self.config.text_config, "num_local_experts", 0)
         expert_params_mapping = (
@@ -398,7 +387,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 )
                 continue
 
-            if self.language_model_only:
+            if self.language_model_only or self.vision_tower is None:
                 # No tower to fill, and the qkv shards would otherwise be held in
                 # host memory until the merge below.
                 continue

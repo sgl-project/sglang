@@ -21,6 +21,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
+import numpy as np
+import torch
+
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
@@ -30,6 +33,13 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    CUDA_IPC_FEATURE_COPY_EVENT_KEY,
+    CudaIpcTensorTransportProxy,
+)
+from sglang.srt.session.attention_eviction import AttentionEvictionState
+from sglang.srt.session.streaming_session import tree_namespace
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -40,6 +50,58 @@ logger = logging.getLogger(__name__)
 # Finished turns a streaming session can still be forked from; arbitrary.
 MAX_FORKABLE_TURNS = 1024
 
+# Most recent committed media items kept per streaming session so short
+# interactive sessions remain forkable while long streams stay bounded.
+MAX_RETAINED_STREAMING_SESSION_MM_ITEMS = 4
+
+_EVICTABLE_MODEL_SPECIFIC_KEYS = frozenset(
+    (
+        "patch_pixel_values",
+        "images_crop",
+        "pre_chunked_input_ids",
+        "pixel_values",
+        "pixel_values_videos",
+        "audio_features",
+        "input_features",
+    )
+)
+_EVICTABLE_MODEL_SPECIFIC_MIN_BYTES = 64 * 1024
+
+
+def _is_large_extra_value(value) -> bool:
+    return isinstance(value, CudaIpcTensorTransportProxy) or (
+        isinstance(value, (torch.Tensor, np.ndarray))
+        and int(value.nbytes) >= _EVICTABLE_MODEL_SPECIFIC_MIN_BYTES
+    )
+
+
+def _is_evictable_extra_payload(key: str, value) -> bool:
+    if key in _EVICTABLE_MODEL_SPECIFIC_KEYS or _is_large_extra_value(value):
+        return True
+    return isinstance(value, (list, tuple)) and any(
+        _is_large_extra_value(v) for v in value
+    )
+
+
+def _release_mm_item_payload(item) -> None:
+    # freeze identity/hash/pad_value before dropping the feature tensor so
+    # namespace hashing and radix keys remain valid on later turns
+    if item.identity is None or item.pad_value is None:
+        item.set_pad_value()
+    copy_event = item.model_specific_data.pop(CUDA_IPC_FEATURE_COPY_EVENT_KEY, None)
+    if copy_event is not None and not copy_event.query():
+        copy_event.synchronize()
+    item.release_transport_proxies()
+    item.feature = None
+    item.precomputed_embeddings = None
+    for key in [
+        k
+        for k, v in item.model_specific_data.items()
+        if _is_evictable_extra_payload(k, v)
+    ]:
+        item.model_specific_data.pop(key, None)
+    item.session_mm_released = True
+
 
 class Session:
     def __init__(
@@ -49,17 +111,32 @@ class Session:
         streaming: bool = False,
         timeout: Optional[float] = None,
         share_history_supported: bool = False,
+        max_retained_mm_items: int = MAX_RETAINED_STREAMING_SESSION_MM_ITEMS,
+        tree_cache: Optional[BasePrefixCache] = None,
+        mm_eviction_supported: bool = True,
+        attention_eviction: bool = False,
     ):
+        if attention_eviction and not streaming:
+            raise ValueError("Attention eviction requires a streaming session.")
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
         self.share_history_supported = share_history_supported
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
+        self.max_retained_mm_items = max_retained_mm_items
+        self._tree_cache = tree_cache
+        self.mm_eviction_supported = mm_eviction_supported
         self.last_active_time: float = time.monotonic()
         # rid -> that turn's request; a new turn may continue from any of them.
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
-        self._inflight: bool = False
+        self._inflight_req: Optional[Req] = None
+        # The first committed turn fixes the sharing boundary even when a
+        # retry, abort or cache flush returns the entire device row.
+        self.history_namespace: Optional[tuple] = None
+        self.eviction_state: Optional[AttentionEvictionState] = (
+            AttentionEvictionState() if attention_eviction else None
+        )
         # rid of a finished turn -> where its output starts and ends in the
         # session's tokens. Valid because a streaming turn never rewrites
         # committed tokens (it refuses replace, drop_previous_output, offset > 0).
@@ -70,6 +147,15 @@ class Session:
         self.committed_origin_len: Optional[int] = None
         self.committed_unpadded_len: Optional[int] = None
         self.committed_fill_len: Optional[int] = None
+        # streaming media release state: highest exclusive token position whose
+        # feature payload was evicted, plus FIFO scan cursor for O(retained) work
+        self._released_mm_before_pos: int = 0
+        self._next_unreleased_mm_idx: int = 0
+        self._slot_dropped_after_mm_release: bool = False
+
+    @property
+    def _inflight(self) -> bool:
+        return self._inflight_req is not None
 
     def is_timed_out(self) -> bool:
         if self.timeout is None:
@@ -225,15 +311,24 @@ class Session:
                 "are not supported with sessions."
             )
         elif self.streaming and (session_params.offset or 0) < 0:
-            return self._create_fork_req(
-                req,
-                tokenizer=tokenizer,
-                vocab_size=vocab_size,
-                eos_token_ids=eos_token_ids,
-                disagg_mode=disagg_mode,
-                req_factory=req_factory,
-                dllm_config=dllm_config,
-            )
+            if self.eviction_state is not None:
+                abort = True
+                abort_message = (
+                    "Attention-eviction sessions do not support negative-offset forks."
+                )
+            else:
+                return self._create_fork_req(
+                    req,
+                    tokenizer=tokenizer,
+                    vocab_size=vocab_size,
+                    eos_token_ids=eos_token_ids,
+                    disagg_mode=disagg_mode,
+                    req_factory=req_factory,
+                    dllm_config=dllm_config,
+                )
+        elif session_params.share_history and self.eviction_state is not None:
+            abort = True
+            abort_message = "Attention-eviction sessions do not support share_history."
         elif session_params.share_history and not self.streaming:
             abort = True
             abort_message = "Only a streaming session shares its history."
@@ -246,7 +341,17 @@ class Session:
             )
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
-            if self._inflight:
+            if (
+                self._released_mm_before_pos > 0
+                and self._missing_reusable_prefix_for_released_mm()
+            ):
+                abort = True
+                abort_message = (
+                    "Streaming session cannot continue because its reusable KV "
+                    "prefix no longer covers historical media whose features "
+                    "were released."
+                )
+            elif self._inflight:
                 abort = True
                 abort_message = "Streaming session already has an active request."
             elif session_params.drop_previous_output:
@@ -278,7 +383,37 @@ class Session:
                         logging.warning(abort_message)
 
         carry_fill = None
-        if last_req is not None:
+        eviction_request = None
+        if self.eviction_state is not None:
+            input_ids = req.input_ids
+            input_ids_unpadded = input_ids
+            if not abort:
+                try:
+                    eviction_request = self.eviction_state.prepare(
+                        req.input_ids,
+                        session_params.mrope_positions,
+                        evict_to=session_params.evict_attention_to,
+                        keep_first_token_ids=session_params.evict_attention_keep_first_token_ids,
+                        prefill_only=req.sampling_params.max_new_tokens == 0,
+                    )
+                    input_ids = array("q", eviction_request.input_ids)
+                    input_ids_unpadded = input_ids
+                except ValueError as exc:
+                    abort = True
+                    abort_message = str(exc)
+        elif (
+            getattr(session_params, "evict_attention_to", None) is not None
+            or getattr(session_params, "evict_attention_keep_first_token_ids", None)
+            is not None
+            or getattr(session_params, "mrope_positions", None) is not None
+        ):
+            abort = True
+            abort_message = (
+                "Explicit eviction/positions require an attention-eviction session."
+            )
+            input_ids = req.input_ids
+            input_ids_unpadded = input_ids
+        elif last_req is not None:
             self._strip_bos_token(req, tokenizer)
             # In-place sharing is only safe for the plain streaming append:
             # streaming sessions allow a single inflight request, last_req has
@@ -320,6 +455,11 @@ class Session:
             req_factory=req_factory,
             dllm_config=dllm_config,
         )
+        new_req.eviction_request = eviction_request
+        if eviction_request is not None:
+            # Eviction turns run with explicit gapped positions and retained GDN state;
+            # never checkpoint their KV/state under plain token keys (even on abort).
+            new_req.skip_radix_cache_insert = True
         if not abort and dllm_config is not None and not self.streaming:
             if dllm_error := dllm_config.validate_request(new_req):
                 abort = True
@@ -353,7 +493,7 @@ class Session:
         elif self.streaming:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
-            self._inflight = True
+            self._inflight_req = new_req
             new_req.shares_history = bool(session_params.share_history)
         else:
             self.last_active_time = time.monotonic()
@@ -393,6 +533,7 @@ class Session:
             dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
             require_reasoning=req.require_reasoning,
+            initial_reasoning_state=req.initial_reasoning_state,
             return_hidden_states=req.return_hidden_states,
             return_routed_experts=req.return_routed_experts,
             routed_experts_start_len=req.routed_experts_start_len,
@@ -461,12 +602,18 @@ class Session:
                 raise ValueError(
                     "A fork cannot share media still held by a transport proxy."
                 )
+            if item.session_mm_released:
+                raise ValueError(
+                    "A fork cannot replay media whose features were released "
+                    "from the streaming session."
+                )
             item = copy.copy(item)
             item.model_specific_data = dict(item.model_specific_data)
             items.append(item)
         view = replace(
             kept,
             mm_items=items,
+            released_mm_before_pos=0,
             mrope_position_delta_repeated_cache=None,
             mrope_position_delta_device_cache=None,
         )
@@ -511,7 +658,9 @@ class Session:
                 else req.input_ids
             )
             mm_inputs = self._fork_media(
-                last_req.multimodal_inputs, end=end, fork_len=len(input_ids)
+                last_req.multimodal_inputs,
+                end=end,
+                fork_len=len(input_ids),
             )
         except ValueError as error:
             abort_message = str(error)
@@ -567,11 +716,15 @@ class Session:
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
-        self._inflight = False
+        if req is not self._inflight_req:
+            return
         if self.turns:
             [prev_req] = self.turns.values()
-            prev_req.session = None
+            if prev_req is not req:
+                prev_req.session = None
             self.turns.clear()
+        else:
+            self.history_namespace = tree_namespace(req)
         self.turns[req.rid] = req
         # Confirm this req's token arrays as the session's rollback point.
         self.committed_origin_len = len(req.origin_input_ids)
@@ -584,20 +737,164 @@ class Session:
         )
         if len(self._turn_outputs) > MAX_FORKABLE_TURNS:
             del self._turn_outputs[next(iter(self._turn_outputs))]
+        # retraction no longer calls finish_req; keep the guard for direct unit
+        # test callers that leave finished_reason=None
+        if req.finished_reason is not None:
+            req._session_mm_items.clear()
+        self._inflight_req = None
+        if (
+            self.streaming
+            and req.finished_reason is not None
+            and self._tree_cache is not None
+            and req.multimodal_inputs is not None
+        ):
+            reusable = self._tree_cache.streaming_session_reusable_prefix_len(
+                self.session_id
+            )
+            if (
+                isinstance(reusable, int)
+                and not isinstance(reusable, bool)
+                and reusable > 0
+            ):
+                self.release_committed_mm_features(reusable)
 
-    def abort_req(self):
-        """Clear inflight flag on abort (turns stays unchanged)."""
-        self._inflight = False
+    def _missing_reusable_prefix_for_released_mm(self) -> bool:
+        if self._slot_dropped_after_mm_release:
+            return True
+        if self._tree_cache is None:
+            return False
+        reusable = self._tree_cache.streaming_session_reusable_prefix_len(
+            self.session_id
+        )
+        return (
+            isinstance(reusable, int)
+            and not isinstance(reusable, bool)
+            and reusable < self._released_mm_before_pos
+        )
+
+    def release_committed_mm_features(self, committed_prefix_len: int) -> int:
+        """Evict committed historical media payloads beyond this session's window.
+
+        Only items strictly before ``committed_prefix_len`` (guaranteed to stay
+        in session-owned KV on the next turn) are eligible. Because eviction
+        depends only on item count and token offsets, every TP rank and PP stage
+        computes the exact same release boundary.
+        """
+        if (
+            not self.streaming
+            or not self.mm_eviction_supported
+            or committed_prefix_len <= 0
+            or not self.turns
+        ):
+            return 0
+        [last_req] = self.turns.values()
+        mm_inputs = last_req.multimodal_inputs
+        if (
+            mm_inputs is None
+            or not mm_inputs.has_causal_image_positions
+            or mm_inputs.image_offsets is not None
+            or not mm_inputs.mm_items
+        ):
+            return 0
+
+        mm_items = mm_inputs.mm_items
+        evict_end = len(mm_items) - self.max_retained_mm_items
+        if self._next_unreleased_mm_idx >= evict_end:
+            return 0
+
+        released = 0
+        for idx in range(self._next_unreleased_mm_idx, evict_end):
+            item = mm_items[idx]
+            if item.session_mm_released or not item.offsets:
+                continue
+            item_end = max(stop for _, stop in item.offsets)
+            if item_end >= committed_prefix_len:
+                continue
+            _release_mm_item_payload(item)
+            self._released_mm_before_pos = max(
+                self._released_mm_before_pos, item_end + 1
+            )
+            released += 1
+
+        while (
+            self._next_unreleased_mm_idx < len(mm_items)
+            and mm_items[self._next_unreleased_mm_idx].session_mm_released
+        ):
+            self._next_unreleased_mm_idx += 1
+
+        if self._released_mm_before_pos > mm_inputs.released_mm_before_pos:
+            mm_inputs.released_mm_before_pos = self._released_mm_before_pos
+        return released
+
+    def on_streaming_slot_released(self) -> None:
+        """Record that a streaming slot was dropped after media payloads were evicted."""
+        if self._released_mm_before_pos > 0:
+            self._slot_dropped_after_mm_release = True
+
+    def on_media_trimmed(self, mm_inputs) -> None:
+        """Recompute released-media bounds after attention eviction drops tail items."""
+        released_before = 0
+        next_idx = 0
+        if mm_inputs is not None and mm_inputs.mm_items:
+            for item in mm_inputs.mm_items:
+                if item.session_mm_released and item.offsets:
+                    released_before = max(
+                        released_before, max(stop for _, stop in item.offsets) + 1
+                    )
+            while (
+                next_idx < len(mm_inputs.mm_items)
+                and mm_inputs.mm_items[next_idx].session_mm_released
+            ):
+                next_idx += 1
+            mm_inputs.released_mm_before_pos = released_before
+        self._released_mm_before_pos = released_before
+        self._next_unreleased_mm_idx = next_idx
+
+    def abort_req(self, req: Optional[Req] = None):
+        """Release only this request's ownership; preserve the last finished turn."""
+        if req is None:
+            req = self._inflight_req
+        if req is None:
+            return
+        # A reservation can precede registration of the turn that owns it.
+        self.abort_eviction(req)
+        if req is self._inflight_req:
+            self._inflight_req = None
+
+    def abort_eviction(self, req: Req) -> None:
+        """Record consumed input while the row still carries that evidence."""
+        if self.eviction_state is not None and req.eviction_request is not None:
+            self.eviction_state.abort(
+                req.eviction_request,
+                consumed=(
+                    req.kv.holds_mamba
+                    or req.kv.kv_committed_len
+                    > req.eviction_request.previous_committed_len
+                ),
+            )
+            req.eviction_request = None
 
 
 class SessionController:
     def __init__(
-        self, tree_cache: BasePrefixCache, share_history_supported: bool = False
+        self,
+        tree_cache: BasePrefixCache,
+        share_history_supported: bool = False,
+        mm_eviction_supported: bool = True,
+        attention_eviction_supported: bool = False,
     ):
         self.sessions: Dict[str, Session] = {}
         self.share_history_supported = share_history_supported
+        self.mm_eviction_supported = mm_eviction_supported
+        self.attention_eviction_supported = attention_eviction_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
+
+    def on_cache_reset(self) -> None:
+        """Notify streaming sessions that /flush_cache cleared parked KV slots."""
+        for session in self.sessions.values():
+            if session.streaming:
+                session.on_streaming_slot_released()
 
     def __contains__(self, session_id: str) -> bool:
         return session_id in self.sessions
@@ -607,6 +904,32 @@ class SessionController:
 
     def open(self, recv_req: OpenSessionReqInput) -> OpenSessionReqOutput:
         session_id = recv_req.session_id
+        if getattr(recv_req, "attention_eviction", False):
+            from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+            from sglang.srt.runtime_context import get_disagg, get_schedule, get_spec
+
+            spec_alg = get_spec().speculative_algorithm
+            spec_ok = (
+                spec_alg is None
+                or SpeculativeAlgorithm.from_string(spec_alg).is_dflash()
+            )
+            supported = (
+                bool(recv_req.streaming)
+                and self.attention_eviction_supported
+                and isinstance(self.tree_cache, UnifiedRadixCache)
+                and self.tree_cache.req_to_token_pool.holds_state_slots
+                and self.tree_cache.token_to_kv_pool_allocator.state.can_resume_after_decode
+                and spec_ok
+                and get_schedule().disable_overlap_schedule
+                and get_disagg().disaggregation_mode == "null"
+            )
+            if not supported:
+                logger.error(
+                    "Attention eviction requires a GDN recurrent MRoPE model with a "
+                    "unified streaming cache, self-contained recurrent state, no disaggregation, "
+                    "--disable-overlap-schedule, and either no speculation or DFLASH."
+                )
+                return OpenSessionReqOutput(session_id=session_id, success=False)
         if session_id in self.sessions:
             logger.warning(f"session id {session_id} already exist, cannot open.")
             return OpenSessionReqOutput(session_id=session_id, success=False)
@@ -620,6 +943,9 @@ class SessionController:
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
                 share_history_supported=self.share_history_supported,
+                tree_cache=self.tree_cache,
+                mm_eviction_supported=self.mm_eviction_supported,
+                attention_eviction=bool(getattr(recv_req, "attention_eviction", False)),
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
@@ -713,13 +1039,29 @@ class SessionController:
         )
 
     @staticmethod
-    def adjust_mm_offsets(prefix_len: int, image_inputs, padded_prompt: array):
+    def adjust_mm_offsets(
+        prefix_len: int,
+        image_inputs,
+        padded_prompt: array,
+        *,
+        copy_items: bool = False,
+    ):
         # Padding runs in turn-local coordinates; shift to absolute positions after it.
         if image_inputs.image_offsets:
             image_inputs.image_offsets = [
                 x + prefix_len for x in image_inputs.image_offsets
             ]
-        for mm_item in image_inputs.mm_items:
+        # copy items when called from scheduler ingest so PP stage 0 keeps
+        # turn-local offsets on recv_req.mm_inputs when relaying to stage 1
+        items = image_inputs.mm_items
+        if copy_items:
+            copied_items = []
+            for mm_item in items:
+                copied = copy.copy(mm_item)
+                copied.model_specific_data = dict(mm_item.model_specific_data)
+                copied_items.append(copied)
+            items = image_inputs.mm_items = copied_items
+        for mm_item in items:
             if (
                 mm_item.is_video()
                 and "pre_chunked_input_ids" in mm_item.model_specific_data
