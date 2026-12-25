@@ -434,6 +434,61 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     return q_pe, k_pe
 
 
+def _try_save_interleaved_c8(m, batch, latent_cache, k_nope, k_pe):
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.layers.cp.base import get_cp_strategy
+    from sglang.srt.layers.cp.interleave import is_interleave_extend
+    from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    pool = get_token_to_kv_pool()
+    meta = batch.attn_cp_metadata
+    if (
+        batch.forward_mode != ForwardMode.EXTEND
+        or not is_interleave_extend(batch)
+        or get_parallel().dcp_enabled
+        or not isinstance(pool, NPUMLATokenToKVPool)
+        or not pool.dsa_kv_cache_store_c8
+        or pool.dtype != torch.int8
+        or pool.kv_cache_dim != 656
+        or pool.quant_block_size != 128
+        or m.kv_lora_rank != 512
+        or m.qk_rope_head_dim != 64
+        or k_nope.dtype != latent_cache.dtype
+        or k_pe.dtype != latent_cache.dtype
+        or getattr(pool, "layer_shard_enabled", False)
+        or getattr(pool, "full_kv_pool", None) is not None
+        or m.is_nextn
+    ):
+        return False
+    cp = get_parallel().attn_cp_size
+    if (
+        meta.graph_num_tokens is not None
+        or meta.gather_index is not None
+        or cp != 16
+        or get_disagg().disaggregation_mode != "prefill"
+        or meta.total_seq_lens < 4096
+    ):
+        return False
+    loc, _, _ = unwrap_write_loc(batch.out_cache_loc)
+    n = int(meta.total_seq_lens)
+    lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
+    if n != loc.numel() or len(lengths) != cp:
+        return False
+    if any(int(lengths[i]) != (n + cp - 1 - i) // cp for i in range(cp)):
+        return False
+    rank = get_parallel().attn_cp_rank
+    real = int(lengths[rank])
+    # Use the same pack routine as NPUMLATokenToKVPool._set_kv_buffer_npu.
+    # Gather 656 bytes per token instead of 1152 bytes of BF16 KV.
+    local = pool._pack_dsa_quant_kv_cache(
+        k_nope[:real].contiguous(), k_pe[:real].contiguous()
+    )
+    packed = get_cp_strategy().gather_kv_cache(local.view(torch.int32), batch)
+    pool.set_packed_dsa_kv(m.attn_mqa.layer_id, loc, packed.view(torch.int8))
+    return True
+
+
 def forward_dsa_prepare_npu(
     m: "DeepseekV2AttentionMLA",
     positions: torch.Tensor,
@@ -559,10 +614,13 @@ def forward_dsa_prepare_npu(
                 q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
 
         if dsa_use_prefill_cp(forward_batch):
-            # support allgather+rerrange
-            k_nope, k_pe = m.rebuild_cp_kv_cache(
-                latent_cache, forward_batch, k_nope, k_pe
+            mla_preprocess_used = _try_save_interleaved_c8(
+                m, forward_batch, latent_cache, k_nope, k_pe
             )
+            if not mla_preprocess_used:
+                k_nope, k_pe = m.rebuild_cp_kv_cache(
+                    latent_cache, forward_batch, k_nope, k_pe
+                )
 
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
         topk_indices = m.indexer(

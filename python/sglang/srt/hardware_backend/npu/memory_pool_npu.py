@@ -1737,6 +1737,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             dtype=self.dtype,
         )
 
+    def set_packed_dsa_kv(self, layer_id, loc, packed):
+        self._raise_if_native_kv_cache_disabled()
+        self._scatter_cache(
+            self.k_buffer[self._kv_local_offset(layer_id)].view(
+                -1, 1, self.kv_cache_dim
+            ),
+            loc.view(-1, 1),
+            packed.view(-1, 1, self.kv_cache_dim),
+        )
+
     def set_kv_buffer(
         self,
         layer: "RadixAttention",
@@ -1764,13 +1774,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
                 )
             packed = self._pack_dsa_quant_kv_cache(cache_k, cache_v)
-            self._scatter_cache(
-                self.k_buffer[self._kv_local_offset(layer_id)].view(
-                    -1, 1, self.kv_cache_dim
-                ),
-                loc.view(-1, 1),
-                packed.view(-1, 1, self.kv_cache_dim),
-            )
+            self.set_packed_dsa_kv(layer_id, loc, packed)
             return
 
         if cache_v is None:
