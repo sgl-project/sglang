@@ -323,3 +323,10 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
             server_based_warmup=True,
         )
     assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
+
+
+def test_anima_disables_vae_tiling_by_default():
+    from sglang.multimodal_gen.configs.pipeline_configs.anima import AnimaPipelineConfig
+
+    cfg = AnimaPipelineConfig()
+    assert cfg.vae_tiling is False
