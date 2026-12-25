@@ -1134,6 +1134,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         self.auto_create_handle_loop()
 
+        # A PD prefill worker's own startup warmup request: run the opt-in
+        # serving-shape warmup (the prefill ladder) first, so it lands in startup.
+        from sglang.srt.entrypoints import serving_warmup
+
+        if serving_warmup.should_run_on_request(self, obj):
+            await serving_warmup.run_serving_warmup(self)
+
         # Normalize the request
         obj.normalize_batch_and_arguments()
         self._set_default_priority(obj)

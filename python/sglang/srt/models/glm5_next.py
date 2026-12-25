@@ -2128,6 +2128,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
             self._prepare_fused_decode_layers()
+            self._prewarm_mhc_prefill_buckets()
 
         if getattr(self, "encoder_only", False):
             run_post = False
@@ -2151,6 +2152,104 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # call only this.
         if not is_nextn:
             self._prepare_fused_decode_layers()
+
+    def _prewarm_mhc_prefill_buckets(self) -> None:
+        """Compile the mHC pre-norm kernels for every token-count bucket at load.
+
+        With the DeepGEMM pre-norm GEMM, ``mhc_pre`` picks its split-K count
+        (``n_splits``) from the token count, and both the DeepGEMM GEMM and the
+        TileLang big-fuse kernel are specialized on it: about 25 buckets over
+        [1, chunked_prefill_size], each a ~13 s nvcc build on first use. Without
+        this, a prefill whose new-token count lands in an unseen bucket blocks
+        the scheduler for that build (H34: 4% of AgentX prefills on a cold cache).
+
+        Runs the layer's own hc_attn_pre / hc_ffn_pre (same weights, eps and norm
+        as serving) on zero inputs for one token count per grid size, so every
+        bucket is built before the memory pool and before serving. The builds are
+        sharded over the node-local TP ranks (each builds its share, a barrier,
+        then every rank loads all of them from the shared on-disk JIT caches).
+        A plain startup warmup: nothing persists beyond what the engines' own
+        compile caches already keep. Switch: SGLANG_MHC_PREFILL_PREWARM (default:
+        on when SGLANG_SERVING_WARMUP is on)."""
+        flag = os.environ.get("SGLANG_MHC_PREFILL_PREWARM", "").strip().lower()
+        if flag == "":
+            flag = os.environ.get("SGLANG_SERVING_WARMUP", "").strip().lower()
+        if flag in ("", "0", "false", "no", "off"):
+            return
+        if getattr(self, "_mhc_prefill_prewarmed", False):
+            return
+        self._mhc_prefill_prewarmed = True
+        if self.model is None or not getattr(self.config, "mhc", False):
+            return
+        if is_npu() or not torch.cuda.is_available():
+            return
+        import time
+
+        from sglang.kernels.ops.layernorm import mhc as mhc_ops
+        from sglang.srt.runtime_context import get_schedule
+
+        if not mhc_ops._use_tilelang_mhc_pre():
+            return
+        layer = next(
+            (
+                m
+                for m in self.model.layers
+                if isinstance(m, Glm5NextDecoderLayer)
+                and getattr(m, "hc_attn_fn", None) is not None
+            ),
+            None,
+        )
+        if layer is None:
+            return
+        schedule = get_schedule()
+        max_tokens = max(
+            int(schedule.chunked_prefill_size or 0),
+            int(schedule.max_prefill_tokens or 0),
+            2048,
+        )
+        hc_mult = self.config.hc_mult
+        hidden = self.config.hidden_size
+        hc_hidden = hc_mult * hidden
+        # One token count per 64-token grid size (the split-K count is a function
+        # of the grid), plus the small counts below one grid.
+        counts = sorted(
+            set(range(64, max_tokens + 1, 64)) | {max_tokens} | {1, 2, 4, 8, 16, 17, 32}
+        )
+        buckets = {}
+        for n in counts:
+            buckets.setdefault(mhc_ops._compute_num_split_for_mhc_pre(n, hc_hidden), n)
+        reps = sorted(buckets.values())
+        tp_group = get_parallel().tp_group
+        rank = tp_group.rank_in_group
+        shards = max(1, min(tp_group.world_size, torch.cuda.device_count()))
+        device = layer.hc_attn_fn.device
+        attn_norm = layer.input_layernorm
+        ffn_norm = layer.post_attention_layernorm
+
+        def run(n):
+            x = torch.zeros((n, hc_hidden), dtype=torch.bfloat16, device=device)
+            layer.hc_attn_pre(x, attn_norm.weight.data, attn_norm.variance_epsilon)
+            layer.hc_ffn_pre(x, ffn_norm.weight.data, ffn_norm.variance_epsilon)
+
+        tic = time.perf_counter()
+        with torch.inference_mode():
+            for i, n in enumerate(reps):
+                if i % shards == rank % shards:
+                    run(n)
+            torch.cuda.synchronize()
+            t_own = time.perf_counter() - tic
+            tp_group.barrier()
+            t_sync = time.perf_counter() - tic
+            for n in counts:
+                run(n)
+            torch.cuda.synchronize()
+        tp_group.barrier()
+        torch.cuda.empty_cache()
+        logger.info(
+            "GLM mHC prefill prewarm: %d split-K buckets over %d token counts (max %d), "
+            "own share %.1f s, all ranks %.1f s, total %.1f s",
+            len(reps), len(counts), max_tokens, t_own, t_sync, time.perf_counter() - tic,
+        )
 
     def _prepare_fused_decode_layers(self) -> None:
         if self.model is None:
