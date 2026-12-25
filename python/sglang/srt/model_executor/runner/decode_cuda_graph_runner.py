@@ -1698,15 +1698,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             is_encoder_decoder=self.is_encoder_decoder,
         )
         if (
-            forward_batch.ragged_verify_layout is not None
-            and attn_backend.resolve(
-                self.capture_forward_mode
-            ).requires_full_coverage_ragged_padding
-        ):
-            fb_view.staged_ragged_verify_layout = self._captured_ragged_layouts.get(
-                num_tokens
-            )
-        if (
             self._verify_checkpoint_ids is not None
             and fb_view.mamba_track_indices is None
         ):
@@ -2058,6 +2049,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             capture_forward_mode=self.capture_forward_mode,
             is_encoder_decoder=self.is_encoder_decoder,
         )
+        if (
+            forward_batch.ragged_verify_layout is not None
+            and attn_backend.resolve(
+                self.capture_forward_mode
+            ).requires_full_coverage_ragged_padding
+        ):
+            fb_view.staged_ragged_verify_layout = self._captured_ragged_layouts.get(
+                num_tokens
+            )
         if (
             self.model_runner.lora_manager is not None
             and self.model_runner.lora_manager.attn_dp_enabled

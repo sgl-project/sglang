@@ -252,6 +252,22 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
         layout = object()
         self.assertTrue(backend._capture_direct_ragged_verify_metadata(batch, layout))
         self.assertFalse(backend._capture_direct_ragged_verify_metadata(batch, None))
+        batch = SimpleNamespace(
+            **vars(batch),
+            ragged_verify_layout=layout,
+            batch_size=1,
+            req_pool_indices=torch.zeros(1, dtype=torch.int64),
+            seq_lens=torch.ones(1, dtype=torch.int64),
+            spec_info=None,
+            iteration_ids=None,
+            out_cache_loc=None,
+        )
+        with patch.object(backend, "_apply_cuda_graph_metadata") as apply_metadata:
+            backend._init_full_cg_decode_metadata(batch, in_capture=False)
+        apply_metadata.assert_called_once()
+        self.assertIsNone(
+            apply_metadata.call_args.kwargs["staged_ragged_verify_layout"]
+        )
         backend.runner_ids = SimpleNamespace(is_translating=True)
         self.assertFalse(backend._capture_direct_ragged_verify_metadata(batch, layout))
 
@@ -308,7 +324,16 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
                     grid=[tier],
                 )
                 runner = SimpleNamespace(
-                    _captured_ragged_layouts={tier: layout}, captured_req_width=width
+                    _captured_ragged_layouts={tier: layout},
+                    captured_req_width=width,
+                    attn_backend=backend,
+                    capture_forward_mode=ForwardMode.TARGET_VERIFY,
+                    is_encoder_decoder=False,
+                    seq_len_fill_value=1,
+                    _global_num_tokens_for_graph=lambda _: None,
+                    model_runner=SimpleNamespace(lora_manager=None),
+                    _verify_checkpoint_ids=None,
+                    _metadata_glue=None,
                 )
                 reqs = torch.zeros(slots, dtype=torch.int64, device=device)
                 prefixes = torch.ones(slots, dtype=torch.int64, device=device)
@@ -323,19 +348,38 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
                     out_cache_loc=None,
                     positions=torch.zeros(tier, dtype=torch.int64, device=device),
                     ragged_verify_layout=layout,
+                    seq_lens_sum=None,
+                    seq_lens_cpu=None,
+                    max_seq_len_host=None,
+                    out_cache_loc_virtual=None,
+                    iteration_cols=None,
+                    max_seq_len_override=None,
+                    lora_ids=None,
+                    can_run_decode_cuda_graph=True,
+                )
+                runner.buffers = SimpleNamespace(
+                    input_ids=batch.positions,
+                    positions=batch.positions,
+                    req_pool_indices=reqs,
+                    seq_lens=prefixes,
+                    mamba_track_indices=None,
                 )
                 backend._init_full_cg_decode_metadata(batch, in_capture=True)
                 metadata = backend.forward_metadata
-                tensors = (
-                    layout.verify_lens,
-                    layout.qo_indptr_device,
-                    layout.extend_start_loc,
-                    metadata.cu_seqlens_q,
-                    metadata.cache_seqlens_int32,
-                    metadata.cu_seqlens_k,
-                    metadata.page_table,
-                )
-                addresses = [t.data_ptr() for t in tensors]
+
+                def current_tensors():
+                    current = backend.forward_metadata
+                    return (
+                        layout.verify_lens,
+                        layout.qo_indptr_device,
+                        layout.extend_start_loc,
+                        current.cu_seqlens_q,
+                        current.cache_seqlens_int32,
+                        current.cu_seqlens_k,
+                        current.page_table,
+                    )
+
+                addresses = [t.data_ptr() for t in current_tensors()]
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(stream):
@@ -370,21 +414,22 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
                             runner, live_layout, tier
                         )
                         view = SimpleNamespace(
-                            **{
-                                **vars(batch),
-                                "ragged_verify_layout": live_layout,
-                                "staged_ragged_verify_layout": layout,
-                            }
+                            **{**vars(batch), "ragged_verify_layout": live_layout}
                         )
-                        for tensor in tensors[3:]:
+                        for tensor in current_tensors()[3:]:
                             tensor.fill_(-99)
                         with patch.object(
                             RaggedVerifyLayout,
                             "padded_to_bucket",
                             side_effect=AssertionError("duplicate replay padding"),
                         ):
-                            backend._init_full_cg_decode_metadata(
-                                view, in_capture=False
+                            DecodeCudaGraphRunner._init_replay_attn_metadata_from_view(
+                                runner,
+                                view,
+                                raw_bs=n,
+                                bs=slots,
+                                num_tokens=tier,
+                                glue_key=None,
                             )
                         self.assertTrue(torch.all(metadata.cache_seqlens_int32 == -99))
                         graph.replay()
@@ -398,7 +443,7 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
                         self.assertEqual(
                             metadata.cu_seqlens_k.tolist(), [0, *accumulate(k)]
                         )
-                        for i, row in enumerate(rows):
+                        for i, row in enumerate(rows + [0] * (slots - n)):
                             pages = (k[i] + page_size - 1) // page_size
                             expected = [
                                 (row * row_width + j * page_size) // page_size
@@ -407,13 +452,9 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
                             self.assertEqual(
                                 metadata.page_table[i, :pages].tolist(), expected
                             )
-                        self.assertEqual([t.data_ptr() for t in tensors], addresses)
-
-                # A replay without a staged layout must still prepare metadata.
-                view.staged_ragged_verify_layout = None
-                metadata.cache_seqlens_int32.fill_(-99)
-                backend._init_full_cg_decode_metadata(view, in_capture=False)
-                self.assertTrue(torch.all(metadata.cache_seqlens_int32 >= 0))
+                        self.assertEqual(
+                            [t.data_ptr() for t in current_tensors()], addresses
+                        )
 
     def test_full_prefill_swa_buffer_uses_capture_token_capacity(self):
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
