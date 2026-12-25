@@ -254,6 +254,8 @@ if _is_npu:
     from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators import quant as npu_quant_ops
 
+    from sglang.srt.hardware_backend.npu.dsv4 import dsv41_model_ops
+
 
 class MhcOps(NamedTuple):
     hc_split_sinkhorn: Callable[..., Any]
@@ -2150,10 +2152,16 @@ class MQALayer(MqaAttentionBase):
         current_stream = torch.npu.current_stream()
         stream_kv = self.alt_streams[0]
         stream_q = self.alt_streams[1]
-        stream_kv.wait_stream(current_stream)
-        stream_q.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
+        prepared = dsv41_model_ops.try_prepare_qkv_lora_multi_stream(
+            self, x_linear, positions, forward_batch, attn_backend, q_out
+        )
+        if prepared is not None:
+            return prepared
+
+        stream_kv.wait_stream(current_stream)
+        stream_q.wait_stream(current_stream)
         qkv_a: Optional[torch.Tensor] = None
         qkv_a_ready = None
         if self.fuse_wqa_wkv:
@@ -2365,6 +2373,13 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
+        use_cp = is_cp_active(forward_batch)
+        if _is_npu:
+            prepared = dsv41_model_ops.try_prepare_qkv_lora(
+                self, x, positions, forward_batch, attn_backend, q_out
+            )
+            if prepared is not None:
+                return prepared, None
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
@@ -2372,7 +2387,6 @@ class MQALayer(MqaAttentionBase):
             q_lora, _ = self.wq_a(x_linear)
             qkv_a = None
 
-        use_cp = is_cp_active(forward_batch)
         kv: Optional[torch.Tensor]
 
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
@@ -3149,14 +3163,26 @@ class MQALayer(MqaAttentionBase):
                     **attn_kwargs,
                 )
             o = o[:, tp_slice, :]
-        o = self._project_wo_a(
-            o,
-            positions=positions,
-            forward_batch=forward_batch,
-            inv_rope=inv_rope,
-            wo_a_quant_freqs=wo_a_quant_freqs,
-        )
-        projected = self._project_wo_b(o, defer_all_reduce)
+        projected = None
+        if _is_npu:
+            projected = dsv41_model_ops.try_project_wv_o(
+                self,
+                o,
+                positions=positions,
+                forward_batch=forward_batch,
+                inv_rope=inv_rope,
+                wo_a_quant_freqs=wo_a_quant_freqs,
+                defer_all_reduce=defer_all_reduce,
+            )
+        if projected is None:
+            o = self._project_wo_a(
+                o,
+                positions=positions,
+                forward_batch=forward_batch,
+                inv_rope=inv_rope,
+                wo_a_quant_freqs=wo_a_quant_freqs,
+            )
+            projected = self._project_wo_b(o, defer_all_reduce)
         return (
             query_layout.gather(projected)
             if enable_decode_dp_for_prefill_cp
@@ -4874,6 +4900,11 @@ class DeepseekV4Model(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        if _is_npu:
+            with dsv41_model_ops.forward_scope(forward_batch):
+                return self._forward_impl(
+                    input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+                )
         if not _is_cuda:
             return self._forward_impl(
                 input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
@@ -4883,7 +4914,11 @@ class DeepseekV4Model(nn.Module):
         try:
             with mega_gate_forward_scope(forward_batch):
                 return self._forward_impl(
-                    input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+                    input_ids,
+                    positions,
+                    forward_batch,
+                    input_embeds,
+                    pp_proxy_tensors,
                 )
         finally:
             residual_batch.clear(forward_batch)
@@ -5665,6 +5700,8 @@ class DeepseekV4ForCausalLM(
         for module in self.modules():
             if isinstance(module, MQALayer):
                 module.setup_mega_attention()
+                if _is_npu:
+                    dsv41_model_ops.setup_layer(module)
 
         if is_nextn:
             return

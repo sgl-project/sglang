@@ -25,9 +25,16 @@ class Dsv4NpuRoPE:
         self.freqs_cis = freqs_cis
         # cos/sin registered as buffers on this module (None -> fall back to _tables).
         self.rotary_emb = rotary_emb
+        # Contiguous real/imag halves of complex freqs_cis [max_pos, rope_dim/2];
+        # .real/.imag are strided views, materialize once to avoid per-call
+        # strided reads.
+        self._real_imag: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self._tables: dict[
             tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        # [max_pos, rope_dim] fp32 [cos | sin] half-split table for the vendored
+        # fused-transform kernels; built lazily when a fused writer needs it.
+        self._half_split: Optional[torch.Tensor] = None
 
     @classmethod
     def for_freqs(
@@ -39,6 +46,14 @@ class Dsv4NpuRoPE:
             inst = cls(freqs_cis, rotary_emb)
             cls._instances[id(freqs_cis)] = inst
         return inst
+
+    def _contig_real_imag(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._real_imag is None:
+            self._real_imag = (
+                self.freqs_cis.real.contiguous(),
+                self.freqs_cis.imag.contiguous(),
+            )
+        return self._real_imag
 
     @staticmethod
     def _build_interleaved_table(src: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -104,8 +119,9 @@ class Dsv4NpuRoPE:
                 "Initialize it before forward to keep table construction out of decode."
             )
 
-        cos = self._build_interleaved_table(self.freqs_cis.real, dtype)
-        sin = self._build_interleaved_table(self.freqs_cis.imag, dtype)
+        real, imag = self._contig_real_imag()
+        cos = self._build_interleaved_table(real, dtype)
+        sin = self._build_interleaved_table(imag, dtype)
 
         if self.rotary_emb is not None:
             cos_name, sin_name = self._buffer_names(dtype)
@@ -114,6 +130,43 @@ class Dsv4NpuRoPE:
         else:
             self._tables[(dtype, self.freqs_cis.device)] = (cos, sin)
         return cos, sin
+
+    def ensure_half_split(self) -> torch.Tensor:
+        """[max_pos, rope_dim] fp32 with [cos | sin] halves per row.
+
+        The vendored fused-transform kernels gather rotary coefficients from
+        this layout with lane selects: lane i reads cos at ``i % (dim/2)`` and
+        sin at ``i % (dim/2) + dim/2``, so one rope_dim-wide row carries both
+        members of every rotary pair. Registered like ``ensure_tables`` so a
+        captured graph sees a stable tensor that model moves keep carrying.
+        """
+        expected_shape = (self.freqs_cis.shape[0], self.freqs_cis.shape[1] * 2)
+
+        if self.rotary_emb is not None:
+            name = "_npu_half_split_rope_cache_float32"
+            cached = getattr(self.rotary_emb, name, None)
+            if (
+                cached is not None
+                and tuple(cached.shape) == expected_shape
+                and cached.dtype == torch.float32
+                and cached.device == self.freqs_cis.device
+            ):
+                return cached
+        elif self._half_split is not None:
+            cached = self._half_split
+            if (
+                tuple(cached.shape) == expected_shape
+                and cached.dtype == torch.float32
+                and cached.device == self.freqs_cis.device
+            ):
+                return cached
+
+        real, imag = self._contig_real_imag()
+        table = torch.cat([real, imag], dim=-1).to(torch.float32).contiguous()
+        self._half_split = table
+        if self.rotary_emb is not None:
+            self._register_or_set_buffer(name, table)
+        return table
 
     def get_cos_sin(
         self,
@@ -214,7 +267,15 @@ def draft_query_rope(q, positions, freqs_cis, rope_dim, norm_weight, eps, q_out)
 _ROPE_MEMO_ATTR = "_dsv4_npu_rope_memo"
 
 
-def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
+def prime_rope_cos_sin(
+    attn_modules,
+    forward_batch,
+    positions,
+    *,
+    cache_dtype: torch.dtype = torch.bfloat16,
+    allow_build: bool = False,
+) -> None:
+    """Gather one BF16 cos/sin pair per frequency table for this forward."""
     memo: dict = {}
     for attn in attn_modules:
         freqs_cis = attn.freqs_cis
@@ -228,8 +289,8 @@ def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
             torch.bfloat16,
             view_4d=True,
             inverse=False,
-            allow_build=False,
-            cache_dtype=torch.bfloat16,
+            allow_build=allow_build,
+            cache_dtype=cache_dtype,
         )
         memo[fwd_key] = (positions, cos, sin)
         memo[(id(freqs_cis), torch.bfloat16, True)] = (positions, cos, -sin)
@@ -244,7 +305,10 @@ def rope_cos_sin(
     dtype: torch.dtype,
     *,
     inverse: bool = False,
+    cache_dtype: Optional[torch.dtype] = None,
+    allow_build: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read the current forward's RoPE rows or gather them from the table."""
     memo = getattr(forward_batch, _ROPE_MEMO_ATTR, None)
     entry = memo.get((id(freqs_cis), dtype, inverse)) if memo is not None else None
     if entry is not None and entry[0] is positions:
@@ -252,12 +316,13 @@ def rope_cos_sin(
     # bf16 tables are ensured at layer init; gathering in the activation dtype
     # skips the fp32-gather + cast pair. Bit-identical values: rounding the
     # table once equals rounding each gathered element.
-    cache_dtype = dtype if dtype == torch.bfloat16 else torch.float32
+    if cache_dtype is None:
+        cache_dtype = dtype if dtype == torch.bfloat16 else torch.float32
     return Dsv4NpuRoPE.for_freqs(freqs_cis, rotary_emb).get_cos_sin(
         positions,
         dtype,
         view_4d=True,
         inverse=inverse,
-        allow_build=False,
+        allow_build=allow_build,
         cache_dtype=cache_dtype,
     )

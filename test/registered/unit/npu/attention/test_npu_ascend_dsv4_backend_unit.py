@@ -3947,9 +3947,6 @@ class TestInitDs41GraphMetadata(CustomTestCase):
             actual_seq_lengths_q_pa=torch.tensor([0, 2, 4], dtype=torch.int32),
         )
         ops = SimpleNamespace(
-            mixed_quant_sparse_flash_mla_metadata_dsl=MagicMock(
-                return_value=torch.zeros(4, dtype=torch.int32)
-            ),
             quant_lightning_indexer_metadata_dsl=MagicMock(
                 return_value=torch.zeros(4, dtype=torch.int32)
             ),
@@ -3962,9 +3959,12 @@ class TestInitDs41GraphMetadata(CustomTestCase):
                 metadata, bs=2, tokens_per_req=2, device="cpu", num_tokens=4
             )
         self.assertTrue(hasattr(metadata, "positions_cmp_padding_c1"))
-        self.assertIn("win_metadata", metadata.kernel_metadata)
-        self.assertIn("c1a_metadata", metadata.kernel_metadata)
+        # FlashMLA builds no attention dispatch tables; only the QLI
+        # dispatch metadata is allocated.
+        self.assertNotIn("win_metadata", metadata.kernel_metadata)
+        self.assertNotIn("c1a_metadata", metadata.kernel_metadata)
         self.assertIn("c1a_qli_metadata", metadata.kernel_metadata)
+        self.assertIn("c2a_qli_metadata", metadata.kernel_metadata)
 
     def test_bad_candidate_block_raises(self):
         backend = self._lr_backend()
@@ -3975,9 +3975,6 @@ class TestInitDs41GraphMetadata(CustomTestCase):
             actual_seq_lengths_q_pa=torch.tensor([0, 2, 4], dtype=torch.int32),
         )
         ops = SimpleNamespace(
-            mixed_quant_sparse_flash_mla_metadata_dsl=MagicMock(
-                return_value=torch.zeros(4, dtype=torch.int32)
-            ),
             quant_lightning_indexer_metadata_dsl=MagicMock(
                 return_value=torch.zeros(4, dtype=torch.int32)
             ),
@@ -4079,7 +4076,8 @@ class TestForwardLowRatioAttention(CustomTestCase):
     def _lr_backend(self):
         backend = _lr_backend()
         pool = MagicMock()
-        pool.get_swa_buffer.return_value = torch.zeros(2, 8)
+        pool.get_swa_buffer.return_value = torch.zeros(2, 8, dtype=torch.uint8)
+        pool.get_compress_buffer.return_value = torch.zeros(2, 8, dtype=torch.uint8)
         backend.token_to_kv_pool = pool
         fm = _fm(backend)
         fm.swa_page_table = torch.zeros(1, 2, dtype=torch.int32)
@@ -4087,41 +4085,64 @@ class TestForwardLowRatioAttention(CustomTestCase):
         fm.actual_seq_lengths_kv = torch.tensor([2], dtype=torch.int32)
         fm.dsv41_win_sparse_indices = torch.zeros(2, 1, 4, dtype=torch.int32)
         fm.dsv41_win_topk_length = torch.zeros(2, 1, dtype=torch.int32)
+        fm.kernel_metadata = {}
         return backend
 
-    def test_missing_metadata_raises(self):
+    def test_a3_missing_metadata_raises(self):
         backend = self._lr_backend()
-        _fm(backend).kernel_metadata = {}
-        with self.assertRaises(RuntimeError):
-            backend._forward_low_ratio_attention(
-                torch.zeros(2, 2, 8),
-                SimpleNamespace(layer_id=0, scaling=0.1),
-                _fb(seq_lens=torch.tensor([2], dtype=torch.int32)),
-                None,
-                0,
-            )
+        with patch.object(dsv4, "is_npu_arch35", return_value=False):
+            with self.assertRaises(RuntimeError):
+                backend._forward_low_ratio_attention(
+                    torch.zeros(2, 2, 8),
+                    SimpleNamespace(layer_id=0, scaling=0.1),
+                    _fb(seq_lens=torch.tensor([2], dtype=torch.int32)),
+                    None,
+                    0,
+                )
 
-    def test_win_only(self):
-        backend = self._lr_backend()
-        _fm(backend).kernel_metadata = {"win_metadata": object()}
-        ops = SimpleNamespace(mixed_quant_sparse_flash_mla_dsl=MagicMock())
+    def _run_a5(self, backend, q, fb, ratio, decode):
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_flashmla_adapter
+
         with (
-            patch.object(dsv4, "_ds41_ops", return_value=ops),
             patch.object(dsv4, "is_npu_arch35", return_value=True),
+            patch.object(
+                dsv41_flashmla_adapter, "dsv41_flashmla_decode", decode
+            ),
         ):
-            out = backend._forward_low_ratio_attention(
-                torch.zeros(2, 2, 8),
-                SimpleNamespace(layer_id=0, scaling=0.1),
-                _fb(seq_lens=torch.tensor([2], dtype=torch.int32)),
-                None,
-                0,
+            return backend._forward_low_ratio_attention(
+                q, SimpleNamespace(layer_id=0, scaling=0.1), fb, None, ratio
             )
-        self.assertEqual(out.shape, (2, 2, 8))
-        ops.mixed_quant_sparse_flash_mla_dsl.assert_called_once()
 
-    def test_compressed_requires_topk(self):
+    def test_a5_win_only_uses_flashmla(self):
         backend = self._lr_backend()
-        _fm(backend).kernel_metadata = {"c2a_metadata": object()}
+        seen = {}
+
+        def decode(q, **kwargs):
+            seen["q"] = q
+            seen["kwargs"] = kwargs
+            return torch.zeros_like(q)
+
+        q = torch.zeros(2, 2, 8)
+        fb = _fb(seq_lens=torch.tensor([2], dtype=torch.int32))
+        out = self._run_a5(backend, q, fb, 0, decode)
+        self.assertEqual(out.shape, q.shape)
+        self.assertIs(seen["q"], q)
+        kw = seen["kwargs"]
+        fm = _fm(backend)
+        self.assertEqual(
+            kw["k_cache"].data_ptr(),
+            backend.token_to_kv_pool.get_swa_buffer(0).data_ptr(),
+        )
+        self.assertEqual(
+            kw["indices"].data_ptr(), fm.dsv41_win_sparse_indices.data_ptr()
+        )
+        self.assertEqual(
+            kw["topk_length"].data_ptr(), fm.dsv41_win_topk_length.data_ptr()
+        )
+        self.assertNotIn("extra_k_cache", kw)
+
+    def test_a5_compressed_requires_topk(self):
+        backend = self._lr_backend()
         with patch.object(dsv4, "is_npu_arch35", return_value=True):
             with self.assertRaises(RuntimeError):
                 backend._forward_low_ratio_attention(
@@ -4132,27 +4153,29 @@ class TestForwardLowRatioAttention(CustomTestCase):
                     2,
                 )
 
-    def test_compressed_path(self):
+    def test_a5_compressed_passes_extra_kwargs(self):
         backend = self._lr_backend()
         fm = _fm(backend)
-        fm.kernel_metadata = {"c2a_metadata": object()}
         fm.c2_topk_indices = torch.zeros(2, 2, dtype=torch.int32)
-        fm.c2_page_table = torch.zeros(1, 2, dtype=torch.int32)
-        fm.dsv41_cmp_topk_length_c2 = torch.zeros(2, 1, dtype=torch.int32)
-        _pool(backend).get_compress_buffer.return_value = torch.zeros(2, 8)
-        ops = SimpleNamespace(mixed_quant_sparse_flash_mla_dsl=MagicMock())
-        with (
-            patch.object(dsv4, "_ds41_ops", return_value=ops),
-            patch.object(dsv4, "is_npu_arch35", return_value=True),
-        ):
-            out = backend._forward_low_ratio_attention(
-                torch.zeros(2, 2, 8),
-                SimpleNamespace(layer_id=0, scaling=0.1),
-                _fb(seq_lens=torch.tensor([2], dtype=torch.int32)),
-                None,
-                2,
-            )
-        self.assertEqual(out.shape, (2, 2, 8))
+        fm.dsv41_cmp_topk_length_c2 = torch.ones(2, 1, dtype=torch.int32)
+        seen = {}
+
+        def decode(q, **kwargs):
+            seen["kwargs"] = kwargs
+            return torch.zeros_like(q)
+
+        q = torch.zeros(2, 2, 8)
+        fb = _fb(seq_lens=torch.tensor([2], dtype=torch.int32))
+        out = self._run_a5(backend, q, fb, 2, decode)
+        self.assertEqual(out.shape, q.shape)
+        kw = seen["kwargs"]
+        self.assertIn("extra_k_cache", kw)
+        self.assertEqual(
+            kw["extra_indices"].data_ptr(), fm.c2_topk_indices.data_ptr()
+        )
+        self.assertEqual(
+            kw["extra_topk_length"].tolist(), [1, 1]
+        )
 
 
 class _LowRatioStub(LowRatioCompressAscendBackendMixin):

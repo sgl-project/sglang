@@ -2463,10 +2463,19 @@ class KVCacheConfigurator:
             pool_cls = DSV4NPUTokenToKVPool
             kv_layout_kwargs = {}
             if self.is_draft_worker:
-                # Draft rows are read by the V4 sparse-attention op, so pin the
-                # pool generation instead of relying on ``compression_ratios``
-                # having been emptied to ``[0] * layers`` above.
-                kv_layout_kwargs = {"npu_window_generation": "v4"}
+                from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+                use_528b = (
+                    is_npu_arch35()
+                    and self.spec_algorithm is not None
+                    and self.spec_algorithm.is_dspark()
+                    and self.model_config.hf_config.model_type == "deepseek_v41"
+                )
+                # A5 DSpark V4.1 draft rows are read by FlashMLA (528 B MXFP8);
+                # every other draft keeps the V4 bf16 window rows.
+                kv_layout_kwargs = {
+                    "npu_window_generation": "v41" if use_528b else "v4"
+                }
             from sglang.srt.layers.cp.utils import get_dsv4_cp_layer_shard_info
 
             shard_rank, shard_size = get_dsv4_cp_layer_shard_info(self)

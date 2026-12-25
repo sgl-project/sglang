@@ -22,18 +22,24 @@ from typing import List, Optional, Tuple
 import torch
 from sgl_kernel_npu.operators.mem_cache import (
     kv_compress_epilog,
-    kv_compress_epilog_v2,
     scatter_nd_update_,
 )
 from sgl_kernel_npu.operators.norm import rms_norm
 from typing_extensions import override
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
+    draft_commit_writer,
+    store_flashmla_kv,
+    swa_store_norm_rope,
+    swa_store_quantized,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
     pa_nd_num_pages,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4IndexerBufferInfo,
@@ -47,7 +53,6 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
 )
 from sglang.srt.runtime_context import get_schedule
-
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
     """NPU PA_ND variant of the full / SWA / c4 / c128 single-KV pool.
@@ -128,14 +133,14 @@ def _write_dsv41_bf16_rows(buf, loc, cache):
 class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     """NPU DeepSeek-V4.1 KV pool.
 
-    A3 stores unquantized BF16 rows. A5 rows are fully quantized by
-    ``kv_compress_epilog_v2`` (no bf16 RoPE tail), so
-    the row width and store dtype come from :class:`NPUDSV4KVLayout`.
-    ``V41_SWA_FP8`` is the model-wide window/main pool (FP8 E4M3 group 32, 544 B)
-    and ``V41_CMP_FP4`` one ratio's compressed pool (FP4 E2M1 group 16, 320 B,
-    whose page holds ``page_size // ratio`` rows so its page id lines up with the
-    full page id). The ratio-1 compressed pool keeps the global page size like the
-    window pool but still takes the compressed row format, pre-tagged through
+    A3 stores unquantized BF16 rows. A5 rows are fully quantized (no bf16 RoPE
+    tail), so the row width and store dtype come from
+    :class:`NPUDSV4KVLayout`. ``V41_SWA_FP8`` is the model-wide window/main
+    pool (MXFP8 E4M3 + UE8M0 scales, 528 B) and ``V41_CMP_FP4`` one ratio's
+    compressed pool (FP4 E2M1 + E4M3 scales, 288 B, whose page holds
+    ``page_size // ratio`` rows so its page id lines up with the full page id).
+    The ratio-1 compressed pool keeps the global page size like the window pool
+    but still takes the compressed row format, pre-tagged through
     ``DSV4NPUTokenToKVPool.compressed_kv_layout()``.
     """
 
@@ -999,19 +1004,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                         f"{loc.numel()} > {cache.shape[0]}"
                     )
             buf = window.buffer(local)
-            # Direct mode parks dead rows on the ring sink; staged mode on workspace tail.
-            window_layout = getattr(window, "layout", None)
-            sink = (
-                window.sink_row
-                if window_layout is not None and window_layout.direct
-                else buf.shape[0] - 1
-            )
+            # Dead rows park on the active layout's sink: the workspace scratch
+            # row while staging, the window's reserved sink row in ring mode.
+            sink = window.sink_row if window.is_ring_layout else buf.shape[0] - 1
             if not all_valid:
                 cache, loc = self._dead_rows_to_sink(cache, loc, sink)
             layout = self._window_kv_layout()
             if layout is NPUDSV4KVLayout.V41_SWA_FP8:
-                # Packed V4.1 window rows (FP8 + BF16 scales) need the epilog
-                # writer, not a plain bf16 copy.
                 self._write_dsv41_packed_kv(
                     buf=buf, loc=loc, cache=cache, layout=layout
                 )
@@ -1024,12 +1023,12 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             cache, loc = self._dead_rows_to_sink(cache, loc, pool.size)
         buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
         if isinstance(pool, DSV41NPUSingleKVPool):
-            if pool.layout is NPUDSV4KVLayout.V41_BF16:
+            if not is_npu_arch35():
                 _write_dsv41_bf16_rows(buf, loc, cache)
                 return
-            # A V4.1 window row is FP8 E4M3 group 32 (544 B), not the V4 584-byte
-            # arch35 row: the ds41 attention op reads ori_kv with all head_dim values
-            # quantized and 16 BF16 scales per 512 (DSL README L184-L189).
+            # A V4.1 window row is MXFP8 + UE8M0 scales (528 B), not the V4
+            # arch35 row: the FlashMLA kernels read ori_kv with all head_dim
+            # values quantized and one ue8m0 scale byte per 32.
             self._write_dsv41_packed_kv(
                 buf=buf, loc=loc, cache=cache, layout=pool.layout
             )
@@ -1083,11 +1082,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """Quantize ``cache`` (bf16, last dim ``qk_nope + qk_rope``) into a V4.1
         pool row at flat token positions ``loc``.
 
-        ``kv_compress_epilog_v2`` quantizes every head_dim value (no bf16 RoPE
-        tail, unlike the V4 ``_write_arch35_packed_kv``), so RoPE must already be
-        applied by the caller. ``layout`` selects the side: window/``ori_kv`` is
-        ``mxfp8_bf16`` group 32 (544 B), compressed/``cmp_kv`` is ``mxfp4_bf16``
-        group 16 (320 B).
+        Every head_dim value is quantized (no bf16 RoPE tail, unlike the V4
+        ``_write_arch35_packed_kv``), so RoPE must already be applied by the
+        caller. Both A5 sides share the vendored fused writer: window/``ori_kv``
+        is the 528-byte MXFP8+UE8M0 cast+store path (``swa_store_quantized``),
+        compressed/``cmp_kv`` is the vendored FlashMLA store kernel (288 B).
         """
         cache_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         if cache.shape[-1] != cache_dim:
@@ -1104,16 +1103,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
         if cache_2d.shape[0] == 0:
             return
-        quant_mode, quant_group_size = layout.quant
-        kv_compress_epilog_v2(
-            buf.view(-1, buf.shape[-1]),
-            cache_2d,
-            slot_mapping,
-            quant_group_size=quant_group_size,
-            quant_mode=quant_mode,
-            round_scale=True,
-            x_scale=1.0,
-        )
+        if layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            swa_store_quantized(cache_2d, slot_mapping, buf)
+            return
+        if layout is NPUDSV4KVLayout.V41_CMP_FP4:
+            store_flashmla_kv(cache_2d, buf, slot_mapping)
+            return
+        assert layout is NPUDSV4KVLayout.V41_BF16, layout
 
     @override
     def set_swa_key_buffer_radix_fused_norm_rope(
@@ -1126,12 +1122,20 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
     ) -> None:
+        if self._dsv41_uses_fused_swa_writer():
+            self._write_dsv41_swa_norm_rope(
+                layer_id=layer_id,
+                swa_loc=swa_loc,
+                kv=kv,
+                kv_weight=kv_weight,
+                eps=eps,
+                freqs_cis=freqs_cis,
+                positions=positions,
+            )
+            return
         kv_out = rms_norm(kv, kv_weight, eps)[0]
 
         rope_dim = freqs_cis.shape[-1] * 2
-
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
         cos, sin = Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
             positions,
             kv_out.dtype,
@@ -1155,6 +1159,211 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             swa_loc.to(torch.int64),
             kv_out,
         )
+
+    def _dsv41_uses_fused_swa_writer(self) -> bool:
+        """Whether this pool's SWA rows take the fused A5 528-byte writer."""
+        if not is_npu_arch35():
+            return False
+        if self.request_window is not None:
+            return self._window_kv_layout() is NPUDSV4KVLayout.V41_SWA_FP8
+        pool = self.swa_kv_pool
+        return (
+            isinstance(pool, DSV41NPUSingleKVPool)
+            and pool.layout is NPUDSV4KVLayout.V41_SWA_FP8
+        )
+
+    def _write_dsv41_swa_norm_rope(
+        self,
+        *,
+        layer_id: int,
+        swa_loc: torch.Tensor,
+        kv: torch.Tensor,
+        kv_weight: torch.Tensor,
+        eps: float,
+        freqs_cis: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        """Norm + RoPE + 528-byte store in one vendored fused kernel."""
+        rows = int(kv.shape[0])
+        if rows == 0:
+            return
+        loc = swa_loc.reshape(-1)
+        if self.request_window is not None:
+            window = self.request_window
+            buf = window.buffer(self._swa_local_layer_id(layer_id))
+            if loc.numel() < rows:
+                loc = torch.cat(
+                    [
+                        loc,
+                        torch.full(
+                            (rows - loc.numel(),),
+                            -1,
+                            dtype=loc.dtype,
+                            device=loc.device,
+                        ),
+                    ]
+                )
+            elif loc.numel() > rows:
+                raise ValueError(
+                    "request-window SWA write has more slots than KV rows: "
+                    f"{loc.numel()} > {rows}"
+                )
+            sink = window.sink_row if window.is_ring_layout else buf.shape[0] - 1
+        else:
+            pool = self.swa_kv_pool
+            buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+            sink = pool.size if self.swa_req_ring_size is not None else -1
+        if sink >= 0:
+            dead = loc < 0
+            loc = torch.where(dead, loc.new_full((), sink), loc)
+            kv = torch.where(
+                dead.reshape(-1, *([1] * (kv.dim() - 1))),
+                kv.new_zeros(()),
+                kv,
+            )
+        table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split()
+        swa_store_norm_rope(
+            kv,
+            kv_weight,
+            eps,
+            positions,
+            table,
+            loc,
+            buf,
+        )
+
+    def set_dsv41_draft_commit_stacked(
+        self,
+        stages,
+        kvs,
+        swa_loc: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> bool:
+        """Collect the DSpark stages' tensors and run the fused commit writer."""
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_model_ops import (
+            packed_rope_table,
+        )
+
+        stages = list(stages)
+        return self.set_swa_key_buffer_radix_fused_norm_rope_stacked(
+            layer_ids=[stage.self_attn.layer_id for stage in stages],
+            swa_loc=swa_loc,
+            kvs=list(kvs),
+            kv_weights=[stage.self_attn.kv_norm.weight.data for stage in stages],
+            eps_list=[stage.self_attn.eps for stage in stages],
+            freqs_cis_list=[stage.self_attn.freqs_cis for stage in stages],
+            positions=positions,
+            packed_rope_tables=tuple(
+                packed_rope_table(stage.self_attn) for stage in stages
+            ),
+        )
+
+    def set_swa_key_buffer_radix_fused_norm_rope_stacked(
+        self,
+        *,
+        layer_ids: List[int],
+        swa_loc: torch.Tensor,
+        kvs: List[torch.Tensor],
+        kv_weights: List[torch.Tensor],
+        eps_list: List[float],
+        freqs_cis_list: List[torch.Tensor],
+        positions: torch.Tensor,
+        packed_rope_tables: Optional[Tuple[Optional[torch.Tensor], ...]] = None,
+    ) -> bool:
+        """Write the DSpark stages' commit KV through fused 528-byte writers.
+
+        Each stage keeps its own norm weight and rope table, so the fused
+        writer is launched once per stage on the shared commit slots. Returns
+        False when the pool is not an A5 V4.1 draft ring so the caller uses
+        the per-stage writer instead.
+        """
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+
+        if is_unified_kv_triton() or not is_npu_arch35():
+            return False
+        if self.request_window is not None or self.swa_req_ring_size is None:
+            return False
+        pool = self.swa_kv_pool
+        if (
+            not isinstance(pool, DSV41NPUSingleKVPool)
+            or pool.layout is not NPUDSV4KVLayout.V41_SWA_FP8
+        ):
+            return False
+        if len(kvs) != 3 or len(layer_ids) != 3:
+            return False
+        rows = int(kvs[0].shape[0])
+        if rows == 0:
+            return True
+        if any(
+            kv.ndim != 2
+            or kv.shape[0] != rows
+            or kv.shape[1] != 512
+            or kv.dtype != torch.bfloat16
+            for kv in kvs
+        ):
+            return False
+        if any(weight.dtype != torch.bfloat16 for weight in kv_weights):
+            return False
+        if swa_loc.numel() != rows or positions.numel() != rows:
+            return False
+        if packed_rope_tables is not None and len(packed_rope_tables) != len(kvs):
+            return False
+        position_dtype = "int32" if positions.dtype == torch.int32 else "int64"
+        slots = swa_loc.to(torch.int32).contiguous()
+        # Mirror the per-layer writer: dead rows park on the ring sink and
+        # zero their KV so the sink holds the same cleared row on every commit.
+        sink = pool.size
+        dead = slots < 0
+        slots = torch.where(dead, slots.new_full((), sink), slots)
+        for index, (layer_id, kv, weight, eps, freqs_cis) in enumerate(
+            zip(layer_ids, kvs, kv_weights, eps_list, freqs_cis_list)
+        ):
+            table = (
+                packed_rope_tables[index]
+                if packed_rope_tables is not None
+                else None
+            )
+            if table is None:
+                table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split()
+            cache = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+            writer = draft_commit_writer(
+                eps, table.shape[1], cache.shape[1], position_dtype
+            )
+            writer(
+                torch.where(dead[:, None], kv.new_zeros(()), kv),
+                weight,
+                positions,
+                table,
+                None,
+                None,
+                None,
+                None,
+                cache.view(torch.uint8)[:, :, 0, :],
+                slots,
+            )
+        return True
+
+    def get_dsv41_fused_store_args(self, layer_id: int):
+        """(kv_cache view, block_size) for the fused compress tail.
+
+        The arch35 ``V41_CMP_FP4`` compressed pool only: the tail fuses its
+        quantize+store with the norm and RoPE in one vendored kernel, so it
+        takes the raw ``(pages, block, 288)`` uint8 view and the physical page
+        size instead of going through ``set_compress_buffer``. Every other
+        layout (A3 bf16, missing pool) declines with None.
+        """
+        item = self.layer_mapping[layer_id]
+        pool = item.compress_kv_pool
+        if (
+            pool is None
+            or not isinstance(pool, DSV41NPUSingleKVPool)
+            or pool.layout is not NPUDSV4KVLayout.V41_CMP_FP4
+        ):
+            return None
+        buf = pool.kv_buffer[item.compress_layer_id]
+        return buf[:, :, 0, :], buf.shape[1]
 
     def set_compress_buffer(
         self,
@@ -1210,9 +1419,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 # DeepSeek-V4.1 compressed KV: a bf16 latent goes in and a
                 # fully-quantized row comes out, so no separate scale tensor.
                 assert kv_scale is None, (
-                    "the DeepSeek-V4.1 compressed KV is quantized by "
-                    "kv_compress_epilog_v2 from a bf16 latent, not from a "
-                    "separate scale tensor"
+                    "the DeepSeek-V4.1 compressed KV is quantized from a bf16 "
+                    "latent, not from a separate scale tensor"
                 )
                 self._write_dsv41_packed_kv(
                     buf=buf, loc=loc, cache=kv, layout=compress_pool.layout

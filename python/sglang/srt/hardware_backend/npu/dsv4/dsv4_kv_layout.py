@@ -54,22 +54,18 @@ class NPUDSV4KVLayout(str, enum.Enum):
 
     @property
     def quant_mode(self):
-        """``kv_compress_epilog_v2`` encoding; None = not written by that op.
-
-        The V4 rows go through ``kv_compress_epilog``, whose encoding comes from
-        the runtime quant path and changes with the CANN release.
-        """
+        """Scale encoding for the writer paired with this row layout."""
         return {
             NPUDSV4KVLayout.V4_BF16: None,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
-            NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_bf16",
-            NPUDSV4KVLayout.V41_CMP_FP4: "mxfp4_bf16",
+            NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_e8m0",
+            NPUDSV4KVLayout.V41_CMP_FP4: "mxfp4_e8m3",
         }[self]
 
     @property
     def quant(self) -> tuple:
-        """(quant_mode, quant_group_size) for kv_compress_epilog_v2."""
+        """(quant_mode, quant_group_size) for the fused KV writers."""
         return self.quant_mode, self.quant_group
 
     @property
@@ -79,7 +75,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_BF16: None,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
-            NPUDSV4KVLayout.V41_SWA_FP8: 32,
+            NPUDSV4KVLayout.V41_SWA_FP8: 16,
             NPUDSV4KVLayout.V41_CMP_FP4: 32,
         }[self]
 
@@ -89,9 +85,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
 
         The arch35 V4 encoding belongs to the runtime quant path (608B on CANN
         9.2, 640B on 9.1), so its width is not derived here. V4.1 rows are fully
-        quantized by kv_compress_epilog_v2 (no bf16 tail): dataCol = head_dim
-        (mxfp8) or head_dim // 2 (packed mxfp4, two e2m1 per byte), scales are
-        G * bf16.
+        quantized (no bf16 tail): dataCol = head_dim (mxfp8) or head_dim // 2
+        (packed mxfp4, two e2m1 per byte), scales are G * 1-byte.
         """
         if self in (NPUDSV4KVLayout.V4_BF16, NPUDSV4KVLayout.V41_BF16):
             return nope_dim + rope_dim, torch.bfloat16
@@ -104,11 +99,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
             )
         head = nope_dim + rope_dim
         assert head > 0, head
-        data = head // 2 if self is NPUDSV4KVLayout.V41_CMP_FP4 else head
-        raw = data + 2 * -(-head // self.quant_group)
+        data = head // 2 if self.is_compressed else head
+        raw = data + -(-head // self.quant_group)
         align = self.row_alignment
         dtype = (
-            torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn
+            torch.uint8 if self.is_compressed else torch.float8_e4m3fn
         )
         return -(-raw // align) * align, dtype
 

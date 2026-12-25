@@ -939,6 +939,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         # ring loc (state_slot * ring + pos % ring, -1 for uncommitted) so the
         # store just needs to target the bf16 ring instead of the fp8 flashmla
         # buffer. Same swa_loc/positions contract either way.
+        if not is_unified_kv_triton():
+            fused = getattr(pool, "set_dsv41_draft_commit_stacked", None)
+            if fused is not None and fused(self.stages, kvs, swa_loc, positions):
+                return
         store_kv = (
             pool.set_unified_key_buffer_radix_fused_norm_rope
             if is_unified_kv_triton()
