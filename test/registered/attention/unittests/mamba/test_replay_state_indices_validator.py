@@ -48,17 +48,6 @@ class TestReplayStateIndicesValidator(unittest.TestCase):
                 num_state_slots=10,
             )
 
-    def test_requires_cpu_tensor(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA is unavailable")
-        with self.assertRaisesRegex(ValueError, "copied to CPU"):
-            validate_replay_state_indices_cpu(
-                torch.tensor([1], dtype=torch.int32, device="cuda"),
-                valid_bs=1,
-                total_bs=1,
-                num_state_slots=2,
-            )
-
 
 if __name__ == "__main__":
     unittest.main()

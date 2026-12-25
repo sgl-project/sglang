@@ -451,6 +451,35 @@ def _relative_bias_reference(
     return torch.cat(outputs)
 
 
+def _dense_qkv(
+    batch_size, q_len, k_len, num_q_heads, num_kv_heads, head_dim, head_dim_v, dtype
+):
+    q = torch.randn(
+        batch_size, q_len, num_q_heads, head_dim, device="cuda", dtype=dtype
+    )
+    k = torch.randn(
+        batch_size, k_len, num_kv_heads, head_dim, device="cuda", dtype=dtype
+    )
+    v = torch.randn(
+        batch_size, k_len, num_kv_heads, head_dim_v, device="cuda", dtype=dtype
+    )
+    return q, k, v
+
+
+def _random_parts(lengths, heads, head_dim, dtype=torch.bfloat16):
+    return [
+        torch.randn(length, heads, head_dim, device="cuda", dtype=dtype)
+        for length in lengths
+    ]
+
+
+def _cu_seqlens(lengths):
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    return torch.tensor(offsets, device="cuda", dtype=torch.int32)
+
+
 @pytest.mark.parametrize(
     (
         "dtype",
@@ -568,29 +597,8 @@ def test_sm120_dense_feature_matrix_matches_reference(
     """Cover dense MHA/GQA/MQA, dtype, shape, mask, sink, and output modes."""
     torch.manual_seed(20260801 + head_dim + head_dim_v)
     batch_size, q_len, k_len = 2, 37, 141
-    q = torch.randn(
-        batch_size,
-        q_len,
-        num_q_heads,
-        head_dim,
-        device="cuda",
-        dtype=dtype,
-    )
-    k = torch.randn(
-        batch_size,
-        k_len,
-        num_kv_heads,
-        head_dim,
-        device="cuda",
-        dtype=dtype,
-    )
-    v = torch.randn(
-        batch_size,
-        k_len,
-        num_kv_heads,
-        head_dim_v,
-        device="cuda",
-        dtype=dtype,
+    q, k, v = _dense_qkv(
+        batch_size, q_len, k_len, num_q_heads, num_kv_heads, head_dim, head_dim_v, dtype
     )
     sinks = (
         torch.randn(num_q_heads, device="cuda", dtype=torch.bfloat16)
@@ -598,12 +606,7 @@ def test_sm120_dense_feature_matrix_matches_reference(
         else None
     )
     out_buffer = torch.empty(
-        batch_size,
-        q_len,
-        num_q_heads,
-        head_dim_v,
-        device="cuda",
-        dtype=dtype,
+        batch_size, q_len, num_q_heads, head_dim_v, device="cuda", dtype=dtype
     )
     output, lse = flash_attn_varlen_func(
         q,
@@ -715,46 +718,11 @@ def test_sm120_varlen_feature_matrix_matches_reference(
     torch.manual_seed(20260802 + head_dim + head_dim_v)
     q_lengths = (19, 53)
     k_lengths = (79, 151)
-    q_parts = [
-        torch.randn(
-            length,
-            num_q_heads,
-            head_dim,
-            device="cuda",
-            dtype=dtype,
-        )
-        for length in q_lengths
-    ]
-    k_parts = [
-        torch.randn(
-            length,
-            num_kv_heads,
-            head_dim,
-            device="cuda",
-            dtype=dtype,
-        )
-        for length in k_lengths
-    ]
-    v_parts = [
-        torch.randn(
-            length,
-            num_kv_heads,
-            head_dim_v,
-            device="cuda",
-            dtype=dtype,
-        )
-        for length in k_lengths
-    ]
-    cu_seqlens_q = torch.tensor(
-        [0, q_lengths[0], sum(q_lengths)],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    cu_seqlens_k = torch.tensor(
-        [0, k_lengths[0], sum(k_lengths)],
-        device="cuda",
-        dtype=torch.int32,
-    )
+    q_parts = _random_parts(q_lengths, num_q_heads, head_dim, dtype)
+    k_parts = _random_parts(k_lengths, num_kv_heads, head_dim, dtype)
+    v_parts = _random_parts(k_lengths, num_kv_heads, head_dim_v, dtype)
+    cu_seqlens_q = _cu_seqlens(q_lengths)
+    cu_seqlens_k = _cu_seqlens(k_lengths)
     output, lse = flash_attn_varlen_func(
         torch.cat(q_parts),
         torch.cat(k_parts),
@@ -871,77 +839,20 @@ def test_sm120_packed_gqa_score_mod_matches_reference(
     q_lengths = (17, 35)
     k_lengths = (79, 143)
     num_q_heads, num_kv_heads, head_dim = 8, 2, 64
-    q_parts = [
-        torch.randn(
-            length,
-            num_q_heads,
-            head_dim,
-            device="cuda",
-            dtype=torch.bfloat16,
-        )
-        for length in q_lengths
-    ]
-    k_parts = [
-        torch.randn(
-            length,
-            num_kv_heads,
-            head_dim,
-            device="cuda",
-            dtype=torch.bfloat16,
-        )
-        for length in k_lengths
-    ]
+    q_parts = _random_parts(q_lengths, num_q_heads, head_dim)
+    k_parts = _random_parts(k_lengths, num_kv_heads, head_dim)
     v_parts = [torch.randn_like(k) for k in k_parts]
-    cu_seqlens_q = torch.tensor(
-        [0, q_lengths[0], sum(q_lengths)],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    cu_seqlens_k = torch.tensor(
-        [0, k_lengths[0], sum(k_lengths)],
-        device="cuda",
-        dtype=torch.int32,
-    )
+    cu_seqlens_q = _cu_seqlens(q_lengths)
+    cu_seqlens_k = _cu_seqlens(k_lengths)
     aux_value = 0.125
     aux_tensors = (
         [torch.tensor([aux_value], device="cuda", dtype=torch.float32)]
         if has_aux
         else None
     )
-    output, lse = flash_attn_varlen_func(
-        torch.cat(q_parts),
-        torch.cat(k_parts),
-        torch.cat(v_parts),
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        max_seqlen_q=max(q_lengths),
-        max_seqlen_k=max(k_lengths),
-        causal=True,
-        pack_gqa=True,
-        score_mod=score_mod,
-        aux_tensors=aux_tensors,
-        return_softmax_lse=True,
-    )
-    references = [
-        _attention_reference(
-            q,
-            k,
-            v,
-            batch_idx=batch_idx,
-            causal=True,
-            score_mod=reference_kind,
-            aux_score=aux_value,
-        )
-        for batch_idx, (q, k, v) in enumerate(zip(q_parts, k_parts, v_parts))
-    ]
-    output_reference = torch.cat([reference[0] for reference in references])
-    lse_reference = torch.cat([reference[1] for reference in references], dim=1)
-    _assert_attention_close(output, output_reference, lse, lse_reference)
 
-    if has_aux:
-        updated_aux_value = -0.25
-        aux_tensors[0].fill_(updated_aux_value)
-        updated_output, updated_lse = flash_attn_varlen_func(
+    def check_score_mod(aux_score):
+        output, lse = flash_attn_varlen_func(
             torch.cat(q_parts),
             torch.cat(k_parts),
             torch.cat(v_parts),
@@ -955,7 +866,7 @@ def test_sm120_packed_gqa_score_mod_matches_reference(
             aux_tensors=aux_tensors,
             return_softmax_lse=True,
         )
-        updated_references = [
+        references = [
             _attention_reference(
                 q,
                 k,
@@ -963,23 +874,19 @@ def test_sm120_packed_gqa_score_mod_matches_reference(
                 batch_idx=batch_idx,
                 causal=True,
                 score_mod=reference_kind,
-                aux_score=updated_aux_value,
+                aux_score=aux_score,
             )
             for batch_idx, (q, k, v) in enumerate(zip(q_parts, k_parts, v_parts))
         ]
-        updated_output_reference = torch.cat(
-            [reference[0] for reference in updated_references]
-        )
-        updated_lse_reference = torch.cat(
-            [reference[1] for reference in updated_references],
-            dim=1,
-        )
-        _assert_attention_close(
-            updated_output,
-            updated_output_reference,
-            updated_lse,
-            updated_lse_reference,
-        )
+        output_reference = torch.cat([reference[0] for reference in references])
+        lse_reference = torch.cat([reference[1] for reference in references], dim=1)
+        _assert_attention_close(output, output_reference, lse, lse_reference)
+
+    check_score_mod(aux_value)
+    if has_aux:
+        updated_aux_value = -0.25
+        aux_tensors[0].fill_(updated_aux_value)
+        check_score_mod(updated_aux_value)
 
 
 @pytest.mark.parametrize(
@@ -1043,29 +950,8 @@ def test_sm120_relative_bias_dense_matches_reference(
     """Dense sheared bias composes with sink, softcap, SplitKV, LSE, and out."""
     torch.manual_seed(20260805 + head_dim + head_dim_v)
     batch_size, q_len, k_len, rel_extent = 2, 33, 193, 256
-    q = torch.randn(
-        batch_size,
-        q_len,
-        num_q_heads,
-        head_dim,
-        device="cuda",
-        dtype=dtype,
-    )
-    k = torch.randn(
-        batch_size,
-        k_len,
-        num_kv_heads,
-        head_dim,
-        device="cuda",
-        dtype=dtype,
-    )
-    v = torch.randn(
-        batch_size,
-        k_len,
-        num_kv_heads,
-        head_dim_v,
-        device="cuda",
-        dtype=dtype,
+    q, k, v = _dense_qkv(
+        batch_size, q_len, k_len, num_q_heads, num_kv_heads, head_dim, head_dim_v, dtype
     )
     rel_bias = (
         0.1
@@ -1083,12 +969,7 @@ def test_sm120_relative_bias_dense_matches_reference(
         else None
     )
     out_buffer = torch.empty(
-        batch_size,
-        q_len,
-        num_q_heads,
-        head_dim_v,
-        device="cuda",
-        dtype=dtype,
+        batch_size, q_len, num_q_heads, head_dim_v, device="cuda", dtype=dtype
     )
     output, lse = flash_attn_varlen_func(
         q,
@@ -1468,6 +1349,31 @@ def test_sm120_low_hd_paged_decode_reuses_cached_host_plan(
     torch.testing.assert_close(first, second, atol=0.0, rtol=0.0)
 
 
+def _single_token_decode_inputs(num_q_heads, head_dim):
+    max_seqlen, page_size = 2048, 64
+    num_pages = max_seqlen // page_size
+    q = torch.randn(1, num_q_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.randn(
+        num_pages, page_size, 1, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    v_cache = torch.randn_like(k_cache)
+    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int64).to(
+        torch.int32
+    )[None]
+    return dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=torch.tensor([max_seqlen], device="cuda", dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen,
+        causal=True,
+        sinks=torch.randn(num_q_heads, device="cuda", dtype=torch.bfloat16),
+    )
+
+
 def _paged_prefill_batch(lengths, page_size, num_q_heads, num_kv_heads, head_dim):
     pages = [-(-length // page_size) for length in lengths]
     page_ids = torch.randperm(sum(pages), device="cuda").to(torch.int32)
@@ -1476,9 +1382,6 @@ def _paged_prefill_batch(lengths, page_size, num_q_heads, num_kv_heads, head_dim
     for i, num_pages in enumerate(pages):
         page_table[i, :num_pages] = page_ids[offsets[-1] : offsets[-1] + num_pages]
         offsets.append(offsets[-1] + num_pages)
-    q_offsets = [0]
-    for length in lengths:
-        q_offsets.append(q_offsets[-1] + length)
     q = torch.randn(
         sum(lengths), num_q_heads, head_dim, device="cuda", dtype=torch.bfloat16
     )
@@ -1496,7 +1399,7 @@ def _paged_prefill_batch(lengths, page_size, num_q_heads, num_kv_heads, head_dim
         v_cache=torch.randn_like(k_cache),
         page_table=page_table,
         cache_seqlens=torch.tensor(lengths, device="cuda", dtype=torch.int32),
-        cu_seqlens_q=torch.tensor(q_offsets, device="cuda", dtype=torch.int32),
+        cu_seqlens_q=_cu_seqlens(lengths),
     )
 
 
@@ -1605,26 +1508,8 @@ def test_sm120_relative_bias_varlen_matches_reference(
     q_lengths = (47, 73)
     k_lengths = (193, 321)
     num_q_heads, num_kv_heads, rel_extent = 8, 2, 256
-    q_parts = [
-        torch.randn(
-            length,
-            num_q_heads,
-            head_dim,
-            device="cuda",
-            dtype=torch.bfloat16,
-        )
-        for length in q_lengths
-    ]
-    k_parts = [
-        torch.randn(
-            length,
-            num_kv_heads,
-            head_dim,
-            device="cuda",
-            dtype=torch.bfloat16,
-        )
-        for length in k_lengths
-    ]
+    q_parts = _random_parts(q_lengths, num_q_heads, head_dim)
+    k_parts = _random_parts(k_lengths, num_kv_heads, head_dim)
     v_parts = [torch.randn_like(k) for k in k_parts]
     bias_parts = [
         (
@@ -1638,16 +1523,8 @@ def test_sm120_relative_bias_varlen_matches_reference(
         ).to(torch.bfloat16)
         for length in q_lengths
     ]
-    cu_seqlens_q = torch.tensor(
-        [0, q_lengths[0], sum(q_lengths)],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    cu_seqlens_k = torch.tensor(
-        [0, k_lengths[0], sum(k_lengths)],
-        device="cuda",
-        dtype=torch.int32,
-    )
+    cu_seqlens_q = _cu_seqlens(q_lengths)
+    cu_seqlens_k = _cu_seqlens(k_lengths)
 
     output = flash_attn_varlen_func(
         torch.cat(q_parts),
@@ -2208,53 +2085,11 @@ def test_sm120_paged_decode_graph_splits_follow_replay_lengths(monkeypatch):
 def test_sm120_paged_decode_transpose_is_cache_order_independent():
     """Gather and page-TMA transpose must not share a compiled specialization."""
     torch.manual_seed(20260729)
-    batch_size, num_q_heads, head_dim = 1, 6, 256
-    max_seqlen, page_size = 2048, 64
-    num_pages = max_seqlen // page_size
-    q = torch.randn(
-        batch_size,
-        num_q_heads,
-        head_dim,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    k_cache = torch.randn(
-        num_pages,
-        page_size,
-        1,
-        head_dim,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    v_cache = torch.randn_like(k_cache)
-    page_table = torch.randperm(
-        num_pages,
-        device="cuda",
-        dtype=torch.int64,
-    ).to(torch.int32)[None]
-    cache_seqlens = torch.tensor(
-        [max_seqlen],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    cu_seqlens_q = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-    sinks = torch.randn(num_q_heads, device="cuda", dtype=torch.bfloat16)
+    head_dim = 256
+    inputs = _single_token_decode_inputs(num_q_heads=6, head_dim=head_dim)
 
     def run(num_splits):
-        return flash_attn_with_kvcache(
-            q=q,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            page_table=page_table,
-            cache_seqlens=cache_seqlens,
-            cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_q=1,
-            max_seqlen_k=max_seqlen,
-            causal=True,
-            num_splits=num_splits,
-            pack_gqa=True,
-            sinks=sinks,
-        )
+        return flash_attn_with_kvcache(**inputs, num_splits=num_splits, pack_gqa=True)
 
     # S32 owns one KV tile per CTA and selects gather. S16 owns two and
     # selects the full-transpose page-TMA class. Alternate both compile/cache
@@ -2279,9 +2114,10 @@ def test_sm120_paged_decode_transpose_is_cache_order_independent():
         rtol=0.0,
     )
 
-    pages = page_table[0]
-    k = k_cache.index_select(0, pages).flatten(0, 1)[:, 0].float()
-    v = v_cache.index_select(0, pages).flatten(0, 1)[:, 0].float()
+    q, sinks = inputs["q"], inputs["sinks"]
+    pages = inputs["page_table"][0]
+    k = inputs["k_cache"].index_select(0, pages).flatten(0, 1)[:, 0].float()
+    v = inputs["v_cache"].index_select(0, pages).flatten(0, 1)[:, 0].float()
     scores = q[0].float() @ k.T * head_dim**-0.5
     row_max = torch.maximum(scores.amax(dim=-1), sinks.float())
     weights = torch.exp(scores - row_max[:, None])
@@ -2312,9 +2148,6 @@ def test_sm120_paged_decode_graph_pdl_is_correct_and_eager_reusable(
     sm120_forward_host.clear_launch_plans()
     cache_hits = _record_paged_cache_hits(monkeypatch)
     torch.manual_seed(20260730)
-    batch_size, head_dim = 1, 256
-    max_seqlen, page_size = 2048, 64
-    num_pages = max_seqlen // page_size
     captured_plans = []
     original_resolve_plan = Sm120ForwardHost.resolve_plan
 
@@ -2329,50 +2162,10 @@ def test_sm120_paged_decode_graph_pdl_is_correct_and_eager_reusable(
         "resolve_plan",
         staticmethod(recording_resolve_plan),
     )
-    q = torch.randn(
-        batch_size,
-        num_q_heads,
-        head_dim,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    k_cache = torch.randn(
-        num_pages,
-        page_size,
-        1,
-        head_dim,
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-    v_cache = torch.randn_like(k_cache)
-    page_table = torch.randperm(
-        num_pages,
-        device="cuda",
-        dtype=torch.int64,
-    ).to(torch.int32)[None]
-    cache_seqlens = torch.tensor(
-        [max_seqlen],
-        device="cuda",
-        dtype=torch.int32,
-    )
-    cu_seqlens_q = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-    sinks = torch.randn(num_q_heads, device="cuda", dtype=torch.bfloat16)
+    inputs = _single_token_decode_inputs(num_q_heads, head_dim=256)
 
     def run():
-        return flash_attn_with_kvcache(
-            q=q,
-            k_cache=k_cache,
-            v_cache=v_cache,
-            page_table=page_table,
-            cache_seqlens=cache_seqlens,
-            cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_q=1,
-            max_seqlen_k=max_seqlen,
-            causal=True,
-            num_splits=16,
-            pack_gqa=pack_gqa,
-            sinks=sinks,
-        )
+        return flash_attn_with_kvcache(**inputs, num_splits=16, pack_gqa=pack_gqa)
 
     eager_before = run()
     torch.cuda.synchronize()

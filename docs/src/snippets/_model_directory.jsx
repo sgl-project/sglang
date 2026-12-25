@@ -1,14 +1,15 @@
-// Single-export interactive directory for /cookbook/browse/by-modality and
-// /cookbook/browse/by-use-case. Mintlify isolates each snippet export at
-// hydration and forbids cross-snippet imports, so helpers live inside this
-// component and cookbookModelIndex arrives via the `index` prop.
+// Shared by the cookbook browse pages and section overviews.
+// Mintlify isolates exports at hydration, so helpers live here and the
+// generated cookbookModelIndex arrives via the `index` prop.
 
-export const ModelDirectory = ({ index, mode = "modalities" }) => {
-  const models = (index && index.models) || [];
+export const ModelDirectory = ({ index, mode = "modalities", section }) => {
+  const allModels = index?.models || [];
+  const models = section ? allModels.filter((m) => m.section === section) : allModels;
   const vocab = (index && index.vocabulary) || {};
   const modLabels = vocab.modalities || {};
   const useCaseLabels = vocab.use_cases || {};
   const isUseCases = mode === "use-cases";
+  const tagPage = section ? "" : "/cookbook/browse/by-modality";
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const textPreviewLimit = 24;
@@ -16,16 +17,267 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const modKeys = [
     ...modOrderBase.filter((k) => hasOwn(modLabels, k)),
     ...Object.keys(modLabels).filter((k) => !modOrderBase.includes(k)),
-  ];
+  ].filter((k) => !section || models.some((m) => m.modalities.includes(k)));
   const useCaseKeys = Object.keys(useCaseLabels);
 
-  const [selected, setSelected] = useState(null);
-  const [roleModality, setRoleModality] = useState(null);
+  const [hash, setHash] = useState("");
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState([]);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [showAllText, setShowAllText] = useState(false);
+  const [expandedCards, setExpandedCards] = useState({});
+  const [popoverState, setPopoverState] = useState({ open: null, dismissed: [], guard: null });
+  const [tagRowMetrics, setTagRowMetrics] = useState({ width: 260, font: "" });
+  const [mobileSelectOpen, setMobileSelectOpen] = useState(false);
+  const [mobileSelectIdx, setMobileSelectIdx] = useState(0);
+  const [mobileSelectPlaceTop, setMobileSelectPlaceTop] = useState(false);
+  const [mobileSelectMenuMaxH, setMobileSelectMenuMaxH] = useState(280);
+  const [suggestPlaceTop, setSuggestPlaceTop] = useState(false);
+  const [suggestMenuMaxH, setSuggestMenuMaxH] = useState(260);
+  const dirRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const mobileSelectWrapRef = useRef(null);
+  const mobileSelectTriggerRef = useRef(null);
+  const getTopSafeInset = () => {
+    if (typeof document === "undefined") return 12;
+    const nav = document.getElementById("navbar");
+    const navBottom = nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0;
+    return Math.max(12, Math.ceil(navBottom) + 8);
+  };
+  const syncMobileMenuLayout = (optionCount) => {
+    const trig = mobileSelectTriggerRef.current;
+    if (!trig || typeof window === "undefined") return;
+    const r = trig.getBoundingClientRect();
+    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    const spaceAbove = Math.max(0, r.top - getTopSafeInset());
+    const estH = Math.min(280, Math.max(1, optionCount) * 38 + 10);
+    const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+    setMobileSelectPlaceTop(placeTop);
+    setMobileSelectMenuMaxH(Math.max(88, Math.min(280, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+  };
+  const syncSuggestLayout = () => {
+    const inp = searchInputRef.current;
+    if (!inp || typeof window === "undefined") return;
+    const r = inp.getBoundingClientRect();
+    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    const spaceAbove = Math.max(0, r.top - getTopSafeInset());
+    const estH = 260;
+    const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+    setSuggestPlaceTop(placeTop);
+    setSuggestMenuMaxH(Math.max(96, Math.min(288, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+  };
+  const popoverTimerRef = useRef(null);
+  const popoverStateRef = useRef(popoverState);
+  popoverStateRef.current = popoverState;
+  const lastPointerRef = useRef({ x: null, y: null });
+
+  useEffect(() => {
+    if (!mobileSelectOpen) return;
+    const onPointerDown = (e) => {
+      if (mobileSelectWrapRef.current && !mobileSelectWrapRef.current.contains(e.target)) {
+        setMobileSelectOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMobileSelectOpen(false);
+        if (mobileSelectTriggerRef.current && typeof mobileSelectTriggerRef.current.focus === "function") {
+          mobileSelectTriggerRef.current.focus();
+        }
+      }
+    };
+    const onResize = () => {
+      const menu = document.getElementById("sgc-dir-mobile-menu");
+      const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 8;
+      syncMobileMenuLayout(count);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [mobileSelectOpen]);
+
+  useEffect(() => {
+    if (!suggestOpen || !query.trim()) return;
+    syncSuggestLayout();
+    window.addEventListener("resize", syncSuggestLayout);
+    window.addEventListener("scroll", syncSuggestLayout, true);
+    return () => {
+      window.removeEventListener("resize", syncSuggestLayout);
+      window.removeEventListener("scroll", syncSuggestLayout, true);
+    };
+  }, [suggestOpen, query]);
+
+  useEffect(() => {
+    if (!mobileSelectOpen) return;
+    const optEl = document.getElementById(`sgc-dir-mobile-opt-${mobileSelectIdx}`);
+    if (optEl && typeof optEl.scrollIntoView === "function") {
+      optEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [mobileSelectOpen, mobileSelectIdx]);
+
+  const openPopover = popoverState.open;
+  const dismissedPopovers = popoverState.dismissed;
+
+  const nextPopoverState = (state, action) => {
+    const { open = null, guard = null } = state || {};
+    const dismissed = Array.isArray(state?.dismissed)
+      ? state.dismissed
+      : (state?.dismissed ? [state.dismissed] : []);
+    const withoutKey = (list, key) => list.filter((k) => k !== key);
+    const addKeys = (list, keys) => {
+      const out = [...list];
+      for (const k of keys) {
+        if (k && !out.includes(k)) out.push(k);
+      }
+      return out;
+    };
+    if (action.type === "pointerMove") {
+      if (guard && (guard.x === null || Math.abs(action.x - guard.x) >= 1 || Math.abs(action.y - guard.y) >= 1)) {
+        return { open, dismissed, guard: null };
+      }
+      return { open, dismissed, guard };
+    }
+    if (action.type === "enter") {
+      const guardKeys = guard ? (Array.isArray(guard.keys) ? guard.keys : (guard.key ? [guard.key] : [])) : [];
+      const samePoint = Boolean(
+        guard && guardKeys.includes(action.key)
+          && (guard.x === null || (Math.abs(action.x - guard.x) < 1 && Math.abs(action.y - guard.y) < 1))
+      );
+      if (samePoint) return { open, dismissed, guard };
+      return {
+        open: action.isExpanded ? null : action.key,
+        dismissed: withoutKey(dismissed, action.key),
+        guard: null,
+      };
+    }
+    if (action.type === "leave") {
+      return {
+        open,
+        dismissed: !action.hasFocus ? withoutKey(dismissed, action.key) : dismissed,
+        guard,
+      };
+    }
+    if (action.type === "blur") {
+      return {
+        open,
+        dismissed: !action.hasFocus && !action.isHovered ? withoutKey(dismissed, action.key) : dismissed,
+        guard,
+      };
+    }
+    if (action.type === "close") {
+      if (action.key && open !== action.key) return { open, dismissed, guard };
+      if (open === null) return { open, dismissed, guard };
+      return { open: null, dismissed, guard };
+    }
+    if (action.type === "reset") {
+      if (open === null && dismissed.length === 0 && guard === null) return { open, dismissed, guard };
+      return { open: null, dismissed: [], guard: null };
+    }
+    if (action.type === "escape") {
+      const keys = Array.isArray(action.keys)
+        ? action.keys.filter(Boolean)
+        : (action.key ? [action.key] : []);
+      if (!keys.length) return { open, dismissed, guard };
+      return {
+        open: null,
+        dismissed: addKeys(dismissed, keys),
+        guard: { keys, x: action.x ?? null, y: action.y ?? null },
+      };
+    }
+    if (action.type === "toggle") {
+      if (action.isExpanded) {
+        return {
+          open: null,
+          dismissed: addKeys(dismissed, [action.key]),
+          guard: { keys: [action.key], x: action.x ?? null, y: action.y ?? null },
+        };
+      }
+      return {
+        open: null,
+        dismissed: withoutKey(dismissed, action.key),
+        guard: null,
+      };
+    }
+    return { open, dismissed, guard };
+  };
+
+  const dispatchPopover = (action) => {
+    setPopoverState((prev) => {
+      const next = nextPopoverState(prev, action);
+      popoverStateRef.current = next;
+      return next;
+    });
+  };
+
+  const cancelPopoverClose = () => {
+    if (popoverTimerRef.current !== null) {
+      clearTimeout(popoverTimerRef.current);
+      popoverTimerRef.current = null;
+    }
+  };
+  const schedulePopoverClose = (key) => {
+    cancelPopoverClose();
+    popoverTimerRef.current = setTimeout(() => {
+      popoverTimerRef.current = null;
+      dispatchPopover({ type: "close", key });
+    }, 300);
+  };
+  const closePopoverNow = () => {
+    cancelPopoverClose();
+    dispatchPopover({ type: "close" });
+  };
+  const collectActivePopoverKeys = (focusedKey = null) => {
+    const activeKeys = [];
+    const add = (k) => {
+      if (k && !activeKeys.includes(k)) activeKeys.push(k);
+    };
+    add(focusedKey);
+    add(popoverStateRef.current.open);
+    if (dirRef.current) {
+      const hoveredWrap = dirRef.current.querySelector(".sgc-tag-more-wrap:hover");
+      if (hoveredWrap) add(hoveredWrap.getAttribute("data-card-key"));
+    }
+    return activeKeys;
+  };
+  const dismissActivePopovers = (focusedKey = null) => {
+    const activeKeys = collectActivePopoverKeys(focusedKey);
+    if (!activeKeys.length) return false;
+    cancelPopoverClose();
+    dispatchPopover({
+      type: "escape",
+      keys: activeKeys,
+      x: lastPointerRef.current.x,
+      y: lastPointerRef.current.y,
+    });
+    return true;
+  };
+  useEffect(() => {
+    const onMove = (e) => {
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+      if (popoverStateRef.current.guard) {
+        dispatchPopover({ type: "pointerMove", x: e.clientX, y: e.clientY });
+      }
+    };
+    const onKey = (e) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      if (e.target instanceof Element && e.target.closest(".sgc-tag-more-wrap")) return;
+      dismissActivePopovers(null);
+    };
+    window.addEventListener("mousemove", onMove, { passive: true });
+    window.addEventListener("keydown", onKey);
+    return () => {
+      cancelPopoverClose();
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
 
   const parseHash = (rawHash) => {
     const slug = (rawHash || "").replace(/^#/, "").trim().toLowerCase();
@@ -40,52 +292,11 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       if (hasOwn(useCaseLabels, slug)) return { selected: slug, roleModality: null };
       return { selected: null, roleModality: null };
     }
-    if (hasOwn(modLabels, slug)) return { selected: slug, roleModality: null };
+    if (modKeys.includes(slug)) return { selected: slug, roleModality: null };
     return { selected: null, roleModality: null };
   };
 
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const syncFromHash = () => {
-      const next = parseHash(window.location.hash);
-      setSelected(next.selected);
-      setRoleModality(next.roleModality);
-    };
-    syncFromHash();
-    window.addEventListener("hashchange", syncFromHash);
-    window.addEventListener("popstate", syncFromHash);
-    return () => {
-      window.removeEventListener("hashchange", syncFromHash);
-      window.removeEventListener("popstate", syncFromHash);
-    };
-  }, [isUseCases]);
-
-  const writeHash = (nextSelected) => {
-    if (typeof window === "undefined") return;
-    const hash = nextSelected ? `#${nextSelected}` : "";
-    const base = `${window.location.pathname}${window.location.search}`;
-    const target = hash ? `${base}${hash}` : base;
-    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== target) {
-      window.history.pushState(window.history.state, "", target);
-    }
-  };
-
-  const toggleTag = (tag) => {
-    const next = selected === tag && !roleModality ? null : tag;
-    setSelected(next);
-    setRoleModality(null);
-    writeHash(next);
-  };
-
-  const resetAll = () => {
-    setSelected(null);
-    setRoleModality(null);
-    setQuery("");
-    setFilters([]);
-    setSuggestOpen(false);
-    writeHash(null);
-  };
-
+  const { selected, roleModality } = parseHash(hash);
   const cleanText = (raw) => {
     if (!raw || typeof raw !== "string") return "";
     return raw
@@ -103,6 +314,11 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
   const baseModels = isUseCases ? models.filter((m) => (m.use_cases || []).length > 0) : models;
   const normalize = (s) => s.toLowerCase().replace(/[-‐‑–_\s]+/g, " ").trim();
   const trimmedQuery = normalize(query);
+  const filterSignature = filters.map((t) => t.id).join(",");
+  useEffect(() => {
+    cancelPopoverClose();
+    dispatchPopover({ type: "reset" });
+  }, [index, query, selected, roleModality, filterSignature, showAllText, mode, section]);
   const hasFilters = Boolean(selected || roleModality || trimmedQuery || filters.length);
   const capabilities = vocab.capabilities || {};
   const tags = [
@@ -115,6 +331,57 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       id, terms: [useCaseLabels[id], ...(id === "reranking" ? ["reranker"] : [])], field: "use_cases",
     })),
   ];
+  // Keep the existing modality, use-case and robotics deep links. Repeated
+  // tag parameters narrow the result set without taking over the fragment.
+  useEffect(() => {
+    const sync = () => {
+      const url = new URL(window.location.href);
+      const ids = new Set(url.searchParams.getAll("tag"));
+      setHash(url.hash);
+      setFilters([...ids].map((id) => tags.find((t) => t.id === id)).filter(Boolean));
+    };
+    sync();
+    window.addEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      window.removeEventListener("popstate", sync);
+    };
+  }, [isUseCases, index]);
+
+  const navigate = (nextHash, nextFilters) => {
+    const url = new URL(window.location.href);
+    url.hash = nextHash;
+    url.searchParams.delete("tag");
+    for (const tag of nextFilters) url.searchParams.append("tag", tag.id);
+    if (url.href !== window.location.href) window.history.pushState(window.history.state, "", url);
+    setHash(url.hash);
+    setFilters(nextFilters);
+  };
+  const toggleTag = (id) => navigate(selected === id && !roleModality ? "" : id, filters);
+  const clearSearch = () => {
+    setQuery("");
+    setSuggestOpen(false);
+    setCursor(0);
+  };
+  const resetAll = () => {
+    navigate("", []);
+    clearSearch();
+  };
+  // Card tags link to all matches. A fragment-only or same-URL navigation
+  // can leave the current component mounted with the old search still active.
+  const onTagClick = (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    closePopoverNow();
+    clearSearch();
+    if (section) {
+      event.preventDefault();
+      const { hash, searchParams } = new URL(event.currentTarget.href);
+      const id = searchParams.get("tag");
+      navigate(hash, hash ? [] : tags.filter((tag) => tag.id === id));
+    }
+  };
+
   const hasTag = (m, tag) => (m[tag.field] || []).includes(tag.id);
   const exactTag = tags.find((tag) => tag.terms.some((term) => normalize(term) === trimmedQuery));
   // In a mixed query ("vlm Chroma"), the umbrella preset's label isn't
@@ -182,10 +449,8 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
       return;
     }
     if (item.tag.field === facetField) toggleTag(item.tag.id);
-    else setFilters((prev) => [...prev, item.tag]);
-    setQuery("");
-    setSuggestOpen(false);
-    setCursor(0);
+    else navigate(hash, [...filters, item.tag]);
+    clearSearch();
   };
 
   const renderModalityBlurb = (tag) => {
@@ -229,37 +494,237 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     return null;
   };
 
-  const renderGrid = (items, compact, highlightTag) => {
+  const buildCardTags = (m, highlightTag) => {
+    const items = [];
+    const seen = new Set();
+    for (const id of m.modalities || []) {
+      if (id === highlightTag) continue;
+      const label = modLabels[id];
+      if (!label || seen.has(`m:${id}`)) continue;
+      seen.add(`m:${id}`);
+      items.push({
+        key: `m:${id}`,
+        label,
+        href: `${tagPage}#${id}`,
+        current: false,
+      });
+    }
+    const capAndTaskIds = [
+      ...(m.capabilities || []),
+      ...(m.use_cases || []).filter((id) => vocab.tasks?.includes(id)),
+    ];
+    for (const id of capAndTaskIds) {
+      const label = capabilities[id]?.[0] || useCaseLabels[id];
+      if (!label || seen.has(`t:${id}`)) continue;
+      seen.add(`t:${id}`);
+      items.push({
+        key: `t:${id}`,
+        label,
+        href: `${tagPage}?tag=${id}`,
+        current: filters.some((f) => f.id === id),
+      });
+    }
+    if (items.length === 0 && highlightTag && modLabels[highlightTag]) {
+      items.push({
+        key: `m:${highlightTag}`,
+        label: modLabels[highlightTag],
+        href: `${tagPage}#${highlightTag}`,
+        current: true,
+      });
+    }
+    items.sort((a, b) => Number(b.current) - Number(a.current));
+    return items;
+  };
+
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const rootEl = dirRef.current;
+    if (!rootEl) return undefined;
+    const measure = () => {
+      const tagsEl = rootEl.querySelector(".sgc-model-card-tags");
+      if (!tagsEl) return;
+      const nextWidth = Math.floor(tagsEl.clientWidth);
+      const sampleTag = tagsEl.querySelector(".sgc-model-tag");
+      const cs = sampleTag ? window.getComputedStyle(sampleTag) : null;
+      const nextFont = cs ? `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}` : "";
+      if (nextWidth > 0) {
+        setTagRowMetrics((prev) =>
+          Math.abs(prev.width - nextWidth) >= 2 || prev.font !== nextFont
+            ? { width: nextWidth, font: nextFont }
+            : prev,
+        );
+      }
+    };
+    measure();
+    let ro = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(measure);
+      ro.observe(rootEl);
+    }
+    window.addEventListener("resize", measure);
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [isUseCases, section, selected, query, filters.length, showAllText]);
+
+  const measureTagWidth = (() => {
+    let ctx = null;
+    if (typeof document !== "undefined" && tagRowMetrics.font) {
+      const canvas = document.createElement("canvas");
+      ctx = canvas.getContext && canvas.getContext("2d");
+      if (ctx) ctx.font = tagRowMetrics.font;
+    }
+    return (label) => {
+      const text = String(label || "");
+      if (ctx) return Math.ceil(ctx.measureText(text).width) + 16;
+      return Math.ceil(text.length * 6.4) + 16;
+    };
+  })();
+
+  const packSingleRowTags = (tagItems, budgetPx = 186, widthOf) => {
+    if (tagItems.length <= 1) return { visible: tagItems, hidden: [] };
+    const estWidth = widthOf || ((label) => Math.ceil(String(label || "").length * 6.4) + 16);
+    const gap = 4;
+    const moreReserve = Math.max(30, estWidth(`+${tagItems.length}`)) + gap;
+    let total = 0;
+    for (let i = 0; i < tagItems.length; i += 1) {
+      total += (i > 0 ? gap : 0) + estWidth(tagItems[i].label);
+    }
+    if (total <= budgetPx) return { visible: tagItems, hidden: [] };
+    const visible = [];
+    let used = 0;
+    for (let i = 0; i < tagItems.length; i += 1) {
+      const w = estWidth(tagItems[i].label);
+      const next = used + (visible.length > 0 ? gap : 0) + w;
+      if (visible.length > 0 && next + moreReserve > budgetPx) break;
+      visible.push(tagItems[i]);
+      used = next;
+    }
+    return { visible, hidden: tagItems.slice(visible.length) };
+  };
+
+  const renderGrid = (items, highlightTag, scopeKey = "") => {
     if (!items.length) return null;
+    const gridScope = scopeKey || highlightTag || "all";
     return (
-      <div
-        className={`sgc-model-grid${compact ? " sgc-model-grid--compact" : ""}`}
-        role="list"
-      >
+      <div className="sgc-model-grid" role="list">
         {items.map((m) => {
           const desc = cleanText(m.description);
+          const cardTags = buildCardTags(m, highlightTag);
+          const cardKey = `${gridScope}:${m.href}`;
+          const isExpanded = Boolean(expandedCards[cardKey]);
+          const packed = packSingleRowTags(cardTags, tagRowMetrics.width, measureTagWidth);
           return (
-            <div key={m.href} className="sgc-model-item" role="listitem">
-              <a className="sgc-model-card" href={m.href}>
-                <span className="sgc-model-card-vendor">{m.vendor}</span>
-                <span className="sgc-model-card-title">{m.title}</span>
-                {desc && !compact ? (
-                  <span className="sgc-model-card-description" title={desc}>
-                    {desc}
-                  </span>
-                ) : null}
-                <span className="sgc-model-card-tags">
-                  {(m.modalities || []).map((tag) => (
-                    <span
-                      key={tag}
-                      className="sgc-model-tag"
-                      data-current={tag === highlightTag ? "true" : undefined}
+            <div key={cardKey} className="sgc-model-item" role="listitem">
+              <div className="sgc-model-card">
+                <a className="sgc-model-card-link" href={m.href}>
+                  <span className="sgc-model-card-top">
+                    <span className="sgc-model-card-vendor">{m.vendor}</span>
+                    <svg
+                      className="sgc-model-card-arrow"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.25"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
                     >
-                      {modLabels[tag] || tag}
-                    </span>
+                      <path d="M3.25 8h9.5" />
+                      <path d="M8.75 4 12.75 8l-4 4" />
+                    </svg>
+                  </span>
+                  <span className="sgc-model-card-title">{m.title}</span>
+                  {desc ? (
+                    <span className="sgc-model-card-description" title={desc}>{desc}</span>
+                  ) : null}
+                </a>
+                <div className="sgc-model-card-tags" data-expanded={isExpanded ? "true" : undefined}>
+                  {(isExpanded ? cardTags : packed.visible).map((item) => (
+                    <a
+                      key={item.key}
+                      className="sgc-model-tag"
+                      href={item.href}
+                      onClick={onTagClick}
+                      data-current={item.current ? "true" : undefined}
+                    >
+                      {item.label}
+                    </a>
                   ))}
-                </span>
-              </a>
+                  {packed.hidden.length > 0 ? (
+                    <span
+                      className="sgc-tag-more-wrap"
+                      data-card-key={cardKey}
+                      data-open={!isExpanded && openPopover === cardKey ? "true" : undefined}
+                      data-dismissed={dismissedPopovers.includes(cardKey) ? "true" : undefined}
+                      onMouseEnter={(e) => {
+                        lastPointerRef.current = { x: e.clientX, y: e.clientY };
+                        cancelPopoverClose();
+                        dispatchPopover({ type: "enter", key: cardKey, isExpanded, x: e.clientX, y: e.clientY });
+                      }}
+                      onMouseLeave={(e) => {
+                        const hasFocus = typeof document !== "undefined" && e.currentTarget.contains(document.activeElement);
+                        dispatchPopover({ type: "leave", key: cardKey, hasFocus });
+                        schedulePopoverClose(cardKey);
+                      }}
+                      onBlur={(e) => {
+                        const hasFocus = e.currentTarget.contains(e.relatedTarget);
+                        const isHovered = e.currentTarget.matches(":hover");
+                        dispatchPopover({ type: "blur", key: cardKey, hasFocus, isHovered });
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          dismissActivePopovers(cardKey);
+                          const trigger = e.currentTarget.querySelector(".sgc-tag-more-btn");
+                          if (trigger) trigger.focus();
+                        }
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="sgc-model-tag sgc-tag-more-btn"
+                        aria-expanded={isExpanded ? "true" : "false"}
+                        aria-label={isExpanded
+                          ? `Show fewer tags for ${m.title}`
+                          : `Show ${packed.hidden.length} more tags for ${m.title}`}
+                        onClick={(e) => {
+                          cancelPopoverClose();
+                          const pt = e.detail > 0
+                            ? { x: e.clientX, y: e.clientY }
+                            : lastPointerRef.current;
+                          if (e.detail > 0) lastPointerRef.current = pt;
+                          dispatchPopover({ type: "toggle", key: cardKey, isExpanded, x: pt.x, y: pt.y });
+                          setExpandedCards((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }));
+                        }}
+                      >
+                        {isExpanded ? "Less" : `+${packed.hidden.length}`}
+                      </button>
+                      {!isExpanded ? (
+                        <span className="sgc-tag-more-pop-wrap">
+                          <span className="sgc-tag-more-pop" role="group" aria-label={`Additional tags for ${m.title}`}>
+                            {packed.hidden.map((item) => (
+                              <a
+                                key={item.key}
+                                className="sgc-model-tag"
+                                href={item.href}
+                                onClick={onTagClick}
+                                tabIndex={dismissedPopovers.includes(cardKey) ? -1 : undefined}
+                                data-current={item.current ? "true" : undefined}
+                              >
+                                {item.label}
+                              </a>
+                            ))}
+                          </span>
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
             </div>
           );
         })}
@@ -293,7 +758,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             <div className="sgc-dir-blurb">
               Video models with audio output, either generated jointly with video or muxed from a supplied driving soundtrack.
             </div>
-            {renderGrid(videoAudioList, false, highlightTag)}
+            {renderGrid(videoAudioList, highlightTag, "audio-video")}
           </section>
         ) : null}
         {audioOnlyList.length ? (
@@ -305,7 +770,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             <div className="sgc-dir-blurb">
               End-to-end speech and voice generation models.
             </div>
-            {renderGrid(audioOnlyList, false, highlightTag)}
+            {renderGrid(audioOnlyList, highlightTag, "audio-speech")}
           </section>
         ) : null}
       </div>
@@ -314,7 +779,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
 
   const useCaseBlurbs = {
     "vlm-mllm": "Language models with visual or other non-text inputs. Supported inputs can vary by checkpoint and serving configuration.",
-    dllm: "Diffusion language models that generate text through parallel block or canvas denoising.",
+    dllm: "Diffusion and hybrid language models. Check each recipe for supported decoding modes. Some serve only the autoregressive path.",
     ocr: "Dedicated optical character recognition and document-parsing models for multi-page text, tables, formulas, and charts.",
     embeddings: "Encode each input as a vector for similarity search or retrieval.",
     reranking: "Score candidate documents against a query to reorder search results.",
@@ -351,7 +816,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 <span className="sgc-dir-count">{actionList.length}</span>
               </div>
               {renderRoleBlurb(true)}
-              {renderGrid(actionList, false, null)}
+              {renderGrid(actionList, null, "robotics-action")}
             </section>
           ) : null}
           {worldList.length ? (
@@ -361,7 +826,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 <span className="sgc-dir-count">{worldList.length}</span>
               </div>
               {renderRoleBlurb(false)}
-              {renderGrid(worldList, false, null)}
+              {renderGrid(worldList, null, "robotics-world")}
             </section>
           ) : null}
           {otherList.length ? (
@@ -370,7 +835,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 <h3 className="sgc-dir-subtitle">Other Robotics &amp; Physical AI models</h3>
                 <span className="sgc-dir-count">{otherList.length}</span>
               </div>
-              {renderGrid(otherList, false, null)}
+              {renderGrid(otherList, null, "robotics-other")}
             </section>
           ) : null}
         </div>
@@ -397,7 +862,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
               <div className="sgc-dir-blurb">
                 Generate video and synchronized audio together, or animate video from a supplied driving soundtrack.
               </div>
-              {renderGrid(jointAudioList, false, null)}
+              {renderGrid(jointAudioList, null, "video-audio")}
             </section>
           ) : null}
           {videoOnlyList.length ? (
@@ -409,7 +874,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
               <div className="sgc-dir-blurb">
                 Text-to-video, image-to-video, character animation, and video super-resolution models.
               </div>
-              {renderGrid(videoOnlyList, false, null)}
+              {renderGrid(videoOnlyList, null, "video-only")}
             </section>
           ) : null}
         </div>
@@ -422,7 +887,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
           <span className="sgc-dir-count">{list.length}</span>
         </div>
         {hasOwn(useCaseBlurbs, tag) ? <div className="sgc-dir-blurb">{useCaseBlurbs[tag]}</div> : null}
-        {renderGrid(list, false, null)}
+        {renderGrid(list, null, tag)}
       </section>
     );
   };
@@ -433,14 +898,18 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
         <div className="sgc-dir-empty">
           <div className="sgc-dir-empty-title">No matching models</div>
           <button type="button" className="sgc-dir-btn" onClick={resetAll}>
-            Reset filters
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+              <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
+              <path d="M3.45 2.75v2.63h2.63" />
+            </svg>
+            <span>Reset filters</span>
           </button>
         </div>
       );
     }
 
     if (trimmedQuery || filters.length) {
-      return renderGrid(filtered, false, isUseCases ? null : selected);
+      return renderGrid(filtered, isUseCases ? null : selected);
     }
 
     if (roleModality) {
@@ -453,7 +922,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             <span className="sgc-dir-count">{filtered.length}</span>
           </div>
           {renderRoleBlurb(isActionRole)}
-          {renderGrid(filtered, false, null)}
+          {renderGrid(filtered, null)}
         </section>
       );
     }
@@ -485,7 +954,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             ) : null}
           </div>
           {renderModalityBlurb(selected)}
-          {selected === "audio" ? renderAudioSubsections(filtered, selected) : renderGrid(filtered, selected === "text", selected)}
+          {selected === "audio" ? renderAudioSubsections(filtered, selected) : renderGrid(filtered, selected)}
         </section>
       );
     }
@@ -510,7 +979,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                 ) : null}
               </div>
               {renderModalityBlurb(tag)}
-              {tag === "audio" ? renderAudioSubsections(visible, tag) : renderGrid(visible, isText, tag)}
+              {tag === "audio" ? renderAudioSubsections(visible, tag) : renderGrid(visible, tag)}
               {isText && list.length > textPreviewLimit ? (
                 <div className="sgc-dir-expand">
                   <button
@@ -519,7 +988,26 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                     aria-expanded={showAllText ? "true" : "false"}
                     onClick={() => setShowAllText((v) => !v)}
                   >
-                    {showAllText ? "Show fewer Text models" : `Show all ${list.length} Text models (${remaining} more)`}
+                    <span>{showAllText ? "Show fewer Text models" : `Show all ${list.length} Text models (${remaining} more)`}</span>
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.25"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                      style={{
+                        display: "block",
+                        flexShrink: 0,
+                        transform: showAllText ? "rotate(180deg)" : "none",
+                        transition: "transform 150ms ease",
+                      }}
+                    >
+                      <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+                    </svg>
                   </button>
                 </div>
               ) : null}
@@ -538,13 +1026,29 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
     : `Showing ${filtered.length} of ${baseModels.length} ${isUseCases ? "featured " : ""}models`;
 
   return (
-    <div className="not-prose sgc-dir">
+    <div ref={dirRef} className="not-prose sgc-dir">
       <section className="sgc-dir-bar" aria-label={isUseCases ? "Filter models by use case" : "Filter models by modality"}>
         <div className="sgc-dir-search-row">
           <label htmlFor="sgc-dir-search" className="sr-only">
             Search cookbook models
           </label>
+          <svg
+            className="sgc-dir-search-icon"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.25"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="7.25" cy="7.25" r="4.25" />
+            <path d="M10.35 10.35 13.25 13.25" />
+          </svg>
           <input
+            ref={searchInputRef}
             id="sgc-dir-search"
             type="search"
             className="sgc-dir-search"
@@ -576,12 +1080,31 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
             }}
           />
           {query ? (
-            <button type="button" className="sgc-dir-btn" aria-label="Clear search" onClick={() => setQuery("")}>
-              Clear
+            <button
+              type="button"
+              className="sgc-dir-clear-btn"
+              aria-label="Clear search"
+              onClick={() => {
+                clearSearch();
+                const input = document.getElementById("sgc-dir-search");
+                if (input) input.focus();
+              }}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M4.25 4.25 11.75 11.75" />
+                <path d="M11.75 4.25 4.25 11.75" />
+              </svg>
             </button>
           ) : null}
           {suggestions.length ? (
-            <div id="sgc-dir-options" role="listbox" aria-label="Search suggestions" className="sgc-dir-options">
+            <div
+              id="sgc-dir-options"
+              role="listbox"
+              aria-label="Search suggestions"
+              className="sgc-dir-options"
+              data-placement={suggestPlaceTop ? "top" : "bottom"}
+              style={{ maxHeight: `${suggestMenuMaxH}px` }}
+            >
               {["Tags", "Models"].map((group) => {
                 const items = suggestions.filter((item) => group === "Tags" ? item.tag : item.href);
                 return items.length ? (
@@ -592,7 +1115,7 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
                       return (
                         <div key={item.href || item.tag.id} id={`sgc-dir-option-${i}`} role="option" aria-selected={i === active}
                           onMouseDown={(e) => e.preventDefault()} onClick={() => choose(item)}>
-                          {item.label}{item.detail ? ` · ${item.detail}` : ""}{item.count != null ? ` (${item.count})` : ""}
+                          {item.label}{item.detail ? `, ${item.detail}` : ""}{item.count != null ? ` (${item.count})` : ""}
                         </div>
                       );
                     })}
@@ -606,27 +1129,162 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
         {filters.length > 0 && (
           <div className="sgc-dir-pills" role="group" aria-label="Selected tags">
             {filters.map((tag) => (
-              <button key={tag.id} type="button" className="sgc-pill" aria-label={`Remove ${tag.terms[0]} filter`}
-                onClick={() => setFilters((prev) => prev.filter((f) => f.id !== tag.id))}>
-                {tag.terms[0]} <span aria-hidden="true">&times;</span>
+              <button key={tag.id} type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${tag.terms[0]} filter`}
+                onClick={() => navigate(hash, filters.filter((f) => f.id !== tag.id))}>
+                <span>{tag.terms[0]}</span>
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4.25 4.25 11.75 11.75" />
+                  <path d="M11.75 4.25 4.25 11.75" />
+                </svg>
               </button>
             ))}
           </div>
         )}
 
         <div className="sgc-dir-row">
-          <span className="sgc-dir-label">{isUseCases ? "Use case" : "Modality"}</span>
+          <span className="sgc-dir-label"><span>{isUseCases ? "Use case" : "Modality"}</span></span>
+          {(() => {
+            const mobileVal = roleModality
+              ? (roleModality === "action" ? "action-policies" : "world-models-and-simulation")
+              : (selected || "");
+            const mobileOptions = [
+              { value: "", label: isUseCases ? "All use cases" : `All (${matches.length})` },
+              ...(roleModality === "action" ? [{ value: "action-policies", label: `Action policies (${filtered.length})` }] : []),
+              ...(roleModality === "video" ? [{ value: "world-models-and-simulation", label: `World models and simulation (${filtered.length})` }] : []),
+              ...keys.map((tag) => ({ value: tag, label: `${labels[tag] || tag} (${counts[tag] || 0})` })),
+            ];
+            const currentIdx = Math.max(0, mobileOptions.findIndex((opt) => opt.value === mobileVal));
+            const currentOpt = mobileOptions[currentIdx] || mobileOptions[0];
+            const openMobileMenu = () => {
+              syncMobileMenuLayout(mobileOptions.length);
+              setMobileSelectIdx(currentIdx);
+              setMobileSelectOpen(true);
+            };
+            const pickMobileOption = (opt) => {
+              if (!opt) return;
+              navigate(opt.value, filters);
+              setMobileSelectOpen(false);
+              if (mobileSelectTriggerRef.current && typeof mobileSelectTriggerRef.current.focus === "function") {
+                mobileSelectTriggerRef.current.focus();
+              }
+            };
+            return (
+              <div
+                ref={mobileSelectWrapRef}
+                className="sgc-dir-mobile-select-wrap"
+                data-open={mobileSelectOpen ? "true" : "false"}
+              >
+                <button
+                  type="button"
+                  ref={mobileSelectTriggerRef}
+                  className="sgc-dir-mobile-select"
+                  role="combobox"
+                  aria-haspopup="listbox"
+                  aria-expanded={mobileSelectOpen}
+                  aria-controls={mobileSelectOpen ? "sgc-dir-mobile-menu" : undefined}
+                  aria-activedescendant={mobileSelectOpen ? `sgc-dir-mobile-opt-${mobileSelectIdx}` : undefined}
+                  aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
+                  onClick={() => {
+                    if (mobileSelectOpen) setMobileSelectOpen(false);
+                    else openMobileMenu();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      if (!mobileSelectOpen) openMobileMenu();
+                      else {
+                        const delta = e.key === "ArrowDown" ? 1 : -1;
+                        setMobileSelectIdx((idx) => (idx + delta + mobileOptions.length) % mobileOptions.length);
+                      }
+                    } else if (e.key === "Home" && mobileSelectOpen) {
+                      e.preventDefault();
+                      setMobileSelectIdx(0);
+                    } else if (e.key === "End" && mobileSelectOpen) {
+                      e.preventDefault();
+                      setMobileSelectIdx(mobileOptions.length - 1);
+                    } else if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      if (!mobileSelectOpen) openMobileMenu();
+                      else pickMobileOption(mobileOptions[mobileSelectIdx]);
+                    } else if (e.key === "Tab" && mobileSelectOpen) {
+                      setMobileSelectOpen(false);
+                    }
+                  }}
+                >
+                  <span className="sgc-dir-mobile-select-value">{currentOpt ? currentOpt.label : ""}</span>
+                  <svg
+                    className="sgc-dir-mobile-select-chevron"
+                    width="13"
+                    height="13"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.25"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+                  </svg>
+                </button>
+                {mobileSelectOpen ? (
+                  <div
+                    id="sgc-dir-mobile-menu"
+                    role="listbox"
+                    aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
+                    className="sgc-dir-mobile-select-menu"
+                    data-placement={mobileSelectPlaceTop ? "top" : "bottom"}
+                    style={{ maxHeight: `${mobileSelectMenuMaxH}px` }}
+                  >
+                    {mobileOptions.map((opt, idx) => {
+                      const active = opt.value === mobileVal;
+                      const highlighted = idx === mobileSelectIdx;
+                      return (
+                        <button
+                          key={opt.value || "__all__"}
+                          id={`sgc-dir-mobile-opt-${idx}`}
+                          type="button"
+                          role="option"
+                          tabIndex={-1}
+                          aria-selected={active}
+                          data-highlighted={highlighted ? "true" : "false"}
+                          className="sgc-dir-mobile-select-option"
+                          onMouseEnter={() => setMobileSelectIdx(idx)}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => pickMobileOption(opt)}
+                        >
+                          <span>{opt.label}</span>
+                          {active ? (
+                            <svg
+                              className="sgc-dir-mobile-select-check"
+                              width="14"
+                              height="14"
+                              viewBox="0 0 16 16"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.3"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
+                            </svg>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
           <div className="sgc-dir-pills" role="group" aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}>
             <button
               type="button"
               className="sgc-pill"
               aria-pressed={selected === null && roleModality === null ? "true" : "false"}
               data-active={selected === null && roleModality === null ? "true" : undefined}
-              onClick={() => {
-                setSelected(null);
-                setRoleModality(null);
-                writeHash(null);
-              }}
+              onClick={() => navigate("", filters)}
             >
               <span>{isUseCases ? "All use cases" : "All"}</span>
               {!isUseCases ? <span className="sgc-pill-count">{matches.length}</span> : null}
@@ -654,7 +1312,11 @@ export const ModelDirectory = ({ index, mode = "modalities" }) => {
         </div>
         {hasFilters ? (
           <button type="button" className="sgc-dir-link" onClick={resetAll}>
-            Reset filters
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+              <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
+              <path d="M3.45 2.75v2.63h2.63" />
+            </svg>
+            <span>Reset filters</span>
           </button>
         ) : null}
       </div>

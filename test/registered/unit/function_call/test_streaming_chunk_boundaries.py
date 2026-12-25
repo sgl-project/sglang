@@ -544,6 +544,14 @@ SAMPLES = {
         ),
         special_tokens=("<tool_call>", "</tool_call>"),
     ),
+    "zyphra_xml": Sample(
+        calls=_calls(
+            "<zyphra_tool_call>\n<function={name}>\n{args}</function>\n</zyphra_tool_call>",
+            "<parameter={k}>\n{v}\n</parameter>\n",
+        ),
+        separator="\n",
+        special_tokens=("<zyphra_tool_call>", "</zyphra_tool_call>"),
+    ),
 }
 
 # GigaChat4 inherits the GCML tool-call format from GigaChat3.5.
