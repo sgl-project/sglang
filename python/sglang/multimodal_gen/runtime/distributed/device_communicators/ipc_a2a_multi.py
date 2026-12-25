@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 # Group counts tried, in order, when the caller leaves the choice to the
 # transport: MiniMax-H3's 56 heads give 28, 14 and 7 per rank at Ulysses 2, 4
 # and 8, and 7 groups divide all three; Wan's 40 and 12 heads need 5 and 3.
-_AUTO_PIPELINE_GROUPS = (7, 5, 4, 3, 2)
+_AUTO_PIPELINE_GROUPS = (7, 6, 5, 4, 3, 2)
 # Each group's attention call must fill this many waves of 128-row tiles: below
 # it the call's tail costs more than the overlap saves (cuDNN SDPA on B300 runs
 # Wan 1.3B at Ulysses 4 in three one-head groups, 1.7 waves, 44% slower than
@@ -193,6 +193,11 @@ class _PipelinePlan:
     # Per-group query head counts when non-uniform (e.g. (2, 3, 2) for 7
     # heads/rank on 8xB200); empty means uniform ``heads[part] // (world * groups)``.
     group_sizes: tuple[int, ...] = ()
+    # Per-rank sequence shard lengths when ranks hold uneven counts (e.g.
+    # sharded text tokens whose count is not divisible by ``world``); empty
+    # means every rank holds ``s_local`` rows. When non-empty, ``s_local`` is
+    # ``max(seq_lens)`` so pool sizing and cache keys stay identical on all ranks.
+    seq_lens: tuple[int, ...] = ()
 
     @property
     def is_uniform(self) -> bool:
@@ -227,16 +232,24 @@ class _PipelinePlan:
             return group * (self.heads[part] // (self.world * self.groups))
         return sum(self.part_group_sizes(part)[:group])
 
+    def rank_rows(self, rank: int) -> int:
+        return self.seq_lens[rank] if self.seq_lens else self.s_local
+
+    def total_shard_rows(self) -> int:
+        return sum(self.seq_lens) if self.seq_lens else self.world * self.s_local
+
     def rows(self, part: int) -> int:
-        return self.replicated[part] + self.world * self.s_local
+        return self.replicated[part] + self.total_shard_rows()
 
     def shard_row(self, part: int, rank: int) -> int:
-        return (self.replicated[part] if self.replicated_first else 0) + (
-            rank * self.s_local
-        )
+        offset = sum(self.seq_lens[:rank]) if self.seq_lens else rank * self.s_local
+        return (self.replicated[part] if self.replicated_first else 0) + offset
 
     def replicated_row(self, part: int) -> int:
-        return 0 if self.replicated_first else self.world * self.s_local
+        return 0 if self.replicated_first else self.total_shard_rows()
+
+    def out_rows_for(self, rank: int) -> int:
+        return self.replicated[0] + self.rank_rows(rank)
 
     @property
     def out_rows(self) -> int:
@@ -956,6 +969,7 @@ class IpcA2AMultiState:
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        seq_lens=None,
     ):
         """Ulysses attention with the head exchange pipelined against it.
 
@@ -1018,6 +1032,7 @@ class IpcA2AMultiState:
         replicated = tuple(replicated)
         batch, s_local, _, head_dim = q.shape
         auto = groups < 0
+        seq_lens_key = None if seq_lens is None else tuple(int(s) for s in seq_lens)
         shapes = (
             q.shape,
             k.shape,
@@ -1026,10 +1041,11 @@ class IpcA2AMultiState:
             replicated_first,
             groups,
             filled,
+            seq_lens_key,
         )
         if shapes not in self.plans:
             self.plans[shapes] = self._plan(
-                q, k, v, replicated, replicated_first, groups, filled
+                q, k, v, replicated, replicated_first, groups, filled, seq_lens_key
             )
         plan = self.plans[shapes]
         if plan is None:
@@ -1292,10 +1308,11 @@ class IpcA2AMultiState:
                 for g in range(1 if plan.is_uniform else groups)
             )
         )
+        my_out_rows = plan.out_rows_for(r)
         if into:
             full = torch.empty(
                 batch,
-                world * s_local,
+                plan.total_shard_rows(),
                 plan.heads[0],
                 head_dim,
                 dtype=q.dtype,
@@ -1305,7 +1322,7 @@ class IpcA2AMultiState:
         else:
             merged = torch.empty(
                 batch,
-                plan.out_rows,
+                my_out_rows,
                 plan.heads[0],
                 head_dim,
                 dtype=q.dtype,
@@ -1339,7 +1356,6 @@ class IpcA2AMultiState:
                     stream.wait_event(prev_attend_done)
                 hq = plan.group_heads(0, g)
                 out_row = group_row_bytes[0][g]
-                block_batch = plan.out_rows * out_row
                 views = [slots.slot(pool, r, g, part) for part in range(3)]
                 if into:
                     out = full[:, :, start(r, g, 0) : start(r, g, 0) + hq]
@@ -1349,16 +1365,19 @@ class IpcA2AMultiState:
                         prev_attend_done = attended
                     for p in peers:
                         # the peer's rows of this group, out of the token-major buffer
+                        peer_s = plan.rank_rows(p)
+                        peer_block_batch = peer_s * out_row
                         src_rows = out[:, plan.shard_row(0, p) :]
                         for b in range(batch):
                             mem.copy2d(
                                 stream,
-                                slots.out_block_ptr(pool, p, r, g) + b * block_batch,
+                                slots.out_block_ptr(pool, p, r, g)
+                                + b * peer_block_batch,
                                 out_row,
                                 src_rows[b].data_ptr(),
                                 merged_row,
                                 out_row,
-                                s_local,
+                                peer_s,
                             )
                     for p in peers:
                         mem.write(stream, pool.fout_ptr[p] + 4 * (g * world + r), call)
@@ -1375,15 +1394,17 @@ class IpcA2AMultiState:
                 for p in peers:
                     # this peer's rows and the replicated rows every rank needs,
                     # one contiguous run per batch row
+                    peer_s = plan.rank_rows(p)
+                    peer_block_batch = plan.out_rows_for(p) * out_row
                     block = slots.out_block_ptr(pool, p, r, g)
-                    runs = [(shard_out, plan.shard_row(0, p), s_local)]
+                    runs = [(shard_out, plan.shard_row(0, p), peer_s)]
                     if n_rep:
                         runs.append((rep_out, rep_row, n_rep))
                     for dst_row, src_row, n in runs:
                         mem.copy2d(
                             stream,
                             block + dst_row * out_row,
-                            block_batch,
+                            peer_block_batch,
                             out_ptr + src_row * out_row,
                             out_batch,
                             n * out_row,
@@ -1399,7 +1420,7 @@ class IpcA2AMultiState:
                     for dst_row, src_row, n in runs:
                         mem.copy2d(
                             stream,
-                            own_head + (b * plan.out_rows + dst_row) * merged_row,
+                            own_head + (b * my_out_rows + dst_row) * merged_row,
                             merged_row,
                             out_ptr + b * out_batch + src_row * out_row,
                             out_row,
@@ -1427,7 +1448,7 @@ class IpcA2AMultiState:
                         slots.out_block_ptr(pool, r, p, g),
                         out_row,
                         out_row,
-                        batch * plan.out_rows,
+                        batch * my_out_rows,
                     )
 
                 done.append(stream.record_event())
@@ -1444,8 +1465,8 @@ class IpcA2AMultiState:
                 width = hq * head_dim
                 for p in peers:
                     blocks = outb.as_strided(
-                        (stop - first, batch, s_local, width),
-                        (slots.out_numel, s_local * width, width, 1),
+                        (stop - first, batch, my_out_rows, width),
+                        (slots.out_numel, my_out_rows * width, width, 1),
                         outb.storage_offset()
                         + p * slots.out_source_numel
                         + slots.group_out_offset[first],
@@ -1464,8 +1485,8 @@ class IpcA2AMultiState:
                     hq = plan.group_heads(0, g)
                     width = hq * head_dim
                     block = outb.as_strided(
-                        (1, batch, s_local, width),
-                        (slots.group_out_numel[g], s_local * width, width, 1),
+                        (1, batch, my_out_rows, width),
+                        (slots.group_out_numel[g], my_out_rows * width, width, 1),
                         outb.storage_offset()
                         + p * slots.out_source_numel
                         + slots.group_out_offset[g],
@@ -1546,12 +1567,28 @@ class IpcA2AMultiState:
         dev = torch.cuda.current_device()
         return (_sm_count(dev), _device_capability(dev))
 
-    def _plan(self, q, k, v, replicated, replicated_first, groups, filled):
+    def _plan(
+        self, q, k, v, replicated, replicated_first, groups, filled, seq_lens=None
+    ):
         """The plan these shapes pipeline with, or None; agreed across the group."""
         world = self.world
         batch, s_local, _, head_dim = q.shape
         parts = (q, k, v)
         rows = tuple(0 if t is None else t.shape[1] for t in replicated)
+        plan_seq_lens: tuple[int, ...] = ()
+        plan_s_local = s_local
+        if seq_lens is not None:
+            if (
+                len(seq_lens) != world
+                or any(s <= 0 for s in seq_lens)
+                or seq_lens[self.rank] != s_local
+            ):
+                return None
+            if len(set(seq_lens)) > 1:
+                if filled or any(rows):
+                    return None
+                plan_seq_lens = seq_lens
+                plan_s_local = max(seq_lens)
         if (
             world < 2
             or k.shape != v.shape
@@ -1568,13 +1605,14 @@ class IpcA2AMultiState:
             return None
         plan = _PipelinePlan(
             batch=batch,
-            s_local=s_local,
+            s_local=plan_s_local,
             heads=tuple(t.shape[2] for t in parts),
             head_dim=head_dim,
             replicated=rows,
             replicated_first=replicated_first,
             world=world,
             groups=groups,
+            seq_lens=plan_seq_lens,
         )
         auto = groups < 0
         if auto:
@@ -1786,6 +1824,7 @@ def ulysses_pipelined_attention(
     replicated_first: bool = True,
     attend_into=None,
     fill_all=None,
+    seq_lens=None,
 ):
     """Pipelined Ulysses attention over the copy-engine transport, or None
     when the Ulysses group cannot use it (the caller keeps its NCCL path).
@@ -1808,4 +1847,5 @@ def ulysses_pipelined_attention(
         replicated_first=replicated_first,
         attend_into=attend_into,
         fill_all=fill_all,
+        seq_lens=seq_lens,
     )
