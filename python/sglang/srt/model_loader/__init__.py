@@ -6,9 +6,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
 from torch import nn
 
 from sglang.srt.model_loader.loader import BaseModelLoader, get_model_loader
+from sglang.srt.model_loader.post_load import TwoPhaseWeightLoading
 from sglang.srt.model_loader.utils import (
     get_architecture_class_name,
     get_model_architecture,
@@ -33,10 +35,14 @@ def get_model(
     shared_experts = resolve_model_shared_experts(model_config, load_config)
     loader = get_model_loader(load_config, model_config)
     with get_model_config().override(shared_experts=shared_experts):
-        return loader.load_model(
+        model = loader.load_model(
             model_config=model_config,
             device_config=device_config,
         )
+        if isinstance(model, TwoPhaseWeightLoading):
+            with torch.no_grad():
+                model.bind_runtime()
+        return model
 
 
 __all__ = [

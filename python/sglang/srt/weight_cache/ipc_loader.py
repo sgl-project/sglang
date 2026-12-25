@@ -407,6 +407,10 @@ class WeightCacheModelLoader(BaseModelLoader):
             if aiter_shuffled:
                 new_param.is_shuffled = True
             setattr(obj, leaf_name, new_param)
+        elif leaf_name in obj._buffers:
+            # Preserve the skeleton's persistent=False, even for a slot
+            # registered as None (and therefore absent from named_buffers).
+            setattr(obj, leaf_name, tensor)
         else:
             # register_buffer raises KeyError if the name already exists as a
             # parameter or plain attribute (not a buffer). This happens when
@@ -414,7 +418,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             # (e.g. Mamba's A_log). Remove the old attribute first.
             if leaf_name in obj._parameters:
                 del obj._parameters[leaf_name]
-            elif hasattr(obj, leaf_name) and leaf_name not in obj._buffers:
+            elif hasattr(obj, leaf_name):
                 delattr(obj, leaf_name)
             obj.register_buffer(leaf_name, tensor)
 
@@ -434,7 +438,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             name: param
             for name, param in model.named_parameters(remove_duplicate=False)
         }
-        existing_buffers = {name: buf for name, buf in model.named_buffers()}
+        existing_buffers = dict(model.named_buffers(remove_duplicate=False))
         existing_names = set(existing_params) | set(existing_buffers)
 
         imported_refs = []

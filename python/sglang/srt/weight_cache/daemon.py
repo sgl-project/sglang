@@ -582,10 +582,12 @@ class WeightCacheDaemon:
         }
 
         # Also export non-persistent buffers (not in state_dict but needed
-        # for inference, e.g. rotary embedding cos_sin_cache)
+        # for inference, e.g. rotary embedding cos_sin_cache). A derived
+        # buffer can be registered under multiple names. The reader replaces
+        # each slot independently, so it needs every name.
         state_tensors.update(
             (name, (buf.data, False))
-            for name, buf in self.model.named_buffers()
+            for name, buf in self.model.named_buffers(remove_duplicate=False)
             if name not in state_dict_names
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
