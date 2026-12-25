@@ -5,6 +5,7 @@ from functools import partial
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant, ReadoutFusion
 from sglang.srt.layers.layer_boundary.factories import declare_attn, declare_ffn
@@ -30,13 +31,20 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common.moe_transport import (
     MoeFinalize,
     MoeRowTransport,
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_lora,
+    get_parallel,
+    get_platform,
+    get_spec,
+)
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 _is_gfx95_supported = is_gfx95_supported()
@@ -420,15 +428,10 @@ def stages(config, layer_id, *, layer=None):
                 None if ep else SumGroup.MOE_OUTPUT,
             )
     if layer is None:
-        from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
-            is_cross_layer_mhc_fusion_enabled,
-        )
-        from sglang.srt.models.deepseek_v4 import _is_fused_mhc_post_pre_enabled_xpu
+        from sglang.srt.models.deepseek_v4 import _use_fused_mhc_post_pre
 
         lagged = config.hc_pre_from_prev_sublayer
-        fused = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
-        )
+        fused = _use_fused_mhc_post_pre()
     else:
         lagged = layer.boundary_pre_from_prev
         fused = layer.boundary_mhc_fusions and layer.use_fused_mhc_post_pre
@@ -506,6 +509,30 @@ class AttentionTransport(ComputeTransport):
         return UnreducedOutput(output.partial, group=_sum_group(group))
 
 
+def _use_moe_leader_lane(layer, cp: bool) -> bool:
+    # Collective selection must never depend on a DP-local request or token.
+    if cp or not get_is_capture_mode() or not envs.SGLANG_DSV41_MOE_LEADER_LANE.get():
+        return False
+    p = get_parallel()
+    cfg = layer.config
+    return (
+        cfg.model_type == "deepseek_v41"
+        and layer.boundary_pre_from_prev
+        and cfg.hidden_size == 5120
+        and cfg.moe_intermediate_size == 2304
+        and cfg.hc_mult == 4
+        and get_platform().is_sm90
+        and (p.tp_size, p.moe_ep_size, p.attn_dp_size) == (16, 16, 4)
+        and (p.attn_tp_size, p.attn_cp_size, p.pp_size) == (4, 1, 1)
+        and get_spec().speculative_algorithm is None
+        and not get_lora().enable_lora
+        and not get_exec().overlap.enable_two_batch_overlap
+        and get_exec().moe.elastic_ep_backend is None
+        and get_exec().kernel.dsv4_attn_backend == "flashmla"
+        and get_moe_a2a_backend().is_none()
+    )
+
+
 class MoeTransport(MoeRowTransport):
     def __init__(self, layer, hidden_states, forward_batch, call, rows):
         self.source_rows = hidden_states.shape[0]
@@ -522,6 +549,7 @@ class MoeTransport(MoeRowTransport):
             boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
             use_cp=cp,
+            leader_lane=_use_moe_leader_lane(layer, cp),
             moe_gather=not cp
             and TokenAxis.ATTN_DP in rows.source.sharded - rows.compute.sharded,
             attn_scatter=not cp

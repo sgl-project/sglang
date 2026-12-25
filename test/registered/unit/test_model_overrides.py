@@ -263,6 +263,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_moe_a2a_backend",
                     "disable_shared_experts_fusion",
                     "kv_cache_dtype",
+                    "indexer_kv_cache_dtype",
                     "reasoning_parser",
                     "tool_call_parser",
                     "default_chat_template_kwargs",
@@ -1013,6 +1014,73 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                         dsa_prefill_backend=prefill,
                         dsa_decode_backend=decode,
                         speculative_algorithm=spec,
+                    )
+                )
+                if accepted:
+                    self.assertEqual(_deterministic_attention_backend(view), {})
+                else:
+                    with self.assertRaisesRegex(ValueError, "dsa"):
+                        _deterministic_attention_backend(view)
+
+    def test_deterministic_dsa_cuda_requires_sgl_kernel_topk_and_flashmla(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        cases = [
+            # (prefill, decode, topk, spec, spec_topk, accepted)
+            ("flashmla_sparse", "flashmla_kv", "sgl-kernel", None, "sgl-kernel", True),
+            (
+                "flashmla_sparse",
+                "flashmla_sparse",
+                "sgl-kernel",
+                None,
+                "sgl-kernel",
+                True,
+            ),
+            ("flashmla_kv", "flashmla_kv", "sgl-kernel", None, "sgl-kernel", True),
+            ("flashmla_auto", "flashmla_kv", "sgl-kernel", None, "sgl-kernel", True),
+            ("flashmla_sparse", "flashmla_kv", "flashinfer", None, "sgl-kernel", False),
+            ("flashmla_sparse", "flashmla_kv", "torch", None, "sgl-kernel", False),
+            ("trtllm", "trtllm", "sgl-kernel", None, "sgl-kernel", False),
+            (
+                "flashmla_sparse",
+                "flashmla_kv",
+                "sgl-kernel",
+                "EAGLE",
+                "flashinfer",
+                False,
+            ),
+        ]
+        platform = SimpleNamespace(is_cuda=True)
+        for prefill, decode, topk, spec, spec_topk, accepted in cases:
+            with (
+                self.subTest(
+                    prefill=prefill,
+                    decode=decode,
+                    topk=topk,
+                    spec=spec,
+                    spec_topk=spec_topk,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+                    return_value=False,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.get_platform",
+                    return_value=platform,
+                ),
+            ):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        enable_deterministic_inference=True,
+                        attention_backend="dsa",
+                        prefill_attention_backend=None,
+                        decode_attention_backend=None,
+                        dsa_prefill_backend=prefill,
+                        dsa_decode_backend=decode,
+                        dsa_topk_backend=topk,
+                        speculative_algorithm=spec,
+                        speculative_dsa_topk_backend=spec_topk,
                     )
                 )
                 if accepted:
@@ -2016,7 +2084,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 qsa_indexer_dtype=None,
                 kv_cache_dtype="auto",
                 attn_cp_size=1,
-                enable_nvidia_megakernel=False,
+                enable_megakernel=False,
                 enable_hierarchical_cache=False,
                 enable_lmcache=False,
                 prefill_only_disable_kv_cache=False,
@@ -2096,7 +2164,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
         for feature in (
             dict(attn_cp_size=2),
-            dict(enable_nvidia_megakernel=True),
+            dict(enable_megakernel=True),
             dict(disaggregation_mode="prefill"),
             dict(enable_hierarchical_cache=True),
             dict(enable_lmcache=True),
@@ -2456,6 +2524,28 @@ class TestQwen3VLHopperServingOverrides(CustomTestCase):
         )
         self.assertEqual(envs.SGLANG_VLM_CACHE_SIZE_MB.get(), 0)
         self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+    @patch.object(
+        qwen3_vl_module,
+        "large_hopper_qwen3_vl_model_type",
+        return_value="qwen3_vl",
+    )
+    def test_only_the_gpu_embedding_cache_gives_up_cuda_ipc(self, _mock_model_type):
+        """The preprocess cache holds host copies, so turning it on keeps the
+        GPU feature transport; the GPU embedding cache still turns it off."""
+        updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(
+            self._args(mm_preprocess_cache_size_mb=4096), None
+        )
+        self.assertEqual(updates["mm_feature_transport"], "cuda_ipc")
+        self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+        envs.SGLANG_MM_FEATURE_CACHE_MB.clear()
+        envs.SGLANG_VLM_CACHE_SIZE_MB.set(1024)
+        updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(
+            self._args(mm_preprocess_cache_size_mb=4096), None
+        )
+        self.assertNotIn("mm_feature_transport", updates)
+        self.assertFalse(envs.SGLANG_MM_FEATURE_CACHE_MB.is_set())
 
 
 def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None):

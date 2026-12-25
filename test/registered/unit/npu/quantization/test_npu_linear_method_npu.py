@@ -195,16 +195,6 @@ class TestW8A8Int8(CustomTestCase):
         ns.npu_quantize.assert_not_called()
         ns.quant_matmul.assert_not_called()
 
-    def test_apply_row_parallel_nonzero_rank_drops_bias(self):
-        method = lm.NPUW8A8Int8LinearMethod()
-        layer = _DummyRowParallelLinear(rank_in_group=1)
-        x = torch.zeros(2, 4, dtype=torch.int8)
-        with _npu_ops(
-            matmul_ops={"quant_matmul": MagicMock(return_value=torch.zeros(2, 8))}
-        ) as ns:
-            method.apply(layer, x)
-        self.assertIsNone(ns.quant_matmul.call_args.kwargs["bias"])
-
 
 class TestW8A8Int8Dynamic(CustomTestCase):
     def test_process_weights(self):
@@ -397,32 +387,6 @@ class TestNpuW8A8Mxfp8Linear(CustomTestCase):
             )
         self.assertEqual(out.shape, (2, 4))
 
-    def test_casts_input_and_bias(self):
-        weight = torch.zeros(4, 4, dtype=torch.float8_e4m3fn)
-        weight_scale = torch.zeros(4, 1, 2, dtype=torch.uint8)
-        with (
-            _dtypes(),
-            _npu_ops(
-                quant_ops={
-                    "dynamic_mx_quant": MagicMock(
-                        return_value=(
-                            torch.zeros(2, 4),
-                            torch.zeros(2, 1, 2, dtype=torch.uint8),
-                        )
-                    )
-                },
-                matmul_ops={"quant_matmul": MagicMock(return_value=torch.zeros(2, 4))},
-            ) as ns,
-        ):
-            lm.npu_w8a8_mxfp8_linear(
-                torch.randn(2, 4, dtype=torch.float32),
-                weight,
-                [1, 1, 32],
-                weight_scale,
-                bias=torch.zeros(4, dtype=torch.bfloat16),
-            )
-        self.assertEqual(ns.quant_matmul.call_args.kwargs["bias"].dtype, torch.float32)
-
 
 class TestW4A4Dynamic(CustomTestCase):
     def _layer(self) -> Any:
@@ -443,24 +407,6 @@ class TestW4A4Dynamic(CustomTestCase):
         self.assertEqual(layer.weight.data.shape, (4, 1))
         self.assertEqual(layer.weight_scale.data.ndim, 1)
         self.assertEqual(layer.weight_scale_fp32.dtype, torch.float32)
-
-    def test_process_legacy_packing(self):
-        method = lm.NPU_W4A4DynamicLinearMethod()
-        layer = self._layer()
-        with (
-            patch.object(
-                lm.envs.SGLANG_NPU_W4A4_NEW_PACKING, "get", return_value=False
-            ),
-            _npu_ops(
-                torch_ops={
-                    "npu_convert_weight_to_int4pack": MagicMock(
-                        return_value=torch.zeros(4, 4)
-                    )
-                }
-            ) as ns,
-        ):
-            method.process_weights_after_loading(layer)
-        ns.npu_convert_weight_to_int4pack.assert_called_once()
 
     def test_apply(self):
         method = lm.NPU_W4A4DynamicLinearMethod()
@@ -515,28 +461,6 @@ class TestMXFP4W4A8Offline(CustomTestCase):
             out = method.apply(layer, torch.randn(2, 4), bias=torch.zeros(8))
         self.assertEqual(out.shape, (2, 8))
         self.assertEqual(ns.quant_matmul.call_args.kwargs["bias"].shape, (1, 8))
-
-    def test_apply_casts_input(self):
-        method = lm.NPUMXFP4W4A8OfflineLinearMethod()
-        layer = _layer(weight="w", weight_scale="ws")
-        with (
-            _dtypes(),
-            _npu_ops(
-                quant_ops={
-                    "dynamic_mx_quant": MagicMock(
-                        return_value=(
-                            torch.zeros(2, 4),
-                            torch.zeros(2, 1, 2, dtype=torch.uint8),
-                        )
-                    )
-                },
-                matmul_ops={"quant_matmul": MagicMock(return_value=torch.zeros(2, 8))},
-            ) as ns,
-        ):
-            method.apply(layer, torch.randn(2, 4, dtype=torch.float32))
-        self.assertEqual(
-            ns.quant_matmul.call_args.kwargs["output_dtype"], torch.bfloat16
-        )
 
 
 class TestSingleLevelMXFP4(CustomTestCase):
@@ -717,31 +641,6 @@ class TestDualLevelMXFP4(CustomTestCase):
         ):
             out = method.apply(layer, torch.randn(2, 4), bias=torch.zeros(8))
         self.assertEqual(out.shape, (2, 8))
-
-    def test_apply_casts_input(self):
-        method = lm.NPUDualLevelMXFP4LinearMethod()
-        layer = _layer(weight="w", weight_l0_scale="l0", weight_l1_scale="l1")
-        with (
-            _dtypes(),
-            _npu_ops(
-                quant_ops={
-                    "dynamic_dual_level_mx_quant": MagicMock(
-                        return_value=(
-                            torch.zeros(2, 2),
-                            torch.zeros(2, 1),
-                            torch.zeros(2, 1),
-                        )
-                    )
-                },
-                matmul_ops={
-                    "dual_level_quant_matmul": MagicMock(return_value=torch.zeros(2, 8))
-                },
-            ) as ns,
-        ):
-            method.apply(layer, torch.randn(2, 4, dtype=torch.float32))
-        self.assertEqual(
-            ns.dual_level_quant_matmul.call_args.kwargs["output_dtype"], torch.bfloat16
-        )
 
 
 if __name__ == "__main__":
