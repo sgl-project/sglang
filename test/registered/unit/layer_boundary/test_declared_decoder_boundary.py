@@ -33,6 +33,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary import layout as comm_layout
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual import mhc as mhc_module
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NORM_READOUT,
@@ -263,6 +264,66 @@ class TestMhcOnTheDeclarations(CustomTestCase):
             layer_case(1, 3, sparse=True, previous_sparse=True),
             parallel,
         )
+
+    def run_two_layers(self, *, defers, folds=False):
+        """Two MHC layers on stand-in kernels and sublayers: the streams a capture on
+        each attention read gets, and the output."""
+
+        def hc_pre(streams, out_norm_weight, out_norm_eps, *, stage):
+            # Coefficients of this read only: a write-back with another read's shows.
+            h_res = streams.sum(-1, keepdim=True) + stage
+            return streams * stage, h_res, h_res + 0.5, True
+
+        def hc_post(hidden, streams, h_res, h_post):
+            return streams * h_res + hidden * h_post
+
+        parallel = parallel_of(attn_dp=1, attn_tp=1)
+        layers = []
+        with planning(parallel), layer_stack():
+            for last in (False, True):
+                mhc = mhc_module.MHCState(
+                    hc_mult=1,
+                    hc_attn_pre=partial(hc_pre, stage=1.0),
+                    hc_ffn_pre=partial(hc_pre, stage=2.0),
+                    hc_post=hc_post,
+                    defers_ffn_update=defers and not last,
+                    is_last_layer=last,
+                ).residual_ops()
+                attn = declare_attn(read=mhc.attn_readout, update=mhc.attn_update)
+                ffn = declare_ffn(read=mhc.ffn_readout, update=mhc.ffn_update)
+                layers.append(append_stages((attn, None), (ffn, None)))
+
+        forward, stream = ForwardFlags(), ResidualStream()
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE, residual_stream=stream)
+        hidden = torch.arange(2.0 * HIDDEN).view(2, HIDDEN) / 8
+        captured = []
+
+        def capture(streams, owned=False):
+            captured.append(streams.clone())
+
+        with planning(parallel), patch_communicator("get_forward", lambda: forward):
+            for attn, ffn in layers:
+                hidden = attn.prepare(hidden, batch, capture=capture)
+                hidden = attn.finish(hidden + 1, batch)
+                hidden = ffn.prepare(hidden, batch)
+                hidden = ffn.finish(hidden / 2, batch)
+                if defers and ffn is layers[0][1]:
+                    with self.assertRaisesRegex(NotImplementedError, "plain residual"):
+                        stream.snapshot(hidden)
+                    if folds:
+                        hidden = residual_batch.fold(hidden, batch)
+        return torch.stack([*captured, hidden])
+
+    def test_deferring_the_ffn_write_back_changes_no_result(self):
+        """Between a deferring exit and the next attention read the streams lack the
+        FFN's output: that read must write it, with the coefficients of the layer that
+        deferred it, before it or a capture reads them; any other reader is refused,
+        unless fold writes the update first."""
+        want = self.run_two_layers(defers=False)
+        for folds in (False, True):
+            with self.subTest(folds=folds):
+                got = self.run_two_layers(defers=True, folds=folds)
+                self.assertTrue(torch.equal(got, want))
 
 
 class TestTheAttentionOutputDecidesItsSum(CustomTestCase):

@@ -304,15 +304,17 @@ def add_to_output(hidden_states, forward_batch, extra):
 
 
 def fold(hidden_states, forward_batch):
-    """Finish a plain layer output and fold its residual into a complete value.
-    The following stage receives it with no outstanding residual addition."""
+    """Finish a layer output and write its residual update into a complete value.
+    The following stage receives it with no outstanding update."""
     stream = stream_of(forward_batch)
-    if stream.pending is not None and not stream.pending.update.is_plain_add:
-        raise NotImplementedError("fold requires a plain residual update")
+    pending = stream.pending
     hidden_states, residual = stream.export(hidden_states)
     hidden_states = complete_owed(hidden_states)
     if residual is not None:
-        hidden_states = hidden_states + residual
+        if pending.update.is_plain_add:
+            hidden_states = hidden_states + residual
+        else:
+            hidden_states = pending.update.update(hidden_states, residual)
     return stream.write(hidden_states)
 
 
