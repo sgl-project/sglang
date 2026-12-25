@@ -82,11 +82,12 @@ from sglang.srt.utils import (
     BAR_FORMAT,
     find_local_repo_dir,
     is_cpu,
+    is_cuda_alike,
     is_hip,
+    is_xpu,
     log_info_on_rank0,
     print_warning_once,
 )
-from sglang.srt.utils.device import is_cuda_alike
 
 try:
     from fastsafetensors import SafeTensorsFileLoader, SingleGroup
@@ -1995,6 +1996,8 @@ def runai_safetensors_weights_iterator(
     """Iterate over the weights in the model safetensor files."""
     from runai_model_streamer import SafetensorsStreamer
 
+    from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
+
     # RunAI's distributed mode spans the whole world; a stage-local draft load
     # must stream independently to avoid waiting for the other PP stages.
     if load_group is None or (
@@ -2006,7 +2009,16 @@ def runai_safetensors_weights_iterator(
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
-    device = device if is_distributed and is_cuda_alike() else "cpu"
+    # Without distributed streaming every rank reads each whole tensor and keeps
+    # one slice of it. Streaming to the GPU would put the whole tensor on every
+    # rank's GPU, so those ranks stream to host memory and copy only the slice.
+    one_rank = model_parallel_is_initialized() and get_parallel().tp_size == 1
+    device = (
+        device
+        if (is_distributed and (is_cuda_alike() or is_xpu()))
+        or (one_rank and is_cuda_alike())
+        else "cpu"
+    )
 
     with SafetensorsStreamer() as streamer:
         streamer.stream_files(

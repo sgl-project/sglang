@@ -37,11 +37,11 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
     load_safetensors_file,
     safetensors_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    filter_duplicate_precision_variant_safetensors,
+)
 from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
     compute_tensor_sha256,
-)
-from sglang.multimodal_gen.runtime.weights.source import (
-    filter_duplicate_precision_variant_safetensors,
 )
 from sglang.test.test_utils import CustomTestCase
 

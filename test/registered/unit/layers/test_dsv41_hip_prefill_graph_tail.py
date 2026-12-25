@@ -461,5 +461,44 @@ class TestHipDecoderTailGraphs(CustomTestCase):
                 self.assertEqual(tail is not None, created)
 
 
+class TestHipLowRatioSources(CustomTestCase):
+    def test_borrowed_sources_run_on_the_hip_backend(self):
+        """The HIP backend borrows forward_low_ratio_sources from the CUDA backend
+        without inheriting its attributes, so each one it reads must exist on HIP."""
+        backend = _backend()
+        req, pos = torch.tensor([7, 9]), torch.tensor([3, 5])
+        backend.forward_metadata = SimpleNamespace(
+            low_ratio_req_indices=req, low_ratio_pos_i64=pos
+        )
+        backend._low_ratio_compress = MagicMock()
+        backend._low_ratio_index_topk = MagicMock()
+        x = torch.zeros(2, 4)
+        for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
+            with (
+                self.subTest(mode=mode),
+                patch.object(
+                    deepseek_v4_backend, "dsa_use_prefill_cp", return_value=False
+                ),
+            ):
+                backend._low_ratio_compress.reset_mock()
+                backend._low_ratio_index_topk.reset_mock()
+                backend.forward_low_ratio_sources(
+                    layer=SimpleNamespace(
+                        layer_id=21, compressor=object(), indexer=object()
+                    ),
+                    x=x,
+                    q_lora=x,
+                    positions=pos,
+                    forward_batch=SimpleNamespace(
+                        forward_mode=mode, encoder_swa_replay=False
+                    ),
+                )
+                backend._low_ratio_compress.assert_called_once()
+                backend._low_ratio_index_topk.assert_called_once()
+                args = backend._low_ratio_index_topk.call_args.args
+                self.assertTrue(torch.equal(args[3], req))
+                self.assertTrue(torch.equal(args[4], pos))
+
+
 if __name__ == "__main__":
     unittest.main()

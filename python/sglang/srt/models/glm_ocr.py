@@ -53,7 +53,11 @@ from sglang.srt.models.glm4v import (
     Glm4vVisionPatchEmbed,
     glm4v_vision_reduces_over_attn_tp,
 )
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -288,12 +292,15 @@ class GlmOcrForConditionalGeneration(Glm4vForConditionalGeneration):
         self.pp_group = get_parallel().pp_group
         self.config = config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
-        self.visual = GlmOcrVisionModel(
-            vision_config=config.vision_config,
-            quant_config=quant_config,
-            prefix=add_prefix("visual", prefix),
-            use_data_parallel=self.use_data_parallel,
-        )
+        if should_skip_vision_tower(config):
+            self.visual = None
+        else:
+            self.visual = GlmOcrVisionModel(
+                vision_config=config.vision_config,
+                quant_config=quant_config,
+                prefix=add_prefix("visual", prefix),
+                use_data_parallel=self.use_data_parallel,
+            )
 
         vision_utils.update_vit_attn_dummy_heads_config(self.config)
 
@@ -372,6 +379,8 @@ class GlmOcrForConditionalGeneration(Glm4vForConditionalGeneration):
 
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
+                continue
+            if "visual" in name and self.visual is None:
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
