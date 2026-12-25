@@ -1480,11 +1480,15 @@ def test_stack_into_rows_keeps_reloads_visible():
 
 
 @pytest.mark.parametrize("pre_affine", [False, True])
-def test_rocm_prepare_loop_stacks_qkv_norms(pre_affine):
+def test_rocm_prepare_loop_stacks_qkv_norms(monkeypatch, pre_affine):
     """On ROCm, prepare_loop makes each global layer's q / k / v norm weights (and
     pre-weights) rows of one tensor, which the attention residual reads as a view;
     local layers are left alone."""
+    from sglang.srt.models import inkling2
     from sglang.srt.models.inkling2 import Inkling2CausalLLM
+
+    # off gfx950: these layers have no attention for the gfx950 UA projection refresh
+    monkeypatch.setattr(inkling2, "is_gfx95_supported", lambda: False)
 
     def norm(i):
         return SimpleNamespace(

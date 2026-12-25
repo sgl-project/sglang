@@ -946,6 +946,8 @@ def test_prepare_loop_refills_ua_proj_t_in_place(monkeypatch, eligible):
     attn._direct_weight_update_error = None
     layer = torch.nn.Module()
     layer.attn = attn
+    # its q / k / v norms count as stacked, so prepare_loop's ROCm norm stacking skips it
+    layer.is_local, layer._qkv_norm_weight = False, torch.empty(0)
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([layer])
     model.config = SimpleNamespace(loop_config=None)
@@ -1011,6 +1013,8 @@ def test_ua_eligibility_follows_the_resolved_kv_dtype(
     attn._direct_weight_update_error = None
     layer = torch.nn.Module()
     layer.attn = attn
+    # its q / k / v norms count as stacked, so prepare_loop's ROCm norm stacking skips it
+    layer.is_local, layer._qkv_norm_weight = False, torch.empty(0)
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([layer])
     model.config = SimpleNamespace(loop_config=None)
