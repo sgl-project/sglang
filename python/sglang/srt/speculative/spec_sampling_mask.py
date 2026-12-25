@@ -15,17 +15,11 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils import is_cuda, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-
-
-def supports_ascend_eagle_sampling_mask(spec_algorithm: SpeculativeAlgorithm) -> bool:
-    return SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE and spec_algorithm in (
-        SpeculativeAlgorithm.EAGLE,
-        SpeculativeAlgorithm.EAGLE3,
-    )
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def validate_spec_sampling_mask_request(
@@ -33,9 +27,36 @@ def validate_spec_sampling_mask_request(
 ) -> Optional[str]:
     """Reject configurations whose committed tokens are not exact samples from
     the captured target distribution."""
-    ascend_eagle = supports_ascend_eagle_sampling_mask(spec_algorithm)
-    if not (spec_algorithm.is_dflash_family() or ascend_eagle):
+    is_eagle = spec_algorithm.is_eagle()
+    tree_verify = is_eagle or spec_algorithm.is_ngram()
+    if not (spec_algorithm.is_dflash_family() or tree_verify):
         return "return_sampling_mask is not supported with speculative decoding."
+
+    if tree_verify and is_npu():
+        if not is_eagle or spec_algorithm.is_frozen_kv_mtp():
+            return "Ascend tree sampling masks require EAGLE or EAGLE3."
+        if not SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE:
+            return "Ascend EAGLE sampling masks require an exact target-only verifier."
+        if get_spec().speculative_use_rejection_sampling:
+            return "Ascend EAGLE sampling masks require target-only verification."
+        if envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get():
+            return "Ascend EAGLE sampling masks require full-vocabulary verification."
+    elif tree_verify and (
+        not is_cuda() or envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+    ):
+        return f"return_sampling_mask with {spec_algorithm.name} requires the CUDA tree verifier."
+
+    if is_eagle:
+        cfg = get_spec()
+        # The multi-layer worker does not compact a branching tree into
+        # output order. A skipped sibling would misalign the returned mask.
+        if cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
+            return "Multi-layer EAGLE sampling masks require chain drafting."
+        if (
+            cfg.speculative_use_rejection_sampling
+            and cfg.speculative_use_block_verification
+        ):
+            return "EAGLE sampling masks require classic chain rejection verification."
 
     if req.sampling_params.min_p > 0:
         return "return_sampling_mask with speculative decoding does not support min_p."
@@ -46,27 +67,21 @@ def validate_spec_sampling_mask_request(
             "acceptance."
         )
 
-    if ascend_eagle or spec_algorithm.is_dflash():
-        cfg = get_spec()
-        if ascend_eagle:
-            if cfg.speculative_use_rejection_sampling:
-                return "Ascend EAGLE sampling masks require target-only verification."
-            if cfg.enable_multi_layer_eagle and cfg.speculative_eagle_topk > 1:
-                return "Ascend multi-layer EAGLE sampling masks require chain drafting."
-            if envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get():
-                return (
-                    "Ascend EAGLE sampling masks require full-vocabulary verification."
-                )
+    if spec_algorithm.is_dflash() or tree_verify:
         if (
-            cfg.speculative_accept_threshold_single != 1.0
-            or cfg.speculative_accept_threshold_acc != 1.0
+            get_spec().speculative_accept_threshold_single != 1.0
+            or get_spec().speculative_accept_threshold_acc != 1.0
         ):
-            verifier = "Ascend EAGLE" if ascend_eagle else "DFlash"
-            return f"return_sampling_mask with {verifier} requires acceptance thresholds of 1.0."
-
-    if spec_algorithm.is_dflash():
+            return (
+                f"return_sampling_mask with {spec_algorithm.name} requires acceptance thresholds "
+                "of 1.0."
+            )
         # Without the kernel DFlash verifies non-greedy rows by greedy argmax.
-        if req.sampling_params.top_k > 1 and not is_dflash_sampling_verify_available():
+        if (
+            spec_algorithm.is_dflash()
+            and req.sampling_params.top_k > 1
+            and not is_dflash_sampling_verify_available()
+        ):
             return (
                 "return_sampling_mask with non-greedy DFlash decoding requires "
                 "sampling verification support."
@@ -121,6 +136,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         accept_tokens: torch.Tensor,
         accept_lens: torch.Tensor,
         accept_index: torch.Tensor | None = None,
+        target_ids: torch.Tensor | None = None,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
         output_tokens = accept_tokens.index_select(0, batch_indices).clone()
@@ -149,16 +165,28 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             if accept_index is None:
                 target_probs = self.target_probs.index_select(0, batch_indices)
             else:
+                # Tree slots can skip siblings. Each accepted index identifies
+                # both the committed token and the target row that emitted it.
                 rows = accept_index.index_select(0, batch_indices)
                 target_probs = self.target_probs.flatten(0, 1)[rows]
             support_probs, support_tokens = torch.topk(
                 target_probs, k=max_top_k, dim=-1
             )
+            if target_ids is None:
+                selected_probs = target_probs.gather(
+                    -1, output_tokens.unsqueeze(-1)
+                ).squeeze(-1)
+            else:
+                # Compact rows contain candidate offsets. Map them to the
+                # original vocabulary only after selecting the committed rows.
+                ids = target_ids.flatten(0, 1)[rows]
+                support_tokens = ids.gather(-1, support_tokens)
+                selected_probs = target_probs.masked_fill(
+                    ids != output_tokens.unsqueeze(-1), 0
+                ).sum(dim=-1)
             support_tokens = support_tokens.to(torch.int32)
             support_lens = (support_probs > 0).sum(dim=-1, dtype=torch.int32)
-            selected_logprobs = torch.log(
-                target_probs.gather(-1, output_tokens.unsqueeze(-1)).squeeze(-1)
-            )
+            selected_logprobs = selected_probs.log()
             if self.support_capture_indices is not None:
                 support_logprobs = torch.log(
                     support_probs.index_select(0, self.support_capture_indices)
@@ -204,20 +232,33 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         )
 
 
-def build_ascend_tree_sampling_mask(
-    sampling_info, target_probs, predict, accept_index, accept_lens, max_tokens
-) -> SamplingMaskOutput:
-    # Padding slots use -1 and are dropped using accept_lens.
+def build_tree_sampling_mask(
+    sampling_info,
+    target_probs,
+    predict,
+    accept_index,
+    accept_lens,
+    max_tokens,
+    *,
+    target_ids=None,
+):
+    # Unused tree slots are -1. Materialization discards them using accept_lens.
     rows = accept_index.clamp_min(0)
-    # One extra column detects support truncated at the configured capacity.
+    # Until shared speculative packing detects truncated support (#51653),
+    # ask for a sentinel column so ties cannot silently exceed the server cap.
     capture = SpeculativeSamplingMaskCapture(
         target_probs=target_probs,
         batch_indices=sampling_info.sampling_mask_batch_indices,
         max_top_k=max_tokens + 1,
+        # Renormalization can leave a greedy row's only token just below probability 1.
+        greedy_mask=None if target_probs is None else sampling_info.top_ks <= 1,
         support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
     )
     output = capture.build_output(
-        accept_tokens=predict[rows].long(), accept_lens=accept_lens, accept_index=rows
+        accept_tokens=predict[rows].long(),
+        accept_lens=accept_lens,
+        accept_index=rows,
+        target_ids=target_ids,
     )
     if output.token_ids.shape[-1] > max_tokens:
         output.statuses.masked_fill_(
