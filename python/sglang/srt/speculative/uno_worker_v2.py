@@ -315,11 +315,13 @@ class UnoWorkerV2(BaseSpecWorker):
         forward_batch: ForwardBatch,
         *,
         need_top1: bool = True,
+        pp_proxy_tensors=None,
     ) -> tuple:
         result = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=forward_batch,
             is_verify=True,
+            pp_proxy_tensors=pp_proxy_tensors,
         )
 
         if result.logits_output is None:
@@ -408,8 +410,12 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish,
+        pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
-        result = self.target_worker.forward_batch_generation(batch)
+        result = self.target_worker.forward_batch_generation(
+            batch,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
         if not isinstance(result.next_token_ids, torch.Tensor):
             raise RuntimeError("UNO target prefill returned no sampled seed tensor.")
 
@@ -435,6 +441,7 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish,
+        pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         """Run UNO's F-wide proposal pass, then native EAGLE Q-node verify."""
 
@@ -567,6 +574,7 @@ class UnoWorkerV2(BaseSpecWorker):
         eagle_result = run_eagle_verify(
             verify_batch,
             speculative_runtime_hooks=self._speculative_runtime_hooks,
+            pp_proxy_tensors=pp_proxy_tensors,
             target_worker=self.target_worker,
             req_to_token_pool=self.model_runner.req_to_token_pool,
             token_to_kv_pool_allocator=(self.model_runner.token_to_kv_pool_allocator),
@@ -616,9 +624,10 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish,
+        pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if self.tree_mode:
-            return self._forward_decode_tree(batch, on_publish)
+            return self._forward_decode_tree(batch, on_publish, pp_proxy_tensors)
 
         draft_state = batch.spec_info
 
@@ -718,6 +727,7 @@ class UnoWorkerV2(BaseSpecWorker):
         verify_result, target_top1 = self._run_target_block(
             verify_forward_batch,
             need_top1=all_greedy,
+            pp_proxy_tensors=pp_proxy_tensors,
         )
 
         if all_greedy:
@@ -768,14 +778,15 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
+        pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         self._validate_batch(batch)
 
         if batch.forward_mode == ForwardMode.EXTEND:
-            return self._forward_prefill(batch, on_publish)
+            return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
         if batch.forward_mode == ForwardMode.DECODE:
-            return self._forward_decode(batch, on_publish)
+            return self._forward_decode(batch, on_publish, pp_proxy_tensors)
 
         raise RuntimeError(
             f"UNO expected an EXTEND or DECODE batch, got {batch.forward_mode}."
