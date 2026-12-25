@@ -105,6 +105,10 @@ class DllmAdmission:
         elif context:
             length = min(length, step.width)
         extend = min(length, limit)
+        if context and not self.adder.mm_patches_fit(
+            req, req.prefix_len, req.prefix_len + extend
+        ):
+            return AddReqResult.NO_TOKEN
         # Reserve only positions beyond this block. An unfinished context
         # will return for its next slice before any output can be generated.
         decode_tokens = (

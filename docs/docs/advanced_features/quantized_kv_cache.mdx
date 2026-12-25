@@ -74,27 +74,27 @@ To enable quantized KV cache, use the `--kv-cache-dtype` argument when launching
 
 ```bash Command
 # Enable FP8 E5M2 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-R1-0528 \
     --kv-cache-dtype fp8_e5m2 \
 
 # Enable FP8 E4M3 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-R1-0528 \
     --kv-cache-dtype fp8_e4m3 \
 
 # Enable NVFP4 FP4 E2M1 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path nvidia/DeepSeek-R1-0528-NVFP4 \
     --kv-cache-dtype nvfp4 \
 
 # Enable block-size-16 FP4 E2M1 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-R1-0528 \
     --kv-cache-dtype fp4_mx_block16 \
 
 # Enable INT8 KV cache for a DSA model on an Ascend A2 NPU
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path zai-org/GLM-5.2 \
     --kv-cache-dtype int8 \
 ```
@@ -106,7 +106,7 @@ On SM100, prefill can either consume packed NVFP4 directly or dequantize it into
 For native NVFP4 prefill and decode:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3.5-35B-A3B-FP8 \
     --tp-size 1 \
     --kv-cache-dtype nvfp4 \
@@ -117,7 +117,7 @@ python3 -m sglang.launch_server \
 For FP8 prefill backed by a temporary dequantization workspace, with native NVFP4 decode:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3.5-35B-A3B-FP8 \
     --tp-size 1 \
     --kv-cache-dtype nvfp4 \
