@@ -242,7 +242,7 @@ def _eager_max_seqlen_k(forward_batch, draft_token_num: int, static_width: int) 
     return static_width
 
 
-def _to_2d_context_lens(seqlens_32: torch.Tensor, batch_size: int) -> torch.Tensor:
+def _to_2d_context_lens(seqlens_32: torch.Tensor) -> torch.Tensor:
     # Always normalize to (N_total, 1) layout, to avoid deadlock at deep_gemm.fp8_paged_mqa_logits
     if seqlens_32.dim() == 2:
         if seqlens_32.size(1) == 1:
@@ -1532,17 +1532,15 @@ class DeepseekSparseAttnBackend(
             and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         )
         if forward_mode.is_target_verify() and self.dsa_shards_index_k:
-            lens = _to_2d_context_lens(seqlens_expanded, batch_size)
+            lens = _to_2d_context_lens(seqlens_expanded)
             if dg_native_verify and lens.numel() == batch_size * next_n:
                 lens = lens.view(batch_size, next_n)
             return self._dcp_local_ctx_lens(lens)
         if dg_native_verify:
             return cache_seqlens_int32.view(-1, 1).expand(-1, next_n).contiguous()
         if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2():
-            return _to_2d_context_lens(seqlens_expanded, batch_size)
-        return self._dcp_local_ctx_lens(
-            _to_2d_context_lens(cache_seqlens_int32, batch_size)
-        )
+            return _to_2d_context_lens(seqlens_expanded)
+        return self._dcp_local_ctx_lens(_to_2d_context_lens(cache_seqlens_int32))
 
     def _dcp_local_ctx_lens(self, ctx_lens: torch.Tensor) -> torch.Tensor:
         if not self.dsa_shards_index_k:
@@ -2951,7 +2949,7 @@ class DeepseekSparseAttnBackend(
         if is_cuda():
             if forward_mode.is_decode_or_idle():
                 seqlens_32_2d = self._dcp_local_ctx_lens(
-                    _to_2d_context_lens(metadata.cache_seqlens_int32, bs)
+                    _to_2d_context_lens(metadata.cache_seqlens_int32)
                 )
             else:
                 seqlens_32_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
@@ -3431,7 +3429,6 @@ class DeepseekSparseAttnBackend(
                 q_nope=q_nope,
                 q_rope=q_rope,
                 kv_cache=kv_cache,
-                v_head_dim=layer.v_head_dim,
                 sm_scale=layer.scaling,
                 metadata=metadata,
             )
@@ -3663,7 +3660,6 @@ class DeepseekSparseAttnBackend(
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
-                v_head_dim=layer.v_head_dim,
             )
 
         else:
@@ -4769,7 +4765,6 @@ class DeepseekSparseAttnBackend(
         kv_cache: torch.Tensor,
         page_table_1: torch.Tensor,
         sm_scale: float,
-        v_head_dim: int,
     ) -> torch.Tensor:
         """Sparse decode for XPU using flash_mla_decode with gathered KV.
 
@@ -4833,7 +4828,6 @@ class DeepseekSparseAttnBackend(
         q_nope: torch.Tensor,
         q_rope: torch.Tensor,
         kv_cache: torch.Tensor,
-        v_head_dim: int,
         sm_scale: float,
         metadata: DSAMetadata,
     ) -> torch.Tensor:
@@ -6091,7 +6085,6 @@ class DeepseekSparseAttnMultiStepBackend:
                     bs=bs,
                     req_pool_indices=forward_batch.req_pool_indices,
                     seq_lens=forward_batch.seq_lens,
-                    seq_lens_cpu=forward_batch.seq_lens_cpu,
                     forward_mode=ForwardMode.DECODE,
                 )
                 backend.init_forward_metadata_replay_cuda_graph_from_precomputed(
@@ -6106,7 +6099,6 @@ class DeepseekSparseAttnMultiStepBackend:
             bs=bs,
             req_pool_indices=forward_batch.req_pool_indices,
             seq_lens=forward_batch.seq_lens,
-            seq_lens_cpu=forward_batch.seq_lens_cpu,
             forward_mode=ForwardMode.DECODE,
         )
 

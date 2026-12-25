@@ -24,7 +24,6 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.utils import (
     get_pp_indices,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.moe import topk as topk_mod
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -418,7 +417,6 @@ def _build_single_group_moe(arch_fields: dict, *, topk=None, is_sm100: bool = Tr
     with (
         get_context().override_server_args(),
         override_platform(is_sm100=is_sm100),
-        envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.override(True),
         patch.object(
             deepseek_v2_mod,
             "get_parallel",
