@@ -347,34 +347,34 @@ def _modelopt_quant_name(
 
 
 _MODEL_OPT_FP8_QKV_PARAM_NAMES_MAPPING = {
-    # ModelOpt FP8 uses one QKV GEMM per stream. Merge the three Diffusers
+    # ModelOpt FP8/NVFP4 use one QKV GEMM per stream. Merge the three Diffusers
     # projections and their static scales into MergedColumnParallelLinear.
-    r"^(transformer_blocks\.\d+\.attn)\.to_q\.(weight|bias|weight_scale|input_scale)$": (
+    r"^(transformer_blocks\.\d+\.attn)\.to_q\.(weight|bias|weight_scale|weight_scale_2|input_scale)$": (
         r"\1.to_qkv.\2",
         0,
         3,
     ),
-    r"^(transformer_blocks\.\d+\.attn)\.to_k\.(weight|bias|weight_scale|input_scale)$": (
+    r"^(transformer_blocks\.\d+\.attn)\.to_k\.(weight|bias|weight_scale|weight_scale_2|input_scale)$": (
         r"\1.to_qkv.\2",
         1,
         3,
     ),
-    r"^(transformer_blocks\.\d+\.attn)\.to_v\.(weight|bias|weight_scale|input_scale)$": (
+    r"^(transformer_blocks\.\d+\.attn)\.to_v\.(weight|bias|weight_scale|weight_scale_2|input_scale)$": (
         r"\1.to_qkv.\2",
         2,
         3,
     ),
-    r"^(transformer_blocks\.\d+\.attn)\.add_q_proj\.(weight|bias|weight_scale|input_scale)$": (
+    r"^(transformer_blocks\.\d+\.attn)\.add_q_proj\.(weight|bias|weight_scale|weight_scale_2|input_scale)$": (
         r"\1.to_added_qkv.\2",
         0,
         3,
     ),
-    r"^(transformer_blocks\.\d+\.attn)\.add_k_proj\.(weight|bias|weight_scale|input_scale)$": (
+    r"^(transformer_blocks\.\d+\.attn)\.add_k_proj\.(weight|bias|weight_scale|weight_scale_2|input_scale)$": (
         r"\1.to_added_qkv.\2",
         1,
         3,
     ),
-    r"^(transformer_blocks\.\d+\.attn)\.add_v_proj\.(weight|bias|weight_scale|input_scale)$": (
+    r"^(transformer_blocks\.\d+\.attn)\.add_v_proj\.(weight|bias|weight_scale|weight_scale_2|input_scale)$": (
         r"\1.to_added_qkv.\2",
         2,
         3,
@@ -796,8 +796,8 @@ class QwenImageCrossAttention(nn.Module):
             and capability.major == 9
             and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
         )
-        self.use_fused_qkv = (
-            isinstance(quant_config, NunchakuConfig) or quant_name == "modelopt_fp8"
+        self.use_fused_qkv = isinstance(quant_config, NunchakuConfig) or (
+            quant_name in {"modelopt_fp8", "modelopt_fp4"}
         )
 
         self.inner_dim = out_dim if out_dim is not None else head_dim * num_heads
@@ -856,7 +856,7 @@ class QwenImageCrossAttention(nn.Module):
             self.use_fused_added_qkv = (
                 self._unquantized_added_qkv_is_packed
                 or isinstance(quant_config, NunchakuConfig)
-                or quant_name == "modelopt_fp8"
+                or quant_name in {"modelopt_fp8", "modelopt_fp4"}
             )
             if self.use_fused_added_qkv:
                 self.to_added_qkv = MergedColumnParallelLinear(
@@ -1143,15 +1143,25 @@ class QwenImageCrossAttention(nn.Module):
             )
 
         if joint_qkv is None:
-            # Fused ModelOpt FP8 projections expose zero-copy Q/K/V views into
-            # one packed GEMM output. Unsupported epilogue cases keep the old
-            # contiguous contract before entering the generic QKNorm/RoPE path.
-            img_query, img_key, img_value = [
-                tensor.contiguous() for tensor in (img_query, img_key, img_value)
-            ]
-            txt_query, txt_key, txt_value = [
-                tensor.contiguous() for tensor in (txt_query, txt_key, txt_value)
-            ]
+            # Masked non-SP segmented attention consumes strided Q/K/V views
+            # directly in fused QKNorm+RoPE and fused_pack_segmented_qkv,
+            # avoiding 6 dense .contiguous() copies per block.
+            keep_strided_qkv = (
+                self.use_fused_qkv
+                and self.qk_norm
+                and img_cache is not None
+                and txt_cache is not None
+                and not sp_text_sharded
+                and attn_mask_meta is not None
+                and (attn_mask is not None or encoder_hidden_states_mask is not None)
+            )
+            if not keep_strided_qkv:
+                img_query, img_key, img_value = [
+                    tensor.contiguous() for tensor in (img_query, img_key, img_value)
+                ]
+                txt_query, txt_key, txt_value = [
+                    tensor.contiguous() for tensor in (txt_query, txt_key, txt_value)
+                ]
             if self.qk_norm:
                 img_query, img_key = apply_qk_norm_with_optional_rope(
                     q=img_query,
@@ -1163,6 +1173,7 @@ class QwenImageCrossAttention(nn.Module):
                     freqs_complex=img_complex,
                     is_neox=False,
                     allow_inplace=True,
+                    allow_strided_qk=keep_strided_qkv,
                 )
                 txt_query, txt_key = apply_qk_norm_with_optional_rope(
                     q=txt_query,
@@ -1174,6 +1185,7 @@ class QwenImageCrossAttention(nn.Module):
                     freqs_complex=txt_complex,
                     is_neox=False,
                     allow_inplace=True,
+                    allow_strided_qk=keep_strided_qkv,
                 )
             elif img_cache is not None and txt_cache is not None:
                 img_query, img_key = apply_flashinfer_rope_qk_inplace(
@@ -2236,7 +2248,7 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         cls, quant_config: Optional[QuantizationConfig]
     ) -> dict:
         mapping = dict(cls.param_names_mapping)
-        if _modelopt_quant_name(quant_config) == "modelopt_fp8":
+        if _modelopt_quant_name(quant_config) in {"modelopt_fp8", "modelopt_fp4"}:
             mapping.update(_MODEL_OPT_FP8_QKV_PARAM_NAMES_MAPPING)
         return mapping
 
