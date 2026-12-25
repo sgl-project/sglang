@@ -16,13 +16,24 @@ from contextlib import contextmanager
 from enum import Enum, auto
 from typing import Any, Callable, List, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import BlockReqInput, BlockReqType
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.poll_based_barrier import PollBasedBarrier
 
 logger = logging.getLogger(__name__)
 
 
 class SchedulerInputBlocker:
+    @staticmethod
+    def maybe_create() -> Optional["SchedulerInputBlocker"]:
+        if not envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get():
+            return None
+        parallel = get_parallel()
+        return SchedulerInputBlocker(
+            noop=parallel.attn_tp_rank != 0 or parallel.attn_cp_rank != 0
+        )
+
     def __init__(self, noop: bool):
         self._state = _State.UNBLOCKED
         self._block_depth = 0

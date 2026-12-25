@@ -1,6 +1,5 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -9,7 +8,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers import scheduler as scheduler_module  # noqa: E402
 from sglang.srt.managers.scheduler_components.recv_skipper import (  # noqa: E402
     SchedulerRecvSkipper,
 )
@@ -96,23 +94,38 @@ class TestSchedulerInputBlockerSwitch(CustomTestCase):
     def test_colocated_batch_gen_accepts_the_declared_boolean_spellings(self):
         """SGLANG_ENABLE_COLOCATED_BATCH_GEN is a declared boolean, so "yes" turns
         the scheduler's input blocker on just as "1" does."""
-        _publish(self, 1)
         for value, enabled in (("1", True), ("yes", True), ("0", False)):
             with (
                 self.subTest(value=value),
                 envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(value),
-                get_parallel().override(attn_tp_rank=0),
-                patch.object(scheduler_module, "create_scheduler_watchdog"),
+                get_parallel().override(attn_tp_rank=0, attn_cp_rank=0),
             ):
-                scheduler = scheduler_module.Scheduler.__new__(
-                    scheduler_module.Scheduler
-                )
-                scheduler.server_args = SimpleNamespace(elastic_ep_backend=None)
-                scheduler.init_watch_dog_memory_saver_input_blocker()
+                blocker = SchedulerInputBlocker.maybe_create()
                 self.assertEqual(
-                    isinstance(scheduler.input_blocker, SchedulerInputBlocker),
+                    isinstance(blocker, SchedulerInputBlocker),
                     enabled,
                 )
+
+    def test_input_blocker_noop_matches_dp_leader_ranks(self):
+        """Only ranks that pull raw requests (attn_tp_rank == 0 and attn_cp_rank == 0)
+        run the blocker in active mode; all other ranks must use noop=True so
+        handle(None) does not fail its assertion."""
+        for attn_tp_rank, attn_cp_rank, expected_noop in (
+            (0, 0, False),
+            (1, 0, True),
+            (0, 1, True),
+            (1, 1, True),
+        ):
+            with (
+                self.subTest(attn_tp_rank=attn_tp_rank, attn_cp_rank=attn_cp_rank),
+                envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override("1"),
+                get_parallel().override(
+                    attn_tp_rank=attn_tp_rank, attn_cp_rank=attn_cp_rank
+                ),
+            ):
+                blocker = SchedulerInputBlocker.maybe_create()
+                self.assertIsInstance(blocker, SchedulerInputBlocker)
+                self.assertEqual(blocker._noop, expected_noop)
 
 
 if __name__ == "__main__":
