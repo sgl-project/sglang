@@ -17,10 +17,10 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.int8 import (
     ComfyInt8EmbeddingMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_nvfp4 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
     ComfyFullPrecisionNvfp4LinearMethod,
     ComfyNvfp4Config,
     ComfyNvfp4LinearMethod,

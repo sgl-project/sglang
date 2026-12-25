@@ -44,6 +44,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
+    store_cache_fp8,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
@@ -106,6 +107,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_mlu,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -140,8 +142,8 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 
 
-# The fused FP8 prefix-valid commit kernel (set_kv_buffer_prefix_valid_tiled_fp8)
-# compiles fp8e4nv in Triton, which only lowers on SM89+ (Ada/Hopper). sm_86
+# The fused FP8 stores (set_kv_buffer_prefix_valid_tiled_fp8, store_cache_fp8)
+# compile fp8e4nv in Triton, which only lowers on SM89+ (Ada/Hopper). sm_86
 # (Ampere, e.g. RTX 3090) cannot build it and must fall back to the eager
 # quantization path below instead of crashing. ROCm's fp8 types are unaffected,
 # so gate by HIP first and apply the SM89+ threshold only on CUDA. Evaluated
@@ -154,6 +156,7 @@ def _fp8_fused_prefix_valid_supported() -> bool:
 
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_gfx95_supported = is_gfx95_supported()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
@@ -501,6 +504,19 @@ def _resolve_fused_scale(
         return float(layer_scale_float)
 
     return None
+
+
+def _split_store_scale(scale) -> Optional[Tuple[Optional[torch.Tensor], float]]:
+    """``scale`` as store_cache_fp8's (tensor, host) pair, or None when only the
+    eager division matches (e.g. a 1-D tensor, which promotes it to fp32)."""
+    if scale is None:
+        return None, 1.0
+    if isinstance(scale, torch.Tensor) and scale.is_cuda:
+        if scale.ndim == 0 and scale.is_floating_point():
+            return scale, 1.0
+        return None
+    host = _resolve_fused_scale(scale, None, None)
+    return None if host is None else (None, host)
 
 
 class ReqToTokenPool:
@@ -1453,12 +1469,9 @@ class MambaPool:
 
         return build_conv_slot_descriptor(self.mamba_cache.conv)
 
-    def _should_fuse_slot_ops(self) -> bool:
-        return self._conv_fuse_ok and not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get()
-
     def _warmup_fused_copy_slot_kernel(self) -> None:
         """Warm the cache-hit-only fused COW kernel during pool initialization."""
-        if not self._should_fuse_slot_ops() or self.mamba_cache.conv[0].shape[1] < 2:
+        if not self._conv_fuse_ok or self.mamba_cache.conv[0].shape[1] < 2:
             return
         from sglang.srt.mem_cache.mamba_slot_fused import (
             warmup_fused_copy_conv_slots,
@@ -1476,7 +1489,7 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
-        if self._should_fuse_slot_ops():
+        if self._conv_fuse_ok:
             from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_conv_slots
 
             fused_clear_conv_slots(self._conv_slot_desc, idx64)
@@ -1530,7 +1543,7 @@ class MambaPool:
                 f"(write_pos==0), got {src_wp.tolist()} for src "
                 f"{src_indices.tolist()}"
             )
-        if self._should_fuse_slot_ops():
+        if self._conv_fuse_ok:
             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
 
             if envs.SGLANG_DEBUG_MEMORY_POOL.get():
@@ -2282,6 +2295,7 @@ class KVCache(abc.ABC):
     # Only the MLA pool's own door can be written by an external kernel.
     supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
+    use_fabric_backend: bool = False
     rows_are_dcp_collapsed: bool = False
 
     @property
@@ -2677,6 +2691,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         quant_method=None,
         post_capture_active: bool = False,
         allocation_label: Optional[str] = None,
+        use_fabric_backend: bool = False,
     ):
         self.k_buffer = None
         self.v_buffer = None
@@ -2763,6 +2778,23 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self.quant_method = (
             quant_method if quant_method is not None else UnquantizedKVCacheMethod()
         )
+
+        if use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                validate_mha_fabric_layout,
+            )
+
+            validate_mha_fabric_layout(
+                pool_type=type(self),
+                post_capture_active=post_capture_active,
+                is_quantized_kv_cache=self.is_quantized_kv_cache,
+                enable_memory_saver=enable_memory_saver,
+                enable_custom_mem_pool=self.enable_custom_mem_pool,
+                use_hnd=self.use_hnd,
+                kv_cache_layout=self.kv_cache_layout,
+            )
+        self.use_fabric_backend = bool(use_fabric_backend)
+        self._fabric_owner = None
 
         self._create_buffers()
 
@@ -3063,6 +3095,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             (rows, self.head_num, self.v_head_dim),
         )
 
+    def _allocate_layer_buffers(self, shapes):
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                alloc_fabric_buffers,
+            )
+
+            return alloc_fabric_buffers(self, self.device, self.store_dtype, shapes)
+        return [
+            torch.zeros(shape, dtype=self.store_dtype, device=self.device)
+            for shape in shapes
+        ]
+
     def _create_buffers_normal(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
@@ -3108,11 +3152,6 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 else:
                     k_shape, v_shape = self._kv_buffer_shapes()
 
-                    def _zeros(shape):
-                        return torch.zeros(
-                            shape, dtype=self.store_dtype, device=self.device
-                        )
-
                     # Only CUDA's trtllm fmha_v2 prefill reads the fused layout,
                     # and same-node Mooncake PD on ROCm decodes garbage when V
                     # sits inside K's allocation, so ROCm allocates them apart.
@@ -3134,16 +3173,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         padded = (
                             rows if self.use_hnd else ceil_align(rows, self.page_size)
                         )
-                        fused = [
-                            _zeros((2, padded, *k_shape[1:]))
-                            for _ in range(self.layer_num)
-                        ]
+                        fused = self._allocate_layer_buffers(
+                            [(2, padded, *k_shape[1:])] * self.layer_num
+                        )
                         self.k_buffer = [buf[0, :rows] for buf in fused]
                         self.v_buffer = [buf[1, :rows] for buf in fused]
                         self._kv_fused, self._kv_rows = fused, rows
                     else:
-                        self.k_buffer = [_zeros(k_shape) for _ in range(self.layer_num)]
-                        self.v_buffer = [_zeros(v_shape) for _ in range(self.layer_num)]
+                        buffers = self._allocate_layer_buffers(
+                            [k_shape] * self.layer_num + [v_shape] * self.layer_num
+                        )
+                        self.k_buffer = buffers[: self.layer_num]
+                        self.v_buffer = buffers[self.layer_num :]
 
     # -- post-capture VA backing (opt-in; overridable per layout) --------------
 
@@ -3475,6 +3516,25 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             return
 
         if cache_k.dtype != self.dtype:
+            if self._can_cast_store(cache_k, cache_v, dcp_kv_mask):
+                k_store_scale = _split_store_scale(k_scale)
+                v_store_scale = _split_store_scale(v_scale)
+                if k_store_scale is not None and v_store_scale is not None:
+                    # one kernel: divide by the scale, cast to fp8, scatter the rows
+                    k_cache, v_cache = self._layer_rows(layer_id - self.start_layer)
+                    store_cache_fp8(
+                        cache_k,
+                        cache_v,
+                        k_cache,
+                        v_cache,
+                        loc,
+                        k_store_scale[0],
+                        v_store_scale[0],
+                        k_scale_host=k_store_scale[1],
+                        v_scale_host=v_store_scale[1],
+                        size_limit=self.size + self.page_size,
+                    )
+                    return
             if k_scale is not None:
                 cache_k.div_(k_scale)
             if v_scale is not None:
@@ -3535,6 +3595,41 @@ class MHATokenToKVPool(KVCache, MHAKVView):
 
         self._store_kv_layer(layer_id - self.start_layer, loc, cache_k, cache_v)
 
+    def _can_cast_store(
+        self,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        dcp_kv_mask,
+    ) -> bool:
+        """fp8 pool fed bf16/fp16 K/V on the plain NHD slot layout: the cast can
+        run inside the scatter (store_cache_fp8) instead of two aten casts."""
+        return (
+            _is_cuda
+            and _fp8_fused_prefix_valid_supported()
+            # e4m3 only: Triton's cast saturates as the eager one does there, but
+            # for e5m2 the eager cast overflows to inf
+            and self.dtype == torch.float8_e4m3fn
+            and cache_k.dtype in (torch.bfloat16, torch.float16)
+            and cache_v.dtype == cache_k.dtype
+            and dcp_kv_mask is None
+            and not self.use_hnd
+            and self.kv_cache_layout != "vectorized_5d"
+            and cache_k.dim() == 3
+            and cache_v.dim() == 3
+            and cache_k.stride(-1) == 1
+            and cache_v.stride(-1) == 1
+            and (self.head_dim & (self.head_dim - 1)) == 0
+            and (self.v_head_dim & (self.v_head_dim - 1)) == 0
+        )
+
+    def _layer_rows(self, layer_idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Layer ``layer_idx``'s K and V slot rows, for a store op to write."""
+        if self._kv_fused is not None and torch.compiler.is_compiling():
+            # Slice here: two pre-made views of one tensor make Inductor clone it.
+            fused = self._kv_fused[layer_idx]
+            return fused[0, : self._kv_rows], fused[1, : self._kv_rows]
+        return self.k_buffer[layer_idx], self.v_buffer[layer_idx]
+
     def _store_kv_layer(
         self,
         layer_idx: int,
@@ -3568,11 +3663,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             )
             return
 
-        k_cache, v_cache = self.k_buffer[layer_idx], self.v_buffer[layer_idx]
-        if self._kv_fused is not None and torch.compiler.is_compiling():
-            # Slice here: two pre-made views of one tensor make Inductor clone it.
-            fused = self._kv_fused[layer_idx]
-            k_cache, v_cache = fused[0, : self._kv_rows], fused[1, : self._kv_rows]
+        k_cache, v_cache = self._layer_rows(layer_idx)
         _set_kv_buffer_impl(
             cache_k,
             cache_v,
@@ -4466,8 +4557,7 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
         idx = layer_id - self.start_layer
 
         if k_scale is None or v_scale is None:
-            # Fused path (SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE): the layer
-            # hands us bf16 K/V and one kernel quantizes + scatters the fp8
+            # For bf16 K/V, one kernel quantizes and scatters the FP8
             # payload and the interleaved UE8M0 scales.
             if not self.mxfp8_sf_interleaved or cache_k.dtype == self.store_dtype:
                 raise ValueError("MXFP8 KV cache requires K and V scale tensors.")
@@ -5365,12 +5455,10 @@ def want_mla_seg_page_layout(
     kv_cache_dim: int,
 ) -> bool:
     """Seg-packed pages for the gfx1250 asm MLA decode (see mla_seg_buffer)."""
-    # with DCP, "asm" stays the DCP asm decode, which reads token-major pages
     if not (
         _is_hip
         and is_gfx1250_supported()
         and envs.SGLANG_AITER_MLA_DECODE_BACKEND.get().lower() == "asm"
-        and not get_parallel().dcp_enabled
     ):
         return False
     ok = (
@@ -5455,7 +5543,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dcp_replicated: bool = False,
         post_capture_active: bool = False,
         rocm_fp8_cast_on_write: bool = False,
+        use_fabric_backend: bool = False,
     ):
+        if use_fabric_backend and post_capture_active:
+            raise ValueError(
+                "The FABRIC backend cannot be combined with post-capture KV sizing"
+            )
+        if use_fabric_backend and type(self) is not DSATokenToKVPool:
+            raise ValueError("The FABRIC backend requires the built-in DSA pool")
         if post_capture_active:
             size = (size + page_size - 1) // page_size * page_size
         super().__init__(
@@ -5473,6 +5568,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             Tuple[KvVmmBufferOwner, Callable[[int], int]]
         ] = []
 
+        if use_fabric_backend and self.custom_mem_pool is not None:
+            raise ValueError("The FABRIC backend cannot use a custom memory pool")
+        self.use_fabric_backend = use_fabric_backend
+        self._fabric_owner = None
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
@@ -5650,6 +5749,21 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             owner.ensure_prefix(tokens_for(rows))
 
     def _create_buffers(self):
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                alloc_fabric_buffers,
+            )
+
+            self.kv_buffer = alloc_fabric_buffers(
+                self,
+                device=self.device,
+                dtype=self.store_dtype,
+                shapes=[
+                    (self.layer_buffer_rows(i), 1, self.kv_cache_dim)
+                    for i in range(self.layer_num)
+                ],
+            )
+            return
         if self.post_capture_active:
             self.kv_buffer = self._create_post_capture_owner_buffers(
                 [
@@ -5790,7 +5904,15 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         cache_k_rope: torch.Tensor,
     ) -> None:
         if self.mla_seg_page_layout:
-            self._seg_write(dst_buffer, loc, cache_k_nope, cache_k_rope)
+            span = self._write_loc_dcp_span
+            self._seg_write(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                dcp_world_size=span,
+                dcp_rank=get_parallel().attn_dcp_rank if span > 1 else 0,
+            )
         elif self.write_loc_is_dcp_resolved or self.dcp_replicated:
             set_mla_kv_buffer_triton(dst_buffer, loc, cache_k_nope, cache_k_rope)
         else:
@@ -5870,6 +5992,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         loc: torch.Tensor,
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
+        dcp_world_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         from sglang.kernels.ops.kvcache.mla_seg_buffer import seg_set_mla_kv_buffer
 
@@ -5877,7 +6001,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             cache_k_nope = cache_k_nope.view(dst_buffer.dtype)
             cache_k_rope = cache_k_rope.view(dst_buffer.dtype)
         seg_set_mla_kv_buffer(
-            dst_buffer, loc, cache_k_nope, cache_k_rope, self.page_size
+            dst_buffer,
+            loc,
+            cache_k_nope,
+            cache_k_rope,
+            self.page_size,
+            dcp_world_size=dcp_world_size,
+            dcp_rank=dcp_rank,
         )
 
     def _seg_gather_rows(self, kv_buffer: torch.Tensor, loc: torch.Tensor):
@@ -6371,7 +6501,26 @@ class DSATokenToKVPool(MLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         post_capture_active: bool = False,
+        use_fabric_backend: bool = False,
     ):
+        if use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                validate_dsa_fabric_layout,
+            )
+
+            validate_dsa_fabric_layout(
+                size=size,
+                page_size=page_size,
+                layer_num=layer_num,
+                index_kpool=index_kpool,
+                index_kpool_compress=index_kpool_compress,
+                tail_extra_slots=tail_extra_slots,
+                skip_topk_layers=skip_topk_layers,
+                index_buf_size=index_buf_size,
+                dcp_replicated=dcp_replicated,
+                enable_memory_saver=enable_memory_saver,
+                use_fp4_indexer=use_fp4_indexer,
+            )
         override_dim = (
             kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
         )
@@ -6395,6 +6544,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
             use_dsa=True,
             override_kv_cache_dim=override_dim,
             dcp_replicated=dcp_replicated,
+            use_fabric_backend=use_fabric_backend,
             post_capture_active=post_capture_active,
         )
         size = self.size  # page-aligned upper bound under post-capture backing
@@ -6460,6 +6610,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 64,
                 128,
             ), f"XPU DSA requires page_size 64 or 128, got {physical_page_size}"
+        elif _is_mlu:
+            assert physical_page_size in (1, 16, 32, 64, 128), (
+                f"MLU DSA requires page_size 1, 16, 32, 64 or 128, got {physical_page_size}"
+            )
         else:
             assert physical_page_size == 64, (
                 f"DSA requires 64-token physical pages, got page_size={self.page_size} "
@@ -7103,6 +7257,8 @@ def get_minimax_sparse_index_dtype(
 
 
 class MiniMaxSparseKVPool(KVCache):
+    use_minimax_fused_kv_index_store = _is_cuda
+
     def __init__(
         self,
         size: int,
@@ -7130,9 +7286,6 @@ class MiniMaxSparseKVPool(KVCache):
         self.page_size = page_size
         self.dtype = dtype
         self.device = device
-        self.use_minimax_fused_kv_index_store = (
-            envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
-        )
 
         local_dense_layer_ids = [
             lid for lid in dense_layer_ids if start_layer <= lid < end_layer
@@ -7458,7 +7611,6 @@ class MiniMaxSparseKVPool(KVCache):
         )
         return (
             self.use_minimax_fused_kv_index_store
-            and _is_cuda
             and (raw_copy or fp8_cast)
             # Uniform head byte size collapses head_dim + dtype into one constant.
             and main.dtype == index_pool.dtype
