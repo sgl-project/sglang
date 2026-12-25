@@ -86,6 +86,9 @@ def apply_glm_loop_defaults(server_args: ServerArgs, hf_config) -> None:
             cfg.disaggregation_mode,
         )
 
+    if pp_size > 1 and not getattr(cfg, "pp_stage_tp_sizes", None):
+        _default_loop_pipeline_graphs_off(server_args, cfg)
+
     max_running_requests = getattr(cfg, "max_running_requests", None)
     cg_config = getattr(cfg, "cuda_graph_config", None)
     locked = getattr(server_args, "_cuda_graph_config_locked", set())
@@ -162,6 +165,16 @@ def apply_glm_loop_defaults(server_args: ServerArgs, hf_config) -> None:
             apply_deepep_adjustments(server_args)
 
 
+def _default_loop_pipeline_graphs_off(server_args: ServerArgs, cfg) -> None:
+    """Run a pipeline that cuts the loop eagerly; validation rejects a graph
+    backend the user picked."""
+    graphs = cfg.cuda_graph_config
+    for phase in (Phase.DECODE, Phase.PREFILL):
+        if (phase, "backend") not in server_args._cuda_graph_config_locked:
+            graphs = with_phase(graphs, phase, backend=Backend.DISABLED)
+    declare_resolution(server_args, "apply_glm_loop_defaults", cuda_graph_config=graphs)
+
+
 def apply_glm_loop_autotune_skips(server_args: ServerArgs, hf_config) -> None:
     from sglang.srt.configs.glm_loop import is_glm_loop_config
 
@@ -227,12 +240,7 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
                 "each of the three pipeline stages requires at least one layer",
             )
     elif cfg.pp_size != 1:
-        reject(
-            "--pipeline-parallel-size",
-            cfg.pp_size,
-            "a pipeline stage boundary inside the loop region would split the "
-            "damp blend from the cycle it commits",
-        )
+        _validate_loop_pipeline(cfg, reject)
     if cfg.enable_two_batch_overlap:
         reject(
             "--enable-two-batch-overlap",
@@ -359,6 +367,70 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             )
     if fp8_packed:
         _validate_packed_kv(cfg, reject, allow_prefill_cp=is_sm90)
+
+
+def _validate_loop_pipeline(cfg, reject) -> None:
+    """A pipeline of one-GPU stages may cut the loop region at any slot; the
+    cut hands over loop state that the paths rejected here do not carry."""
+    graphs = cfg.cuda_graph_config
+    for flag, value, requirement in (
+        (
+            "--tensor-parallel-size",
+            None if cfg.tp_size == 1 else cfg.tp_size,
+            "use one GPU per stage, or --pp-stage-tp-sizes for wider stages",
+        ),
+        (
+            "--speculative-algorithm",
+            cfg.speculative_algorithm,
+            "a verify forward's loop state is not handed between stages",
+        ),
+        (
+            "--cuda-graph-backend-decode",
+            None
+            if graphs.decode.backend == Backend.DISABLED
+            else graphs.decode.backend,
+            "a captured graph has no input buffers for the loop hand-off",
+        ),
+        (
+            "--cuda-graph-backend-prefill",
+            None
+            if graphs.prefill.backend == Backend.DISABLED
+            else graphs.prefill.backend,
+            "a captured graph has no input buffers for the loop hand-off",
+        ),
+        (
+            "--disaggregation-mode",
+            None if cfg.disaggregation_mode == "null" else cfg.disaggregation_mode,
+            "KV transfer does not skip a stage's copies of an earlier stage's KV",
+        ),
+        (
+            "--disable-hybrid-swa-memory",
+            cfg.disable_hybrid_swa_memory,
+            "only the hybrid pool holds the cycle-0 KV of another stage",
+        ),
+        (
+            "--enable-unified-memory",
+            cfg.enable_unified_memory,
+            "the hand-off addresses the static pool's token slots",
+        ),
+        (
+            "--enable-hierarchical-cache",
+            cfg.enable_hierarchical_cache or cfg.enable_lmcache,
+            "host load-back counts only the layers a stage runs",
+        ),
+        (
+            "--enable-hisparse",
+            cfg.enable_hisparse,
+            "a HiSparse buffer row is addressed through its own translation",
+        ),
+        (
+            "--enable-dynamic-chunking",
+            cfg.enable_dynamic_chunking,
+            "its profiling forwards carry no loop state",
+        ),
+    ):
+        if value:
+            reject(flag, value, f"with --pipeline-parallel-size > 1: {requirement}")
 
 
 def _validate_fp4_kv(cfg, text_config, reject) -> None:

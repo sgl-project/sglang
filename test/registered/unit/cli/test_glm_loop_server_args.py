@@ -14,11 +14,24 @@ from sglang.srt.arg_groups.overrides import (
     validate_declarations,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_encoder_disaggregation
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    default_cuda_graph_config,
+    with_phase,
+)
 from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def graphs_off():
+    graphs = default_cuda_graph_config()
+    for phase in (Phase.DECODE, Phase.PREFILL):
+        graphs = with_phase(graphs, phase, backend=Backend.DISABLED)
+    return graphs
 
 
 def make_hf_config(**overrides):
@@ -46,6 +59,7 @@ def make_server_args(**overrides):
     args = SimpleNamespace(
         encoder_only=False,
         dp_size=1,
+        tp_size=1,
         pp_size=1,
         pp_stage_tp_sizes=None,
         pp_stage_cp_sizes=None,
@@ -81,6 +95,9 @@ def make_server_args(**overrides):
         disaggregation_mode="null",
         enable_unified_memory=False,
         enable_hisparse=False,
+        enable_dynamic_chunking=False,
+        speculative_algorithm=None,
+        cuda_graph_config=graphs_off(),
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -340,6 +357,22 @@ class TestGlmLoopServerArgs(CustomTestCase):
             make_server_args(pp_size=3, pp_stage_tp_sizes=[2, 4, 2]), make_hf_config()
         )
 
+    def test_one_gpu_stages_may_cut_the_loop(self):
+        resolve_and_validate(make_server_args(pp_size=8), make_hf_config())
+
+    def test_a_pipeline_that_cuts_the_loop_defaults_to_eager(self):
+        """The loop hand-off has no graph input buffers; a decode graph would
+        replay the first captured batch's cycle-0 KV rows."""
+        args = make_server_args(
+            pp_size=8,
+            cuda_graph_config=default_cuda_graph_config(),
+            _cuda_graph_config_locked=set(),
+        )
+        apply_glm_loop_defaults(args, make_hf_config())
+        graphs = resolution_result(args, "cuda_graph_config")
+        self.assertEqual(graphs.decode.backend, Backend.DISABLED)
+        self.assertEqual(graphs.prefill.backend, Backend.DISABLED)
+
     def test_query_parallel_loop_stage(self):
         with override_platform(
             is_cuda=True,
@@ -381,7 +414,17 @@ class TestGlmLoopServerArgs(CustomTestCase):
             device_sm=100,
         ):
             for overrides in (
-                dict(pp_size=2),
+                dict(pp_size=2, tp_size=2),
+                dict(pp_size=2, speculative_algorithm="NEXTN"),
+                dict(pp_size=2, disaggregation_mode="prefill"),
+                dict(pp_size=2, disable_hybrid_swa_memory=True),
+                dict(pp_size=2, enable_hierarchical_cache=True),
+                dict(
+                    pp_size=2,
+                    cuda_graph_config=with_phase(
+                        graphs_off(), Phase.DECODE, backend=Backend.FULL
+                    ),
+                ),
                 dict(pp_size=2, pp_stage_tp_sizes=[2, 4]),
                 dict(pp_stage_cp_sizes=[1, 2, 1]),
                 dict(pp_stage_ep_sizes=[1, 4, 1]),
@@ -489,7 +532,9 @@ class TestGlmLoopServerArgs(CustomTestCase):
         )
         # The layout-independent rejections still hold.
         with self.assertRaises(ValueError):
-            validate_glm_loop_server_args(make_server_args(pp_size=2), single)
+            validate_glm_loop_server_args(
+                make_server_args(enable_two_batch_overlap=True), single
+            )
 
     def test_hybrid_swa_sizes_the_window_sub_pool_small(self):
         """The generic ratio (0.8) sizes the window sub-pool almost like a full
@@ -1057,12 +1102,6 @@ class TestGlmLoopServerArgs(CustomTestCase):
 
     def test_eagle_defaults_pd_cp_transfer_and_decode_cg_alignment(self):
         from sglang.srt.environ import envs
-        from sglang.srt.model_executor.cuda_graph_config import (
-            Backend,
-            Phase,
-            default_cuda_graph_config,
-            with_phase,
-        )
 
         # MegaMoE DP-attention EAGLE -> 5/1/6; dense TP EAGLE -> 3/1/4.
         for label, extra, expected in (
@@ -1191,6 +1230,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 dict(
                     max_running_requests=192,
                     pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
                     attn_dp_size=1,
                     cuda_graph_config=with_phase(
                         default_cuda_graph_config(), Phase.DECODE, max_bs=32
@@ -1291,6 +1331,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 "pp_disabled_noop",
                 dict(
                     pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
                     enable_prefill_cp=True,
                     chunked_prefill_size=16384,
                     cuda_graph_config=with_phase(
@@ -1306,6 +1347,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 "pp_optin_breakable_16k",
                 dict(
                     pp_size=3,
+                    pp_stage_tp_sizes=[2, 4, 2],
                     enable_prefill_cp=True,
                     chunked_prefill_size=16384,
                     _cuda_graph_config_locked={(Phase.PREFILL, "backend")},

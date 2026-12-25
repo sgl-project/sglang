@@ -34,9 +34,11 @@ from sglang.srt.configs.glm_loop import (
     LAYER_NAME_RE,
     GlmLoopConfig,
     GlmLoopLayout,
+    GlmLoopStage,
     GlmLoopTextConfig,
     normalize_glm_loop_weight_name,
     resolve_glm_loop_layout,
+    resolve_glm_loop_stage,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -48,13 +50,21 @@ from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
+from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_context import get_kv_layers
 from sglang.srt.models.glm5_next import (
     Glm5NextDecoderLayer,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
+)
+from sglang.srt.models.glm_loop_pipeline import (
+    CYCLE_BETA,
+    CYCLE_INPUT,
+    LoopHandoff,
+    cycle0_topk_anchors,
 )
 from sglang.srt.runtime_context import get_parallel, get_platform
 
@@ -98,6 +108,24 @@ def remap_glm_loop_weight_name(name: str, layout: GlmLoopLayout) -> Optional[str
     if physical >= first_coda_physical:
         return f"model.layers.{physical + layout.coda_shift}.{suffix}"
     return name
+
+
+def stage_weight_name(
+    name: str, *, layout: GlmLoopLayout, stage: GlmLoopStage
+) -> Optional[str]:
+    """The local parameter a remapped tensor fills on this pipeline stage, or
+    ``None``. A stage without a layer's cycle-0 slot loads its first later one."""
+    layer_match = LAYER_NAME_RE.match(name)
+    if layer_match is None:
+        return name
+    slot, suffix = int(layer_match.group(1)), layer_match.group(2)
+    local = stage.first_local.get(layout.effective_to_physical[slot])
+    if local is None:
+        return None
+    # A later cycle reuses cycle 0's Top-K and builds no indexer.
+    if local != slot and suffix.startswith("self_attn.indexer."):
+        return None
+    return f"model.layers.{local}.{suffix}"
 
 
 def iter_glm_loop_weights(
@@ -189,21 +217,28 @@ class GlmLoopState:
     ``cycle0_topk[offset]`` is the Top-K that cycle-0's slot at ``offset``
     attended; the paired later-cycle slots read it instead of running the
     indexer. ``cycle_input`` and ``beta`` carry the damp blend across a region,
-    ``current_bank`` holds the window slots every later cycle attends, and
-    ``query_buffer`` the head-padded query every slot assembles its MLA query in.
+    ``current_bank`` holds the window slots every later cycle attends,
+    ``query_buffer`` the head-padded query every slot assembles its MLA query in,
+    and ``incoming_kv`` the cycle-0 KV rows an earlier pipeline stage sent.
     """
 
-    __slots__ = ("cycle0_topk", "cycle_input", "beta", "current_bank", "query_buffer")
+    __slots__ = (
+        "cycle0_topk",
+        "cycle_input",
+        "beta",
+        "current_bank",
+        "query_buffer",
+        "incoming_kv",
+    )
 
-    def __init__(self, layout: GlmLoopLayout):
+    def __init__(self, layout: GlmLoopLayout, *, first_later_slot: Optional[int]):
         self.cycle0_topk: List[Optional[torch.Tensor]] = [None] * layout.loop_layers
         self.cycle_input: Optional[torch.Tensor] = None
         self.beta: Optional[torch.Tensor] = None
         # The first later-cycle slot builds the window the others reuse.
-        self.current_bank = CurrentBankWindow(
-            builder_layer_id=layout.cycle_starts[1] if layout.cycles > 1 else None
-        )
+        self.current_bank = CurrentBankWindow(builder_layer_id=first_later_slot)
         self.query_buffer = PaddedQueryBuffer()
+        self.incoming_kv: Optional[torch.Tensor] = None
 
     def reset(self) -> None:
         self.cycle0_topk = [None] * len(self.cycle0_topk)
@@ -211,6 +246,7 @@ class GlmLoopState:
         self.beta = None
         self.current_bank.reset()
         self.query_buffer.reset()
+        self.incoming_kv = None
 
 
 class GlmLoopSlot:
@@ -383,7 +419,13 @@ def _sync_moe_correction_bias(layer: nn.Module) -> None:
 # The stage hand-off fields that hold one row per token, by name: a producer
 # may pad its rows (for example to its attention-TP width), so a field is a
 # token field by its name and never by the size of its first dimension.
-_TOKEN_ROW_FIELDS = ("hidden_states", "residual", "topk_indices")
+_TOKEN_ROW_FIELDS = (
+    "hidden_states",
+    "residual",
+    "topk_indices",
+    CYCLE_INPUT,
+    CYCLE_BETA,
+)
 _TOKEN_ROW_PAD_VALUES = {"topk_indices": -1}
 
 
@@ -536,14 +578,10 @@ class GlmLoopSharedSlots:
     """
 
     def __init__(
-        self, layers: nn.ModuleList, layout: GlmLoopLayout, owned=None
+        self, layers: nn.ModuleList, alias_pairs: Iterable[Tuple[int, int]]
     ) -> None:
         self._layers = layers
-        self._alias_pairs = tuple(
-            (dst, src)
-            for dst, src in layout.alias_pairs
-            if owned is None or dst in owned
-        )
+        self._alias_pairs = tuple(alias_pairs)
         self._source_states: Optional[dict] = None
         for dst_slot, _ in self._alias_pairs:
             for module in layers[dst_slot].modules():
@@ -813,7 +851,8 @@ def _cycle0_topk(
 
 
 class GlmLoopModel(Glm5NextModel):
-    """The backbone with cycle-1.. slots aliased onto the cycle-0 parameters."""
+    """The backbone with the slots that repeat a physical layer aliased onto the
+    parameters of its first slot on this pipeline stage."""
 
     def __init__(
         self,
@@ -824,18 +863,26 @@ class GlmLoopModel(Glm5NextModel):
         self.loop_layout = resolve_glm_loop_layout(config)
         if self.loop_layout is None:
             raise ValueError("GlmLoopModel requires a GLM LoopLM config")
-        # Read by _build_layer during super().__init__().
+        # Physical loop layer -> its first slot built here, which holds the
+        # parameters; read by _build_layer during super().__init__().
         self._loop_alias_sources: dict = {}
-        self._loop_alias_of = dict(self.loop_layout.alias_pairs)
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         self._loop_alias_sources.clear()
 
-        self.loop_state = GlmLoopState(self.loop_layout)
+        self.loop_stage = resolve_glm_loop_stage(
+            self.loop_layout, start=self.start_layer, end=self.end_layer
+        )
+        self.loop_state = GlmLoopState(
+            self.loop_layout, first_later_slot=self.loop_stage.first_later_slot
+        )
+        self.loop_handoff = LoopHandoff(
+            layout=self.loop_layout,
+            stage=self.loop_stage,
+            topk_anchors=cycle0_topk_anchors(config, self.loop_layout),
+        )
         self.loop_damp_gates = self._build_damp_gates(config)
         self._configure_loop_slots()
-        self.shared_slots = GlmLoopSharedSlots(
-            self.layers, self.loop_layout, range(self.start_layer, self.end_layer)
-        )
+        self.shared_slots = GlmLoopSharedSlots(self.layers, self.loop_stage.alias_pairs)
 
     def pipeline_layer_range(self):
         if not get_parallel().pp_stage_tp_sizes:
@@ -875,14 +922,16 @@ class GlmLoopModel(Glm5NextModel):
             alt_stream=self.alt_stream,
             cp_moe_fp8_transport=self.cp_moe_fp8_transport,
         )
-        source_slot = self._loop_alias_of.get(idx)
-        if source_slot is not None:
+        if not self.loop_layout.is_loop_slot(idx):
+            return layer
+        source = self._loop_alias_sources.setdefault(
+            self.loop_layout.effective_to_physical[idx], layer
+        )
+        if source is not layer:
             # One duplicate layer is allocated transiently before its
-            # parameters are dropped for the cycle-0 storage.
-            alias_module_parameters(layer, self._loop_alias_sources[source_slot])
+            # parameters are dropped for the first slot's storage.
+            alias_module_parameters(layer, source)
             _sync_moe_correction_bias(layer)
-        elif self.loop_layout.is_loop_slot(idx):
-            self._loop_alias_sources[idx] = layer
         return layer
 
     def _build_damp_gates(self, config: GlmLoopTextConfig) -> Optional[nn.ModuleList]:
@@ -992,6 +1041,10 @@ class GlmLoopModel(Glm5NextModel):
         # The parent's parameters by name: the prefill graph runner binds the
         # CP-local input_embeds only to a forward that declares it.
         try:
+            if self.loop_stage.receives_cycle:
+                pp_proxy_tensors = self._open_received_cycle(
+                    pp_proxy_tensors, forward_batch
+                )
             result = super().forward(
                 input_ids,
                 positions,
@@ -1016,9 +1069,34 @@ class GlmLoopModel(Glm5NextModel):
                 result.tensors["hidden_states"] = hidden
                 if is_cp_active(forward_batch):
                     _gather_query_rows(result, forward_batch)
+            elif self.loop_stage.sends_cycle:
+                self.loop_handoff.send(
+                    result,
+                    state=self.loop_state,
+                    kv_layers=get_kv_layers(),
+                    loc=forward_batch.out_cache_loc,
+                )
             return result
         finally:
             self.loop_state.reset()
+
+    def _open_received_cycle(
+        self, proxy: PPProxyTensors, forward_batch: ForwardBatch
+    ) -> PPProxyTensors:
+        kv_layers = get_kv_layers()
+        if get_in_autotune_dummy_run():
+            fields = self.loop_handoff.dummy_fields(
+                proxy["hidden_states"],
+                kv_layers=kv_layers,
+                index_topk=get_dsa_index_topk(self.config),
+            )
+            proxy = PPProxyTensors({**proxy.tensors, **fields})
+        return self.loop_handoff.receive(
+            proxy,
+            state=self.loop_state,
+            kv_layers=kv_layers,
+            loc=forward_batch.out_cache_loc,
+        )
 
 
 class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
@@ -1082,11 +1160,10 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
             # Streamed: the checkpoint's tensors must not all be held at once.
             for name, loaded_weight in iter_glm_loop_weights(weights, self.loop_layout):
                 if self.model is not None and self.pp_group.world_size > 1:
-                    layer = LAYER_NAME_RE.match(name)
-                    if (
-                        layer
-                        and not self.start_layer <= int(layer.group(1)) < self.end_layer
-                    ):
+                    name = stage_weight_name(
+                        name, layout=self.loop_layout, stage=self.model.loop_stage
+                    )
+                    if name is None:
                         continue
                 if name.startswith("model.loop_damp_gates."):
                     gate_names.add(name)

@@ -1,6 +1,7 @@
 """Unit tests for srt/models/glm_loop: the LoopLM slot sharing and schedule."""
 
 import copy
+import itertools
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,7 +14,9 @@ from sglang.srt.configs.glm_loop import (
     GlmLoopTextConfig,
     expand_glm_loop_config,
     resolve_glm_loop_layout,
+    resolve_glm_loop_stage,
 )
+from sglang.srt.configs.model_config import dsa_layer_skips_topk
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     SPARSE_TOPK_GRANULARITY,
@@ -27,10 +30,12 @@ from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     InterleaveCPStrategy,
 )
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, unwrap_write_loc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import deepseek_nextn
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
@@ -39,6 +44,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla imp
 )
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import (
+    Glm5NextDecoderLayer,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
     swiglu_clamped,
@@ -59,8 +65,10 @@ from sglang.srt.models.glm_loop import (
     iter_glm_loop_weights,
     remap_glm_loop_weight_name,
     serve_block_fp8_experts_as_mxfp8,
+    stage_weight_name,
 )
 from sglang.srt.models.glm_loop_nextn import GlmLoopForConditionalGenerationNextN
+from sglang.srt.models.glm_loop_pipeline import LoopHandoff, cycle0_topk_anchors
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -231,7 +239,7 @@ class TestLoopParameterAliasing(CustomTestCase):
             layers[dst].self_attn.indexer = None
             alias_module_parameters(layers[dst], layers[src])
 
-        shared = GlmLoopSharedSlots(layers, layout)
+        shared = GlmLoopSharedSlots(layers, layout.alias_pairs)
         shared.snapshot_sources()
         source_slot, alias_slot = layout.alias_pairs[0][::-1]
         replacement = nn.Parameter(torch.full((4, 4), 9.0))
@@ -256,7 +264,7 @@ class TestLoopParameterAliasing(CustomTestCase):
         layers = nn.ModuleList(
             [_Block(slot) for slot in range(layout.effective_layers)]
         )
-        GlmLoopSharedSlots(layers, layout)
+        GlmLoopSharedSlots(layers, layout.alias_pairs)
 
         alias_slots = {dst for dst, _ in layout.alias_pairs}
         for slot, layer in enumerate(layers):
@@ -277,7 +285,7 @@ class TestLoopParameterAliasing(CustomTestCase):
         )
         for dst, src in layout.alias_pairs:
             alias_module_parameters(layers[dst], layers[src])
-        shared = GlmLoopSharedSlots(layers, layout)
+        shared = GlmLoopSharedSlots(layers, layout.alias_pairs)
         shared.snapshot_sources()
 
         source_slot = layout.first_cycle_start
@@ -313,7 +321,7 @@ class TestLoopParameterAliasing(CustomTestCase):
         with torch.no_grad():
             layers[source_slot].mlp.gate.e_score_correction_bias.fill_(2.0)
 
-        shared = GlmLoopSharedSlots(layers, layout)
+        shared = GlmLoopSharedSlots(layers, layout.alias_pairs)
         shared.snapshot_sources()
         shared.rebind()
 
@@ -334,7 +342,7 @@ class TestLoopParameterAliasing(CustomTestCase):
         )
         for dst, src in layout.alias_pairs:
             alias_module_parameters(layers[dst], layers[src])
-        shared = GlmLoopSharedSlots(layers, layout)
+        shared = GlmLoopSharedSlots(layers, layout.alias_pairs)
         shared.snapshot_sources()
         source_slot, alias_slot = layout.first_cycle_start, layout.cycle_starts[1]
         _postprocess(layers[source_slot].experts)
@@ -354,6 +362,24 @@ class _LoopModel(GlmLoopModel):
     def __init__(self, start_layer, end_layer):
         nn.Module.__init__(self)
         self.start_layer, self.end_layer = start_layer, end_layer
+
+
+def _wire_loop(model):
+    """What GlmLoopModel.__init__ installs after the layers are built."""
+    layout = model.loop_layout
+    model.loop_stage = resolve_glm_loop_stage(
+        layout, start=model.start_layer, end=model.end_layer
+    )
+    model.loop_state = GlmLoopState(
+        layout, first_later_slot=model.loop_stage.first_later_slot
+    )
+    model.loop_handoff = LoopHandoff(
+        layout=layout,
+        stage=model.loop_stage,
+        topk_anchors=cycle0_topk_anchors(model.config, layout),
+    )
+    model.loop_damp_gates = model._build_damp_gates(model.config)
+    model._configure_loop_slots()
 
 
 class _LoopLayer(GlmLoopDecoderLayer):
@@ -376,10 +402,7 @@ class TestLoopDampBlend(CustomTestCase):
         model.layers = nn.ModuleList(
             _LoopLayer(slot) for slot in range(model.end_layer)
         )
-        model.loop_state = GlmLoopState(model.loop_layout)
-        model.loop_damp_gates = model._build_damp_gates(model.config)
-
-        model._configure_loop_slots()
+        _wire_loop(model)
         return model
 
     def test_pipeline_middle_stage_commits_the_cycle_before_the_coda(self):
@@ -538,6 +561,9 @@ class TestLoopDampBlend(CustomTestCase):
 
                         model = _LoopModel(1, 2)
                         model.loop_layout = SimpleNamespace(first_coda_slot=4)
+                        model.loop_stage = SimpleNamespace(
+                            receives_cycle=False, sends_cycle=False
+                        )
                         model.loop_state = SimpleNamespace(reset=lambda: None)
                         model.pp_group = SimpleNamespace(
                             is_first_rank=False, is_last_rank=False
@@ -793,6 +819,193 @@ class TestLoopDampBlend(CustomTestCase):
         torch.testing.assert_close(beta, expected)
 
 
+class _ToyKV:
+    """The KV layers one stage keeps, behind the router's ``layer(slot).key()``."""
+
+    def __init__(self, slots, num_token_slots):
+        self.rows = {slot: torch.zeros(num_token_slots, 1, 4) for slot in slots}
+
+    def layer(self, slot):
+        return SimpleNamespace(key=lambda: self.rows[slot])
+
+
+class _ToyPipelineLayer(_LoopLayer):
+    """Reads and writes what a real slot does: its physical layer's weight, its
+    own KV rows, cycle 0's KV for a later cycle, and the Top-K it is handed."""
+
+    def __init__(self, slot, *, physical, selects_topk):
+        super().__init__(slot)
+        self.weight = 0.3 + 0.1 * physical
+        self.selects_topk = selects_topk
+
+    def attend(self, hidden, batch, topk):
+        rows = batch.kv.rows
+        rows[self.layer_id][batch.out_cache_loc] = hidden[:, None, :4] * self.weight
+        bank_slot = self.layer_id
+        if self.loop_slot.is_later_cycle:
+            bank_slot = self.self_attn.attn_mqa.loop_prefix_layer_id
+        elif self.selects_topk:
+            # Offset by slot, so that no two selecting layers pick alike.
+            topk = (hidden.argsort(dim=-1)[:, :2] + self.layer_id) % hidden.shape[1]
+            topk = topk.to(torch.int32)
+        bank = rows[bank_slot][: int(batch.out_cache_loc[-1]) + 1].mean(dim=(0, 1))
+        picked = hidden.gather(1, topk.long()).sum(dim=-1, keepdim=True)
+        # Small steps keep tanh far from saturation, where it would hide an error.
+        step = torch.tanh(0.1 * (hidden * self.weight + bank.sum() + picked))
+        return hidden + step, topk
+
+
+def _toy_layer_forward(layer, _, hidden, batch, *args, prev_topk_indices, **kwargs):
+    hidden, topk = layer.attend(hidden, batch, prev_topk_indices)
+    # The toy stream is always complete: no residual is left to add.
+    residual_batch.start(batch)
+    return hidden, topk
+
+
+def _toy_model_forward(model, _, positions, batch, *, input_embeds, pp_proxy_tensors):
+    """The base model's stage loop and its half of the hand-off."""
+    residual_batch.start(batch)
+    hidden, topk = input_embeds, None
+    if pp_proxy_tensors is not None:
+        hidden = pp_proxy_tensors["hidden_states"]
+        topk = pp_proxy_tensors.tensors.get("topk_indices")
+    for slot in range(model.start_layer, model.end_layer):
+        hidden, topk = model.layers[slot](
+            positions, hidden, batch, prev_topk_indices=topk
+        )
+    if model.pp_group.is_last_rank:
+        return hidden
+    proxy = PPProxyTensors({"hidden_states": hidden})
+    if dsa_layer_skips_topk(model.config, model.end_layer):
+        proxy.tensors["topk_indices"] = topk
+    return proxy
+
+
+class TestLoopPipelineCuts(CustomTestCase):
+    # The loop opens on the prelude's Top-K and one group ends mid-loop.
+    INDEXER_TYPES = ["full", "shared", "full", "shared", "full", "shared", "full"]
+    INDEXER_TYPES += ["full", "shared"]
+    CHUNKS = (torch.arange(0, 5), torch.arange(5, 8))
+
+    def _stage(self, config, start, end):
+        layout = resolve_glm_loop_layout(config)
+        model = _LoopModel(start, end)
+        model.config, model.loop_layout = config, layout
+        model.pp_group = SimpleNamespace(is_last_rank=end == layout.effective_layers)
+        model.layers = nn.ModuleList(
+            _ToyPipelineLayer(
+                slot,
+                physical=layout.effective_to_physical[slot],
+                selects_topk=not dsa_layer_skips_topk(config, slot),
+            )
+            if start <= slot < end
+            else nn.Identity()
+            for slot in range(layout.effective_layers)
+        )
+        _wire_loop(model)
+        for cycle, gate in enumerate(model.loop_damp_gates):
+            nn.init.constant_(gate.weight, 0.2 + 0.3 * cycle)
+            nn.init.constant_(gate.bias, 0.1)
+        return model
+
+    def _run(self, config, cuts):
+        """The last stage's output for two chunks of one prompt; each stage only
+        has the KV layers and the tensors its own hand-off gave it."""
+        bounds = (0, *cuts, resolve_glm_loop_layout(config).effective_layers)
+        stages = [
+            self._stage(config, start, end) for start, end in zip(bounds, bounds[1:])
+        ]
+        pools = [
+            _ToyKV(
+                (*range(m.start_layer, m.end_layer), *m.loop_stage.borrowed_prefix), 8
+            )
+            for m in stages
+        ]
+        generator = torch.Generator().manual_seed(0)
+        outputs = []
+        for loc in self.CHUNKS:
+            embeds = torch.randn(len(loc), 8, generator=generator)
+            proxy = None
+            for model, kv in zip(stages, pools):
+                batch = SimpleNamespace(
+                    residual_stream=None,
+                    forward_mode=ForwardMode.EXTEND,
+                    out_cache_loc=loc,
+                    kv=kv,
+                )
+                with patch("sglang.srt.models.glm_loop.get_kv_layers", lambda: kv):
+                    out = model.forward(
+                        None, loc, batch, input_embeds=embeds, pp_proxy_tensors=proxy
+                    )
+                if isinstance(out, PPProxyTensors):
+                    proxy = PPProxyTensors(
+                        {name: value.clone() for name, value in out.tensors.items()}
+                    )
+            outputs.append(out)
+        return outputs
+
+    def test_any_cut_computes_what_one_stage_computes(self):
+        """A later cycle on another stage must see the cycle-0 KV of every
+        chunk, the paired Top-K, and the open cycle's blend state; missing any
+        of them still generates text, only a wrong one."""
+        with (
+            torch.no_grad(),
+            patch.object(Glm5NextModel, "forward", _toy_model_forward),
+            patch.object(Glm5NextDecoderLayer, "forward", _toy_layer_forward),
+            patch(
+                "sglang.srt.models.glm_loop.get_parallel",
+                lambda: SimpleNamespace(attn_dp_size=1),
+            ),
+            patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
+        ):
+            for cycles in (2, 3):
+                config = make_config(cycles, list(self.INDEXER_TYPES))
+                expand_glm_loop_config(config)
+                slots = resolve_glm_loop_layout(config).effective_layers
+                whole = self._run(config, cuts=())
+                for cuts in itertools.combinations(range(1, slots), 2):
+                    with self.subTest(cycles=cycles, cuts=cuts):
+                        torch.testing.assert_close(
+                            self._run(config, cuts), whole, rtol=0, atol=0
+                        )
+
+    def test_each_stage_loads_every_layer_it_runs_once(self):
+        """A stage that runs a layer only in a later cycle has no cycle-0 slot
+        for the checkpoint's name; dropping that tensor leaves the layer on
+        uninitialized weights."""
+        layout = make_layout()
+        cuts = (0, 5, 8, 10, layout.effective_layers)
+        names = [
+            f"model.language_model.layers.{physical}.{suffix}"
+            for physical in range(layout.physical_layers)
+            for suffix in ("mlp.gate.weight", "self_attn.indexer.wq_b.weight")
+        ]
+        for start, end in zip(cuts, cuts[1:]):
+            stage = resolve_glm_loop_stage(layout, start=start, end=end)
+            aliases = {slot for slot, _ in stage.alias_pairs}
+            loaded = [
+                stage_weight_name(name, layout=layout, stage=stage)
+                for name, _ in iter_glm_loop_weights(
+                    ((name, None) for name in names), layout
+                )
+            ]
+            loaded = [name for name in loaded if name is not None]
+            self.assertEqual(
+                sorted(name for name in loaded if name.endswith("gate.weight")),
+                sorted(
+                    f"model.layers.{slot}.mlp.gate.weight"
+                    for slot in range(start, end)
+                    if slot not in aliases
+                ),
+            )
+            for name in loaded:
+                if "indexer" in name:
+                    slot = int(name.split(".")[2])
+                    self.assertFalse(
+                        layout.is_loop_slot(slot) and layout.cycle_index(slot) > 0
+                    )
+
+
 class TestGlmLoopExpertLocation(CustomTestCase):
     def test_every_later_cycle_slot_shares_its_cycle_zero_placement(self):
         """Expert placement is per effective slot, but a later-cycle slot routes
@@ -886,7 +1099,7 @@ class TestLoopState(CustomTestCase):
     def test_reset_drops_every_cycle_snapshot(self):
         """A snapshot that outlives its forward would pin KV-sized memory and
         be reused against the next batch's cache."""
-        state = GlmLoopState(make_layout())
+        state = GlmLoopState(make_layout(), first_later_slot=None)
         state.cycle0_topk[2] = torch.zeros(3, 4)
         state.cycle_input = torch.zeros(3, 4)
         state.beta = torch.zeros(3, 1)
@@ -1164,7 +1377,7 @@ class TestLoopTopkSchedule(CustomTestCase):
 
     def setUp(self):
         self.layout = make_layout()
-        self.state = GlmLoopState(self.layout)
+        self.state = GlmLoopState(self.layout, first_later_slot=None)
         self.slots = _build_slots(self.layout, self.state)
         self.batch = _ForwardBatch()
 

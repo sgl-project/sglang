@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import msgspec
 from transformers.configuration_utils import PretrainedConfig
@@ -629,6 +629,86 @@ def glm_loop_window_slots(config) -> Optional[Tuple[int, ...]]:
         for slot in range(layout.first_cycle_start, layout.first_coda_slot)
         if layout.cycle_index(slot) > 0
     )
+
+
+class GlmLoopStage(msgspec.Struct, frozen=True, kw_only=True):
+    """What one pipeline stage ``[start, end)`` of effective slots shares and
+    exchanges when the pipeline is cut inside the loop region."""
+
+    start: int
+    end: int
+    # physical checkpoint layer -> the first local slot running it
+    first_local: Dict[int, int]
+    # (later local slot, first local slot) pairs that run one physical layer
+    alias_pairs: Tuple[Tuple[int, int], ...]
+    # first local slot past cycle 0; it builds the window the others reuse
+    first_later_slot: Optional[int]
+    # cycle-0 slots whose Top-K and new KV rows arrive from the previous stage
+    # and leave for the next one
+    incoming_prefix: Tuple[int, ...]
+    outgoing_prefix: Tuple[int, ...]
+    # the incoming slots a local later-cycle slot attends
+    borrowed_prefix: Tuple[int, ...]
+    # an open cycle's input and damp coefficient cross the cut
+    receives_cycle: bool
+    sends_cycle: bool
+
+
+def resolve_glm_loop_stage(
+    layout: GlmLoopLayout, *, start: int, end: int
+) -> GlmLoopStage:
+    """The stage running effective slots ``[start, end)`` of ``layout``."""
+    first_local, alias_pairs = {}, []
+    for slot in range(start, end):
+        primary = first_local.setdefault(layout.effective_to_physical[slot], slot)
+        if primary != slot:
+            alias_pairs.append((slot, primary))
+    later_slots = [
+        slot
+        for slot in range(start, end)
+        if layout.is_loop_slot(slot) and layout.cycle_index(slot) > 0
+    ]
+    attended = {
+        layout.first_cycle_start + layout.loop_offset(slot) for slot in later_slots
+    }
+    incoming = _open_prefix_slots(layout, cut=start)
+    return GlmLoopStage(
+        start=start,
+        end=end,
+        first_local=first_local,
+        alias_pairs=tuple(alias_pairs),
+        first_later_slot=later_slots[0] if later_slots else None,
+        incoming_prefix=incoming,
+        outgoing_prefix=_open_prefix_slots(layout, cut=end),
+        borrowed_prefix=tuple(slot for slot in incoming if slot in attended),
+        receives_cycle=_cycle_is_open(layout, cut=start),
+        sends_cycle=_cycle_is_open(layout, cut=end),
+    )
+
+
+def _open_prefix_slots(layout: GlmLoopLayout, *, cut: int) -> Tuple[int, ...]:
+    """The cycle-0 slots before ``cut`` that a later cycle still attends after it."""
+    last_repeat = (layout.cycles - 1) * layout.loop_layers
+    first = layout.first_cycle_start
+    return tuple(
+        slot
+        for slot in range(first, first + layout.loop_layers)
+        if slot < cut <= slot + last_repeat
+    )
+
+
+def _cycle_is_open(layout: GlmLoopLayout, *, cut: int) -> bool:
+    # At the first coda slot the loop stage commits the last cycle itself.
+    return layout.cycles > 1 and layout.first_cycle_start < cut < layout.first_coda_slot
+
+
+def glm_loop_borrowed_prefix_slots(config, *, start: int, end: int) -> Tuple[int, ...]:
+    """Cycle-0 slots of earlier stages whose KV the stage ``[start, end)`` keeps
+    a copy of; empty for any other model."""
+    layout = resolve_glm_loop_layout(config)
+    if layout is None:
+        return ()
+    return resolve_glm_loop_stage(layout, start=start, end=end).borrowed_prefix
 
 
 def expand_glm_loop_config(text_config: GlmLoopTextConfig) -> GlmLoopLayout:

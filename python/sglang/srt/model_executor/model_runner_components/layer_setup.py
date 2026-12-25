@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import msgspec
 from torch import nn
 
+from sglang.srt.configs.glm_loop import glm_loop_borrowed_prefix_slots
+
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
@@ -227,9 +229,18 @@ def _resolve_local_hybrid_swa_layer_ids(
 ) -> tuple[Optional[list[int]], Optional[list[int]]]:
     if model_config.swa_attention_layer_ids is None:
         return None, None
+    # A stage cut inside a repeated loop keeps KV for the first-cycle layers its
+    # later cycles attend, which an earlier stage runs.
+    borrowed = glm_loop_borrowed_prefix_slots(
+        model_config.hf_config, start=owned_layers.start, end=owned_layers.stop
+    )
     return (
         [i for i in model_config.swa_attention_layer_ids if i in owned_layers],
-        [i for i in model_config.full_attention_layer_ids if i in owned_layers],
+        [
+            i
+            for i in model_config.full_attention_layer_ids
+            if i in owned_layers or i in borrowed
+        ],
     )
 
 
