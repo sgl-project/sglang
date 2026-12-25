@@ -1004,21 +1004,38 @@ class NPUW4A8Int8MoEMethod(_NPUInt8MoEMethod):
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
     ) -> None:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
         self._validate_weight_prefix(layer, weight_prefix)
 
         # Process scale (and bias if needed)
+        weight = getattr(layer, f"{weight_prefix}_weight")
         scale = getattr(layer, f"{weight_prefix}_weight_scale")
         scale_second = getattr(layer, f"{weight_prefix}_weight_scale_second", None)
         bias = getattr(layer, f"{weight_prefix}_bias", None)
+        use_group256 = (
+            self.is_per_channel_weight
+            and not self.activation_use_clip
+            and is_npu_arch35()
+        )
 
         if not self.activation_use_clip:
             # Process scale according to per-channel or per-group
             processed_scale = self._process_scale(
-                getattr(layer, f"{weight_prefix}_weight"),
+                weight,
                 scale,
                 scale_second,
                 self.is_per_channel_weight,
             )
+            if use_group256:
+                # Ascend 950 S8S4 GMM expects one scale per 256 input channels.
+                # Repeat the packed channel scale without requantizing the weights.
+                k = weight.shape[-1]
+                if k % 256:
+                    raise ValueError(
+                        f"Ascend 950 W4A8 MoE requires K divisible by 256, got {k}"
+                    )
+                processed_scale = processed_scale.expand(-1, k // 256, -1).contiguous()
             setattr(
                 layer,
                 f"{weight_prefix}_weight_scale",
@@ -1047,7 +1064,6 @@ class NPUW4A8Int8MoEMethod(_NPUInt8MoEMethod):
                 )
 
         # Process weight
-        weight = getattr(layer, f"{weight_prefix}_weight")
         if prepare_mega_moe_arch22_weights(
             layer, weight_prefix, weight.data.transpose(1, 2), packed_int4=True
         ):
@@ -1055,7 +1071,9 @@ class NPUW4A8Int8MoEMethod(_NPUInt8MoEMethod):
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
             weight.data = weight.data.transpose(1, 2).contiguous()
-            weight.data = npu_format_cast(weight.data)
+            # The INT8 NZ cast does not produce the INT4 NZ tiles required on 950.
+            if not use_group256:
+                weight.data = npu_format_cast(weight.data)
             weight.data = self._pack_to_int32(weight.data)
 
         # Set dispatcher output dtype
