@@ -15,7 +15,6 @@
 
 import json
 import logging
-import os
 import threading
 import time
 from collections import OrderedDict
@@ -37,6 +36,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.process import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -258,9 +258,11 @@ class BaseGrammarBackend:
     # entry is safe.
     DEFAULT_CACHE_LIMIT_BYTES = 1 << 30
     DEFAULT_CACHE_MAX_SIZE = 4096
-    DEFAULT_MAX_CACHE_ENTRY_BYTES = 0
-    DEFAULT_MAX_WORKERS = 0
-    DEFAULT_MAX_PENDING_COMPILATIONS = 0
+    DEFAULT_MAX_CACHE_ENTRY_BYTES = envs.SGLANG_GRAMMAR_MAX_CACHE_ENTRY_BYTES.default
+    DEFAULT_MAX_WORKERS = envs.SGLANG_GRAMMAR_MAX_WORKERS.default
+    DEFAULT_MAX_PENDING_COMPILATIONS = (
+        envs.SGLANG_GRAMMAR_MAX_PENDING_COMPILATIONS.default
+    )
     DEFAULT_MAX_INPUT_BYTES = DEFAULT_MAX_GRAMMAR_INPUT_BYTES
     # Charged per entry when the backend has no size API (outlines, llguidance).
     NOMINAL_GRAMMAR_BYTES = 1 << 20
@@ -274,14 +276,22 @@ class BaseGrammarBackend:
         max_pending_compilations: Optional[int] = None,
         max_input_bytes: Optional[int] = None,
     ):
+        avail_cpus = available_cpu_count()
         if max_workers is None:
             max_workers = envs.SGLANG_GRAMMAR_MAX_WORKERS.get()
-        self.max_workers = int(max_workers)
-        self._effective_max_workers = (
-            self.max_workers
-            if self.max_workers > 0
-            else min(32, (os.cpu_count() or 1) + 4)
-        )
+        if max_workers is None:
+            # CPU-adaptive default: each xgrammar compile fans out up to ~8 C++ threads.
+            self.max_workers = min(4, max(2, avail_cpus // 8))
+            self._effective_max_workers = self.max_workers
+            workers_mode = "adaptive"
+        else:
+            self.max_workers = int(max_workers)
+            if self.max_workers > 0:
+                self._effective_max_workers = self.max_workers
+                workers_mode = "fixed"
+            else:
+                self._effective_max_workers = min(32, avail_cpus + 4)
+                workers_mode = "unlimited"
         self.executor = ThreadPoolExecutor(max_workers=self._effective_max_workers)
         if cache_limit_bytes is None:
             cache_limit_bytes = self.DEFAULT_CACHE_LIMIT_BYTES
@@ -319,6 +329,27 @@ class BaseGrammarBackend:
             OrderedDict()
         )
         self._active_workers = 0
+        logger.info(
+            "Initialized %s grammar backend: cache_limit_bytes=%d, "
+            "cache_max_size=%d, max_cache_entry_bytes=%d "
+            "(SGLANG_GRAMMAR_MAX_CACHE_ENTRY_BYTES), "
+            "max_workers=%d/effective=%d (%s, avail_cpus=%d, "
+            "SGLANG_GRAMMAR_MAX_WORKERS), "
+            "max_pending_compilations=%d "
+            "(SGLANG_GRAMMAR_MAX_PENDING_COMPILATIONS), "
+            "max_input_bytes=%d (SGLANG_GRAMMAR_MAX_INPUT_BYTES); "
+            "set <=0 to disable a limit.",
+            type(self).__name__,
+            self.cache_limit_bytes,
+            self.cache_max_size,
+            self.max_cache_entry_bytes,
+            self.max_workers,
+            self._effective_max_workers,
+            workers_mode,
+            avail_cpus,
+            self.max_pending_compilations,
+            self.max_input_bytes,
+        )
 
     @property
     def _pending_compilations(self) -> int:
@@ -408,14 +439,17 @@ class BaseGrammarBackend:
         size_bytes = check_grammar_input_size(key_string, self.max_input_bytes)
         if size_bytes is not None:
             logger.warning(
-                "Rejecting oversized %s grammar input (%d bytes > %d byte limit)",
+                "Rejecting oversized %s grammar input (%d bytes > %d byte limit). "
+                "Set SGLANG_GRAMMAR_MAX_INPUT_BYTES to raise or <=0 to disable.",
                 key_type,
                 size_bytes,
                 self.max_input_bytes,
             )
             return InvalidGrammarObject(
-                f"Grammar input size ({size_bytes} bytes) exceeds maximum "
-                f"allowed size ({self.max_input_bytes} bytes)"
+                f"Grammar input ({key_type}) size ({size_bytes} bytes) exceeds "
+                f"maximum allowed size ({self.max_input_bytes} bytes). Reduce "
+                "the grammar/schema size or contact the server administrator "
+                "to raise the limit."
             )
         return None
 
@@ -621,7 +655,9 @@ class BaseGrammarBackend:
                 and pending >= self.max_pending_compilations
             ):
                 logger.warning(
-                    "Rejecting %s grammar compilation: pending queue full (%d/%d)",
+                    "Rejecting %s grammar compilation: pending queue full (%d/%d). "
+                    "Set SGLANG_GRAMMAR_MAX_PENDING_COMPILATIONS to raise or <=0 "
+                    "to disable (and SGLANG_GRAMMAR_MAX_WORKERS to adjust concurrency).",
                     key_type,
                     pending,
                     self.max_pending_compilations,
@@ -630,7 +666,9 @@ class BaseGrammarBackend:
                 rejected.set_exception(
                     GrammarCompilationQueueFullError(
                         f"Grammar compilation queue is full "
-                        f"({pending}/{self.max_pending_compilations} pending)"
+                        f"({pending}/{self.max_pending_compilations} pending). "
+                        "Please retry the request shortly or contact the server "
+                        "administrator if this persists."
                     )
                 )
                 return rejected, False
@@ -791,7 +829,9 @@ class BaseGrammarBackend:
                     self.cache.pop(key, None)
                     self.cache_size_bytes -= self._cache_entry_bytes.pop(key, 0)
                 logger.debug(
-                    "Skipping cache admission for oversized %s grammar (%d bytes > %d byte entry cap)",
+                    "Skipping cache admission for oversized %s grammar "
+                    "(%d bytes > %d byte entry cap). Set "
+                    "SGLANG_GRAMMAR_MAX_CACHE_ENTRY_BYTES to raise or <=0 to disable.",
                     key[0],
                     size,
                     self.max_cache_entry_bytes,

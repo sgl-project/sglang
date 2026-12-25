@@ -2,7 +2,7 @@ from typing import Dict, Optional
 
 from sglang.srt.environ import envs
 
-DEFAULT_MAX_GRAMMAR_INPUT_BYTES = 0
+DEFAULT_MAX_GRAMMAR_INPUT_BYTES = envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.default
 
 
 def check_grammar_input_size(

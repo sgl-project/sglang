@@ -177,9 +177,12 @@ class GrammarManager:
                         req.grammar_key, req.require_reasoning
                     )
                 except GrammarCompilationQueueFullError as retry_err:
-                    logger.error(
+                    logger.warning(
                         "Grammar compilation rejected by full queue during sync "
-                        "recovery: %s, key_type=%s, rid=%s",
+                        "recovery: %s, key_type=%s, rid=%s. Set "
+                        "SGLANG_GRAMMAR_MAX_PENDING_COMPILATIONS to raise or <=0 "
+                        "to disable (and SGLANG_GRAMMAR_MAX_WORKERS to adjust "
+                        "concurrency).",
                         retry_err,
                         req.grammar_key[0],
                         req.rid,
@@ -231,9 +234,12 @@ class GrammarManager:
                 ):
                     recovered_by_key[req.grammar_key] = outcome
             else:
-                logger.error(
+                logger.warning(
                     "Grammar compilation rejected by full queue: %s, "
-                    "key_type=%s, rid=%s",
+                    "key_type=%s, rid=%s. Set "
+                    "SGLANG_GRAMMAR_MAX_PENDING_COMPILATIONS to raise or <=0 "
+                    "to disable (and SGLANG_GRAMMAR_MAX_WORKERS to adjust "
+                    "concurrency).",
                     e,
                     req.grammar_key[0],
                     req.rid,

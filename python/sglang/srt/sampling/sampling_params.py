@@ -466,9 +466,18 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             max_input_bytes = envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.get()
             size_bytes = check_grammar_input_size(grammar_str, max_input_bytes)
             if size_bytes is not None:
+                logger.warning(
+                    "Rejecting oversized %s grammar input (%d bytes > %d byte limit). "
+                    "Set SGLANG_GRAMMAR_MAX_INPUT_BYTES to raise or <=0 to disable.",
+                    name,
+                    size_bytes,
+                    max_input_bytes,
+                )
                 raise ValueError(
-                    f"{name} size ({size_bytes} bytes) exceeds maximum "
-                    f"allowed size ({max_input_bytes} bytes)."
+                    f"Grammar input ({name}) size ({size_bytes} bytes) exceeds "
+                    f"maximum allowed size ({max_input_bytes} bytes). Reduce "
+                    "the grammar/schema size or contact the server "
+                    "administrator to raise the limit."
                 )
 
     def normalize(self, tokenizer):
