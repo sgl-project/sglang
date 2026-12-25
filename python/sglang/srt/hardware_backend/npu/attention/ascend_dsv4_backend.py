@@ -1364,6 +1364,19 @@ class _PreparedIndexK(NamedTuple):
     slots: torch.Tensor
 
 
+class PreparedIndexQ(NamedTuple):
+    """Pre-packed FP4 index Q, paired E8M0 scales and head weights."""
+
+    packed: torch.Tensor
+    scales: torch.Tensor
+    weights: torch.Tensor
+
+    def first_rows(self, rows: int) -> PreparedIndexQ:
+        return PreparedIndexQ(
+            self.packed[:rows], self.scales[:rows], self.weights[:rows]
+        )
+
+
 class LowRatioCompressAscendBackendMixin:
     """NPU implementation of the DeepSeek-V4.1 low-ratio (1 / 2) source path.
 
@@ -1397,6 +1410,7 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch,
         run_compressor: bool = True,
         run_indexer: bool = True,
+        index_q_b: Optional[torch.Tensor | PreparedIndexQ] = None,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
@@ -1412,6 +1426,10 @@ class LowRatioCompressAscendBackendMixin:
             # compressor, indexer Q and candidate rows on the same TND geometry.
             x = x[:query_tokens]
             q_lora = None if q_lora is None else q_lora[:query_tokens]
+            if isinstance(index_q_b, PreparedIndexQ):
+                index_q_b = index_q_b.first_rows(query_tokens)
+            elif index_q_b is not None:
+                index_q_b = index_q_b[:query_tokens]
             positions = positions[:query_tokens]
         pos = positions
         latent = None
@@ -1420,7 +1438,15 @@ class LowRatioCompressAscendBackendMixin:
         if run_indexer and layer.indexer is not None:
             # latent may be None here: the index step checks it (a tail layer
             # whose compressor was skipped only scores against the stored K).
-            self._low_ratio_index_topk(layer, latent, x, q_lora, pos, forward_batch)
+            self._low_ratio_index_topk(
+                layer,
+                latent,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                index_q_b=index_q_b,
+            )
 
     def write_tail_source_kv(self, *, layer, x, positions, forward_batch) -> None:
         """Write the tail source layer's compressed KV and index K on the full
@@ -1555,6 +1581,7 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch,
         *,
         rows_per_request=None,  # NOTE: only used under CP (unsupported here)
+        index_q_b: Optional[torch.Tensor | PreparedIndexQ] = None,
     ) -> None:
         """Write Index-K and publish logical token indices for this layer."""
         indexer = layer.indexer
@@ -1569,7 +1596,13 @@ class LowRatioCompressAscendBackendMixin:
 
             pool = self.token_to_kv_pool
             q, scales, weights = self._dsv41_index_q(
-                layer, x, q_lora, pos, forward_batch, native_weights=True
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                native_weights=True,
+                index_q_b=index_q_b,
             )
             topk = paged_index_topk(
                 fm,
@@ -1585,13 +1618,23 @@ class LowRatioCompressAscendBackendMixin:
             # Level one: the plain top-k this layer attends with, plus the
             # block candidates later indexer layers rescore inside.
             topk, blocks = self._dsv41_index_full_topk(
-                layer, x, q_lora, pos, forward_batch, candidate=True
+                layer,
+                x,
+                q_lora,
+                pos,
+                forward_batch,
+                candidate=True,
+                index_q_b=index_q_b,
             )
             fm.dsv41_candidate_blocks = blocks
         elif indexer.uses_candidates:
-            topk = self._dsv41_index_qsli_topk(layer, x, q_lora, pos, forward_batch)
+            topk = self._dsv41_index_qsli_topk(
+                layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
+            )
         else:
-            topk, _ = self._dsv41_index_full_topk(layer, x, q_lora, pos, forward_batch)
+            topk, _ = self._dsv41_index_full_topk(
+                layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
+            )
         graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
             # One output per layer; the shared attribute only remembers the
@@ -1682,17 +1725,31 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_index_q(
-        self, layer, x, q_lora, pos, forward_batch=None, *, native_weights=False
+        self,
+        layer,
+        x,
+        q_lora,
+        pos,
+        forward_batch=None,
+        *,
+        native_weights=False,
+        index_q_b=None,
     ):
         """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
         indexers (QLI and QSLI share the same Q side).
         """
+        if isinstance(index_q_b, PreparedIndexQ):
+            packed, scales, weights = index_q_b
+            return packed, scales, weights if native_weights else weights.float()
 
         indexer = layer.indexer
-        t = int(q_lora.shape[0])
         packed_dim = indexer.index_head_dim // 2
 
-        q, _ = indexer.wq_b(q_lora)
+        if index_q_b is None:
+            q, _ = indexer.wq_b(q_lora)
+        else:
+            q = index_q_b
+        t = int(q.shape[0])
         q = q.view(t, indexer.n_heads, indexer.index_head_dim)
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
@@ -1726,6 +1783,9 @@ class LowRatioCompressAscendBackendMixin:
                 indexer.head_weight_scale,
                 native_weights=native_weights,
             )
+        if not q.is_contiguous():
+            # Native RoPE mutates Q in place and requires contiguous rows.
+            q = q.contiguous()
         Dsv4NpuRoPE.apply_rotary_mul_inplace(
             q,
             None,
@@ -1745,7 +1805,15 @@ class LowRatioCompressAscendBackendMixin:
         return q_packed, descale_q, w if native_weights else w.float()
 
     def _dsv41_index_full_topk(
-        self, layer, x, q_lora, pos, forward_batch, *, candidate: bool = False
+        self,
+        layer,
+        x,
+        q_lora,
+        pos,
+        forward_batch,
+        *,
+        candidate: bool = False,
+        index_q_b=None,
     ):
         """Score the compressed history with ``quant_lightning_indexer``.
 
@@ -1756,10 +1824,11 @@ class LowRatioCompressAscendBackendMixin:
         ratio = layer.compress_ratio
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
-        t = int(q_lora.shape[0])
+        query = index_q_b.packed if isinstance(index_q_b, PreparedIndexQ) else index_q_b
+        t = int((query if query is not None else q_lora).shape[0])
         packed_dim = indexer.index_head_dim // 2
         q_packed, descale_q, w = self._dsv41_index_q(
-            layer, x, q_lora, pos, forward_batch
+            layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
         )
 
         k = pool.get_index_k(layer.layer_id)
@@ -1861,7 +1930,9 @@ class LowRatioCompressAscendBackendMixin:
             cmp_ratio=ratio,
         )
 
-    def _dsv41_index_qsli_topk(self, layer, x, q_lora, pos, forward_batch):
+    def _dsv41_index_qsli_topk(
+        self, layer, x, q_lora, pos, forward_batch, *, index_q_b=None
+    ):
         """Level two: rescore the published candidate blocks with this layer's Q.
 
         The candidates are logical ``candidate_block_size`` blocks of
@@ -1871,7 +1942,8 @@ class LowRatioCompressAscendBackendMixin:
         indexer = layer.indexer
         ratio = layer.compress_ratio
         fm = self.forward_metadata
-        t = int(q_lora.shape[0])
+        query = index_q_b.packed if isinstance(index_q_b, PreparedIndexQ) else index_q_b
+        t = int((query if query is not None else q_lora).shape[0])
         blocks = getattr(fm, "dsv41_candidate_blocks", None)
         if blocks is None:
             raise RuntimeError(
@@ -1886,7 +1958,7 @@ class LowRatioCompressAscendBackendMixin:
                 f"{candidate_indices.shape[0]} rows published, {t} needed."
             )
         q_packed, descale_q, w = self._dsv41_index_q(
-            layer, x, q_lora, pos, forward_batch
+            layer, x, q_lora, pos, forward_batch, index_q_b=index_q_b
         )
         if not is_npu_arch35():
             indices, _ = _dsv41_a3_ops().sparse_indexer(

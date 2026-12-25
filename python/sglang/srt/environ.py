@@ -1534,6 +1534,10 @@ class Envs:
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Overlap DeepSeek-V4.1 SWA KV norm+RoPE+store on a side stream with query
+    # projection and low-ratio indexer/compressor work during NPU decode and
+    # target verify.
+    SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.

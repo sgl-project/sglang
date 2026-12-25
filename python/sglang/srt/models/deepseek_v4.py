@@ -1543,7 +1543,16 @@ class MQALayer(MqaAttentionBase):
                 (_is_cuda or (_is_gfx95_supported and self.is_dsv41))
                 and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             )
-            or (_is_npu and envs.SGLANG_NPU_USE_MULTI_STREAM.get())
+            or (
+                _is_npu
+                and (
+                    envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+                    or (
+                        self.is_dsv41
+                        and envs.SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION.get()
+                    )
+                )
+            )
         ):
             self.alt_streams = alt_streams[:3]
             self.alt_streams_indexer = alt_streams[-2:]
@@ -2237,6 +2246,96 @@ class MQALayer(MqaAttentionBase):
         del qkv_a
         return q
 
+    def _forward_prepare_dsv41_multi_stream_npu(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        attn_backend,
+        q_out: Optional[torch.Tensor] = None,
+        x_quant=None,
+    ) -> torch.Tensor:
+        """Overlap V4.1 SWA KV norm+RoPE+store on a side stream with Q projection
+        and low-ratio indexer/compressor work on NPU decode and target verify.
+        """
+        assert self.alt_streams is not None
+        current_stream = torch.npu.current_stream()
+        stream_kv = self.alt_streams[0]
+
+        x_linear = x_quant if x_quant is not None else x
+        qkv_a: Optional[torch.Tensor] = None
+        if self.fuse_wqa_wkv:
+            qkv_a, _ = self.wqkv_a(x_linear)
+            q_lora = qkv_a[..., : self.q_lora_rank]
+            kv = qkv_a[..., self.q_lora_rank :]
+        else:
+            q_lora, _ = self.wq_a(x_linear)
+            kv = None
+        q_lora = self.q_norm(q_lora)
+        # Gather/memoize RoPE tables on the main stream before forking so both
+        # streams share the same immutable tensors without racing on the memo.
+        cos4, sin4 = self._get_npu_rope_position_cache(
+            forward_batch, positions, q_lora.dtype, inverse=False
+        )
+
+        stream_kv.wait_stream(current_stream)
+        with torch.npu.stream(stream_kv):
+            if kv is None:
+                kv, _ = self.wkv(x)
+            kv = self.kv_norm(kv)
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                kv.unsqueeze(1),
+                None,
+                cos4,
+                sin4,
+                qk_nope_dim=self.qk_nope_head_dim,
+            )
+            attn_backend.store_cache(
+                layer_id=self.layer_id,
+                swa_k=kv,
+                forward_batch=forward_batch,
+            )
+
+        # Run query projections on the main stream while stream_kv handles the
+        # vector-heavy SWA KV norm, RoPE, quantization and cache scatter.
+        q, _ = self.wq_b(q_lora)
+        q = q.view(-1, self.n_local_heads, self.head_dim)
+        index_q_b = None
+        if (
+            self.compress_ratio in (1, 2)
+            and self.indexer is not None
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            index_q_b, _ = self.indexer.wq_b(q_lora)
+        if self.q_head_norm:
+            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            q,
+            None,
+            cos4,
+            sin4,
+            qk_nope_dim=self.qk_nope_head_dim,
+        )
+        if q_out is not None:
+            q_out.copy_(q)
+
+        if self.compress_ratio in (1, 2) and (
+            self.compressor is not None or self.indexer is not None
+        ):
+            attn_backend.forward_low_ratio_sources(
+                layer=self,
+                x=x,
+                q_lora=q_lora,
+                positions=positions,
+                forward_batch=forward_batch,
+                index_q_b=index_q_b,
+            )
+
+        # Keep qkv_a, kv, cos4 and sin4 alive until the side stream finishes.
+        current_stream.wait_stream(stream_kv)
+        del qkv_a
+        return q
+
     def _forward_prepare_multi_stream_hip(
         self,
         x: torch.Tensor,
@@ -2855,6 +2954,19 @@ class MQALayer(MqaAttentionBase):
             and not self.is_dsv41
         )
 
+        dsv41_npu_multi_stream = (
+            _is_npu
+            and self.is_dsv41
+            and envs.SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION.get()
+            and self.alt_streams is not None
+            and not is_cp_active(forward_batch)
+            and not _low_ratio_sources_break(attn_backend, forward_batch)
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        )
+
         low_ratio_multi_stream = (
             ((_is_cuda and get_platform().is_blackwell) or _is_gfx95_supported)
             and self.compress_ratio in (1, 2)
@@ -3019,6 +3131,16 @@ class MQALayer(MqaAttentionBase):
                     q_out,
                     x_quant=x_quant,
                 )
+            kv = None
+        elif dsv41_npu_multi_stream:
+            q = self._forward_prepare_dsv41_multi_stream_npu(
+                x,
+                positions,
+                forward_batch,
+                attn_backend,
+                q_out,
+                x_quant=x_quant,
+            )
             kv = None
         elif low_ratio_multi_stream:
             q = self._forward_prepare_low_ratio_multi_stream(
@@ -4154,7 +4276,13 @@ class DeepseekV4Model(nn.Module):
                     or envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
                 )
             )
-            or (_is_npu and envs.SGLANG_NPU_USE_MULTI_STREAM.get())
+            or (
+                _is_npu
+                and (
+                    envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+                    or envs.SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION.get()
+                )
+            )
         )
         device_module = torch.get_device_module()
         num_alt_streams = 5 if (_is_cuda or _is_npu) else 2

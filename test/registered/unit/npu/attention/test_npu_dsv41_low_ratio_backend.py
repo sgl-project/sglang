@@ -2089,6 +2089,268 @@ class TestPagedIndexScoring(CustomTestCase):
         self.assertEqual(prepare.call_args.args[0].tolist(), [25])
         self.assertEqual(prepare.call_count, 2)
 
+    def test_c2_dense_plan_is_reused_across_layers_and_reset_on_new_forward(self):
+        import runpy
+
+        gemm, select, ops, context = (MagicMock() for _ in range(4))
+        modules = {
+            "deep_gemm": gemm,
+            "deep_select": select,
+            "sgl_kernel_npu.operators.indexer": ops,
+            "sglang.srt.model_executor.forward_context": context,
+        }
+        with patch.dict("sys.modules", modules):
+            score = runpy.run_module(
+                "sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa"
+            )["paged_index_topk"]
+
+        pages = torch.tensor([[5, 6]], dtype=torch.int32)
+        fm = SimpleNamespace(
+            start_pos=torch.tensor([20], dtype=torch.int32),
+            seqused=torch.tensor([2], dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.tensor([0, 2], dtype=torch.int32),
+            c2_index_page_table=pages,
+        )
+        lengths = torch.tensor([[10], [11]], dtype=torch.int32)
+        owners = torch.zeros(2, dtype=torch.int32)
+        ops.prepare_paged_mqa_rows.return_value = lengths, owners, pages.expand(2, -1)
+        logits = torch.empty((2, 128), dtype=torch.bfloat16)
+        gemm.fp8_fp4_paged_mqa_logits.return_value = logits
+        ids = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32)
+        select.topk.return_value = None, ids
+        cache_a = torch.empty((4, 64 * 68), dtype=torch.uint8)
+        cache_b = torch.empty((4, 64 * 68), dtype=torch.uint8)
+        q = torch.empty((2, 32, 64), dtype=torch.uint8)
+        scales = torch.empty((2, 32, 2, 2), dtype=torch.uint8)
+        weights = torch.empty((2, 32), dtype=torch.bfloat16)
+
+        indexer = SimpleNamespace(uses_candidates=False, is_candidate_source=False)
+        layer = SimpleNamespace(compress_ratio=2, indexer=indexer)
+
+        out_a = score(fm, layer, q, scales, weights, cache_a, 64, 2)
+        plan_first = fm.dsv41_mqa_plans.dense[2]
+        out_b = score(fm, layer, q, scales, weights, cache_b, 64, 2)
+        self.assertIs(out_a, ids)
+        self.assertIs(out_b, ids)
+        self.assertIs(fm.dsv41_mqa_plans.dense[2], plan_first)
+        self.assertEqual(ops.prepare_paged_mqa_rows.call_count, 1)
+        self.assertEqual(gemm.get_paged_mqa_logits_metadata.call_count, 1)
+        self.assertEqual(gemm.fp8_fp4_paged_mqa_logits.call_count, 2)
+
+        context.get_forward_context.return_value = object()
+        out_c = score(fm, layer, q, scales, weights, cache_a, 64, 2)
+        self.assertIs(out_c, ids)
+        self.assertIsNot(fm.dsv41_mqa_plans.dense[2], plan_first)
+        self.assertEqual(ops.prepare_paged_mqa_rows.call_count, 2)
+        self.assertEqual(gemm.get_paged_mqa_logits_metadata.call_count, 2)
+
+    def test_index_q_b_and_prepared_index_q_plumbing(self):
+        backend = _low_ratio_backend()
+        t = 2
+        x = torch.zeros((t, 64), dtype=torch.bfloat16)
+        q_lora = torch.zeros((t, 128), dtype=torch.bfloat16)
+        pos = torch.tensor([4, 5], dtype=torch.int32)
+        freqs_cis = torch.ones((16, 32), dtype=torch.complex64)
+        indexer = SimpleNamespace(
+            n_heads=32,
+            index_head_dim=128,
+            rope_head_dim=64,
+            wq_b=MagicMock(side_effect=AssertionError("wq_b should be skipped")),
+            head_weights_raw=MagicMock(
+                return_value=torch.ones((t, 32), dtype=torch.bfloat16)
+            ),
+            head_weights=MagicMock(
+                return_value=torch.ones((t, 32), dtype=torch.bfloat16)
+            ),
+            head_weight_scale=0.125,
+        )
+        layer = SimpleNamespace(
+            layer_id=0, compress_ratio=1, freqs_cis=freqs_cis, indexer=indexer
+        )
+
+        # 1) PreparedIndexQ short-circuits projection, RoPE and quantization.
+        prepared = dsv4_backend.PreparedIndexQ(
+            packed=torch.arange(t * 32 * 64, dtype=torch.uint8).view(t, 32, 64),
+            scales=torch.ones((t, 32, 2, 2), dtype=torch.uint8),
+            weights=torch.full((t, 32), 2.0, dtype=torch.bfloat16),
+        )
+        p_q, p_s, p_w_bf16 = backend._dsv41_index_q(
+            layer, x, None, pos, native_weights=True, index_q_b=prepared
+        )
+        self.assertIs(p_q, prepared.packed)
+        self.assertIs(p_s, prepared.scales)
+        self.assertEqual(p_w_bf16.dtype, torch.bfloat16)
+        _, _, p_w_f32 = backend._dsv41_index_q(
+            layer, x, None, pos, native_weights=False, index_q_b=prepared
+        )
+        self.assertEqual(p_w_f32.dtype, torch.float32)
+
+        # 2) Strided pre-projected index_q_b reaches fused_index_qw zero-copy.
+        backing = torch.zeros((t, 32768 + 4096), dtype=torch.bfloat16)
+        strided_q = backing[:, 32768:]
+        fused_stub = MagicMock(return_value=("packed", "scales", "weights"))
+        batch_decode = SimpleNamespace(forward_mode=_Mode("decode"))
+        table = SimpleNamespace(
+            get_cos_sin=MagicMock(
+                return_value=(
+                    torch.ones((t, 1, 1, 64), dtype=torch.bfloat16),
+                    torch.zeros((t, 1, 1, 64), dtype=torch.bfloat16),
+                )
+            )
+        )
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=True),
+            patch.object(dsv4_backend.Dsv4NpuRoPE, "for_freqs", return_value=table),
+            patch.object(dsv4_backend.npu_indexer_ops, "fused_index_qw", fused_stub),
+        ):
+            out = backend._dsv41_index_q(
+                layer,
+                x,
+                None,
+                pos,
+                batch_decode,
+                native_weights=True,
+                index_q_b=strided_q,
+            )
+        self.assertEqual(out, ("packed", "scales", "weights"))
+        passed_q = fused_stub.call_args.args[0]
+        self.assertEqual(tuple(passed_q.shape), (t, 32, 128))
+        self.assertEqual(passed_q.stride(), (32768 + 4096, 128, 1))
+        self.assertEqual(passed_q.data_ptr(), strided_q.data_ptr())
+
+        # 3) TP-padding trim slices PreparedIndexQ cleanly via first_rows().
+        trimmed = prepared.first_rows(1)
+        self.assertEqual(tuple(trimmed.packed.shape), (1, 32, 64))
+        self.assertEqual(tuple(trimmed.scales.shape), (1, 32, 2, 2))
+        self.assertEqual(tuple(trimmed.weights.shape), (1, 32))
+
+
+class TestDsv41NpuMultiStreamPrepare(CustomTestCase):
+    def test_dsv41_npu_multi_stream_overlaps_swa_kv_with_q_and_sources(self):
+        from contextlib import contextmanager
+
+        from sglang.srt.environ import envs
+        from sglang.srt.models import deepseek_v4 as dsv4_model
+
+        self.assertFalse(envs.SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION.get())
+
+        events = []
+
+        class _FakeStream:
+            def __init__(self, name):
+                self.name = name
+
+            def wait_stream(self, other):
+                events.append((self.name, "wait_stream", other.name))
+
+        main_stream = _FakeStream("main")
+        kv_stream = _FakeStream("kv")
+        active = [main_stream]
+
+        @contextmanager
+        def _stream_ctx(stream):
+            active.append(stream)
+            try:
+                yield
+            finally:
+                active.pop()
+
+        fake_npu = SimpleNamespace(
+            current_stream=lambda: active[-1],
+            stream=_stream_ctx,
+        )
+
+        t, q_rank, head_dim, n_heads = 2, 8, 16, 2
+        x = torch.randn((t, 12), dtype=torch.bfloat16)
+        positions = torch.tensor([3, 4], dtype=torch.int32)
+        q_out = torch.empty((t, n_heads, head_dim), dtype=torch.bfloat16)
+
+        def record(name, out):
+            events.append((active[-1].name, name))
+            return out
+
+        index_q_tensor = torch.full((t, 32), 3.0, dtype=torch.bfloat16)
+        layer = SimpleNamespace(
+            layer_id=7,
+            alt_streams=[kv_stream, _FakeStream("aux1"), _FakeStream("aux2")],
+            fuse_wqa_wkv=True,
+            q_lora_rank=q_rank,
+            n_local_heads=n_heads,
+            head_dim=head_dim,
+            qk_nope_head_dim=8,
+            q_head_norm=False,
+            compress_ratio=1,
+            compressor=object(),
+            wqkv_a=lambda inp: (
+                record("wqkv_a", torch.ones((t, q_rank + head_dim), dtype=inp.dtype)),
+                None,
+            ),
+            q_norm=lambda inp: record("q_norm", inp),
+            kv_norm=lambda inp: record("kv_norm", inp.clone()),
+            wq_b=lambda inp: (
+                record("wq_b", torch.ones((t, n_heads * head_dim), dtype=inp.dtype)),
+                None,
+            ),
+            indexer=SimpleNamespace(
+                wq_b=lambda inp: (record("indexer_wq_b", index_q_tensor), None)
+            ),
+            _get_npu_rope_position_cache=lambda fb, pos, dtype, inverse=False: record(
+                "rope_cache",
+                (
+                    torch.ones((t, 1, 1, 8), dtype=dtype),
+                    torch.zeros((t, 1, 1, 8), dtype=dtype),
+                ),
+            ),
+        )
+
+        captured_sources = {}
+        attn_backend = SimpleNamespace(
+            store_cache=lambda **kwargs: events.append(
+                (active[-1].name, "store_cache")
+            ),
+            forward_low_ratio_sources=lambda **kwargs: (
+                captured_sources.update(kwargs),
+                events.append((active[-1].name, "forward_low_ratio_sources")),
+            ),
+        )
+        forward_batch = SimpleNamespace(forward_mode=dsv4_backend.ForwardMode.DECODE)
+
+        def fake_rope(tensor, k_tensor, cos, sin, *, qk_nope_dim):
+            tag = "rope_kv" if tensor.shape[1] == 1 else "rope_q"
+            events.append((active[-1].name, tag))
+
+        with (
+            patch.object(torch, "npu", fake_npu, create=True),
+            patch.object(
+                dsv4_model.Dsv4NpuRoPE,
+                "apply_rotary_mul_inplace",
+                side_effect=fake_rope,
+            ),
+        ):
+            q = dsv4_model.MQALayer._forward_prepare_dsv41_multi_stream_npu(
+                layer, x, positions, forward_batch, attn_backend, q_out=q_out
+            )
+
+        self.assertEqual(tuple(q.shape), (t, n_heads, head_dim))
+        self.assertIs(captured_sources["index_q_b"], index_q_tensor)
+        self.assertEqual(
+            events,
+            [
+                ("main", "wqkv_a"),
+                ("main", "q_norm"),
+                ("main", "rope_cache"),
+                ("kv", "wait_stream", "main"),
+                ("kv", "kv_norm"),
+                ("kv", "rope_kv"),
+                ("kv", "store_cache"),
+                ("main", "wq_b"),
+                ("main", "indexer_wq_b"),
+                ("main", "rope_q"),
+                ("main", "forward_low_ratio_sources"),
+                ("main", "wait_stream", "kv"),
+            ],
+        )
+
 
 class TestIndexStepGuards(CustomTestCase):
     def test_candidate_configuration_fails_loudly(self):

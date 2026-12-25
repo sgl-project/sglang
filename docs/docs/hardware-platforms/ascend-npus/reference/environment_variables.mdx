@@ -43,6 +43,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION</code></td>
+      <td>Overlaps DeepSeek-V4.1 SWA KV norm, RoPE, and cache write on a side stream with query projection and low-ratio indexer/compressor work during NPU decode and target verify.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_FUSED_INDEXER_PREP</code></td>
       <td>Enables Triton-Ascend fused Q/K preprocessing (partial RoPE, 128-point Hadamard transform, and per-row INT8 dynamic quantization) with early TP query sharding for the DSA Lightning Indexer. Set to <code>1</code> to enable; defaults to separate CANN operators.</td>
       <td><code>false</code></td>
