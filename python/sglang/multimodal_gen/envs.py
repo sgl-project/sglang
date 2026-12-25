@@ -186,6 +186,7 @@ if TYPE_CHECKING:
     SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT: bool
     SGLANG_ROCM_VAE_NATIVE_CONV3D: bool
     SGLANG_USE_NVENC: bool
+    SGLANG_USE_ROCM_TRITON_MM: bool
 
 
 def get_default_cache_root() -> str:
@@ -524,6 +525,10 @@ _register_bool("SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT")
 _register_bool("SGLANG_ROCM_VAE_NATIVE_CONV3D")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
+# ROCm gfx1151: route large unquantized bf16/fp16 linears through a Triton
+# matmul. Off by default because its different reduction order is not
+# bit-exact with rocBLAS (same fp64 error, different rounding order).
+_register_bool("SGLANG_USE_ROCM_TRITON_MM")
 
 
 # The secondary transformer inherits the primary value, including its default,
