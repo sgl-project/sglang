@@ -915,6 +915,10 @@ def _decode_grouped_att_m_fwd(
     if Lk == 576:
         BLOCK_DMODEL = 512
         BLOCK_DPE = 64
+    elif has_mla and Lk == 320 and Lv == 256:
+        # MLA reuses the latent key tile as V, excluding the rotary suffix.
+        BLOCK_DMODEL = 256
+        BLOCK_DPE = 64
     elif Lk == 288:
         BLOCK_DMODEL = 256
         BLOCK_DPE = 32
