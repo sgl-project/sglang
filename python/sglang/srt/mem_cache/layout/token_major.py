@@ -18,8 +18,21 @@ from typing import List, Optional, Sequence, Tuple
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.decl import DraftPartDecl, MLAGeometry
+
 ENTRY_ALIGN_BYTES = 32
 ROW_ALIGN_BYTES = 16
+
+
+def store_dtype_for(kv_cache_dtype: torch.dtype) -> torch.dtype:
+    """The dtype a KV cache dtype's rows are stored as: fp8 rows as uint8."""
+    if kv_cache_dtype in (
+        torch.float8_e5m2,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+    ):
+        return torch.uint8
+    return kv_cache_dtype
 
 
 def _prod(shape: Sequence[int]) -> int:
@@ -58,11 +71,14 @@ class DensePart(msgspec.Struct, frozen=True, kw_only=True):
     layer_num: int
     row_shape: Tuple[int, ...]
     dtype: torch.dtype
+    layer_offsets: Optional[Tuple[int, ...]] = None
 
     def row_bytes(self) -> int:
         return _prod(self.row_shape) * self.dtype.itemsize
 
     def layer_offset_bytes(self, layer: int) -> int:
+        if self.layer_offsets is not None:
+            return self.layer_offsets[layer]
         return self.offset_bytes + layer * self.layer_stride_bytes
 
 
@@ -92,14 +108,16 @@ class DenseEntryLayout(msgspec.Struct, frozen=True, kw_only=True):
             assert (
                 p.offset_bytes % ROW_ALIGN_BYTES == 0
                 and p.layer_stride_bytes % ROW_ALIGN_BYTES == 0
-                and row % ROW_ALIGN_BYTES == 0
+                and row % p.dtype.itemsize == 0
             ), (
                 f"part {p.name!r}: offset {p.offset_bytes}, layer stride "
-                f"{p.layer_stride_bytes} and row {row} B must all be multiples of "
-                f"{ROW_ALIGN_BYTES} (vector stores)"
+                f"{p.layer_stride_bytes} must be {ROW_ALIGN_BYTES}-byte aligned; "
+                f"the {row}-byte payload must fit its dtype"
             )
+            assert p.layer_offsets is None or len(p.layer_offsets) == p.layer_num
             for l in range(p.layer_num):
                 lo = p.layer_offset_bytes(l)
+                assert lo % ROW_ALIGN_BYTES == 0
                 assert 0 <= lo and lo + row <= self.entry_bytes, (
                     f"part {p.name!r} layer {l} spans [{lo}, {lo + row}) outside "
                     f"the {self.entry_bytes}-byte entry"
@@ -136,7 +154,7 @@ def build_dense_views(
         f"build_dense_views: {num_slots} slots of {layout.entry_bytes} B end at byte "
         f"{end} but the raw buffer holds only {raw.numel() * raw.itemsize} bytes"
     )
-    as_dtype_view = raw.view(part.dtype)
+    as_dtype_view = raw[: raw.numel() // itemsize * itemsize].view(part.dtype)
     stride = (layout.entry_bytes // itemsize, *_contiguous_strides(part.row_shape))
     views: List[torch.Tensor] = []
     for layer in range(part.layer_num):
@@ -209,7 +227,7 @@ def build_mamba_entry_views(
         f"misaligned mamba spec: anchor_bytes={anchor_bytes} is not a multiple "
         f"of the conv-state itemsize {conv_itemsize} B"
     )
-    as_conv_dtype = raw.view(conv_dtype)
+    as_conv_dtype = raw[: raw.numel() // conv_itemsize * conv_itemsize].view(conv_dtype)
     conv_slot_stride_elems = entry_bytes // conv_itemsize
 
     offset_bytes_within_entry = offset_bytes
@@ -257,7 +275,7 @@ def build_mamba_entry_views(
         f"temporal-state itemsize {itemsize} B"
     )
     offset_elems = (anchor_bytes + offset_bytes_within_entry) // itemsize
-    as_temporal_dtype = raw.view(temporal_dtype)
+    as_temporal_dtype = raw[: raw.numel() // itemsize * itemsize].view(temporal_dtype)
     stride = (
         inner_shape_bytes // itemsize,
         entry_bytes // itemsize,
@@ -269,3 +287,94 @@ def build_mamba_entry_views(
         storage_offset=offset_elems,
     )
     return conv_views, temporal_view
+
+
+def _draft_row_strides(part: DraftPartDecl) -> Tuple[int, ...]:
+    """The aligned bytes of each row a fused draft lane keeps per token: its
+    latent row (MLA geometry), else its K and V rows."""
+    g = part.geometry
+    itemsize = store_dtype_for(g.kv_cache_dtype).itemsize
+    if isinstance(g, MLAGeometry):
+        return (align_part_offset((g.kv_lora_rank + g.qk_rope_head_dim) * itemsize),)
+    return (
+        align_part_offset(g.head_num * g.head_dim * itemsize),
+        align_part_offset(g.head_num * g.v_head_dim * itemsize),
+    )
+
+
+def draft_rows_bytes(part: DraftPartDecl) -> int:
+    """A fused draft part's bytes per token, before the host entry's alignment."""
+    return part.lane_num * sum(_draft_row_strides(part))
+
+
+def draft_rows(part: DraftPartDecl, offset_bytes: int) -> Tuple[DensePart, ...]:
+    """A fused draft part's rows, laid out from ``offset_bytes`` inside the
+    host entry: one latent row per lane (``draft_kv``) for an MLA geometry,
+    else a K and a V row per lane (``draft_k``, ``draft_v``)."""
+    g = part.geometry
+    store_dtype = store_dtype_for(g.kv_cache_dtype)
+    strides = _draft_row_strides(part)
+    if isinstance(g, MLAGeometry):
+        shapes = {"draft_kv": (1, g.kv_lora_rank + g.qk_rope_head_dim)}
+    else:
+        shapes = {
+            "draft_k": (g.head_num, g.head_dim),
+            "draft_v": (g.head_num, g.v_head_dim),
+        }
+    return tuple(
+        DensePart(
+            name=name,
+            offset_bytes=offset_bytes + sum(strides[:i]),
+            layer_stride_bytes=sum(strides),
+            layer_num=part.lane_num,
+            row_shape=shape,
+            dtype=store_dtype,
+        )
+        for i, (name, shape) in enumerate(shapes.items())
+    )
+
+
+def replicated_token_layout(parts, draft: DraftPartDecl):
+    """Keep target rows intact across equal-width replicated draft entries.
+
+    Target rows are greedily balanced across the replicas' padding prefixes.
+    A target token strides over every replica; draft tokens stride over one.
+    """
+    replicas = draft.token_replicas
+    used = [0] * replicas
+    offsets = {p.name: [None] * p.layer_num for p in parts}
+    rows = sorted(
+        (
+            (p.row_bytes(), p.name, layer, p)
+            for p in parts
+            for layer in range(p.layer_num)
+        ),
+        key=lambda row: (-row[0], row[1], row[2]),
+    )
+    for nbytes, name, layer, part in rows:
+        bucket = min(range(replicas), key=used.__getitem__)
+        offsets[name][layer] = (bucket, used[bucket])
+        used[bucket] += align_part_offset(nbytes)
+    prefix = max(used)
+    stride = align_entry_bytes(prefix + draft_rows_bytes(draft))
+    target = tuple(
+        msgspec.structs.replace(
+            p,
+            layer_offsets=tuple(
+                bucket * stride + offset for bucket, offset in offsets[p.name]
+            ),
+        )
+        for p in parts
+    )
+    draft_parts = draft_rows(draft, prefix)
+    all_draft = tuple(
+        msgspec.structs.replace(
+            p, name=f"{p.name}.{r}", offset_bytes=p.offset_bytes + r * stride
+        )
+        for r in range(replicas)
+        for p in draft_parts
+    )
+    return (
+        DenseEntryLayout(entry_bytes=stride * replicas, parts=target + all_draft),
+        DenseEntryLayout(entry_bytes=stride, parts=draft_parts),
+    )

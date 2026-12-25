@@ -12,9 +12,10 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
 # CUDA; the presence of the optional sgl_kernel AOT extension does not reroute
 # GDN decode through srt.layers.attention.mamba.causal_conv1d.
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=7, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=7, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=5, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def _reference(
@@ -57,6 +58,25 @@ def _reference(
     z = qkvz[:, qkv_dim:].reshape(-1, num_v_heads, head_v_dim).contiguous()
     b, a = ba.split([num_v_heads, num_v_heads], dim=-1)
     return out, z, b.contiguous(), a.contiguous(), state_out
+
+
+def _run_update_pair(qkvz, ba, state, weight, bias, indices, **kwargs):
+    ref = _reference(qkvz, ba, state, weight, bias, indices, **kwargs)
+    state_test = state.clone(memory_format=torch.preserve_format)
+    out, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
+        qkvz, ba, state_test, weight, bias, indices, **kwargs
+    )
+    torch.cuda.synchronize()
+    return (out, z, b, a, state_test), ref
+
+
+def _assert_update_close(actual, ref, atol):
+    out, z, b, a, state = actual
+    torch.testing.assert_close(out, ref[0], rtol=0, atol=atol)
+    torch.testing.assert_close(z, ref[1], rtol=0, atol=0)
+    torch.testing.assert_close(b, ref[2], rtol=0, atol=0)
+    torch.testing.assert_close(a, ref[3], rtol=0, atol=0)
+    torch.testing.assert_close(state, ref[4], rtol=0, atol=0)
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
@@ -141,7 +161,7 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
             indices[-1] = -1
         indices = indices.to(torch.int32)
 
-        ref = _reference(
+        actual, ref = _run_update_pair(
             qkvz,
             ba,
             state,
@@ -154,21 +174,7 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
             head_v_dim=head_v_dim,
             activation=activation,
         )
-        state_test = state.clone(memory_format=torch.preserve_format)
-        out, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
-            qkvz,
-            ba,
-            state_test,
-            weight,
-            bias,
-            indices,
-            qkv_dim=qkv_dim,
-            v_dim=v_dim,
-            num_v_heads=num_v_heads,
-            head_v_dim=head_v_dim,
-            activation=activation,
-        )
-        torch.cuda.synchronize()
+        out, _, b, a, state_test = actual
 
         atol = 2e-2 if dtype == torch.bfloat16 else 3e-3
         output_max_diff = (out.float() - ref[0].float()).abs().max().item()
@@ -180,11 +186,7 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
             f"state_max_diff={state_max_diff:.8g}",
             flush=True,
         )
-        torch.testing.assert_close(out, ref[0], rtol=0, atol=atol)
-        torch.testing.assert_close(z, ref[1], rtol=0, atol=0)
-        torch.testing.assert_close(b, ref[2], rtol=0, atol=0)
-        torch.testing.assert_close(a, ref[3], rtol=0, atol=0)
-        torch.testing.assert_close(state_test, ref[4], rtol=0, atol=0)
+        _assert_update_close(actual, ref, atol)
         self.assertEqual(b.data_ptr() % 32, 0)
         self.assertEqual(a.data_ptr() % 32, 0)
 
@@ -261,24 +263,9 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
         state = torch.randn(batch + 1, qkv_dim, 3, device="cuda", dtype=torch.bfloat16)
         initial_state = state.clone()
         indices = torch.arange(batch, device="cuda", dtype=torch.int32)
-        # Compile before capture; Triton compilation itself is not graph-safe.
-        fused_qkvzba_causal_conv1d_update_contiguous(
-            qkvz,
-            ba,
-            state,
-            weight,
-            None,
-            indices,
-            qkv_dim=qkv_dim,
-            v_dim=v_dim,
-            num_v_heads=num_v_heads,
-            head_v_dim=head_v_dim,
-            activation="silu",
-        )
-        state.copy_(initial_state)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = fused_qkvzba_causal_conv1d_update_contiguous(
+
+        def run():
+            return fused_qkvzba_causal_conv1d_update_contiguous(
                 qkvz,
                 ba,
                 state,
@@ -291,6 +278,13 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
                 head_v_dim=head_v_dim,
                 activation="silu",
             )
+
+        # Compile before capture; Triton compilation itself is not graph-safe.
+        run()
+        state.copy_(initial_state)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
         state.copy_(initial_state)
         graph.replay()
         ref_state = initial_state.clone()
@@ -329,7 +323,7 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
         indices = torch.tensor([-2, -1, state.shape[0], 1], device="cuda")
         indices = indices.to(torch.int32)
 
-        ref = _reference(
+        actual, ref = _run_update_pair(
             qkvz,
             ba,
             state,
@@ -342,27 +336,7 @@ class TestGDNDecodeFusedProjectionConv1D(unittest.TestCase):
             head_v_dim=head_v_dim,
             activation="silu",
         )
-        state_test = state.clone()
-        out, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
-            qkvz,
-            ba,
-            state_test,
-            weight,
-            None,
-            indices,
-            qkv_dim=qkv_dim,
-            v_dim=v_dim,
-            num_v_heads=num_v_heads,
-            head_v_dim=head_v_dim,
-            activation="silu",
-        )
-        torch.cuda.synchronize()
-
-        torch.testing.assert_close(out, ref[0], rtol=0, atol=2e-2)
-        torch.testing.assert_close(z, ref[1], rtol=0, atol=0)
-        torch.testing.assert_close(b, ref[2], rtol=0, atol=0)
-        torch.testing.assert_close(a, ref[3], rtol=0, atol=0)
-        torch.testing.assert_close(state_test, ref[4], rtol=0, atol=0)
+        _assert_update_close(actual, ref, atol=2e-2)
 
     def test_fp8_activation_is_an_explicit_fallback(self):
         if not hasattr(torch, "float8_e4m3fn"):

@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.kernels.ops.attention.unlimited_ocr_dash.page2d_rope import (
+from sglang.kernels.ops.attention.unlimited_ocr_dash.dispatch import (
     apply_page2d_rope_pair,
 )
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
@@ -22,12 +22,13 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from sglang.srt.managers.mm_utils import general_mm_embed_routine
-from sglang.srt.managers.schedule_batch import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
@@ -40,7 +41,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEmbeddings
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -397,17 +397,6 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             ]
         ):
             return super()._encode_ocr1_features(images)
-
-    def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
-        """Batch matching crop geometries; encode mixed geometries separately."""
-        if (
-            len(mm_items) == 1
-            or len({tuple(item.images_crop.shape) for item in mm_items}) == 1
-        ):
-            return super()._process_image_input(mm_items)
-        encode_one = super()._process_image_input
-        features = [encode_one([item]) for item in mm_items]
-        return torch.cat(features, dim=0)
 
     # SAM's relative-position bias is about 0.4 GiB per 1024px image; cap
     # vision batches at eight to bound memory.

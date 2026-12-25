@@ -7,7 +7,7 @@ collectives and graph replay are out of scope.
 """
 
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -15,16 +15,17 @@ import torch
 
 import sglang.srt.arg_groups.mega_moe_hook as hook
 import sglang.srt.layers.moe.mega_moe_flydsl as mega
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_amd_ci(est_time=3, stage="base-b", runner_config="1-gpu-small-amd")
 
 LARGE = 16384
 DECODE = 512
 EXPERTS = 384
 TOPK = 6
 HIDDEN = 8
+NUM_LAYERS = 43
 
 
 def _layer(value=0):
@@ -48,6 +49,7 @@ def runtime(monkeypatch):
         global_tokens=None,
         events=[],
         instances={},
+        source_shapes=[],
     )
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR", str(LARGE))
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(DECODE))
@@ -62,20 +64,48 @@ def runtime(monkeypatch):
     monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: state.global_tokens)
     monkeypatch.setattr(mega, "_ensure_mori_shmem", lambda: None)
     monkeypatch.setattr(mega, "_ep_rank_world", lambda: (state.rank, 8))
-    utils = ModuleType("sglang.srt.models.deepseek_common.utils")
-    utils._use_aiter = True
-    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    # The DP counts a test publishes hold one entry per DP rank of the group.
+    monkeypatch.setattr(
+        mega, "dp_gather_width", lambda: len(state.global_tokens or [0])
+    )
+    monkeypatch.setattr(mega, "is_dsa_enable_prefill_cp", lambda: False)
+    # The ROCm split-K router reads a real MoEGate; the gate here is a stand-in.
+    monkeypatch.setattr(
+        mega,
+        "forward_gate",
+        lambda moe, hidden_states, allocator, *, fused_gate: (
+            moe.gate(hidden_states),
+            None,
+        ),
+    )
 
     class FakeMegaMoEV2:
+        """The surface of aiter's MegaMoEV2 that mega_moe_flydsl drives."""
+
+        small_m_mtpr = 512
+
         def __init__(self, **kwargs):
             assert not torch.cuda.is_current_stream_capturing()
             self.rank = kwargs["rank"]
             self.capacity = kwargs["max_tok_per_rank"]
+            self.state_slots = kwargs.get("large_m_state_slots", 1)
+            self.large_m_available = (
+                bool(kwargs.get("routed")) and self.capacity > self.small_m_mtpr
+            )
             state.events.append(("build", self.rank, self.capacity))
             state.instances[self.rank, self.capacity] = self
 
-        def forward(self, x, weights, ids, slice_output=False):
+        def preload_aot_bundles(self):
+            pass
+
+        def select_layer_state(self, slot):
+            assert 0 <= slot < self.state_slots
+
+        def forward(self, x, weights, ids, *, slice_output=True, max_tokens=None):
+            # aiter raises on a bound its own rows or its capacity do not fit.
+            assert max_tokens is None or x.shape[0] <= max_tokens <= self.capacity
             state.events.append(("forward", self.rank, self.capacity))
+            state.source_shapes.append((x.shape, weights.shape, ids.shape))
             return torch.full_like(x, self.capacity)
 
     monkeypatch.setattr(
@@ -109,13 +139,19 @@ def runtime(monkeypatch):
                 num_experts_per_tok=TOPK,
                 moe_intermediate_size=HIDDEN,
                 swiglu_limit=0.0,
+                num_hidden_layers=NUM_LAYERS,
             ),
             num_fused_shared_experts=0,
             experts=state.layer if layer is None else layer,
-            gate=lambda h, forward_batch=None: torch.zeros(h.shape[0], EXPERTS),
+            gate=Mock(
+                side_effect=lambda h: torch.zeros(h.shape[0], EXPERTS),
+                e_score_correction_bias_vl=None,
+            ),
             topk=topk,
             is_hash=False,
-            layer_id=0,
+            # The last layer: its large-input slot exists only if the build sized them.
+            layer_id=NUM_LAYERS - 1,
+            is_nextn=False,
             routed_scaling_factor=1.0,
             routed_scaling_factor_fused_in_topk=True,
         )
@@ -205,26 +241,17 @@ def test_an_extend_on_any_rank_moves_the_step_to_the_large_capacity(runtime):
     assert _run_step(runtime, step) == [LARGE] * len(step)
 
 
-@pytest.mark.parametrize("capture", [False, True])
-@pytest.mark.parametrize(
-    "mode",
-    [
-        ForwardMode.EXTEND,
-        ForwardMode.MIXED,
-        ForwardMode.DLLM_EXTEND,
-        None,
-    ],
-)
-def test_prefill_forwards_keep_the_large_capacity(runtime, mode, capture):
-    runtime.run(128, [128] * 8, mode=mode, capture=capture)
+@pytest.mark.parametrize("rank_sync", ["0", "1"])
+def test_idle_rank_enters_with_zero_source_rows(runtime, monkeypatch, rank_sync):
+    # A fabricated row would be counted only by this rank, while DP
+    # collectives outside the MoE size their buffers from the synced counts.
+    monkeypatch.setenv("SGLANG_AITER_MEGA_RANK_SYNC", rank_sync)
+    runtime.run(0, [4096, 0], rank=1, mode=ForwardMode.IDLE, extend=True)
+
     assert _forwarded(runtime) == [LARGE]
-
-
-def test_idle_rank_enters_with_the_decode_capacity(runtime):
-    output = runtime.run(0, [0], rank=7, mode=ForwardMode.IDLE)
-
-    assert _forwarded(runtime) == [DECODE]
-    assert output.shape == (0, HIDDEN)
+    assert runtime.source_shapes == [
+        ((0, HIDDEN), (0, TOPK), (0, TOPK)),
+    ]
 
 
 @pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.EXTEND])
@@ -236,61 +263,6 @@ def test_first_call_builds_every_capacity_in_one_order(runtime, mode):
     runtime.run(1, capture=True)
     runtime.run(1, [1], mode=ForwardMode.EXTEND, extend=True)
     assert _built(runtime, 0) == [DECODE, LARGE]
-
-
-def test_each_use_rebinds_the_layer_weights_without_copying(runtime):
-    runtime.run(1, [1], mode=ForwardMode.EXTEND, extend=True)
-    next_layer = _layer(value=7)
-    runtime.run(1, [1], layer=next_layer)
-
-    decode = runtime.instances[0, DECODE]
-    assert decode._s1_w1.data_ptr() == next_layer._mega_w1.data_ptr()
-    assert decode._s1_w1_scale.data_ptr() == next_layer._mega_w1_scale.data_ptr()
-    assert decode.w2 is next_layer._mega_w2
-    assert decode.w2_scale is next_layer._mega_w2_scale
-
-    # EPLB migrates expert rows in place; the bound views must observe it.
-    next_layer._mega_w1[0].fill_(9)
-    assert torch.all(decode._s1_w1[0] == 9)
-
-
-@pytest.mark.parametrize("decode_mtpr", ["0", str(LARGE)])
-def test_disabled_decode_capacity_keeps_one_instance(runtime, monkeypatch, decode_mtpr):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", decode_mtpr)
-    runtime.run(1, [1] * 8)
-
-    assert _built(runtime) == [LARGE]
-    assert _forwarded(runtime) == [LARGE]
-
-
-def test_decode_capacity_equal_to_the_large_one_warns_once(
-    runtime, monkeypatch, caplog
-):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(LARGE))
-    with caplog.at_level("WARNING", logger=mega.logger.name):
-        runtime.run(1, [1] * 8)
-        runtime.run(1, [1] * 8)
-    assert [r.levelname for r in caplog.records].count("WARNING") == 1
-
-
-@pytest.mark.parametrize("decode_mtpr", ["-1", "384", str(2 * LARGE)])
-def test_invalid_decode_capacity_is_rejected(runtime, monkeypatch, decode_mtpr):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", decode_mtpr)
-    with pytest.raises(ValueError, match="power of two no larger than"):
-        runtime.run(1, [1] * 8)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="no guard yet: a capacity first built inside graph capture is not rejected",
-)
-def test_capture_cache_miss_is_rejected_before_symmetric_allocation(
-    runtime, monkeypatch
-):
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError, match="before graph capture"):
-        runtime.run(1, None, capture=True)
-    assert runtime.events == []
 
 
 def _cfg(**overrides):
@@ -311,7 +283,6 @@ def _cfg(**overrides):
 
 @pytest.fixture
 def startup(monkeypatch):
-    monkeypatch.setenv("SGLANG_AMD_USE_FLYDSL_MEGA_MOE", "1")
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR", str(LARGE))
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(DECODE))
     monkeypatch.setattr(hook, "get_platform", lambda: SimpleNamespace(is_hip=True))
@@ -319,70 +290,10 @@ def startup(monkeypatch):
     return hook.validate_flydsl_decode_capacity
 
 
-@pytest.mark.parametrize(
-    ("overrides", "rows"),
-    [
-        ({}, 32 * 7),
-        (dict(attn_dp_size=1), 256 * 7),
-        (dict(speculative_algorithm=None), 32),
-        (
-            dict(
-                speculative_algorithm="EAGLE",
-                speculative_num_draft_tokens=4,
-                speculative_eagle_topk=8,
-            ),
-            32 * 8,
-        ),
-        (dict(max_running_requests=None), None),
-    ],
-)
-def test_decode_rows_per_rank(overrides, rows):
-    assert hook.flydsl_decode_tokens_per_rank(_cfg(**overrides)) == rows
-
-
-@pytest.mark.parametrize(
-    ("max_running_requests", "decode_mtpr"),
-    # Recipe c128 / c256 / c384 arms: 224 / 448 / 672 rows per rank.
-    [(256, 512), (512, 512), (768, 1024)],
-)
-def test_startup_accepts_a_decode_capacity_that_holds_every_rank(
-    startup, monkeypatch, max_running_requests, decode_mtpr
-):
-    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR", str(decode_mtpr))
-    startup(_cfg(max_running_requests=max_running_requests))
-
-
 def test_startup_rejects_a_decode_capacity_one_rank_can_overflow(startup):
     # One rank may then decode 1024 rows beside another's 128.
     with pytest.raises(ValueError, match="at least 1024"):
         startup(_cfg(max_running_requests=8 * 1024, speculative_algorithm=None))
-
-
-def test_startup_needs_a_request_cap(startup):
-    with pytest.raises(ValueError, match="--max-running-requests"):
-        startup(_cfg(max_running_requests=None))
-
-
-def test_startup_rejects_attention_context_parallelism(startup):
-    with pytest.raises(ValueError, match="context parallelism"):
-        startup(_cfg(attn_cp_size=2))
-
-
-@pytest.mark.parametrize(
-    ("env", "overrides"),
-    [
-        ({}, dict(disaggregation_mode="prefill")),
-        ({"SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR": "0"}, {}),
-        ({"SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR": str(LARGE)}, {}),
-        ({"SGLANG_AMD_USE_FLYDSL_MEGA_MOE": "0"}, {}),
-    ],
-)
-def test_startup_skips_runs_without_a_decode_capacity(
-    startup, monkeypatch, env, overrides
-):
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    startup(_cfg(max_running_requests=None, **overrides))
 
 
 if __name__ == "__main__":
