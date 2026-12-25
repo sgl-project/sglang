@@ -98,7 +98,7 @@ def _reference(q, k_pool, v_pool, req_to_token, indices, seq_lens, row_req, scal
 
 
 def _make_backend(k_pool, v_pool, req_to_token, graph_rows: int = 0):
-    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend = QwenSparseAttnBackend(runner=None)
     backend.token_to_kv_pool = routed(
         SimpleNamespace(
             get_key_buffer=lambda _: k_pool, get_value_buffer=lambda _: v_pool
