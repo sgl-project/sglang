@@ -14,5 +14,7 @@ def load_ipc_a2a_sync():
             ("spin_wait", "ipc_a2a::spin_wait"),
             ("bump_signal", "ipc_a2a::bump_signal"),
             ("wait_peers", "ipc_a2a::wait_peers"),
+            ("split_copy_qkv_2rank", "ipc_a2a::split_copy_qkv_2rank"),
+            ("split_copy_output_2rank", "ipc_a2a::split_copy_output_2rank"),
         ],
     )

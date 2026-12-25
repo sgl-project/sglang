@@ -2024,6 +2024,10 @@ class USPAttention(nn.Module):
             or not supports_pipelined_attention(self.backend, self.attn_impl, q.device)
             or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
+            or (
+                is_in_breakable_cuda_graph()
+                and _can_capture_2rank_ipc_dense_attention(self, (q, k, v), {})
+            )
         ):
             return None
         route: str | None = None
@@ -3206,7 +3210,116 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             and not has_dynamic_or_masked_kwargs
         ):
             return True
+
+    if _can_capture_2rank_ipc_dense_attention(attn_layer, args, kwargs):
+        return True
     return False
+
+
+def _can_capture_2rank_ipc_dense_attention(
+    attn_layer, args: tuple, kwargs: dict
+) -> bool:
+    """Whether a 2-rank NVLink IPC dense USPAttention call can be captured in BCG.
+
+    Pre-warmed 2-rank IPC exchanges use device-side sequence counters and
+    peer-mapped staging buffers (no host syncs or dynamic allocations during
+    capture), so explicit ``capture_dense_attention=True`` dense attention layers
+    can stay inside a single captured CUDA graph segment across NVLink peers.
+    """
+    if (
+        getattr(attn_layer, "capture_dense_attention", False) is not True
+        or not isinstance(attn_layer, USPAttention)
+        or isinstance(attn_layer, UlyssesAttention_VSA)
+        or not current_platform.is_cuda()
+        or _safe_sequence_parallel_world_size() != 2
+        or get_ulysses_parallel_world_size() != 2
+        or get_ring_parallel_world_size() != 1
+        or getattr(attn_layer, "enable_packed_qkv_input_a2a", False)
+        or getattr(attn_layer, "skip_sequence_parallel", False)
+        or bool(kwargs.get("skip_sequence_parallel_override", False))
+        or ulysses_fp8_exchange.request_wants_fp8_exchange()
+    ):
+        return False
+
+    attn_impl = getattr(attn_layer, "attn_impl", None)
+    offer = getattr(attn_impl, "ulysses_qkv_format", None)
+    if (
+        envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
+        and offer is not None
+        and len(args) >= 3
+        and offer(args[0], args[1], args[2], get_sp_group().ulysses_group) is not None
+    ):
+        return False
+
+    if attn_layer.backend in (
+        AttentionBackendEnum.TORCH_SDPA,
+        AttentionBackendEnum.TORCH_CUDNN_SDPA,
+        AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+    ):
+        pass
+    elif attn_layer.backend == AttentionBackendEnum.FA:
+        from sglang.kernels.arch import current_arch
+
+        if not (
+            current_arch().is_sm(9, 0)
+            and isinstance(attn_impl, _fa_backend.FlashAttentionImpl)
+            and _fa_backend.fa_ver == 3
+            and not attn_impl._request_skip_softmax_threshold()[0]
+        ):
+            return False
+    else:
+        return False
+
+    if len(args) < 3:
+        return False
+    q, k, v = args[0], args[1], args[2]
+    if not (
+        isinstance(q, torch.Tensor)
+        and isinstance(k, torch.Tensor)
+        and isinstance(v, torch.Tensor)
+        and q.is_cuda
+        and q.ndim == 4
+        and k.ndim == 4
+        and v.ndim == 4
+        and q.dtype == k.dtype == v.dtype
+        and q.shape[0] == k.shape[0] == v.shape[0]
+        and q.shape[2] % 2 == 0
+        and k.shape[2] % 2 == 0
+        and v.shape[2] % 2 == 0
+    ):
+        return False
+
+    has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
+    has_dynamic_or_masked_kwargs = any(
+        kwargs.get(key) is not None
+        for key in (
+            "attn_mask",
+            "attn_mask_meta",
+            "seq_lens",
+            "replicated_q",
+            "replicated_k",
+            "replicated_v",
+            "q_prefix",
+            "k_prefix",
+            "v_prefix",
+        )
+    ) or any(
+        bool(kwargs.get(key))
+        for key in (
+            "num_replicated_prefix",
+            "num_replicated_suffix",
+            "num_replicated_kv_prefix",
+            "qkv_pre_all_to_all",
+        )
+    )
+    if has_extra_pos_args or has_dynamic_or_masked_kwargs:
+        return False
+
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+        _ipc_ready_group,
+    )
+
+    return _ipc_ready_group() is not None
 
 
 def _make_breakable_attention_forward(forward_method):

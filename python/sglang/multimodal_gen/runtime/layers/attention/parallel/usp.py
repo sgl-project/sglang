@@ -203,6 +203,30 @@ def _ipc_ready_group():
     return group if ipc_a2a_ready(group) else None
 
 
+def _uint4_row_strides(t: torch.Tensor, half_heads: int) -> tuple[int, int, int] | None:
+    """Return ``(stride_b_vec, stride_s_vec, half_vec)`` in 16B ``uint4`` units if aligned."""
+    es = t.element_size()
+    if 16 % es != 0:
+        return None
+    elems_per_vec = 16 // es
+    if t.stride(-1) != 1 or t.stride(2) != t.shape[3]:
+        return None
+    half_elems = half_heads * t.shape[3]
+    if (
+        half_elems == 0
+        or half_elems % elems_per_vec != 0
+        or t.stride(1) % elems_per_vec != 0
+        or t.stride(0) % elems_per_vec != 0
+        or t.data_ptr() % 16 != 0
+    ):
+        return None
+    return (
+        t.stride(0) // elems_per_vec,
+        t.stride(1) // elems_per_vec,
+        half_elems // elems_per_vec,
+    )
+
+
 def _ipc_varlen_fast(x, seq_lens, head_dim, direction):
     """2-rank IPC path for the varlen A2A pair; None when unavailable."""
     if head_dim != 2:
@@ -242,26 +266,53 @@ def _ipc_varlen_fast(x, seq_lens, head_dim, direction):
         return None
     local, peer = pair
     slot = IPC_A2A.next_slot()
+    out = local[slot].narrow(0, 0, n_out).view(b, my_len, 2 * h_local, d)
+    vec_meta = (
+        _uint4_row_strides(x, h_local)
+        if my_len == peer_len
+        and local[slot].data_ptr() % 16 == 0
+        and peer[slot].data_ptr() % 16 == 0
+        else None
+    )
+    if vec_meta is not None:
+        x_sb, x_ss, hv = vec_meta
+        IPC_A2A.ops.split_copy_output_2rank(
+            x, local[slot], peer[slot], x_sb, x_ss, hv, r
+        )
+        IPC_A2A.signal_and_wait()
+        return out
     pst = peer[slot].narrow(0, 0, n_peer_out).view(b, peer_len, 2 * h_local, d)
     pst[:, :, r * h_local : (r + 1) * h_local].copy_(
         x.narrow(1, off[1 - r], peer_len), non_blocking=True
     )
     IPC_A2A.signal()
-    out = local[slot].narrow(0, 0, n_out).view(b, my_len, 2 * h_local, d)
     out[:, :, r * h_local : (r + 1) * h_local].copy_(x.narrow(1, off[r], my_len))
     IPC_A2A.wait()
     return out
 
 
-def _ipc_input_a2a_qkv(q, k, v):
-    """The three input A2As of one attention as a single IPC exchange;
-    None when unavailable."""
+def _ipc_input_a2a_qkv_general(q, k, v):
+    """Direct-staging 2-rank IPC input A2A for equal or unequal Q/K/V shapes.
+
+    Writes peer head-halves straight into ``peer[slot]`` via one batched
+    ``_foreach_copy_``, signals the peer, overlaps local head-half copies into
+    ``local[slot]``, waits, and returns gathered ``(q, k, v)`` staging views
+    directly without intermediate send/output allocations or post-wait copies.
+    """
     if get_ulysses_parallel_world_size() != 2:
         return None
-    # One staging slot is sized from `q` and reused for all three, so unequal
-    # k/v lengths would copy mismatched extents into it. The general exchange
-    # guards the same way and handles them.
-    if q.shape != k.shape or q.shape != v.shape:
+    if (
+        q.ndim != 4
+        or k.ndim != 4
+        or v.ndim != 4
+        or q.dtype != k.dtype
+        or q.dtype != v.dtype
+        or q.shape[0] != k.shape[0]
+        or q.shape[0] != v.shape[0]
+        or q.shape[2] % 2 != 0
+        or k.shape[2] % 2 != 0
+        or v.shape[2] % 2 != 0
+    ):
         return None
     group = _ipc_ready_group()
     if group is None:
@@ -270,27 +321,85 @@ def _ipc_input_a2a_qkv(q, k, v):
         IPC_A2A,
     )
 
-    b, s_local, h_global, d = q.shape
-    half = h_global // 2
     r = IPC_A2A.rank
-    n = b * s_local * half * d
-    pair = IPC_A2A.get_staging(3 * n, 3 * n, q.dtype, group)
+    meta = []
+    n_tot = 0
+    for t in (q, k, v):
+        b, s_local, h_global, d = t.shape
+        half = h_global // 2
+        n_gathered = b * 2 * s_local * half * d
+        meta.append((t, b, s_local, half, d, n_tot, n_gathered))
+        n_tot += n_gathered
+
+    pair = IPC_A2A.get_staging(n_tot, n_tot, q.dtype, group)
     if pair is None:
         return None
     local, peer = pair
     slot = IPC_A2A.next_slot()
-    outs = []
-    for i, t in enumerate((q, k, v)):
-        send = t[:, :, (1 - r) * half : (2 - r) * half].contiguous()
-        peer[slot].narrow(0, i * n, n).copy_(send.view(-1), non_blocking=True)
-        out = t.new_empty(b, 2 * s_local, half, d)
-        out.narrow(1, r * s_local, s_local).copy_(t[:, :, r * half : (r + 1) * half])
-        outs.append(out)
-    IPC_A2A.signal_and_wait()
-    for i, out in enumerate(outs):
-        theirs = local[slot].narrow(0, i * n, n).view(b, s_local, half, d)
-        out.narrow(1, (1 - r) * s_local, s_local).copy_(theirs)
+
+    outs = [
+        local[slot].narrow(0, off, n_gathered).view(b, 2 * s_local, half, d)
+        for _, b, s_local, half, d, off, n_gathered in meta
+    ]
+    es = q.element_size()
+    elems_per_vec = 16 // es if 16 % es == 0 else 0
+    if (
+        elems_per_vec > 0
+        and local[slot].data_ptr() % 16 == 0
+        and peer[slot].data_ptr() % 16 == 0
+        and meta[1][5] % elems_per_vec == 0
+        and meta[2][5] % elems_per_vec == 0
+    ):
+        vq = _uint4_row_strides(q, meta[0][3])
+        vk = _uint4_row_strides(k, meta[1][3])
+        vv = _uint4_row_strides(v, meta[2][3])
+        if vq is not None and vk is not None and vv is not None:
+            IPC_A2A.ops.split_copy_qkv_2rank(
+                q,
+                k,
+                v,
+                local[slot],
+                peer[slot],
+                vq[0],
+                vq[1],
+                vq[2],
+                vk[0],
+                vk[1],
+                vk[2],
+                meta[1][5] // elems_per_vec,
+                vv[0],
+                vv[1],
+                vv[2],
+                meta[2][5] // elems_per_vec,
+                r,
+            )
+            IPC_A2A.signal_and_wait()
+            return tuple(outs)
+
+    peer_dsts, peer_srcs = [], []
+    loc_dsts, loc_srcs = [], []
+    for (t, b, s_local, half, d, off, n_gathered), out in zip(meta, outs):
+        pst = peer[slot].narrow(0, off, n_gathered).view(b, 2 * s_local, half, d)
+        peer_dsts.append(pst.narrow(1, r * s_local, s_local))
+        peer_srcs.append(t[:, :, (1 - r) * half : (2 - r) * half])
+        loc_dsts.append(out.narrow(1, r * s_local, s_local))
+        loc_srcs.append(t[:, :, r * half : (r + 1) * half])
+
+    torch._foreach_copy_(peer_dsts, peer_srcs)
+    IPC_A2A.signal()
+    torch._foreach_copy_(loc_dsts, loc_srcs)
+    IPC_A2A.wait()
     return tuple(outs)
+
+
+def _ipc_input_a2a_qkv(q, k, v):
+    """The three input A2As of one self-attention as a single IPC exchange;
+    None when unavailable."""
+    if get_ulysses_parallel_world_size() != 2:
+        return None
+    if q.shape != k.shape or q.shape != v.shape:
+        return None
+    return _ipc_input_a2a_qkv_general(q, k, v)
 
 
 def _ipc_input_a2a_qkv_segmented(txt_q, img_q, txt_k, img_k, txt_v, img_v, local_pad):
@@ -726,6 +835,10 @@ def _usp_input_all_to_all_qkv(
         fast = flashinfer_ulysses.exchange_qkv(q, k, v, get_sp_group().ulysses_group)
         if fast is not None:
             return fast
+        if world_size == 2:
+            fast = _ipc_input_a2a_qkv_general(q, k, v)
+            if fast is not None:
+                return fast
     if not _can_use_packed_qkv_a2a_4d(q, k, v, world_size):
         return (
             _usp_input_all_to_all(q, head_dim=2),
