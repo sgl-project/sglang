@@ -1748,9 +1748,36 @@ def test_activation_scale_is_shared_across_token_blocks(block_m, tail):
         torch.testing.assert_close(scales[:, 0], torch.full((tokens,), 0.5))
 
 
+@pytest.mark.skipif(not is_nvidia_cuda, reason="requires NVIDIA CUDA")
+def test_block_fp8_activation_quantizer_tracks_the_sm90_capability():
+    """The fused quantizer follows SM90+, not only the SM103 it was written on."""
+    from sglang.kernels.ops import diffusion
+
+    calls = []
+
+    def counted(*args):
+        calls.append(args[0].shape)
+
+    x = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    for capability, fused in (
+        ((8, 9), False),
+        ((9, 0), True),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((12, 0), True),
+    ):
+        calls.clear()
+        with (
+            patch("torch.cuda.get_device_capability", return_value=capability),
+            patch.object(diffusion, "quantize_block_fp8_activation", counted),
+        ):
+            _quantize_block_fp8_activation(x)
+        assert (len(calls) == 1) is fused, capability
+
+
 @pytest.mark.skipif(
-    not is_nvidia_cuda or torch.cuda.get_device_capability() != (10, 3),
-    reason="requires the SM103 block activation quantizer",
+    not is_nvidia_cuda or torch.cuda.get_device_capability() < (9, 0),
+    reason="requires the SM90 block activation quantizer",
 )
 def test_block_fp8_activation_matches_torch_on_partial_strided_blocks():
     values = torch.linspace(-2, 2, 256 * 129, device="cuda").bfloat16().view(256, 129).T
