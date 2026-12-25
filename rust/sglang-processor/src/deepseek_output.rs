@@ -16,7 +16,7 @@ use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use futures::Stream;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use serde_json::Value;
-use tokenizers::Tokenizer;
+use tokenizers::pipeline::{DecodeOptions, EncodeOptions, Token, Tokenizer};
 
 use crate::render::{
     DeepSeekTokenizer, deepseek_v4_continued_message, deepseek_v4_parse_start,
@@ -32,7 +32,7 @@ pub struct DeepSeekOutput {
 }
 
 /// How one request's output is parsed (`_new_output_parser`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeepSeekOutputOptions {
     tokenizer: Arc<Tokenizer>,
     special_tokens: Arc<SpecialTokensMap>,
@@ -45,6 +45,21 @@ pub struct DeepSeekOutputOptions {
     // Ids a stop string may still start in wait until the scheduler rules it
     // out, so a matched stop is cut before recipe has emitted any of it.
     stop_hold_chars: usize,
+}
+
+impl std::fmt::Debug for DeepSeekOutputOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeepSeekOutputOptions")
+            .field("special_tokens", &self.special_tokens)
+            .field("thinking_stage", &self.thinking_stage)
+            .field("parse_tool_calls", &self.parse_tool_calls)
+            .field("parse_json_output", &self.parse_json_output)
+            .field("separate_reasoning", &self.separate_reasoning)
+            .field("stream_reasoning", &self.stream_reasoning)
+            .field("keep_matched_stop", &self.keep_matched_stop)
+            .field("stop_hold_chars", &self.stop_hold_chars)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DeepSeekOutput {
@@ -302,13 +317,17 @@ impl DeepSeekOutputParser {
             return ids;
         }
         let text = self.decode(&ids[cut..]);
+        let options = EncodeOptions::no_specials()
+            .without_padding()
+            .without_truncation();
+        let mut tokens = Vec::new();
         match self
             .tokenizer
-            .encode_fast(text.trim_end_matches('\u{fffd}'), false)
+            .encode_into(text.trim_end_matches('\u{fffd}'), &options, &mut tokens)
         {
-            Ok(encoding) => {
+            Ok(()) => {
                 ids.truncate(cut);
-                ids.extend_from_slice(encoding.get_ids());
+                ids.extend(tokens.into_iter().map(Token::id));
             }
             Err(error) => {
                 tracing::warn!(%error, "deepseek-recipe output: split character re-encode failed")
@@ -393,8 +412,15 @@ impl DeepSeekOutputParser {
             cut += stop.len();
         }
         let mut out = ids[..start].to_vec();
-        match self.tokenizer.encode_fast(&text[..cut], false) {
-            Ok(encoding) => out.extend_from_slice(encoding.get_ids()),
+        let options = EncodeOptions::no_specials()
+            .without_padding()
+            .without_truncation();
+        let mut tokens = Vec::new();
+        match self
+            .tokenizer
+            .encode_into(&text[..cut], &options, &mut tokens)
+        {
+            Ok(()) => out.extend(tokens.into_iter().map(Token::id)),
             Err(error) => {
                 tracing::warn!(%error, "deepseek-recipe output: stop cut failed to encode")
             }
@@ -403,10 +429,15 @@ impl DeepSeekOutputParser {
     }
 
     fn decode(&self, ids: &[u32]) -> String {
-        self.tokenizer.decode(ids, false).unwrap_or_else(|error| {
-            tracing::warn!(%error, "deepseek-recipe output: decode failed");
-            String::new()
-        })
+        self.tokenizer
+            .decode(
+                ids,
+                &DecodeOptions::default().with_skip_special_tokens(false),
+            )
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "deepseek-recipe output: decode failed");
+                String::new()
+            })
     }
 
     fn push(&mut self, chunk: InferenceChunk) -> Vec<OutputChunk> {
@@ -528,14 +559,15 @@ mod tests {
     fn byte_level_parser() -> DeepSeekOutputParser {
         // ByteLevel spelling Â maps to the first byte of ¢, which the
         // next token supplies as its second byte.
-        let tokenizer = Tokenizer::from_bytes(
+        let mut config: Value = serde_json::from_str(
             r#"{
                 "model": {"type": "BPE", "vocab": {"x": 0, "a": 1, "aÂ": 2, "¢": 3}, "merges": []},
                 "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
-            }"#
-            .as_bytes(),
+            }"#,
         )
         .unwrap();
+        tokenizers::canonicalize_value(&mut config).unwrap();
+        let tokenizer = tokenizers::from_json(&serde_json::to_string(&config).unwrap()).unwrap();
         DeepSeekOutputOptions {
             tokenizer: Arc::new(tokenizer),
             special_tokens: Arc::new(deepseek_v4_special_tokens()),

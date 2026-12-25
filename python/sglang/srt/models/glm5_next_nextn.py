@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    supports_pd_decode_metadata_only_mm_inputs = True
+
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         # The worker has rotated the target's multimodal embeddings per request.
         # Fill each appended token while indices still address full sequences,
@@ -75,6 +77,7 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             quant_config=quant_config,
             prefix=prefix,
         )
+        self.visual = None
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

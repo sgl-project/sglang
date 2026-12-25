@@ -96,8 +96,8 @@ class MlxAuxiliaryStatePool:
         self.device = device
         self.mamba_cache = None
         self.mem_usage = 0
-        # No speculative ReplaySSM cursors: `StateStorage.reset_request_rows`
-        # skips a pool whose cursors are None.
+        # No outstanding ReplaySSM updates in native snapshots.
+        self.replayssm_write_pos = None
         self.replayssm_spec_write_pos = None
         self.replayssm_cache_base = None
         self.replayssm_is_flush = None

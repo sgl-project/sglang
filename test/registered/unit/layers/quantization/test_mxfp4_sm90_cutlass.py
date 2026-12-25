@@ -86,12 +86,6 @@ class _MockLayer:
         self.moe_runner_config = MoeRunnerConfig()
 
 
-class _MockTopKOutput:
-    def __init__(self, weights, ids):
-        self.topk_weights = weights
-        self.topk_ids = ids
-
-
 def _make_random_mxfp4(num_experts, hidden, inter, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     w13 = torch.randint(

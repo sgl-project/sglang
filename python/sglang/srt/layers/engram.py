@@ -17,6 +17,7 @@ import mmap
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Protocol, Tuple
 
 import msgspec
@@ -88,7 +89,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -98,25 +99,24 @@ _MILLER_RABIN_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 _is_hip = is_hip()
 
 
+@functools.cache
+def _get_model_ops():
+    # EngramHasher is also used on its own; it doesn't need the DSV4 backend.
+    from sglang.srt.platforms import current_platform
+
+    return current_platform.get_dsv4_model_ops()
+
+
 def _cuda_kernels(t: torch.Tensor) -> bool:
     """True where the Triton kernels apply (CUDA and gfx950); other ROCm GPUs and CPU
     take the torch paths."""
     return t.is_cuda and (is_cuda() or is_gfx95_supported())
 
 
-def _needs_fp8_byte_view() -> bool:
-    """True on Ascend A5, whose index kernel implements no fp8 dtype: the engram
-    tables there are gathered through a uint8 view; elsewhere they index directly."""
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-    return is_npu_arch35()
-
-
 def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
     """e8m0 bytes -> fp32 as 2**(e - 127), the arithmetic of torch's own cast.
 
-    A5 implements no cast for this dtype either, so the float bits are assembled
-    from the exponent byte -- the same shift the GPU gather kernel applies.
+    Assemble the float bits directly, as in the fused gather kernel.
     """
     exps = raw.to(torch.int32)
     # E == 0 is 2**-127, a subnormal, not what zero exponent bits bitcast to.
@@ -691,7 +691,7 @@ def _in_checkpoint_mapping(t: torch.Tensor) -> bool:
     start = t.data_ptr()
     end = start + t.numel() * t.element_size()
     try:
-        with open("/proc/self/maps") as f:
+        with open("/proc/self/maps", errors="surrogateescape") as f:
             for line in f:
                 fields = line.rstrip("\n").split(None, 5)
                 lo, hi = (int(x, 16) for x in fields[0].split("-"))
@@ -724,6 +724,128 @@ def _unmap_pages(t: torch.Tensor) -> None:
     if hi > lo:
         _libc().madvise(
             ctypes.c_void_p(lo), ctypes.c_size_t(hi - lo), mmap.MADV_DONTNEED
+        )
+
+
+_PREAD_CHUNK_BYTES = 32 << 20
+_PREAD_THREADS = 8
+_MAPS_REGION = re.compile(
+    r"^([0-9a-f]+)-([0-9a-f]+) \S+ ([0-9a-f]+) ([0-9a-f]+):([0-9a-f]+) (\d+) +(.*)$"
+)
+_PAGEMAP_PRESENT, _PAGEMAP_SWAPPED, _PAGEMAP_FILE = 1 << 63, 1 << 62, 1 << 61
+
+
+def _pages_unwritten(lo: int, hi: int) -> bool:
+    """Whether no page of [lo, hi) in a private file mapping has been written:
+    a written page is copy-on-write anonymous memory (present without the
+    file-page bit, or swapped out)."""
+    page = mmap.PAGESIZE
+    first, last = lo // page, (hi - 1) // page
+    step = 1 << 20  # pages per read: 8 MiB of pagemap
+    with open("/proc/self/pagemap", "rb") as f:
+        for start in range(first, last + 1, step):
+            n = min(step, last + 1 - start)
+            f.seek(start * 8)
+            entries = np.frombuffer(f.read(n * 8), dtype=np.uint64)
+            if entries.size != n:
+                return False
+            anon = (entries & np.uint64(_PAGEMAP_PRESENT | _PAGEMAP_FILE)) == np.uint64(
+                _PAGEMAP_PRESENT
+            )
+            if anon.any() or (entries & np.uint64(_PAGEMAP_SWAPPED)).any():
+                return False
+    return True
+
+
+def _open_file_backing(t: torch.Tensor) -> Optional[tuple[int, int]]:
+    """(fd, byte offset) of the file whose mapping holds the contiguous CPU
+    tensor ``t`` unchanged, or None. The caller closes the fd.
+
+    safetensors' ``safe_open`` maps the whole file privately and slices its
+    tensors from that mapping, so the mapping names the exact file behind a
+    loaded weight. The path is opened once and the fd is checked with ``fstat``
+    against the mapping's device and inode, so reads through it come from the
+    mapped file even if another file is moved to the path. None when ``t`` is
+    not in a file mapping (a tensor update, a loader that read the file into
+    memory), when a page under ``t`` has been written (copy-on-write), or when
+    the path no longer names the mapped file."""
+    if t.device.type != "cpu" or not t.is_contiguous() or t.numel() == 0:
+        return None
+    lo = t.data_ptr()
+    hi = lo + t.numel() * t.element_size()
+    # [start, end, file offset, (dev major, dev minor), inode, path]
+    regions = []
+    try:
+        # Pathnames are bytes: surrogateescape keeps a non-UTF-8 one intact, and
+        # os.open encodes it back to the same bytes.
+        with open("/proc/self/maps", errors="surrogateescape") as f:
+            for line in f:
+                m = _MAPS_REGION.match(line.rstrip("\n"))
+                if m and int(m[1], 16) < hi and int(m[2], 16) > lo:
+                    dev = (int(m[4], 16), int(m[5], 16))
+                    regions.append(
+                        [
+                            int(m[1], 16),
+                            int(m[2], 16),
+                            int(m[3], 16),
+                            dev,
+                            int(m[6]),
+                            m[7],
+                        ]
+                    )
+    except OSError:
+        return None
+    if not regions or regions[0][0] > lo or regions[-1][1] < hi:
+        return None
+    first = regions[0]
+    for prev, cur in zip(regions, regions[1:]):
+        if cur[0] != prev[1] or cur[2] - prev[2] != cur[0] - prev[0]:
+            return None
+    if first[4] == 0 or any(r[3:6] != first[3:6] for r in regions):
+        return None
+    try:
+        fd = os.open(first[5], os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (st.st_ino, os.major(st.st_dev), os.minor(st.st_dev)) == (
+            first[4],
+            *first[3],
+        ) and _pages_unwritten(lo, hi):
+            return fd, first[2] + (lo - first[0])
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def _pread_into(fd: int, offset: int, dst: torch.Tensor) -> None:
+    """Fill the contiguous host tensor ``dst`` from ``fd`` at ``offset`` with
+    parallel preadv, without faulting the file in through an mmap."""
+    view = memoryview(dst.view(-1).view(torch.uint8).numpy())
+
+    def read(start: int) -> None:
+        done, end = start, min(start + _PREAD_CHUNK_BYTES, len(view))
+        while done < end:
+            n = os.preadv(fd, [view[done:end]], offset + done)
+            if n == 0:
+                raise EOFError(f"short read at byte {offset + done}")
+            done += n
+
+    with ThreadPoolExecutor(_PREAD_THREADS) as pool:
+        list(pool.map(read, range(0, len(view), _PREAD_CHUNK_BYTES)))
+
+
+def _check_covers(fd: int, end: int, name: str) -> None:
+    """Raise if the file behind ``fd`` no longer reaches byte ``end``: its
+    mapping would then fault (SIGBUS) on the missing pages, so neither preadv
+    nor a copy from the mapping can load the rows."""
+    size = os.fstat(fd).st_size
+    if size < end:
+        raise RuntimeError(
+            f"engram {name}: the checkpoint file is {size} bytes, but these rows "
+            f"end at byte {end}. Was it truncated during the load?"
         )
 
 
@@ -1389,7 +1511,7 @@ class EngramTableBackend(Protocol):
 class EngramEmbedding(nn.Module):
     """One layer's hash table with e8m0 block scales, dequantized on lookup: fp8
     e4m3 rows, or with `mxfp4` E2M1 pairs [rows, dim // 2] as the checkpoint
-    stores them, half the row bytes. ModelSlim int8 rows use byte-view scales.
+    stores them, half the row bytes. Symmetric INT8 rows use byte-view scales.
 
     Rows are sharded over the TP group in device memory, aligned to the hash
     columns where they divide evenly (`shard_range`); --engram-config can read
@@ -1406,13 +1528,13 @@ class EngramEmbedding(nn.Module):
         layer_id: int,
         column_bounds: tuple[int, ...],
         *,
-        mxfp4: bool = False,
+        weight_dtype: torch.dtype = torch.float8_e4m3fn,
         layout: Optional[EngramLayout] = None,
-        storage: dict | None = None,
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.dim = dim
-        self.mxfp4 = mxfp4
+        mxfp4 = self.mxfp4 = weight_dtype == torch.uint8
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
         self.host_table: Optional[_HostTable] = None
@@ -1422,40 +1544,23 @@ class EngramEmbedding(nn.Module):
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
         config = resolve_engram_config(len(column_bounds) - 1)
-        int8_storage = storage is not None
-        if int8_storage:
-            if mxfp4:
-                raise ValueError("INT8 Engram storage cannot also use MXFP4 tables")
-            expected = {
-                "format": "int8_sym",
-                "weight_dtype": "I8",
-                "layout": "row_major",
-                "group_size": FP8_BLOCK_SIZE,
-                "axis": 1,
-                "scale_suffix": "scale",
-                # Safetensors scale tag; the loader keeps the raw bytes as uint8.
-                "scale_dtype": "F8_E8M0",
-                "weight_shape": [num_embeddings, dim],
-                "scale_shape": [num_embeddings, dim // FP8_BLOCK_SIZE],
-            }
-            if any(storage.get(k) != v for k, v in expected.items()):
-                raise ValueError(f"Unsupported Engram embedding storage: {storage}")
-            if config.lookup == EngramLookup.PEER_READ:
-                raise ValueError("INT8 Engram requires device-local table shards")
+        model_ops = _get_model_ops()
+        if weight_dtype == torch.int8 and config.lookup == EngramLookup.PEER_READ:
+            raise ValueError("INT8 Engram requires device-local table shards")
         if config.host_uva:
-            if not is_npu() or not 220 <= torch.npu.get_soc_version() < 230:
+            if model_ops is None or not model_ops.supports_engram_host_uva():
                 raise ValueError("--engram-config: host_uva requires an Ascend A2 NPU")
-            if not int8_storage:
+            if weight_dtype != torch.int8:
                 raise ValueError("--engram-config: host_uva requires an INT8 table")
         elif config.placement == EngramPlacement.CPU:
-            if int8_storage:
-                from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
-
-                if not is_npu_arch22():
-                    raise ValueError("INT8 Engram requires device-local table shards")
-            if is_npu():
-                self._init_offload_backend(layout, dim, layer_id, storage)
+            if model_ops is not None:
+                self._offload_backend = model_ops.make_engram_offload_backend(
+                    layout, dim, layer_id, weight_dtype
+                )
+                self._offload_backend.install_params(self)
                 return
+            if weight_dtype == torch.int8:
+                raise ValueError("INT8 Engram requires device-local table shards")
         tp_rank = get_parallel().tp_rank
         self.row_start, row_end = shard_range(
             num_embeddings, column_bounds, tp_rank, self.tp_size
@@ -1517,7 +1622,7 @@ class EngramEmbedding(nn.Module):
                 torch.empty(
                     self.rows,
                     self.row_bytes,
-                    dtype=torch.int8 if int8_storage else _table_dtype(mxfp4),
+                    dtype=weight_dtype,
                 ),
                 requires_grad=False,
             )
@@ -1525,33 +1630,15 @@ class EngramEmbedding(nn.Module):
                 torch.empty(
                     self.rows,
                     dim // FP8_BLOCK_SIZE,
-                    # A3 has no E8M0 arithmetic; retain the checkpoint bytes.
-                    dtype=torch.uint8 if int8_storage else torch.float8_e8m0fnu,
+                    # INT8 lookup decodes E8M0 scales from the checkpoint bytes.
+                    dtype=torch.uint8
+                    if weight_dtype == torch.int8
+                    else torch.float8_e8m0fnu,
                 ),
                 requires_grad=False,
             )
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
-
-    def _init_offload_backend(
-        self,
-        layout: Optional[EngramLayout],
-        dim: int,
-        layer_id: int,
-        storage: dict | None = None,
-    ) -> None:
-        if self.mxfp4:
-            raise ValueError("NPU Engram offload supports INT8/FP8 tables, not MXFP4")
-        assert layout is not None, (
-            "the NPU engram host offload needs the layer's EngramLayout; "
-            "Engram must pass layout= to EngramEmbedding"
-        )
-        from sglang.srt.hardware_backend.npu.modules.engram_offload import (
-            NpuEngramOffloadBackend,
-        )
-
-        self._offload_backend = NpuEngramOffloadBackend(layout, dim, layer_id, storage)
-        self._offload_backend.install_params(self)
 
     def _init_host_table(
         self, num_embeddings: int, dim: int, layer_id: int, replication: str
@@ -1609,14 +1696,16 @@ class EngramEmbedding(nn.Module):
         rows = slice(self.row_start, self.row_start + self.rows)
         dst = param.data[rows] if self._shared else param.data
         src = loaded_weight[rows]
-        # Outside ModelSlim INT8 scales, uint8 denotes a packed MXFP4 table.
+        # Outside INT8 scales, uint8 denotes a packed MXFP4 table.
         src_mxfp4, dst_mxfp4 = src.dtype == torch.uint8, dst.dtype == torch.uint8
         assert src.shape == dst.shape and src_mxfp4 == dst_mxfp4, (
             f"checkpoint engram tensor {src.dtype} {tuple(src.shape)} does not fit "
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
-        if self.host_table is None or not _in_checkpoint_mapping(src):
+        if self.host_table is not None and self._read_host_rows(param, src, dst):
+            pass
+        elif self.host_table is None or not _in_checkpoint_mapping(src):
             dst.copy_(src)
         else:
             # A rank reads a quarter of a ~100 GB checkpoint tensor; its pages would
@@ -1628,6 +1717,50 @@ class EngramEmbedding(nn.Module):
                 _unmap_pages(chunk)
         if self.host_table is not None:
             self.host_table.dirty = True
+
+    def _read_host_rows(
+        self, param: nn.Parameter, src: torch.Tensor, dst: torch.Tensor
+    ) -> bool:
+        """Fill this rank's rows of a host table (``dst``) from the file that
+        backs ``src``, its rows of the loaded weight, with preadv. Copying from
+        the safetensors mmap faults the file in one page at a time (about 20
+        minutes for two 94 GiB tables on a network filesystem). Returns False
+        when ``src`` isn't an unmodified file mapping whose bytes can be read as
+        they are, or when the read fails or ends early; the caller then copies
+        all of ``src``, including rows a failed read already wrote. Raises when
+        the file no longer covers the rows (truncated), before and after the
+        read, since a copy from the mapping would fault there."""
+        if src.dtype != dst.dtype or src.shape != dst.shape or not dst.is_contiguous():
+            return False
+        if dst.numel() == 0:
+            return True
+        found = _open_file_backing(src)
+        if found is None:
+            return False
+        fd, offset = found
+        kind = "weight" if param is self.weight else "scale"
+        name = f"layers.{self.layer_id}.engram.embed.{kind}"
+        end = offset + dst.nbytes
+        start = time.perf_counter()
+        try:
+            _check_covers(fd, end, name)
+            try:
+                _pread_into(fd, offset, dst)
+            except (OSError, EOFError) as e:
+                _check_covers(fd, end, name)
+                logger.warning(
+                    "engram %s: preadv failed (%s), copying instead", name, e
+                )
+                return False
+        finally:
+            os.close(fd)
+        logger.info(
+            "engram %s: %.1f GiB read in %.1f s",
+            name,
+            dst.nbytes / 2**30,
+            time.perf_counter() - start,
+        )
+        return True
 
     def finish_load(self, label: str):
         """Collective in the shared layout and with peer shards: every rank calls
@@ -1753,12 +1886,10 @@ class EngramEmbedding(nn.Module):
             weight, scale = self.weight, self.scale
             if weight.dtype == torch.int8:
                 # Only the requested rows are dequantized, using graph-safe
-                # INT8/UINT8 gathers and FP32 arithmetic (no FP8 casts on A3).
+                # INT8/UINT8 gathers and FP32 arithmetic.
                 weight = weight[local]
                 scale = _e8m0_to_float(scale[local])
-            elif _needs_fp8_byte_view():
-                # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
-                # read as bytes and the scale's float bits are built directly.
+            elif (ops := _get_model_ops()) is not None and ops.needs_fp8_byte_gather():
                 weight = weight.view(torch.uint8)[local].view(torch.float8_e4m3fn)
                 scale = _e8m0_to_float(scale.view(torch.uint8)[local])
             else:
@@ -1954,8 +2085,8 @@ def engram_gate(
     key = key.float().unflatten(-1, (hc_mult, dim))
     weight = q_weight.float() * k_weight.float()
     residual = x.float()
-    # ModelSlim QuaRot exports keep key/gate in the original basis, but
-    # already rotate value. Undo the rotation only for the gate's query.
+    # When the value projection already uses the rotated basis, only the
+    # gate query needs to be expressed in the original key/gate basis.
     h = residual if gate_basis is None else residual @ gate_basis.T
     # Normalized per (token, hc copy) over dim, not jointly over the copies.
     rstd = torch.rsqrt(h.square().mean(-1) + eps) * torch.rsqrt(
@@ -1964,14 +2095,12 @@ def engram_gate(
     dot = (h * weight * key).sum(-1) * rstd * dim**-0.5
     # Signed square root before the sigmoid, matching the training kernel.
     magnitude = dot.abs().clamp_min(clamp_value).sqrt()
-    if dot.device.type == "npu":
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        # A3 reads the FP32 sign bit during graph capture, including for -0.
-        negative = dot < 0 if is_npu_arch35() else dot.view(torch.int32) < 0
-        signed_root = torch.where(negative, -magnitude, magnitude)
-    else:
-        signed_root = torch.copysign(magnitude, dot)
+    model_ops = _get_model_ops()
+    signed_root = (
+        torch.copysign(magnitude, dot)
+        if model_ops is None
+        else model_ops.engram_signed_root(magnitude, dot)
+    )
     gate = torch.sigmoid(signed_root)
     out = (residual + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)
     if input_ids is not None:
@@ -1996,24 +2125,18 @@ class Engram(nn.Module):
         self.eps = config.rms_norm_eps
         self.clamp_value = 1e-6
         dim, hc_mult = config.hidden_size, config.hc_mult
-        storage = None
-        # Select the INT8 layout only when the checkpoint declares it.
-        if is_npu() and quant_config is not None:
-            storage = (
-                getattr(quant_config, "quant_description", {})
-                .get("optional", {})
-                .get("embedding_storage", {})
-                .get("modules", {})
-                .get(f"layers.{layer_id}.engram.embed")
-            )
+        num_embeddings = layout.num_embeddings[self.layer_hash_index]
+        dtype = _table_dtype(_engram_table_is_mxfp4(config))
+        table_dtype = getattr(quant_config, "get_engram_table_dtype", None)
+        if table_dtype is not None:
+            dtype = table_dtype(layer_id, num_embeddings, layout.head_dim, dtype)
         self.embed = EngramEmbedding(
-            layout.num_embeddings[self.layer_hash_index],
+            num_embeddings,
             layout.head_dim,
             layer_id,
             column_bounds=layout.column_bounds(self.layer_hash_index),
-            mxfp4=_engram_table_is_mxfp4(config),
+            weight_dtype=dtype,
             layout=layout,
-            storage=storage,
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = ReplicatedLinear(

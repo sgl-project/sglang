@@ -800,6 +800,13 @@ class TestInklingCheckpointIndices(CustomTestCase):
             stack.enter_context(
                 patch.object(eagle.EAGLEDraftExtendCudaGraphRunner, "capture")
             )
+            stack.enter_context(
+                patch.object(
+                    eagle.EAGLEDraftExtendCudaGraphRunner,
+                    "captures_top1",
+                    return_value=False,
+                )
+            )
             return eagle.EAGLEDraftExtendCudaGraphRunner(worker).buffers
 
     def _make_draft_checkpoint_runner(self, multilayer, static, tracking, fused=False):
@@ -861,7 +868,10 @@ class TestInklingCheckpointIndices(CustomTestCase):
             supports_draft_extend_metadata_staging=False
         )
         runner.draft_extend_attn_backend = backend
-        runner.eagle_worker = SimpleNamespace(draft_extend_attn_backend_list=[backend])
+        runner.eagle_worker = SimpleNamespace(
+            draft_extend_attn_backend_list=[backend],
+            _draft_step_capture_mode=lambda step, mode: mode,
+        )
         runner.model_runner = SimpleNamespace(
             model_config=SimpleNamespace(model_is_mrope=False),
             spec_algorithm=SimpleNamespace(is_standalone=lambda: False),
@@ -1035,6 +1045,12 @@ class TestInklingCheckpointIndices(CustomTestCase):
             patch.object(eagle, "maybe_flashinfer_autotune_speculative_draft"),
             patch.object(eagle, "set_dp_buffer_len"),
             patch.object(eagle, "set_is_extend_in_batch"),
+            # Stock capture; test_eagle_draft_extend_cuda_graph_runner covers top-1.
+            patch.object(
+                eagle.EAGLEDraftExtendCudaGraphRunner,
+                "captures_top1",
+                return_value=False,
+            ),
         ):
             if multilayer:
                 batch = runner.get_forward_batch(4)
@@ -1169,8 +1185,8 @@ class TestInklingCheckpointIndices(CustomTestCase):
         req_pool.req_index_to_mamba_index_mapping = torch.cat(
             [slots.new_zeros(1), slots[4:7]]
         ).to(torch.int32)
-        # Request rows 1, 2, 3 hold units 2, 3, 1; unit 0 is the padding sink.
-        table = torch.tensor([-1, 2, 3, 1], dtype=torch.int32, device="cuda")
+        # Request rows 1, 2, 3 hold units 2, 3, 1; row 0 names the padding sink, unit 0.
+        table = torch.tensor([0, 2, 3, 1], dtype=torch.int32, device="cuda")
         backend._request_ids = SimpleNamespace(ids=lambda rows: table[rows])
         hybrid = InklingShortConvHybridAttnBackend.__new__(
             InklingShortConvHybridAttnBackend
@@ -1279,6 +1295,9 @@ class TestInklingCheckpointIndices(CustomTestCase):
                         attn_backend=hybrid,
                         token_to_kv_pool=SimpleNamespace(
                             layer_router=SimpleNamespace(part_view=lambda _: pool)
+                        ),
+                        runner_ids=SimpleNamespace(
+                            request_ids=lambda: backend._request_ids
                         ),
                     )
                 )
