@@ -97,6 +97,10 @@ class OpenAIServingTranscription(OpenAIServingBase):
             sampling_params = self._adapter.build_fused_autodetect_params(request)
         else:
             sampling_params = self._adapter.build_sampling_params(request)
+        if request.prompt and request.prompt.strip():
+            if not self._adapter.supports_prompt:
+                raise ValueError("This model does not support transcription prompts.")
+            sampling_params["transcription_prompt"] = request.prompt
         adapted_request = GenerateReqInput(
             text=self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer),
             audio_data=request.audio_data,
@@ -138,6 +142,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         stream: bool,
         raw_request: Request,
         timestamp_granularities: Optional[List[str]] = None,
+        prompt: Optional[str] = None,
     ) -> Union[
         TranscriptionResponse,
         TranscriptionVerboseResponse,
@@ -225,6 +230,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
             audio_data=audio_data,
             model=model,
             language=language,
+            prompt=prompt,
             response_format=response_format,
             temperature=temperature,
             timestamp_granularities=timestamp_granularities,
