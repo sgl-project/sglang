@@ -1,17 +1,32 @@
 import itertools
+import math
 import os
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
+from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+    _ACCEPT_STEP,
+    _BONUS_STEP,
+    _block_weights,
+    _philox,
+    accept_sampling_sharded,
+)
 from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
     speculative_sampling_classic_kernel,
 )
+from sglang.srt.distributed.device_communicators.vocab_gather import LocalVocabGather
+from sglang.srt.models.dspark import VocabShard
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
+from sglang.srt.speculative.dspark_components.dspark_draft import (
+    DraftBlockResult,
+    DraftNoise,
+)
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     accept_draft_tokens,
 )
@@ -420,9 +435,24 @@ def test_context_dependent_output_distribution(block, steps):
         assert abs(observed.item() - expected.item()) < 0.008
 
 
-@pytest.mark.parametrize("any_greedy", [False, True])
-def test_dflash_family_accept_uses_block_verification(any_greedy):
-    """The DFLASH-family accept path must reach the block sampler. Here r_1 = 1/2
+@pytest.mark.parametrize(
+    "any_greedy, on_shard",
+    [
+        (False, False),
+        (True, False),
+        pytest.param(
+            False,
+            True,
+            id="vocab_shard",
+            marks=pytest.mark.skipif(
+                DEVICE == "cpu", reason="the bonus race needs libdevice"
+            ),
+        ),
+    ],
+)
+def test_dflash_family_accept_uses_block_verification(any_greedy, on_shard):
+    """The DFLASH-family accept path must reach the block sampler, also when the
+    target logits stay on the TP vocab shards (one rank here). Here r_1 = 1/2
     and r_2 = 1, so block verification always accepts both drafts; token-wise
     verification rejects the first draft half the time."""
     batch, vocab, masked = 64, 8, -1e4
@@ -438,6 +468,12 @@ def test_dflash_family_accept_uses_block_verification(any_greedy):
     greedy_mask = torch.zeros(batch, dtype=torch.bool, device=DEVICE)
     greedy_mask[0] = any_greedy
     sampled = ~greedy_mask
+    shard = {}
+    if on_shard:
+        shard = dict(
+            vocab_shard=VocabShard(start=0, width=vocab, gather=LocalVocabGather()),
+            noise=DraftNoise(key=1, offset=torch.zeros(1, device=DEVICE).long()),
+        )
 
     def accept(block_verification):
         return accept_draft_tokens(
@@ -449,6 +485,7 @@ def test_dflash_family_accept_uses_block_verification(any_greedy):
                 greedy_mask=greedy_mask,
                 temperatures=torch.ones(batch, device=DEVICE),
                 greedy_draft=False,
+                **shard,
             ),
             sampling_info=SimpleNamespace(
                 facts=SamplingFacts(any_greedy=any_greedy),
@@ -458,6 +495,7 @@ def test_dflash_family_accept_uses_block_verification(any_greedy):
             gamma=2,
             verify_num_draft_tokens=3,
             block_verification=block_verification,
+            target_shard_align=1 if on_shard else None,
         )
 
     correct_len, bonus, _ = accept(True)
@@ -533,6 +571,227 @@ def test_ragged_cutoff_preserves_distribution(block):
             expected *= target_transition[before, token].item()
             before = token
         assert abs(observed.item() - expected) < 0.004, (sequence, observed, expected)
+
+
+@triton.jit
+def _prefix_weights(P, Q, W, SLOTS: tl.constexpr):
+    slot = tl.arange(0, SLOTS)
+    tl.store(
+        W + slot, _block_weights(slot, tl.load(P + slot), tl.load(Q + slot), SLOTS)
+    )
+
+
+def test_vocab_shard_prefix_weight_takes_q_above_one_as_one():
+    """On the vocab shards q(x) is merged from the ranks' partial softmax sums; for a
+    near one-hot draft at T != 1 it can round a few ulp above 1. It is a probability of
+    1 there: the prefix weights equal those at q = 1 instead of dropping to 0."""
+    p = torch.full((8,), 0.9, device=DEVICE)
+    weights = []
+    for ulps in (0, 1, 8, 64):
+        q = torch.full((8,), 1.0 + ulps * 2.0**-23, device=DEVICE)
+        w = torch.empty(8, device=DEVICE)
+        _prefix_weights[(1,)](p, q, w, 8)
+        weights.append(w.cpu())
+    assert (weights[0] > 0).all()
+    for w in weights[1:]:
+        assert torch.equal(w, weights[0])
+
+
+@triton.jit
+def _philox_coins(KEY, OFFSET, COINS, GAMMA: tl.constexpr, SLOTS: tl.constexpr):
+    # The sharded accept's coin of prefix s + 1: Philox (s, request, accept step).
+    b = tl.program_id(0)
+    slot = tl.arange(0, SLOTS)
+    u, _, _, _ = _philox(KEY, slot, b, _ACCEPT_STEP, OFFSET)
+    tl.store(COINS + b * SLOTS + slot, tl.uint_to_uniform_float(u), slot < GAMMA)
+
+
+@triton.jit
+def _philox_bonus_words(KEY, OFFSET, WORDS, VOCAB, BLOCK: tl.constexpr):
+    # Token 4 * c + k races with word k of Philox (c, request, bonus step).
+    b = tl.program_id(0)
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    w0, w1, w2, w3 = _philox(KEY, c, b, _BONUS_STEP, OFFSET)
+    row = WORDS + b * VOCAB + 4 * c
+    tl.store(row, w0.to(tl.int64), 4 * c < VOCAB)
+    tl.store(row + 1, w1.to(tl.int64), 4 * c + 1 < VOCAB)
+    tl.store(row + 2, w2.to(tl.int64), 4 * c + 2 < VOCAB)
+    tl.store(row + 3, w3.to(tl.int64), 4 * c + 3 < VOCAB)
+
+
+class _Pending(Exception):
+    pass
+
+
+def _run_ranks(world, run_rank):
+    """Every rank of a TP group in one process: ``run_rank(rank, gather_stacked)`` runs
+    again per collective, so that collective k returns the ranks' stacked inputs to it."""
+    stacked = []
+    while True:
+        pending, outputs = [], []
+        for rank in range(world):
+            ready = iter(stacked)
+
+            def gather_stacked(x, ready=ready):
+                done = next(ready, None)
+                if done is None:
+                    pending.append(x)
+                    raise _Pending
+                return done
+
+            try:
+                outputs.append(run_rank(rank, gather_stacked))
+            except _Pending:
+                pass
+        if not pending:
+            return outputs
+        stacked.append(torch.cat(pending))
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="the bonus race needs libdevice")
+@pytest.mark.parametrize("world", [1, 2])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_vocab_shards_take_the_whole_vocab_block_accept(world, temperature):
+    """Block verification on TP vocab shards (accept_sampling_sharded) is the whole-vocab
+    rule: on the same coins every rank takes the whole-vocab kernel's accepted length,
+    and the bonus wins the exponential race over the exact residual mass with the
+    accept's Philox noise. Draws within 1e-5 of a decision or 1e-4 of a race tie
+    (fp32 against fp64) are left out."""
+    batch, slots, vocab = 32, 8, 10240
+    gamma, width = slots - 1, vocab // world
+    g = torch.Generator(device=DEVICE).manual_seed(world * 10 + int(temperature * 10))
+    target_logits = 3 * torch.randn(batch * slots, vocab, device=DEVICE, generator=g)
+    # Drafts from close to far from the target, for every accepted length.
+    spread = torch.tensor([0.3, 1.0, 3.0], device=DEVICE).repeat(batch)[:batch]
+    draft_logits = target_logits.view(batch, slots, vocab)[:, :gamma] + spread.view(
+        -1, 1, 1
+    ) * torch.randn(batch, gamma, vocab, device=DEVICE, generator=g)
+    target = target_logits.view(batch, slots, vocab).double() / temperature
+    draft = draft_logits.double() / temperature
+    target64, draft64 = target.softmax(-1).cpu(), draft.softmax(-1).cpu()
+    candidates = torch.zeros(batch, slots, dtype=torch.long, device=DEVICE)
+    candidates[:, 1:] = torch.multinomial(
+        draft.softmax(-1).float().flatten(0, 1), 1, generator=g
+    ).view(batch, gamma)
+    key, offset = 1234567, torch.tensor([7], device=DEVICE)
+    coins = torch.zeros(batch, slots, device=DEVICE)
+    _philox_coins[(batch,)](key, offset, coins, gamma, slots)
+    whole_vocab_lengths, _ = _verify(
+        target.float().softmax(-1),
+        draft.float().softmax(-1),
+        candidates,
+        coins,
+        torch.rand(batch, device=DEVICE, generator=g),
+    )
+    temperatures = torch.full((batch,), temperature, device=DEVICE)
+
+    def accept(rank, gather_stacked):
+        cols = slice(rank * width, (rank + 1) * width)
+        return accept_sampling_sharded(
+            candidates=candidates,
+            target_logits=target_logits[:, cols].contiguous(),
+            draft_logits=draft_logits[:, :, cols].contiguous(),
+            temperatures=temperatures,
+            vocab_start=rank * width,
+            width=width,
+            gather_stacked=gather_stacked,
+            key=key,
+            offset=offset,
+            target_col_offset=0,
+            block_verification=True,
+        )
+
+    outputs = _run_ranks(world, accept)
+    for output in outputs[1:]:
+        for got, first in zip(output, outputs[0]):
+            assert torch.equal(got, first), "the ranks disagree"
+    correct_len, bonus, trim = (x.cpu() for x in outputs[0])
+    assert (trim == 0).all()
+
+    coins, candidates, final = coins.cpu(), candidates.cpu(), torch.zeros(batch)
+    expected, _, cdf = _reference(
+        target64, draft64, candidates, coins, final, block=True
+    )
+    clear = torch.ones(batch, dtype=torch.bool)
+    for shift in (-1e-5, 1e-5):
+        moved = _reference(
+            target64, draft64, candidates, coins + shift, final, block=True
+        )[0]
+        clear &= moved == expected
+    assert clear.sum() >= batch - 2
+    assert torch.equal(correct_len.long()[clear], expected[clear])
+    assert torch.equal(whole_vocab_lengths.cpu().long()[clear], expected[clear])
+    assert (expected > 0).any() and (expected < gamma).any()
+
+    words = torch.empty(batch, vocab, dtype=torch.int64, device=DEVICE)
+    _philox_bonus_words[(batch, triton.cdiv(vocab, 1024))](
+        key, offset, words, vocab, 256
+    )
+    noise = -torch.log1p(-(words.cpu().double() + 0.5) * 2.0**-32)
+    mass = cdf.diff(dim=-1, prepend=torch.zeros(batch, 1, dtype=cdf.dtype))
+    race = (mass.log() - noise.log()).topk(2, dim=-1)
+    decided = clear & (race.values[:, 0] - race.values[:, 1] > 1e-4)
+    assert decided.sum() >= batch - 4
+    assert torch.equal(bonus[decided], race.indices[decided, 0])
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="the bonus race needs libdevice")
+@pytest.mark.parametrize("world", [1, 2])
+def test_vocab_shards_scale_residual_at_last_accepted_prefix(world):
+    """After the last accepted prefix tau the bonus comes from max(w_tau * p - q, 0).
+    Prefix 1 has w = 0.5 and step 2 is always rejected (p = 0), so tau is 0 or 1. After
+    tau = 1 only token b keeps residual mass (the unscaled residual would favour token
+    a); after tau = 0 only token c does."""
+    batch, slots, vocab = 64, 8, 4096
+    gamma, width = slots - 1, vocab // world
+    x1, c, a, cut, b = 0, 1, 2, 3, vocab - 1
+    target_logits = torch.full((batch, slots, vocab), -40.0)
+    draft_logits = torch.full((batch, gamma, vocab), -40.0)
+    for logits, probs in (
+        (target_logits[:, 0], {x1: 0.25, c: 0.75}),
+        (draft_logits[:, 0], {x1: 0.5, c: 0.5}),
+        (target_logits[:, 1], {a: 0.6, b: 0.4, cut: 0.0}),
+        (draft_logits[:, 1], {a: 0.32, b: 0.02, cut: 0.66}),
+    ):
+        for token, prob in probs.items():
+            logits[:, token] = math.log(prob) if prob else -1e4
+    candidates = torch.tensor([0, x1, cut] + [c] * (slots - 3)).repeat(batch, 1)
+    key, offset = 7654321, torch.tensor([3], device=DEVICE)
+    coins = torch.zeros(batch, slots, device=DEVICE)
+    _philox_coins[(batch,)](key, offset, coins, gamma, slots)
+
+    def accept(rank, gather_stacked):
+        cols = slice(rank * width, (rank + 1) * width)
+        return accept_sampling_sharded(
+            candidates=candidates.to(DEVICE),
+            target_logits=target_logits.flatten(0, 1)[:, cols].contiguous().to(DEVICE),
+            draft_logits=draft_logits[:, :, cols].contiguous().to(DEVICE),
+            temperatures=torch.ones(batch, device=DEVICE),
+            vocab_start=rank * width,
+            width=width,
+            gather_stacked=gather_stacked,
+            key=key,
+            offset=offset,
+            target_col_offset=0,
+            block_verification=True,
+        )
+
+    outputs = _run_ranks(world, accept)
+    for output in outputs[1:]:
+        for got, first in zip(output, outputs[0]):
+            assert torch.equal(got, first), "the ranks disagree"
+    correct_len, bonus, _ = (x.cpu() for x in outputs[0])
+    probs = target_logits.double().softmax(-1), draft_logits.double().softmax(-1)
+    coins, final = coins.cpu(), torch.zeros(batch)
+    lengths = _reference(*probs, candidates, coins, final, block=True)[0]
+    clear = torch.ones(batch, dtype=torch.bool)
+    for shift in (-1e-5, 1e-5):
+        moved = _reference(*probs, candidates, coins + shift, final, block=True)[0]
+        clear &= moved == lengths
+    assert torch.equal(correct_len.long()[clear], lengths[clear])
+    assert (lengths[clear] == 1).sum() >= 4 and (lengths[clear] == 0).sum() >= 4
+    assert (bonus[clear & (lengths == 1)] == b).all()
+    assert (bonus[clear & (lengths == 0)] == c).all()
 
 
 if __name__ == "__main__":

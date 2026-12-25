@@ -117,15 +117,23 @@ class TestShardRowAlign(CustomTestCase):
 
 class TestTargetLogitsOnShard(CustomTestCase):
     def test_sampled_batch_keeps_the_shard_and_masks_padding(self):
-        processor = _Processor()
-        out = _shard_output(start=3 * WIDTH, valid=VALID_LAST)
-        on_shard = _executor(processor).target_logits_on_shard(
-            batch=_batch(), draft_block=_draft_block(3 * WIDTH), logits_output=out
-        )
-        self.assertTrue(on_shard)
-        self.assertEqual(processor.gathers, 0)
-        self.assertTrue(torch.isinf(out.next_token_logits[:, VALID_LAST:]).all())
-        self.assertTrue((out.next_token_logits[:, :VALID_LAST] == 1).all())
+        # Block verification accepts on the shard too (its block rule in the sharded accept).
+        for block_verification in (False, True):
+            with self.subTest(block_verification=block_verification):
+                processor = _Processor()
+                out = _shard_output(start=3 * WIDTH, valid=VALID_LAST)
+                executor = _executor(processor, block_verification=block_verification)
+                on_shard = executor.target_logits_on_shard(
+                    batch=_batch(),
+                    draft_block=_draft_block(3 * WIDTH),
+                    logits_output=out,
+                )
+                self.assertTrue(on_shard)
+                self.assertEqual(processor.gathers, 0)
+                self.assertTrue(
+                    torch.isinf(out.next_token_logits[:, VALID_LAST:]).all()
+                )
+                self.assertTrue((out.next_token_logits[:, :VALID_LAST] == 1).all())
 
     def test_full_shard_is_not_masked(self):
         out = _shard_output(start=0, valid=WIDTH)
@@ -146,7 +154,14 @@ class TestTargetLogitsOnShard(CustomTestCase):
             "logprobs": dict(batch=_batch(logprob=True)),
             "sampling mask": dict(batch=_batch(mask=torch.zeros(1))),
             "simulated acceptance": dict(simulated=torch.zeros(1)),
-            "block verification": dict(block_verification=True),
+            "block verification, greedy row": dict(
+                batch=_batch(facts=SamplingFacts(any_greedy=True)),
+                block_verification=True,
+            ),
+            "block verification, top-p": dict(
+                batch=_batch(facts=SamplingFacts(need_top_p=True)),
+                block_verification=True,
+            ),
         }
         for name, case in cases.items():
             with self.subTest(name):
@@ -369,15 +384,19 @@ class TestShardVerifyGate(CustomTestCase):
         self.assertFalse(processor.defer_verify_gather)
 
     def test_a_config_whose_steps_can_take_the_shard_enables_it(self):
-        for name, attrs in {
-            "fp32 LM head": dict(),
-            "fp32 LM-head output": dict(
-                use_fp32_lm_head=False, use_fp32_lm_head_output=True
+        for name, (attrs, block_verification) in {
+            "fp32 LM head": (dict(), False),
+            "fp32 LM-head output": (
+                dict(use_fp32_lm_head=False, use_fp32_lm_head_output=True),
+                False,
             ),
+            "block verification": (dict(), True),
         }.items():
             with self.subTest(name):
                 processor = _LogitsProcessor(**attrs)
-                result = _build_shard_verify(_gate_worker(processor))
+                result = _build_shard_verify(
+                    _gate_worker(processor), block_verification=block_verification
+                )
                 self.assertIsInstance(result, ShardVerify)
                 self.assertIs(result.processor, processor)
                 self.assertEqual(result.row_align, 8)
@@ -397,10 +416,6 @@ class TestShardVerifyGate(CustomTestCase):
             "compact verify": (
                 dict(worker=dict(compact=True)),
                 "compact verify gathers the logits after every forward",
-            ),
-            "block verification": (
-                dict(block_verification=True),
-                "block verification accepts on the whole vocab",
             ),
             "simulated acceptance": (
                 dict(worker=dict(simulated=torch.zeros(1, dtype=torch.int64))),
