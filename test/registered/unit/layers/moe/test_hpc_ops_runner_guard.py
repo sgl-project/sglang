@@ -49,8 +49,11 @@ def test_direct_kernel_quant_method_rejected_when_hpc_ops_requested(
     _moe_flags.runner_backend = MoeRunnerBackend.HPC_OPS
     with pytest.raises(ValueError, match="hpc_ops"):
         _validate_hpc_ops_quant_method(object.__new__(W4AFp8MoEMethod))
-    # The FP8 method (the one the hpc_ops runner supports) passes.
+    # The methods the hpc_ops runner supports pass.
     _validate_hpc_ops_quant_method(object.__new__(Fp8MoEMethod))
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    _validate_hpc_ops_quant_method(object.__new__(Mxfp4MoEMethod))
     # Without hpc_ops requested, any quant method passes.
     _moe_flags.runner_backend = MoeRunnerBackend.TRITON
     _validate_hpc_ops_quant_method(object.__new__(W4AFp8MoEMethod))
