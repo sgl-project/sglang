@@ -51,9 +51,9 @@ from sglang.srt.utils import is_gfx95_supported
 
 _IS_GFX95 = is_gfx95_supported()
 
-# gfx950, Qwen3.5/3.8 MTP shape: from this many (request, value head) pairs one
-# program covers all of V, below it two 64-wide programs do. Set from MI355X
-# (256 CUs) timings.
+# gfx950, Qwen3.5/3.8 MTP shape: from batch 32 one program covers all of V; below
+# that it does from this many (request, value head) pairs, and two 64-wide programs
+# do otherwise. Set from MI355X (256 CUs) timings.
 _GFX95_MTP_FULL_V_MIN_PROGRAMS = 768
 
 
@@ -1514,7 +1514,7 @@ def gdn_replayssm_spec_decode(
     # At the Qwen3.5 MTP shape on gfx950, one pipeline stage is faster at every
     # batch size (so SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES does not apply), and
     # one wide V tile avoids duplicating q/k and gate work across two programs
-    # once the grid has enough (request, value head) programs.
+    # from batch 32, or earlier once there are enough (request, value head) pairs.
     if (
         _IS_GFX95
         and max_cache_len == 16
@@ -1523,7 +1523,10 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         num_stages = 1
-        if batch_size * v.shape[-2] >= _GFX95_MTP_FULL_V_MIN_PROGRAMS:
+        if (
+            batch_size >= 32
+            or batch_size * v.shape[-2] >= _GFX95_MTP_FULL_V_MIN_PROGRAMS
+        ):
             block_v = v.shape[-1]
 
     if launch_mode in ("both", "flush"):
