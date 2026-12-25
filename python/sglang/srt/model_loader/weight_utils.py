@@ -1683,6 +1683,15 @@ def fastsafetensors_weights_iterator(
         "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
     )
 
+    import importlib.metadata
+
+    from packaging.version import Version
+
+    try:
+        fb_close_safe = Version(importlib.metadata.version("fastsafetensors")) >= Version("0.5.0")
+    except importlib.metadata.PackageNotFoundError:
+        fb_close_safe = True
+
     for f_list in tqdm(
         weight_files_sub_lists,
         desc="Loading safetensors using Fastsafetensor loader",
@@ -1700,8 +1709,8 @@ def fastsafetensors_weights_iterator(
                     t = fb.get_tensor(k)
                     yield k, t
             finally:
-                # The file buffer owns memory that loader.close() does not release.
-                fb.close()
+                if fb_close_safe:
+                    fb.close()
         finally:
             loader.close()
         if drop_cache_after_load:
