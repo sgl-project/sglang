@@ -315,6 +315,8 @@ def cca_decode(
 class CCA(nn.Module):
     """Compressed Convolutional Attention QKV projection."""
 
+    PACKED_WEIGHT_NAMES = ("_packed_qkv_weight", "_packed_qk_weight")
+
     def __init__(
         self,
         config: ZayaConfig,
@@ -444,8 +446,10 @@ class CCA(nn.Module):
         )
         self.temp = nn.Parameter(torch.zeros(self.num_k_heads))
 
-        self._packed_qkv_weight: Optional[torch.Tensor] = None
-        self._packed_qk_weight: Optional[torch.Tensor] = None
+        # Derived weights must be visible to tensor exporters, but are absent
+        # from the original checkpoint. Only one layout is active at a time.
+        for name in self.PACKED_WEIGHT_NAMES:
+            self.register_buffer(name, None, persistent=False)
 
         if self.tp_size > 1:
             self._install_tp_weight_loaders()
@@ -2012,9 +2016,10 @@ class ZayaForCausalLM(nn.Module):
                 weights = list(weights)
 
         params_dict = dict(self.named_parameters())
-        buffers_dict = dict(self.named_buffers())
-        for key, buf in buffers_dict.items():
-            params_dict.setdefault(key, buf)
+        for key, buf in self.named_buffers():
+            # A reload can see packed outputs from the previous load.
+            if key.rsplit(".", 1)[-1] not in CCA.PACKED_WEIGHT_NAMES:
+                params_dict.setdefault(key, buf)
 
         fused_moe_modules: dict[str, nn.Module] = {}
         for name, module in self.named_modules():
