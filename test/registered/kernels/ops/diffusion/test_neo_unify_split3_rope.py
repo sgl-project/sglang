@@ -1,5 +1,7 @@
 """Bit-exactness of the fused SenseNova-U1 split-3 RoPE generation kernel."""
 
+import sys
+
 import pytest
 import torch
 
@@ -97,3 +99,7 @@ def test_split3_rope_rejects_bad_inputs():
         fused_neo_unify_split3_rope(
             t, hw, cos_t, sin_t, cos_h[:, :16].contiguous(), sin_h, cos_w, sin_w
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
