@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install dependencies for CUDA CI jobs.
 #
-# CU_VERSION (default: cu130) controls PyTorch index URL, FlashInfer JIT cache
+# CU_VERSION (default: cu134) controls PyTorch index URL, FlashInfer JIT cache
 # index, and the sglang wheel index. CUDA 13 only.
 set -euxo pipefail
 
@@ -48,9 +48,9 @@ mark_step_done() {
 
 configure_environment() {
     # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
-    # the sglang wheel index. Only CUDA 13 lanes exist: PyTorch 2.14 publishes
-    # no CUDA 12 wheels for the cu129 index the retired cu12 lane used.
-    CU_VERSION="${CU_VERSION:-cu130}"
+    # the sglang wheel index. Only CUDA 13 lanes exist; PyTorch 2.15 publishes
+    # its CUDA 13.4 wheels on the cu134 index and none on cu130.
+    CU_VERSION="${CU_VERSION:-cu134}"
     CU_STRIP="${CU_VERSION#cu}"
     case "${CU_STRIP}" in
         13*) ;;
@@ -107,6 +107,10 @@ configure_environment() {
         # rebuild unless the last install ran to completion.
         UV_VENV_COMPLETE_MARKER="$UV_VENV/.install-complete"
         if [ ! -f "$UV_VENV_COMPLETE_MARKER" ]; then
+            if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+                echo "ERROR: rootless CI requires the image's completed environment: $UV_VENV"
+                return 1
+            fi
             rm -rf "$UV_VENV"
             uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
         fi
@@ -121,6 +125,7 @@ configure_environment() {
     if [ -n "${GITHUB_ENV:-}" ]; then
         # Self-heal: see install_rustup.sh for context on missing _runner_file_commands/.
         mkdir -p "$(dirname "$GITHUB_ENV")" 2>/dev/null || true
+        printf 'CU_VERSION=%s\nUSE_VENV=%s\n' "$CU_VERSION" "$USE_VENV" >> "$GITHUB_ENV"
         echo "VIRTUAL_ENV=$UV_VENV" >> "$GITHUB_ENV" || true
         # ci_cleanup_venv.sh deletes this path, so only the per-job venv exports it.
         if [ "$USE_VENV" = "1" ]; then
@@ -253,6 +258,9 @@ install_apt_packages() {
 
     if [ ${#MISSING_APT_PACKAGES[@]} -eq 0 ]; then
         echo "All required apt packages are already installed, skipping apt-get"
+    elif [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "ERROR: rootless CI image lacks required system packages: ${MISSING_APT_PACKAGES[*]}"
+        return 1
     else
         echo "Installing missing apt packages: ${MISSING_APT_PACKAGES[*]}"
         apt-get update || true
@@ -297,6 +305,11 @@ install_gdrcopy() {
         echo "GDRCopy userspace library is already installed"
         mark_step_done "${FUNCNAME[0]}"
         return
+    fi
+
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "ERROR: rootless image must provide libgdrapi.so; system installation is disabled"
+        return 1
     fi
 
     local gdrcopy_root=/opt/gdrcopy
@@ -371,7 +384,14 @@ clean_site_packages() {
     fi
 
     # Install protoc + Rust toolchain (needed by setuptools-rust, e.g. the native gRPC extension)
-    bash "${SCRIPT_DIR}/../utils/install_rust_protoc.sh"
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        # Protoc is an image prerequisite; never invoke its system installer.
+        command -v protoc >/dev/null || { echo "ERROR: rootless image must provide protoc"; return 1; }
+        protoc --version
+        bash "${SCRIPT_DIR}/../utils/install_rustup.sh"
+    else
+        bash "${SCRIPT_DIR}/../utils/install_rust_protoc.sh"
+    fi
     export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 
     # Same-step counterpart of the PATH export above: install_rustup.sh exports
@@ -573,12 +593,15 @@ uninstall_stale_flashinfer() {
 
 install_pytorch_stack() {
     PYTORCH_SPECS=()
-    for package in torch torchaudio torchvision torchcodec; do
+    for package in torch torchaudio torchvision; do
         spec=$(grep -Po -m1 "\"${package}([<>=!~ ;][^\"]*)?\"" python/pyproject.toml | tr -d '"' || true)
         if [ -n "$spec" ]; then
             PYTORCH_SPECS+=("$spec")
         fi
     done
+    # torchcodec has no cu134 build on the PyTorch index; its PyPI wheel is
+    # installed separately so the PyTorch-index-only install above can resolve.
+    TORCHCODEC_SPEC=$(grep -Po -m1 '"torchcodec([<>=!~ ;][^"]*)?"' python/pyproject.toml | tr -d '"' || true)
 
     # A cancelled install can leave dist-info without files, which uv then skips.
     REINSTALL_ARGS=$(python3 -c '
@@ -597,6 +620,11 @@ for name in ("torch", "torchaudio", "torchvision", "torchcodec", "triton"):
         $REINSTALL_ARGS \
         --index-url "https://download.pytorch.org/whl/${CU_VERSION}"
 
+    # --no-deps keeps the PyPI resolve from swapping the torch installed above.
+    if [ -n "$TORCHCODEC_SPEC" ]; then
+        $PIP_CMD install "$TORCHCODEC_SPEC" --no-deps $PIP_INSTALL_SUFFIX
+    fi
+
     mark_step_done "${FUNCNAME[0]}"
 }
 
@@ -609,6 +637,10 @@ require_prebuilt_rust_exts() {
     # setup_pip_toolchain uninstalls sglang, so clearing it here still reaches
     # install_sglang below - setup.py reads it from the environment at build time.
     if [ "${SGLANG_BUILD_RUST_EXTS:-}" != "none" ]; then
+        if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+            echo "ERROR: rootless CI requires downloaded Rust artifacts; source-build fallback is disabled"
+            return 1
+        fi
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
@@ -622,7 +654,7 @@ require_prebuilt_rust_exts() {
     suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
     local missing=()
     local module
-    for module in server grpc multimodal; do
+    for module in server multimodal; do
         [ -f "python/sglang/srt/rust_extensions/_${module}${suffix}" ] || missing+=("${module}")
     done
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache${suffix}" ] \
@@ -630,6 +662,10 @@ require_prebuilt_rust_exts() {
     [ -f "python/sglang/srt/mem_cache/rust_tree_core/mem_cache_inspection${suffix}" ] \
         || missing+=("mem_cache_inspection")
     if [ ${#missing[@]} -gt 0 ]; then
+        if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+            echo "ERROR: rootless CI lacks matching Rust artifacts ${suffix} for: ${missing[*]}; source-build fallback is disabled"
+            return 1
+        fi
         echo "::warning::no prebuilt Rust extension ${suffix} for: ${missing[*]}; building from source"
         ls -l python/sglang/srt/rust_extensions/_*.so 2>/dev/null || echo "(no extension modules at all)"
         ls -l python/sglang/srt/mem_cache/rust_tree_core/mem_cache*.so 2>/dev/null || true
@@ -653,12 +689,18 @@ install_sglang() {
     fi
     echo "Installing python extras: [${EXTRAS}]"
     # editable checkout paths are identical across runner containers; keep
-    # distribution locks separate while reusing each runner's warm cache
+    # distribution locks separate while reusing each runner's warm cache.
+    # Keep these caches outside the shared uv cache root: `uv cache prune`
+    # (ci_cleanup_venv.sh) deletes any unknown directory there, including
+    # caches other runners are installing from.
     local editable_cache_dir="${UV_CACHE_DIR:-${CI_CACHE_DIR}/uv}"
     if [ -n "${RUNNER_NAME:-}" ]; then
-        editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
+        editable_cache_dir="${editable_cache_dir}-runners/${RUNNER_NAME}"
     fi
-    UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX
+    # The extra index keeps the cu134 torch build in scope for pip, which
+    # ignores the pyproject's [tool.uv.sources] entry for torch.
+    UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.
@@ -735,7 +777,8 @@ install_sglang_kernel() {
             exit 1
         fi
         echo "Installing sgl-kernel wheel: $KERNEL_WHL"
-        $PIP_CMD install "$KERNEL_WHL" --force-reinstall $PIP_INSTALL_SUFFIX
+        # Without --no-deps the reinstall swaps the cu134 torch for PyPI's CUDA 13.2 build.
+        $PIP_CMD install "$KERNEL_WHL" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     else
         if [ "${CUSTOM_BUILD_SGL_KERNEL:-}" = "true" ] && [ ! -d "python/sglang/kernels/aot/dist" ]; then
             echo "ERROR: CUSTOM_BUILD_SGL_KERNEL=true but python/sglang/kernels/aot/dist not found."
@@ -763,7 +806,7 @@ install_sglang_kernel() {
     if installed_wheel_ok sgl-deep-gemm "${SGL_DEEP_GEMM_VERSION}"; then
         echo "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION} already installed, keeping it"
     else
-        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall $PIP_INSTALL_SUFFIX
+        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     fi
 
     mark_step_done "${FUNCNAME[0]}"
@@ -800,7 +843,23 @@ stabilize_flashinfer_jit_paths() {
         return
     fi
 
-    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src"
+    FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
+    TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
+
+    # Jobs on one host can run different FlashInfer or tvm-ffi versions at once
+    # (e.g. a bump PR next to main), so each pair of versions gets its own
+    # directory. It is built in a staging directory and published with an
+    # atomic rename; once published, files are only ever added to it, since
+    # other jobs may be compiling against it.
+    FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
+    TVM_FFI_VERSION=$(python3 -c "from importlib.metadata import version; print(version('apache-tvm-ffi'))")
+    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}-tvm-ffi-${TVM_FFI_VERSION}"
+
+    # Runner containers share CI_CACHE_DIR: one job at a time cleans, checks,
+    # repairs, publishes and prunes the shared FlashInfer directories.
+    mkdir -p "${CI_CACHE_DIR}/sglang-ci" "${CI_CACHE_DIR}/flashinfer"
+    exec 7>"${CI_CACHE_DIR}/sglang-ci/flashinfer-stable-src.lock"
+    flock --exclusive 7
 
     # Clear stale cached_ops (keep valid compiled kernels)
     if [ -d "${CI_CACHE_DIR}/flashinfer" ]; then
@@ -818,20 +877,68 @@ stabilize_flashinfer_jit_paths() {
     fi
 
     # Copy source files to stable path and symlink venv copies there
-    FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
-    TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
-
-    FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
-    if [ ! -d "$STABLE_FI_DIR/flashinfer-data" ] || [ "$(cat "$STABLE_FI_DIR/.version" 2>/dev/null)" != "$FI_VERSION" ]; then
-        rm -rf "$STABLE_FI_DIR"
-        mkdir -p "$STABLE_FI_DIR"
-        cp -a "$FI_DATA" "$STABLE_FI_DIR/flashinfer-data"
-        cp -a "$TVM_INC" "$STABLE_FI_DIR/tvm-ffi-include"
-        echo "$FI_VERSION" > "$STABLE_FI_DIR/.version"
-        echo "Copied flashinfer source files to stable path: $STABLE_FI_DIR (version=$FI_VERSION)"
+    STABLE_CACHE_STATE=ok
+    if [ ! -e "$STABLE_FI_DIR" ]; then
+        STABLE_CACHE_STATE=missing
+    elif [ ! -d "$STABLE_FI_DIR/tvm-ffi-include" ]; then
+        STABLE_CACHE_STATE=incomplete
     else
-        echo "Stable flashinfer source path up to date (version=$FI_VERSION)"
+        # A same-version cache can still be incomplete (e.g. a runner lost a
+        # packaged file); accepting it would delete the freshly installed
+        # tree below and replace it with the broken cache. Require every
+        # file of the fresh install to exist in the cache, otherwise fall
+        # through and copy the missing files in from the fresh install.
+        while IFS= read -r rel_file; do
+            if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
+                echo "Stable flashinfer source cache is missing packaged file: $rel_file"
+                STABLE_CACHE_STATE=incomplete
+                break
+            fi
+        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
     fi
+    if [ "$STABLE_CACHE_STATE" = "missing" ]; then
+        STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
+        cp -a "$FI_DATA" "$STAGING_DIR/flashinfer-data"
+        cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
+        if mv -T "$STAGING_DIR" "$STABLE_FI_DIR"; then
+            echo "Published flashinfer source files to stable path: $STABLE_FI_DIR"
+        elif [ -d "$STABLE_FI_DIR/flashinfer-data" ]; then
+            # Reached only when a job on an older copy of this script (no lock)
+            # published at the same time.
+            echo "Another job published $STABLE_FI_DIR first; using its copy"
+            rm -rf "$STAGING_DIR"
+        else
+            echo "Failed to publish $STABLE_FI_DIR" >&2
+            exit 1
+        fi
+    elif [ "$STABLE_CACHE_STATE" = "incomplete" ]; then
+        # Copy in each missing file under a temporary name and rename it into
+        # place, so no job ever reads a partial file.
+        while IFS= read -r rel_file; do
+            dst="$STABLE_FI_DIR/flashinfer-data/$rel_file"
+            if [ ! -e "$dst" ]; then
+                mkdir -p "$(dirname "$dst")"
+                cp -a "$FI_DATA/$rel_file" "$dst.tmp.$$"
+                mv -f "$dst.tmp.$$" "$dst"
+            fi
+        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
+        if [ ! -d "$STABLE_FI_DIR/tvm-ffi-include" ]; then
+            STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
+            cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
+            mv -T "$STAGING_DIR/tvm-ffi-include" "$STABLE_FI_DIR/tvm-ffi-include"
+            rmdir "$STAGING_DIR"
+        fi
+        echo "Restored missing flashinfer source files in stable path: $STABLE_FI_DIR"
+    else
+        echo "Stable flashinfer source path up to date: $STABLE_FI_DIR"
+    fi
+
+    # Each copy is about 0.5 GB: mark this version as used, and drop versions
+    # (and staging leftovers of killed jobs) that no job has used in 3 days.
+    touch "$STABLE_FI_DIR"
+    find "${CI_CACHE_DIR}/flashinfer" -maxdepth 1 -name '_stable_src-*' -mmin +4320 -exec rm -rf {} + || true
+    flock --unlock 7
+    exec 7>&-
 
     rm -rf "$FI_DATA"
     ln -s "$STABLE_FI_DIR/flashinfer-data" "$FI_DATA"
@@ -845,7 +952,7 @@ stabilize_flashinfer_jit_paths() {
 
 install_extra_deps() {
     MOONCAKE_VERSION="0.3.14"
-    NIXL_VERSION="1.3.0"
+    NIXL_VERSION="1.5.2"
     MOONCAKE_PKG="mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
     MOONCAKE_STALE_PKG="mooncake-transfer-engine"
     NIXL_BIN_NAME="nixl-cu13"
@@ -876,7 +983,11 @@ install_extra_deps() {
             --no-deps --force-reinstall $PIP_INSTALL_SUFFIX
     fi
 
-    if [ "$IS_BLACKWELL" != "1" ]; then
+    if [ "$OPTIONAL_DEPS" = "diffusion" ]; then
+        # The media client uses httpcore's sni_hostname when dialing a validated IP.
+        # Resolve both packages for runners that retained the older evaluation stack.
+        $PIP_CMD install httpx "httpcore>=0.17.2" $PIP_INSTALL_SUFFIX
+    elif [ "$IS_BLACKWELL" != "1" ]; then
         # pyarrow 26 and ml-dtypes 0.6 need NumPy 2 at import, but lmms_eval pins
         # numpy 1.26.4; drop the caps once lmms_eval allows NumPy 2.
         $PIP_CMD install "lmms_eval==0.5.0" "pyarrow<26" "ml-dtypes<0.6" $PIP_INSTALL_SUFFIX
@@ -896,16 +1007,16 @@ install_msa() {
         return
     fi
     # MiniMax MSA sparse-attention kernels: MiniMax-M3.1 imports them at startup on
-    # Blackwell. Same commit and layout as docker/Dockerfile.cu134; editable because
+    # Blackwell. Same commit and layout as docker/Dockerfile; editable because
     # prefill JIT-compiles against its CUTLASS submodule.
     if [ "$IS_BLACKWELL" != "1" ]; then
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
     local msa_commit msa_dir
-    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile.cu134")
+    msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile")
     if [ -z "$msa_commit" ]; then
-        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile.cu134"
+        echo "FATAL: no MSA_COMMIT default in docker/Dockerfile"
         exit 1
     fi
     msa_dir="${CI_CACHE_DIR}/sglang-ci/minimax-msa/${msa_commit}"
@@ -935,7 +1046,11 @@ install_msa() {
 }
 
 prepare_runner() {
-    bash "${SCRIPT_DIR}/prepare_runner.sh"
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        echo "Rootless job: shared model cache cleanup is disabled"
+    else
+        bash "${SCRIPT_DIR}/prepare_runner.sh"
+    fi
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -954,6 +1069,25 @@ setup_ld_library_path() {
         echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV" || echo "WARNING: GITHUB_ENV write failed; LD_LIBRARY_PATH will be set via BASH_ENV instead"
     fi
     echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+
+    mark_step_done "${FUNCNAME[0]}"
+}
+
+set_diffusion_cache_root() {
+    # The diffusion cache (materialized overlay models alone are ~44 GB each) defaults
+    # to ~/.cache/sgl_diffusion, which lives on the runner's root disk and is not
+    # shared between runners on a host. Keep it under ~/.cache/sglang, which runners
+    # mount from the host's data disk next to the other model caches.
+    if [ -n "${SGLANG_DIFFUSION_CACHE_ROOT:-}" ]; then
+        echo "SGLANG_DIFFUSION_CACHE_ROOT already set: $SGLANG_DIFFUSION_CACHE_ROOT"
+    else
+        export SGLANG_DIFFUSION_CACHE_ROOT="${HOME}/.cache/sglang/sgl_diffusion"
+        echo "export SGLANG_DIFFUSION_CACHE_ROOT=\"$SGLANG_DIFFUSION_CACHE_ROOT\"" >> "$UV_VENV/env.sh"
+        if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT" >> "$GITHUB_ENV" || true
+        fi
+        echo "SGLANG_DIFFUSION_CACHE_ROOT=$SGLANG_DIFFUSION_CACHE_ROOT"
+    fi
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -982,8 +1116,17 @@ print("NCCL package and runtime versions are 2.31.2")
 
 import torch
 print(torch.version.cuda)
-import deep_ep
-print(f"deep_ep loads from {deep_ep.__file__}")
+if os.environ.get("SGLANG_CI_IMAGE_BUILD") == "1":
+    # deep_ep refuses to import without a CUDA device, and an image build has
+    # none: check that it is installed instead.
+    import importlib.util
+    deep_ep_spec = importlib.util.find_spec("deep_ep")
+    if deep_ep_spec is None:
+        raise SystemExit("deep_ep is not installed")
+    print(f"deep_ep installed at {deep_ep_spec.origin} (not imported: no GPU in an image build)")
+else:
+    import deep_ep
+    print(f"deep_ep loads from {deep_ep.__file__}")
 import cutlass
 import cutlass.cute
 
@@ -1007,7 +1150,7 @@ print(f"sglang resolves to {spec.origin}")
 # so a .so that cannot load passes find_spec and only fails inside some suite.
 import importlib
 if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
-    for mod in ("server", "grpc", "multimodal"):
+    for mod in ("server", "multimodal"):
         name = f"sglang.srt.rust_extensions._{mod}"
         try:
             importlib.import_module(name)
@@ -1024,11 +1167,16 @@ if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
 # ---------------------------------------------------------------------------
 
 main() {
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
+    fi
     configure_environment "$@"
     detect_host
-    kill_existing_processes
-    cleanup_stale_shm
-    repair_stale_nvidia_dkms
+    if [ "${SGLANG_CI_ROOTLESS:-0}" != "1" ]; then
+        kill_existing_processes
+        cleanup_stale_shm
+        repair_stale_nvidia_dkms
+    fi
     install_apt_packages
     install_gdrcopy
     clean_site_packages
@@ -1049,6 +1197,7 @@ main() {
     install_nccl
     prepare_runner
     setup_ld_library_path
+    set_diffusion_cache_root
     verify_imports
     if [ -n "$UV_VENV_COMPLETE_MARKER" ]; then
         touch "$UV_VENV_COMPLETE_MARKER"
