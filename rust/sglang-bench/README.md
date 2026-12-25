@@ -131,6 +131,10 @@ kinds of run stay apart in a shared file. Two differences to know about: all
 request streams share one HTTP/2 connection, and cache flush and the profiler
 are HTTP-only controls, so a gRPC run reports and skips them.
 
+Authentication and `--header` values are sent as gRPC metadata on every RPC,
+including readiness checks, model/server info, warmup, and generation. They
+use the same header configuration and precedence as HTTP requests.
+
 ## Not covered
 
 Flags for these are absent rather than accepted and ignored, because a

@@ -18,13 +18,26 @@ use reqwest::header::HeaderMap;
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1 as api;
 use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
+use tonic::{Request, Status};
 
 use crate::args::Api;
 use crate::dataset::{DatasetRow, Prompt};
 
 /// The api.v1 client over one shared channel. Cloning shares the connection.
-pub type GrpcClient = SglangServiceClient<Channel>;
+pub type GrpcClient = SglangServiceClient<InterceptedService<Channel, GrpcHeaders>>;
+
+#[derive(Clone)]
+pub struct GrpcHeaders(pub HeaderMap);
+
+impl Interceptor for GrpcHeaders {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        request.metadata_mut().as_mut().extend(self.0.clone());
+        Ok(request)
+    }
+}
 
 /// Read buffer growth hint. The Python client raises aiohttp's read buffer to
 /// 10 MB because cumulative `/generate` frames outgrow the 64 KB default under
