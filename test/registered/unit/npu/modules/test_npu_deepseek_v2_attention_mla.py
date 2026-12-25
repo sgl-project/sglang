@@ -737,6 +737,99 @@ class TestForwardMlaCore(CustomTestCase):
         self.assertEqual(tuple(out.shape), (_TOKENS, 6))
 
 
+class TestPackedInterleave(CustomTestCase):
+    def test_packed_cp_matches_full_pack(self):
+        from contextlib import nullcontext
+
+        from sglang.srt.hardware_backend.npu import memory_pool_npu as pools
+        from sglang.srt.layers.cp import base, interleave
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        def quant(x, dst_type):
+            return x.to(dst_type), x.float().mean(dim=1)
+
+        for dtype, cp, n in product(
+            (torch.int8, torch.float8_e4m3fn), (2, 4, 8, 16), (32, 33)
+        ):
+            with self.subTest(dtype=dtype, cp=cp, n=n):
+                pool = object.__new__(pools.NPUMLATokenToKVPool)
+                pool.dtype = dtype
+                pool.dsa_kv_cache_store_c8 = True
+                pool.kv_lora_rank, pool.qk_rope_head_dim = 128, 8
+                pool.kv_cache_dim = 148
+                pool.k_buffer = torch.empty(0)
+                model = SimpleNamespace(
+                    is_nextn=False, attn_mqa=SimpleNamespace(layer_id=3)
+                )
+                strategy = interleave.InterleaveCPStrategy(cp)
+                meta = strategy.build_metadata(n, [n])
+                loc = torch.arange(n).flip(0)
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    attn_cp_metadata=meta,
+                    out_cache_loc=loc,
+                )
+                latent = torch.arange(n * 136).reshape(n, 136).remainder(101).bfloat16()
+                k, pe = latent.split([128, 8], dim=1)
+                parallel = SimpleNamespace(
+                    dcp_enabled=False, attn_cp_rank=0, attn_cp_group=None
+                )
+
+                def gather(out, words):
+                    self.assertEqual(words.dtype, torch.int32)
+                    out.zero_()
+                    for peer in range(cp):
+                        shard = out.chunk(cp)[peer]
+                        source = expected.view(torch.int32)[peer::cp]
+                        shard[: len(source)].copy_(source)
+                    self.assertTrue(
+                        torch.equal(words, out.chunk(cp)[parallel.attn_cp_rank])
+                    )
+
+                with (
+                    patch.object(mod, "get_token_to_kv_pool", return_value=pool),
+                    patch.object(mod, "get_parallel", return_value=parallel),
+                    patch.object(base, "get_cp_strategy", return_value=strategy),
+                    patch.object(base, "get_parallel", return_value=parallel),
+                    patch.object(interleave, "get_parallel", return_value=parallel),
+                    patch.object(
+                        interleave, "use_symmetric_memory", return_value=nullcontext()
+                    ),
+                    patch.object(
+                        interleave, "is_allocation_symmetric", return_value=False
+                    ),
+                    patch.object(interleave, "attn_cp_all_gather_into_tensor", gather),
+                    patch.object(pools, "dynamic_quant", quant, create=True),
+                    patch.object(pool, "set_packed_dsa_kv") as write,
+                ):
+                    expected = pool.pack_dsa_kv(k, pe)
+                    for rank in range(cp):
+                        parallel.attn_cp_rank = rank
+                        self.assertTrue(
+                            mod._try_save_interleaved_c8(
+                                model,
+                                batch,
+                                latent[rank::cp],
+                                k[rank::cp],
+                                pe[rank::cp],
+                            )
+                        )
+                        layer, dst, packed = write.call_args.args
+                        self.assertEqual(layer, 3)
+                        self.assertIs(dst, loc)
+                        self.assertEqual(packed.dtype, dtype)
+                        self.assertTrue(
+                            torch.equal(
+                                packed.view(torch.uint8), expected.view(torch.uint8)
+                            )
+                        )
+                    pool.layer_shard_enabled = True
+                    self.assertFalse(
+                        mod._try_save_interleaved_c8(model, batch, latent, k, pe)
+                    )
+                    self.assertEqual(write.call_count, cp)
+
+
 class TestForwardDsaPrepare(CustomTestCase):
     def _run(self, m, prev_topk: Any = None):
         with (
@@ -785,7 +878,7 @@ class TestForwardDsaPrepare(CustomTestCase):
             _,
             zero_allocator,
             _,
-            mla_preprocess_used,
+            kv_cache_written,
         ) = self._run(m)
 
         assert isinstance(q_pe, torch.Tensor)
@@ -796,7 +889,7 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(tuple(k_nope.shape), (_TOKENS, 1, _KV_LORA))
         self.assertEqual(topk_indices, "topk")
         self.assertEqual(zero_allocator, "zero")
-        self.assertFalse(mla_preprocess_used)
+        self.assertFalse(kv_cache_written)
         m.indexer.assert_called_once()
 
     def test_skip_topk_reuses_previous_indices(self):
@@ -978,7 +1071,7 @@ class TestForwardDsaCore(CustomTestCase):
                 forward_batch=_forward_batch(attn_dcp_metadata=metadata),
                 zero_allocator="zero",
                 positions=torch.arange(_TOKENS),
-                mla_preprocess_used=False,
+                kv_cache_written=False,
             )
         return result, metadata, gather
 

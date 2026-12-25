@@ -1727,7 +1727,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             2 if self.index_k_scale_buffer is not None else 1
         )
 
-    def _pack_dsa_quant_kv_cache(self, cache_k, cache_v):
+    def pack_dsa_kv(self, cache_k, cache_v):
         return pack_dsa_quant_kv_cache(
             cache_k,
             cache_v,
@@ -1735,6 +1735,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             qk_rope_head_dim=self.qk_rope_head_dim,
             quant_block_size=self.quant_block_size,
             dtype=self.dtype,
+        )
+
+    @property
+    def supports_packed_cp_write(self) -> bool:
+        # Split pools handle owner routing and cached prefixes separately.
+        return (
+            self.dsa_kv_cache_store_c8
+            and self.k_buffer is not None
+            and self.kv_cache_dim % torch.int32.itemsize == 0
+            and not getattr(self, "layer_shard_enabled", False)
         )
 
     def set_packed_dsa_kv(self, layer_id, loc, packed):
@@ -1773,7 +1783,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 cache_k, cache_v = cache_k.split(
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
                 )
-            packed = self._pack_dsa_quant_kv_cache(cache_k, cache_v)
+            packed = self.pack_dsa_kv(cache_k, cache_v)
             self.set_packed_dsa_kv(layer_id, loc, packed)
             return
 

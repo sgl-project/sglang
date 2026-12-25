@@ -434,58 +434,43 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     return q_pe, k_pe
 
 
-def _try_save_interleaved_c8(m, batch, latent_cache, k_nope, k_pe):
+def _try_save_interleaved_c8(m, batch, latent_cache, k_nope, k_pe) -> bool:
+    """Write full KV before the indexer so sparse attention can read it directly."""
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.layers.cp.base import get_cp_strategy
     from sglang.srt.layers.cp.interleave import is_interleave_extend
     from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
+    if batch.forward_mode != ForwardMode.EXTEND or not is_interleave_extend(batch):
+        return False
+    if get_parallel().dcp_enabled or m.is_nextn:
+        return False
+
+    # Rebuilding through latent_cache implicitly casts both components.
+    if k_nope.dtype != latent_cache.dtype or k_pe.dtype != latent_cache.dtype:
+        return False
+
     pool = get_token_to_kv_pool()
+    if not isinstance(pool, NPUMLATokenToKVPool) or not pool.supports_packed_cp_write:
+        return False
+
     meta = batch.attn_cp_metadata
-    if (
-        batch.forward_mode != ForwardMode.EXTEND
-        or not is_interleave_extend(batch)
-        or get_parallel().dcp_enabled
-        or not isinstance(pool, NPUMLATokenToKVPool)
-        or not pool.dsa_kv_cache_store_c8
-        or pool.dtype != torch.int8
-        or pool.kv_cache_dim != 656
-        or pool.quant_block_size != 128
-        or m.kv_lora_rank != 512
-        or m.qk_rope_head_dim != 64
-        or k_nope.dtype != latent_cache.dtype
-        or k_pe.dtype != latent_cache.dtype
-        or getattr(pool, "layer_shard_enabled", False)
-        or getattr(pool, "full_kv_pool", None) is not None
-        or m.is_nextn
-    ):
+    if meta.graph_num_tokens is not None or meta.gather_index is not None:
         return False
-    cp = get_parallel().attn_cp_size
-    if (
-        meta.graph_num_tokens is not None
-        or meta.gather_index is not None
-        or cp != 16
-        or get_disagg().disaggregation_mode != "prefill"
-        or meta.total_seq_lens < 4096
-    ):
-        return False
+
     loc, _, _ = unwrap_write_loc(batch.out_cache_loc)
-    n = int(meta.total_seq_lens)
+    if loc.numel() != meta.total_seq_lens:
+        return False
+
+    # Only quantize live rows. The strategy pads and restores sequence order.
     lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
-    if n != loc.numel() or len(lengths) != cp:
-        return False
-    if any(int(lengths[i]) != (n + cp - 1 - i) // cp for i in range(cp)):
-        return False
-    rank = get_parallel().attn_cp_rank
-    real = int(lengths[rank])
-    # Use the same pack routine as NPUMLATokenToKVPool._set_kv_buffer_npu.
-    # Gather 656 bytes per token instead of 1152 bytes of BF16 KV.
-    local = pool._pack_dsa_quant_kv_cache(
-        k_nope[:real].contiguous(), k_pe[:real].contiguous()
-    )
+    rows = lengths[get_parallel().attn_cp_rank]
+    local = pool.pack_dsa_kv(k_nope[:rows].contiguous(), k_pe[:rows].contiguous())
+    # Transport opaque words so HCCL and the reorder kernel need no FP8
+    # support and preserve the embedded BF16 RoPE and FP32 scale bits.
     packed = get_cp_strategy().gather_kv_cache(local.view(torch.int32), batch)
-    pool.set_packed_dsa_kv(m.attn_mqa.layer_id, loc, packed.view(torch.int8))
+    pool.set_packed_dsa_kv(m.attn_mqa.layer_id, loc, packed.view(local.dtype))
     return True
 
 
@@ -506,12 +491,13 @@ def forward_dsa_prepare_npu(
         metadata = forward_batch.attn_dcp_metadata
         if isinstance(metadata.extend_gather_plan, DcpPackedReadPlan):
             _dcp_gather_prefetcher_get().prime(m, metadata, metadata.extend_gather_plan)
-    mla_preprocess_used = (
+    use_mla_preprocess = (
         is_mla_preprocess_enabled()
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
-    if mla_preprocess_used:
+    kv_cache_written = use_mla_preprocess
+    if use_mla_preprocess:
         (
             q_pe,
             k_pe,
@@ -614,10 +600,10 @@ def forward_dsa_prepare_npu(
                 q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
 
         if dsa_use_prefill_cp(forward_batch):
-            mla_preprocess_used = _try_save_interleaved_c8(
+            kv_cache_written = _try_save_interleaved_c8(
                 m, forward_batch, latent_cache, k_nope, k_pe
             )
-            if not mla_preprocess_used:
+            if not kv_cache_written:
                 k_nope, k_pe = m.rebuild_cp_kv_cache(
                     latent_cache, forward_batch, k_nope, k_pe
                 )
@@ -659,7 +645,7 @@ def forward_dsa_prepare_npu(
         forward_batch,
         zero_allocator,
         positions,
-        mla_preprocess_used,
+        kv_cache_written,
     )
 
 
@@ -941,7 +927,7 @@ def forward_dsa_core_npu(
     forward_batch: "ForwardBatch",
     zero_allocator: "BumpAllocator",
     positions: torch.Tensor,
-    mla_preprocess_used: bool,
+    kv_cache_written: bool,
     # Gated attention (Ling-V3 / BailingMoeV3): the subclass appends its gate
     # to inner_state, so every *_core dispatched from forward_core takes it as
     # a trailing arg. None everywhere else.
@@ -980,7 +966,7 @@ def forward_dsa_core_npu(
             k_nope.contiguous(),
             q_pe.contiguous(),
             k_pe.contiguous(),
-            save_kv_cache=not mla_preprocess_used,
+            save_kv_cache=not kv_cache_written,
             topk_indices=attn_topk_indices,
         )
     else:
@@ -1033,7 +1019,7 @@ def forward_dsa_core_npu(
             k_nope.contiguous(),
             k_nope.contiguous(),
             forward_batch,
-            save_kv_cache=not mla_preprocess_used,
+            save_kv_cache=not kv_cache_written,
             q_rope=q_pe.contiguous(),
             k_rope=k_pe.contiguous(),
             topk_indices=attn_topk_indices,

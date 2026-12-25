@@ -480,7 +480,7 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                 cache_k, cache_v = cache_k.split(
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
                 )
-            packed = self._pack_dsa_quant_kv_cache(cache_k, cache_v)
+            packed = self.pack_dsa_kv(cache_k, cache_v)
             scatter_nd_update_(
                 self.remote_k_buffer.view(-1, 1, self.kv_cache_dim),
                 loc.view(-1, 1),
