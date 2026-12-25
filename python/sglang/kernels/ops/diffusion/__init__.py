@@ -216,6 +216,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
+    "fused_neo_unify_split3_rope": "rope.neo_unify_split3_rope_triton",
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
@@ -587,6 +588,9 @@ _register(
     op="linear_swiglu",
 )
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
+_register(
+    "fused_neo_unify_split3_rope", KernelBackend.TRITON, op="neo_unify_split3_rope"
+)
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
     "fused_qknorm_rope_out_of_place",
