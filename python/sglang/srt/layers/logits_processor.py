@@ -1084,6 +1084,8 @@ class LogitsProcessor(nn.Module):
             or not backing.is_contiguous()
             or backing.device != hidden_states.device
             or not hasattr(lm_head, "weight")
+            or lm_head.weight.dtype
+            not in (torch.bfloat16, torch.float16, torch.float32)
         ):
             return None
         output_dtype = (
@@ -1567,7 +1569,22 @@ class LogitsProcessor(nn.Module):
             else None
         )
         keeps_lm_head_dtype = (
-            logits_metadata.logits_in_lm_head_dtype
+            (
+                logits_metadata.logits_in_lm_head_dtype
+                or (
+                    logits_buffer is not None
+                    and logits_buffer.dtype == torch.bfloat16
+                    and not logits_metadata.extend_return_logprob
+                    and not self.use_fp32_lm_head
+                    and not self.use_fp32_lm_head_output
+                    and self.rl_on_policy_target is None
+                    and not self.return_full_logits
+                    and self.beam_trie_output_head is None
+                    and self.verify_lm_head is None
+                    and embedding_bias is None
+                    and getattr(lm_head, "bias", None) is None
+                )
+            )
             # Softcapping writes fp32; the tensor-parallel gather is not supported.
             and not self.final_logit_softcapping
             and not self.do_tensor_parallel_all_gather
@@ -1646,7 +1663,23 @@ class LogitsProcessor(nn.Module):
             )
 
         if keeps_lm_head_dtype:
-            return self._mask_invalid_vocab_columns(logits[:, : self.vocab_size])
+            if logits.shape[-1] > self.vocab_size:
+                logits = logits[:, : self.vocab_size]
+            buf = (
+                logits_metadata.next_token_logits_buffer if use_logits_buffer else None
+            )
+            if (
+                buf is not None
+                and logits.dtype == buf.dtype
+                and tuple(logits.shape) == tuple(buf.shape)
+            ):
+                if (
+                    logits.data_ptr() != buf.data_ptr()
+                    or logits.stride() != buf.stride()
+                ):
+                    buf.copy_(logits)
+                logits = buf
+            return self._mask_invalid_vocab_columns(logits)
         return self._finish_logits(logits, logits_metadata, use_logits_buffer)
 
     def _finish_logits(
@@ -1870,6 +1903,8 @@ class LogitsProcessor(nn.Module):
             if use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
+                if out is not None and out.dtype != torch.float32:
+                    out = None
                 from sglang.srt.layers.quantization.unquant import (
                     sm12x_fp32_lm_head,
                     sm12x_fp32_lm_head_applies,
@@ -2072,36 +2107,36 @@ class LogitsProcessor(nn.Module):
         softcap: Optional[float] = None,
     ) -> torch.Tensor:
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
-        if logits is logits_buffer and softcap is None:
+        if logits is logits_buffer and logits.dtype == torch.float and softcap is None:
             return logits
         if logits.dim() == 3:
             assert softcap is None, "3D gathered shards do not support softcap here"
             rows = logits.shape[0]
-            if logits_buffer is not None and tuple(logits_buffer.shape) != (
-                rows,
-                self.vocab_size,
+            if logits_buffer is not None and (
+                logits_buffer.dtype != torch.float
+                or tuple(logits_buffer.shape) != (rows, self.vocab_size)
             ):
                 logits_buffer = None
-            if logits_buffer is not None:
-                assert logits_buffer.dtype == torch.float
             return gathered_shards_to_float32(
                 logits, out=logits_buffer, vocab_size=self.vocab_size
             )
         if logits.shape[-1] > self.vocab_size:
             logits = logits[:, : self.vocab_size]
         if softcap is not None:
-            if logits_buffer is None or tuple(logits_buffer.shape) != tuple(
-                logits.shape
+            if (
+                logits_buffer is None
+                or logits_buffer.dtype != torch.float
+                or tuple(logits_buffer.shape) != tuple(logits.shape)
             ):
                 logits_buffer = torch.empty_like(logits, dtype=torch.float32)
-            assert logits_buffer.dtype == torch.float
             return softcap_to_float32_logits(logits, softcap, logits_buffer)
         # The shared logits buffer is keyed by vocab width and rows; skip it
-        # when this batch has a different logits shape than the graph buffer.
-        if logits_buffer is not None and tuple(logits_buffer.shape) == tuple(
-            logits.shape
+        # when this batch has a different logits shape or dtype than the buffer.
+        if (
+            logits_buffer is not None
+            and logits_buffer.dtype == torch.float
+            and tuple(logits_buffer.shape) == tuple(logits.shape)
         ):
-            assert logits_buffer.dtype == torch.float
             if logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16):
                 # Measured on GB300: torch's dtype-casting copy_ is ~2.8x slower.
                 return cast_to_float32_logits(logits, logits_buffer)

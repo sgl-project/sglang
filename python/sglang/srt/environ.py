@@ -2215,6 +2215,9 @@ class Envs:
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(_nv_mega_default)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
+    # Keep GraphSharedOutput logits in BF16 on eligible single-GPU uncapped
+    # BF16 models, promoting lazily to FP32 only for non-greedy/logprob/edits.
+    SGLANG_OPT_BF16_GRAPH_LOGITS_BUFFER = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
     # out of a single contiguous region instead of grown segment by segment.
     SGLANG_ENABLE_GRAPH_POOL_PRECARVE = EnvBool(False)

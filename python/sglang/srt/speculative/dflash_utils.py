@@ -1364,6 +1364,8 @@ def build_speculative_verify_target_probs(
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
+    if next_token_logits.dtype != torch.float32:
+        next_token_logits = next_token_logits.float()
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:

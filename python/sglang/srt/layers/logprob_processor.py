@@ -498,6 +498,8 @@ def compute_spec_logprobs(
     ``gathered_logits`` [bs * width, vocab] holds the logits row of each
     token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
+    if gathered_logits.dtype != torch.float32:
+        gathered_logits = gathered_logits.float()
 
     if (
         batch.sampling_info.facts.all_greedy
