@@ -15,7 +15,7 @@ from ctypes import (
 
 from sglang.srt.utils import round_up
 
-from .buffer import tensor_from_pointer
+from .buffer import shard_layout, tensor_from_pointer
 
 _FABRIC = 2
 _HANDLE_BYTES = 128  # aclrtMemFabricHandle.data
@@ -123,8 +123,8 @@ class NpuWeightTransport:
         return self._local.own(_call(self.rt.malloc_physical, size, self._prop, 0))
 
     def publish(self, key, tensor, peer_pids):
-        """Publish a contiguous ND shard and return its resident view."""
-        nbytes = tensor.nbytes
+        """Publish the complete physical shard, preserving its storage layout."""
+        nbytes, fmt = shard_layout(tensor)
         offset = self.rank * nbytes % self.granularity
         size = round_up(offset + nbytes, self.granularity)
         handle = self.allocate(size)
@@ -138,9 +138,12 @@ class NpuWeightTransport:
             _DEVICE_TO_DEVICE,
         )
         share = self._fabric.export_handle(handle, peer_pids)
-        self.exports[key] = (share, size, offset, nbytes)
-        self.handles[key] = (handle, size)
-        return tensor_from_pointer(ptr, nbytes, tensor.shape, tensor.dtype, self.device)
+        signature = (nbytes, fmt, tuple(tensor.shape), tensor.dtype)
+        self.exports[key] = (share, size, offset, signature)
+        self.handles[key] = (handle, size, nbytes, fmt)
+        return tensor_from_pointer(
+            ptr, nbytes, tensor.shape, tensor.dtype, self.device, fmt
+        )
 
     def import_peers(self, metadata, identities, tensors):
         host, device, _ = identities[self.rank]
@@ -156,12 +159,12 @@ class NpuWeightTransport:
 
         # Virtual addresses are stable across forwards, including slot reuse.
         self._copies = {layer: [] for layer in tensors}
-        for layer, name in self.exports:
-            nbytes = tensors[layer][name].nbytes // len(metadata)
+        for (layer, name), (_, _, _, signature) in self.exports.items():
+            nbytes = signature[0]
             dst = tensors[layer][name].data_ptr()
             for peer in peers:
-                share, size, offset, capacity = metadata[peer][layer, name]
-                if capacity != nbytes or not 0 <= offset <= size - nbytes:
+                share, size, offset, peer_signature = metadata[peer][layer, name]
+                if peer_signature != signature or not 0 <= offset <= size - nbytes:
                     raise ValueError(f"NPU DWDP: invalid {name} shard from rank {peer}")
                 handle = self._imports.own(self._fabric.import_handle(share))
                 src = self._imports.map_shard(handle, size) + offset

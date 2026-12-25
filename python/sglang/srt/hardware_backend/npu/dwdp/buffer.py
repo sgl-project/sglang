@@ -1,25 +1,47 @@
-"""Composite ND expert views with resident local shards and two remote page pools."""
+"""Composite ND/NZ expert views with resident local shards and two remote page pools."""
 
 import torch
 
 from sglang.srt.layers.moe.dwdp.layout import PageAlignedLayout
 
 
-def tensor_from_pointer(pointer, nbytes, shape, dtype, device):
+def shard_layout(tensor):
+    """Get the physical size, including padding within each NZ expert."""
+    from sglang.srt.hardware_backend.npu.eplb import _expert_storage_layout
+
+    fmt = torch.ops.npu.get_npu_format(tensor)
+    if fmt in (0, 2):
+        return tensor.nbytes, 2
+    layout = _expert_storage_layout(tensor)
+    return layout.expert_byte_shape[1] * tensor.shape[0], layout.npu_format
+
+
+def tensor_from_pointer(pointer, nbytes, shape, dtype, device, fmt):
     import torch_npu
 
-    # The transport owns the mapping. Only the ND tensor descriptor is new.
+    # ModelSlim packs four INT8 storage bytes into each W4A8 INT32 element.
+    # Rebuild the NZ descriptor in its storage dtype before restoring the view.
+    packed = fmt != 2 and dtype == torch.int32
+    if packed:
+        shape = (*shape[:-1], shape[-1] * 4)
+        dtype = torch.int8
     storage = torch_npu._C._construct_storage_from_data_pointer(pointer, device, nbytes)
-    return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+    tensor = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
         {
             "size": tuple(shape),
             "stride": torch.empty(shape, device="meta").stride(),
             "dtype": dtype,
             "storage_offset": 0,
-            "npu_format": 2,
+            "npu_format": fmt,
         },
         storage,
     )
+    if (
+        torch.ops.npu.get_npu_format(tensor) != fmt
+        or torch_npu.get_storage_size(tensor) * tensor.element_size() != nbytes
+    ):
+        raise ValueError("NPU DWDP: incompatible physical weight layout")
+    return tensor.view(torch.int32) if packed else tensor
 
 
 def bind_expert_weights(layers, specs, transport):
@@ -32,10 +54,10 @@ def bind_expert_weights(layers, specs, transport):
         used = 0
         weights = {}
         for name, spec in specs[layer].items():
-            handle, size = transport.handles[layer, name]
+            handle, size, nbytes, fmt = transport.handles[layer, name]
             start = transport.rank * spec.local_experts
             layout = PageAlignedLayout.compute(
-                expert_bytes=spec.expert_bytes,
+                expert_bytes=nbytes // spec.local_experts,
                 num_experts=spec.num_experts,
                 local_start=start,
                 local_end=start + spec.local_experts,
@@ -61,6 +83,7 @@ def bind_expert_weights(layers, specs, transport):
                 spec.full_shape,
                 spec.dtype,
                 transport.device,
+                fmt,
             )
         experts.bind_full_expert_weights(weights)
         tensors[layer] = weights

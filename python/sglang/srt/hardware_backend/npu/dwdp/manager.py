@@ -123,9 +123,12 @@ class NpuDwdpManager:
             self._group.barrier()
             self._setup_complete = True
             logger.info(
-                "NPU DWDP ready: %d ranks, %d MoE layers, native ACL prefetch, two remote-only VMM slots",
+                "NPU DWDP ready: %d ranks, %d MoE layers, native ACL prefetch, "
+                "two remote-only VMM slots, NZ weights: %d/%d",
                 self.dwdp_size,
                 len(layers),
+                sum(fmt != 2 for _, _, _, fmt in transport.handles.values()),
+                len(transport.handles),
             )
         except Exception:
             self.cleanup()
@@ -137,14 +140,7 @@ class NpuDwdpManager:
         for li, experts in layers.items():
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
-                # W4A8 packs the INT8 NZ allocation as an INT32 view. Convert
-                # the original bytes to ND before restoring the packed view.
-                data = weight.data
-                if data.dtype == torch.int32:
-                    data = data.view(torch.int8)
-                data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
-                if weight.dtype == torch.int32:
-                    data = data.view(torch.int32)
+                data = weight.data.contiguous()
                 torch.npu.current_stream(self.device).synchronize()
                 local = self._transport.publish((li, name), data, peer_pids)
                 # Drop loader storage one weight at a time. This temporary
