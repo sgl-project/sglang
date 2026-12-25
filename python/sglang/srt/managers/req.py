@@ -1588,7 +1588,9 @@ class Req(ReqDllmMixin):
                     if matched_stop is not None:
                         self.finished_reason = FINISH_MATCHED_STR(
                             matched=matched_stop,
-                            trim_suffix_len=len(prefix) - matched_pos - len(matched_stop),
+                            trim_suffix_len=len(prefix)
+                            - matched_pos
+                            - len(matched_stop),
                         )
                         self.finished_len = start + token_count
                         return True
