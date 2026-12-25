@@ -469,9 +469,8 @@ def get_weight_remap(model: nn.Module) -> WeightsMapper | None:
 @register_weight_remap("LlamaForCausalLM")
 def _llama_remap(model: nn.Module) -> WeightsMapper:
     """Llama-family FP8 scale suffix normalization."""
-    return WeightsMapper(
-        orig_to_new_suffix={
-            ".activation_scale": ".input_scale",
-            ".weight_scale_inv": ".weight_scale",
-        }
-    )
+    quant_config = getattr(model, "quant_config", None)
+    suffixes = {".activation_scale": ".input_scale"}
+    if getattr(quant_config, "weight_block_size", None) is None:
+        suffixes[".weight_scale_inv"] = ".weight_scale"
+    return WeightsMapper(orig_to_new_suffix=suffixes)

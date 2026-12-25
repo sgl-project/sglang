@@ -705,7 +705,10 @@ class LlamaForCausalLM(nn.Module):
         for name, loaded_weight in weights:
             if name.endswith(".activation_scale"):
                 name = name.replace(".activation_scale", ".input_scale")
-            if name.endswith(".weight_scale_inv"):
+            if (
+                name.endswith(".weight_scale_inv")
+                and getattr(self.quant_config, "weight_block_size", None) is None
+            ):
                 name = name.replace(".weight_scale_inv", ".weight_scale")
 
             layer_id = get_layer_id(name)
