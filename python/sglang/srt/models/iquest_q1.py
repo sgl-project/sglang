@@ -8,6 +8,15 @@ from torch import nn
 from transformers import PretrainedConfig
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.moe.iquest_router import (
+    ROUTER_NUM_EXPERTS,
+    ROUTER_TOPK,
+    ROUTER_WARPS,
+    can_use_iquest_router_mma,
+    iquest_router_mma,
+    resolve_router_split_k,
+    router_weight_image,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
 from sglang.srt.layers.layer_boundary import (
@@ -30,7 +39,12 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import post_experts_all_reduce
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
-from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
+    TopK,
+    TopKOutputFormat,
+    capture_routed_experts_if_allowed,
+)
 from sglang.srt.layers.moe.utils import RoutingMethodType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
@@ -227,12 +241,77 @@ class IQuestQ1MoEBlock(nn.Module):
             self.experts.runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
+        self._router_split_k = resolve_router_split_k(self.hidden_size)
+        self._router_img: Optional[torch.Tensor] = None
+        self._router_img_ptr: int = 0
+        self._router_img_version: int = -1
+
+    def _get_router_image(self) -> Optional[torch.Tensor]:
+        weight = self.gate.weight
+        ptr = weight.data_ptr()
+        version = weight._version
+        if (
+            self._router_img is not None
+            and self._router_img_ptr == ptr
+            and self._router_img_version == version
+        ):
+            return self._router_img
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        packed = router_weight_image(
+            weight.data, split=self._router_split_k, warps=ROUTER_WARPS
+        )
+        if (
+            self._router_img is not None
+            and self._router_img.shape == packed.shape
+            and self._router_img.device == packed.device
+            and self._router_img.dtype == packed.dtype
+        ):
+            self._router_img.copy_(packed)
+        else:
+            self._router_img = packed
+        self._router_img_ptr = ptr
+        self._router_img_version = version
+        return self._router_img
+
+    def _route(self, hidden_states: torch.Tensor):
+        if (
+            self._router_split_k is not None
+            and self.num_experts == ROUTER_NUM_EXPERTS
+            and self.top_k == ROUTER_TOPK
+            and self.topk.topk_config.output_format == TopKOutputFormat.STANDARD
+            and not self.topk.enable_waterfill
+            and self.topk.topk_config.num_shared_topk_slots == 0
+            and self.topk.topk_config.custom_routing_function is None
+            and can_use_iquest_router_mma(
+                hidden_states, self.gate.weight, self._router_split_k
+            )
+        ):
+            num_token_non_padded, expert_location_dispatch_info = (
+                self.topk._resolve_routing_inputs(None, None)
+            )
+            if (
+                num_token_non_padded is None
+                and expert_location_dispatch_info is None
+                and (router_img := self._get_router_image()) is not None
+            ):
+                weights, ids = iquest_router_mma(
+                    hidden_states,
+                    router_img,
+                    split=self._router_split_k,
+                    warps=ROUTER_WARPS,
+                )
+                capture_routed_experts_if_allowed(
+                    self.topk.topk_config, self.topk.layer_id, ids
+                )
+                return StandardTopKOutput(weights, ids, None)
+        router_logits, _ = self.gate(hidden_states.float())
+        return self.topk(hidden_states, router_logits)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         original_shape = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, self.hidden_size)
-        router_logits, _ = self.gate(hidden_states.float())
-        topk_output = self.topk(hidden_states, router_logits)
+        topk_output = self._route(hidden_states)
         output = self.experts(hidden_states, topk_output)
         if self.reduce_results:
             output = post_experts_all_reduce(output)
