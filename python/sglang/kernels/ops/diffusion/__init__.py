@@ -314,6 +314,9 @@ _EXPORTS: dict[str, str] = {
     "nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "can_use_nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "try_flux2_token_cat_nvfp4": "layout.flux2_token_cat_nvfp4_jit",
+    # Denoising-scheduler kernels
+    "can_use_flowmatch_euler_step": "scheduler.flowmatch_euler_step_triton",
+    "flowmatch_euler_step": "scheduler.flowmatch_euler_step_triton",
     # Fusion-site policy: quality gate, first-sight verification, mount
     "BitExactFusionGate": "sites.bitexact_gate",
     "flashinfer_rmsnorm_diagnostic_hint": "sites.bitexact_gate",
@@ -572,6 +575,7 @@ _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON)
 _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
 _register("fused_silu_mul_bitexact", KernelBackend.TRITON, op="silu_mul")
+_register("flowmatch_euler_step", KernelBackend.TRITON)
 _register("fused_silu_temporal_pad", KernelBackend.KDA, op="silu_temporal_pad")
 _register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM10X)
 _register(
