@@ -124,6 +124,29 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 
+def static_epilogue_dp_allowed(*, device_type: str, attn_dp_enabled: bool) -> bool:
+    """Whether the static epilogue may fold accept/commit under attention DP.
+
+    Upstream enables the static epilogue only without DP attention. The NPU
+    DSV4.1 recipe runs DP attention by design (all 64 query heads per rank)
+    and its idle ranks replay a gate-closed dummy verify, so the exclusion is
+    lifted on NPU only; CUDA keeps the upstream exclusion.
+    """
+    return device_type == "npu" or not attn_dp_enabled
+
+
+def _fused_static_accept_tail_enabled(*, dsv41_static: bool) -> bool:
+    if not _is_npu:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return (
+        dsv41_static
+        and envs.SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL.get()
+        and is_npu_arch35()
+    )
+
+
 @runtime_checkable
 class _SupportsDSparkTargetHiddenProjection(Protocol):
     def set_dspark_target_hidden_projector(
@@ -515,9 +538,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
+        static_epilogue_dp_ok = static_epilogue_dp_allowed(
+            device_type=torch.device(self.device).type,
+            attn_dp_enabled=get_parallel().attn_dp_enabled,
+        )
         static_mode = (
             self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
+            and static_epilogue_dp_ok
             and get_parallel().pp_size == 1
         )
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
@@ -537,9 +564,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                     self.target_worker.random_seed, self.device
                 )
         # The KV pools do not exist yet; alloc_memory_pool checks that the draft
-        # really folds once they do.
+        # really folds once they do. Dense drafts keep the upstream no-DP restriction.
         self._static_epilogue_needs_draft_fold = (
             static_mode
+            and not get_parallel().attn_dp_enabled
             and not dsv41_static
             and not self._enable_ring_static_epilogue
             and getattr(self.draft_model, "folds_static_verify_commit", False)
@@ -549,6 +577,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             or self._static_epilogue_needs_draft_fold
             or self._enable_ring_static_epilogue
         )
+        if dsv41_static and get_parallel().attn_dp_enabled:
+            logger.info(
+                "DSpark static epilogue enabled under attention DP (NPU lift): "
+                "greedy accept + commit fold into the verify graph; idle DP "
+                "ranks stay gate-closed."
+            )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
         if (
@@ -565,6 +599,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 sim_seed_buf=self._sim_seed_buf,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                fused_accept_tail=_fused_static_accept_tail_enabled(
+                    dsv41_static=dsv41_static
+                ),
                 post_fold=(
                     static_epilogue_supported
                     and (

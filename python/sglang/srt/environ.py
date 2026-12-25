@@ -1530,6 +1530,9 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Ascend 950 DSV4.1 static greedy verify: fuse accept bookkeeping, block
+    # lengths and the optional future relay. 0 restores the separate operators.
+    SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL = EnvBool(True)
 
     # ===================================================================
     # Quantization

@@ -1,6 +1,7 @@
+import sys
 import unittest
-from types import SimpleNamespace
-from unittest.mock import Mock
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 import msgspec
 import torch
@@ -29,9 +30,17 @@ class _RecordingTpSync:
     def __init__(self):
         self.calls = []
 
+    def enabled(self, site):
+        return True
+
     def sync(self, site, values):
         self.calls.append((site, values.clone()))
         return values
+
+
+class _NoSiteTpSync(_RecordingTpSync):
+    def enabled(self, site):
+        return False
 
 
 def _greedy_inputs():
@@ -48,8 +57,10 @@ def _greedy_inputs():
 
 
 class TestAcceptTailParity(CustomTestCase):
-    def _run(self, simulated_num_correct_drafts, verify_lens):
-        candidates, logits, prefix_lens = _greedy_inputs()
+    def _run(self, simulated_num_correct_drafts, verify_lens, inputs=None):
+        candidates, logits, prefix_lens = (
+            _greedy_inputs() if inputs is None else inputs
+        )
         draft_tokens = candidates[:, 1:].contiguous()
 
         graph_sync = _RecordingTpSync()
@@ -125,6 +136,7 @@ class TestAcceptTailParity(CustomTestCase):
             graph_sync.calls, eager_sync.calls
         ):
             self.assertTrue(torch.equal(graph_values, eager_values))
+        return graph
 
     def test_graph_accept_matches_eager_greedy(self):
         # Row 1 has a 2-token budget, so its 2 correct drafts are capped to 1.
@@ -136,6 +148,19 @@ class TestAcceptTailParity(CustomTestCase):
                         None if simulated is None else torch.tensor([simulated])
                     )
                     self._run(simulated_num_correct_drafts, verify_lens)
+
+    def test_simulated_bonus_preserves_nan_and_tie_selection(self):
+        candidates, logits, prefix_lens = _greedy_inputs()
+        correct = 1
+        rows = logits.view(BS, STRIDE, VOCAB)
+        rows[:, correct].fill_(-1)
+        rows[0, correct, [13, 7]] = float("nan")
+        rows[1, correct, [9, 2]] = 100
+        rows[2, correct, [17, 4]] = float("inf")
+        result = self._run(
+            torch.tensor([correct]), None, inputs=(candidates, logits, prefix_lens)
+        )
+        torch.testing.assert_close(result.bonus_tokens, torch.tensor([7, 2, 4]))
 
 
 class TestNativeStaticCommit(CustomTestCase):
@@ -211,6 +236,262 @@ class TestNativeStaticCommit(CustomTestCase):
                             stored = draft.store_verify_commit.call_args.kwargs
                             self.assertIs(stored["verify_hidden"], out.hidden_states)
                             self.assertTrue(torch.equal(stored["valid"], expected > 0))
+
+
+def _cpu_static_accept_tail_ref(
+    *,
+    candidates,
+    target_predict,
+    seq_lens,
+    verify_lens,
+    gate,
+    correct_len_out,
+    bonus_out,
+    cap_trim_lens_out,
+    commit_lens_out,
+    new_seq_lens_out,
+    out_tokens_out,
+    simulated_correct_len=None,
+    bonus_parts=None,
+    gated_commit_lens_out=None,
+    block_accept_lens_out=None,
+    req_pool_indices=None,
+    future_seq_lens_out=None,
+    future_tokens_out=None,
+):
+    bs, stride = candidates.shape
+    gamma = stride - 1
+    target = target_predict.view(bs, stride)
+    matches = (candidates[:, 1:] == target[:, :gamma]).to(torch.int32)
+    correct = (
+        simulated_correct_len.repeat(bs).to(torch.int32)
+        if simulated_correct_len is not None
+        else matches.cumprod(dim=1).sum(dim=1).to(torch.int32)
+    )
+    rows = torch.arange(bs, device=candidates.device)
+    bonus = target[rows, correct.long()].to(torch.int64)
+    commit = correct + 1
+    new_seq = seq_lens[:bs] + commit.to(seq_lens.dtype)
+    correct_len_out[:bs].copy_(correct)
+    bonus_out[:bs].copy_(bonus)
+    cap_trim_lens_out[:bs].zero_()
+    commit_lens_out[:bs].copy_(commit)
+    new_seq_lens_out[:bs].copy_(new_seq)
+    if block_accept_lens_out is not None:
+        block_accept_lens_out[:bs].copy_(commit)
+    if req_pool_indices is not None:
+        slots = req_pool_indices[:bs].long()
+        future_seq_lens_out[slots] = new_seq.to(future_seq_lens_out.dtype)
+        future_tokens_out[slots] = bonus.to(future_tokens_out.dtype)
+    tokens = torch.zeros((bs, stride), dtype=torch.int64, device=candidates.device)
+    keep = torch.arange(gamma, device=candidates.device)[None, :] < correct[:, None]
+    tokens[:, :gamma] = torch.where(keep, candidates[:, 1:].to(torch.int64), 0)
+    tokens.scatter_(1, correct.long()[:, None], bonus[:, None])
+    out_tokens_out[:bs].copy_(tokens)
+    if gated_commit_lens_out is not None:
+        gated = torch.minimum(commit, verify_lens[:bs].to(torch.int32)) * gate
+        gated_commit_lens_out[:bs].copy_(gated)
+
+
+class TestFusedStaticAcceptTail(CustomTestCase):
+    def _verify_batch(self, candidates, prefix_lens, req_pool_indices=None):
+        return SimpleNamespace(
+            batch_size=BS,
+            input_ids=candidates.reshape(-1),
+            seq_lens=prefix_lens,
+            req_pool_indices=(
+                torch.tensor([1, 3, 5])
+                if req_pool_indices is None
+                else req_pool_indices
+            ),
+            out_cache_loc=torch.arange(BS * STRIDE),
+            positions=torch.arange(BS * STRIDE),
+        )
+
+    def _verify_out(self, logits):
+        return SimpleNamespace(
+            next_token_logits=logits,
+            hidden_states=torch.randn(BS * STRIDE, 4),
+        )
+
+    def test_fused_tail_matches_separate_ops_and_writes_block_lengths_and_relay(self):
+        from sglang.srt.speculative.dspark_components import (
+            dspark_verify as verify_mod,
+        )
+
+        candidates, logits, prefix_lens = _greedy_inputs()
+        with patch.object(
+            verify_mod,
+            "_load_npu_static_accept_tail",
+            return_value=_cpu_static_accept_tail_ref,
+        ):
+            for simulated in (None, 1):
+                with self.subTest(simulated=simulated):
+                    sim = None if simulated is None else torch.tensor([simulated])
+                    batch = self._verify_batch(candidates, prefix_lens)
+                    out = self._verify_out(logits)
+
+                    separate = DsparkVerifyEpilogue(
+                        max_bs=BS + 2,
+                        verify_num_draft_tokens=STRIDE,
+                        device="cpu",
+                        tp_sync=_NoSiteTpSync(),
+                        simulated_num_correct_drafts=sim,
+                        fused_accept_tail=False,
+                        post_fold=True,
+                    )
+                    separate.block_accept_lens_buf = torch.full(
+                        (BS + 2,), -17, dtype=torch.int32
+                    )
+                    separate.future_relay = SimpleNamespace(
+                        new_seq_lens=torch.full((8,), -17, dtype=torch.int64),
+                        output_tokens=torch.full((8,), -17, dtype=torch.int64),
+                    )
+                    separate._static_epilogue(out, batch)
+
+                    fused = DsparkVerifyEpilogue(
+                        max_bs=BS + 2,
+                        verify_num_draft_tokens=STRIDE,
+                        device="cpu",
+                        tp_sync=_NoSiteTpSync(),
+                        simulated_num_correct_drafts=sim,
+                        fused_accept_tail=True,
+                        post_fold=True,
+                    )
+                    self.assertTrue(fused._fused_accept_tail)
+                    fused.block_accept_lens_buf = torch.full(
+                        (BS + 2,), -17, dtype=torch.int32
+                    )
+                    fused.future_relay = SimpleNamespace(
+                        new_seq_lens=torch.full((8,), -17, dtype=torch.int64),
+                        output_tokens=torch.full((8,), -17, dtype=torch.int64),
+                    )
+                    fused._static_epilogue(out, batch)
+
+                    got = msgspec.structs.asdict(fused.read_accept(BS))
+                    want = msgspec.structs.asdict(separate.read_accept(BS))
+                    for field, value in want.items():
+                        self.assertTrue(
+                            torch.equal(got[field].cpu().long(), value.cpu().long()),
+                            field,
+                        )
+                    torch.testing.assert_close(
+                        fused.block_accept_lens_buf[:BS],
+                        fused.read_accept(BS).accept_lens,
+                    )
+                    torch.testing.assert_close(
+                        fused.block_accept_lens_buf[BS:],
+                        torch.full((2,), -17, dtype=torch.int32),
+                    )
+                    torch.testing.assert_close(
+                        fused.future_relay.new_seq_lens,
+                        separate.future_relay.new_seq_lens,
+                    )
+                    torch.testing.assert_close(
+                        fused.future_relay.output_tokens,
+                        separate.future_relay.output_tokens,
+                    )
+
+    def test_missing_sgl_kernel_npu_op_disables_fused_tail(self):
+        from sglang.srt.speculative.dspark_components import (
+            dspark_verify as verify_mod,
+        )
+
+        with patch.object(
+            verify_mod, "_load_npu_static_accept_tail", return_value=None
+        ):
+            epilogue = DsparkVerifyEpilogue(
+                max_bs=BS,
+                verify_num_draft_tokens=STRIDE,
+                device="cpu",
+                tp_sync=_NoSiteTpSync(),
+                fused_accept_tail=True,
+            )
+        self.assertFalse(epilogue._fused_accept_tail)
+        candidates, logits, prefix_lens = _greedy_inputs()
+        epilogue._static_epilogue(
+            self._verify_out(logits), self._verify_batch(candidates, prefix_lens)
+        )
+        self.assertTrue(
+            torch.equal(
+                epilogue.read_accept(BS).accept_lens,
+                torch.tensor([1, 3, 5], dtype=torch.int32),
+            )
+        )
+
+    def test_accept_site_broadcast_disables_fused_tail(self):
+        from sglang.srt.speculative.dspark_components import (
+            dspark_verify as verify_mod,
+        )
+
+        sync = _RecordingTpSync()
+        with patch.object(
+            verify_mod,
+            "_load_npu_static_accept_tail",
+            return_value=_cpu_static_accept_tail_ref,
+        ):
+            epilogue = DsparkVerifyEpilogue(
+                max_bs=BS,
+                verify_num_draft_tokens=STRIDE,
+                device="cpu",
+                tp_sync=sync,
+                fused_accept_tail=True,
+            )
+        self.assertFalse(epilogue._fused_accept_tail)
+        candidates, logits, prefix_lens = _greedy_inputs()
+        epilogue._static_epilogue(
+            self._verify_out(logits), self._verify_batch(candidates, prefix_lens)
+        )
+        self.assertEqual(
+            [site for site, _ in sync.calls], [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3
+        )
+
+
+class TestNpuStaticAcceptTailSelection(CustomTestCase):
+    def test_npu_default_is_limited_to_arch35_static_dsv41(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.speculative.dspark_components import dspark_worker_v2 as worker
+
+        hardware = ModuleType("sglang.srt.hardware_backend.npu.utils")
+        hardware.is_npu_arch35 = lambda: True
+        with patch.dict(sys.modules, {hardware.__name__: hardware}):
+            with patch.object(worker, "_is_npu", True):
+                with envs.SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL.override(""):
+                    self.assertTrue(
+                        worker._fused_static_accept_tail_enabled(dsv41_static=True)
+                    )
+                    self.assertFalse(
+                        worker._fused_static_accept_tail_enabled(dsv41_static=False)
+                    )
+                    hardware.is_npu_arch35 = lambda: False
+                    self.assertFalse(
+                        worker._fused_static_accept_tail_enabled(dsv41_static=True)
+                    )
+                    hardware.is_npu_arch35 = lambda: True
+                with envs.SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL.override(False):
+                    self.assertFalse(
+                        worker._fused_static_accept_tail_enabled(dsv41_static=True)
+                    )
+            with patch.object(worker, "_is_npu", False):
+                self.assertFalse(
+                    worker._fused_static_accept_tail_enabled(dsv41_static=True)
+                )
+
+    def test_static_epilogue_dp_allowed_is_npu_only_lift(self):
+        from sglang.srt.speculative.dspark_components import dspark_worker_v2 as worker
+
+        self.assertTrue(
+            worker.static_epilogue_dp_allowed(device_type="npu", attn_dp_enabled=True)
+        )
+        self.assertTrue(
+            worker.static_epilogue_dp_allowed(device_type="npu", attn_dp_enabled=False)
+        )
+        self.assertFalse(
+            worker.static_epilogue_dp_allowed(device_type="cuda", attn_dp_enabled=True)
+        )
+        self.assertTrue(
+            worker.static_epilogue_dp_allowed(device_type="cuda", attn_dp_enabled=False)
+        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
