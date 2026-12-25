@@ -19,17 +19,19 @@ export const config = {
     "tpu7x",
     "m890",
     "810e",
+    "a5",
   ],
 
   // Google Cloud TPU7x (Ironwood) 2x2x2 slice served by sglang-torchtpu;
   // T-HEAD Zhenwu M890 and Zhenwu 810E run inside the unified SAIL container (`lmsysorg/sglang-ppu:glm-5.4`).
   hardware: [
+    { id: "a5", label: "950PR", vram: "128GB", vendor: "npu", npuDevices: 8 },
     { id: "tpu7x", label: "TPU7x", vram: "192GB", vendor: "tpu" },
     { id: "m890", label: "Zhenwu M890", vram: "144GB", vendor: "ppu" },
     { id: "810e", label: "Zhenwu 810E", vram: "96GB", vendor: "ppu" },
   ],
 
-  runModes: (s) => (["m890", "810e"].includes(s.hw) ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (["m890", "810e", "a5"].includes(s.hw) ? ["python"] : ["python", "docker"]),
 
   matchDims: [
     {
@@ -39,13 +41,14 @@ export const config = {
         {
           id: "mxfp8",
           label: "MXFP8",
-          subtitle: "Blackwell / MI35x",
-          disabled: (s) => !["b300", "gb300", "b200", "gb200", "mi355x", "mi350x"].includes(s.hw),
+          subtitle: "Blackwell / MI35x / 950PR",
+          disabled: (s) => !["b300", "gb300", "b200", "gb200", "mi355x", "mi350x", "a5"].includes(s.hw),
           disableReason:
-            "MXFP8 targets NVIDIA Blackwell and AMD MI350X/MI355X. Select Block-128 FP8 on Hopper or TPU7x, MXFP4-FP8 or Block-128 FP8 on Zhenwu M890, and W8A8 INT8 on Zhenwu 810E.",
+            "MXFP8 targets NVIDIA Blackwell, AMD MI350X/MI355X, and Ascend 950PR. Select Block-128 FP8 on Hopper or TPU7x, MXFP4-FP8 or Block-128 FP8 on Zhenwu M890, and W8A8 INT8 on Zhenwu 810E.",
         },
         {
           id: "nvfp4",
+          showWhen: (s) => s.hw !== "a5",
           label: "NVFP4",
           subtitle: "Blackwell (W4A4)",
           disabled: (s) => !["b300", "gb300", "b200", "gb200"].includes(s.hw),
@@ -54,6 +57,7 @@ export const config = {
         },
         {
           id: "fp8",
+          showWhen: (s) => s.hw !== "a5",
           label: "FP8 (Block-128)",
           subtitle: "Hopper / TPU7x / M890",
           disabled: (s) => !["h200", "h100", "tpu7x", "m890"].includes(s.hw),
@@ -62,6 +66,7 @@ export const config = {
         },
         {
           id: "mxfp4-fp8",
+          showWhen: (s) => s.hw !== "a5",
           label: "MXFP4-FP8",
           subtitle: "Zhenwu M890",
           disabled: (s) => s.hw !== "m890",
@@ -70,6 +75,7 @@ export const config = {
         },
         {
           id: "int8",
+          showWhen: (s) => s.hw !== "a5",
           label: "W8A8 INT8",
           subtitle: "Zhenwu 810E",
           disabled: (s) => s.hw !== "810e",
@@ -95,6 +101,7 @@ export const config = {
         },
         {
           id: "multi",
+          showWhen: (s) => s.hw !== "a5",
           label: "Multi-Node",
           subtitle: "2x4, 2x8, or 2x2x2",
           disabled: (s) =>
@@ -105,32 +112,35 @@ export const config = {
         {
           id: "prefill",
           label: "PD Prefill",
-          subtitle: "4P worker",
+          subtitle: "1P / 4P worker",
           disabled: (s) =>
+            !(s.hw === "a5" && s.quant === "mxfp8") &&
             (!["b300", "gb300"].includes(s.hw) || !["mxfp8", "nvfp4"].includes(s.quant)) &&
             !(s.hw === "m890" && s.quant === "mxfp4-fp8"),
           disableReason:
-            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), and 6x8 Zhenwu M890 (MXFP4-FP8).",
+            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR (MXFP8).",
         },
         {
           id: "decode",
           label: "PD Decode",
           subtitle: "4D / 1D–2D worker",
           disabled: (s) =>
+            !(s.hw === "a5" && s.quant === "mxfp8") &&
             (!["b300", "gb300"].includes(s.hw) || !["mxfp8", "nvfp4"].includes(s.quant)) &&
             !(s.hw === "m890" && s.quant === "mxfp4-fp8"),
           disableReason:
-            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), and 6x8 Zhenwu M890 (MXFP4-FP8).",
+            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR (MXFP8).",
         },
         {
           id: "router",
           label: "PD Router",
           subtitle: "sgl-router",
           disabled: (s) =>
+            !(s.hw === "a5" && s.quant === "mxfp8") &&
             (!["b300", "gb300"].includes(s.hw) || !["mxfp8", "nvfp4"].includes(s.quant)) &&
             !(s.hw === "m890" && s.quant === "mxfp4-fp8"),
           disableReason:
-            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), and 6x8 Zhenwu M890 (MXFP4-FP8).",
+            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR (MXFP8).",
         },
       ],
     },
@@ -149,6 +159,7 @@ export const config = {
         },
         {
           id: "high-throughput",
+          showWhen: (s) => s.hw !== "a5",
           label: "High Throughput",
           subtitle: "DEP / WideEP / 4D DEP4",
           disabled: (s) => s.hw === "m890" && s.quant === "fp8",
@@ -159,7 +170,7 @@ export const config = {
           id: "long-context",
           label: "Long Context",
           subtitle: "TP/SP-MoE + PCP / PP3",
-          showWhen: (s) => s.pdMode === "single" || s.pdMode === "multi",
+          showWhen: (s) => s.hw !== "a5" && (s.pdMode === "single" || s.pdMode === "multi"),
           disabled: (s) =>
             ["h100", "tpu7x", "mi355x", "mi350x"].includes(s.hw) ||
             (s.hw === "m890" && s.quant === "mxfp4-fp8" && s.pdMode === "multi") ||
@@ -172,6 +183,7 @@ export const config = {
   ],
 
   modelNames: {
+    "a5|mxfp8": "glm54",
     mxfp8: "zai-org/GLM-5.4",
     nvfp4: "RadixArk/GLM-5.4-NVFP4",
     fp8: "zai-org/GLM-5.4-FP8",
@@ -195,11 +207,23 @@ export const config = {
   },
 
   placeholders: {
+    NPU_MODEL_PATH: {
+      target: "command",
+      label: "MXFP8 checkpoint directory",
+      default: "/model",
+      showWhen: (s) => s.hw === "a5" && s.pdMode !== "router",
+    },
+    NPU_IFNAME: {
+      target: "command",
+      label: "HCCL / Gloo network interface",
+      default: "<network-interface>",
+      showWhen: (s) => s.hw === "a5" && ["prefill", "decode"].includes(s.pdMode),
+    },
     HOST_IP: {
       target: "command",
       label: "Bind host",
       default: "0.0.0.0",
-      showWhen: (s) => s.pdMode !== "router",
+      showWhen: (s) => s.hw === "a5" ? ["single", "router"].includes(s.pdMode) : s.pdMode !== "router",
     },
     PORT: {
       target: "command",
@@ -241,13 +265,13 @@ export const config = {
       target: "command",
       label: "Prefill worker host",
       default: "<prefill-host>",
-      showWhen: (s) => s.pdMode === "router",
+      showWhen: (s) => s.pdMode === "router" || (s.hw === "a5" && ["prefill", "decode"].includes(s.pdMode)),
     },
     DECODE_HOST: {
       target: "command",
       label: "Decode worker host",
       default: "<decode-host>",
-      showWhen: (s) => s.pdMode === "router",
+      showWhen: (s) => s.pdMode === "router" || (s.hw === "a5" && s.pdMode === "decode"),
     },
     PD_HOST_IP: {
       target: "command",
@@ -267,14 +291,14 @@ export const config = {
       target: "command",
       label: "HF token (Docker)",
       default: "<your-hf-token>",
-      showWhen: (s) => !["m890", "810e"].includes(s.hw),
+      showWhen: (s) => !["m890", "810e", "a5"].includes(s.hw),
     },
     CURL_HOST: { target: "curl", label: "Server host", default: "localhost" },
     CURL_PORT: {
       target: "curl",
       label: "Server port",
       default: "30000",
-      showWhen: (s) => s.pdMode !== "router",
+      showWhen: (s) => s.hw === "a5" ? s.pdMode === "single" : s.pdMode !== "router",
     },
   },
 
@@ -298,7 +322,7 @@ export const config = {
     ],
   },
 
-  curl: (sel) => `curl http://{{CURL_HOST}}:${sel.pdMode === "router" ? "8000" : "{{CURL_PORT}}"}/v1/chat/completions \\
+  curl: (sel) => `curl http://{{CURL_HOST}}:${sel.hw !== "a5" && sel.pdMode === "router" ? "8000" : "{{CURL_PORT}}"}/v1/chat/completions \\
   -H "Content-Type: application/json" \\
   -d '{
     "model": "{{MODEL_NAME}}",
@@ -362,6 +386,78 @@ sgl-eval run ruler2 \\
   },
 
   resolveRecipe: (raw) => {
+    if (raw.match.hw === "a5") {
+      const role = raw.match.pdMode;
+      const single = role === "single";
+      const router = {
+        port: 30000,
+        command: [
+          "sgl-router",
+          "  --model-id {{MODEL_NAME}}",
+          "  --no-tokenizer",
+          '  --worker-urls "http://{{PREFILL_HOST}}:30001"',
+          '                "http://{{DECODE_HOST}}:30002"',
+          "  --host {{HOST_IP}}",
+          "  --port 30000",
+        ].join(" \\\n"),
+      };
+      if (role === "router") {
+        const image = "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B050";
+        const docker = router.command.replace("sgl-router", `docker run --rm --network host --entrypoint sgl-router ${image}`);
+        return {
+          ...raw, pd: true, pdMode: role, router, env: [], flags: [],
+          commands: { python: router.command, docker },
+        };
+      }
+
+      // Each PD worker loads its own TP8 instance on one eight-device node.
+      const host = role === "prefill" ? "{{PREFILL_HOST}}" : "{{DECODE_HOST}}";
+      const env = [
+        "HCCL_BUFFSIZE=500", "STREAMS_PER_DEVICE=32", "SGLANG_SET_CPU_AFFINITY=1",
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
+        ...(single ? [
+          "HCCL_SOCKET_IFNAME=lo", "HCCL_OP_EXPANSION_MODE=AIV",
+        ] : [
+          'HCCL_SOCKET_IFNAME="{{NPU_IFNAME}}"', 'GLOO_SOCKET_IFNAME="{{NPU_IFNAME}}"',
+          'SGLANG_HOST_IP="' + host + '"', "HCCL_OP_EXPANSION_MODE=AICPU_TS",
+          "TORCH_COMPILE_DISABLE=1", "TORCHDYNAMO_DISABLE=1",
+          "MF_HYBM_USE_VMM_SEGMENT=1", "ASCEND_MF_TRANSFER_PROTOCOL=device_urma",
+          'ASCEND_MF_STORE_URL="tcp://{{PREFILL_HOST}}:24670"',
+        ]),
+      ];
+      const flags = [
+        '--model-path "{{NPU_MODEL_PATH}}"',
+        "--served-model-name {{MODEL_NAME}}",
+        "--trust-remote-code",
+        "--device npu",
+        "--attention-backend ascend",
+        "--tp-size 8",
+        "--page-size 128",
+        "--moe-a2a-backend ascend_ops",
+        `--moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}'`,
+        "--max-running-requests 8",
+        "--chunked-prefill-size 4096",
+        "--disable-prefill-cuda-graph",
+        "--swa-full-tokens-ratio 0.1",
+        ...(single ? [
+          "--host {{HOST_IP}}", "--port {{PORT}}",
+          "--quantization mxfp8", "--language-model-only",
+          "--mem-fraction-static 0.92", "--max-prefill-tokens 16384",
+        ] : [
+          '--host "' + host + '"', role === "prefill" ? "--port 30001" : "--port 30002",
+          "--disaggregation-mode " + role, "--disaggregation-transfer-backend ascend",
+          "--disaggregation-bootstrap-port 8995",
+          "--mem-fraction-static 0.87", "--max-prefill-tokens 4096",
+          "--context-length 32768", "--max-total-tokens 65536",
+          "--disable-decode-cuda-graph",
+        ]),
+      ];
+      if (single) return { ...raw, env, flags };
+      // Preserve the Ascend worker ports instead of the shared PD defaults.
+      const python = [...env, "sglang serve", ...flags.map((f) => "  " + f)].join(" \\\n");
+      return { ...raw, env, flags, pd: true, pdMode: role, router, commands: { python } };
+    }
+
     if (["mi355x", "mi350x"].includes(raw.match.hw)) {
       const tp8 = raw.match.strategy === "low-latency";
       const env = ["SGLANG_USE_AITER=1", "SGLANG_SET_CPU_AFFINITY=0"];
@@ -1153,6 +1249,7 @@ sgl-eval run ruler2 \\
 
   playgroundFeatures: {
     attention: {
+      showWhen: (s) => s.hw !== "a5",
       knobs: [
         { id: "tp", label: "TP", values: [null, 4, 8, 16] },
         {
@@ -1166,6 +1263,7 @@ sgl-eval run ruler2 \\
       ],
     },
     moe: {
+      showWhen: (s) => s.hw !== "a5",
       backend: {
         options: [
           { id: null, label: "Inherited" },
@@ -1202,12 +1300,14 @@ sgl-eval run ruler2 \\
       ep: { label: "EP", values: [null, 1, 4, 8, 16] },
     },
     parsers: {
+      showWhen: (s) => s.hw !== "a5",
       items: [
         { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser auto" },
         { id: "toolCall", label: "Tool Call Parser", flag: "--tool-call-parser auto" },
       ],
     },
     speculative: {
+      showWhen: (s) => s.hw !== "a5",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off", label: "Off (no MTP)" },
@@ -1230,7 +1330,7 @@ sgl-eval run ruler2 \\
       ],
     },
     hicache: {
-      excludesHw: ["tpu7x"],
+      excludesHw: ["tpu7x", "a5"],
       excludesPdModes: ["router"],
       backends: [
         { id: null,       label: "Auto" },
@@ -1247,7 +1347,7 @@ sgl-eval run ruler2 \\
       {
         id: "prefillGraph",
         title: "Prefill CUDA Graph",
-        showWhen: (b) => b.pdMode !== "decode" && b.pdMode !== "router" && !["mi355x", "mi350x", "tpu7x", "m890", "810e"].includes(b.hw),
+        showWhen: (b) => b.hw !== "a5" && b.pdMode !== "decode" && b.pdMode !== "router" && !["mi355x", "mi350x", "tpu7x", "m890", "810e"].includes(b.hw),
         stripPrefixes: ["--cuda-graph-backend-prefill"],
         options: [
           { id: "auto", label: "Inherited" },
@@ -1258,7 +1358,7 @@ sgl-eval run ruler2 \\
       {
         id: "decodeCg",
         title: "Decode CG Max BS",
-        showWhen: (b) => b.pdMode !== "prefill" && b.pdMode !== "router" && !["tpu7x", "m890", "810e"].includes(b.hw),
+        showWhen: (b) => b.hw !== "a5" && b.pdMode !== "prefill" && b.pdMode !== "router" && !["tpu7x", "m890", "810e"].includes(b.hw),
         stripPrefixes: ["--cuda-graph-max-bs-decode"],
         options: [
           { id: "auto", label: "Inherited" },
@@ -1274,7 +1374,7 @@ sgl-eval run ruler2 \\
         id: "responseStore",
         title: "Response Store",
         control: "toggle",
-        showWhen: (b) => b.pdMode !== "router",
+        showWhen: (b) => b.hw !== "a5" && b.pdMode !== "router",
         stripPrefixes: ["--enable-response-store"],
         options: [
           { id: "off", label: "Off" },
@@ -1285,7 +1385,7 @@ sgl-eval run ruler2 \\
         id: "metrics",
         title: "Prometheus Metrics",
         control: "toggle",
-        showWhen: (b) => b.pdMode !== "router",
+        showWhen: (b) => b.hw !== "a5" && b.pdMode !== "router",
         stripPrefixes: ["--enable-metrics"],
         options: [
           { id: "off", label: "Off" },
@@ -2913,6 +3013,28 @@ sgl-eval run ruler2 \\
         "Verified 16x Zhenwu 810E (96 GiB HBM/card) TP16 + EP16 + Interleave CP16 + INT8 MegaMoE recipe inside unified lmsysorg/sglang-ppu:glm-5.4 on RadixArk/GLM-5.4-INT8 (W8A8 Per-Channel INT8 + INT8 DSA indexer + 128,064 full / 38,976 SWA BF16 KV slots). Keeps --chunked-prefill-size 32768 (2,048 logical rows/rank within the 4,096-row MegaMoE cap); verified on 14/14 protocol/VLM checks, GSM8K-200 (99.50%), 32K–120K independent-prefix NIAH (4/4), and cold 64K, 100K (~28K output reserve), and 120K (~8K output reserve) prompts.",
         "For 2x8 Zhenwu 810E hosts, add --nnodes 2 --node-rank <0|1> --dist-init-addr <node0-ip>:20000.",
       ],
+    },
+
+    // Ascend 950PR: single-node TP8 or two-node 1P1D, without HiCache.
+    {
+      match: { hw: "a5", quant: "mxfp8", pdMode: "single", strategy: "low-latency" },
+      nnodes: 1,
+      verified: false,
+    },
+    {
+      match: { hw: "a5", quant: "mxfp8", pdMode: "prefill", strategy: "low-latency" },
+      nnodes: 1,
+      verified: false,
+    },
+    {
+      match: { hw: "a5", quant: "mxfp8", pdMode: "decode", strategy: "low-latency" },
+      nnodes: 1,
+      verified: false,
+    },
+    {
+      match: { hw: "a5", quant: "mxfp8", pdMode: "router", strategy: "low-latency" },
+      nnodes: 1,
+      verified: false,
     },
   ],
 };
