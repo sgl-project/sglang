@@ -38,6 +38,7 @@ from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.runtime_context import get_context
 from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.mori_stub import mori_stub
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -269,6 +270,21 @@ class TestReceiverControlMessages(CustomTestCase):
                 aux=manager.kv_args.aux_data_ptrs,
                 state=manager.kv_args.state_data_ptrs,
                 sessions=(),
+            )
+        elif backend == "nixl":
+            manager.enable_unified_memory = False
+            attach_nixl_transport(
+                manager,
+                SimpleNamespace(
+                    name="nixl-peer",
+                    get_agent_metadata=lambda: b"agent-desc",
+                    register_memory=lambda descs, kind: descs,
+                ),
+                gpu_id=manager.kv_args.gpu_id,
+                kv=manager.kv_args.kv_data_ptrs,
+                aux=manager.kv_args.aux_data_ptrs,
+                state=manager.kv_args.state_data_ptrs,
+                peers=(),
             )
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
@@ -545,21 +561,15 @@ class TestReceiverControlMessages(CustomTestCase):
                     self.assertEqual(info.dst_kv_layer_ids, [7])
                     continue
                 if backend == "nixl":
-                    info = nixl_legacy.parse_register(frames[1:])
-                    reported = (
-                        info.dst_aux_item_lens,
-                        info.dst_kv_item_lens,
-                        info.dst_state_item_lens,
-                        info.dst_draft_rows_dcp_collapsed,
-                    )
+                    info = nixl_legacy.parse_register(frames[1:]).layout
                 else:
                     info = mooncake_legacy.parse_register(frames).layout
-                    reported = (
-                        info.aux_item_lens,
-                        info.kv_item_lens,
-                        info.state_item_lens,
-                        info.draft_rows_dcp_collapsed,
-                    )
+                reported = (
+                    info.aux_item_lens,
+                    info.kv_item_lens,
+                    info.state_item_lens,
+                    info.draft_rows_dcp_collapsed,
+                )
                 self.assertEqual(
                     reported, ([64] if exchange else None, [16], [[32]], True)
                 )
@@ -574,7 +584,7 @@ class TestReceiverControlMessages(CustomTestCase):
                     ).layout
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
-                    self.assertEqual(info.dst_state_data_lens, [[512]])
+                    self.assertEqual(info.state_data_lens, [[512]])
 
     def test_metadata_wire_is_preserved_for_all_peers(self):
         for backend in self.backends:
