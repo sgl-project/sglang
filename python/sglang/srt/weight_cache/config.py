@@ -177,13 +177,19 @@ def _resolve_model_cls(model_config: ModelConfig):
 def _skips_vision_tower(model_config: ModelConfig, model_cls) -> bool:
     if model_cls is None or not getattr(model_cls, "vision_weight_prefixes", ()):
         return False
-    architectures = model_config.hf_config.architectures
+    hf_config = model_config.hf_config
+    architectures = hf_config.architectures
+    has_vision_subconfig = (
+        getattr(hf_config, "vision_config", None) is not None
+        or getattr(hf_config, "vision_n_layers", 0) > 0
+    )
     if not (
         model_config.is_multimodal
+        or has_vision_subconfig
         or (architectures and is_multimodal_model(architectures))
     ):
         return False
-    return should_skip_vision_tower(model_config.hf_config)
+    return should_skip_vision_tower(hf_config)
 
 
 def _expert_placement() -> str:
