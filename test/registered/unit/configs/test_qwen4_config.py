@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from sglang.srt.arg_groups.boundary_reduction import model_boundary_reduction
 from sglang.srt.hf_transformers import AutoConfig, get_config
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -81,6 +82,13 @@ class TestQwen4Config(CustomTestCase):
         (Path(directory.name) / "config.json").write_text(json.dumps(config))
         return directory.name
 
+    def _check_boundary_reduction(self, config, expected):
+        """Qwen4 and Qwen4-Exp share target and MTP names after normalization."""
+        self.assertEqual(model_boundary_reduction(config), expected)
+        draft = copy.deepcopy(config)
+        draft.architectures = ["Qwen4ExpForCausalLMMTP"]
+        self.assertEqual(model_boundary_reduction(draft), expected)
+
     def test_moe_checkpoint_maps_onto_qwen4_exp(self):
         config = get_config(self._write(_QWEN4_MOE_CONFIG), trust_remote_code=False)
         text_config = config.text_config
@@ -93,6 +101,7 @@ class TestQwen4Config(CustomTestCase):
         self.assertEqual(text_config.ple_layer_ids, [2])
         self.assertEqual(text_config.source_model_type, "qwen4_moe")
         self.assertEqual(text_config.rope_theta, 10000000)
+        self._check_boundary_reduction(config, "ar")
 
     def test_dense_checkpoint_has_no_experts(self):
         dense = copy.deepcopy(_QWEN4_MOE_CONFIG)
@@ -111,6 +120,7 @@ class TestQwen4Config(CustomTestCase):
         self.assertEqual(text_config.intermediate_size, 9216)
         self.assertEqual(text_config.short_conv_layer_ids, [])
         self.assertEqual(text_config.source_model_type, "qwen4")
+        self._check_boundary_reduction(config, "ar")
 
     def test_qwen4_exp_checkpoint_has_no_source_model_type(self):
         exp = copy.deepcopy(_QWEN4_MOE_CONFIG)
@@ -121,6 +131,7 @@ class TestQwen4Config(CustomTestCase):
         config = get_config(self._write(exp), trust_remote_code=False)
 
         self.assertIsNone(config.text_config.source_model_type)
+        self._check_boundary_reduction(config, "rs+rsv")
 
     def test_auto_config_matches_get_config(self):
         config = AutoConfig.from_pretrained(self._write(_QWEN4_MOE_CONFIG))

@@ -22,8 +22,6 @@ _AR_ARCHITECTURES = {
     "Qwen3ForRewardModel",
     "MossVLForCausalLM",
     "MossVLForConditionalGeneration",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpForCausalLMMTP",
 }
 
 
@@ -36,6 +34,15 @@ def model_boundary_reduction(config):
         return "rsv"
     if architectures & _AR_ARCHITECTURES:
         return "ar"
+    if architectures & {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"}:
+        from sglang.srt.configs.qwen4_exp import QWEN4_MODEL_TYPES
+
+        # Qwen4 dense and MoE checkpoints are normalized to the same target
+        # and MTP names. Keep their all-reduce default.
+        text = getattr(config, "text_config", config)
+        if getattr(text, "source_model_type", None) in QWEN4_MODEL_TYPES:
+            return "ar"
+        return "rs+rsv"
     # MiniCPM-V 4.5 constructs Qwen3 from its top-level config.
     if (
         getattr(config, "model_type", None) == "minicpmv"
