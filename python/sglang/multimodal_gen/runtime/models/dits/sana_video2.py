@@ -11,7 +11,20 @@ from torch import nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.diffusion import (
+    SANA_VIDEO2_DIT_FUSIONS,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
+    get_sana_video2_cu_seqlens,
+    is_sana_video2_sm90_fa3_eligible,
+    sana_video2_add3,
+    sana_video2_add_gated,
+    sana_video2_block_attn_residual,
+    sana_video2_gate_residual,
+    sana_video2_linear_out_norm_gate,
+    sana_video2_linear_qkv_prep,
+    sana_video2_mul_sigmoid_gate,
+    sana_video2_silu_mul,
+    sana_video2_softmax_qkv_prep,
+    try_sana_video2_cross_attention_fa3,
     try_sana_video2_softmax_attention,
 )
 from sglang.multimodal_gen.configs.models.dits.sana_video2 import SanaVideo2Config
@@ -39,10 +52,71 @@ from sglang.multimodal_gen.runtime.models.dits.sana_blocks.layers import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
+try:
+    from sgl_kernel import rmsnorm as _sgl_rmsnorm
+except Exception:
+    _sgl_rmsnorm = None
+
+try:
+    from sglang.kernels.ops.diffusion import (
+        fused_norm_scale_shift as _fused_norm_scale_shift,
+    )
+except Exception:
+    _fused_norm_scale_shift = None
+
 
 def _apply_rope(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
     rotated = torch.view_as_complex(x.to(torch.float64).unflatten(-1, (-1, 2)))
     return torch.view_as_real(rotated * freqs).flatten(-2).type_as(x)
+
+
+def _is_plain_rmsnorm(module: nn.Module) -> bool:
+    return isinstance(module, _RMSNorm) and getattr(module, "scale_factor", 1.0) == 1.0
+
+
+def _is_pow2(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _fused_layer_norm_modulate(
+    norm: nn.LayerNorm,
+    x: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    t_ndim: int,
+    groups: int,
+) -> torch.Tensor:
+    batch, _, channels = x.shape
+    if (
+        _fused_norm_scale_shift is not None
+        and x.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and scale.dtype == x.dtype
+        and shift.dtype == x.dtype
+        and channels % 256 == 0
+        and channels <= 8192
+    ):
+        if t_ndim == 2:
+            return _fused_norm_scale_shift(
+                x.contiguous(),
+                None,
+                None,
+                scale.contiguous(),
+                shift.contiguous(),
+                "layer",
+                norm.eps,
+            )
+        if x.shape[1] % groups == 0:
+            x_g = x.reshape(batch * groups, -1, channels).contiguous()
+            s_g = scale.reshape(batch * groups, 1, channels).contiguous()
+            sh_g = shift.reshape(batch * groups, 1, channels).contiguous()
+            return _fused_norm_scale_shift(
+                x_g, None, None, s_g, sh_g, "layer", norm.eps
+            ).reshape_as(x)
+    grouped_shape = (
+        (batch, -1, channels) if t_ndim == 2 else (batch, groups, -1, channels)
+    )
+    return (norm(x).reshape(grouped_shape) * (1 + scale) + shift).reshape_as(x)
 
 
 class SanaVideo2RotaryPosEmbed(WanRotaryPosEmbed):
@@ -78,8 +152,62 @@ class GatedLinearAttention(nn.Module):
         self.output_gate = nn.Linear(dim, dim)
         self.o_norm = ChannelRMSNorm(head_dim, eps=1e-5)
 
-    def forward(self, x, rotary_emb=None, shard=None):
+    def forward(self, x, rotary_emb=None, shard=None, *, use_fused=False, cos_sin=None):
         batch, tokens, channels = x.shape
+        q_is_norm = _is_plain_rmsnorm(self.q_norm)
+        k_is_norm = _is_plain_rmsnorm(self.k_norm)
+        if (
+            use_fused
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and self.fp32_attention
+            and self.dim in (16, 32, 64, 128, 256)
+            and (q_is_norm or isinstance(self.q_norm, nn.Identity))
+            and (k_is_norm or isinstance(self.k_norm, nn.Identity))
+            and (not (q_is_norm and k_is_norm) or self.q_norm.eps == self.k_norm.eps)
+            and (rotary_emb is None or cos_sin is not None)
+        ):
+            qkv = self.qkv(x)
+            beta = self.beta_proj(x)
+            q_w = self.q_norm.weight if q_is_norm else None
+            k_w = self.k_norm.weight if k_is_norm else None
+            eps = (
+                self.q_norm.eps
+                if q_is_norm
+                else (self.k_norm.eps if k_is_norm else 1e-5)
+            )
+            cos, sin = cos_sin if rotary_emb is not None else (None, None)
+            qo, ko, vo = sana_video2_linear_qkv_prep(
+                qkv, q_w, k_w, beta, cos, sin, self.heads, eps=eps
+            )
+            if shard is None:
+                kv_t = torch.bmm(
+                    ko.transpose(-1, -2).flatten(0, 1),
+                    vo.flatten(0, 1),
+                    out_dtype=torch.float32,
+                )
+            else:
+                real = shard.orig_len - shard.sp_rank * shard.local_len
+                real = min(max(real, 0), shard.local_len)
+                if real > 0:
+                    kv_t = torch.bmm(
+                        ko[:, :, :real].transpose(-1, -2).flatten(0, 1),
+                        vo[:, :, :real].flatten(0, 1),
+                        out_dtype=torch.float32,
+                    )
+                else:
+                    kv_t = torch.zeros(
+                        (batch * self.heads, self.dim, self.dim),
+                        device=x.device,
+                        dtype=torch.float32,
+                    )
+                kv_t = sequence_model_parallel_all_reduce(kv_t)
+            gate = self.output_gate(x)
+            out = sana_video2_linear_out_norm_gate(
+                qo, kv_t, self.o_norm.weight, gate, eps=self.o_norm.eps
+            )
+            return self.proj(out)
+
         q, k, v = self.qkv(x).reshape(batch, tokens, 3, channels).unbind(2)
         dtype = q.dtype
         q = (
@@ -129,8 +257,89 @@ class GatedSoftmaxAttention(nn.Module):
         self.output_gate = nn.Linear(dim, dim)
         SANA_VIDEO2_SOFTMAX_ATTENTION.mark(self)
 
-    def forward(self, x, rotary_emb=None, shard=None):
+    def forward(self, x, rotary_emb=None, shard=None, *, use_fused=False, cos_sin=None):
         batch, tokens, channels = x.shape
+        q_is_norm = _is_plain_rmsnorm(self.q_norm)
+        k_is_norm = _is_plain_rmsnorm(self.k_norm)
+        if (
+            use_fused
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and 2 <= self.dim <= 256
+            and _is_pow2(self.dim)
+            and (q_is_norm or isinstance(self.q_norm, nn.Identity))
+            and (k_is_norm or isinstance(self.k_norm, nn.Identity))
+            and (not (q_is_norm and k_is_norm) or self.q_norm.eps == self.k_norm.eps)
+            and (rotary_emb is None or cos_sin is not None)
+        ):
+            dtype = x.dtype
+            q_w = self.q_norm.weight if q_is_norm else None
+            k_w = self.k_norm.weight if k_is_norm else None
+            eps = (
+                self.q_norm.eps
+                if q_is_norm
+                else (self.k_norm.eps if k_is_norm else 1e-5)
+            )
+            cos, sin = cos_sin if rotary_emb is not None else (None, None)
+            want_bshd = (
+                SANA_VIDEO2_SOFTMAX_ATTENTION.is_enabled(self)
+                and dtype == torch.bfloat16
+            ) or (shard is not None)
+            q, k, v = sana_video2_softmax_qkv_prep(
+                self.qkv(x),
+                q_w,
+                k_w,
+                cos,
+                sin,
+                self.heads,
+                eps=eps,
+                layout_bshd=want_bshd,
+            )
+            if shard is not None:
+                q, k, v = (
+                    sequence_model_parallel_all_to_all_4D(
+                        tensor, scatter_dim=2, gather_dim=1
+                    )
+                    for tensor in (q, k, v)
+                )
+                k, v = k[:, : shard.orig_len], v[:, : shard.orig_len]
+                out = try_sana_video2_softmax_attention(self, q, k, v, is_bshd=True)
+                if out is None:
+                    q_h = q.transpose(1, 2)
+                    k_h = k.transpose(1, 2)
+                    v_h = v.transpose(1, 2)
+                    if self.fp32_attention:
+                        q_h, k_h, v_h = q_h.float(), k_h.float(), v_h.float()
+                    out = F.scaled_dot_product_attention(
+                        q_h, k_h, v_h, dropout_p=0.0
+                    ).transpose(1, 2)
+                out = sequence_model_parallel_all_to_all_4D(
+                    out.to(dtype), scatter_dim=1, gather_dim=2
+                )
+                out = out.reshape(batch, tokens, channels)
+            elif want_bshd:
+                out = try_sana_video2_softmax_attention(self, q, k, v, is_bshd=True)
+                if out is None:
+                    q_h = q.transpose(1, 2)
+                    k_h = k.transpose(1, 2)
+                    v_h = v.transpose(1, 2)
+                    if self.fp32_attention:
+                        q_h, k_h, v_h = q_h.float(), k_h.float(), v_h.float()
+                    out = F.scaled_dot_product_attention(
+                        q_h, k_h, v_h, dropout_p=0.0
+                    ).transpose(1, 2)
+                out = out.reshape(batch, tokens, channels).to(dtype)
+            else:
+                if self.fp32_attention:
+                    q, k, v = q.float(), k.float(), v.float()
+                out = (
+                    F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+                    .transpose(1, 2)
+                    .reshape(batch, tokens, channels)
+                    .to(dtype)
+                )
+            return self.proj(sana_video2_mul_sigmoid_gate(out, self.output_gate(x)))
+
         q, k, v = self.qkv(x).reshape(batch, tokens, 3, channels).unbind(2)
         dtype = q.dtype
         q = self.q_norm(q).reshape(batch, tokens, self.heads, self.dim).transpose(1, 2)
@@ -172,8 +381,48 @@ class CrossAttention(nn.Module):
         self.q_norm = _RMSNorm(dim, eps=1e-6) if qk_norm else nn.Identity()
         self.k_norm = _RMSNorm(dim, eps=1e-6) if qk_norm else nn.Identity()
 
-    def forward(self, x, y, mask=None):
+    def forward(self, x, y, mask=None, *, use_fused=False, cross_attn_meta=None):
         batch, tokens, channels = x.shape
+        if use_fused and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            q = self.q_linear(x)
+            if _sgl_rmsnorm is not None and _is_plain_rmsnorm(self.q_norm):
+                q = _sgl_rmsnorm(
+                    q.reshape(-1, channels).contiguous(),
+                    self.q_norm.weight,
+                    self.q_norm.eps,
+                ).reshape(batch, tokens, channels)
+            else:
+                q = self.q_norm(q)
+            k, v = self.kv_linear(y).reshape(batch, -1, 2, channels).unbind(2)
+            y_len = k.shape[1]
+            if _sgl_rmsnorm is not None and _is_plain_rmsnorm(self.k_norm):
+                k = _sgl_rmsnorm(
+                    k.reshape(-1, channels).contiguous(),
+                    self.k_norm.weight,
+                    self.k_norm.eps,
+                ).reshape(batch, y_len, channels)
+            else:
+                k = self.k_norm(k)
+            if cross_attn_meta is not None:
+                cu_q, cu_k, seqused_k = cross_attn_meta
+                out = try_sana_video2_cross_attention_fa3(
+                    q.reshape(batch, tokens, self.num_heads, self.head_dim),
+                    k.reshape(batch, y_len, self.num_heads, self.head_dim),
+                    v.reshape(batch, y_len, self.num_heads, self.head_dim),
+                    cu_q,
+                    cu_k,
+                    seqused_k,
+                )
+                if out is not None:
+                    return self.proj(out.reshape(batch, tokens, channels))
+            q = q.reshape(batch, tokens, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k.reshape(batch, y_len, self.num_heads, self.head_dim).transpose(1, 2)
+            v = v.reshape(batch, y_len, self.num_heads, self.head_dim).transpose(1, 2)
+            if mask is not None:
+                mask = (1 - mask.to(q.dtype))[:, None, None, :] * -10000.0
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
+            return self.proj(out.transpose(1, 2).reshape(batch, tokens, channels))
+
         q = self.q_norm(self.q_linear(x))
         k, v = self.kv_linear(y).reshape(batch, -1, 2, channels).unbind(2)
         q = q.reshape(batch, tokens, self.num_heads, self.head_dim).transpose(1, 2)
@@ -196,7 +445,11 @@ class SwiGLU(nn.Module):
         self.up_proj = nn.Linear(dim, hidden_dim)
         self.down_proj = nn.Linear(hidden_dim, dim)
 
-    def forward(self, x):
+    def forward(self, x, *, use_fused=False):
+        if use_fused and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            return self.down_proj(
+                sana_video2_silu_mul(self.gate_proj(x), self.up_proj(x))
+            )
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -229,26 +482,87 @@ class SanaVideo2Block(nn.Module):
             self.scale_shift_table[None, None] + t.reshape(batch, groups, 6, -1)
         ).chunk(6, dim=2)
 
-    def forward_attn_sublayer(self, x, y, t, mask=None, rotary_emb=None, shard=None):
-        batch, _, channels = x.shape
+    def forward_attn_sublayer(
+        self,
+        x,
+        y,
+        t,
+        mask=None,
+        rotary_emb=None,
+        shard=None,
+        *,
+        use_fused=False,
+        cos_sin=None,
+        cross_attn_meta=None,
+        partial=None,
+    ):
+        batch, tokens, channels = x.shape
         shift, scale, gate, _, _, _ = self._modulation(t, batch)
+        if use_fused and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            groups = 1 if t.ndim == 2 else t.shape[2]
+            attn_input = _fused_layer_norm_modulate(
+                self.norm1, x, shift, scale, t.ndim, groups
+            )
+            attn_out = self.attn(
+                attn_input, rotary_emb, shard, use_fused=True, cos_sin=cos_sin
+            )
+            if tokens % groups == 0:
+                tokens_per_group = tokens // groups
+                delta, x_plus_delta = sana_video2_gate_residual(
+                    x, attn_out, gate, tokens_per_group
+                )
+            else:
+                grouped_shape = (
+                    (batch, -1, channels)
+                    if t.ndim == 2
+                    else (batch, groups, -1, channels)
+                )
+                delta = (gate * attn_out.reshape(grouped_shape)).reshape_as(x)
+                x_plus_delta = x + delta
+            cross_out = self.cross_attn(
+                x_plus_delta,
+                y,
+                mask,
+                use_fused=True,
+                cross_attn_meta=cross_attn_meta,
+            )
+            if partial is not None:
+                return sana_video2_add3(partial, delta, cross_out)
+            return delta + cross_out
+
         grouped_shape = (
             (batch, -1, channels) if t.ndim == 2 else (batch, t.shape[2], -1, channels)
         )
         attn_input = self.norm1(x).reshape(grouped_shape) * (1 + scale) + shift
         delta = self.attn(attn_input.reshape_as(x), rotary_emb, shard)
         delta = (gate * delta.reshape(grouped_shape)).reshape_as(x)
-        return delta + self.cross_attn(x + delta, y, mask)
+        sublayer = delta + self.cross_attn(x + delta, y, mask)
+        return sublayer if partial is None else partial + sublayer
 
-    def forward_mlp_sublayer(self, x, t):
-        batch, _, channels = x.shape
+    def forward_mlp_sublayer(self, x, t, *, use_fused=False, residual=None):
+        batch, tokens, channels = x.shape
         _, _, _, shift, scale, gate = self._modulation(t, batch)
+        if use_fused and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            groups = 1 if t.ndim == 2 else t.shape[2]
+            mlp_input = _fused_layer_norm_modulate(
+                self.norm2, x, shift, scale, t.ndim, groups
+            )
+            delta = self.mlp(mlp_input, use_fused=True)
+            if residual is not None and tokens % groups == 0:
+                return sana_video2_add_gated(residual, delta, gate, tokens // groups)
+            grouped_shape = (
+                (batch, -1, channels) if t.ndim == 2 else (batch, groups, -1, channels)
+            )
+            gated = (gate * delta.reshape(grouped_shape)).reshape_as(x)
+            return gated if residual is None else residual + gated
+
         grouped_shape = (
             (batch, -1, channels) if t.ndim == 2 else (batch, t.shape[2], -1, channels)
         )
         mlp_input = self.norm2(x).reshape(grouped_shape) * (1 + scale) + shift
         delta = self.mlp(mlp_input.reshape_as(x)).reshape(grouped_shape)
-        return (gate * delta).reshape_as(x)
+        gated = (gate * delta).reshape_as(x)
+        return gated if residual is None else residual + gated
 
 
 class DepthRMSNorm(nn.Module):
@@ -326,6 +640,8 @@ class SanaVideo2Transformer3DModel(BaseDiT):
         # RoPE tables for one (frames, height, width, device), built once
         self._ropes_key = None
         self._ropes = None
+        self._verified_prefix_mask_shape = None
+        SANA_VIDEO2_DIT_FUSIONS.mark(self)
 
     @property
     def dtype(self):
@@ -335,6 +651,54 @@ class SanaVideo2Transformer3DModel(BaseDiT):
         for rope in (self.rope_linear, self.rope_softmax):
             if rope._freqs.is_meta:
                 rope._init_freqs_buffer()
+
+    def _get_cos_sin(self, ropes: dict, kind: str) -> tuple[torch.Tensor, torch.Tensor]:
+        cs_key = f"{kind}_cos_sin"
+        cos_sin = ropes.get(cs_key)
+        if cos_sin is not None:
+            return cos_sin
+        rope = ropes[kind]
+        half_hd = rope.shape[-1]
+        cos_t = rope.real.reshape(-1, half_hd).float().contiguous()
+        sin_t = rope.imag.reshape(-1, half_hd).float().contiguous()
+        cos_sin = (cos_t, sin_t)
+        if not torch.cuda.is_current_stream_capturing():
+            ropes[cs_key] = cos_sin
+        return cos_sin
+
+    def _prepare_cross_attn_meta(
+        self,
+        batch: int,
+        tokens: int,
+        y_len: int,
+        mask: torch.Tensor | None,
+        device: torch.device,
+        dtype: torch.dtype,
+        head_dim: int,
+    ):
+        if not is_sana_video2_sm90_fa3_eligible(device, dtype, head_dim):
+            return None
+        cu_q = get_sana_video2_cu_seqlens(batch, tokens, device)
+        cu_k = get_sana_video2_cu_seqlens(batch, y_len, device)
+        if mask is None:
+            return (cu_q, cu_k, None)
+
+        if torch.cuda.is_current_stream_capturing():
+            is_valid = self._verified_prefix_mask_shape == mask.shape
+        else:
+            m_bool = mask != 0
+            is_binary = ((mask == 0) | (mask == 1)).all()
+            lengths = m_bool.sum(dim=-1, dtype=torch.int32)
+            ar = torch.arange(mask.shape[-1], device=mask.device).unsqueeze(0)
+            is_prefix = (m_bool == (ar < lengths.unsqueeze(-1))).all()
+            is_valid = bool((is_binary & is_prefix & (lengths > 0).all()).item())
+            if is_valid:
+                self._verified_prefix_mask_shape = mask.shape
+
+        if not is_valid:
+            return None
+        seqused_k = mask.ne(0).sum(dim=-1, dtype=torch.int32)
+        return (cu_q, cu_k, seqused_k)
 
     def forward(
         self,
@@ -391,35 +755,105 @@ class SanaVideo2Transformer3DModel(BaseDiT):
                     t0.index_select(2, token_frames),
                     t.index_select(2, token_frames),
                 )
+
+        use_fused = (
+            SANA_VIDEO2_DIT_FUSIONS.is_enabled(self)
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        )
+        cos_sin_map = (
+            {
+                "linear": self._get_cos_sin(ropes, "linear"),
+                "softmax": self._get_cos_sin(ropes, "softmax"),
+            }
+            if use_fused
+            else None
+        )
+        cross_attn_meta = (
+            self._prepare_cross_attn_meta(
+                batch,
+                x.shape[1],
+                y.shape[-2],
+                mask,
+                x.device,
+                x.dtype,
+                c.hidden_size // c.num_heads,
+            )
+            if use_fused
+            else None
+        )
+
         # Keep the grouped depth buffer layout stable across denoising steps.
         count = math.ceil(c.depth / c.attn_res_block_size)
+        use_fused_attn_res = use_fused and (count + 2 <= 16)
         values = x.new_empty(count + 2, batch, x.shape[1], c.hidden_size)
-        keys = torch.empty_like(values)
         values[0] = x
-        keys[0] = self.attn_res.key_norm(x.unsqueeze(0)).squeeze(0)
+        if use_fused_attn_res:
+            keys = None
+        else:
+            keys = torch.empty_like(values)
+            keys[0] = self.attn_res.key_norm(x.unsqueeze(0)).squeeze(0)
         active_count, partial = 1, None
         for index, block in enumerate(self.blocks):
-            hidden = self.attn_res.attend_buffer(
-                self.attn_res.attn_proj, values, keys, active_count, partial
+            kind = self.block_attention_types[index]
+            if use_fused_attn_res:
+                hidden = sana_video2_block_attn_residual(
+                    values,
+                    self.attn_res.attn_proj.weight.squeeze(0),
+                    active_count,
+                    partial,
+                )
+            else:
+                hidden = self.attn_res.attend_buffer(
+                    self.attn_res.attn_proj, values, keys, active_count, partial
+                )
+            partial = block.forward_attn_sublayer(
+                hidden,
+                y,
+                t0,
+                mask,
+                ropes[kind],
+                shard,
+                use_fused=use_fused,
+                cos_sin=cos_sin_map[kind] if cos_sin_map is not None else None,
+                cross_attn_meta=cross_attn_meta,
+                partial=partial,
             )
-            delta = block.forward_attn_sublayer(
-                hidden, y, t0, mask, ropes[self.block_attention_types[index]], shard
+            if use_fused_attn_res:
+                hidden = sana_video2_block_attn_residual(
+                    values,
+                    self.attn_res.mlp_proj.weight.squeeze(0),
+                    active_count,
+                    partial,
+                )
+            else:
+                hidden = self.attn_res.attend_buffer(
+                    self.attn_res.mlp_proj, values, keys, active_count, partial
+                )
+            partial = block.forward_mlp_sublayer(
+                hidden, t0, use_fused=use_fused, residual=partial
             )
-            partial = delta if partial is None else partial + delta
-            hidden = self.attn_res.attend_buffer(
-                self.attn_res.mlp_proj, values, keys, active_count, partial
-            )
-            partial = partial + block.forward_mlp_sublayer(hidden, t0)
             if (index + 1) % c.attn_res_block_size == 0 or index + 1 == c.depth:
                 values[active_count] = partial
-                keys[active_count] = self.attn_res.key_norm(
-                    partial.unsqueeze(0)
-                ).squeeze(0)
+                if not use_fused_attn_res:
+                    keys[active_count] = self.attn_res.key_norm(
+                        partial.unsqueeze(0)
+                    ).squeeze(0)
                 active_count += 1
                 partial = None
-        x = self.attn_res.attend_buffer(
-            self.attn_res.final_proj, values, keys, active_count, None
-        )
+        if use_fused_attn_res:
+            x = sana_video2_block_attn_residual(
+                values,
+                self.attn_res.final_proj.weight.squeeze(0),
+                active_count,
+                None,
+            )
+        else:
+            x = self.attn_res.attend_buffer(
+                self.attn_res.final_proj, values, keys, active_count, None
+            )
         x = self.final_layer(x, t)
         if shard is not None:
             x = gather_seq(x, shard.orig_len)

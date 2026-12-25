@@ -347,8 +347,21 @@ _EXPORTS: dict[str, str] = {
     "QWEN_IMAGE_ADDED_QKV": "sites.qwen_image_added_qkv_site",
     "SANA_VIDEO_LINEAR_ATTENTION": "sites.sana_video_linear_attention_site",
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
+    "SANA_VIDEO2_DIT_FUSIONS": "sites.sana_video2_softmax_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
+    "get_sana_video2_cu_seqlens": "sites.sana_video2_softmax_attention_site",
+    "is_sana_video2_sm90_fa3_eligible": "sites.sana_video2_softmax_attention_site",
+    "try_sana_video2_cross_attention_fa3": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
+    "sana_video2_add3": "modulate.sana_video2_triton",
+    "sana_video2_add_gated": "modulate.sana_video2_triton",
+    "sana_video2_block_attn_residual": "modulate.sana_video2_triton",
+    "sana_video2_gate_residual": "modulate.sana_video2_triton",
+    "sana_video2_linear_out_norm_gate": "modulate.sana_video2_triton",
+    "sana_video2_linear_qkv_prep": "modulate.sana_video2_triton",
+    "sana_video2_mul_sigmoid_gate": "modulate.sana_video2_triton",
+    "sana_video2_silu_mul": "modulate.sana_video2_triton",
+    "sana_video2_softmax_qkv_prep": "modulate.sana_video2_triton",
     "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
     "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
     "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
@@ -661,6 +674,18 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+for _symbol in (
+    "sana_video2_add3",
+    "sana_video2_add_gated",
+    "sana_video2_block_attn_residual",
+    "sana_video2_gate_residual",
+    "sana_video2_linear_out_norm_gate",
+    "sana_video2_linear_qkv_prep",
+    "sana_video2_mul_sigmoid_gate",
+    "sana_video2_silu_mul",
+    "sana_video2_softmax_qkv_prep",
+):
+    _register(_symbol, KernelBackend.TRITON)
 
 
 def __getattr__(name: str) -> Any:
