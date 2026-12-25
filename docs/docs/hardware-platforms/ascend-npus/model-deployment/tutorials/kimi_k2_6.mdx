@@ -149,7 +149,7 @@ MODEL_PATH=/path/to/Kimi-K2.6-w4a8
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
