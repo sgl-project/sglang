@@ -14,6 +14,11 @@ from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.utils import TransformersKwargs, is_torchdynamo_compiling
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_rmsnorm_cast_before_weight,
+    rmsnorm_cast_before_weight_bitexact,
+)
 from sglang.multimodal_gen.configs.models.encoders.qwen_image import Qwen2_5VLConfig
 from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
@@ -84,6 +89,52 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_conditioning
 
 logger = logging.getLogger(__name__)
+
+_ENCODER_RMSNORM_FUSION = BitExactFusionGate(
+    "Qwen2.5-VL encoder RMSNorm", per_signature=True
+)
+
+
+class _EncoderRMSNorm(RMSNorm):
+    """RMSNorm(cast_x_before_out_mul) with a bit-exact fused fast path."""
+
+    def forward_native(
+        self, x, residual=None, post_residual_addition=None, quant_linear=None
+    ):
+        native = super().forward_native
+        if (
+            torch.compiler.is_compiling()
+            or residual is not None
+            or self.variance_size_override is not None
+            or x.shape[-1] != self.hidden_size
+            or x.dtype != torch.bfloat16
+            or self.weight.dtype != x.dtype
+            or not x.is_contiguous()
+            or not self.weight.is_contiguous()
+            or not can_use_rmsnorm_cast_before_weight(
+                device=x.device,
+                dtype=x.dtype,
+                contiguous=True,
+                eps=self.variance_epsilon,
+            )
+        ):
+            return native(x, residual, post_residual_addition, quant_linear)
+        return _ENCODER_RMSNORM_FUSION.run(
+            lambda: rmsnorm_cast_before_weight_bitexact(
+                x, self.weight, self.variance_epsilon
+            ),
+            lambda: native(x),
+            sig=(
+                x.device.index,
+                x.dtype,
+                x.shape[-1],
+                x.numel() // x.shape[-1] >= 16,
+                x.numel() >= 2**29,
+                self.variance_epsilon,
+            ),
+            logger=logger,
+            reraise=(ValueError,),
+        )
 
 
 def _apply_repetition_penalty(
@@ -359,8 +410,10 @@ class Qwen2_5_VLDecoderLayer(nn.Module):
             cast_x_before_out_mul=True,
             force_native=True,
         )
-        self.input_layernorm = RMSNorm(config.hidden_size, **norm_kwargs)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, **norm_kwargs)
+        self.input_layernorm = _EncoderRMSNorm(config.hidden_size, **norm_kwargs)
+        self.post_attention_layernorm = _EncoderRMSNorm(
+            config.hidden_size, **norm_kwargs
+        )
         self.attention_type = config.layer_types[layer_idx]
 
     def forward(
@@ -458,7 +511,7 @@ class Qwen2_5_VLTextModel(nn.Module):
             ]
         )
         self._attn_implementation = config._attn_implementation
-        self.norm = RMSNorm(
+        self.norm = _EncoderRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
             cast_x_before_out_mul=True,

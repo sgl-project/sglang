@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """RMSNorm with FP32 statistics and BF16 rounding before learned scale.
 
-For widths 128/3072/3840 and SM120 width 4096 with at least 16 rows,
+For widths 128/3072/3840 and SM120 widths 2048/3584/4096 with at least 16 rows,
 reproduce ATen's vectorized FP32 mean reduction in one kernel. CUDA Reduce.cuh uses 32 lanes, four accumulators
 per lane, sequential fragment accumulation, then descending shuffle offsets.
 Other shapes retain ATen's mean with fused pointwise operations around it.
@@ -536,7 +536,7 @@ def rmsnorm_cast_before_weight_bitexact(
         # these dimensions. Smaller row counts can select a different tree.
         # Larger FP32 workspaces can make TensorIterator split the reduction.
         ordered_dim = dim in (128, 3072, 3840) or (
-            dim == 4096 and current_arch().is_sm(12, 0)
+            dim in (2048, 3584, 4096) and current_arch().is_sm(12, 0)
         )
         if ordered_dim and rows >= 16 and x.numel() < 2**29:
             rows_per_cta = 2 if dim == 4096 else 4
