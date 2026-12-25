@@ -171,18 +171,15 @@ def run_two_branch_cfg_parallel(
     needs_cond = _needs_cond_branch_for_postprocess(batch, pipeline_config)
     if cfg_rank == 0:
         partial = tuple(cfg_scale * p for p in pred_t)
-        cond_t = pred_t if needs_cond else None
     else:
         partial = tuple((1 - cfg_scale) * p for p in pred_t)
-        cond_t = tuple(torch.empty_like(p) for p in pred_t) if needs_cond else None
 
     results = [cfg_model_parallel_all_reduce(p) for p in partial]
     if needs_cond:
-        assert cond_t is not None
-        cond_t = tuple(get_cfg_group().broadcast(p, src=0) for p in cond_t)
-        results[0] = _apply_cfg_postprocess(
-            results[0], cond_t[0], batch, pipeline_config
-        )
+        # postprocessing only reads the first output's conditional prediction
+        cond = pred_t[0] if cfg_rank == 0 else torch.empty_like(pred_t[0])
+        cond = get_cfg_group().broadcast(cond, src=0)
+        results[0] = _apply_cfg_postprocess(results[0], cond, batch, pipeline_config)
     return _unwrap(tuple(results))
 
 
