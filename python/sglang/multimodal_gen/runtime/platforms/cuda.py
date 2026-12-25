@@ -705,8 +705,15 @@ class CudaPlatformBase(Platform):
         backend = envs.SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND
         # flashinfer.mm_fp4 rejects backend="trtllm" on sm_120 ("does not support
         # backend 'trtllm' with capability 120"); "auto" resolves to its sm_12x
-        # NVFP4 kernel there.
-        default_backend = "auto" if cls.is_sm120() else "trtllm"
+        # NVFP4 kernel there. On Blackwell SM100 (B200), DiT token shapes
+        # (M=1..75600) run 1.16x-4.99x faster and bit-exact with "cutlass" than
+        # "trtllm", and share the standard 128x4 TMA weight layout with "cudnn".
+        if cls.is_sm120():
+            default_backend = "auto"
+        elif cls.is_sm100():
+            default_backend = "cutlass"
+        else:
+            default_backend = "trtllm"
         if backend is None:
             return default_backend
 
