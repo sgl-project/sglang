@@ -424,6 +424,29 @@ class TestQwen3OmniQuarkRequantExcludes(CustomTestCase):
             with self.subTest(name=name):
                 self.assertIs(spec(name), default)
 
+    def test_layer_quant_config_first_key_wins_when_names_collide(self):
+        """An explicit block key and a later glob can map to the same SGLang
+        name; the earlier key keeps the block, as fnmatch order does."""
+        block_0 = {"weight": {"dtype": "fp8_e4m3"}}
+        two_blocks = {"weight": {"dtype": "int8"}}
+        quant_config = QuarkConfig(
+            quant_config=QuarkConfig._create_online_mxfp4_config(
+                model_type="qwen3_omni_moe",
+                layer_quant_config={
+                    "thinker.visual.blocks.0.attn.qkv": block_0,
+                    "*.[01].attn.qkv": two_blocks,
+                },
+            ),
+            hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
+        )
+        quant_config.apply_weight_name_mapper(_omni_mapper())
+
+        def spec(name):
+            return quant_config._find_matched_config(name, torch.nn.Module())
+
+        self.assertIs(spec("visual.blocks.0.attn.qkv_proj"), block_0)
+        self.assertIs(spec("visual.blocks.1.attn.qkv_proj"), two_blocks)
+
     def test_globs_not_narrowed_keep_their_spelling(self):
         """A glob the mapper only renames stays next to its renamed form."""
         excludes = self._excludes(["*mlp.gate"])
