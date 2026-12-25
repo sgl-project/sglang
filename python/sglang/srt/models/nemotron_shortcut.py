@@ -1272,6 +1272,49 @@ class NemotronShortcutModel(nn.Module):
         return self.language_model(input_ids, forward_batch, input_embeds)
 
 
+def forward_shortcut_generation(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    forward_batch: ForwardBatch,
+    input_embeds: Optional[torch.Tensor],
+):
+    if _prefill_graph_enabled():
+        # Both text and image batches must enter the captured wrapper.
+        if (
+            model.has_vision
+            and input_embeds is None
+            and forward_batch.contains_mm_inputs()
+        ):
+            hidden_states = general_mm_embed_routine(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                language_model=model.model,
+                multimodal_model=model,
+                positions=positions,
+            )
+        else:
+            if input_embeds is None:
+                input_embeds = model.model.language_model.embed_tokens(input_ids)
+            hidden_states = model.model(
+                input_ids, positions, forward_batch, input_embeds=input_embeds
+            )
+    elif model.has_vision and input_embeds is None:
+        hidden_states = general_mm_embed_routine(
+            input_ids=input_ids,
+            forward_batch=forward_batch,
+            language_model=model.model.language_model,
+            multimodal_model=model,
+        )
+    else:
+        hidden_states = model.model.language_model(
+            input_ids, forward_batch, input_embeds
+        )
+    return model.logits_processor(
+        input_ids, hidden_states, model.lm_head, forward_batch
+    )
+
+
 class NemotronShortcutForConditionalGeneration(nn.Module):
     vision_weight_prefixes = ("model.vision_tower.", "model.multi_modal_projector.")
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
@@ -1333,40 +1376,8 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if _prefill_graph_enabled():
-            # The prefill graph replaces self.model.forward: go through it, not
-            # language_model directly, for text and image batches alike.
-            if (
-                self.has_vision
-                and input_embeds is None
-                and forward_batch.contains_mm_inputs()
-            ):
-                hidden_states = general_mm_embed_routine(
-                    input_ids=input_ids,
-                    forward_batch=forward_batch,
-                    language_model=self.model,
-                    multimodal_model=self,
-                    positions=positions,
-                )
-            else:
-                if input_embeds is None:
-                    input_embeds = self.model.language_model.embed_tokens(input_ids)
-                hidden_states = self.model(
-                    input_ids, positions, forward_batch, input_embeds=input_embeds
-                )
-        elif self.has_vision and input_embeds is None:
-            hidden_states = general_mm_embed_routine(
-                input_ids=input_ids,
-                forward_batch=forward_batch,
-                language_model=self.model.language_model,
-                multimodal_model=self,
-            )
-        else:
-            hidden_states = self.model.language_model(
-                input_ids, forward_batch, input_embeds
-            )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        return forward_shortcut_generation(
+            self, input_ids, positions, forward_batch, input_embeds
         )
 
     def _skip_weight(self, name: str) -> bool:
