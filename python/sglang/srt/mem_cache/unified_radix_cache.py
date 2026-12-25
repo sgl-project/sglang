@@ -1941,7 +1941,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         if (
-            not is_finished
+            (effective_cache_len > 0 or not is_finished)
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):
             # The frontier lands a page below page_floor(pre_len + 1), which has to
