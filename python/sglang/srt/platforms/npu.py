@@ -98,6 +98,17 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     def get_dispatch_key_name(self) -> str:
         return "npu"
 
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        pending = getattr(model, "_pending_a5_local_o", None)
+        if pending is None:
+            return
+        from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
+            prepare_a5_local_output_weights,
+        )
+
+        prepare_a5_local_output_weights(model.model, *pending)
+        del model._pending_a5_local_o
+
     def on_destroy_model_parallel(self) -> None:
         from sglang.srt.hardware_backend.npu.moe.mega_moe import (
             destroy_mega_moe_buffers,

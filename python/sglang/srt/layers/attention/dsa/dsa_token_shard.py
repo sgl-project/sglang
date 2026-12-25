@@ -221,6 +221,46 @@ def dsa_token_shard_cumulative_key_lens(
     return cached
 
 
+def prepare_dsa_token_shard_weights(attention, mode: str) -> None:
+    """Replicate BF16 absorbed projections in attention-rank head order."""
+    attention._dsa_projection_mode = None
+    attention.w_kc_full = attention.w_vc_full = None
+    if getattr(attention, "attn_mqa_for_dsa_token_shard", None) is None:
+        return
+    weights = (attention.w_kc, attention.w_vc)
+    if any(weight is None or weight.dtype != torch.bfloat16 for weight in weights):
+        return
+
+    # Preserve the K projection's transposed batched-matmul layout.
+    k, v = weights
+    group = get_parallel().attn_tp_group
+    if mode == "mc2":
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+        from sglang.srt.layers.layernorm_sp import sp_fused_matmul_eligible
+
+        # Arch35 checks the packed MXFP8 weights after ModelSlim postprocessing.
+        if (
+            group.world_size not in (2, 4, 8, 16, 32)
+            or (
+                group.world_size > 8
+                and not torch.npu.get_device_name().startswith("Ascend910_93")
+            )
+            or not 256 <= attention.num_local_heads * attention.v_head_dim < 65535
+            or group.ranks != get_parallel().tp_group.ranks
+            or attention.o_proj.tp_group is not group
+            or (not is_npu_arch35() and not sp_fused_matmul_eligible(attention.o_proj))
+        ):
+            mode = "local"
+    attention._dsa_projection_mode = mode
+    k_send = k.transpose(1, 2).contiguous()
+    k_full = k_send.new_empty((k_send.shape[0] * group.world_size, *k_send.shape[1:]))
+    v_full = v.new_empty((v.shape[0] * group.world_size, *v.shape[1:]))
+    group.all_gather_into_tensor(k_full, k_send)
+    group.all_gather_into_tensor(v_full, v.contiguous())
+    attention.w_kc_full = k_full.transpose(1, 2)
+    attention.w_vc_full = v_full
+
+
 def dsa_token_shard_slice(x: torch.Tensor, plan: DsaTokenShardPlan) -> torch.Tensor:
     """This rank's ``plan.rows`` rows, zero-padded at the tail to the row count
     the query has after the all-to-all."""
