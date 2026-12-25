@@ -7,6 +7,9 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
+    _is_in_piecewise_or_breakable_cuda_graph,
+)
 from sglang.srt.layers.attn_residual import AttnResidual, aggregate_stream
 from sglang.srt.layers.layer_boundary.residual.attn_bank import _bank_rows
 from sglang.srt.layers.layer_boundary.residual.attn_bank_hip import gather_row_shards
@@ -17,9 +20,6 @@ from sglang.srt.layers.quantization.unquant_hip import (
     a16w16_into,
     a16w16_tgemm,
     a16w16_tuned,
-)
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
-    is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_exec
 
@@ -72,6 +72,7 @@ def prepare_merged_stage1_weights_hip(attn) -> None:
     )
     if not all(
         isinstance(proj.quant_method, UnquantizedLinearMethod)
+        and proj.bias is None
         and proj.weight.dtype == torch.bfloat16
         and proj.weight.ndim == 2
         and proj.weight.shape[1] == projections[0].weight.shape[1]
@@ -94,18 +95,22 @@ def use_stage1_hip(attn, stage1, hidden_states, forward_batch):
     if (
         dims is None
         or stage1.shape != (hidden_states.shape[0], sum(dims))
+        or stage1.stride(-1) != 1
         or stage1.dtype != torch.bfloat16
         or stage1.device != attn._merged_stage1_w.device
         or not forward_batch.forward_mode.is_target_verify()
         or not attn.indexer.rocm_nope_prologue.applies(
-            hidden_states, forward_batch, is_in_breakable_cuda_graph(), False
+            hidden_states,
+            forward_batch,
+            _is_in_piecewise_or_breakable_cuda_graph(),
+            False,
         )
     ):
         raise ValueError("incompatible Kimi monokernel Stage 1 input")
     if "_mono_pre" in attn.__dict__ or "_mono_pre" in attn.indexer.__dict__:
         raise RuntimeError("conflicting monokernel projection inputs")
-    # Keep the original consumer strides, including on a partial bucket.
-    qkv, gate, key, weights = (part.contiguous() for part in stage1.split(dims, -1))
+    # All four consumers read the producer's row stride, including on partial buckets.
+    qkv, gate, key, weights = stage1.split(dims, -1)
     attn.indexer.__dict__["_mono_pre"] = {"k": key, "w": weights}
     return qkv, gate
 

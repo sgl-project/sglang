@@ -209,7 +209,11 @@ class TestNoPEPrologueHip(CustomTestCase):
 
         # Wide Stage 1 supplies K and gate weights. The query must still
         # come from the normalized q_lora, even when x is no longer needed.
-        pre = {"k": indexer.wk(x[2])[0], "w": indexer.weights_proj(x[2])[0]}
+        stage1 = x[2].new_full((num_tokens, 3808), float("nan"))
+        key, weights = stage1[:, -(HEAD_DIM + HEADS) :].split((HEAD_DIM, HEADS), -1)
+        key.copy_(indexer.wk(x[2])[0])
+        weights.copy_(indexer.weights_proj(x[2])[0])
+        pre = {"k": key, "w": weights}
         self._check_same(
             indexer, ForwardMode.TARGET_VERIFY, x, q_lora, loc, dcp_size, pre=pre
         )

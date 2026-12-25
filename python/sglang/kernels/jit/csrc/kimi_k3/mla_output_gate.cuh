@@ -19,26 +19,29 @@ namespace sglang {
 
 struct MlaOutputGateParams {
   const bf16_t* __restrict__ x;     // [N] contiguous (flattened [T, H])
-  const bf16_t* __restrict__ gate;  // [N] contiguous
+  const bf16_t* __restrict__ gate;  // [N] or a row slice of [T, H_padded]
   bf16_t* __restrict__ out;         // [N] contiguous
-  uint32_t n_vecs;
+  uint32_t row_vecs;
+  int64_t gate_stride;
 };
 
-template <int kThreads, bool kUsePDL>
+template <int kThreads, bool kUsePDL, bool kStrided>
 __global__ void mla_output_gate_kernel(const MlaOutputGateParams __grid_constant__ params) {
   using namespace device;
 
   constexpr int kVecN = 4;
   using vec_bf16_t = AlignedVector<bf16_t, kVecN>;
 
-  const uint32_t v = blockIdx.x * kThreads + threadIdx.x;
-  if (v >= params.n_vecs) return;
+  const uint32_t col = blockIdx.x * kThreads + threadIdx.x;
+  if (col >= params.row_vecs) return;
+  const uint32_t row = kStrided ? blockIdx.y : 0;
+  const uint32_t v = row * params.row_vecs + col;
 
   PDLWaitPrimary<kUsePDL>();
 
   vec_bf16_t xv, gv, ov;
   xv.load(params.x, v);
-  gv.load(params.gate, v);
+  gv.load(params.gate + row * params.gate_stride, col);
 #pragma unroll
   for (int i = 0; i < kVecN; ++i) {
     // Match torch.sigmoid(bf16): fp32 sigmoid, round to bf16, then the bf16
@@ -54,8 +57,6 @@ __global__ void mla_output_gate_kernel(const MlaOutputGateParams __grid_constant
 
 template <int kThreads, bool kUsePDL>
 struct MlaOutputGateKernel {
-  static constexpr auto kernel = mla_output_gate_kernel<kThreads, kUsePDL>;
-
   static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView gate, const tvm::ffi::TensorView out) {
     using namespace host;
 
@@ -64,21 +65,42 @@ struct MlaOutputGateKernel {
     device.set_options<kDLGPU>();
 
     TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(x);
-    TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(gate);
     TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(out);
 
-    const auto N = static_cast<uint32_t>(N_.unwrap());
-    RuntimeCheck(N % 8 == 0, "numel must be divisible by 8");
+    const auto N = N_.unwrap();
+    RuntimeCheck(N <= UINT32_MAX, "input too large");
+    const bool strided = gate.ndim() == 2;
+    if (strided) {
+      TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<bf16_t>().with_device(device).verify(gate);
+      RuntimeCheck(gate.size(0) <= 65535 && gate.size(0) * gate.size(1) == N, "invalid gate shape");
+      RuntimeCheck(gate.stride(0) >= gate.size(1) && gate.stride(0) % 4 == 0, "invalid gate row stride");
+      RuntimeCheck(reinterpret_cast<uintptr_t>(gate.data_ptr()) % 8 == 0, "unaligned gate");
+      RuntimeCheck(reinterpret_cast<uintptr_t>(x.data_ptr()) % 8 == 0, "unaligned input");
+    } else {
+      TensorMatcher({N_}).with_dtype<bf16_t>().with_device(device).verify(gate);
+    }
+    const auto cols = static_cast<uint32_t>(strided ? gate.size(1) : N);
+    RuntimeCheck(cols % 8 == 0, "row width must be divisible by 8");
     if (N == 0) return;
 
     const auto params = MlaOutputGateParams{
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .gate = static_cast<const bf16_t*>(gate.data_ptr()),
         .out = static_cast<bf16_t*>(out.data_ptr()),
-        .n_vecs = N / 4,
+        .row_vecs = cols / 4,
+        .gate_stride = strided ? gate.stride(0) : 0,
     };
-    const uint32_t n_blocks = (params.n_vecs + kThreads - 1) / kThreads;
-    LaunchKernel(n_blocks, kThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
+    if (strided) {
+      // Each 1536-wide TP8 row uses three 128-thread blocks.
+      constexpr uint32_t threads = 128;
+      const dim3 grid((params.row_vecs + threads - 1) / threads, gate.size(0));
+      LaunchKernel(grid, threads, device.unwrap())
+          .enable_pdl(kUsePDL)(mla_output_gate_kernel<threads, kUsePDL, true>, params);
+    } else {
+      const uint32_t blocks = (params.row_vecs + kThreads - 1) / kThreads;
+      LaunchKernel(blocks, kThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(mla_output_gate_kernel<kThreads, kUsePDL, false>, params);
+    }
   }
 };
 
