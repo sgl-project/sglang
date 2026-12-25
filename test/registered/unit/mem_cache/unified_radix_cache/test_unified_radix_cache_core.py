@@ -586,22 +586,23 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                 ].clone()
         req.reasoning_tokens = 1
 
-        # owned_kv_len reads get_serving().strip_thinking_cache
+        req.finished_reason = FINISH_LENGTH(length=len(output_ids))
+        no_buffer = self.cfg.has_mamba and not self.cfg.enable_mamba_extra_buffer
+        if no_buffer:
+            mamba_free_before = req_to_token_pool.mamba_allocator.available_size()
+        avail_before = allocator.available_size()
         with get_serving().override(strip_thinking_cache=True):
-            avail_before = allocator.available_size()
-            finish_req(cache, req, req.owned_kv_len())
-            start_p, end_p = req.owned_kv_len(), req.kv.kv_allocated_len
-        if ps > 1:
-            start_p = ((start_p + ps - 1) // ps) * ps
-        if start_p < end_p:
-            allocator.free(
-                req_to_token_pool.req_to_token[req.kv.req_pool_idx][start_p:end_p]
-            )
+            release_kv_cache(req, cache, checkpoint=True)
 
-        prompt_aligned = (len(prompt_ids) // ps) * ps
-        # Thinking+answer must not be reachable past the prompt.
+        # Only configurations with a state at the prompt boundary can cache it.
+        expected_len = 0 if no_buffer else (len(prompt_ids) // ps) * ps
         m = match_prefix(cache, prompt_ids + output_ids)
-        self.assertEqual(m.device_prefix_len, prompt_aligned)
+        self.assertEqual(m.device_prefix_len, expected_len)
+        if no_buffer:
+            self.assertEqual(
+                req_to_token_pool.mamba_allocator.available_size(),
+                mamba_free_before + 1,
+            )
         if self.cfg.has_mamba and self.cfg.enable_mamba_extra_buffer:
             node_value = cache.tree_core.get_component_device_value(
                 m.last_device_node, ComponentType.MAMBA
@@ -612,9 +613,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                     prompt_slot.reshape(-1),
                 )
             )
-        # Only prompt-aligned pages remain owned by the tree.
         self.assertEqual(
-            allocator.available_size(), avail_before + kv_len - prompt_aligned
+            allocator.available_size(), avail_before + kv_len - expected_len
         )
         cache.sanity_check()
 

@@ -1152,6 +1152,9 @@ class MambaComponent(TreeComponent):
                     sub_pool=sub_pool, slot=req.kv.mamba_pool_idx
                 )
                 cache_len -= replay_lag
+                # The request's live state cannot be rewound to a shortened key.
+                if token_ids_len < req.kv.kv_committed_len:
+                    return 0
             # ReplaySSM advances conv on decode; lag leaves conv ahead of temporal.
             if req.bidir_prefix_len >= 0 and (
                 replay_lag > 0 or cache_len > token_ids_len
