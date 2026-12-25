@@ -188,10 +188,10 @@ def all_reduce_residual_norm_fp8_group_quant_ue8m0(
         scale_ue8m0=True,
     )
     residual_out = residual if residual_out is None else residual_out
-    if num_tokens == 0:
-        return (output_q, output_s), residual_out
     if two_shot and comm.world_size <= 2:
         raise ValueError("2-shot push requires world_size > 2")
+    if num_tokens == 0:
+        return (output_q, output_s), residual_out
     mod_1s, mod_2s = _dispatch_ar_norm_fp8_modules(
         comm.world_size,
         hidden_size,

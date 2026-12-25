@@ -1015,6 +1015,86 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             self.assertNotEqual(staged_flags[-1], shared.data_ptr())
             torch.testing.assert_close(r_out, expected)
 
+            # 7. Empty batch (num_tokens == 0) still validates two_shot vs world_size.
+            with self.assertRaises(ValueError):
+                push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+                    SimpleNamespace(world_size=2),
+                    partial[:0],
+                    base_res[:0],
+                    gamma,
+                    1e-6,
+                    cluster_size=5,
+                    two_shot=True,
+                )
+
+    def test_defers_to_cutedsl_ar_fusion_and_registers_kernel_op(self):
+        """Explicit CuTe-DSL FlashInfer AR fusion must not be shadowed by push AR+FP8 fusion."""
+        from sglang.kernels import KernelBackend, select_kernel
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        spec = select_kernel(
+            "communication.push.all_reduce_residual_norm_fp8_group_quant_ue8m0",
+            backend=KernelBackend.JIT,
+        )
+        self.assertIs(spec.load(), push.all_reduce_residual_norm_fp8_group_quant_ue8m0)
+
+        norm, partial, residual, group, fb, fake_exec, fake_obs = self._make_setup(
+            rows=8, hidden=5120, world_size=4
+        )
+        fake_exec.comm.flashinfer_allreduce_fusion_backend = "cutedsl"
+        stage_called = []
+
+        def _fake_cutedsl_stage(h, r, _fb):
+            stage_called.append(h.shape)
+            return ("cutedsl_q", "cutedsl_s"), r
+
+        with (
+            mock.patch.object(add_norm, "_is_sm100_supported", True),
+            mock.patch.object(add_norm, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                add_norm, "flashinfer_ar_fusion_applies", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_observability", return_value=fake_obs
+            ),
+            mock.patch(
+                "sglang.kernels.fused_op.get_fused_op_backend", return_value=None
+            ),
+            mock.patch(
+                "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.is_in_breakable_cuda_graph",
+                return_value=False,
+            ),
+            mock.patch(
+                "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                return_value=False,
+            ),
+            mock.patch(
+                "sglang.kernels.ops.communication.fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0",
+                side_effect=AssertionError("push AR+FP8 must defer to CuTe-DSL stage"),
+            ),
+            mock.patch.object(prepare, "_sum_group", return_value=group),
+            mock.patch.object(
+                torch.Tensor,
+                "is_cuda",
+                new_callable=mock.PropertyMock,
+                return_value=True,
+            ),
+        ):
+            out, _ = prepare._reduce_update_read(
+                partial,
+                residual,
+                fb,
+                norm,
+                gathers_residual=False,
+                fusions=(_fake_cutedsl_stage,),
+                group=SumGroup.ATTN_TP,
+                read=NormQuantReadout(fp8_input=Fp8Input.TUPLE),
+                update=PLAIN_ADD,
+                quant_format="fp8_ue8m0",
+            )
+        self.assertEqual(stage_called, [(8, 5120)])
+        self.assertEqual(out, ("cutedsl_q", "cutedsl_s"))
+
 
 if __name__ == "__main__":
     unittest.main()

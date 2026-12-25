@@ -386,8 +386,10 @@ def sync_fused_ar_fp8_hook_eligibility(
     """
     from sglang.srt.utils import get_bool_env_var
 
-    if not _is_sm100_supported or get_bool_env_var(
-        "SGLANG_DISABLE_FUSED_AR_QUANT", default="false"
+    if (
+        not isinstance(model, nn.Module)
+        or not _is_sm100_supported
+        or get_bool_env_var("SGLANG_DISABLE_FUSED_AR_QUANT", default="false")
     ):
         return
 
@@ -547,6 +549,8 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
         or hidden_size % 256 != 0
         or num_tokens * hidden_size * 2 > ca_comm._max_push_size
         or flashinfer_ar_fusion_applies(num_tokens)
+        or getattr(exec_ctx.comm, "flashinfer_allreduce_fusion_backend", None)
+        == "cutedsl"
     ):
         return None
 
