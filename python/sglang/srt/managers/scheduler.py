@@ -1489,7 +1489,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker._draft_model_runners()
+                    self.draft_worker.draft_model_runners()
                     if self.draft_worker is not None
                     else ()
                 )
@@ -1570,8 +1570,10 @@ class Scheduler(
         set_random_seed(self.random_seed)
 
         # Print debug info
+        # The server's device, not the runner's: MLX runs its Torch side on the host.
+        memory_device = get_device().device
         self.startup_available_gpu_memory_gb = get_available_gpu_memory(
-            self.device, get_device().gpu_id, empty_cache=False
+            memory_device, get_device().gpu_id, empty_cache=False
         )
         if get_parallel().tp_rank == 0:
             logger.info(
@@ -1580,7 +1582,7 @@ class Scheduler(
                 f"max_prefill_tokens={self.max_prefill_tokens}, "
                 f"max_running_requests={self.max_running_requests}, "
                 f"context_len={self.model_config.context_len}, "
-                f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
+                f"{'available_cpu_mem' if memory_device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
 
@@ -1704,6 +1706,8 @@ class Scheduler(
             # exact depth off the page grid.
             share_history_supported=not self.is_hybrid_ssm
             or tracks_exact_state_depth(self.model_config),
+            mm_eviction_supported=get_resolved_model_impl(self.model_config)
+            != ModelImpl.TRANSFORMERS,
             attention_eviction_supported=(
                 self.model_config.model_is_mrope
                 and getattr(attn_backend, "supports_retained_recurrent_state", False)
@@ -4238,6 +4242,18 @@ class Scheduler(
                     self._add_request_to_queue(req)
                     return
 
+        if self.spec_algorithm.is_clover():
+            from sglang.srt.speculative.clover_config import validate_clover_request
+
+            error_msg = validate_clover_request(
+                req, generation_config=self.model_config.hf_generation_config
+            )
+            if error_msg is not None:
+                req.set_finish_with_abort(error_msg)
+                self.init_req_max_new_tokens(req)
+                self._add_request_to_queue(req)
+                return
+
         if self.spec_algorithm.is_uno():
             error_msg = validate_uno_request(req)
             if error_msg is not None:
@@ -4385,7 +4401,7 @@ class Scheduler(
                     self.tree_cache.release_session(req.session.session_id)
             if prefix_len:
                 SessionController.adjust_mm_offsets(
-                    prefix_len, image_inputs, req.origin_input_ids
+                    prefix_len, image_inputs, req.origin_input_ids, copy_items=True
                 )
             req.extend_image_inputs(
                 image_inputs,
@@ -5204,6 +5220,7 @@ class Scheduler(
             tree_cache=self.tree_cache,
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
+            device=device,
         )
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
@@ -5729,6 +5746,7 @@ class Scheduler(
                     running_batch=running_batch,
                     num_held_rows=waiting_held_rows,
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return False
@@ -5845,6 +5863,12 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        streaming_sessions_enabled = bool(
+            getattr(
+                getattr(self, "server_args", None), "enable_streaming_session", False
+            )
+        )
+        uncovered_released_mm: Optional[List[Req]] = None
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -5895,6 +5919,17 @@ class Scheduler(
                 continue
 
             with scan.match(req) as scope:
+                if streaming_sessions_enabled:
+                    mm_inputs = getattr(req, "multimodal_inputs", None)
+                    if (
+                        mm_inputs is not None
+                        and mm_inputs.released_mm_before_pos > 0
+                        and req.prefix_len < mm_inputs.released_mm_before_pos
+                    ):
+                        if uncovered_released_mm is None:
+                            uncovered_released_mm = []
+                        uncovered_released_mm.append(req)
+                        continue
                 if adder.should_defer(req):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
@@ -5940,6 +5975,19 @@ class Scheduler(
                     "nothing that holds memory will free it."
                 ),
             )
+
+        if uncovered_released_mm is not None:
+            for req in uncovered_released_mm:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self._abort_unavailable(
+                    req,
+                    message=(
+                        "Streaming session cannot continue because its reusable KV "
+                        "prefix no longer covers historical media whose features "
+                        "were released."
+                    ),
+                )
 
     def _compatible_prefill_candidate(
         self,
@@ -6083,6 +6131,7 @@ class Scheduler(
             self.model_config,
             self.spec_algorithm,
             chunked_req=batch_chunked_req,
+            device=self.device,
         )
 
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
@@ -7617,6 +7666,10 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            if (
+                session_controller := getattr(self, "session_controller", None)
+            ) is not None:
+                session_controller.on_cache_reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
