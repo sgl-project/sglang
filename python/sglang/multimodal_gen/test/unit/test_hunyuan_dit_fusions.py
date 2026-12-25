@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
+
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     HUNYUAN_QKNORM,
