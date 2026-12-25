@@ -630,6 +630,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
+    "hybrid_cache_checkpoint_policy",
     "prefill_chunk_share_min_tokens",
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",

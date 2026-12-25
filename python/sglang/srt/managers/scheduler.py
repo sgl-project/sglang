@@ -1496,7 +1496,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker._draft_model_runners()
+                    self.draft_worker.draft_model_runners()
                     if self.draft_worker is not None
                     else ()
                 )
@@ -5796,6 +5796,7 @@ class Scheduler(
                     running_batch=running_batch,
                     num_held_rows=waiting_held_rows,
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return False

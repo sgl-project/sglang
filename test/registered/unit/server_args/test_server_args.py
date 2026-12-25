@@ -1224,6 +1224,28 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             ServerArgs(model_path="dummy").resolve_once()
 
+    def test_lean_attention_cli(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        merger = ConfigArgumentMerger(parser)
+        for config, flags, expected in (
+            ({}, [], None),
+            ({}, ["--enable-lean-attention"], True),
+            ({}, ["--no-enable-lean-attention"], False),
+            ({"enable-lean-attention": False}, [], None),
+            ({"enable-lean-attention": True}, [], True),
+            ({"enable-lean-attention": True}, ["--no-enable-lean-attention"], False),
+            ({"no-enable-lean-attention": True}, [], False),
+            ({"no-enable-lean-attention": False}, [], None),
+            ({"no-enable-lean-attention": True}, ["--enable-lean-attention"], True),
+        ):
+            with self.subTest(config=config, flags=flags):
+                flags = merger._convert_config_to_args(config) + flags
+                args = ServerArgs.from_cli_args(
+                    parser.parse_args(["--model-path", "dummy", *flags])
+                )
+                self.assertIs(args.enable_lean_attention, expected)
+
     def test_dsv4_prefill_backend_cli_choices(self):
         parser = server_args_module.argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)

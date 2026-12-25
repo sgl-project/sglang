@@ -8,7 +8,7 @@ import torch
 # Loaded before the patch.dict stub below, which unloads every module first
 # imported inside it while their torch op registrations stay.
 import sglang.srt.model_executor.forward_batch_info  # noqa: F401
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 
 with patch.dict(
     sys.modules,
@@ -24,7 +24,7 @@ with patch.dict(
 ):
     from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_xpu_ci(est_time=5, suite="extra-test-1-gpu-xpu")
 
 
 class TestXpuBackendHostSeqLens(unittest.TestCase):
