@@ -202,6 +202,7 @@ def prepare_rollout_if_enabled(
         generator=_stream_generators(batch, stream),
         return_dit_trajectory=batch.rollout_return_dit_trajectory,
         return_step_indices=batch.rollout_return_step_indices,
+        return_sde_rng_states=batch.rollout_return_sde_rng_states,
         shard_for_sp=shard_for_sp,
         gather_for_sp=gather_for_sp,
         sigmas=sigmas,

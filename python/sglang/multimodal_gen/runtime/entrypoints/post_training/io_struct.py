@@ -105,6 +105,8 @@ class RolloutRequest(BaseModel):
 
     rollout_return_denoising_env: bool = False
     rollout_return_dit_trajectory: bool = False
+    # Snapshot generator.get_state() right before each SDE/CPS variance-noise draw for exact trainer-side replay.
+    rollout_return_sde_rng_states: bool = False
     # The latents, debug and cond tensors and the generated output go to the server's output store;
     # the response carries the ref.
     rollout_return_outputs_via_store: bool = False
@@ -138,6 +140,7 @@ class RolloutResponse(BaseModel):
     rollout_debug_tensors: Optional[dict[str, Any]] = None
     denoising_env: Optional[dict[str, Any]] = None
     dit_trajectory: Optional[dict[str, Any]] = None
+    rollout_sde_rng_states: Optional[dict[str, Any]] = None
     # Other streams by name, keyed like the top-level fields; log-probs are per-stream means.
     extra_streams: Optional[dict[str, dict[str, Any]]] = None
 

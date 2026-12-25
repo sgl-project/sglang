@@ -51,6 +51,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDenoisingEnv,
     RolloutDitTrajectory,
+    RolloutSdeRngStates,
     RolloutStreamData,
     map_per_sample_tensors,
 )
@@ -190,6 +191,31 @@ def _store_steps(
     return markers
 
 
+def _serialize_sde_rng_states(
+    rng_states: RolloutSdeRngStates | None,
+    *,
+    sample_idx: int | None = None,
+    batch_size: int | None = None,
+) -> dict | None:
+    """Inline-serialize RNG snapshots (16B/step CUDA or ~5KB/step CPU; never put in the output store)."""
+    if rng_states is None:
+        return None
+    states = rng_states.states
+    if (
+        sample_idx is not None
+        and batch_size is not None
+        and isinstance(states, torch.Tensor)
+        and states.dim() >= 1
+        and states.shape[0] == batch_size
+    ):
+        states = states[sample_idx].contiguous()
+    return {
+        "states": _maybe_serialize(states),
+        "step_indices": _maybe_serialize(rng_states.step_indices),
+        "generator_device": rng_states.generator_device,
+    }
+
+
 def _serialize_stream_via_store(
     stream_data: RolloutStreamData,
     sample_idx: int,
@@ -241,6 +267,11 @@ def _serialize_stream_via_store(
         "rollout_log_probs": _maybe_serialize(log_probs),
         "rollout_debug_tensors": serialized_debug_tensors,
         "dit_trajectory": serialized_dit_trajectory,
+        "rollout_sde_rng_states": _serialize_sde_rng_states(
+            stream_data.rollout_sde_rng_states,
+            sample_idx=sample_idx,
+            batch_size=batch_size,
+        ),
     }
 
 
@@ -297,6 +328,9 @@ def _serialize_stream(
         "rollout_log_probs": _maybe_serialize(stream_data.rollout_log_probs),
         "rollout_debug_tensors": serialized_debug_tensors,
         "dit_trajectory": serialized_dit_trajectory,
+        "rollout_sde_rng_states": _serialize_sde_rng_states(
+            stream_data.rollout_sde_rng_states
+        ),
     }
 
 
@@ -357,6 +391,7 @@ _NO_ROLLOUT_FIELDS = {
     "rollout_log_probs": None,
     "rollout_debug_tensors": None,
     "dit_trajectory": None,
+    "rollout_sde_rng_states": None,
     "rollout_sde_kernel": None,
 }
 
@@ -643,6 +678,7 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         rollout_debug_mode=request.rollout_debug_mode,
         rollout_return_denoising_env=request.rollout_return_denoising_env,
         rollout_return_dit_trajectory=request.rollout_return_dit_trajectory,
+        rollout_return_sde_rng_states=request.rollout_return_sde_rng_states,
         rollout_return_generated_output=request.rollout_return_generated_output,
         rollout_sde_step_indices=request.rollout_sde_step_indices,
         rollout_return_step_indices=request.rollout_return_step_indices,
