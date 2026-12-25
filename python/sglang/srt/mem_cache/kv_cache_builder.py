@@ -72,6 +72,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    is_multimodal_disabled,
     is_pure_pd_decode,
 )
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
@@ -608,7 +609,7 @@ def build_kv_cache(
             )
         tree_cache.validate_retraction_host_capacity()
 
-    if is_pure_pd_decode():
+    if is_pure_pd_decode() or is_multimodal_disabled():
         init_mm_embedding_cache(0, 0)
     else:
         embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()

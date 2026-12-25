@@ -797,7 +797,8 @@ def require_vision_tower(tower: Any, model_name: str = "Model") -> Any:
     if tower is None:
         raise RuntimeError(
             f"{model_name} has no vision tower loaded on this worker "
-            "(skipped in language-model-only, language-only, or pure PD decode mode)."
+            "(skipped in --disable-multimodal, language-model-only, language-only, "
+            "or pure PD decode mode)."
         )
     return tower
 
