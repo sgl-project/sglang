@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
@@ -1040,6 +1041,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    _request_window_memory_cls = RequestWindowMemory
 
     def __init__(
         self,
@@ -1241,10 +1243,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
             self.swa_kv_pool = None
             self.unified_kv_pool = None
-            window_layout = self._window_kv_layout()
-            memory_cls, window_dtype, row_bytes = self._request_window_config(
-                window_layout, dtype
-            )
             window_spec = RequestWindowSpec.create(
                 num_slots=self.num_req_slots,
                 layers=swa_layer_num,
@@ -1255,12 +1253,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     self.sliding_window,
                     online_mtp_max_draft_tokens or 0,
                 ),
-                kv_layout=window_layout,
-                flat_row_bytes=row_bytes,
+                kv_layout=self._window_kv_layout(request_window=True),
             )
-            self.request_window_memory = memory_cls(
+            self.request_window_memory = self._request_window_memory_cls(
                 window_spec,
-                dtype=window_dtype,
+                dtype=dtype,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
             )
@@ -1895,16 +1892,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             kv_layout=kv_layout,
         )
 
-    def _window_kv_layout(self) -> KVLayout:
+    def _window_kv_layout(self, *, request_window: bool = False) -> KVLayout:
         """kv_layout of the non-compressed (full/swa/window) pools. Mirrors
         :func:`compressed_kv_layout` so backends resolve their row format per
         pool role; the default keeps the model-level value."""
         return self.kv_layout
-
-    def _request_window_config(self, layout, dtype):
-        from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
-
-        return RequestWindowMemory, dtype, None
 
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
         """See :func:`resolve_compressed_kv_layout`."""

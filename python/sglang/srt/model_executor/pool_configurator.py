@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -1609,7 +1609,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     _draft_kv_priced_exactly = False
 
     def __init__(
-        self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
+        self,
+        kvc: KVCacheConfigurator,
+        *,
+        row_bytes: tuple[int, int] | None = None,
+        replay_layout: tuple[Any, int] | None = None,
     ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         cfg = kvc.model_config
@@ -1623,6 +1627,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         )
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             dsv4_unified_row_bytes,
+            select_dsv4_kv_layout,
         )
 
         # Resolve the unified-kv gate before any sizing so the two cannot drift.
@@ -1766,19 +1771,20 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 self.online_c128_mtp_max_draft_tokens,
                 self.page_size,
             )
+            window_layout, draft_row_bytes = replay_layout or (
+                select_dsv4_kv_layout()[0],
+                self.kv_bytes,
+            )
             self.request_window_bytes = (
                 (slots * capacity + self.page_size) * layers * (self.kv_bytes + 16)
                 + 4 * scratch * (self.kv_bytes + 16)
                 + slots * 3 * 16 * self.attn_head_dim * 8
                 + (slots * draft_ring_size + self.page_size)
                 * draft_ring_layers
-                * self.kv_bytes
+                * draft_row_bytes
             )
             # Keep the separate metadata/scratch reserve, but bound the budget
             # below by the exact packed pages, tags and capture workspace.
-            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                select_dsv4_kv_layout,
-            )
             from sglang.srt.mem_cache.dsv41_request_window import (
                 RequestWindowSpec,
                 request_window_workspace_rows,
@@ -1787,7 +1793,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             request_slots = self._get_num_req_slots(
                 self.requested_max_running_requests_per_worker
             )
-            window_layout, _ = select_dsv4_kv_layout()
             window_spec = RequestWindowSpec.create(
                 num_slots=request_slots,
                 layers=layers,
@@ -1804,7 +1809,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             draft_ring_bytes = (
                 (request_slots * draft_ring_size + self.page_size)
                 * draft_ring_layers
-                * self.kv_bytes
+                * draft_row_bytes
             )
             self.request_window_bytes = max(
                 self.request_window_bytes, window_spec.nbytes + draft_ring_bytes

@@ -2556,6 +2556,7 @@ class MQALayer(MqaAttentionBase):
                     swa_k=kv,
                     forward_batch=forward_batch,
                 )
+                kv = None
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
@@ -2583,19 +2584,20 @@ class MQALayer(MqaAttentionBase):
                 sin4,
                 qk_nope_dim=self.qk_nope_head_dim,
             )
-            kv_for_cache = kv
-            if use_cp:
-                kv_for_cache = cp_gather_full_sequence_states(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
+            # A bounded prefill graph writes through the live window at the attention break.
+            if not (
+                getattr(attn_backend, "bounded_prefill_graph", False)
+                and forward_batch.forward_mode.is_extend()
+                and is_in_breakable_cuda_graph()
+            ):
+                if use_cp:
+                    kv = cp_gather_full_sequence_states(
+                        kv.contiguous(), forward_batch, torch.cuda.current_stream()
+                    )
+                attn_backend.store_cache(
+                    layer_id=self.layer_id, swa_k=kv, forward_batch=forward_batch
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
-            )
-            kv = None
+                kv = None
             if q_out is not None:
                 q_out.copy_(q)
         else:
@@ -2637,6 +2639,7 @@ class MQALayer(MqaAttentionBase):
                     swa_k=kv,
                     forward_batch=forward_batch,
                 )
+                kv = None
             elif use_cp:
                 # every rank writes the whole chunk's window KV with the fused fp32 store
                 if qkv_a is not None:
@@ -2836,6 +2839,10 @@ class MQALayer(MqaAttentionBase):
                 or x.shape[0] <= self._multi_stream_bs_limit
             )
             and not is_cp_active(forward_batch)
+            and not (
+                getattr(attn_backend, "bounded_prefill_graph", False)
+                and is_in_breakable_cuda_graph()
+            )
             and not (_is_hip and self.compressor is None)
             and self.compress_ratio not in (1, 2)
         ) or (
@@ -3092,7 +3099,7 @@ class MQALayer(MqaAttentionBase):
             )
         else:
             attn_q = q_padded if q_padded is not None else q
-            save_kv_cache = False
+            save_kv_cache = kv is not None
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
@@ -3100,13 +3107,14 @@ class MQALayer(MqaAttentionBase):
                     # TRT-LLM returns BF16 even with FP8 queries.
                     dtype=x.dtype,
                 )
-                # NPU backends refresh capacity-sized metadata before each
-                # replay, so the attention can stay inside the captured
-                # segment.  Every other platform keeps ending the segment.
+                # Only fixed-address attention metadata can stay inside the segment.
                 attention_with_output = (
                     deepseek_v4_attention_with_output
-                    if _is_npu
-                    and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    if getattr(
+                        attn_backend,
+                        "capture_attention_in_breakable_cuda_graph",
+                        False,
+                    )
                     else bcg_deepseek_v4_attention_with_output
                 )
                 attention_with_output(

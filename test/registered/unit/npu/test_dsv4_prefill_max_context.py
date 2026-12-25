@@ -27,7 +27,7 @@ class TestDsv4PrefillMaxContext(unittest.TestCase):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
         backend.device = torch.device("cpu")
         backend.page_size = 128
-        backend.max_context_len = 8192
+        backend.max_kv_len = 8192
         backend.req_to_token = (torch.arange(8192) + 128).repeat(2, 1)
         backend.req_to_token_pool = SimpleNamespace(
             size=2,
@@ -139,9 +139,7 @@ class TestDsv4PrefillMaxContext(unittest.TestCase):
                         state.c128_page_table,
                     ]
                     pointers = [table.data_ptr() for table in tables]
-                    context_capacity = (
-                        backend.max_context_len if bound is None else bound
-                    )
+                    context_capacity = backend.max_kv_len if bound is None else bound
                     self.assertEqual(
                         [table.shape[1] for table in tables],
                         [

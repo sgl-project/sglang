@@ -8,6 +8,7 @@ import torch
 from typing_extensions import override
 
 from sglang.kernels.ops.kvcache.dsv4_request_window_copy import commit_packed_rows
+from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     identity_page_table,
     ring_page_table,
@@ -22,6 +23,19 @@ from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils.common import ceil_div
 from sglang.srt.utils.device import async_h2d, rows_where
+
+
+def packed_window_layout(dim: int, dtype: torch.dtype) -> SimpleNamespace:
+    # PA_ND stores each token and its inline scales as one contiguous row.
+    width = dim * dtype.itemsize
+    return SimpleNamespace(
+        kv_dtype=dtype,
+        bytes_per_token=width,
+        data_bytes=width,
+        scale_bytes=0,
+        page_bytes=lambda page_size: page_size * width,
+        row_addressing=lambda _: (width,) * 3,
+    )
 
 
 class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
@@ -72,14 +86,7 @@ class NPURequestWindow(RequestWindow):
     @override
     def __init__(self, spec: RequestWindowSpec, *, state, tags, workspace):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
-        # Commit sees one byte row per logical page, with no separate scale plane.
         width = state.kv_cache_total_dim
-        self._commit_layout = SimpleNamespace(
-            data_bytes=width,
-            scale_bytes=0,
-            bytes_per_token=width,
-            row_addressing=lambda _: (width, width, width),
-        )
         self._state_bytes = tuple(buf.view(-1, width) for buf in state.kv_buffer)
         self._workspace_bytes = workspace.kv_buffer[0].view(-1, width)
         self._state_buffers = tuple(buf.view(state.dtype) for buf in self._state_bytes)
@@ -97,6 +104,7 @@ class NPURequestWindow(RequestWindow):
         counts,
         window: int,
         floor=None,
+        device_counts=None,
     ) -> NPUWindowLayout:
         pos = positions.reshape(-1).to(torch.int64)
         rows = pos.numel()
@@ -110,44 +118,55 @@ class NPURequestWindow(RequestWindow):
                 raise ValueError(
                     f"request-window lengths describe {total} rows for {rows} positions"
                 )
-            counts_t = async_h2d(counts, dtype=torch.int64, device=device)
         else:
-            counts_t = torch.as_tensor(
-                counts, dtype=torch.int64, device=device
-            ).reshape(-1)
-        if counts_t.numel() != bs:
+            counts = torch.as_tensor(counts, device=device).reshape(-1)
+            device_counts = counts
+        if len(counts) != bs:
             raise ValueError(
-                f"request-window lengths describe {counts_t.numel()} requests "
+                f"request-window lengths describe {len(counts)} requests "
                 f"for {bs} request slots"
             )
-        row_req = slots.clamp(0, self.num_slots - 1).repeat_interleave(
-            counts_t, output_size=rows
-        )
-        shared = window_layout(
-            row_req,
-            pos,
+        slots = slots.clamp(0, self.num_slots - 1)
+        kwargs = dict(
             zero_row=self.zero_row,
             window=window,
             capacity=self.capacity,
             floor=floor,
             num_groups=bs,
         )
+        if bs == 1 and host_counts and rows and not pos.is_cpu:
+            # One run spans all rows. Group and first offset are both zero.
+            first = pos.new_zeros(rows)
+            fields = build_window_layout(
+                slots.expand(rows),
+                pos,
+                first,
+                first,
+                torch.full_like(first, rows - 1),
+                padded_rows=None,
+                **kwargs,
+            )
+        else:
+            if device_counts is None:
+                device_counts = async_h2d(counts, dtype=torch.int64, device=device)
+            row_req = slots.repeat_interleave(device_counts[:bs], output_size=rows)
+            fields = msgspec.structs.asdict(window_layout(row_req, pos, **kwargs))
         commit_rows = ()
         # Above 8K rows on Ascend 950, compact writes avoid scanning every query per layer.
         if pos.is_cpu or (host_counts and rows > 8192):
-            keep = shared.commit_mask
+            keep = fields["commit_mask"]
             if not pos.is_cpu:
                 keep = rows_where(keep, sum(min(n, self.capacity) for n in counts))
             commit_pos = pos[keep]
             commit_rows = (
-                shared.write_loc[keep].long(),
-                self.row_loc(row_req[keep], commit_pos),
+                fields["write_loc"][keep].long(),
+                self.row_loc(fields["req"][keep], commit_pos),
                 commit_pos,
             )
         return NPUWindowLayout(
-            **msgspec.structs.asdict(shared),
+            **fields,
             page_table=identity_page_table(
-                bs, ceil_div(shared.size, self.page_size), device
+                bs, ceil_div(fields["size"], self.page_size), device
             ),
             commit_rows=commit_rows,
         )
@@ -331,13 +350,18 @@ class NPURequestWindow(RequestWindow):
                 layout,
                 page_size=1,
                 capacity=self.capacity,
-                layout=self._commit_layout,
+                layout=self.state.kv_layout,
             )
         self.prepared = None
 
 
 class NPURequestWindowMemory(RequestWindowMemory):
     window_cls = NPURequestWindow
+
+    @override
+    def __init__(self, spec: RequestWindowSpec, **kwargs):
+        kwargs["dtype"] = spec.kv_layout.kv_dtype
+        super().__init__(spec, **kwargs)
 
 
 class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
@@ -373,6 +397,7 @@ class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
             self._request_slots(forward_batch, forward_batch.batch_size),
             forward_batch.positions.reshape(-1)[:rows],
             counts=counts,
+            device_counts=getattr(forward_batch, "extend_seq_lens", None),
             floor=floor,
             window=self.sliding_window,
         )

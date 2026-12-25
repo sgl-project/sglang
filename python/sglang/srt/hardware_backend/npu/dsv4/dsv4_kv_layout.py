@@ -45,6 +45,16 @@ class NPUDSV4KVLayout(str, enum.Enum):
             raise ValueError("DeepSeek-V4 NPU BF16 requires Ascend 950")
         return cls.V4_FULL_BF16
 
+    @classmethod
+    def resolve(
+        cls, *, arch35: bool, is_v41: bool, ratio: int = 0
+    ) -> "NPUDSV4KVLayout":
+        if is_v41 and ratio == 0:
+            return cls.V41_SWA_FP8 if arch35 else cls.V41_BF16
+        if is_v41 and ratio in cls.COMPRESSED_RATIOS:
+            return cls.V41_CMP_FP4 if arch35 else cls.V41_BF16
+        return cls.for_v4(arch35, None)
+
     @property
     def is_compressed(self) -> bool:
         # A property of the pool role, not of the layer's compress ratio -- a
@@ -128,11 +138,6 @@ class NPUDSV4KVLayout(str, enum.Enum):
             torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn
         )
         return -(-raw // align) * align, dtype
-
-    def page_bytes(self, page_size: int, nope_dim: int, rope_dim: int) -> int:
-        """Bytes in one PA_ND page, including any per-row alignment."""
-        dim, dtype = self.kv_info(nope_dim, rope_dim)
-        return page_size * dim * dtype.itemsize
 
     def indexer_kv_info(self, head_dim: int) -> tuple:
         """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale

@@ -35,6 +35,10 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     pa_nd_num_pages,
     uses_full_bf16,
 )
+from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+    NPURequestWindowMemory,
+    packed_window_layout,
+)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4IndexerBufferInfo,
@@ -317,7 +321,7 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
         packed fp4 with one uint8 scale per 32 values (see
         :class:`DSV41NPUIndexerPool`).
         """
-        layout = NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
+        layout = NPUDSV4KVLayout.resolve(arch35=is_npu_arch35(), is_v41=False)
         return layout.indexer_kv_info(self.index_head_dim)
 
     def indexer_buffer_info(self) -> DSV4IndexerBufferInfo:
@@ -435,6 +439,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     chain, which the community base leaves as ``NotImplementedError``.
     """
 
+    _request_window_memory_cls = NPURequestWindowMemory
+
     def __new__(cls, *args, npu_window_generation=None, **kwargs):
         # The target owns the process model config. Draft pools pin their
         # generation explicitly and must never inherit the target's layout.
@@ -501,40 +507,19 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
 
     def compressed_kv_layout(self, compress_ratio: int):
-        """V4.1 low ratios use BF16 on A3 and epilog_v2 FP4 rows on A5."""
-        if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
-            return (
-                NPUDSV4KVLayout.V41_CMP_FP4
-                if is_npu_arch35()
-                else NPUDSV4KVLayout.V41_BF16
-            )
-        return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
-
-    def _window_kv_layout(self):
-        """Row format of the non-compressed (full/swa/window) pools.
-
-        A draft worker stays on the V4 row format: its forward runs the V4
-        sparse-attention op even when the target is V4.1. ``_build_dsv4_kv_pool``
-        pins that through ``npu_window_generation``.
-        """
-        if self._is_v41_model():
-            return (
-                NPUDSV4KVLayout.V41_SWA_FP8
-                if is_npu_arch35()
-                else NPUDSV4KVLayout.V41_BF16
-            )
-        return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
-
-    @override
-    def _request_window_config(self, layout, dtype):
-        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
-            NPURequestWindowMemory,
+        return NPUDSV4KVLayout.resolve(
+            arch35=is_npu_arch35(), is_v41=self._is_v41_model(), ratio=compress_ratio
         )
 
-        dim, storage_dtype = layout.kv_info(
-            self.qk_nope_head_dim, self.qk_rope_head_dim
+    def _window_kv_layout(self, *, request_window: bool = False):
+        layout = NPUDSV4KVLayout.resolve(
+            arch35=is_npu_arch35(), is_v41=self._is_v41_model()
         )
-        return NPURequestWindowMemory, storage_dtype, dim * storage_dtype.itemsize
+        if request_window:
+            return packed_window_layout(
+                *layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+            )
+        return layout
 
     def _make_kv_pool(
         self,
