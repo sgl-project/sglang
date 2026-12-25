@@ -137,6 +137,13 @@ export const SpecBundleDeployment = () => {
     const sq = String.fromCharCode(39);
     return sq + val.split(sq).join(sq + '\\' + sq + sq) + sq;
   };
+  const quoteShellList = (raw) =>
+    String(raw ?? '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(quoteShellArg)
+      .join(' ');
 
   const getValidationErrors = () => {
     const errs = {};
@@ -179,8 +186,10 @@ export const SpecBundleDeployment = () => {
     let cmd = 'python bench_eagle3.py';
     if (String(modelPath ?? '').trim()) cmd += ` \\\n  --model-path ${quoteShellArg(modelPath)}`;
     if (String(port ?? '').trim()) cmd += ` \\\n  --port ${String(port).trim()}`;
-    if (String(configList ?? '').trim()) cmd += ` \\\n  --config-list ${quoteShellArg(configList)}`;
-    if (String(benchmarkList ?? '').trim()) cmd += ` \\\n  --benchmark-list ${String(benchmarkList).replace(/\n/g, ' ').trim()}`;
+    const quotedConfigs = quoteShellList(configList);
+    const quotedBenchmarks = quoteShellList(benchmarkList);
+    if (quotedConfigs) cmd += ` \\\n  --config-list ${quotedConfigs}`;
+    if (quotedBenchmarks) cmd += ` \\\n  --benchmark-list ${quotedBenchmarks}`;
 
     if (mode === 'without-server') {
       cmd += ' \\\n  --skip-launch-server';

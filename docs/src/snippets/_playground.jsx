@@ -3188,15 +3188,20 @@ export const Playground = ({ config }) => {
     : (attnDerived.dpAttn !== undefined ? attnDerived.dpAttn : null);
   const dpAttnOn = (effDpAttn === true)
     || (typeof effDpAttn === "number" && effDpAttn > 1);
-  // Runtime derivation attn_cp_size = tp/dp: with DP-Attention off, the only
-  // enable-able CP size is TP. With DP-Attention on, sizes are NOT gated —
-  // CP + DP-Attention is an allowed experiment covered by a warning hint
-  // (null also when TP is unknown or the cp knob opts out via `freeSize`).
+  const cpDpForbidCfg = (pgFeatures.attention || {}).interleaveCpRequiresDp1;
+  const interleaveCpRequiresDp1 = typeof cpDpForbidCfg === "function"
+    ? !!cpDpForbidCfg(base)
+    : !!cpDpForbidCfg;
+  // Runtime derivation attn_cp_size = tp/dp: models that allow interleave
+  // CP + DP-Attention (e.g. GLM-5.3) derive TP / DP per attention-DP group;
+  // models with `interleaveCpRequiresDp1` (e.g. DeepSeek-V4 on CUDA/HIP)
+  // leave DP > 1 ungated so the startup-assert warning hint covers it.
   const dpDegEff = (typeof effDpAttn === "number" && effDpAttn > 0)
     ? effDpAttn : 1;
   const cpKnobFreeSize = !!(attnKnobs.find((k) => k.id === "cp") || {}).freeSize;
   const cpSizeTarget =
-    (!cpKnobFreeSize && dpDegEff >= 1
+    (!cpKnobFreeSize
+     && (interleaveCpRequiresDp1 ? dpDegEff === 1 : dpDegEff >= 1)
      && typeof effTp === "number" && effTp > 0 && effTp % dpDegEff === 0)
       ? effTp / dpDegEff : null;
   const cpSizeStale = (v) => typeof v === "number" && v > 1
@@ -3317,17 +3322,21 @@ export const Playground = ({ config }) => {
     || pgSpecAlgoValue || "MTP";
   const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
 
-  // Interleave prefill-CP + DP-Attention divisibility hint on the EFFECTIVE command:
-  // each attention-DP group owns tp_size / attn_dp_size CP ranks, so warn only when
-  // tp_size is not divisible by attn_dp_size * attn_cp_size.
+  // Interleave prefill-CP + DP-Attention hint on the EFFECTIVE command:
+  // models with `interleaveCpRequiresDp1` (e.g. DeepSeek-V4 on CUDA/HIP)
+  // still assert attn_dp_size == 1 at startup; other models assign
+  // tp_size / attn_dp_size CP ranks per DP group and require divisibility.
   const effectiveCpVal = parseIntFlag(pgFlagsLatest, "--attn-cp-size") || 1;
   const effectiveDpVal = parseIntFlag(pgFlagsLatest, "--attn-dp-size") || (dpAttnOnIn(pgFlagsLatest) ? dpDegEff : 1);
-  const pgCpDpHint =
+  const cpDpActive =
     cpEnabledIn(pgFlagsLatest)
     && (bakedCpStrategy(pgFlagsLatest) || "interleave") === "interleave"
-    && dpAttnOnIn(pgFlagsLatest)
-    && typeof effTp === "number" && effTp > 0
-    && (effectiveDpVal * effectiveCpVal > effTp || effTp % (effectiveDpVal * effectiveCpVal) !== 0);
+    && dpAttnOnIn(pgFlagsLatest);
+  const pgCpDpHint = cpDpActive && (
+    interleaveCpRequiresDp1
+    || (typeof effTp === "number" && effTp > 0
+        && (effectiveDpVal * effectiveCpVal > effTp || effTp % (effectiveDpVal * effectiveCpVal) !== 0))
+  );
 
   // Submission snippets: proposed cell + existing cell at the same match,
   // preserving any calculator-computed ratio shown in the command above.
@@ -4134,7 +4143,11 @@ export const Playground = ({ config }) => {
             <div className="sg-cmd-warn" style={s.mtpWarn}>
               <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
               <div>
-                Interleave prefill-CP with DP-Attention requires <code>tp_size</code> to be divisible by <code>attn_dp_size * attn_cp_size</code> (each attention-DP group owns <code>tp_size / attn_dp_size</code> CP ranks). Choose a CP size equal to <code>TP / DP</code> or lower DP-Attention.
+                {interleaveCpRequiresDp1 ? (
+                  <>Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream. Keep one of the two off until it lands.</>
+                ) : (
+                  <>Interleave prefill-CP with DP-Attention requires <code>tp_size</code> to be divisible by <code>attn_dp_size * attn_cp_size</code> (each attention-DP group owns <code>tp_size / attn_dp_size</code> CP ranks). Choose a CP size equal to <code>TP / DP</code> or lower DP-Attention.</>
+                )}
               </div>
             </div>
           )}
