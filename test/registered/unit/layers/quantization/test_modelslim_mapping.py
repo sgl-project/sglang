@@ -279,11 +279,12 @@ class TestRmsnormBiasKeyDecisionTable(CustomTestCase):
     """The fake-RMSNorm bias guard's decision table, tested directly.
 
     ``_is_rmsnorm_bias_key`` decides whether a quant key may trigger
-    ``_patch_rmsnorm_with_bias``: the patch swaps RMSNorm's forward for an
-    RMSNorm-with-bias kernel, which on a LayerNorm silently drops the
-    subtract-mean term. Each row pins one decision the trigger depends
-    on, covering the config shapes seen in practice — attribute-style,
-    dict-style, and nested ``text_config``.
+    ``_patch_rmsnorm_with_bias``: the patch only touches the ``RMSNorm``
+    class — LayerNorm instances are never patched and keep their own
+    forward — so a false positive would only make ``RMSNorm`` instances
+    carry unnecessary bias handling. Each row pins one decision the
+    trigger depends on, covering the config shapes seen in practice —
+    attribute-style, dict-style, and nested ``text_config``.
     """
 
     INDEXER_KEY = "model.layers.0.indexer.k_norm.bias"

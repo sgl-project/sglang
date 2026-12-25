@@ -240,10 +240,14 @@ class ModelSlimConfig(QuantizationConfig):
     def _is_rmsnorm_bias_key(cls, name: Any, hf_config: Any) -> bool:
         """Whether ``name`` is a genuine RMSNorm-with-bias quant target.
 
-        ``_patch_rmsnorm_with_bias`` must only run for real RMSNorm biases:
-        applying it to a LayerNorm silently drops the subtract-mean term. The
-        DSA indexer k_norm and the GLM vision merger post_projection_norm are
-        LayerNorms unless the hf config selects an RMSNorm k_norm
+        ``_patch_rmsnorm_with_bias`` only patches the ``RMSNorm`` class:
+        LayerNorm instances are never patched (they keep their own
+        forward), so a false-positive key does not remove LayerNorm's
+        mean subtraction — it would only make ``RMSNorm`` instances
+        carry unnecessary bias handling. Keeping the decision exact
+        avoids that unnecessary path; the DSA indexer k_norm and the GLM
+        vision merger post_projection_norm are LayerNorms unless the
+        hf config selects an RMSNorm k_norm
         (``index_k_norm_type == "rms"``, e.g. GigaChat-4).
         """
         if not isinstance(name, str) or "norm.bias" not in name:
