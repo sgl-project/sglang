@@ -167,6 +167,34 @@ def _traverse_tree_dfs(
         curr = sibling
 
 
+def grammar_commit_limit(grammar: BaseGrammarObject, tokens: List[int]) -> int:
+    """Limit a non-rewindable verify to the token that ends its grammar.
+
+    Probe the accepted path with the same rollback protocol as the verify
+    tree. Host result processing owns the actual grammar advance and errors.
+    """
+    if type(grammar).is_terminated is BaseGrammarObject.is_terminated:
+        return len(tokens)
+    if grammar.is_terminated() or type(grammar).rollback is BaseGrammarObject.rollback:
+        return 1
+    previous = grammar.current_token
+    accepted = 0
+    try:
+        for token in tokens[:-1]:
+            try:
+                grammar.accept_token(token)
+            except ValueError:
+                return accepted + 1
+            accepted += 1
+            if grammar.is_terminated():
+                return accepted
+        return len(tokens)
+    finally:
+        if accepted:
+            grammar.rollback(accepted)
+        grammar.current_token = previous
+
+
 def traverse_tree(
     retrieve_next_token: torch.Tensor,
     retrieve_next_sibling: torch.Tensor,

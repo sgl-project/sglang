@@ -1,19 +1,21 @@
 # Copyright (c) 2025, Tri Dao.
 
+import math
 import hashlib
 import inspect
-import math
 import os
-from functools import partial
-from typing import Callable, NamedTuple, Optional, Tuple, Type, overload
+from functools import cache, partial
+from typing import Type, Callable, Optional, Tuple, overload, NamedTuple
 
 import cutlass
 import cutlass.cute as cute
+
 from cutlass import Float32, Int32, const_expr
-from cutlass._mlir.dialects import llvm, nvvm
-from cutlass.cute import FastDivmodDivisor
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute import FastDivmodDivisorV2
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir.dialects import nvvm, llvm
+from cutlass.cute.runtime import from_dlpack
+
 
 _MIXER_ATTRS = ("__vec_size__",)
 
@@ -59,8 +61,8 @@ POLY_EX2 = {
     ),
 }
 
-_fa_clc_enabled: bool = os.environ.get("FA_CLC", "0") == "1"
 _fa_disable_2cta_enabled: bool = os.environ.get("FA_DISABLE_2CTA", "0") == "1"
+_fa_disable_s_ping_pong_enabled: bool = os.environ.get("FA_DISABLE_S_PING_PONG", "0") == "1"
 
 
 def _is_cuda_12() -> bool:
@@ -84,8 +86,8 @@ def _is_cuda_12() -> bool:
 _fa_disable_2cta_cuda12: bool = _is_cuda_12()
 
 
-def _get_use_clc_scheduler_default() -> bool:
-    return _fa_clc_enabled
+def _get_disable_s_ping_pong_default() -> bool:
+    return _fa_disable_s_ping_pong_enabled
 
 
 def _get_disable_2cta_default(is_fwd: bool = False) -> bool:
@@ -95,8 +97,62 @@ def _get_disable_2cta_default(is_fwd: bool = False) -> bool:
         return _fa_disable_2cta_enabled
 
 
+def _get_sm100_backend_override() -> Optional[bool]:
+    """FLASH_ATTENTION_SM100_BACKEND=swapab prefers the SM100 SwapAB decode kernel wherever it
+    can serve the call (others run the standard kernel); standard disables it; unset or "auto"
+    leaves it to the forward selector. Read per call."""
+    value = os.getenv("FLASH_ATTENTION_SM100_BACKEND", "auto")
+    overrides = {"auto": None, "swapab": True, "standard": False}
+    if value not in overrides:
+        raise ValueError("FLASH_ATTENTION_SM100_BACKEND must be auto, standard, or swapab")
+    return overrides[value]
+
+
+# The backward env knobs below are read once per process (the backward builds its selection
+# inputs on every call); code that changes one at runtime calls its cache_clear().
+
+
+def _env_choice(name: str, choices: tuple[int, ...]) -> Optional[int]:
+    """Integer choice of an environment variable; unset, "" or "auto" is None."""
+    value = os.getenv(name)
+    if value is None or value == "" or value == "auto":
+        return None
+    assert value.isdigit() and int(value) in choices, (
+        f"{name} must be one of {', '.join(map(str, choices))} or auto, got {value}"
+    )
+    return int(value)
+
+
+@cache
+def _get_bwd_pack_gqa_override() -> Optional[int]:
+    """FLASH_ATTENTION_BWD_PACK_GQA: 0 forces the SM100 backward query-head fold off, 1 on (the
+    fold chooser picks the pack), 2 / 4 force that many query heads per tile; unset or "auto"
+    leaves it to the chooser (NOTE [bwd pack_gqa] in pack_gqa.py)."""
+    return _env_choice("FLASH_ATTENTION_BWD_PACK_GQA", (0, 1, 2, 4))
+
+
+@cache
+def _get_bwd_head_loop_override() -> Optional[bool]:
+    """FLASH_ATTENTION_BWD_HEAD_LOOP=0/1 forces the SM100 hdim 256 backward head loop (one tile
+    per KV head over its query-head groups) off / on; unset or "auto" leaves it to the chooser."""
+    value = _env_choice("FLASH_ATTENTION_BWD_HEAD_LOOP", (0, 1))
+    return None if value is None else value == 1
+
+
+@cache
+def _get_bwd_tile_n_override() -> Optional[int]:
+    """Test knob: FLASH_ATTENTION_BWD_TILE_N=64 selects the 64-row KV tile per CTA on the SM100
+    2CTA backward (the layout the hd256 backward needs). Unset or 128 keeps the default."""
+    value = os.getenv("FLASH_ATTENTION_BWD_TILE_N")
+    if value is None or value == "":
+        return None
+    tile_n = int(value)
+    assert tile_n in (64, 128), f"FLASH_ATTENTION_BWD_TILE_N must be 64 or 128, got {value}"
+    return tile_n
+
+
 def _compute_base_hash(func: Callable) -> str:
-    """Compute hash from source code or bytecode and closure values."""
+    """Compute a hash from callable code and captured compile-time values."""
     try:
         data = inspect.getsource(func).encode()
     except (OSError, TypeError):
@@ -111,13 +167,22 @@ def _compute_base_hash(func: Callable) -> str:
         for cell in func.__closure__:
             hasher.update(repr(cell.cell_contents).encode())
 
+    # Factory-generated score/mask modifiers often capture specialization values
+    # as defaults instead of closure cells. Those values affect generated code and
+    # therefore must distinguish entries in the compile cache as well.
+    for attr in ("__defaults__", "__kwdefaults__"):
+        values = getattr(func, attr, None)
+        if values is not None:
+            hasher.update(attr.encode())
+            hasher.update(repr(values).encode())
+
     return hasher.hexdigest()
 
 
 def hash_callable(
     func: Callable, mixer_attrs: Tuple[str] = _MIXER_ATTRS, set_cute_hash: bool = True
 ) -> str:
-    """Hash a callable based on the source code or bytecode and closure values.
+    """Hash a callable based on its code and captured compile-time values.
     Fast-path: if the callable (or its __wrapped__ base) has a ``__cute_hash__``
     attribute, that value is returned immediately as the base hash, then
     metadata dunders are mixed in to produce the final dict-key hash.
@@ -166,14 +231,7 @@ def create_softcap_scoremod(softcap_val):
 def create_softcap_scoremod_bwd(softcap_val):
     @cute.jit
     def scoremod_bwd_fn(
-        grad_out_SSA,
-        score_SSA,
-        batch_idx,
-        head_idx,
-        q_idx,
-        kv_idx,
-        seqlen_info,
-        aux_tensors,
+        grad_out_SSA, score_SSA, batch_idx, head_idx, q_idx, kv_idx, seqlen_info, aux_tensors
     ):
         scores = score_SSA / softcap_val
         tanh_scores = cute.math.tanh(scores, fastmath=True)
@@ -200,24 +258,26 @@ def compute_softmax_scale_log2(softmax_scale, score_mod):
         return LOG2_E, softmax_scale
 
 
-def compute_fastdiv_mods(
-    mQ, mK, qhead_per_kvhead, pack_gqa, aux_tensors, mPageTable=None
-):
-    """Compute FastDivmodDivisor pairs for aux_tensors index computation.
+@cute.jit
+def clamp_index(idx, seqlen):
+    """Upper-bound a nonnegative callback index for a nonempty sequence."""
+    return cutlass.min(idx, seqlen - 1)
+
+
+def compute_fastdiv_mods(mQ, mK, qhead_per_kvhead, pack_gqa, aux_tensors, mPageTable=None):
+    """Compute FastDivmodDivisorV2 pairs for aux_tensors index computation.
 
     Returns a (seqlen_q_divmod, seqlen_k_divmod) tuple, or None if aux_tensors is None.
     """
     if const_expr(aux_tensors is None):
         return None
-    seqlen_q = cute.size(mQ.shape[0]) // (
-        qhead_per_kvhead if const_expr(pack_gqa) else 1
-    )
+    seqlen_q = cute.size(mQ.shape[0]) // (qhead_per_kvhead if const_expr(pack_gqa) else 1)
     seqlen_k = (
         cute.size(mK.shape[0])
         if const_expr(mPageTable is None)
         else mK.shape[0] * mPageTable.shape[1]
     )
-    return (FastDivmodDivisor(seqlen_q), FastDivmodDivisor(seqlen_k))
+    return (FastDivmodDivisorV2(seqlen_q), FastDivmodDivisorV2(seqlen_k))
 
 
 def convert_from_dlpack(x, leading_dim, alignment=16, divisibility=1) -> cute.Tensor:
@@ -271,9 +331,7 @@ def convert_from_dlpack_leading_static(
 
 
 def make_tiled_copy_A(
-    copy_atom: cute.CopyAtom,
-    tiled_mma: cute.TiledMma,
-    swapAB: cutlass.Constexpr[bool] = False,
+    copy_atom: cute.CopyAtom, tiled_mma: cute.TiledMma, swapAB: cutlass.Constexpr[bool] = False
 ) -> cute.TiledCopy:
     if const_expr(swapAB):
         return cute.make_tiled_copy_B(copy_atom, tiled_mma)
@@ -282,9 +340,7 @@ def make_tiled_copy_A(
 
 
 def make_tiled_copy_B(
-    copy_atom: cute.CopyAtom,
-    tiled_mma: cute.TiledMma,
-    swapAB: cutlass.Constexpr[bool] = False,
+    copy_atom: cute.CopyAtom, tiled_mma: cute.TiledMma, swapAB: cutlass.Constexpr[bool] = False
 ) -> cute.TiledCopy:
     if const_expr(swapAB):
         return cute.make_tiled_copy_A(copy_atom, tiled_mma)
@@ -311,9 +367,7 @@ def mma_make_fragment_B(
 
 
 def get_smem_store_atom(
-    arch: cutlass.Constexpr[int],
-    element_type: Type[cute.Numeric],
-    transpose: bool = False,
+    arch: cutlass.Constexpr[int], element_type: Type[cute.Numeric], transpose: bool = False
 ) -> cute.CopyAtom:
     if const_expr(arch < 90 or element_type.width != 16):
         return cute.make_copy_atom(
@@ -363,46 +417,22 @@ def smid(*, loc=None, ip=None) -> Int32:
 
 @dsl_user_op
 def fmax(
-    a: float | Float32,
-    b: float | Float32,
-    c: float | Float32 | None = None,
-    *,
-    loc=None,
-    ip=None,
+    a: float | Float32, b: float | Float32, c: float | Float32 | None = None, *, loc=None, ip=None
 ) -> Float32:
-    from cutlass import CUDA_VERSION
-
-    # * NVVM call based on nvvm version
-    if CUDA_VERSION.major == 12 and CUDA_VERSION.minor == 9:
-        # Old API: requires explicit result type as first positional argument
-        return Float32(
-            nvvm.fmax(
-                T.f32(),
-                Float32(a).ir_value(loc=loc, ip=ip),
-                Float32(b).ir_value(loc=loc, ip=ip),
-                c=Float32(c).ir_value(loc=loc, ip=ip) if c is not None else None,
-                loc=loc,
-                ip=ip,
-            )
+    return Float32(
+        nvvm.fmax(
+            Float32(a).ir_value(loc=loc, ip=ip),
+            Float32(b).ir_value(loc=loc, ip=ip),
+            c=Float32(c).ir_value(loc=loc, ip=ip) if c is not None else None,
+            loc=loc,
+            ip=ip,
         )
-    else:
-        # New API: infers result type automatically
-        return Float32(
-            nvvm.fmax(
-                Float32(a).ir_value(loc=loc, ip=ip),
-                Float32(b).ir_value(loc=loc, ip=ip),
-                c=Float32(c).ir_value(loc=loc, ip=ip) if c is not None else None,
-                loc=loc,
-                ip=ip,
-            )
-        )
+    )
 
 
 @cute.jit
 def fmax_reduce(
-    x: cute.TensorSSA,
-    init_val: float | Float32 | None = None,
-    arch: cutlass.Constexpr[int] = 80,
+    x: cute.TensorSSA, init_val: float | Float32 | None = None, arch: cutlass.Constexpr[int] = 80
 ) -> Float32:
     if const_expr(arch < 100 or cute.size(x.shape) % 8 != 0):
         # if const_expr(init_val is None):
@@ -425,11 +455,7 @@ def fmax_reduce(
         local_max[0] = fmax(local_max[0], local_max[1])
         local_max[2] = fmax(local_max[2], local_max[3])
         local_max[0] = fmax(local_max[0], local_max[2])
-        return (
-            local_max[0]
-            if const_expr(init_val is None)
-            else fmax(local_max[0], init_val)
-        )
+        return local_max[0] if const_expr(init_val is None) else fmax(local_max[0], init_val)
     else:
         # [2025-06-15] x.reduce only seems to use 50% 3-input max and 50% 2-input max
         # We instead force the 3-input max.
@@ -457,9 +483,7 @@ def fmax_reduce(
 
 @cute.jit
 def fadd_reduce(
-    x: cute.TensorSSA,
-    init_val: float | Float32 | None = None,
-    arch: cutlass.Constexpr[int] = 80,
+    x: cute.TensorSSA, init_val: float | Float32 | None = None, arch: cutlass.Constexpr[int] = 80
 ) -> Float32:
     if const_expr(arch < 100 or cute.size(x.shape) % 8 != 0):
         if const_expr(init_val is None):
@@ -488,18 +512,10 @@ def fadd_reduce(
         )
         local_sum = [local_sum_0, (res[2], res[3]), (res[4], res[5]), (res[6], res[7])]
         for i in cutlass.range_constexpr(8, cute.size(x.shape), 8):
-            local_sum[0] = cute.arch.add_packed_f32x2(
-                local_sum[0], (res[i + 0], res[i + 1])
-            )
-            local_sum[1] = cute.arch.add_packed_f32x2(
-                local_sum[1], (res[i + 2], res[i + 3])
-            )
-            local_sum[2] = cute.arch.add_packed_f32x2(
-                local_sum[2], (res[i + 4], res[i + 5])
-            )
-            local_sum[3] = cute.arch.add_packed_f32x2(
-                local_sum[3], (res[i + 6], res[i + 7])
-            )
+            local_sum[0] = cute.arch.add_packed_f32x2(local_sum[0], (res[i + 0], res[i + 1]))
+            local_sum[1] = cute.arch.add_packed_f32x2(local_sum[1], (res[i + 2], res[i + 3]))
+            local_sum[2] = cute.arch.add_packed_f32x2(local_sum[2], (res[i + 4], res[i + 5]))
+            local_sum[3] = cute.arch.add_packed_f32x2(local_sum[3], (res[i + 6], res[i + 7]))
         local_sum[0] = cute.arch.add_packed_f32x2(local_sum[0], local_sum[1])
         local_sum[2] = cute.arch.add_packed_f32x2(local_sum[2], local_sum[3])
         local_sum[0] = cute.arch.add_packed_f32x2(local_sum[0], local_sum[2])
@@ -507,9 +523,20 @@ def fadd_reduce(
 
 
 @dsl_user_op
-def atomic_add_fp32(
-    a: float | Float32, gmem_ptr: cute.Pointer, *, loc=None, ip=None
-) -> None:
+def atomic_add_i32(a: int | Int32, ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        nvvm.atomicrmw(
+            op=nvvm.AtomicOpKind.ADD,
+            ptr=ptr.llvm_ptr,
+            a=Int32(a).ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def atomic_add_fp32(a: float | Float32, gmem_ptr: cute.Pointer, *, loc=None, ip=None) -> None:
     # gmem_ptr_i64 = gmem_ptr.toint(loc=loc, ip=ip).ir_value()
     # # cache_hint = cutlass.Int64(0x12F0000000000000)
     # llvm.inline_asm(
@@ -525,18 +552,11 @@ def atomic_add_fp32(
     #     is_align_stack=False,
     #     asm_dialect=llvm.AsmDialect.AD_ATT,
     # )
-    nvvm.atomicrmw(
-        res=T.f32(),
-        op=nvvm.AtomicOpKind.FADD,
-        ptr=gmem_ptr.llvm_ptr,
-        a=Float32(a).ir_value(),
-    )
+    nvvm.atomicrmw(op=nvvm.AtomicOpKind.FADD, ptr=gmem_ptr.llvm_ptr, a=Float32(a).ir_value())
 
 
 @dsl_user_op
-def elem_pointer(
-    x: cute.Tensor, coord: cute.Coord, *, loc=None, ip=None
-) -> cute.Pointer:
+def elem_pointer(x: cute.Tensor, coord: cute.Coord, *, loc=None, ip=None) -> cute.Pointer:
     return x.iterator + cute.crd2idx(coord, x.layout, loc=loc, ip=ip)
 
 
@@ -545,20 +565,14 @@ def predicate_k(tAcA: cute.Tensor, limit: cutlass.Int32) -> cute.Tensor:
     # Only compute predicates for the "k" dimension. For the mn dimension, we will use "if"
     tApA = cute.make_rmem_tensor(
         cute.make_layout(
-            (
-                cute.size(tAcA, mode=[0, 1]),
-                cute.size(tAcA, mode=[1]),
-                cute.size(tAcA, mode=[2]),
-            ),
+            (cute.size(tAcA, mode=[0, 1]), cute.size(tAcA, mode=[1]), cute.size(tAcA, mode=[2])),
             stride=(cute.size(tAcA, mode=[2]), 0, 1),
         ),
         cutlass.Boolean,
     )
     for rest_v in cutlass.range_constexpr(tApA.shape[0]):
         for rest_k in cutlass.range_constexpr(tApA.shape[2]):
-            tApA[rest_v, 0, rest_k] = cute.elem_less(
-                tAcA[(0, rest_v), 0, rest_k][1], limit
-            )
+            tApA[rest_v, 0, rest_k] = cute.elem_less(tAcA[(0, rest_v), 0, rest_k][1], limit)
     return tApA
 
 
@@ -605,16 +619,12 @@ def shuffle_sync(
     val[0] = value
     val_i32 = cute.recast_tensor(val, cutlass.Int32)
     for i in cutlass.range_constexpr(cute.size(val_i32)):
-        val_i32[i] = cute.arch.shuffle_sync(
-            val_i32[i], offset, mask_and_clamp=mask_and_clamp
-        )
+        val_i32[i] = cute.arch.shuffle_sync(val_i32[i], offset, mask_and_clamp=mask_and_clamp)
     return val[0]
 
 
 @dsl_user_op
-def shl_u32(
-    val: cutlass.Uint32, shift: cutlass.Uint32, *, loc=None, ip=None
-) -> cutlass.Uint32:
+def shl_u32(val: cutlass.Uint32, shift: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Uint32:
     """
     Left-shift val by shift bits using PTX shl.b32 (sign-agnostic).
 
@@ -648,9 +658,7 @@ def shl_u32(
 
 
 @dsl_user_op
-def shr_u32(
-    val: cutlass.Uint32, shift: cutlass.Uint32, *, loc=None, ip=None
-) -> cutlass.Uint32:
+def shr_u32(val: cutlass.Uint32, shift: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Uint32:
     """
     Unsigned right-shift val by shift bits using PTX shr.u32 (zero-fills).
 
@@ -674,9 +682,7 @@ def shr_u32(
 
 
 @cute.jit
-def warp_prefix_sum(
-    val: cutlass.Int32, lane: Optional[cutlass.Int32] = None
-) -> cutlass.Int32:
+def warp_prefix_sum(val: cutlass.Int32, lane: Optional[cutlass.Int32] = None) -> cutlass.Int32:
     if const_expr(lane is None):
         lane = cute.arch.lane_idx()
     # if cute.arch.thread_idx()[0] >= 128 and cute.arch.thread_idx()[0] < 128 + 32 and cute.arch.block_idx()[0] == 0: cute.printf("tidx = %d, val = %d", cute.arch.thread_idx()[0] % 32, val)
@@ -691,84 +697,10 @@ def warp_prefix_sum(
 
 
 @dsl_user_op
-def cp_async_4(
-    dst_smem: cutlass.Int32,
-    src_gmem: cutlass.Int64,
-    src_size: cutlass.Int32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """4-byte cp.async.ca with the src-size operand: src_size=4 copies, 0
-    zero-fills the destination (used for out-of-range scale rows -- e8m0 0x00
-    is 2^-127, benign). Completion rides the surrounding
-    cp_async_commit_group + mbarrier arrive like every other cp.async."""
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int32(dst_smem).ir_value(loc=loc, ip=ip),
-            cutlass.Int64(src_gmem).ir_value(loc=loc, ip=ip),
-            cutlass.Int32(src_size).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
-        "r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
-@dsl_user_op
-def prmt_b32(
-    a: cutlass.Uint32, b: cutlass.Uint32, code: cutlass.Uint32, *, loc=None, ip=None
-) -> cutlass.Uint32:
-    """PTX prmt.b32: permute bytes of the 8-byte pool {a, b} per selector nibbles."""
-    return cutlass.Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                cutlass.Uint32(a).ir_value(loc=loc, ip=ip),
-                cutlass.Uint32(b).ir_value(loc=loc, ip=ip),
-                cutlass.Uint32(code).ir_value(loc=loc, ip=ip),
-            ],
-            "prmt.b32 $0, $1, $2, $3;",
-            "=r,r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@dsl_user_op
-def mul_bf16x2(
-    a: cutlass.Uint32, b: cutlass.Uint32, *, loc=None, ip=None
-) -> cutlass.Uint32:
-    """PTX mul.rn.bf16x2 on two packed-bf16 pairs held in u32 registers."""
-    return cutlass.Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                cutlass.Uint32(a).ir_value(loc=loc, ip=ip),
-                cutlass.Uint32(b).ir_value(loc=loc, ip=ip),
-            ],
-            "mul.rn.bf16x2 $0, $1, $2;",
-            "=r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@dsl_user_op
 def cvt_f16x2_f32(
     a: float | Float32, b: float | Float32, to_dtype: Type, *, loc=None, ip=None
 ) -> cutlass.Int32:
-    assert to_dtype in [
-        cutlass.BFloat16,
-        cutlass.Float16,
-    ], "to_dtype must be BFloat16 or Float16"
+    assert to_dtype in [cutlass.BFloat16, cutlass.Float16], "to_dtype must be BFloat16 or Float16"
     return cutlass.Int32(
         llvm.inline_asm(
             T.i32(),
@@ -810,14 +742,11 @@ def cvt_f16(src: cute.Tensor, dst_or_dtype):
     else:
         # tensor variant: write to dst
         dst = dst_or_dtype
-        assert cute.size(dst.shape) == cute.size(
-            src.shape
-        ), "dst and src must have the same size"
+        assert cute.size(dst.shape) == cute.size(src.shape), "dst and src must have the same size"
         assert cute.size(src.shape) % 2 == 0, "src must have an even number of elements"
-        assert dst.element_type in [
-            cutlass.BFloat16,
-            cutlass.Float16,
-        ], "dst must be BFloat16 or Float16"
+        assert dst.element_type in [cutlass.BFloat16, cutlass.Float16], (
+            "dst must be BFloat16 or Float16"
+        )
         assert src.element_type is Float32, "src must be Float32"
         dst_i32 = cute.recast_tensor(dst, cutlass.Int32)
         assert cute.size(dst_i32.shape) * 2 == cute.size(src.shape)
@@ -827,9 +756,7 @@ def cvt_f16(src: cute.Tensor, dst_or_dtype):
 
 @dsl_user_op
 @cute.jit
-def evaluate_polynomial(
-    x: Float32, poly: Tuple[Float32, ...], *, loc=None, ip=None
-) -> Float32:
+def evaluate_polynomial(x: Float32, poly: Tuple[Float32, ...], *, loc=None, ip=None) -> Float32:
     deg = len(poly) - 1
     out = poly[deg]
     for i in cutlass.range_constexpr(deg - 1, -1, -1):
@@ -850,9 +777,7 @@ def evaluate_polynomial_2(
 
 
 @dsl_user_op
-def add_round_down(
-    x: float | Float32, y: float | Float32, *, loc=None, ip=None
-) -> Float32:
+def add_round_down(x: float | Float32, y: float | Float32, *, loc=None, ip=None) -> Float32:
     # There's probably a way to call llvm or nvvm to do this instead of ptx
     return cutlass.Float32(
         llvm.inline_asm(
@@ -868,9 +793,7 @@ def add_round_down(
 
 
 @dsl_user_op
-def combine_int_frac_ex2(
-    x_rounded: Float32, frac_ex2: Float32, *, loc=None, ip=None
-) -> Float32:
+def combine_int_frac_ex2(x_rounded: Float32, frac_ex2: Float32, *, loc=None, ip=None) -> Float32:
     return cutlass.Float32(
         llvm.inline_asm(
             T.f32(),
@@ -885,7 +808,9 @@ def combine_int_frac_ex2(
             "shl.b32 x_rounded_e, x_rounded_i, 23;\n\t"
             # add.u32 generates IMAD instruction and add.s32 generates LEA instruction
             # IMAD uses the FMA pipeline and LEA uses the ALU pipeline, afaik
-            "add.s32 out_i, x_rounded_e, frac_ex_i;\n\t" "mov.b32 $0, out_i;\n\t" "}\n",
+            "add.s32 out_i, x_rounded_e, frac_ex_i;\n\t"
+            "mov.b32 $0, out_i;\n\t"
+            "}\n",
             "=f,f,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -919,14 +844,10 @@ def ex2_emulation_2(
     fp32_round_int = float(2**23 + 2**22)
     xy_clamped = (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0))
     # We want to round down here, so that the fractional part is in [0, 1)
-    xy_rounded = cute.arch.add_packed_f32x2(
-        xy_clamped, (fp32_round_int, fp32_round_int), rnd="rm"
-    )
+    xy_rounded = cute.arch.add_packed_f32x2(xy_clamped, (fp32_round_int, fp32_round_int), rnd="rm")
     # The integer floor of x & y are now in the last 8 bits of xy_rounded
     # We want the next 2 ops to round to nearest even. The rounding mode is important.
-    xy_rounded_back = cute.arch.sub_packed_f32x2(
-        xy_rounded, (fp32_round_int, fp32_round_int)
-    )
+    xy_rounded_back = cute.arch.sub_packed_f32x2(xy_rounded, (fp32_round_int, fp32_round_int))
     xy_frac = cute.arch.sub_packed_f32x2(xy_clamped, xy_rounded_back)
     xy_frac_ex2 = evaluate_polynomial_2(*xy_frac, POLY_EX2[poly_degree], loc=loc, ip=ip)
     x_out = combine_int_frac_ex2(xy_rounded[0], xy_frac_ex2[0], loc=loc, ip=ip)
@@ -982,6 +903,46 @@ def e2e_asm2(x: Float32, y: Float32, *, loc=None, ip=None) -> Tuple[Float32, Flo
 
 
 @dsl_user_op
+def add_packed_p_to_f32x4(
+    word: Float32, acc: Tuple[Float32, ...], p_dtype: cutlass.Constexpr, *, loc=None, ip=None
+) -> Tuple[Float32, ...]:
+    """Add one packed 32-bit P word to FP32 accumulators.
+
+    Four E4M3 values map to acc[0..3]; two BF16 values map to acc[0..1].
+    SM100 mixed FP32+FP16/BF16 adds (FHADD) avoid widening each value to FP32 first.
+    """
+    if const_expr(p_dtype.width == 8):
+        asm = (
+            "{\n\t.reg .b32 w, x, y;\n\t.reg .b16 a, b, x0, x1, y0, y1;\n\t"
+            "mov.b32 w, $4;\n\tmov.b32 {a, b}, w;\n\t"
+            "cvt.rn.f16x2.e4m3x2 x, a;\n\tcvt.rn.f16x2.e4m3x2 y, b;\n\t"
+            "mov.b32 {x0, x1}, x;\n\tmov.b32 {y0, y1}, y;\n\t"
+            "add.rn.f32.f16 $0, x0, $5;\n\tadd.rn.f32.f16 $1, x1, $6;\n\t"
+            "add.rn.f32.f16 $2, y0, $7;\n\tadd.rn.f32.f16 $3, y1, $8;\n\t}\n"
+        )
+        n = 4
+    else:
+        assert p_dtype == cutlass.BFloat16
+        asm = (
+            "{\n\t.reg .b32 w;\n\t.reg .b16 a, b;\n\t"
+            "mov.b32 w, $2;\n\tmov.b32 {a, b}, w;\n\t"
+            "add.rn.f32.bf16 $0, a, $3;\n\tadd.rn.f32.bf16 $1, b, $4;\n\t}\n"
+        )
+        n = 2
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * n),
+        [Float32(word).ir_value(loc=loc, ip=ip)]
+        + [Float32(a).ir_value(loc=loc, ip=ip) for a in acc[:n]],
+        asm,
+        ",".join(["=f"] * n + ["f"] * (n + 1)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(n))
+
+
+@dsl_user_op
 def domain_offset_aligned(
     coord: cute.Coord, tensor: cute.Tensor, *, loc=None, ip=None
 ) -> cute.Tensor:
@@ -1021,12 +982,7 @@ warp_reduction_sum = partial(warp_reduction, op=lambda x, y: x + y)  # noqa: FUR
 
 @dsl_user_op
 def make_cotiled_copy(
-    atom: cute.CopyAtom,
-    atom_layout_tv: cute.Layout,
-    data_layout: cute.Layout,
-    *,
-    loc=None,
-    ip=None,
+    atom: cute.CopyAtom, atom_layout_tv: cute.Layout, data_layout: cute.Layout, *, loc=None, ip=None
 ) -> cute.TiledCopy:
     """Compatibility wrapper for deprecated CuTeDSL `make_cotiled_copy`."""
     assert cute.is_static(atom_layout_tv.type), "atom_layout_tv must be static"
@@ -1039,9 +995,7 @@ def make_cotiled_copy(
     layout_tv_data = cute.composition(inv_data_layout, atom_layout_tv, loc=loc, ip=ip)
 
     atom_layout_v_to_check = cute.coalesce(
-        cute.make_layout(
-            atom_layout_tv.shape[1], stride=atom_layout_tv.stride[1], loc=loc, ip=ip
-        ),
+        cute.make_layout(atom_layout_tv.shape[1], stride=atom_layout_tv.stride[1], loc=loc, ip=ip),
         loc=loc,
         ip=ip,
     )
@@ -1057,9 +1011,9 @@ def make_cotiled_copy(
         loc=loc,
         ip=ip,
     )
-    assert (
-        data_layout_v_to_check == atom_layout_v_to_check
-    ), "the memory pointed to by atom_layout_tv does not exist in the data_layout."
+    assert data_layout_v_to_check == atom_layout_v_to_check, (
+        "the memory pointed to by atom_layout_tv does not exist in the data_layout."
+    )
 
     flat_data_shape = cute.product_each(data_layout.shape, loc=loc, ip=ip)
     tiler = tuple(
@@ -1067,9 +1021,7 @@ def make_cotiled_copy(
             cute.composition(
                 cute.make_layout(
                     flat_data_shape,
-                    stride=tuple(
-                        0 if j != i else 1 for j in range(cute.rank(flat_data_shape))
-                    ),
+                    stride=tuple(0 if j != i else 1 for j in range(cute.rank(flat_data_shape))),
                     loc=loc,
                     ip=ip,
                 ),
@@ -1102,48 +1054,6 @@ def scalar_to_ssa(a: cute.Numeric, dtype) -> cute.TensorSSA:
 def ssa_to_scalar(val):
     """Could inline but nice for reflecting the above api"""
     return val[0]
-
-
-@dsl_user_op
-def cvt_bf16x2_ue8m0x2(a: cutlass.Int16, *, loc=None, ip=None) -> cutlass.Int32:
-    """
-    cvt.rn.bf16x2.ue8m0x2  d, a;
-
-    Converts a packed ue8m0x2 value (two UE8M0 block-scale exponents in a
-    16-bit register) to a packed bf16x2 (two BF16s in a 32-bit register).
-
-    rn = round-to-nearest-even (only rounding mode supported for this direction).
-    No .satfinite needed — UE8M0 values always map to representable BF16s.
-    """
-    return cutlass.Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [cutlass.Int16(a).ir_value(loc=loc, ip=ip)],
-            "cvt.rn.bf16x2.ue8m0x2 $0, $1;",
-            "=r,h",  # r = 32-bit dest (bf16x2), h = 16-bit src (ue8m0x2)
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@cute.jit
-def cvt_tensor_ue8m0_to_bf16(
-    scales: cute.Tensor,
-    scales_out: cute.Tensor,
-):
-    n = cute.size(scales)
-    assert n % 2 == 0
-    assert cute.size(scales_out) == n
-    assert scales.element_type.width == 8
-    assert scales_out.element_type.width == 16
-
-    scales_x2 = cute.recast_tensor(scales, dtype=cutlass.Int16)
-    scales_out_x2 = cute.recast_tensor(scales_out, dtype=cutlass.Int32)
-
-    for i in cutlass.range_constexpr(n // 2):
-        scales_out_x2[i] = cvt_bf16x2_ue8m0x2(scales_x2[i])
 
 
 @dsl_user_op
@@ -1191,3 +1101,27 @@ def get_batch_from_cu_tensor(idx: Int32, cu_tensor: cute.Tensor) -> Int32:
             hi = mid
 
     return lo
+
+
+@dsl_user_op
+def order_after(x: Float32, dep: Float32, zero: cutlass.Int32, *, loc=None, ip=None) -> Float32:
+    """Return x bitwise unchanged with a data dependency on dep.
+
+    zero must be 0 at runtime without being provably constant to the compiler.
+    This orders dependent computation, not stores or barrier arrivals.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(x).ir_value(loc=loc, ip=ip),
+                Float32(dep).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(zero).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n.reg .b32 t;\nand.b32 t, $2, $3;\nor.b32 $0, $1, t;\n}",
+            "=f,f,f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )

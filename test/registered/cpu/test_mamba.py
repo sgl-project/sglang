@@ -447,5 +447,1008 @@ def test_fused_sigmoid_gating_delta_rule_update(
         )
 
 
+def _kda_recurrent_reference(
+    q,
+    k,
+    v,
+    a,
+    dt_bias,
+    b,
+    A_log,
+    initial_state,
+    state_indices,
+    cu_seqlens,
+    *,
+    lower_bound,
+    use_qk_l2norm_in_kernel=True,
+    intermediate_states=None,
+    intermediate_state_indices=None,
+    retrieve_parent_token=None,
+):
+    output = torch.empty_like(v)
+    scale = q.shape[-1] ** -0.5
+    A_log_flat = A_log.reshape(-1).float()
+    dt_bias_2d = dt_bias.reshape(v.shape[2], q.shape[-1]).float()
+    a_3d = a.reshape(-1, v.shape[2], q.shape[-1]).float()
+    b_2d = b.reshape(-1, v.shape[2]).float()
+    for seq in range(cu_seqlens.numel() - 1):
+        state = initial_state[state_indices[seq]].clone().float()
+        for step, token in enumerate(
+            range(int(cu_seqlens[seq]), int(cu_seqlens[seq + 1]))
+        ):
+            if step and retrieve_parent_token is not None:
+                parent = int(retrieve_parent_token[seq, step])
+                state = intermediate_states[
+                    intermediate_state_indices[seq], parent
+                ].clone()
+            q_t = q[0, token].float()
+            k_t = k[0, token].float()
+            v_t = v[0, token].float()
+            if use_qk_l2norm_in_kernel:
+                q_t = l2norm(q_t, dim=-1, eps=1e-5)
+                k_t = l2norm(k_t, dim=-1, eps=1e-5)
+            if lower_bound is not None:
+                gate = lower_bound * torch.sigmoid(
+                    A_log_flat[:, None].exp() * (a_3d[token] + dt_bias_2d)
+                )
+            else:
+                gate = -A_log_flat[:, None].exp() * softplus(a_3d[token] + dt_bias_2d)
+            beta = b_2d[token].sigmoid()
+            state = state * gate.exp().unsqueeze(-1)
+            delta = (v_t - (state * k_t.unsqueeze(-1)).sum(-2)) * beta.unsqueeze(-1)
+            state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+            output[0, token] = ((state * q_t.unsqueeze(-1)).sum(-2) * scale).to(q.dtype)
+            if intermediate_states is not None:
+                intermediate_states[intermediate_state_indices[seq], step].copy_(state)
+        if intermediate_states is None:
+            initial_state[state_indices[seq]].copy_(state)
+    return output
+
+
+def _make_kda_inputs(num_seqs=2, steps=1, num_heads=4):
+    head_dim = 128
+    total_tokens = num_seqs * steps
+    torch.manual_seed(91)
+    dim = num_heads * head_dim
+    # Use split views to match KDAAttnBackend's non-contiguous Q/K/V layout.
+    qkv = torch.randn(total_tokens, dim * 3, dtype=torch.bfloat16)
+    q, k, v = qkv.split([dim, dim, dim], dim=-1)
+    q = q.unflatten(-1, (num_heads, head_dim)).unsqueeze(0)
+    k = k.unflatten(-1, (num_heads, head_dim)).unsqueeze(0)
+    v = v.unflatten(-1, (num_heads, head_dim)).unsqueeze(0)
+    a = torch.randn(total_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+    b = torch.randn(1, total_tokens, num_heads, dtype=torch.bfloat16)
+    # GLM-5.3-Flash stores A_log as [1, 1, num_heads, 1].
+    A_log = torch.randn(1, 1, num_heads, 1, dtype=torch.float32) * 0.1
+    dt_bias = torch.randn(num_heads, head_dim, dtype=torch.float32)
+    state = torch.randn(8, num_heads, head_dim, head_dim, dtype=torch.float32) * 0.1
+    state_indices = torch.arange(2, 2 + num_seqs, dtype=torch.int32)
+    cu_seqlens = torch.arange(0, total_tokens + 1, steps, dtype=torch.int32)
+    return q, k, v, a, b, A_log, dt_bias, state, state_indices, cu_seqlens
+
+
+def test_fused_kda_recurrent_decode_updates_committed_state():
+    q, k, v, a, b, A_log, dt_bias, state, state_indices, cu_seqlens = _make_kda_inputs(
+        num_seqs=2, steps=1, num_heads=4
+    )
+    state_ref = state.clone()
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        a,
+        dt_bias,
+        b,
+        A_log,
+        state_ref,
+        state_indices,
+        cu_seqlens,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+    )
+    output = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        is_kda=True,
+        lower_bound=-5.0,
+    )
+    assert output.shape == v.shape
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, state_ref, atol=2e-5, rtol=2e-5)
+
+
+def test_fused_kda_recurrent_softplus_and_padding_zeroed():
+    # Cover lower_bound=None (KDA softplus gate) and cu_seqlens[-1] < total_tokens.
+    q, k, v, a, b, A_log, dt_bias, state, state_indices, _ = _make_kda_inputs(
+        num_seqs=1, steps=3, num_heads=4
+    )
+    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32)
+    state_ref = state.clone()
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        a,
+        dt_bias,
+        b,
+        A_log,
+        state_ref,
+        state_indices,
+        cu_seqlens,
+        lower_bound=None,
+        use_qk_l2norm_in_kernel=True,
+    )
+    output_ref[0, 2:].zero_()
+    output = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        is_kda=True,
+        lower_bound=None,
+    )
+    assert output.shape == v.shape
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, state_ref, atol=2e-5, rtol=2e-5)
+
+
+def test_fused_kda_recurrent_verify_chain_preserves_committed_state():
+    q, k, v, a, b, A_log, dt_bias, state, state_indices, cu_seqlens = _make_kda_inputs(
+        num_seqs=2, steps=4, num_heads=4
+    )
+    committed = state.clone()
+    scratch = torch.zeros(3, 4, 4, 128, 128)
+    scratch_ref = scratch.clone()
+    scratch_indices = torch.tensor([2, 0], dtype=torch.int32)
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        a,
+        dt_bias,
+        b,
+        A_log,
+        state.clone(),
+        state_indices,
+        cu_seqlens,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+        intermediate_states=scratch_ref,
+        intermediate_state_indices=scratch_indices,
+    )
+    output = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+        is_kda=True,
+        lower_bound=-5.0,
+        disable_state_update=True,
+        intermediate_states_buffer=scratch,
+        intermediate_state_indices=scratch_indices,
+        cache_steps=4,
+    )
+    assert output.shape == v.shape
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(scratch, scratch_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(state, committed, atol=0, rtol=0)
+
+
+def test_fused_kda_recurrent_verify_tree_uses_parent_state():
+    q, k, v, a, b, A_log, dt_bias, state, state_indices, cu_seqlens = _make_kda_inputs(
+        num_seqs=2, steps=4, num_heads=4
+    )
+    committed = state.clone()
+    parents = torch.tensor([[0, 0, 1, 0], [0, 0, 0, 2]], dtype=torch.int32)
+    scratch = torch.zeros(2, 4, 4, 128, 128)
+    scratch_ref = scratch.clone()
+    scratch_indices = torch.tensor([0, 1], dtype=torch.int32)
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        a,
+        dt_bias,
+        b,
+        A_log,
+        state.clone(),
+        state_indices,
+        cu_seqlens,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+        intermediate_states=scratch_ref,
+        intermediate_state_indices=scratch_indices,
+        retrieve_parent_token=parents,
+    )
+    output = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+        is_kda=True,
+        lower_bound=-5.0,
+        disable_state_update=True,
+        intermediate_states_buffer=scratch,
+        intermediate_state_indices=scratch_indices,
+        cache_steps=4,
+        retrieve_parent_token=parents,
+    )
+    assert output.shape == v.shape
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(scratch, scratch_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(state, committed, atol=0, rtol=0)
+
+
+def test_fused_gdn_recurrent_verify_preserves_existing_numerics():
+    steps, num_heads, head_dim = 3, 4, 128
+    torch.manual_seed(37)
+    q = torch.randn(1, steps, num_heads, head_dim, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    a = torch.randn(steps, num_heads, dtype=torch.bfloat16)
+    b = torch.randn(steps, num_heads, dtype=torch.bfloat16)
+    A_log = torch.randn(num_heads)
+    dt_bias = torch.randn(num_heads, dtype=torch.bfloat16)
+    state = torch.randn(4, num_heads, head_dim, head_dim) * 0.1
+    committed = state.clone()
+    state_indices = torch.tensor([2], dtype=torch.int32)
+    scratch_indices = torch.tensor([1], dtype=torch.int32)
+    cu_seqlens = torch.tensor([0, steps], dtype=torch.int32)
+    scratch = torch.zeros(2, steps, num_heads, head_dim, head_dim)
+    scratch_ref = torch.empty_like(scratch)
+    output_ref = q.new_empty(steps, 1, num_heads, head_dim)
+
+    recurrent = state[2].clone()
+    for step in range(steps):
+        q_t = l2norm(q[0, step].float(), dim=-1, eps=1e-5)
+        k_t = l2norm(k[0, step].float(), dim=-1, eps=1e-5)
+        gate = -A_log.float().exp() * softplus(a[step].float() + dt_bias.float())
+        recurrent = recurrent * gate.exp()[:, None, None]
+        beta = b[step].float().sigmoid()
+        delta = (v[0, step].float() - (recurrent * k_t.unsqueeze(-1)).sum(-2)) * (
+            beta.unsqueeze(-1)
+        )
+        recurrent = recurrent + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+        output_ref[step, 0] = (
+            (recurrent * q_t.unsqueeze(-1)).sum(-2).mul(head_dim**-0.5).to(q.dtype)
+        )
+        scratch_ref[1, step].copy_(recurrent)
+
+    output = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+        is_kda=False,
+        disable_state_update=True,
+        intermediate_states_buffer=scratch,
+        intermediate_state_indices=scratch_indices,
+        cache_steps=steps,
+    )
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(scratch[1], scratch_ref[1], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(state, committed, atol=0, rtol=0)
+
+
+def test_fused_kda_recurrent_verify_oversized_indices():
+    q, k, v, a, b, A_log, dt_bias, state, state_indices, cu_seqlens = _make_kda_inputs(
+        num_seqs=2, steps=3, num_heads=4
+    )
+    committed = state.clone()
+    oversized_state_indices = torch.cat(
+        [state_indices, torch.tensor([0, 1, 2, 3], dtype=torch.int32)]
+    )
+    oversized_scratch_indices = torch.tensor([3, 1, 0, 2, 4, 5], dtype=torch.int32)
+    scratch = torch.zeros(4, 3, 4, 128, 128, dtype=torch.float32)
+    scratch_ref = torch.zeros_like(scratch)
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        a,
+        dt_bias,
+        b,
+        A_log,
+        state.clone(),
+        oversized_state_indices[:2],
+        cu_seqlens,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+        intermediate_states=scratch_ref,
+        intermediate_state_indices=oversized_scratch_indices[:2],
+    )
+    output = torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=oversized_state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+        is_kda=True,
+        lower_bound=-5.0,
+        disable_state_update=True,
+        intermediate_states_buffer=scratch,
+        intermediate_state_indices=oversized_scratch_indices,
+        cache_steps=3,
+    )
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(scratch, scratch_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(state, committed, atol=0, rtol=0)
+
+
+def _conv1d_verify_reference(
+    x,
+    conv_states,
+    weight,
+    bias,
+    conv_state_indices,
+    intermediate_conv_window,
+    intermediate_state_indices,
+    retrieve_next_token=None,
+    retrieve_next_sibling=None,
+    silu_activation=True,
+):
+    batch, dim, seqlen = x.shape
+    width = weight.shape[1]
+    state_len = width - 1
+    out = torch.empty_like(x)
+    for bs in range(batch):
+        cs_idx = int(conv_state_indices[bs])
+        inter_idx = int(intermediate_state_indices[bs])
+        hist = conv_states[cs_idx].clone().float()
+        x_seq = x[bs].float()
+
+        # Shift conv_states left by seqlen
+        combined = torch.cat([hist, x_seq], dim=1)
+        conv_states[cs_idx].copy_(combined[:, -state_len:].to(conv_states.dtype))
+
+        parents = [t - 1 for t in range(seqlen)]
+        if retrieve_next_token is not None:
+            parents = [0] * seqlen
+            for t in range(seqlen):
+                nt = int(retrieve_next_token[bs, t])
+                if 0 <= nt < seqlen:
+                    parents[nt] = t
+                st = int(retrieve_next_sibling[bs, t])
+                if 0 <= st < seqlen:
+                    parents[st] = parents[t]
+
+        for t in range(seqlen):
+            acc = bias.float().clone() if bias is not None else torch.zeros(dim)
+            cur = t
+            for j in range(width):
+                if cur >= 0:
+                    tap = x_seq[:, cur]
+                elif state_len + cur >= 0:
+                    tap = hist[:, state_len + cur]
+                else:
+                    tap = torch.zeros(dim)
+                if width - 2 - j >= 0:
+                    intermediate_conv_window[inter_idx, t, :, width - 2 - j].copy_(
+                        tap.to(intermediate_conv_window.dtype)
+                    )
+                acc = acc + tap * weight[:, width - 1 - j].float()
+                cur = parents[cur] if cur > 0 else cur - 1
+            if silu_activation:
+                acc = torch.nn.functional.silu(acc)
+            out[bs, :, t].copy_(acc.to(x.dtype))
+    return out
+
+
+@pytest.mark.parametrize("use_tree", [False, True])
+def test_causal_conv1d_update_cpu_verify(use_tree):
+    from sgl_kernel.mamba import causal_conv1d_update_cpu
+
+    torch.manual_seed(101)
+    batch, dim, seqlen, width = 2, 128, 4, 4
+    num_slots = 6
+    x = torch.randn(batch, seqlen, dim, dtype=torch.bfloat16).transpose(1, 2)
+    conv_states = torch.randn(
+        num_slots, width - 1, dim, dtype=torch.bfloat16
+    ).transpose(-1, -2)
+    weight = torch.randn(dim, width, dtype=torch.bfloat16)
+    packed_weight = torch.ops.sgl_kernel.causal_conv1d_weight_pack(weight)
+    bias = torch.randn(dim, dtype=torch.bfloat16)
+    conv_state_indices = torch.tensor([3, 1], dtype=torch.int32)
+    inter_indices = torch.tensor([2, 0, 4, 5], dtype=torch.int32)
+    inter_window = torch.zeros(
+        4, seqlen, width - 1, dim, dtype=torch.bfloat16
+    ).transpose(-1, -2)
+
+    retrieve_next_token = None
+    retrieve_next_sibling = None
+    if use_tree:
+        retrieve_next_token = torch.tensor(
+            [[1, 2, -1, -1], [1, -1, -1, -1]], dtype=torch.int32
+        )
+        retrieve_next_sibling = torch.tensor(
+            [[-1, 3, -1, -1], [-1, 2, 3, -1]], dtype=torch.int32
+        )
+
+    conv_states_ref = conv_states.clone()
+    inter_window_ref = inter_window.clone()
+    out_ref = _conv1d_verify_reference(
+        x,
+        conv_states_ref,
+        weight,
+        bias,
+        conv_state_indices,
+        inter_window_ref,
+        inter_indices[:batch],
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        silu_activation=True,
+    )
+    out = causal_conv1d_update_cpu(
+        x,
+        conv_states,
+        packed_weight,
+        bias,
+        activation="silu",
+        conv_state_indices=conv_state_indices,
+        intermediate_conv_window=inter_window,
+        intermediate_state_indices=inter_indices[:batch],
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+    )
+    assert out.shape == x.shape
+    torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(conv_states, conv_states_ref, atol=0, rtol=0)
+    torch.testing.assert_close(inter_window, inter_window_ref, atol=0, rtol=0)
+
+
+def _make_kda_prefill_inputs(
+    seq_lens, num_heads=4, head_dim=128, pool_size=12, seed=101
+):
+    torch.manual_seed(seed)
+    cu_seqlens = torch.tensor(
+        [0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32
+    )
+    total_tokens = int(cu_seqlens[-1])
+    dim = num_heads * head_dim
+    # Split views match KDAAttnBackend's non-contiguous Q/K/V layout.
+    qkv = torch.randn(total_tokens, dim * 3, dtype=torch.bfloat16)
+    q, k, v = qkv.split([dim, dim, dim], dim=-1)
+    q = q.unflatten(-1, (num_heads, head_dim)).unsqueeze(0)
+    k = k.unflatten(-1, (num_heads, head_dim)).unsqueeze(0)
+    v = v.unflatten(-1, (num_heads, head_dim)).unsqueeze(0)
+    g = torch.randn(1, total_tokens, num_heads, head_dim, dtype=torch.bfloat16)
+    beta = torch.randn(1, total_tokens, num_heads, dtype=torch.bfloat16)
+    A_log = torch.randn(1, 1, num_heads, 1, dtype=torch.float32) * 0.1
+    dt_bias = torch.randn(num_heads, head_dim, dtype=torch.float32)
+    state = (
+        torch.randn(pool_size, num_heads, head_dim, head_dim, dtype=torch.float32) * 0.1
+    )
+    state_indices = torch.arange(2, 2 + len(seq_lens), dtype=torch.int32)
+    return q, k, v, g, beta, A_log, dt_bias, state, state_indices, cu_seqlens
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "num_heads", "lower_bound"),
+    [
+        ([57, 139, 64, 15], 4, -5.0),
+        ([128, 73, 19], 8, -5.0),
+        ([57, 139, 64, 15], 4, None),
+    ],
+)
+def test_chunk_kda_cpu_matches_recurrent_reference(seq_lens, num_heads, lower_bound):
+    from sgl_kernel.mamba import chunk_kda_cpu
+
+    q, k, v, g, beta, A_log, dt_bias, state, state_indices, cu_seqlens = (
+        _make_kda_prefill_inputs(seq_lens, num_heads=num_heads)
+    )
+    state_ref = state.clone()
+    state_before = state.clone()
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        g.squeeze(0),
+        dt_bias,
+        beta,
+        A_log,
+        state_ref,
+        state_indices,
+        cu_seqlens,
+        lower_bound=lower_bound,
+        use_qk_l2norm_in_kernel=True,
+    )
+    output = chunk_kda_cpu(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=state,
+        initial_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        lower_bound=lower_bound,
+        beta_is_raw=True,
+    )
+    assert output.shape == v.shape
+    untouched = torch.ones(state.shape[0], dtype=torch.bool)
+    untouched[state_indices] = False
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, state_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        state[untouched], state_before[untouched], atol=0, rtol=0
+    )
+
+
+def test_chunk_kda_cpu_extreme_softplus_gate_no_nan():
+    # Force max_span > 40 within a 16-token sub-chunk to exercise the exact fallback.
+    from sgl_kernel.mamba import chunk_kda_cpu
+
+    q, k, v, g, beta, A_log, dt_bias, state, state_indices, cu_seqlens = (
+        _make_kda_prefill_inputs([35, 70], num_heads=4, seed=202)
+    )
+    A_log.fill_(2.0)  # exp(2.0) ~ 7.39
+    g.fill_(3.0)  # softplus(3 + dt_bias) * 7.39 >> 40 across 16 tokens
+    state_ref = state.clone()
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        g.squeeze(0),
+        dt_bias,
+        beta,
+        A_log,
+        state_ref,
+        state_indices,
+        cu_seqlens,
+        lower_bound=None,
+        use_qk_l2norm_in_kernel=True,
+    )
+    output = chunk_kda_cpu(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=state,
+        initial_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        lower_bound=None,
+        beta_is_raw=True,
+    )
+    assert torch.isfinite(output).all()
+    assert torch.isfinite(state).all()
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, state_ref, atol=2e-2, rtol=2e-2)
+
+
+def test_chunk_kda_cpu_preactivated_gate_and_beta():
+    from sgl_kernel.mamba import chunk_kda_cpu
+
+    q, k, v, g_raw, beta_raw, A_log, dt_bias, state, state_indices, cu_seqlens = (
+        _make_kda_prefill_inputs([80, 45], num_heads=4, seed=303)
+    )
+    state_ref = state.clone()
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        g_raw.squeeze(0),
+        dt_bias,
+        beta_raw,
+        A_log,
+        state_ref,
+        state_indices,
+        cu_seqlens,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+    )
+    g_act = -5.0 * torch.sigmoid(
+        A_log.reshape(1, 1, -1, 1).float().exp()
+        * (g_raw.float() + dt_bias.reshape(1, 1, -1, q.shape[-1]).float())
+    )
+    beta_act = beta_raw.float().sigmoid().to(torch.bfloat16)
+    output = chunk_kda_cpu(
+        q=q,
+        k=k,
+        v=v,
+        g=g_act,
+        beta=beta_act,
+        initial_state=state,
+        initial_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens,
+        A_log=None,
+        dt_bias=None,
+        lower_bound=None,
+        beta_is_raw=False,
+    )
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, state_ref, atol=2e-2, rtol=2e-2)
+
+
+def test_chunk_kda_cpu_track_state_and_sentinel_index():
+    from sgl_kernel.mamba import chunk_kda_cpu
+
+    # seq0: 100 tokens (tracked at chunk 1 = boundary 64)
+    # seq1: 64 tokens (not tracked, sentinel -1 state index)
+    q, k, v, g, beta, A_log, dt_bias, state, state_indices, cu_seqlens = (
+        _make_kda_prefill_inputs([100, 64], num_heads=4, seed=404)
+    )
+    state_indices[1] = -1
+    state_before = state.clone()
+
+    # Reference state for seq0 after first 64 tokens
+    state_trunc = state.clone()
+    _kda_recurrent_reference(
+        q[:, :64],
+        k[:, :64],
+        v[:, :64],
+        g[0, :64],
+        dt_bias,
+        beta[:, :64],
+        A_log,
+        state_trunc,
+        state_indices[:1],
+        torch.tensor([0, 64], dtype=torch.int32),
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    track_state = torch.zeros(2, 4, 128, 128, dtype=torch.float32)
+    track_chunk_idx = torch.tensor([1, -1], dtype=torch.int32)
+    output, h = chunk_kda_cpu(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=state,
+        initial_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        lower_bound=-5.0,
+        beta_is_raw=True,
+        output_intermediate_states=True,
+        track_state=track_state,
+        track_chunk_idx=track_chunk_idx,
+    )
+    assert h is None
+    assert output.shape == v.shape
+    torch.testing.assert_close(
+        track_state[0], state_trunc[state_indices[0]], atol=2e-2, rtol=2e-2
+    )
+    # Pool slots other than state_indices[0] must remain untouched
+    untouched = torch.ones(state.shape[0], dtype=torch.bool)
+    untouched[state_indices[0]] = False
+    torch.testing.assert_close(
+        state[untouched], state_before[untouched], atol=0, rtol=0
+    )
+
+
+def test_chunk_kda_cpu_inplace_out():
+    from sgl_kernel.mamba import chunk_kda_cpu
+
+    # Test both strided in-place out=v (qkv split layout) and pre-allocated contiguous out
+    for num_heads, seq_lens in [(8, [130, 64]), (16, [256])]:
+        q, k, v, g, beta, A_log, dt_bias, state, state_indices, cu_seqlens = (
+            _make_kda_prefill_inputs(seq_lens, num_heads=num_heads, seed=606)
+        )
+        state_ref = state.clone()
+        out_ref = chunk_kda_cpu(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=state_ref,
+            initial_state_indices=state_indices,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            lower_bound=-5.0,
+            beta_is_raw=True,
+        )
+
+        # Strided in-place out=v (v is a non-contiguous slice of qkv)
+        state_inplace = state.clone()
+        out_inplace = chunk_kda_cpu(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=state_inplace,
+            initial_state_indices=state_indices,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_seqlens,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            lower_bound=-5.0,
+            beta_is_raw=True,
+            out=v,
+        )
+        assert out_inplace.data_ptr() == v.data_ptr()
+        torch.testing.assert_close(out_inplace, out_ref, atol=0, rtol=0)
+        torch.testing.assert_close(state_inplace, state_ref, atol=0, rtol=0)
+
+
+def test_causal_conv1d_fn_cpu_kda_transposed_conv_states():
+    from sgl_kernel.mamba import causal_conv1d_fn_cpu
+
+    torch.manual_seed(505)
+    seq_lens = [17, 1100, 9]
+    cu_seqlens = torch.tensor([0, 17, 1117, 1126], dtype=torch.int32)
+    total_tokens = int(cu_seqlens[-1])
+    dim = 3 * 4 * 128
+    width = 4
+    pool_size = 8
+
+    mixed_qkv = torch.randn(total_tokens, dim, dtype=torch.bfloat16)
+    weight = torch.randn(dim, width, dtype=torch.bfloat16)
+    bias = torch.randn(dim, dtype=torch.bfloat16)
+    # KDA pool stores conv states as [pool_size, width - 1, dim], passed transposed.
+    conv_pool = torch.randn(pool_size, width - 1, dim, dtype=torch.bfloat16)
+    conv_pool_ref = conv_pool.clone()
+    cache_indices = torch.tensor([1, 5, 3], dtype=torch.int32)
+    has_initial_state = torch.tensor([True, False, True], dtype=torch.bool)
+
+    weight_packed = torch.ops.sgl_kernel.causal_conv1d_weight_pack(weight)
+    out = causal_conv1d_fn_cpu(
+        mixed_qkv.transpose(0, 1),
+        weight_packed,
+        bias,
+        activation="silu",
+        conv_states=conv_pool.transpose(-1, -2),
+        has_initial_state=has_initial_state,
+        cache_indices=cache_indices,
+        query_start_loc=cu_seqlens,
+        seq_lens_cpu=seq_lens,
+        output_split_size=0,
+    ).transpose(0, 1)
+
+    # Reference depthwise causal conv1d + SiLU
+    out_ref = torch.empty_like(mixed_qkv)
+    for i, slen in enumerate(seq_lens):
+        s, e = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+        x_seq = mixed_qkv[s:e].float()  # [slen, dim]
+        if has_initial_state[i]:
+            init = conv_pool_ref[cache_indices[i]].float()  # [width - 1, dim]
+        else:
+            init = torch.zeros(width - 1, dim, dtype=torch.float32)
+        padded = torch.cat([init, x_seq], dim=0)  # [slen + width - 1, dim]
+        conv_pool_ref[cache_indices[i]] = padded[-(width - 1) :].to(torch.bfloat16)
+        y = bias.float().unsqueeze(0).expand(slen, dim).clone()
+        for k_idx in range(width):
+            y += padded[k_idx : k_idx + slen] * weight[:, k_idx].float().unsqueeze(0)
+        out_ref[s:e] = F.silu(y).to(torch.bfloat16)
+
+    torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(conv_pool, conv_pool_ref, atol=0, rtol=0)
+
+
+def test_causal_conv1d_cpu_fp32_weight():
+    from sgl_kernel.mamba import causal_conv1d_fn_cpu, causal_conv1d_update_cpu
+
+    torch.manual_seed(506)
+    seq_lens = [19, 70]
+    cu_seqlens = torch.tensor([0, 19, 89], dtype=torch.int32)
+    total_tokens = int(cu_seqlens[-1])
+    # dim=96 exercises both BLOCK_N=64 and tail BLOCK_N=32 paths
+    dim = 96
+    width = 4
+    pool_size = 6
+
+    for use_bias in (False, True):
+        mixed_qkv = torch.randn(total_tokens, dim, dtype=torch.bfloat16)
+        weight = torch.randn(dim, width, dtype=torch.float32)
+        bias = torch.randn(dim, dtype=torch.float32) if use_bias else None
+        conv_pool = torch.randn(pool_size, width - 1, dim, dtype=torch.bfloat16)
+        conv_pool_ref = conv_pool.clone()
+        cache_indices = torch.tensor([2, 4], dtype=torch.int32)
+        has_initial_state = torch.tensor([True, False], dtype=torch.bool)
+
+        weight_packed = torch.ops.sgl_kernel.causal_conv1d_weight_pack(weight)
+        assert weight_packed.dtype == torch.float32
+        assert weight_packed.shape == weight.shape
+
+        out = causal_conv1d_fn_cpu(
+            mixed_qkv.transpose(0, 1),
+            weight_packed,
+            bias,
+            activation="silu",
+            conv_states=conv_pool.transpose(-1, -2),
+            has_initial_state=has_initial_state,
+            cache_indices=cache_indices,
+            query_start_loc=cu_seqlens,
+            seq_lens_cpu=seq_lens,
+            output_split_size=0,
+        ).transpose(0, 1)
+
+        out_ref = torch.empty_like(mixed_qkv)
+        for i, slen in enumerate(seq_lens):
+            s, e = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+            x_seq = mixed_qkv[s:e].float()
+            init = (
+                conv_pool_ref[cache_indices[i]].float()
+                if has_initial_state[i]
+                else torch.zeros(width - 1, dim, dtype=torch.float32)
+            )
+            padded = torch.cat([init, x_seq], dim=0)
+            conv_pool_ref[cache_indices[i]] = padded[-(width - 1) :].to(torch.bfloat16)
+            y = (
+                bias.unsqueeze(0).expand(slen, dim).clone()
+                if bias is not None
+                else torch.zeros(slen, dim, dtype=torch.float32)
+            )
+            for k_idx in range(width):
+                y += padded[k_idx : k_idx + slen] * weight[:, k_idx].unsqueeze(0)
+            out_ref[s:e] = F.silu(y).to(torch.bfloat16)
+
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(conv_pool, conv_pool_ref, atol=0, rtol=0)
+
+        # Decode update step with the same packed FP32 weight
+        x_dec = torch.randn(len(seq_lens), dim, dtype=torch.bfloat16)
+        out_dec = causal_conv1d_update_cpu(
+            x_dec,
+            conv_pool.transpose(-1, -2),
+            weight_packed,
+            bias,
+            activation="silu",
+            conv_state_indices=cache_indices,
+        )
+        out_dec_ref = torch.empty_like(x_dec)
+        for i in range(len(seq_lens)):
+            st = conv_pool_ref[cache_indices[i]].float()
+            win = torch.cat([st, x_dec[i : i + 1].float()], dim=0)
+            conv_pool_ref[cache_indices[i]] = win[1:].to(torch.bfloat16)
+            y = bias.clone() if bias is not None else torch.zeros(dim)
+            for k_idx in range(width):
+                y += win[k_idx] * weight[:, k_idx]
+            out_dec_ref[i] = F.silu(y).to(torch.bfloat16)
+
+        torch.testing.assert_close(out_dec, out_dec_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(conv_pool, conv_pool_ref, atol=0, rtol=0)
+
+
+def test_chunk_kda_and_gdn_multi_wave():
+    # Exercises > 1 wave (Hv=16 => wave_chunks=16 => 1024 tokens/wave; seqlen=1100 spans 2 waves)
+    from sgl_kernel.mamba import chunk_kda_cpu
+
+    # KDA multi-wave + track_state in wave 1 (chunk 17)
+    q, k, v, g, beta, A_log, dt_bias, state, state_indices, cu_seqlens = (
+        _make_kda_prefill_inputs([1100], num_heads=16, seed=606)
+    )
+    state_ref = state.clone()
+    output_ref = _kda_recurrent_reference(
+        q,
+        k,
+        v,
+        g.squeeze(0),
+        dt_bias,
+        beta,
+        A_log,
+        state_ref,
+        state_indices,
+        cu_seqlens,
+        lower_bound=-5.0,
+        use_qk_l2norm_in_kernel=True,
+    )
+    track_state = torch.zeros(1, 16, 128, 128, dtype=torch.float32)
+    track_chunk_idx = torch.tensor([17], dtype=torch.int32)
+    output, _ = chunk_kda_cpu(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=state,
+        initial_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        lower_bound=-5.0,
+        beta_is_raw=True,
+        output_intermediate_states=True,
+        track_state=track_state,
+        track_chunk_idx=track_chunk_idx,
+    )
+    torch.testing.assert_close(output, output_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, state_ref, atol=2e-2, rtol=2e-2)
+    assert torch.isfinite(track_state).all() and track_state.abs().sum() > 0
+
+    # GDN multi-wave (Hv=32 => wave_chunks=8 => 512 tokens/wave; seqlen=600 spans 2 waves)
+    torch.manual_seed(707)
+    T, H, Hv, D = 600, 16, 32, 128
+    cu_gdn = torch.tensor([0, T], dtype=torch.int32)
+    idx_gdn = torch.tensor([1], dtype=torch.int32)
+    qg = torch.randn((1, T, H, D), dtype=torch.bfloat16)
+    kg = torch.randn((1, T, H, D), dtype=torch.bfloat16)
+    vg = torch.randn((1, T, Hv, D), dtype=torch.bfloat16)
+    gg = F.logsigmoid(torch.randn((1, T, Hv), dtype=torch.float32))
+    bg = torch.sigmoid(torch.randn((1, T, Hv), dtype=torch.bfloat16))
+    sg_ref = torch.randn((4, Hv, D, D), dtype=torch.float32) * 0.1
+    out_gdn_ref, last_gdn_ref = chunk_gated_delta_rule_update(
+        query=qg,
+        key=kg,
+        value=vg,
+        g=gg,
+        beta=bg,
+        cu_seqlens=cu_gdn,
+        initial_state=sg_ref[idx_gdn],
+        use_qk_l2norm_in_kernel=True,
+    )
+    sg = sg_ref.clone().transpose(-1, -2).contiguous()
+    out_gdn = torch.ops.sgl_kernel.chunk_gated_delta_rule_cpu(
+        query=qg,
+        key=kg,
+        value=vg,
+        g=gg,
+        beta=bg,
+        initial_state=sg,
+        output_final_state=True,
+        cu_seqlens=cu_gdn,
+        head_first=False,
+        use_qk_l2norm_in_kernel=True,
+        initial_state_indices=idx_gdn,
+    )
+    last_gdn = sg[idx_gdn].transpose(-1, -2).contiguous()
+    atol = rtol = precision[out_gdn.dtype]
+    torch.testing.assert_close(out_gdn, out_gdn_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(last_gdn, last_gdn_ref, atol=atol, rtol=rtol)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
