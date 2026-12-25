@@ -363,6 +363,29 @@ FastHunyuan's default 1280×720×125 shape, the mask alone would require
 `--vae-config.parallel-decode-mode`, but `spatial` and `spatial_shard` should
 only be used for smaller validated shapes.
 
+### Offline action-conditioned video
+
+For ABot-World Iris, use `WASD` for movement and `IJKL` for the camera.
+Supply one string of held keys per action block. Each block
+adds 12 video frames after the initial image. Use `""` to release all keys or
+combine simultaneous keys, for example `"WD"`. The following `iris.yaml`
+generates 25 frames at 12 FPS.
+
+```yaml
+image_path: first_frame.png
+prompt: The hiker moves forward along the path, then steps to the right.
+action_sequence: ["W", "D"]
+width: 384
+height: 256
+seed: 42
+output_path: outputs
+output_file_name: iris.mp4
+```
+
+```bash
+sglang generate --model-path acvlab/ABot-World-0-5-5B-Iris --config iris.yaml
+```
+
 ## Generate
 
 `sglang generate` runs a single generation job and exits when the job finishes.
@@ -879,38 +902,38 @@ Use `--backend diffusers` to force vanilla diffusers pipelines when no native SG
   </thead>
   <tbody>
     <tr>
-      <td><code>--backend</code></td>
+      <td><code>{"--backend"}</code></td>
       <td><code>auto</code>, <code>sglang</code>, <code>diffusers</code></td>
       <td>Choose native SGLang, force native, or force diffusers</td>
     </tr>
     <tr>
-      <td><code>--attention-backend</code></td>
+      <td><code>{"--attention-backend"}</code></td>
       <td><code>flash</code>, <code>_flash_3_hub</code>, <code>sage</code>, <code>xformers</code>, <code>native</code></td>
       <td>Attention backend for diffusers pipelines</td>
     </tr>
     <tr>
-      <td><code>--trust-remote-code</code></td>
+      <td><code>{"--trust-remote-code"}</code></td>
       <td>flag</td>
       <td>Required for models with custom pipeline classes</td>
     </tr>
     <tr>
-      <td><code>--vae-tiling</code> and <code>--vae-slicing</code></td>
+      <td><code>{"--vae-tiling"}</code> and <code>{"--vae-slicing"}</code></td>
       <td>flag</td>
       <td>Lower memory usage for VAE decode</td>
     </tr>
     <tr>
-      <td><code>--dit-precision</code> and <code>--vae-precision</code></td>
+      <td><code>{"--dit-precision"}</code> and <code>{"--vae-precision"}</code></td>
       <td><code>fp16</code>, <code>bf16</code>, <code>fp32</code></td>
       <td>Precision controls</td>
     </tr>
     <tr>
-      <td><code>--enable-torch-compile</code></td>
+      <td><code>{"--enable-torch-compile"}</code></td>
       <td>flag</td>
       <td>Enable <code>torch.compile</code></td>
     </tr>
     <tr>
-      <td><code>--cache-dit-config</code></td>
-      <td><code>{PATH}</code></td>
+      <td><code>{"--cache-dit-config"}</code></td>
+      <td><code>{"{PATH}"}</code></td>
       <td>Cache-DiT config for diffusers pipelines</td>
     </tr>
   </tbody>

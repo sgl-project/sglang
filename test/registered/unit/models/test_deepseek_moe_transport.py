@@ -303,12 +303,7 @@ class TestV4ReductionPolicy(CustomTestCase):
             patch.object(deepseek_v4, "_use_aiter", False),
             patch.object(deepseek_v4, "_is_hip", False),
             patch.object(deepseek_v4, "is_dsa_enable_prefill_cp", return_value=False),
-            patch.object(
-                deepseek_v4, "is_cross_layer_mhc_fusion_enabled", return_value=False
-            ),
-            patch.object(
-                deepseek_v4, "_is_fused_mhc_post_pre_enabled_xpu", return_value=False
-            ),
+            patch.object(deepseek_v4, "_use_fused_mhc_post_pre", return_value=False),
         ):
             install_model_execution_configs(
                 {

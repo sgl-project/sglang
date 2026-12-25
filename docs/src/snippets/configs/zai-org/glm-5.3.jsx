@@ -32,7 +32,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   modelNames: {
@@ -56,7 +56,7 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
 `python3 -m sglang.benchmark.server_traffic \\
@@ -262,7 +262,7 @@ sgl-eval run aime25 \\
           flags: ["--speculative-algorithm DFLASH",
                   "--speculative-draft-model-path incoai/GLM-5.3-DFlash2",
                   "--speculative-draft-attention-backend fa4"],
-          note: "⚠️ The draft is a separate checkpoint: fetch incoai/GLM-5.3-DFlash2 alongside the target. It is public but licensed CC BY-NC-ND 4.0 for research and evaluation.",
+          note: "The draft is a separate checkpoint: fetch incoai/GLM-5.3-DFlash2 alongside the target. It is public but licensed CC BY-NC-ND 4.0 for research and evaluation.",
           disable: [
             { when: { dpAttnOn: [true] },
               reason: "DFLASH speculative decoding does not support DP-Attention — the server rejects the combination at startup. Turn DP-Attention off in the Attention card above (the high-throughput recipes enable it)." },
@@ -291,11 +291,11 @@ sgl-eval run aime25 \\
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb300"] } },
-        { id: "nixl",     label: "NiXL", hide: { hw: ["a3", "a5"] } },
+        { id: "nixl",     label: "NIXL", hide: { hw: ["a3", "a5"] } },
       ],
       // No IB-device knob: mooncake auto-detects the HCA. Pass
       // --disaggregation-ib-device only if discovery picks the wrong NIC
@@ -803,7 +803,7 @@ sgl-eval run aime25 \\
     // ====================================================================
     // BF16 multi-node (inferred) — the 1.51 TB checkpoint spread over 2 nodes.
     // 2x 8xH200 / 2x 8xB200 at TP16, 2x 4xGB300 at TP8. The engine injects
-    // --nnodes / --node-rank / --dist-init-addr from the Multi-Nodes selector.
+    // --nnodes / --node-rank / --dist-init-addr from the Multi-Node selector.
     // Recipes reuse the single-node B300 flags and remain unverified.
     // ====================================================================
     {

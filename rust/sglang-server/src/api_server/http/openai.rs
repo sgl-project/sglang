@@ -62,18 +62,16 @@ pub(crate) fn render_chat_prompt(
     template::render_chat(formatter, body, request, defaults).map_err(|error| error.to_string())
 }
 
-/// Resolve the chat formatter, or `None` to disable the OpenAI chat-completions
-/// endpoint. Tokenization is the tokenizer pool's job (the api server never
-/// encodes); the formatter needs at most `tokenizer_config.json` — a built-in
-/// `--chat-template` name or a model-path-inferred legacy template resolve
-/// without it, so its absence must not disable chat.
+/// Resolve the formatter for OpenAI chat completions. The tokenizer pool
+/// encodes most prompts. DeepSeek recipe formatters encode their own prompts
+/// using the checkpoint tokenizer.
 pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatter> {
     // Chat needs the tokenizer pool behind it: under `skip_tokenizer_init`
     // there is none (text cannot be submitted), so chat is disabled.
     if server_args.skip_tokenizer_init || server_args.tokenizer_path.is_empty() {
         return None;
     }
-    let (formatter, error) = sglang_processor::select_chat_formatter(&ChatFormatterOptions {
+    let (mut formatter, error) = sglang_processor::select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: server_args.tokenizer_path.clone(),
         model_path: server_args.model_path.clone(),
         revision: server_args.revision.clone(),
@@ -95,6 +93,18 @@ pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
     if let Some(Err(error)) = deepseek {
         tracing::warn!(%error, "OpenAI chat completions disabled");
         return None;
+    }
+    if server_args.tokenizer_backend == "fastokens"
+        && let Some(formatter) = &mut formatter
+    {
+        match formatter.enable_deepseek_fastokens() {
+            Ok(true) => tracing::info!("DeepSeek recipe prompt encoder: fastokens"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                "DeepSeek recipe prompt encoder: using the checkpoint tokenizer"
+            ),
+        }
     }
     formatter
 }

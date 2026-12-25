@@ -92,7 +92,7 @@ test("H3 builder uses scoped settings and preserves the default HTTP workload", 
 
 test("recommended recipes have accurate verification and consumer memory settings", () => {
   const recipes = config.commandBuilder.resource.verifiedRecipes;
-  assert.equal(recipes.filter((r) => !r.unverified && r.weights !== "distilled").length, 7);
+  assert.equal(recipes.filter((r) => !r.unverified && r.weights !== "distilled").length, 8);
   assert.equal(recipes.filter((r) => r.weights === "distilled").length, 9);
   for (const hw of config.supportedHardware) {
     assert.equal(recipes.filter((r) => r.hw === hw && r.default).length, 1);

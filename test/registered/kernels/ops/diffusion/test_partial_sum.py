@@ -91,6 +91,12 @@ def test_rmsnorm_tanh_residual(shape) -> None:
     )
     assert torch.equal(out, ref)
     assert torch.equal(scaled, rmsnorm_scale(ref, scale_weight, scale, 1e-5))
+    # Single-rank (non-PartialSum) inputs must also match bit-for-bit when fused.
+    out_single, scaled_single = rmsnorm_tanh_residual(
+        partial.reduce(), gate, residual, weight, 1e-5, scale_weight, scale
+    )
+    assert torch.equal(out_single, ref)
+    assert torch.equal(scaled_single, scaled)
 
 
 def _gate(mode: str, shape, g):
