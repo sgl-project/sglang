@@ -1,6 +1,7 @@
 import functools
 import json
 import logging
+import re
 from typing import Any, List, Optional, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -44,6 +45,8 @@ class MistralDetector(BaseFormatDetector):
         super().__init__()
         # Canonical Mistral prefix for JSON-array tool calls.
         self.bot_token = "[TOOL_CALLS] ["
+        # Match both spaced SentencePiece and unspaced tekken JSON-array prefixes.
+        self._json_array_prefix_re = re.compile(r"\[TOOL_CALLS\] ?\[")
         # Common marker shared by both JSON-array and compact formats.
         self._tool_calls_marker = "[TOOL_CALLS"
         self.eot_token = "]"
@@ -79,8 +82,8 @@ class MistralDetector(BaseFormatDetector):
         normal_text = text[:marker_idx].strip()
         tool_part = text[marker_idx:]
 
-        # Canonical: `[TOOL_CALLS] [{...}, ...]`
-        if self.bot_token in tool_part:
+        # Canonical: `[TOOL_CALLS] [{...}, ...]` or `[TOOL_CALLS][{...}, ...]`
+        if self._json_array_prefix_re.search(tool_part):
             json_array_str = self._extract_json_array(tool_part)
             if not json_array_str:
                 return StreamingParseResult(normal_text=normal_text, calls=[])
@@ -210,9 +213,15 @@ class MistralDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text="", calls=calls)
 
         # Canonical format delegates to the BaseFormatDetector JSON streaming logic.
-        if self.bot_token in current_text:
+        array_match = self._json_array_prefix_re.search(current_text)
+        if array_match is not None:
+            prev_bot_token = self.bot_token
+            self.bot_token = array_match.group(0)
             tool_id_before = self.current_tool_id
-            result = super().parse_streaming_increment(new_text="", tools=tools)
+            try:
+                result = super().parse_streaming_increment(new_text="", tools=tools)
+            finally:
+                self.bot_token = prev_bot_token
             if tool_id_before >= 0 and self.current_tool_id > tool_id_before:
                 self._array_close_pending = True
             return result
@@ -323,14 +332,12 @@ class MistralDetector(BaseFormatDetector):
         :param text: The complete text containing [TOOL_CALLS] [...]
         :return: The JSON array string or None if not found
         """
-        start_idx = text.find(self.bot_token)
-        if start_idx == -1:
+        match = self._json_array_prefix_re.search(text)
+        if match is None:
             return None
 
         # Start from the opening bracket after [TOOL_CALLS]
-        json_start = (
-            start_idx + len(self.bot_token) - 1
-        )  # -1 to include the opening bracket
+        json_start = match.end() - 1
         bracket_count = 0
         in_string = False
         escape_next = False
