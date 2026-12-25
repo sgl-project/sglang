@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.attention_hook import (
     check_fa4_mla_decode_gpus,
     fa4_mla_decode_served,
 )
+from sglang.srt.configs.speculators import required_dspark_aux_hidden_stream
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
@@ -49,6 +50,31 @@ class AttentionBackends(msgspec.Struct, frozen=True, kw_only=True):
     attn_backend: AttentionBackend
     prefill_attention_backend_str: str
     decode_attention_backend_str: str
+
+
+@runtime_checkable
+class _SupportsDSparkAuxStream(Protocol):
+    def set_dspark_aux_hidden_stream(self, draft_hf_config) -> None: ...
+
+
+def configure_dspark_aux_stream(
+    *, model, dflash_use_aux_hidden_state: bool, is_dspark: bool, draft_hf_config
+) -> None:
+    if not (dflash_use_aux_hidden_state and is_dspark) or draft_hf_config is None:
+        return
+    if isinstance(model, _SupportsDSparkAuxStream):
+        model.set_dspark_aux_hidden_stream(draft_hf_config)
+        return
+    # Targets without a setter capture layer outputs, the prefix stream; only another
+    # required stream (an explicit attn_res) goes unserved.
+    stream = required_dspark_aux_hidden_stream(draft_hf_config.to_dict())
+    if stream is not None and stream != "prefix":
+        logger.warning(
+            "Model %s cannot select a DSPARK aux hidden stream; the draft requires "
+            "the %r stream, so its hidden states may not match what it was trained on",
+            model.__class__.__name__,
+            stream,
+        )
 
 
 def configure_aux_hidden_state_capture(
