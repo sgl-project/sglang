@@ -6736,8 +6736,8 @@ class Scheduler(
                             )
                             # The verify's own slots: leaving the isolation
                             # restores the earlier ones on the batch.
-                            batch_result.spec_verify_mamba_track_indices = (
-                                batch.mamba_track_indices
+                            batch_result.spec_verify_track_metadata = (
+                                batch.state_track_metadata
                             )
                         batch_result.can_run_cuda_graph = can_run_cuda_graph
                         # The isolation above restores batch.out_cache_loc, but

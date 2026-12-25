@@ -35,7 +35,10 @@ from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
     _pp_snapshot_forward_batch,
 )
 from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
-from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata  # noqa: E402
+from sglang.srt.mem_cache.kv.track_slots import (  # noqa: E402
+    EMPTY_TRACKING,
+    StateTrackMetadata,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors  # noqa: E402
 from sglang.srt.model_executor.forward_mode import (  # noqa: E402
     CaptureHiddenMode,
@@ -340,12 +343,24 @@ class TestSchedulerBlockRelay(CustomTestCase):
 
         verified = GenerationBatchResult(
             spec_verify_out_cache_loc=torch.arange(8),
-            spec_verify_mamba_track_indices=verify_slots,
+            spec_verify_track_metadata=StateTrackMetadata(indices=verify_slots),
         )
         for committed_lens in ([64, 112], [255, 64]):
             self.assertIs(tracked_slots(verified, committed_lens), verify_slots)
         for committed_lens in ([64, 111], [100, 128]):
             self.assertIsNone(tracked_slots(verified, committed_lens))
+        # A model with nothing to track keeps the shared empty metadata.
+        untracked = GenerationBatchResult(spec_verify_out_cache_loc=torch.arange(8))
+        snapshot = _pp_snapshot_forward_batch(
+            ScheduleBatch(
+                reqs=[],
+                req_pool_indices=torch.tensor([3]),
+                spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                state_track_metadata=StateTrackMetadata(indices=batch_slots),
+            ),
+            untracked,
+        )
+        self.assertIs(snapshot.state_track_metadata, EMPTY_TRACKING)
         # A prefill round leaves the batch's own slots alone.
         self.assertIs(tracked_slots(GenerationBatchResult(), [64, 111]), batch_slots)
 

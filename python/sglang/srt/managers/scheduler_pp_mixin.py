@@ -51,7 +51,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
-from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
+from sglang.srt.mem_cache.kv.track_slots import EMPTY_TRACKING
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -166,10 +166,10 @@ def _pp_snapshot_forward_batch(
         # Forward isolation put back the track slots the batch had before this
         # verify; the relayed commit needs the ones the verify ran with, or none
         # when it has nothing to track.
-        track_indices = result.spec_verify_mamba_track_indices
-        if track_indices is not None and not _pp_verify_may_cross_track(batch):
-            track_indices = None
-        fwd_batch.state_track_metadata = StateTrackMetadata(indices=track_indices)
+        track_metadata = result.spec_verify_track_metadata
+        if track_metadata.indices is not None and not _pp_verify_may_cross_track(batch):
+            track_metadata = EMPTY_TRACKING
+        fwd_batch.state_track_metadata = track_metadata
     return fwd_batch
 
 
