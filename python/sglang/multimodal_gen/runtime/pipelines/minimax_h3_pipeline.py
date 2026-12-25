@@ -20,6 +20,10 @@ from sglang.multimodal_gen.configs.sample.minimax_h3_image import (
     MiniMaxH3ImageSamplingParams,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    has_skipped_dit,
+    is_skipped_component,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -99,7 +103,7 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
         # release adapter; LoRAPipeline applies one adapter to every transformer
         self.dual_variant_lora_adapters: list[tuple[str, str, str]] = []
         super().__init__(*args, **kwargs)
-        if self.dual_variant_lora_adapters:
+        if self.dual_variant_lora_adapters and not has_skipped_dit(self.modules):
             self.convert_to_lora_layers()
             for nickname, target, path in self.dual_variant_lora_adapters:
                 self.set_lora(
@@ -297,6 +301,8 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
     def initialize_pipeline(self, server_args: ServerArgs) -> None:
         self.pdd_heads = self._resolve_pdd_heads()
         transformer = self.get_module("transformer")
+        if is_skipped_component(transformer):
+            return
         release_metadata = getattr(self, "release_metadata", None)
         if (
             release_metadata is not None

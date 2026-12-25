@@ -58,6 +58,7 @@ def _make_pipeline(layer: BaseLayerWithLoRA) -> _TestLoRAPipeline:
         lora_alpha=None,
         lora_merge_mode="dynamic",
         model_path="/model",
+        skip_dit_load=False,
     )
     pipeline.lora_initialized = True
     pipeline.lora_adapters = defaultdict(dict)
@@ -90,6 +91,7 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
     registry = CollectorRegistry()
     worker = GPUWorker.__new__(GPUWorker)
     worker.pipeline = pipeline
+    worker.server_args = pipeline.server_args
     worker.metrics = DiffusionMetrics(role="monolithic", replica="0", registry=registry)
     with patch(_RANK_PATCH, return_value=0):
         worker.set_lora(

@@ -74,6 +74,7 @@ class _FakeServerArgs:
         self.component_quantizations = {}
         self.component_precisions = {}
         self.component_direct_gpu_weight_loading = {}
+        self.vae_load_mode = "full"
 
     def resolve_component_attention_backend(self, _component_name):
         return None, None

@@ -60,6 +60,10 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_outputs,
     warm_image_writer,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
     WarmupMemoryRecord,
     estimate_default_workload_peak_bytes,
@@ -111,6 +115,7 @@ from sglang.multimodal_gen.runtime.realtime.video import (
     build_raw_rgb_frame_batches,
 )
 from sglang.multimodal_gen.runtime.server_args import PortArgs, ServerArgs
+from sglang.multimodal_gen.runtime.server_args.server_args import VAELoadMode
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
@@ -280,6 +285,28 @@ def _skip_decode_error(
     if isinstance(last_stage, PipelineStage) and last_stage.skip_decode_supported:
         return None
     return SKIP_DECODE_UNSUPPORTED_ERROR
+
+
+def _skip_load_or_decode_error(
+    stages: list[PipelineStage], batch: list[Req], server_args: ServerArgs
+) -> str | None:
+    """Reject requests that require skipped DiT/VAE weights or unsupported decode skipping."""
+    if server_args.skip_dit_load:
+        for req in batch:
+            params = req.sampling_params
+            req_lora = params.lora if isinstance(params, SamplingParams) else None
+            if (
+                not req.rollout
+                or req.rollout_stop_step_index != -1
+                or req.rollout_return_generated_output
+                or req_lora is not None
+            ):
+                return SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR
+    if server_args.vae_load_mode != VAELoadMode.FULL.value:
+        for req in batch:
+            if not req.rollout or req.rollout_return_generated_output:
+                return SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR
+    return _skip_decode_error(stages, batch, disagg_mode=server_args.disagg_mode)
 
 
 def _releases_cache_after(output_batch: OutputBatch, req: Req) -> bool:
@@ -644,8 +671,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 retrieve via take_deferred_finalize() and run off the event loop.
         """
         assert self.pipeline is not None
-        skip_decode_error = _skip_decode_error(
-            self.pipeline.stages, batch, disagg_mode=self.server_args.disagg_mode
+        skip_decode_error = _skip_load_or_decode_error(
+            self.pipeline.stages, batch, self.server_args
         )
         if skip_decode_error is not None:
             return OutputBatch(error=skip_decode_error)
@@ -694,8 +721,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def execute_forward_sequentially(self, batch: list[Req]) -> Iterator[OutputBatch]:
         """Yield grouped results after each request finishes its terminal stage."""
         assert self.pipeline is not None
-        skip_decode_error = _skip_decode_error(
-            self.pipeline.stages, batch, disagg_mode=self.server_args.disagg_mode
+        skip_decode_error = _skip_load_or_decode_error(
+            self.pipeline.stages, batch, self.server_args
         )
         if skip_decode_error is not None:
             for _ in batch:
@@ -1827,6 +1854,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             strength: LoRA strength(s) for merge, default 1.0. Can be a float or a list of floats.
             merge_mode: Optional per-request LoRA merge mode.
         """
+        if err := self._skip_dit_load_error("set LoRA adapters"):
+            return OutputBatch(error=err)
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
@@ -1857,6 +1886,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             target: Which transformer(s) to merge.
             strength: LoRA strength for merge, default 1.0.
         """
+        if err := self._skip_dit_load_error("merge LoRA weights"):
+            return OutputBatch(error=err)
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
@@ -1874,6 +1905,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         Args:
             target: Which transformer(s) to unmerge.
         """
+        if err := self._skip_dit_load_error("unmerge LoRA weights"):
+            return OutputBatch(error=err)
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:

@@ -184,6 +184,8 @@ class FakeServerArgs:
         self.disable_autocast = False
         self.revision = None
         self.trust_remote_code = False
+        self.skip_dit_load = False
+        self.vae_load_mode = "full"
 
     def should_start_component_on_cpu(self, component_name):
         return False

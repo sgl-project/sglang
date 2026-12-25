@@ -32,6 +32,10 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     NativeComponentLoaderRequired,
     WeightOverrideComponentLoader,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    SkippedVAEStub,
+    is_skipped_component,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     VAE_COMPONENT_TYPES,
     _list_safetensors_files,
@@ -624,15 +628,69 @@ class VAELoader(WeightOverrideComponentLoader):
     component_names = list(VAE_COMPONENT_TYPES)
     expected_library = "diffusers"
 
+    def _resolve_vae_config_and_dtype(
+        self, server_args: ServerArgs, component_name: str
+    ):
+        component_type = self.structural_component_type(component_name)
+        if component_type in ("vae", "video_vae"):
+            pipeline_vae_config_attr = "vae_config"
+            pipeline_vae_precision = "vae_precision"
+        elif component_type == "audio_vae":
+            pipeline_vae_config_attr = "audio_vae_config"
+            pipeline_vae_precision = "audio_vae_precision"
+        else:
+            raise ValueError(
+                f"Unsupported module name for VAE loader: {component_name}"
+            )
+        vae_config = getattr(server_args.pipeline_config, pipeline_vae_config_attr)
+        vae_precision = getattr(server_args.pipeline_config, pipeline_vae_precision)
+        resolved_vae_dtype = resolve_component_precision(server_args, component_name)
+        vae_dtype = (
+            resolved_vae_dtype
+            if resolved_vae_dtype is not None
+            else PRECISION_TO_TYPE[vae_precision]
+        )
+        return component_type, vae_config, vae_precision, vae_dtype
+
+    def load_skipped_stub(
+        self,
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+    ):
+        config = get_diffusers_component_config(component_path=component_model_path)
+        server_args.model_paths[component_name] = component_model_path
+        config.pop("_class_name", None)
+        config.pop("_diffusers_version", None)
+        _, vae_config, _, vae_dtype = self._resolve_vae_config_and_dtype(
+            server_args, component_name
+        )
+        vae_config.update_model_arch(config)
+        if hasattr(vae_config, "post_init"):
+            vae_config.post_init()
+        logger.info(
+            "Skipping VAE weight loading for %s (--vae-load-mode none); "
+            "initialized arch config from %s",
+            component_name,
+            component_model_path,
+        )
+        return (
+            SkippedVAEStub(
+                component_name=component_name, config=vae_config, dtype=vae_dtype
+            ),
+            0.0,
+        )
+
     def load(self, component_model_path, server_args, component_name, *args, **kwargs):
         result = super().load(
             component_model_path, server_args, component_name, *args, **kwargs
         )
-        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
-            maybe_load_light_decoder,
-        )
+        if not is_skipped_component(result[0]):
+            from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+                maybe_load_light_decoder,
+            )
 
-        maybe_load_light_decoder(server_args, component_name)
+            maybe_load_light_decoder(server_args, component_name)
         return result
 
     def resolve_component_direct_gpu_loading(
@@ -711,24 +769,8 @@ class VAELoader(WeightOverrideComponentLoader):
             "Model config does not contain a _class_name attribute. Only diffusers format is supported."
         )
 
-        component_type = self.structural_component_type(component_name)
-        if component_type in ("vae", "video_vae"):
-            pipeline_vae_config_attr = "vae_config"
-            pipeline_vae_precision = "vae_precision"
-        elif component_type == "audio_vae":
-            pipeline_vae_config_attr = "audio_vae_config"
-            pipeline_vae_precision = "audio_vae_precision"
-        else:
-            raise ValueError(
-                f"Unsupported module name for VAE loader: {component_name}"
-            )
-        vae_config = getattr(server_args.pipeline_config, pipeline_vae_config_attr)
-        vae_precision = getattr(server_args.pipeline_config, pipeline_vae_precision)
-        resolved_vae_dtype = resolve_component_precision(server_args, component_name)
-        vae_dtype = (
-            resolved_vae_dtype
-            if resolved_vae_dtype is not None
-            else PRECISION_TO_TYPE[vae_precision]
+        component_type, vae_config, vae_precision, vae_dtype = (
+            self._resolve_vae_config_and_dtype(server_args, component_name)
         )
         vae_config.update_model_arch(config)
         if hasattr(vae_config, "post_init"):

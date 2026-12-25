@@ -24,15 +24,18 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import (
 from sglang.multimodal_gen.runtime.disaggregation.roles import (
     RoleType,
     filter_modules_for_role,
+    get_module_role,
 )
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (
     is_comfyui_single_file,
     load_comfyui_transformer,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    ComponentCheckpointUnsupportedError,
     ComponentLoader,
     PipelineComponentLoader,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import is_skipped_component
 from sglang.multimodal_gen.runtime.loader.utils import _normalize_component_type
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_loading_order import (
     ComponentLoadSpec,
@@ -75,6 +78,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args.server_args import VAELoadMode
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     external_component_path,
     maybe_download_model,
@@ -202,6 +206,7 @@ class ComposedPipelineBase(ABC):
         # Load modules directly in initialization
         logger.info("Loading pipeline modules...")
         self.modules = self.load_modules(server_args, loaded_modules)
+        self._validate_skip_load_modules()
 
         self.__post_init__()
 
@@ -238,6 +243,29 @@ class ComposedPipelineBase(ABC):
                 raise ValueError(
                     f"Instantiated stages {tuple(self._stage_name_mapping)} do not match placement {expected}"
                 )
+
+    def _validate_skip_load_modules(self) -> None:
+        """Fail closed if a pipeline with a custom ``load_modules`` bypassed
+        ``ComponentLoader`` and loaded real weights for a skipped component."""
+        skip_dit = self.server_args.skip_dit_load
+        vae_mode = self.server_args.vae_load_mode
+        if not skip_dit and vae_mode == VAELoadMode.FULL.value:
+            return
+        for name, module in self.modules.items():
+            if module is None or is_skipped_component(module):
+                continue
+            role = get_module_role(self._extra_config_module_map.get(name, name))
+            if skip_dit and role == RoleType.DENOISER:
+                flag = "--skip-dit-load"
+            elif vae_mode == VAELoadMode.NONE.value and role == RoleType.DECODER:
+                flag = "--vae-load-mode none"
+            else:
+                continue
+            raise ComponentCheckpointUnsupportedError(
+                f"{flag} is not supported by {type(self).__name__}: "
+                f"component {name!r} loaded {type(module).__name__} instead of "
+                "a skipped stub"
+            )
 
     def _check_light_decoder_support(self) -> None:
         """Refuse a light decoder at startup rather than ignore it per request."""
