@@ -90,17 +90,18 @@ callers import the `ops.<group>` facade.
 
 SGLang owns sharding, process groups and tensor layouts. The
 [model adapter](amd/minimax_m31.py) checks gfx950 and operator API 2.
-Each family loads independently. Whole-layer plugins keep their own API.
+Each family loads independently from a flat module under
+`sgl_amd_mono/minimax_m31/ops/`. Whole-layer plugins keep their own API.
 
 | Call | What mono needs |
 | --- | --- |
 | `gemm().linear` | Local M, N, K, dtype and weight layout |
 | `attention().SparseDecodePlan(rows)` | Local query geometry, page layout and batch size |
 | `comm(group.world_size)` | A supported peer count. The caller supplies rank and group at setup. |
-| `draft_prefix()` | Compatible FP8 pages. A missing reader or a decline before writing uses ordinary verification. |
+| `draft_prefix()` | Bind `attention().try_verify` once for compatible FP8 pages. A missing reader or a decline before writing uses ordinary verification. |
 
 For example, an improved 32-row sparse decode belongs in the MiniMax attention
-package. With unchanged inputs, outputs and workspace ownership, only mono's
+module. With unchanged inputs, outputs and workspace ownership, only mono's
 implementation, selection rule and tests change. The same local operation
 can run wherever those tensors occur. Current IPC kernels require four peers.
 

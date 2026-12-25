@@ -208,6 +208,16 @@ class TestMiniMaxOperators(CustomTestCase):
             device.hip = None
             self.assertIsNone(minimax_m31.draft_prefix())
 
+    def test_optional_reader_is_resolved_on_attention(self):
+        reader = object()
+        family = SimpleNamespace()
+        with patch.object(minimax_m31, "attention", return_value=family):
+            self.assertIsNone(minimax_m31.draft_prefix())
+            family.try_verify = reader
+            self.assertIs(minimax_m31.draft_prefix(), reader)
+        with patch.object(minimax_m31, "attention", side_effect=OSError):
+            self.assertIsNone(minimax_m31.draft_prefix())
+
     def test_incompatible_package_keeps_the_original_layout(self):
         package = "sgl_amd_mono.minimax_m31.ops"
         device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))

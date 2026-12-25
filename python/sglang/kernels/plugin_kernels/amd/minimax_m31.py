@@ -69,8 +69,6 @@ def comm(world_size: int):
 def draft_prefix():
     """The ordinary FP8 verify path can consume the same prefix without mono."""
     try:
-        _check_device()
-        from sgl_amd_mono.minimax_m31.ops.draft_prefix import try_verify
+        return getattr(attention(), "try_verify", None)
     except (ImportError, OSError):
         return None
-    return try_verify
