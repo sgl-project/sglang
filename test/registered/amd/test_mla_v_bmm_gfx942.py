@@ -1,10 +1,15 @@
 import os
+import types
 import unittest
 from unittest import mock
 
 import torch
 
 from sglang.kernels.ops.gemm import mla_v_bmm_gfx942 as V
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
+from sglang.srt.models.deepseek_common.attention_forward_methods import (
+    forward_mla_rocm,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -71,6 +76,36 @@ class TestMlaVBmmGfx942(CustomTestCase):
             graph.replay()
             torch.cuda.synchronize()
             self.assertTrue(torch.equal(out, _ref(x, w, s)), m)
+
+    def test_batch_invariant_mode(self):
+        w, s = _w(0)
+        x = _x(65, "randn", 0)
+        attn = types.SimpleNamespace(
+            w_vc=w,
+            w_kc=w,
+            w_scale=s,
+            num_local_heads=16,
+            o_proj=torch.nn.Linear(1, 1, dtype=torch.bfloat16),
+        )
+        exec_config = types.SimpleNamespace(
+            kernel=types.SimpleNamespace(enable_amd_monokernel=False)
+        )
+        with (
+            mock.patch.object(forward_mla_rocm, "get_exec", return_value=exec_config),
+            mock.patch.object(forward_mla_rocm, "_use_aiter", True),
+            mock.patch.object(V, "try_mla_v_bmm", wraps=V.try_mla_v_bmm) as hook,
+        ):
+            with set_batch_invariant_mode(True):
+                full = _ref(x, w, s).flatten(1, 2)
+                for m in MS:
+                    out = torch.empty(m, 16, 128, dtype=torch.bfloat16, device="cuda")
+                    self.assertFalse(V.try_mla_v_bmm(x[:m], w, s, out), m)
+                    got = forward_mla_rocm.rocm_absorb_v_bmm(attn, x[:m])
+                    self.assertTrue(torch.equal(got, full[:m]), m)
+            hook.reset_mock()
+            got = forward_mla_rocm.rocm_absorb_v_bmm(attn, x[:4])
+            hook.assert_called_once()
+            self.assertTrue(torch.equal(got, _ref(x[:4], w, s).flatten(1, 2)))
 
     def test_fallback(self):
         w, s = _w(0)

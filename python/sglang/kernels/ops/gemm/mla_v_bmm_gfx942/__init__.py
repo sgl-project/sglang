@@ -8,6 +8,7 @@ import os
 import torch
 
 from sglang.kernels.jit.utils.hipcc import HipKernel, check_hip, hip_lib
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 
 _CO = os.path.join(os.path.dirname(__file__), "mla_v_bmm_gfx942.co")
@@ -56,6 +57,7 @@ def try_mla_v_bmm(x, w, w_scale, out):
     if not (
         1 <= M <= 64
         and envs.SGLANG_ROCM_MLA_V_BMM_GFX942.get()
+        and not is_batch_invariant_mode_enabled()
         and x.is_cuda
         and w.device == x.device
         and out.device == x.device
