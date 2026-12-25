@@ -15,6 +15,8 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=39, stage="base-b", runner_config="4-gpu-b200")
+# TestQuackSwigluSm90: the SM90 path (no decode dual GEMM).
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-large")
 
 _HIDDEN_SIZE = 2048
 _INTERMEDIATE_SIZE = 2048
