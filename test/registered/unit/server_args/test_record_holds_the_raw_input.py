@@ -17,6 +17,9 @@ import unittest
 import msgspec
 import msgspec.structs
 
+from sglang.srt.arg_groups.lora_hook import check_lora_server_args
+from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.lora.lora_registry import LoRARegistry
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -134,6 +137,19 @@ class TestRecordHoldsTheRawInput(CustomTestCase):
                 f"the snapshot of {field} is not what the caller passed, so "
                 "every comparison against it is vacuous",
             )
+
+    def test_disabled_lora_paths_are_ignored_without_mutating_the_record(self):
+        paths = ["adapter=/tmp/does-not-need-to-exist"]
+        server_args = ServerArgs(
+            model_path="dummy", enable_lora=False, lora_paths=paths
+        )
+        check_lora_server_args(server_args)
+
+        # The tokenizer manager initializes a registry from the effective paths.
+        effective_paths = resolution_result(server_args, "lora_paths")
+        LoRARegistry(effective_paths)
+        self.assertFalse(effective_paths)
+        self.assertIs(server_args.lora_paths, paths)
 
     def test_an_operator_supplied_mutable_is_not_edited_in_place(self):
         supplied = {
