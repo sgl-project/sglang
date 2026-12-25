@@ -89,6 +89,9 @@ _H26_ABSORB_STREAM = os.environ.get("SGLANG_OPT_H26_ABSORB_STREAM", "0").strip()
     "0",
 )
 _H26_STREAMS = None
+_H26_PRELAUNCH = os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0").strip() not in ("", "0") and os.environ.get(
+    "SGLANG_OPT_H26_DSA_SCHED", "0"
+).strip() not in ("", "0")
 
 
 def _h26_streams():
@@ -517,6 +520,22 @@ class DeepseekMLAForwardMixin:
         k_pe = None
         q_nope_out_alt = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
+        h26_pre_idx = None
+        if (
+            _H26_PRELAUNCH
+            and self.use_dsa
+            and self.q_lora_rank is not None
+            and get_is_capture_mode()
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            )
+            and self.should_run_indexer(prev_topk_indices)
+            and hasattr(self.indexer, "h26_prelaunch")
+        ):
+            # SGLANG_OPT_H26_PRELAUNCH: x-only indexer ops forked from the layer input, before fused_a
+            h26_pre_idx = self.indexer
+            h26_pre_idx.h26_prelaunch(hidden_states)
         if self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
@@ -594,6 +613,8 @@ class DeepseekMLAForwardMixin:
                     topk_indices = maybe_capture_indexer_topk(
                         self.layer_id, prev_topk_indices
                     )
+                if h26_pre_idx is not None:
+                    h26_pre_idx.h26_join()
                 if h26:
                     # Captured after the indexer, as below, but on two fresh streams forked from the
                     # norms: the q chain does not wait for the indexer's alt-stream k-pool write, and the
@@ -769,6 +790,8 @@ class DeepseekMLAForwardMixin:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
                         )
+                    if h26_pre_idx is not None:
+                        h26_pre_idx.h26_join()
         else:
             if q_replicate_active:
                 q = self.q_b_proj_replicated_forward(hidden_states)

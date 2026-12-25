@@ -90,6 +90,9 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
 #   - the paged-MQA / top-k metadata (pooled page table, DeepGEMM schedule) is built on the head-gate
 #     stream, off the q chain (draft extend builds it per call).
 _H26_DSA_SCHED = os.environ.get("SGLANG_OPT_H26_DSA_SCHED", "0").strip() not in ("", "0")
+# SGLANG_OPT_H26_PRELAUNCH=1|2 (with DSA_SCHED): the x-only indexer ops are forked from the layer input,
+# before fused_a, instead of after the q/kv norms: 1 = head gate + compress gate, 2 = also wk -> k_norm.
+_H26_PRELAUNCH = int(os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0") or 0) if _H26_DSA_SCHED else 0
 # SGLANG_OPT_H26_KPOOL_PAR=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
 
 
@@ -225,9 +228,13 @@ class IndexerKPool(MultiPlatformOp):
             self.compress_gate_stream = torch.cuda.Stream()
         self.h26_side_stream = None
         self.h26_meta_stream = None
+        self.h26_k_stream = None
+        self._h26_pre = None
         if is_cuda() and self.alt_stream is not None and _H26_DSA_SCHED:
             self.h26_side_stream = torch.cuda.Stream()
             self.h26_meta_stream = torch.cuda.Stream()
+            if _H26_PRELAUNCH >= 2:
+                self.h26_k_stream = torch.cuda.Stream()
 
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
@@ -1886,6 +1893,44 @@ class IndexerKPool(MultiPlatformOp):
             return None
         return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
 
+    def h26_prelaunch(self, x: torch.Tensor) -> None:
+        """SGLANG_OPT_H26_PRELAUNCH: fork the x-only indexer ops from the layer input (before fused_a).
+        Consumed by _forward_cuda_target_verify_h26; h26_join() joins them if another path ran."""
+        if not _H26_PRELAUNCH or self.h26_side_stream is None or self.compress_gate_stream is None:
+            return
+        if x.dim() != 2 or x.shape[0] > _indexer_head_gate.MAX_M:
+            return
+        cur = torch.cuda.current_stream()
+        side, gate = self.h26_side_stream, self.compress_gate_stream
+        side.wait_stream(cur)
+        gate.wait_stream(cur)
+        pre = {}
+        with torch.cuda.stream(side):
+            pre["head_weights"] = self._project_and_scale_head_gates(x)
+            ev = torch.cuda.Event()
+            ev.record(side)
+            pre["ev_hg"] = ev
+        with torch.cuda.stream(gate):
+            pre["gate_score"] = F.linear(x, self.index_kpool_compress_gate)
+        if self.h26_k_stream is not None:
+            ks = self.h26_k_stream
+            ks.wait_stream(cur)
+            with torch.cuda.stream(ks):
+                key, _ = self.wk(x)
+                pre["key"] = self.k_norm(key)
+        pre["x"] = x
+        self._h26_pre = pre
+
+    def h26_join(self) -> None:
+        if self._h26_pre is None:
+            return
+        cur = torch.cuda.current_stream()
+        cur.wait_stream(self.h26_side_stream)
+        cur.wait_stream(self.compress_gate_stream)
+        if self.h26_k_stream is not None:
+            cur.wait_stream(self.h26_k_stream)
+        self._h26_pre = None
+
     def _forward_cuda_target_verify_h26(
         self,
         x: torch.Tensor,
@@ -1913,9 +1958,23 @@ class IndexerKPool(MultiPlatformOp):
         cur = torch.cuda.current_stream()
         side, gate, alt = self.h26_side_stream, self.compress_gate_stream, self.alt_stream
         meta_s = self.h26_meta_stream
-        side.wait_stream(cur)
-        gate.wait_stream(cur)
-        alt.wait_stream(cur)
+        pre_x = self._h26_pre
+        self._h26_pre = None
+        if pre_x is not None and pre_x["x"] is not x:
+            # not the tensor the prelaunch used: join it and run the normal schedule
+            cur.wait_stream(side)
+            cur.wait_stream(gate)
+            if self.h26_k_stream is not None:
+                cur.wait_stream(self.h26_k_stream)
+            pre_x = None
+        if pre_x is None:
+            side.wait_stream(cur)
+            gate.wait_stream(cur)
+        kstream = alt
+        if pre_x is not None and "key" in pre_x:
+            kstream = self.h26_k_stream
+        else:
+            alt.wait_stream(cur)
         meta_s.wait_stream(cur)
 
         # wq_b heads the critical q chain: captured first, it keeps the main lane in the graph
@@ -1923,21 +1982,27 @@ class IndexerKPool(MultiPlatformOp):
             query, _ = self.wq_b(q_lora)
             query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
 
-        with torch.cuda.stream(side):
-            head_weights = self._project_and_scale_head_gates(x)
-            ev_hg = torch.cuda.Event()
-            ev_hg.record(side)
+        if pre_x is not None:
+            head_weights, ev_hg, gate_score = pre_x["head_weights"], pre_x["ev_hg"], pre_x["gate_score"]
+        else:
+            with torch.cuda.stream(side):
+                head_weights = self._project_and_scale_head_gates(x)
+                ev_hg = torch.cuda.Event()
+                ev_hg.record(side)
 
-        with torch.cuda.stream(gate):
-            gate_score = F.linear(x, self.index_kpool_compress_gate)
+            with torch.cuda.stream(gate):
+                gate_score = F.linear(x, self.index_kpool_compress_gate)
 
         pool = get_token_to_kv_pool()
         tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
         buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
-        with torch.cuda.stream(alt):
-            key, _ = self.wk(x)
-            key = self.k_norm(key)
-            alt.wait_stream(gate)
+        with torch.cuda.stream(kstream):
+            if kstream is alt:
+                key, _ = self.wk(x)
+                key = self.k_norm(key)
+            else:
+                key = pre_x["key"]
+            kstream.wait_stream(gate)
             num_write_tokens = plan.req.shape[0] * num_draft_tokens
             kpool_write_tail_and_maybe_compress(
                 pool=pool,
@@ -1967,8 +2032,9 @@ class IndexerKPool(MultiPlatformOp):
             self.softmax_scale,
             self.scale_fmt is not None,
         )
-        cur.wait_stream(alt)
+        cur.wait_stream(kstream)
         cur.wait_stream(side)
+        cur.wait_stream(gate)
         cur.wait_stream(meta_s)
         return self._get_topk_paged(
             forward_batch, layer_id, q_fp8, weights, metadata, pre=pre
