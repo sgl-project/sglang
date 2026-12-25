@@ -1133,8 +1133,14 @@ class UnifiedRadixCache(BasePrefixCache):
         if windows_first:
             # FULL prefixes go last, even for a token demand short now.
             spent_first, kept = kept, spent_first
-            short -= kept
-        order = [short, spent_first, set() if state is None else {state}, kept]
+        # Otherwise token leaves go first, even for a window demand short now;
+        # a token leaf's cascade frees its window entries too.
+        windows_short = bool(short & kept) and not windows_first
+        short -= kept
+        state_walk = set() if state is None else {state}
+        # A state walk frees no window page: a short window walks before it.
+        last = [kept, state_walk] if windows_short else [state_walk, kept]
+        order = [short, spent_first, *last]
         for names in order:
             if allocator.fits_after_frees(demands):
                 break
