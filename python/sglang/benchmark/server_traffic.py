@@ -733,6 +733,14 @@ def run_benchmark(
         )
         args = TrafficArgs.from_namespace(args_)
 
+    if args.backend in EMBEDDING_BACKENDS:
+        goodput = dict(args.goodput or ())
+        if "ttft" in goodput or "tpot" in goodput:
+            raise ValueError(
+                "For embedding backends, --goodput only supports e2el "
+                "(end-to-end latency)."
+            )
+
     # The Rust client runs the whole job from the caller's own object, which
     # may carry Rust-only options such as `protocol`.
     if args.rust_client:
