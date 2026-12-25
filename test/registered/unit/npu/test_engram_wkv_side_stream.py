@@ -1,4 +1,4 @@
-"""CPU tests for Engram stream dependencies with the real prefetch/forward path."""
+"""NPU unit tests for Engram stream dependencies with the real prefetch/forward path."""
 
 import contextlib
 import unittest
@@ -11,14 +11,37 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.modules import engram_offload
 from sglang.srt.layers import engram as engram_mod
-from sglang.srt.layers.engram import Engram, EngramEmbedding
+from sglang.srt.layers.engram import Engram
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.deepseek_v4 import DeepseekV4Model
+from sglang.srt.models.deepseek_v4 import _DeepseekV4EngramPrefetchMixin
 from sglang.srt.speculative.dspark_components import dspark_verify
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
+
+
+class _StubWkv(torch.nn.Module):
+    def __init__(self, project):
+        super().__init__()
+        self._project = project
+
+    def forward(self, rows):
+        return self._project(rows), None
+
+
+class _EngramPrefetchHost(_DeepseekV4EngramPrefetchMixin):
+    def __init__(
+        self,
+        engram_layout,
+        layers,
+        engram_hasher,
+        late_layer_start=None,
+    ):
+        self.engram_layout = engram_layout
+        self.layers = layers
+        self.engram_hasher = engram_hasher
+        self.late_layer_start = late_layer_start
 
 
 class _Stream:
@@ -84,8 +107,26 @@ class TestEngramWkvSideStream(CustomTestCase):
         enter(envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.override(True))
         enter(envs.SGLANG_NPU_ENGRAM_WKV_SIDE_STREAM.override(True))
         enter(envs.SGLANG_NPU_ENGRAM_WKV_SHARE_GATHER_STREAM.override(False))
+        tables = [
+            engram_offload.EngramOffloadTable(
+                16, torch.empty(0, dtype=torch.uint8), 16, 0, 128
+            )
+            for _ in range(3)
+        ]
+        self.layout = engram_mod.EngramLayout(
+            max_ngram_size=3,
+            layer_ids=(0, 1, 14),
+            num_embeddings=(16, 16, 16),
+            primes=(
+                ((7, 11), (13, 17)),
+                ((7, 11), (13, 17)),
+                ((7, 11), (13, 17)),
+            ),
+            n_heads=2,
+            head_dim=128,
+        )
         self.manager = engram_offload.EngramOffloadManager(
-            None, 1, 0, 128, [], [0], aicpu=False
+            None, 1, 0, 128, tables, [0], aicpu=False
         )
         self.ids = torch.arange(8).view(2, 4)
         self.batch = SimpleNamespace(
@@ -99,14 +140,6 @@ class TestEngramWkvSideStream(CustomTestCase):
         enter(patch.object(engram_mod, "engram_gate", gate))
 
     def layer(self, index=0):
-        backend = engram_offload.NpuEngramOffloadBackend.__new__(
-            engram_offload.NpuEngramOffloadBackend
-        )
-        backend._manager = self.manager
-        backend._finalized = True
-        backend._mapped_bases = backend._pending = None
-        backend._buffers = SimpleNamespace(capacity=16)
-
         def gather(ids):
             self.npu.current.submit(f"gather{index}")
             return ids.unsqueeze(-1).float()
@@ -115,21 +148,44 @@ class TestEngramWkvSideStream(CustomTestCase):
             self.npu.current.submit(f"wkv{index}")
             return rows * 2
 
+        with (
+            patch.object(
+                engram_offload, "get_engram_offload_manager", return_value=self.manager
+            ),
+            patch.object(engram_offload, "is_npu_arch22", return_value=False),
+        ):
+            backend = engram_offload.NpuEngramOffloadBackend(
+                self.layout, dim=128, layer_id=index
+            )
+        backend._finalized = True
+        backend._buffers = SimpleNamespace(capacity=16)
         backend._gather_now = gather
-        embed = EngramEmbedding.__new__(EngramEmbedding)
-        torch.nn.Module.__init__(embed)
-        embed._offload_backend = backend
-        embed.staged_by_scheduler = False
-        layer = Engram.__new__(Engram)
-        torch.nn.Module.__init__(layer)
-        layer.embed = embed
-        layer._kv_pending = None
-        layer.layer_hash_index = index
-        layer.project_wkv = project
-        layer.image_token_id = layer.q_weight = layer.k_weight = None
-        layer.eps = layer.clamp_value = None
-        layer.fused_gate_weight = lambda: None
-        return layer
+        backend.install_params = lambda _embed: None
+        config = SimpleNamespace(rms_norm_eps=1e-6, hidden_size=4, hc_mult=1)
+        engram_cfg = SimpleNamespace(
+            placement=engram_mod.EngramPlacement.CPU,
+            host_uva=False,
+            lookup=engram_mod.EngramLookup.ALL_REDUCE,
+        )
+        with (
+            patch.object(
+                engram_mod,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_size=1, tp_rank=0),
+            ),
+            patch.object(engram_mod, "resolve_engram_config", return_value=engram_cfg),
+            patch.object(
+                engram_mod,
+                "_get_model_ops",
+                return_value=SimpleNamespace(
+                    make_engram_offload_backend=lambda *a: backend
+                ),
+            ),
+            patch.object(
+                engram_mod, "ReplicatedLinear", lambda *a, **kw: _StubWkv(project)
+            ),
+        ):
+            return Engram(config, index, self.layout)
 
     def forward_layer(self, layer, ids):
         result = layer(
@@ -288,10 +344,21 @@ class TestEngramWkvSideStream(CustomTestCase):
         )
 
     def test_eager_verify_commits_only_accepted_tokens(self):
-        hasher = engram_mod.EngramHasher.__new__(engram_mod.EngramHasher)
-        torch.nn.Module.__init__(hasher)
+        hasher_layout = engram_mod.EngramLayout(
+            max_ngram_size=4,
+            layer_ids=(0,),
+            num_embeddings=(16,),
+            primes=(((7,), (11,), (13,)),),
+            n_heads=1,
+            head_dim=128,
+        )
+        with patch.object(
+            engram_mod, "build_compressed_token_map", return_value=([0, 1, 2, 3], 4)
+        ):
+            hasher = engram_mod.EngramHasher(
+                hasher_layout, tokenizer=None, pad_id=0, compressed_vocab_size=4
+            )
         hasher.history = torch.tensor([[10, 11, 12], [13, 14, 15]])
-        hasher.max_ngram_size = 4
         hasher.offload_stream = self.manager.prefetch_stream()
         self.npu.main.submit("accept")
         done = dspark_verify.launch_engram_commit(
@@ -305,16 +372,6 @@ class TestEngramWkvSideStream(CustomTestCase):
         self.assertEqual(hasher.history.tolist(), [[11, 12, 4], [15, 0, 1]])
 
     def test_static_verify_waits_for_accept_and_joins_after_kv(self):
-        epi = dspark_verify.DsparkVerifyEpilogue.__new__(
-            dspark_verify.DsparkVerifyEpilogue
-        )
-        epi._folds_static_commit_cache = True
-        epi._draft_folds_static_commit_cache = False
-        epi._post_fold = False
-        epi.stride = 4
-        epi.verify_lens_buf = torch.tensor([4, 0])
-        epi.inject_gate_buf = torch.tensor([1])
-        epi.folds_engram_commit = False
         hasher = SimpleNamespace(
             history=torch.zeros(2, 3), offload_stream=self.manager.prefetch_stream()
         )
@@ -327,8 +384,7 @@ class TestEngramWkvSideStream(CustomTestCase):
             self.npu.current.submit("kv")
             self.assertEqual(kwargs["commit_lens"].tolist(), [2, 0])
 
-        epi._accept = accept
-        epi.commit_ctx = SimpleNamespace(
+        commit_ctx = SimpleNamespace(
             resolve_engram_hasher=lambda: hasher,
             kv_injector=SimpleNamespace(
                 draft_kv_ring=None,
@@ -336,6 +392,19 @@ class TestEngramWkvSideStream(CustomTestCase):
                 inject_target_hidden=inject,
             ),
         )
+        epi = dspark_verify.DsparkVerifyEpilogue(
+            max_bs=2,
+            verify_num_draft_tokens=4,
+            device="cpu",
+            tp_sync=None,
+            commit_ctx=commit_ctx,
+            post_fold=False,
+        )
+        epi._folds_static_commit_cache = True
+        epi._draft_folds_static_commit_cache = False
+        epi.verify_lens_buf = torch.tensor([4, 0])
+        epi.inject_gate_buf = torch.tensor([1])
+        epi._accept = accept
         fb = SimpleNamespace(
             batch_size=2,
             input_ids=self.ids.reshape(-1),
@@ -370,19 +439,17 @@ class TestEngramWkvSideStream(CustomTestCase):
         self.assertFalse(epi.folds_engram_commit)
 
     def model(self):
-        model = DeepseekV4Model.__new__(DeepseekV4Model)
-        torch.nn.Module.__init__(model)
-        model.engram_layout = SimpleNamespace(layer_ids=[0])
-        model.layers = [SimpleNamespace(engram=self.layer())]
-        model.late_layer_start = None
-
         def hash_ids(ids, batch):
             self.npu.current.submit("hash")
             return ids[:, None, None].expand(-1, 1, 4).clone()
 
-        model.engram_hasher = Mock(side_effect=hash_ids)
-        model.engram_hasher.offload_stream = self.manager.prefetch_stream()
-        return model
+        engram_hasher = Mock(side_effect=hash_ids)
+        engram_hasher.offload_stream = self.manager.prefetch_stream()
+        return _EngramPrefetchHost(
+            SimpleNamespace(layer_ids=[0]),
+            [SimpleNamespace(engram=self.layer())],
+            engram_hasher,
+        )
 
     def test_decode_verify_and_extend_fork_once(self):
         model = self.model()
@@ -423,9 +490,11 @@ class TestEngramWkvSideStream(CustomTestCase):
         first = model.layers[0].engram
         late = self.layer(14)
         model.engram_layout = SimpleNamespace(layer_ids=[0, 14])
-        model.layers = [SimpleNamespace(engram=first)] + [
-            SimpleNamespace(engram=None) for _ in range(13)
-        ] + [SimpleNamespace(engram=late)]
+        model.layers = (
+            [SimpleNamespace(engram=first)]
+            + [SimpleNamespace(engram=None) for _ in range(13)]
+            + [SimpleNamespace(engram=late)]
+        )
         model.engram_hasher = Mock(
             side_effect=lambda ids, batch: (
                 self.npu.current.submit("hash"),

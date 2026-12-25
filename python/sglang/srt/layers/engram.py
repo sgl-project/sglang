@@ -1920,7 +1920,7 @@ class EngramEmbedding(nn.Module):
             return False
         return self._offload_backend.prefetch(indices)
 
-    def prefetch_stream(self) -> Optional["torch.npu.Stream"]:
+    def prefetch_stream(self) -> Optional[torch.npu.Stream]:
         """The stream the offload lookups prefetch on, when they do.
 
         The model hashes the n-grams on the returned stream ahead of the
@@ -2288,7 +2288,7 @@ class Engram(nn.Module):
             self._kv_pending = self.embed.project_prefetched(self.project_wkv)
         return True
 
-    def prefetch_stream(self) -> Optional["torch.npu.Stream"]:
+    def prefetch_stream(self) -> Optional[torch.npu.Stream]:
         """The offload side stream (see EngramEmbedding.prefetch_stream)."""
         return self.embed.prefetch_stream()
 

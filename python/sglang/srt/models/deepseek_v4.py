@@ -4091,7 +4091,116 @@ DeepseekV4DecoderLayer = (
 )
 
 
-class DeepseekV4Model(nn.Module):
+class _DeepseekV4EngramPrefetchMixin:
+    def _engram_hash_stream(self, forward_batch: ForwardBatch):
+        mode = forward_batch.forward_mode
+        if mode.is_decode() or mode.is_target_verify():
+            # Preserve the original gather-only optimization.
+            for i in self.engram_layout.layer_ids:
+                engram = getattr(self.layers[i], "engram", None)
+                if engram is not None:
+                    return engram.prefetch_stream()
+        if mode.is_extend_without_speculative() and self.late_layer_start is None:
+            return self.engram_hasher.offload_stream
+        return None
+
+    def _engram_hash_ids(self, input_ids, forward_batch, cp_extend, local_rows):
+        if cp_extend:
+            # Hash the whole prompt before selecting this CP rank's rows.
+            total = int(forward_batch.attn_cp_metadata.total_seq_lens)
+            input_ids = forward_batch.input_ids[:total]
+        if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            ids = self.engram_hasher.new_hash_ids(input_ids)
+            bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, ids)
+        else:
+            ids = self.engram_hasher(input_ids, forward_batch)
+        if cp_extend:
+            parallel = get_parallel()
+            ids = ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
+            pad = local_rows - ids.shape[0]
+            if pad > 0:
+                ids = torch.cat([ids, ids.new_zeros(pad, *ids.shape[1:])])
+        return ids
+
+    def _prepare_engram(
+        self,
+        input_ids,
+        forward_batch,
+        cp_extend,
+        local_rows,
+        *,
+        preforked=False,
+        defer_late_layers=False,
+    ):
+        if self.engram_hasher is None:
+            return None
+        if (
+            not envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
+            or is_in_breakable_cuda_graph()
+        ):
+            return self._engram_hash_ids(
+                input_ids, forward_batch, cp_extend, local_rows
+            )
+
+        stream = self._engram_hash_stream(forward_batch)
+        if stream is not None:
+            main = torch.npu.current_stream()
+            if not preforked:
+                stream.wait_stream(main)
+        with torch.npu.stream(stream) if stream is not None else nullcontext():
+            ids = self._engram_hash_ids(input_ids, forward_batch, cp_extend, local_rows)
+            ready = stream.record_event() if stream is not None else None
+            inline = False
+            for i in self.engram_layout.layer_ids:
+                engram = getattr(self.layers[i], "engram", None)
+                if engram is None:
+                    continue
+                if (
+                    self.late_layer_start is not None
+                    and i >= self.late_layer_start
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                ):
+                    # A bounded replay tail may shrink or skip these layers.
+                    continue
+                if defer_late_layers and i != min(self.engram_layout.layer_ids):
+                    # Start the first eager layer after the first mHC; submit
+                    # later layers closer to their consumer so they do not
+                    # compete with the dense front layers.
+                    continue
+                if not engram.prefetch(ids[:, engram.layer_hash_index], forward_batch):
+                    inline = True
+        if stream is not None and inline:
+            # Only fallback lookups read the side-allocated ids on main.
+            main.wait_event(ready)
+            if not is_device_stream_capturing(ids.device):
+                ids.record_stream(main)
+        return ids
+
+    def _launch_deferred_engram_prefetch(self, hash_ids, forward_batch, stream):
+        """Submit eager lookups for later Engram layers near their consumer."""
+        first_layer = min(self.engram_layout.layer_ids)
+        main = torch.npu.current_stream()
+        stream.wait_stream(main)
+        with torch.npu.stream(stream):
+            for layer_id in self.engram_layout.layer_ids:
+                if layer_id == first_layer:
+                    continue
+                if (
+                    self.late_layer_start is not None
+                    and layer_id >= self.late_layer_start
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                ):
+                    continue
+                engram = getattr(self.layers[layer_id], "engram", None)
+                if engram is None:
+                    continue
+                if not engram.prefetch(
+                    hash_ids[:, engram.layer_hash_index], forward_batch
+                ):
+                    main.wait_stream(stream)
+
+
+class DeepseekV4Model(_DeepseekV4EngramPrefetchMixin, nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
@@ -4387,115 +4496,6 @@ class DeepseekV4Model(nn.Module):
                 hoisted[i] = (emb, kv, side_stream.record_event())
         return hoisted
 
-    def _engram_hash_stream(self, forward_batch: ForwardBatch):
-        mode = forward_batch.forward_mode
-        if mode.is_decode() or mode.is_target_verify():
-            # Preserve the original gather-only optimization.
-            for i in self.engram_layout.layer_ids:
-                engram = getattr(self.layers[i], "engram", None)
-                if engram is not None:
-                    return engram.prefetch_stream()
-        if mode.is_extend_without_speculative() and self.late_layer_start is None:
-            return self.engram_hasher.offload_stream
-        return None
-
-    def _engram_hash_ids(self, input_ids, forward_batch, cp_extend, local_rows):
-        if cp_extend:
-            # Hash the whole prompt before selecting this CP rank's rows.
-            total = int(forward_batch.attn_cp_metadata.total_seq_lens)
-            input_ids = forward_batch.input_ids[:total]
-        if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
-            ids = self.engram_hasher.new_hash_ids(input_ids)
-            bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, ids)
-        else:
-            ids = self.engram_hasher(input_ids, forward_batch)
-        if cp_extend:
-            parallel = get_parallel()
-            ids = ids[parallel.attn_cp_rank :: parallel.attn_cp_size]
-            pad = local_rows - ids.shape[0]
-            if pad > 0:
-                ids = torch.cat([ids, ids.new_zeros(pad, *ids.shape[1:])])
-        return ids
-
-    def _prepare_engram(
-        self,
-        input_ids,
-        forward_batch,
-        cp_extend,
-        local_rows,
-        *,
-        preforked=False,
-        defer_late_layers=False,
-    ):
-        if self.engram_hasher is None:
-            return None
-        if (
-            not envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
-            or is_in_breakable_cuda_graph()
-        ):
-            return self._engram_hash_ids(
-                input_ids, forward_batch, cp_extend, local_rows
-            )
-
-        stream = self._engram_hash_stream(forward_batch)
-        if stream is not None:
-            main = torch.npu.current_stream()
-            if not preforked:
-                stream.wait_stream(main)
-        with torch.npu.stream(stream) if stream is not None else nullcontext():
-            ids = self._engram_hash_ids(input_ids, forward_batch, cp_extend, local_rows)
-            ready = stream.record_event() if stream is not None else None
-            inline = False
-            for i in self.engram_layout.layer_ids:
-                engram = getattr(self.layers[i], "engram", None)
-                if engram is None:
-                    continue
-                if (
-                    self.late_layer_start is not None
-                    and i >= self.late_layer_start
-                    and forward_batch.forward_mode.is_extend_without_speculative()
-                ):
-                    # A bounded replay tail may shrink or skip these layers.
-                    continue
-                if defer_late_layers and i != min(self.engram_layout.layer_ids):
-                    # Start the first eager layer after the first mHC; submit
-                    # later layers closer to their consumer so they do not
-                    # compete with the dense front layers.
-                    continue
-                if not engram.prefetch(ids[:, engram.layer_hash_index], forward_batch):
-                    inline = True
-        if stream is not None and inline:
-            # Only fallback lookups read the side-allocated ids on main.
-            main.wait_event(ready)
-            if not is_device_stream_capturing(ids.device):
-                ids.record_stream(main)
-        return ids
-
-    def _launch_deferred_engram_prefetch(
-        self, hash_ids, forward_batch, stream
-    ):
-        """Submit eager lookups for later Engram layers near their consumer."""
-        first_layer = min(self.engram_layout.layer_ids)
-        main = torch.npu.current_stream()
-        stream.wait_stream(main)
-        with torch.npu.stream(stream):
-            for layer_id in self.engram_layout.layer_ids:
-                if layer_id == first_layer:
-                    continue
-                if (
-                    self.late_layer_start is not None
-                    and layer_id >= self.late_layer_start
-                    and forward_batch.forward_mode.is_extend_without_speculative()
-                ):
-                    continue
-                engram = getattr(self.layers[layer_id], "engram", None)
-                if engram is None:
-                    continue
-                if not engram.prefetch(
-                    hash_ids[:, engram.layer_hash_index], forward_batch
-                ):
-                    main.wait_stream(stream)
-
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4561,9 +4561,7 @@ class DeepseekV4Model(nn.Module):
                     return
                 stream = deferred_prefetch[1]
                 deferred_prefetch = None
-                self._launch_deferred_engram_prefetch(
-                    hash_ids, forward_batch, stream
-                )
+                self._launch_deferred_engram_prefetch(hash_ids, forward_batch, stream)
 
         else:
             hash_ids = self._prepare_engram(
