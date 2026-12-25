@@ -46,6 +46,7 @@ from sglang.srt.models.hunyuan_v4_dfly import (
     HYV4DFlyLogitCorrection,
 )
 from sglang.srt.models.hunyuan_v4_flash import _MRopePositionStore
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -232,7 +233,14 @@ def _dfly_server_args(path, **overrides):
     return server_args
 
 
-def test_dfly_bundled_draft_and_strict_thinking(tmp_path):
+@pytest.fixture
+def dfly_cuda_platform(monkeypatch):
+    monkeypatch.setattr(
+        "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
+    )
+
+
+def test_dfly_bundled_draft_and_strict_thinking(tmp_path, dfly_cuda_platform):
     HYV4VLConfig(
         text_config=_dfly_text_config().to_dict(), vision_config=VISION_OVERRIDES
     ).save_pretrained(tmp_path)
@@ -516,7 +524,7 @@ def test_dfly_fused_sparse_offsets_beyond_int32(
             assert writes[plane, query] == expected_writes.tolist()
 
 
-def test_dfly_flash_checkpoint_width_and_confidence(tmp_path):
+def test_dfly_flash_checkpoint_width_and_confidence(tmp_path, dfly_cuda_platform):
     config = {
         "architectures": ["HYV4FlashForConditionalGeneration"],
         "model_type": "hy_v4_flash",
