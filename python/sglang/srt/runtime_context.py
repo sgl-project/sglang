@@ -792,6 +792,8 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Scoped to one Ascend 950 MoE call, from routing through combine.
+        "npu_mega_moe_shared_args": None,
         # One-shot NPU router contract: TopK emits valid, distinct expert ids on
         # every row (including zero-weight padded rows). Consumed by ascend_ops.
         "npu_moe_valid_topk_ids": False,
@@ -821,6 +823,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_mega_moe_shared_args",
             "npu_moe_valid_topk_ids",
         }
     )

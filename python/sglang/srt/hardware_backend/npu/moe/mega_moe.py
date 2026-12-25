@@ -14,7 +14,12 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
 )
-from sglang.srt.runtime_context import get_buffer, get_parallel, get_resources
+from sglang.srt.runtime_context import (
+    get_buffer,
+    get_forward,
+    get_parallel,
+    get_resources,
+)
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -595,6 +600,8 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
+    shared_args = get_forward().npu_mega_moe_shared_args if is_arch35 else None
+
     # Skip resolving the count when the fast-prep contract already fails.
     num_token_non_padded = (
         _resolve_num_token_non_padded()
@@ -649,5 +656,6 @@ def run_mega_moe(
         x_active_mask=mask,
         **_activation_args(config),
         **weight_types,
+        **(shared_args or {}),
     )
     return output[:rows]
