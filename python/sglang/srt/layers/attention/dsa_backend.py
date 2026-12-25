@@ -3098,9 +3098,14 @@ class DeepseekSparseAttnBackend(
             )
             else self.dsa_prefill_impl
         )
-        if attn_sink is not None and dsa_impl not in ("flashmla_sparse", "trtllm"):
+        if attn_sink is not None and dsa_impl not in (
+            "flashmla_sparse",
+            "trtllm",
+            "flashinfer_sparse_mla",
+        ):
             raise RuntimeError(
-                "Learnable attention sinks require flashmla_sparse or trtllm, "
+                "Learnable attention sinks require flashmla_sparse, trtllm "
+                "or flashinfer_sparse_mla, "
                 f"got {dsa_impl}"
             )
 
@@ -3442,6 +3447,7 @@ class DeepseekSparseAttnBackend(
                 seq_lens=metadata.dsa_cache_seqlens_int32,
                 sm_scale=layer.scaling,
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+                attn_sink=attn_sink,
             )
         elif dsa_impl == "flashmla_kv":
             if (
@@ -3550,9 +3556,14 @@ class DeepseekSparseAttnBackend(
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, self.dsa_decode_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, "decode")
 
-        if attn_sink is not None and dsa_impl not in ("flashmla_sparse", "trtllm"):
+        if attn_sink is not None and dsa_impl not in (
+            "flashmla_sparse",
+            "trtllm",
+            "flashinfer_sparse_mla",
+        ):
             raise RuntimeError(
-                "Learnable attention sinks require flashmla_sparse or trtllm, "
+                "Learnable attention sinks require flashmla_sparse, trtllm "
+                "or flashinfer_sparse_mla, "
                 f"got {dsa_impl}"
             )
 
@@ -3660,6 +3671,7 @@ class DeepseekSparseAttnBackend(
                 seq_lens=metadata.dsa_cache_seqlens_int32,
                 sm_scale=layer.scaling,
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                attn_sink=attn_sink,
             )
         elif dsa_impl == "flashmla_kv":
             if q_rope is not None:
@@ -4638,6 +4650,7 @@ class DeepseekSparseAttnBackend(
         seq_lens: torch.Tensor,
         sm_scale: float,
         skip_softmax_threshold_scale_factor: float | None,
+        attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.flash_mla_sm120 import (
             flashinfer_sparse_mla_forward,
@@ -4657,6 +4670,7 @@ class DeepseekSparseAttnBackend(
             qk_rope_head_dim=self.qk_rope_head_dim,
             sm_scale=sm_scale,
             skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+            attn_sink=attn_sink,
         )
 
     def _flashmla_kv_q(

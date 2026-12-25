@@ -762,7 +762,12 @@ def _learnable_sink_dsa_backends(
     view: Any, *, model_arch: str, kv_cache_dtype: str, capability: tuple[int, int]
 ) -> dict:
     fp8_kv = kv_cache_dtype == "fp8_e4m3"
-    if fp8_kv:
+    hy_sm12_patch = (
+        model_arch == "HYV4FlashForConditionalGeneration"
+        and capability == (12, 0)
+        and not get_platform().is_hip
+    )
+    if fp8_kv and not hy_sm12_patch:
         _reject_unsupported_sink_fp8_kv(
             view, model_arch=model_arch, capability=capability
         )
@@ -772,6 +777,9 @@ def _learnable_sink_dsa_backends(
     trtllm_only = dcp or fp8_kv
     backend = "trtllm" if trtllm_only else "flashmla_sparse"
     allowed = ("trtllm",) if trtllm_only else ("flashmla_sparse", "trtllm")
+    if hy_sm12_patch:
+        backend = "flashinfer_sparse_mla"
+        allowed = ("flashinfer_sparse_mla",)
     if dcp:
         condition = " under --dcp-size > 1"
     elif fp8_kv:
