@@ -1,165 +1,31 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
-"""
-DiffGenerator module for sglang-diffusion.
+"""Build requests and materialize generated outputs for serving and offline generation."""
 
-This module provides a consolidated interface for generating videos using
-diffusion models.
-"""
-
-import atexit
-import io
 import json
-import mmap
 import os
-import queue
-import subprocess
-import tempfile
-import threading
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence, Union
 
 import imageio
-import imageio_ffmpeg
 import numpy as np
 import torch
 from PIL import Image
 
-try:
-    import scipy.io.wavfile as scipy_wavfile
-except ImportError:  # pragma: no cover
-    scipy_wavfile = None
-
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    SamplingParams,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
-    expand_request_outputs as expand_request_outputs,
-)
-from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
-    normalize_output_seeds as normalize_output_seeds,
-)
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.observability.logging import log_saved_output
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.postprocess.png_encoder import encode_png
+from sglang.multimodal_gen.runtime.postprocess.video import encoder as video_encoder
+from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.logging_utils import CYAN, RESET, init_logger
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import TraceReqContext
 
 logger = init_logger(__name__)
-
-_MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
-_MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
-_MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
-_cuda_video_buffer_cache_lock = threading.Lock()
-_cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
-
-
-class _CudaMemfdVideoBuffer:
-    """CUDA-registered memfd mapping that stages raw frames for ffmpeg."""
-
-    def __init__(self, shape: tuple[int, ...]):
-        self.shape = shape
-        self.nbytes = int(np.prod(shape, dtype=np.int64))
-        self.fd = -1
-        self.mapping: mmap.mmap | None = None
-        self.array: np.ndarray | None = None
-        self.tensor: torch.Tensor | None = None
-        self._registered = False
-
-        try:
-            self.fd = os.memfd_create(
-                "sglang-video-frames",
-                flags=getattr(os, "MFD_CLOEXEC", 0),
-            )
-            os.ftruncate(self.fd, self.nbytes)
-            self.mapping = mmap.mmap(
-                self.fd,
-                self.nbytes,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
-            self.array = np.ndarray(shape, dtype=np.uint8, buffer=self.mapping)
-            error = torch.cuda.cudart().cudaHostRegister(
-                self.array.ctypes.data,
-                self.nbytes,
-                0,
-            )
-            if error != 0:
-                raise RuntimeError(f"cudaHostRegister failed: {error}")
-            self._registered = True
-            self.tensor = torch.from_numpy(self.array)
-            if not self.tensor.is_pinned():
-                raise RuntimeError("CUDA-registered memfd is not pinned")
-        except Exception:
-            self.close()
-            raise
-
-    def close(self) -> None:
-        if self._registered and self.array is not None:
-            try:
-                torch.cuda.cudart().cudaHostUnregister(self.array.ctypes.data)
-            except Exception:
-                pass
-            self._registered = False
-        self.tensor = None
-        self.array = None
-        if self.mapping is not None:
-            self.mapping.close()
-            self.mapping = None
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
-
-
-@contextmanager
-def _acquire_cuda_video_buffer(shape: tuple[int, ...]):
-    global _cached_cuda_video_buffer
-
-    buffer = None
-    stale_buffer = None
-    with _cuda_video_buffer_cache_lock:
-        if _cached_cuda_video_buffer is not None:
-            if _cached_cuda_video_buffer.shape == shape:
-                buffer = _cached_cuda_video_buffer
-            else:
-                stale_buffer = _cached_cuda_video_buffer
-            _cached_cuda_video_buffer = None
-
-    if stale_buffer is not None:
-        stale_buffer.close()
-
-    if buffer is None:
-        buffer = _CudaMemfdVideoBuffer(shape)
-
-    try:
-        yield buffer
-    finally:
-        with _cuda_video_buffer_cache_lock:
-            if (
-                buffer.nbytes <= _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES
-                and _cached_cuda_video_buffer is None
-            ):
-                _cached_cuda_video_buffer = buffer
-                buffer = None
-        if buffer is not None:
-            buffer.close()
-
-
-def _close_cached_cuda_video_buffer() -> None:
-    global _cached_cuda_video_buffer
-
-    with _cuda_video_buffer_cache_lock:
-        buffer = _cached_cuda_video_buffer
-        _cached_cuda_video_buffer = None
-    if buffer is not None:
-        buffer.close()
-
-
-atexit.register(_close_cached_cuda_video_buffer)
 
 
 def format_lora_message(
@@ -244,769 +110,6 @@ def map_request_outputs(requests: list[Req]) -> list[RequestOutput]:
     return outputs
 
 
-def _normalize_audio_to_numpy(audio: Any) -> np.ndarray | None:
-    """Convert audio (torch / numpy) into a float32 numpy array in [-1, 1], best-effort."""
-    if audio is None:
-        return None
-    if isinstance(audio, torch.Tensor):
-        audio_np = audio.detach().float().clamp(-1.0, 1.0).cpu().numpy()
-    elif isinstance(audio, np.ndarray):
-        audio_np = audio.astype(np.float32, copy=False)
-        audio_np = np.clip(audio_np, -1.0, 1.0)
-    else:
-        return None
-
-    # 1. Squeeze leading singleton dimensions (Batch, etc.)
-    while audio_np.ndim > 1 and audio_np.shape[0] == 1:
-        audio_np = audio_np.squeeze(0)
-
-    # 2. Handle (C, L) -> (L, C)
-    if audio_np.ndim == 2 and audio_np.shape[0] < audio_np.shape[1]:
-        audio_np = audio_np.transpose(1, 0)
-
-    # 3. Final safety check: if still 2D and channels (dim 1) is huge, something is wrong
-    if audio_np.ndim == 2 and audio_np.shape[1] > 256 and audio_np.shape[0] == 1:
-        audio_np = audio_np.flatten()
-
-    return audio_np
-
-
-def _pick_audio_sample_rate(
-    *,
-    audio_np: np.ndarray,
-    audio_sample_rate: Optional[int],
-    fps: int,
-    num_frames: int,
-) -> int:
-    """Pick a plausible sample rate, falling back to inferring from video duration."""
-    selected_sr = int(audio_sample_rate) if audio_sample_rate is not None else None
-    if selected_sr is None or not (8000 <= selected_sr <= 192000):
-        selected_sr = 24000
-        try:
-            duration_s = float(num_frames) / float(fps) if fps else 0.0
-            if duration_s > 0:
-                audio_len = (
-                    int(audio_np.shape[0])
-                    if audio_np.ndim == 2
-                    else int(audio_np.shape[-1])
-                )
-                inferred_sr = int(round(float(audio_len) / duration_s))
-                if 8000 <= inferred_sr <= 192000:
-                    selected_sr = inferred_sr
-        except Exception:
-            pass
-    return selected_sr
-
-
-def _resolve_ffmpeg_exe() -> str:
-    # keep the pinned encoder binary: x264 upgrades change lossy video pixels
-    return imageio_ffmpeg.get_ffmpeg_exe()
-
-
-# ffmpeg's implicit libx264 default is `medium`. On diffusion output `fast` is
-# both quicker and measurably closer to the frames the model produced.
-X264_PRESET = "fast"
-
-
-def _x264_auto_thread_count(height: int) -> int:
-    """Match x264's auto frame-thread count for progressive video."""
-    try:
-        cpu_count = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        cpu_count = os.cpu_count() or 1
-    cpu_limit = max(1, cpu_count * 3 // 2)
-    macroblock_rows = max(1, (height + 15) // 16)
-    row_limit = max(1, macroblock_rows // 2)
-    return min(cpu_limit, row_limit, 128)
-
-
-def _conversion_chunk_frames(
-    num_frames: int, height: int, width: int, element_size: int
-) -> int:
-    temporary_bytes_per_frame = 3 * height * width * (element_size + 2)
-    return min(
-        num_frames,
-        max(1, _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES // temporary_bytes_per_frame),
-    )
-
-
-def _cuda_video_conversion_chunk_frames(video: torch.Tensor) -> int:
-    _, num_frames, height, width = video.shape
-    return _conversion_chunk_frames(num_frames, height, width, video.element_size())
-
-
-def _write_all(fd: int, data: memoryview) -> None:
-    while data:
-        data = data[os.write(fd, data) :]
-
-
-def _remove_quietly(path: Optional[str]) -> None:
-    if path:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-
-
-def _cuda_video_ffmpeg_command(
-    save_file_path: str,
-    *,
-    width: int,
-    height: int,
-    fps: int,
-    crf: int,
-    x264_preset: Optional[str],
-    wav_path: Optional[str],
-) -> list[str]:
-    command = [
-        _resolve_ffmpeg_exe(),
-        "-y",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-s",
-        f"{width}x{height}",
-        "-pix_fmt",
-        "rgb24",
-        "-r",
-        f"{fps:.02f}",
-        "-i",
-        "pipe:0",
-    ]
-    if wav_path is None:
-        command += ["-an"]
-    else:
-        command += ["-i", wav_path]
-    command += [
-        "-vcodec",
-        "libx264",
-        "-preset",
-        x264_preset or X264_PRESET,
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        str(crf),
-    ]
-
-    macro_block_size = 16
-    if width % macro_block_size or height % macro_block_size:
-        output_width = (
-            width
-            if width % macro_block_size == 0
-            else width + macro_block_size - width % macro_block_size
-        )
-        output_height = (
-            height
-            if height % macro_block_size == 0
-            else height + macro_block_size - height % macro_block_size
-        )
-        command += ["-vf", f"scale={output_width}:{output_height}"]
-
-    command += ["-threads", str(_x264_auto_thread_count(height))]
-    if wav_path is not None:
-        command += [
-            "-acodec",
-            "aac",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-        ]
-    command += ["-v", "warning", save_file_path]
-    return command
-
-
-class CudaVideoEncoder:
-    """Encode [3, T, H, W] CUDA frames in [0, 1] to an MP4 as they arrive.
-
-    ``write`` only queues the uint8 conversion on the current stream; a writer
-    thread stages each chunk in registered host memory and pipes it to ffmpeg,
-    so a caller that produces frames in pieces keeps its own GPU work going.
-    """
-
-    @classmethod
-    def open(
-        cls,
-        save_file_path: str,
-        *,
-        device: torch.device,
-        height: int,
-        width: int,
-        fps: int,
-        num_frames: int,
-        element_size: int = 4,
-        audio: Any = None,
-        audio_sample_rate: Optional[int] = None,
-        output_compression: Optional[int] = None,
-        x264_preset: Optional[str] = None,
-        max_queued_frames: int = 0,
-    ) -> "CudaVideoEncoder | None":
-        """Start ffmpeg, or return None when this output cannot use the path."""
-        if not hasattr(os, "memfd_create") or device.type != "cuda":
-            return None
-        if os.path.splitext(save_file_path)[1].lower() != ".mp4":
-            return None
-        quality = output_compression / 10 if output_compression is not None else 5
-        if not 1 <= quality <= 10:
-            return None
-        crf = int((1 - quality / 10.0) * 51)
-        audio_np = _normalize_audio_to_numpy(audio)
-        if audio_np is not None and scipy_wavfile is None:
-            return None
-
-        wav_path = None
-        try:
-            if audio_np is not None:
-                selected_sr = _pick_audio_sample_rate(
-                    audio_np=audio_np,
-                    audio_sample_rate=audio_sample_rate,
-                    fps=fps,
-                    num_frames=num_frames,
-                )
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                    wav_path = f.name
-                scipy_wavfile.write(wav_path, selected_sr, audio_np)
-            command = _cuda_video_ffmpeg_command(
-                save_file_path,
-                width=width,
-                height=height,
-                fps=fps,
-                crf=crf,
-                x264_preset=x264_preset,
-                wav_path=wav_path,
-            )
-            chunk_frames = _conversion_chunk_frames(
-                max(1, num_frames), height, width, element_size
-            )
-            return cls(
-                command,
-                save_file_path,
-                device=device,
-                height=height,
-                width=width,
-                chunk_frames=chunk_frames,
-                queued_chunks=max(1, -(-max_queued_frames // chunk_frames)),
-                wav_path=wav_path,
-            )
-        except BaseException:
-            _remove_quietly(wav_path)
-            raise
-
-    def __init__(
-        self,
-        command: list[str],
-        save_file_path: str,
-        *,
-        device: torch.device,
-        height: int,
-        width: int,
-        chunk_frames: int,
-        queued_chunks: int,
-        wav_path: Optional[str],
-    ):
-        self.save_file_path = save_file_path
-        self._command = command
-        self._device = device
-        self._height = height
-        self._width = width
-        self._chunk_frames = chunk_frames
-        self._wav_path = wav_path
-        self._frames_queued = 0
-        self._error: BaseException | None = None
-        self._finished = False
-        self._queue: queue.Queue = queue.Queue(maxsize=queued_chunks)
-        self._stderr = tempfile.TemporaryFile()
-        try:
-            self._process = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=self._stderr,
-            )
-        except BaseException:
-            self._stderr.close()
-            raise
-        self._thread = threading.Thread(
-            target=self._pipe_frames, name="sglang-video-encoder", daemon=True
-        )
-        self._thread.start()
-
-    def write(self, frames: torch.Tensor) -> None:
-        """Queue [3, t, H, W] frames; raise once the encoder has failed."""
-        if frames.dim() == 3:
-            frames = frames.unsqueeze(1)
-        if (
-            frames.device != self._device
-            or int(frames.shape[0]) != 3
-            or tuple(frames.shape[2:]) != (self._height, self._width)
-        ):
-            raise ValueError(
-                f"expected [3, t, {self._height}, {self._width}] frames on "
-                f"{self._device}, got {tuple(frames.shape)} on {frames.device}"
-            )
-        stream = torch.cuda.current_stream(frames.device)
-        num_frames = int(frames.shape[1])
-        for start in range(0, num_frames, self._chunk_frames):
-            end = min(start + self._chunk_frames, num_frames)
-            first = self._frames_queued
-            with maybe_record_function(
-                f"VIDEO_CHUNK frames {first}-{first + end - start} convert"
-            ):
-                chunk = (frames[:, start:end] * 255).clamp_(0, 255).to(torch.uint8)
-                chunk = chunk.permute(1, 2, 3, 0).contiguous()
-                ready = torch.cuda.Event()
-                ready.record(stream)
-            self._put((chunk, ready))
-            self._frames_queued += end - start
-
-    def close(self) -> None:
-        """Finish the MP4; on failure clean up as ``abort`` does and raise."""
-        if self._finished:
-            return
-        try:
-            with maybe_record_function("FFMPEG_FLUSH stdin_close+wait"):
-                self._stop_thread()
-                if self._error is not None:
-                    if self._process.poll():
-                        raise self._ffmpeg_error() from self._error
-                    raise RuntimeError("video encoder failed") from self._error
-                self._process.stdin.close()
-                if self._process.wait():
-                    raise self._ffmpeg_error()
-        except BaseException:
-            self.abort()
-            raise
-        self._finished = True
-        self._release()
-
-    def abort(self) -> None:
-        """Stop ffmpeg and remove the partial file."""
-        if self._finished:
-            return
-        self._finished = True
-        if self._process.poll() is None:
-            self._process.kill()
-        self._stop_thread()
-        try:
-            self._process.stdin.close()
-        except OSError:
-            pass
-        self._process.wait()
-        self._release()
-        _remove_quietly(self.save_file_path)
-
-    def _ffmpeg_error(self) -> subprocess.CalledProcessError:
-        self._stderr.seek(0)
-        return subprocess.CalledProcessError(
-            self._process.returncode, self._command, stderr=self._stderr.read()
-        )
-
-    def _put(self, item) -> None:
-        # never blocks for good: after a failure the writer keeps draining
-        if self._error is not None:
-            raise RuntimeError("video encoder failed") from self._error
-        self._queue.put(item)
-
-    def _stop_thread(self) -> None:
-        self._queue.put(None)
-        self._thread.join()
-
-    def _pipe_frames(self) -> None:
-        frame_bytes = self._height * self._width * 3
-        try:
-            stdin = self._process.stdin
-            if stdin is None:
-                raise RuntimeError("ffmpeg stdin pipe was not created")
-            with (
-                torch.cuda.device(self._device),
-                _acquire_cuda_video_buffer(
-                    (self._chunk_frames, self._height, self._width, 3)
-                ) as buffer,
-                memoryview(buffer.array).cast("B") as staged,
-            ):
-                assert buffer.tensor is not None
-                copy_stream = torch.cuda.Stream()
-                while (item := self._queue.get()) is not None:
-                    chunk, ready = item
-                    del item
-                    count = int(chunk.shape[0])
-                    copy_stream.wait_event(ready)
-                    with torch.cuda.stream(copy_stream):
-                        buffer.tensor[:count].copy_(chunk, non_blocking=True)
-                    copy_stream.synchronize()
-                    # the copy is done, so the allocator may hand this block out again
-                    del chunk, ready
-                    # write() copies into the pipe; sendfile would only lend it these
-                    # pages, and the next chunk overwrites them before ffmpeg reads
-                    _write_all(stdin.fileno(), staged[: count * frame_bytes])
-        except BaseException as exc:
-            self._error = exc
-            while self._queue.get() is not None:
-                pass
-
-    def _release(self) -> None:
-        self._stderr.close()
-        _remove_quietly(self._wav_path)
-        self._wav_path = None
-
-
-def _try_save_cuda_video_direct(
-    *,
-    save_file_path: str,
-    sample: Any,
-    fps: int,
-    audio_sample_rate: Optional[int],
-    output_compression: Optional[int],
-    x264_preset: Optional[str] = None,
-) -> bool:
-    """Stream CUDA RGB chunks to ffmpeg through a registered memfd."""
-    video, audio = _split_sample_audio(sample)
-    if not (
-        isinstance(video, torch.Tensor)
-        and video.device.type == "cuda"
-        and video.dim() in (3, 4)
-    ):
-        return False
-    if video.dim() == 3:
-        video = video.unsqueeze(1)
-    if video.shape[0] != 3:
-        return False
-
-    _, num_frames, height, width = video.shape
-    encoder = None
-    try:
-        encoder = CudaVideoEncoder.open(
-            save_file_path,
-            device=video.device,
-            height=height,
-            width=width,
-            fps=fps,
-            num_frames=num_frames,
-            element_size=video.element_size(),
-            audio=audio,
-            audio_sample_rate=audio_sample_rate,
-            output_compression=output_compression,
-            x264_preset=x264_preset,
-        )
-        if encoder is None:
-            return False
-        encoder.write(video)
-        encoder.close()
-        return True
-    except Exception:
-        if encoder is not None:
-            encoder.abort()
-        logger.warning_once(
-            "Direct CUDA video save failed; falling back to CPU ffmpeg encoding. "
-            "Enable debug logging for exception details."
-        )
-        logger.debug("Direct CUDA video save failure", exc_info=True)
-        return False
-
-
-def _try_save_cuda_videos_direct(
-    samples: Sequence[Any],
-    save_file_paths: Sequence[str],
-    *,
-    fps: int,
-    audio_sample_rate: Optional[int],
-    output_compression: Optional[int],
-    x264_preset: Optional[str] = None,
-) -> list[bool] | None:
-    """Save independent CUDA videos concurrently when memory permits."""
-    if len(samples) < 2 or len(samples) != len(save_file_paths):
-        return None
-
-    videos = []
-    for sample, save_file_path in zip(samples, save_file_paths):
-        video, _ = _split_sample_audio(sample)
-        if not (
-            isinstance(video, torch.Tensor)
-            and video.device.type == "cuda"
-            and video.dim() in (3, 4)
-            and int(video.shape[0]) == 3
-            and os.path.splitext(save_file_path)[1].lower() == ".mp4"
-        ):
-            return None
-        if video.dim() == 3:
-            video = video.unsqueeze(1)
-        if videos and video.device != videos[0].device:
-            return None
-        videos.append(video)
-
-    # Each direct save creates one multiply result and two uint8 layouts for a
-    # temporal chunk. Keep two such chunks below 25% of currently free device
-    # memory so postprocessing cannot turn a tight inference into an OOM.
-    temporary_bytes = sorted(
-        (
-            _cuda_video_conversion_chunk_frames(video)
-            * 3
-            * int(video.shape[-2])
-            * int(video.shape[-1])
-            * (int(video.element_size()) + 2)
-            for video in videos
-        ),
-        reverse=True,
-    )[:_MAX_PARALLEL_CUDA_VIDEO_SAVES]
-    try:
-        free_bytes, _ = torch.cuda.mem_get_info(videos[0].device)
-    except (RuntimeError, TypeError):
-        return None
-    if sum(temporary_bytes) > int(free_bytes) // 4:
-        return None
-    try:
-        available_cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        available_cpus = os.cpu_count() or 1
-    encoder_threads = sorted(
-        (_x264_auto_thread_count(int(video.shape[-2])) for video in videos),
-        reverse=True,
-    )[:_MAX_PARALLEL_CUDA_VIDEO_SAVES]
-    if sum(encoder_threads) > available_cpus:
-        return None
-
-    def save_one(idx: int) -> bool:
-        return _try_save_cuda_video_direct(
-            save_file_path=save_file_paths[idx],
-            sample=samples[idx],
-            fps=fps,
-            audio_sample_rate=audio_sample_rate,
-            output_compression=output_compression,
-            x264_preset=x264_preset,
-        )
-
-    try:
-        with ThreadPoolExecutor(max_workers=_MAX_PARALLEL_CUDA_VIDEO_SAVES) as pool:
-            return list(pool.map(save_one, range(len(samples))))
-    except Exception:
-        logger.warning_once(
-            "Parallel CUDA video save failed; falling back to serial output. "
-            "Enable debug logging for exception details."
-        )
-        logger.debug("Parallel CUDA video save failure", exc_info=True)
-        return None
-
-
-def _mux_audio_np_into_mp4(
-    *,
-    save_file_path: str,
-    audio_np: np.ndarray,
-    sample_rate: int,
-    ffmpeg_exe: str,
-) -> None:
-    merged_path = save_file_path.rsplit(".", 1)[0] + ".tmp_mux.mp4"
-    tmp_wav_path = None
-    try:
-        if scipy_wavfile is None:
-            raise RuntimeError(
-                "scipy is required to mux audio into mp4 (pip install scipy)"
-            )
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            tmp_wav_path = f.name
-        scipy_wavfile.write(tmp_wav_path, sample_rate, audio_np)
-        subprocess.run(
-            [
-                ffmpeg_exe,
-                "-y",
-                "-i",
-                save_file_path,
-                "-i",
-                tmp_wav_path,
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-strict",
-                "experimental",
-                merged_path,
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        os.replace(merged_path, save_file_path)
-    finally:
-        if tmp_wav_path:
-            try:
-                os.remove(tmp_wav_path)
-            except OSError:
-                pass
-        if os.path.exists(merged_path):
-            try:
-                os.remove(merged_path)
-            except OSError:
-                pass
-
-
-def _maybe_mux_audio_into_mp4(
-    *,
-    save_file_path: str,
-    audio: Any,
-    frames: list,
-    fps: int,
-    audio_sample_rate: Optional[int],
-) -> None:
-    """Best-effort mux audio into an already-written mp4 at save_file_path.
-
-    Any failure should keep the silent video and only log a warning.
-    """
-    audio_np = _normalize_audio_to_numpy(audio)
-    if audio_np is None:
-        return
-    selected_sr = _pick_audio_sample_rate(
-        audio_np=audio_np,
-        audio_sample_rate=audio_sample_rate,
-        fps=fps,
-        num_frames=len(frames),
-    )
-
-    try:
-        ffmpeg_exe = _resolve_ffmpeg_exe()
-        _mux_audio_np_into_mp4(
-            save_file_path=save_file_path,
-            audio_np=audio_np,
-            sample_rate=selected_sr,
-            ffmpeg_exe=ffmpeg_exe,
-        )
-    except Exception as e:
-        logger.warning(
-            "Failed to mux audio into mp4 (saved silent video): %s",
-            str(e),
-        )
-
-
-def _save_video_ffmpeg(
-    save_file_path: str,
-    frames: list,
-    *,
-    fps: int,
-    quality: float,
-    x264_preset: Optional[str] = None,
-    audio_path: Optional[str] = None,
-) -> None:
-    if not frames:
-        raise ValueError("video output requires at least one frame")
-    if not 1 <= quality <= 10:
-        raise ValueError("video quality must be between 1 and 10")
-    first_frame = np.asarray(frames[0])
-    height, width = first_frame.shape[:2]
-    channels = first_frame.shape[2] if first_frame.ndim == 3 else 1
-    pixel_format = {1: "gray", 3: "rgb24", 4: "rgba"}[channels]
-    command = [
-        _resolve_ffmpeg_exe(),
-        "-y",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-s",
-        f"{width}x{height}",
-        "-pix_fmt",
-        pixel_format,
-        "-r",
-        f"{fps:.02f}",
-        "-i",
-        "pipe:0",
-    ]
-    if audio_path is None:
-        command += ["-an"]
-    else:
-        command += ["-i", audio_path, "-acodec", "aac"]
-    command += [
-        "-vcodec",
-        "libx264",
-        "-preset",
-        x264_preset or X264_PRESET,
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        str(int((1 - quality / 10.0) * 51)),
-    ]
-    if width % 16 or height % 16:
-        command += [
-            "-vf",
-            f"scale={(width + 15) // 16 * 16}:{(height + 15) // 16 * 16}",
-        ]
-    command += [save_file_path]
-    with tempfile.TemporaryFile() as stderr:
-        with subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=stderr,
-        ) as process:
-            try:
-                for frame in frames:
-                    frame = np.asarray(frame)
-                    if frame.shape != first_frame.shape or frame.dtype != np.uint8:
-                        raise ValueError(
-                            "video frames must have matching shapes and uint8 dtype"
-                        )
-                    process.stdin.write(memoryview(np.ascontiguousarray(frame)))
-            finally:
-                process.stdin.close()
-            if process.wait() != 0:
-                stderr.seek(0)
-                raise RuntimeError(
-                    f"ffmpeg video encoding failed: {stderr.read().decode(errors='replace')}"
-                )
-
-
-def _try_save_video_with_audio(
-    *,
-    save_file_path: str,
-    frames: list,
-    fps: int,
-    audio: Any,
-    audio_sample_rate: Optional[int],
-    quality: float,
-    x264_preset: Optional[str] = None,
-) -> bool:
-    """Encode video and audio in one ffmpeg pass when audio is available."""
-    audio_np = _normalize_audio_to_numpy(audio)
-    if audio_np is None:
-        return False
-
-    selected_sr = _pick_audio_sample_rate(
-        audio_np=audio_np,
-        audio_sample_rate=audio_sample_rate,
-        fps=fps,
-        num_frames=len(frames),
-    )
-    tmp_wav_path = None
-    try:
-        if scipy_wavfile is None:
-            raise RuntimeError(
-                "scipy is required to mux audio into mp4 (pip install scipy)"
-            )
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            tmp_wav_path = f.name
-        scipy_wavfile.write(tmp_wav_path, selected_sr, audio_np)
-        _save_video_ffmpeg(
-            save_file_path,
-            frames,
-            fps=fps,
-            quality=quality,
-            audio_path=tmp_wav_path,
-            x264_preset=x264_preset,
-        )
-        return True
-    except Exception as e:
-        logger.warning(
-            "Failed to encode video and audio in one pass; "
-            "falling back to the compatible two-pass path: %s",
-            str(e),
-        )
-        return False
-    finally:
-        if tmp_wav_path:
-            try:
-                os.remove(tmp_wav_path)
-            except OSError:
-                pass
-
-
 def prepare_request(
     server_args: ServerArgs,
     sampling_params: SamplingParams,
@@ -1024,6 +127,9 @@ def prepare_request(
         VSA_sparsity=vsa_sparsity,
     )
     sampling_params.apply_request_extra(req)
+    if attention_backend_config.get("STA_mode") == "STA_SEARCHING":
+        # Assign before dispatch so all workers name the same calibration sample.
+        req.extra["sta_search_artifact_id"] = uuid.uuid4().hex
     if getattr(sampling_params, "max_sequence_length", None) is not None:
         req.max_sequence_length = sampling_params.max_sequence_length
 
@@ -1062,34 +168,6 @@ def prepare_request(
         req.trace_ctx = trace_ctx
 
     return req
-
-
-def attach_audio_to_video_sample(
-    sample: Any,
-    audio: Any,
-    output_idx: int,
-) -> Any:
-    """Attach per-sample audio for video outputs when available."""
-    audio = select_output_audio(audio, output_idx)
-    if audio is None:
-        return sample
-    if not (isinstance(sample, (tuple, list)) and len(sample) == 2):
-        return (sample, audio)
-    return sample
-
-
-def select_output_audio(audio: Any, output_idx: int) -> Any:
-    if isinstance(audio, torch.Tensor) and audio.ndim >= 2:
-        return audio[output_idx] if audio.shape[0] > output_idx else None
-    if isinstance(audio, np.ndarray) and audio.ndim >= 2:
-        return audio[output_idx] if audio.shape[0] > output_idx else None
-    return audio
-
-
-def _split_sample_audio(sample: Any) -> tuple[Any, Any]:
-    if isinstance(sample, (tuple, list)) and len(sample) == 2:
-        return sample[0], sample[1]
-    return sample, None
 
 
 def _sample_to_uint8_frames(sample: Any) -> list[Any]:
@@ -1158,7 +236,7 @@ def materialize_output_sample(
     upscaling_scale: int = 4,
 ) -> MaterializedOutput:
     """materialize samples, apply postprocessing if applicable"""
-    sample_without_audio, audio = _split_sample_audio(sample)
+    sample_without_audio, audio = video_encoder._split_sample_audio(sample)
     frames = _sample_to_uint8_frames(sample_without_audio)
 
     # frames are uint8 numpy arrays in THWC format at this point
@@ -1221,7 +299,7 @@ def save_materialized_output(
     os.makedirs(os.path.dirname(save_file_path), exist_ok=True)
     if data_type == DataType.VIDEO:
         quality = output_compression / 10 if output_compression is not None else 5
-        saved_with_audio = _try_save_video_with_audio(
+        saved_with_audio = video_encoder._try_save_video_with_audio(
             save_file_path=save_file_path,
             frames=materialized.frames,
             fps=materialized.fps,
@@ -1231,7 +309,7 @@ def save_materialized_output(
             x264_preset=x264_preset,
         )
         if not saved_with_audio:
-            _save_video_ffmpeg(
+            x264.save_video_ffmpeg(
                 save_file_path,
                 materialized.frames,
                 fps=materialized.fps,
@@ -1239,7 +317,7 @@ def save_materialized_output(
                 x264_preset=x264_preset,
             )
 
-            _maybe_mux_audio_into_mp4(
+            video_encoder._maybe_mux_audio_into_mp4(
                 save_file_path=save_file_path,
                 audio=materialized.audio,
                 frames=materialized.frames,
@@ -1255,6 +333,10 @@ def save_materialized_output(
                 indexed_path = f"{save_file_path}_{i}"
             with open(indexed_path, "wb") as f:
                 f.write(_encode_image_frame(image, indexed_path, output_compression))
+            log_saved_output(
+                logger, indexed_path, last=i == len(materialized.frames) - 1
+            )
+        return image_bytes
     else:
         if image_bytes is None:
             image_bytes = _encode_image_frame(
@@ -1262,7 +344,7 @@ def save_materialized_output(
             )
         with open(save_file_path, "wb") as f:
             f.write(image_bytes)
-    logger.info(f"Output saved to {CYAN}{save_file_path}{RESET}")
+    log_saved_output(logger, save_file_path)
     return image_bytes
 
 
@@ -1272,15 +354,7 @@ def _encode_image_frame(
     """encode a frame in the image format named by path's extension"""
     ext = os.path.splitext(path)[1].lower()
     if ext == ".png":
-        # zlib level 0 skips compression: several times faster, ~3x the bytes, same pixels
-        compress_level = 0
-        if output_compression is not None and output_compression != 75:
-            compress_level = max(0, min(9, round(output_compression / 100 * 9)))
-        if frame.ndim == 3 and frame.shape[-1] == 1:
-            frame = frame[..., 0]
-        buffer = io.BytesIO()
-        Image.fromarray(frame).save(buffer, format="PNG", compress_level=compress_level)
-        return buffer.getvalue()
+        return encode_png(frame, output_compression)
     if ext in (".jpg", ".jpeg") and frame.ndim == 3 and frame.shape[-1] == 4:
         # Models such as Qwen-Image 2.1 produce RGBA even for opaque scenes.
         # JPEG needs RGB; composite on white instead of dropping alpha and
@@ -1327,7 +401,7 @@ def save_outputs(
     output_paths: list[str] = []
     samples = (
         [
-            attach_audio_to_video_sample(sample, audio, idx)
+            video_encoder.attach_audio_to_video_sample(sample, audio, idx, len(outputs))
             for idx, sample in enumerate(outputs)
         ]
         if data_type == DataType.VIDEO
@@ -1345,7 +419,7 @@ def save_outputs(
     ):
         for path in save_file_paths:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        parallel_results = _try_save_cuda_videos_direct(
+        parallel_results = video_encoder._try_save_cuda_videos_direct(
             samples,
             save_file_paths,
             fps=fps,
@@ -1366,7 +440,7 @@ def save_outputs(
                 os.makedirs(os.path.dirname(save_file_path) or ".", exist_ok=True)
                 with open(save_file_path, "w", encoding="utf-8") as f:
                     json.dump(sample, f, ensure_ascii=False)
-                logger.info(f"Output saved to {CYAN}{save_file_path}{RESET}")
+                log_saved_output(logger, save_file_path)
             output_paths.append(save_file_path)
             continue
 
@@ -1381,7 +455,7 @@ def save_outputs(
                 os.makedirs(os.path.dirname(save_file_path) or ".", exist_ok=True)
                 direct_saved = parallel_results is not None and parallel_results[idx]
                 if not direct_saved:
-                    direct_saved = _try_save_cuda_video_direct(
+                    direct_saved = video_encoder._try_save_cuda_video_direct(
                         save_file_path=save_file_path,
                         sample=sample,
                         fps=fps,
@@ -1393,9 +467,11 @@ def save_outputs(
                     if samples_out is not None:
                         samples_out.append(sample)
                     if audios_out is not None:
-                        audios_out.append(select_output_audio(audio, idx))
+                        audios_out.append(
+                            video_encoder.select_output_audio(audio, idx, len(outputs))
+                        )
                     output_paths.append(save_file_path)
-                    logger.info(f"Output saved to {CYAN}{save_file_path}{RESET}")
+                    log_saved_output(logger, save_file_path)
                     continue
 
         frames = post_process_sample(
@@ -1421,7 +497,9 @@ def save_outputs(
             samples_out.append(sample)
         if audios_out is not None:
             if data_type == DataType.VIDEO:
-                audios_out.append(select_output_audio(audio, idx))
+                audios_out.append(
+                    video_encoder.select_output_audio(audio, idx, len(outputs))
+                )
             else:
                 audios_out.append(audio)
         if frames_out is not None:

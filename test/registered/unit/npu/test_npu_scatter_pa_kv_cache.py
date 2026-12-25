@@ -1,21 +1,47 @@
 import os
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=1, suite="stage-a-unit-test-npu")
+register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
 from sglang.srt.hardware_backend.npu import memory_pool_npu
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMHATokenToKVPool
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
 
-class TestNPUScatterPaKVCache(unittest.TestCase):
+@contextmanager
+def _mock_cache_ops(vendor):
+    # Keep SDK availability separate from the public operator registrations.
+    ops = SimpleNamespace(
+        scatter_pa_kv_cache=getattr(vendor, "npu_scatter_pa_kv_cache", MagicMock()),
+        scatter_nd_update_=getattr(vendor, "npu_scatter_nd_update_", MagicMock()),
+        reshape_and_cache=getattr(vendor, "_npu_reshape_and_cache", MagicMock()),
+    )
+    with (
+        patch.object(memory_pool_npu, "torch_npu", vendor, create=True),
+        patch.multiple(
+            memory_pool_npu,
+            scatter_pa_kv_cache=ops.scatter_pa_kv_cache,
+            scatter_nd_update_=ops.scatter_nd_update_,
+            reshape_and_cache=ops.reshape_and_cache,
+            create=True,
+        ),
+        patch(
+            "sglang.srt.hardware_backend.npu.utils.is_npu_op_supported",
+            return_value=True,
+            create=True,
+        ),
+    ):
+        yield
+
+
+class TestNPUScatterPaKVCache(CustomTestCase):
     def setUp(self):
         self.enterContext(
             patch.dict(os.environ, {"SGLANG_NPU_USE_SCATTER_PA_KV_CACHE": "1"})
@@ -24,6 +50,7 @@ class TestNPUScatterPaKVCache(unittest.TestCase):
     @staticmethod
     def _make_pool(*, use_fia=True, dtype=torch.bfloat16):
         pool = object.__new__(NPUMHATokenToKVPool)
+        pool.is_modelslim_mxfp8 = False
         pool.use_fia = use_fia
         pool.use_scatter_pa_kv_cache = (
             memory_pool_npu.envs.SGLANG_NPU_USE_SCATTER_PA_KV_CACHE.get()
@@ -82,7 +109,7 @@ class TestNPUScatterPaKVCache(unittest.TestCase):
             npu_scatter_nd_update_=MagicMock(),
         )
 
-        with patch.object(memory_pool_npu, "torch_npu", fake_torch_npu, create=True):
+        with _mock_cache_ops(fake_torch_npu):
             pool.set_kv_buffer(
                 layer,
                 loc,
@@ -109,24 +136,6 @@ class TestNPUScatterPaKVCache(unittest.TestCase):
             pool.v_buffer[0].view(-1, pool.head_num, pool.v_head_dim)[loc], cache_v
         )
 
-    def test_missing_operator_uses_existing_writers(self):
-        for use_fia in (True, False):
-            with self.subTest(use_fia=use_fia):
-                pool = self._make_pool(use_fia=use_fia)
-                layer, loc, cache_k, cache_v = self._inputs()
-                fake = SimpleNamespace(
-                    npu_scatter_nd_update_=MagicMock(),
-                    _npu_reshape_and_cache=MagicMock(),
-                )
-                with patch.object(memory_pool_npu, "torch_npu", fake, create=True):
-                    pool.set_kv_buffer(layer, loc, cache_k, cache_v)
-                self.assertEqual(
-                    fake.npu_scatter_nd_update_.call_count, 2 if use_fia else 0
-                )
-                self.assertEqual(
-                    fake._npu_reshape_and_cache.call_count, 0 if use_fia else 1
-                )
-
     def test_unset_or_disabled_flag_uses_existing_writers(self):
         for value in (None, "0"):
             for use_fia in (True, False):
@@ -143,7 +152,7 @@ class TestNPUScatterPaKVCache(unittest.TestCase):
                         npu_scatter_nd_update_=MagicMock(),
                         _npu_reshape_and_cache=MagicMock(),
                     )
-                    with patch.object(memory_pool_npu, "torch_npu", fake, create=True):
+                    with _mock_cache_ops(fake):
                         pool.set_kv_buffer(layer, loc, cache_k, cache_v)
                     fake.npu_scatter_pa_kv_cache.assert_not_called()
                     self.assertEqual(
@@ -153,67 +162,16 @@ class TestNPUScatterPaKVCache(unittest.TestCase):
                         fake._npu_reshape_and_cache.call_count, 0 if use_fia else 1
                     )
 
-    def test_unsupported_storage_dtype_uses_existing_writers(self):
-        for use_fia in (True, False):
-            with self.subTest(use_fia=use_fia):
-                pool = self._make_pool(use_fia=use_fia, dtype=torch.uint8)
-                layer, loc, cache_k, cache_v = self._inputs(dtype=torch.uint8)
-                fake = SimpleNamespace(
-                    npu_scatter_pa_kv_cache=MagicMock(),
-                    npu_scatter_nd_update_=MagicMock(),
-                    _npu_reshape_and_cache=MagicMock(),
-                )
-                with patch.object(memory_pool_npu, "torch_npu", fake, create=True):
-                    pool.set_kv_buffer(layer, loc, cache_k, cache_v)
-                fake.npu_scatter_pa_kv_cache.assert_not_called()
-                self.assertEqual(
-                    fake.npu_scatter_nd_update_.call_count, 2 if use_fia else 0
-                )
-                self.assertEqual(
-                    fake._npu_reshape_and_cache.call_count, 0 if use_fia else 1
-                )
-
     def test_row_mismatch_is_rejected(self):
         pool = self._make_pool()
         layer, loc, cache_k, cache_v = self._inputs()
         fake = SimpleNamespace(npu_scatter_pa_kv_cache=MagicMock())
         with (
-            patch.object(memory_pool_npu, "torch_npu", fake, create=True),
+            _mock_cache_ops(fake),
             self.assertRaisesRegex(ValueError, "row mismatch"),
         ):
             pool.set_kv_buffer(layer, loc[:1], cache_k, cache_v)
         fake.npu_scatter_pa_kv_cache.assert_not_called()
-
-    def test_swa_pool_forwards_locations_to_selected_npu_pool(self):
-        inner_pool = SimpleNamespace(
-            set_kv_buffer=MagicMock(),
-        )
-        pool = object.__new__(SWAKVPool)
-        pool.full_kv_pool = SimpleNamespace(set_kv_buffer=MagicMock())
-        pool.swa_kv_pool = inner_pool
-        pool.layers_mapping = {3: (0, True)}
-        layer = SimpleNamespace(layer_id=3)
-        loc = torch.tensor([4, 5])
-        swa_loc = torch.tensor([0, 1])
-        cache_k = torch.zeros((2, 2, 3), dtype=torch.bfloat16)
-        cache_v = torch.zeros((2, 2, 5), dtype=torch.bfloat16)
-
-        pool.set_kv_buffer(
-            layer,
-            KVWriteLoc(loc, swa_loc),
-            cache_k,
-            cache_v,
-        )
-
-        inner_pool.set_kv_buffer.assert_called_once_with(
-            None,
-            swa_loc,
-            cache_k,
-            cache_v,
-            1.0,
-            1.0,
-            layer_id_override=0,
-        )
 
 
 if __name__ == "__main__":

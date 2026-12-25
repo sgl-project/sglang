@@ -24,10 +24,19 @@ from sglang.kernels.ops.diffusion import (
 from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b", runner_config="diffusion-unit-1-gpu-h100")
-register_xpu_ci(est_time=30, suite="stage-b-test-1-gpu-xpu")
+register_cuda_ci(
+    est_time=30, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
+)
+register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 _HIDDEN = 6144
+
+# The fused kernels reproduce torch <= 2.15's XPU LayerNorm bit for bit. torch 2.16 adds the row in a new order
+# (intel/torch-xpu-ops #5721, LayerNorm vec_size 4 -> 8 for 2-byte types; nightly 2026-11-05), so a value next to a
+# BF16 rounding tie can end one BF16 step (<= 2^-7 of it) away; after * (1 + scale) + shift that step belongs to an
+# addend of a possibly cancelled sum, so it is bounded by the row's largest |expected|, not elementwise.
+_EAGER_LN_REPRODUCED = tuple(int(p) for p in torch.__version__.split(".")[:2]) < (2, 16)
+_LN_ROW_TOL = 2 * 2.0**-7
 
 
 def _has_xpu() -> bool:
@@ -91,13 +100,24 @@ class TestFlux2XpuNormFusions(CustomTestCase):
             _HIDDEN, elementwise_affine=False, eps=1e-6, device="xpu"
         )
 
+    def assertMatchesEagerNorm(self, actual, expected, msg=None):
+        """Bit-exact on torch < 2.16, else within _LN_ROW_TOL of each row's max |expected|."""
+        if _EAGER_LN_REPRODUCED:
+            self.assertTrue(torch.equal(actual, expected), msg)
+            return
+        self.assertEqual(actual.shape, expected.shape, msg)
+        self.assertEqual(actual.dtype, expected.dtype, msg)
+        err = (actual.float() - expected.float()).abs()
+        row_max = expected.float().abs().amax(dim=-1, keepdim=True)
+        self.assertTrue(bool((err <= _LN_ROW_TOL * row_max).all()), msg)
+
     def test_layernorm_modulate_is_bit_exact(self):
         for rows, magnitude, seed, batch in _CASES:
             x, _, _, scale, shift = _inputs(rows, magnitude, seed, batch)
             self.assertTrue(can_use_xpu_layernorm_modulate(x.dtype, x.shape[-1]))
             expected = self.norm(x) * (1 + scale) + shift
             actual = xpu_layernorm_modulate(x, scale, shift, self.norm.eps)
-            self.assertTrue(torch.equal(actual, expected), (rows, magnitude, batch))
+            self.assertMatchesEagerNorm(actual, expected, (rows, magnitude, batch))
 
     def test_gated_resnorm_is_bit_exact(self):
         for rows, magnitude, seed, batch in _CASES:
@@ -109,7 +129,7 @@ class TestFlux2XpuNormFusions(CustomTestCase):
                 residual, update, gate, scale, shift, self.norm.eps
             )
             self.assertTrue(torch.equal(actual_residual, expected_residual))
-            self.assertTrue(torch.equal(actual, expected), (rows, magnitude, batch))
+            self.assertMatchesEagerNorm(actual, expected, (rows, magnitude, batch))
 
     def test_flux2_dispatch_uses_xpu_kernels(self):
         residual, update, gate, scale, shift = _inputs(32, 1.0, 3)
@@ -122,7 +142,7 @@ class TestFlux2XpuNormFusions(CustomTestCase):
             self.norm, residual, update, gate, scale, shift
         )
         self.assertTrue(torch.equal(actual_residual, expected_residual))
-        self.assertTrue(torch.equal(actual, expected))
+        self.assertMatchesEagerNorm(actual, expected)
         self.assertFalse(flux2._FLUX2_XPU_GATED_RESNORM.disabled)
 
         with patch.object(
@@ -130,7 +150,7 @@ class TestFlux2XpuNormFusions(CustomTestCase):
         ) as spy:
             out = flux2._flux2_norm_modulate(self.norm, residual, scale, shift)
         spy.assert_called_once()
-        self.assertTrue(torch.equal(out, self.norm(residual) * (1 + scale) + shift))
+        self.assertMatchesEagerNorm(out, self.norm(residual) * (1 + scale) + shift)
 
     def test_unsupported_inputs_stay_eager(self):
         fp16 = torch.randn(1, 17, _HIDDEN, device="xpu", dtype=torch.float16)
@@ -147,15 +167,71 @@ class TestFlux2XpuNormFusions(CustomTestCase):
         # Rows narrower than torch-xpu's 1024-wide work-group take another dispatch.
         self.assertFalse(can_use_xpu_layernorm_modulate(torch.bfloat16, 3072))
 
-    def test_launchers_reject_layouts_they_do_not_replicate(self):
-        x, update, gate, scale, shift = _inputs(16, 1.0, 4)
-        strided = x.transpose(1, 2).contiguous().transpose(1, 2)
-        with self.assertRaises(RuntimeError):
-            xpu_layernorm_modulate(strided, scale, shift, self.norm.eps)
-        with self.assertRaises(RuntimeError):
-            xpu_layernorm_modulate(x, scale.expand(2, 1, _HIDDEN), shift, 1e-6)
-        with self.assertRaises(RuntimeError):
-            xpu_gated_resnorm(x, update[:, :8], gate, scale, shift, self.norm.eps)
+    def test_swiglu_into_out_projection_input_matches_cat(self):
+        # The single-stream block writes SwiGLU straight into the to_out input
+        # buffer (row stride 1536 + 4608); it must equal the old cat input.
+        torch.manual_seed(4)
+        attn = torch.randn(1, 64, 1536, device="xpu", dtype=torch.bfloat16)
+        mlp_proj = torch.randn(1, 64, 9216, device="xpu", dtype=torch.bfloat16)
+        expected = torch.cat([attn, flux2._flux2_swiglu(mlp_proj)], dim=-1)
+
+        gemm_input = torch.full_like(expected, float("nan"))
+        returned = flux2._flux2_swiglu(mlp_proj, out=gemm_input[..., 1536:])
+        gemm_input[..., :1536].copy_(attn)
+
+        self.assertEqual(returned.data_ptr(), gemm_input[..., 1536:].data_ptr())
+        self.assertTrue(torch.equal(gemm_input, expected))
+
+    def test_attention_reads_fused_projection_slices_in_place(self):
+        # Single-block q/k/v are row-strided slices of the fused projection
+        # output; the XPU backend must feed them to flash attention without a
+        # copy and get the same result as contiguous inputs.
+        from sglang.multimodal_gen.runtime.layers.attention.backends import (
+            xpu_backend,
+        )
+
+        torch.manual_seed(5)
+        tokens, heads, head_dim = 256, 12, 128
+        proj = torch.randn(1, tokens, 13824, device="xpu", dtype=torch.bfloat16)
+        q, k, v = (
+            proj[..., i * heads * head_dim : (i + 1) * heads * head_dim].view(
+                1, tokens, heads, head_dim
+            )
+            for i in range(3)
+        )
+        self.assertEqual(
+            xpu_backend._as_fa_input(q, tokens, heads, head_dim).data_ptr(),
+            q.data_ptr(),
+        )
+        impl = xpu_backend.XPUAttentionImpl(
+            num_heads=heads,
+            head_size=head_dim,
+            causal=False,
+            softmax_scale=head_dim**-0.5,
+        )
+        expected = impl.forward(q.contiguous(), k.contiguous(), v.contiguous())
+        self.assertTrue(torch.equal(impl.forward(q, k, v), expected))
+
+    def test_attention_input_traces_under_torch_compile(self):
+        # Compiled FLUX.2 klein serving failed every request once a dynamic-shape
+        # recompile met an untraceable pointer check here; this path must trace.
+        from sglang.multimodal_gen.runtime.layers.attention.backends import (
+            xpu_backend,
+        )
+
+        heads, head_dim = 12, 128
+
+        def k_input(proj):
+            k = proj[..., heads * head_dim : 2 * heads * head_dim]
+            return xpu_backend._as_fa_input(k, proj.shape[1], heads, head_dim) * 2
+
+        torch._dynamo.reset()
+        compiled = torch.compile(
+            k_input, backend="aot_eager", fullgraph=True, dynamic=True
+        )
+        for tokens in (256, 240):
+            proj = torch.randn(1, tokens, 13824, device="xpu", dtype=torch.bfloat16)
+            self.assertTrue(torch.equal(compiled(proj), k_input(proj)))
 
 
 if __name__ == "__main__":

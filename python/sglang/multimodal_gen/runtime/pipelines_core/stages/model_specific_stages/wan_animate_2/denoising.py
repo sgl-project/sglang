@@ -20,20 +20,20 @@ import torch
 from einops import rearrange
 from torch import nn
 
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGBranch,
+    CFGPolicy,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
-    run_cfg_parallel,
-)
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGBranch,
-    CFGPolicy,
-)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
+    run_cfg_parallel,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -91,6 +91,22 @@ def _is_request_state(value: object) -> bool:
 def _is_decoded_frames(value: object) -> bool:
     """``[T, H, W, C]`` uint8 frames assembled by the denoising stage."""
     return isinstance(value, np.ndarray) and value.ndim == 4 and value.dtype == np.uint8
+
+
+def _clip_decoded_frames_to_uint8(decoded_frames: torch.Tensor) -> np.ndarray:
+    """``[1, C, T, H, W]`` fp32 VAE output in nominal ``[-1, 1]`` to ``[T, H, W, C]`` uint8.
+
+    ``decode_raw`` does not clamp, and values can land slightly outside ``[-1, 1]``;
+    without the clamp here ``* 127.5`` pushes them outside ``[0, 255]`` and the cast to
+    uint8 wraps around instead of saturating.
+    """
+    return (
+        rearrange(((decoded_frames.clamp(-1, 1) + 1) * 127.5), "1 c t h w -> t h w c")
+        .detach()
+        .to(torch.uint8)
+        .cpu()
+        .numpy()
+    )
 
 
 @dataclass(kw_only=True)
@@ -427,13 +443,7 @@ class WanAnimate2DenoisingStage(DenoisingStage):
                     )
 
                 # [T, H, W, C] uint8
-                output_frames_for_clip = (
-                    rearrange(((decoded_frames + 1) * 127.5), "1 c t h w -> t h w c")
-                    .detach()
-                    .to(torch.uint8)
-                    .cpu()
-                    .numpy()
-                )
+                output_frames_for_clip = _clip_decoded_frames_to_uint8(decoded_frames)
 
                 # Drop the overlap frames the previous clip already emitted; 0 for clip 0.
                 output_frames_for_clip = output_frames_for_clip[

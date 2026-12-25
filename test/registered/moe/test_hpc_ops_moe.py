@@ -3,7 +3,8 @@
 Compares the hpc_ops fused func (hpc.fuse_moe_blockwise) against the triton
 fused_experts reference and an fp32 exact reference on realistic blockwise
 FP8 quantized weights. Skipped when HPC-Ops (https://github.com/Tencent/hpc-ops)
-is not installed or the GPU is not SM90 (the kernels ship sm90a only).
+is not installed or the GPU is not SM90. SM120 W8A8/W4A8 is covered by
+test_hpc_ops_sm120_layout.py (layout) and test/manual/quant/test_hpc_ops_sm120_moe.py.
 """
 
 import unittest
@@ -25,7 +26,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-large")
 
 # Qwen3-30B-A3B-FP8 MoE shapes.
 E, TOPK, H, I = 128, 8, 2048, 768

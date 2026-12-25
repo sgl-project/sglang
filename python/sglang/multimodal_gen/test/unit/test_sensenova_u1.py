@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import json
+import math
 import time
 from collections import deque
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,13 +15,13 @@ from transformers.cache_utils import DynamicCache
 from sglang.multimodal_gen.configs.pipeline_configs.sensenova_u1 import (
     SenseNovaU1PipelineConfig,
 )
-from sglang.multimodal_gen.configs.sample.sampling_params import DataType
 from sglang.multimodal_gen.configs.sample.sensenova_u1 import (
     SenseNovaU1SamplingParams,
 )
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_REQUEST_EXTRA_KEY,
 )
+from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.registry import (
     _get_config_info,
     get_model_info,
@@ -31,11 +33,18 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify import (
+    modeling_fm_modules,
+    modeling_qwen3,
+)
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.configuration_neo_chat import (
     NEOLLMConfig,
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.configuration_neo_vit import (
     NEOVisionConfig,
+)
+from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
+    generation_graph,
 )
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
     NEOChatModel,
@@ -51,6 +60,7 @@ from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 
     create_block_causal_mask,
     position_ids_from_indexes,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import MemorySnapshot
 from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor import (
     PipelineExecutor,
 )
@@ -63,7 +73,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.s
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.perf_logger import MemorySnapshot
 
 
 class _FakeSenseNovaModel:
@@ -71,6 +80,7 @@ class _FakeSenseNovaModel:
         self.call_kwargs = None
 
     def t2i_generate(self, tokenizer, prompt, **kwargs):
+        self.graph = generation_graph.get()
         self.call_kwargs = {"tokenizer": tokenizer, "prompt": prompt, **kwargs}
         sample = torch.tensor(
             [
@@ -352,10 +362,10 @@ def test_sensenova_u1_fused_dense_mlp_matches_original(monkeypatch):
 
     monkeypatch.setattr(mlp, "_use_npu_fused_mlp", lambda _x: True)
     monkeypatch.setattr(
-        torch.ops,
-        "npu",
+        modeling_qwen3,
+        "npu_activation_ops",
         SimpleNamespace(
-            npu_swiglu=lambda x, dim=-1: (
+            swiglu=lambda x, dim=-1: (
                 F.silu(x.chunk(2, dim=dim)[0]) * x.chunk(2, dim=dim)[1]
             )
         ),
@@ -517,7 +527,7 @@ def test_sensenova_u1_registry_resolves_local_and_hf_paths(tmp_path):
 def test_sensenova_u1_registry_requires_exact_hub_id(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.registry.maybe_download_model_index",
-        lambda _: {},
+        lambda _, *, revision=None: {},
     )
     _get_config_info.cache_clear()
     get_model_info.cache_clear()
@@ -547,7 +557,7 @@ def test_sensenova_u1_registry_does_not_route_lora_only_repositories(tmp_path):
 def test_sensenova_u1_known_adapter_only_repo_rejected_before_backend_resolution(
     monkeypatch, backend
 ):
-    def fail_model_index_download(_):
+    def fail_model_index_download(_, *, revision=None):
         raise AssertionError("adapter-only repo should not download model_index")
 
     def fail_diffusers_resolution(**_kwargs):
@@ -639,20 +649,13 @@ def test_sensenova_u1_batch_cost_tracks_resolution_steps_and_cfg():
 
 def test_sensenova_u1_multi_output_request_is_not_dynamically_batched():
     scheduler = object.__new__(Scheduler)
-    scheduler.server_args = SimpleNamespace(pipeline_config=SenseNovaU1PipelineConfig())
+    scheduler.server_args = SimpleNamespace(
+        pipeline_config=SenseNovaU1PipelineConfig(), batching_mode="dynamic"
+    )
     sampling = SenseNovaU1SamplingParams(
         prompt="a mountain lake", num_outputs_per_prompt=2
     )
-    request = SimpleNamespace(
-        is_warmup=False,
-        realtime_session_id=None,
-        session=None,
-        prompt=sampling.prompt,
-        image_path=None,
-        return_file_paths_only=False,
-        num_outputs_per_prompt=2,
-        sampling_params=sampling,
-    )
+    request = Req(sampling_params=sampling)
 
     assert not scheduler._can_dynamic_batch(request, request)
     assert (
@@ -663,11 +666,13 @@ def test_sensenova_u1_multi_output_request_is_not_dynamically_batched():
 
 def test_sensenova_u1_think_mode_request_is_dispatched_without_batching():
     scheduler = object.__new__(Scheduler)
-    scheduler.server_args = SimpleNamespace(pipeline_config=SenseNovaU1PipelineConfig())
+    scheduler.server_args = SimpleNamespace(
+        pipeline_config=SenseNovaU1PipelineConfig(), batching_mode="opt-in"
+    )
     scheduler._batch_admission = SimpleNamespace(enabled=True)
     scheduler._batch_metrics_enabled = False
     request = _make_sensenova_u1_scheduler_request(
-        "request-0", "a mountain lake", 7, think_mode=True
+        "request-0", "a mountain lake", 7, think_mode=True, allow_dynamic_batching=True
     )
     scheduler.waiting_queue = deque([(b"identity", request, time.monotonic())])
 
@@ -697,7 +702,9 @@ def test_sensenova_u1_scheduler_rejects_heterogeneous_generation_options(
     sampling_overrides,
 ):
     scheduler = object.__new__(Scheduler)
-    scheduler.server_args = SimpleNamespace(pipeline_config=SenseNovaU1PipelineConfig())
+    scheduler.server_args = SimpleNamespace(
+        pipeline_config=SenseNovaU1PipelineConfig(), batching_mode="dynamic"
+    )
     base = _make_sensenova_u1_scheduler_request("request-0", "first", 7)
     candidate = _make_sensenova_u1_scheduler_request(
         "request-1", "second", 19, **sampling_overrides
@@ -708,7 +715,9 @@ def test_sensenova_u1_scheduler_rejects_heterogeneous_generation_options(
 
 def test_sensenova_u1_scheduler_normalizes_single_output_seed_lists():
     scheduler = object.__new__(Scheduler)
-    scheduler.server_args = SimpleNamespace(pipeline_config=SenseNovaU1PipelineConfig())
+    scheduler.server_args = SimpleNamespace(
+        pipeline_config=SenseNovaU1PipelineConfig(), batching_mode="dynamic"
+    )
     requests = [
         _make_sensenova_u1_scheduler_request("request-0", "first", [7]),
         _make_sensenova_u1_scheduler_request("request-1", "second", 19),
@@ -721,7 +730,9 @@ def test_sensenova_u1_scheduler_normalizes_single_output_seed_lists():
 
 def test_sensenova_u1_scheduler_merge_and_split_preserve_request_order():
     scheduler = object.__new__(Scheduler)
-    scheduler.server_args = SimpleNamespace(pipeline_config=SenseNovaU1PipelineConfig())
+    scheduler.server_args = SimpleNamespace(
+        pipeline_config=SenseNovaU1PipelineConfig(), batching_mode="dynamic"
+    )
     requests = [
         _make_sensenova_u1_scheduler_request(
             "request-0",
@@ -1093,6 +1104,40 @@ def test_sensenova_u1_generation_stage_passes_dynamic_batch_inputs():
     assert model.call_kwargs["seed"] == [7, 19]
 
 
+def test_sensenova_u1_graph_pair_warmup_and_merged_seeds(monkeypatch):
+    """Warmup expands one seed, but serving must keep the scheduler's lane order."""
+    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
+    args = SimpleNamespace(enable_breakable_cuda_graph=True, warmup_mode="server")
+    runner = object()
+    model = _FakeSenseNovaModel()
+    model.language_model = SimpleNamespace(
+        model=SimpleNamespace(generation_graph_for_request=lambda warmup: runner)
+    )
+    stage = SenseNovaU1GenerationStage(model=model, tokenizer="tok")
+    batch = _make_sensenova_u1_scheduler_request("pair", "short", 7)
+    batch.prompt = ["short", "a longer prompt"]
+    batch.generator_device = "cpu"
+    batch.is_warmup = True
+    InputValidationStage()._generate_seeds(batch, args)
+    stage.forward(batch, args)
+    assert model.call_kwargs["seed"] == [7, 8]
+    assert model.graph == (runner, True)
+
+    batch.is_warmup = False
+    with pytest.raises(ValueError, match="one seed per prompt"):
+        stage.forward(batch, args)
+    batch.extra["dynamic_batch_seeds"] = [19, 7]
+    stage.forward(batch, args)
+    assert model.call_kwargs["seed"] == [19, 7]
+    assert model.graph == (runner, False)
+    assert generation_graph.get() is None
+
+    batch.prompt.append("third")
+    batch.extra["dynamic_batch_seeds"].append(23)
+    stage.forward(batch, args)
+    assert model.graph is None
+
+
 def test_sensenova_u1_generation_stage_rejects_batched_think_mode():
     sampling = SenseNovaU1SamplingParams(
         prompt="first prompt",
@@ -1349,3 +1394,21 @@ def test_sensenova_u1_multi_output_entrypoint_mixed_failure_fails_parent(
     assert trace_ctx.started_slices == [("gpu_forward", 2)]
     assert trace_ctx.finished_slices == [("gpu_forward", 2)]
     assert trace_ctx.finish_count == 1
+
+
+def test_sensenova_u1_timestep_frequencies_are_built_once():
+    """The host-built frequencies are uploaded once per device, not on each
+    denoising step (a pageable upload blocks the host)."""
+    modeling_fm_modules._timestep_freqs.cache_clear()
+    t = torch.tensor([0.25, 0.75])
+    half = 128
+    freqs = torch.exp(
+        -math.log(10000.0) * torch.arange(start=0, end=half, dtype=torch.float32) / half
+    )
+    args = t[:, None].float() * freqs[None]
+    expected = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    embed = modeling_fm_modules.TimestepEmbedder.timestep_embedding
+    with patch.object(modeling_fm_modules.torch, "exp", wraps=torch.exp) as exp:
+        for _ in range(3):
+            torch.testing.assert_close(embed(t, 2 * half), expected, atol=0, rtol=0)
+    assert exp.call_count == 1

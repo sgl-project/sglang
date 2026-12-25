@@ -32,7 +32,7 @@ framework-specific optimization workflow.
 - `python/sglang/kernels/ops/diffusion/modulate/indexed_modulation_triton.py`
 - `python/sglang/kernels/ops/diffusion/layout/ulysses_qkv_triton.py`
 - `python/sglang/kernels/ops/diffusion/layout/usp_relayout_jit.py`
-- `python/sglang/multimodal_gen/runtime/layers/usp.py`
+- `python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py`
 - `python/sglang/multimodal_gen/runtime/models/dits/minimax_h3.py`
 - `python/sglang/multimodal_gen/runtime/models/dits/longcat_image.py`
 - `python/sglang/multimodal_gen/runtime/models/dits/sana_video.py`
@@ -120,7 +120,8 @@ framework-specific optimization workflow.
 - Locations: `quality_gate.py`, `fused_ln_modulate.py`, `denoising.py`,
   `decoding.py`, `fast_path_gate.py`, `flux2_vae_cuda_opt.py`, and
   `wan_vae_cuda_opt.py`.
-- Behavior: `quality="lossless"` is the default exact reference path.
+- Behavior: `quality="exact"` is the bit-exact reference path; `lossless` is
+  the default.
   `quality="lossless"` and `quality="high"` mount the same validated but
   non-bit-exact DiT fusions and decode-scoped VAE rewrites. `high` is
   cumulative and may additionally enable model-owned approximate paths.
@@ -204,7 +205,7 @@ framework-specific optimization workflow.
 
 12. MiniMax-H3 packed Ulysses QKV and output relayout
 - Kernels: `pack_qkv_destination_major`, `usp_merge_heads`
-- Locations: `kernels/ops/diffusion/layout/ulysses_qkv_triton.py`, `kernels/ops/diffusion/layout/usp_relayout_jit.py`, `runtime/layers/usp.py`, and `runtime/models/dits/minimax_h3.py`
+- Locations: `kernels/ops/diffusion/layout/ulysses_qkv_triton.py`, `kernels/ops/diffusion/layout/usp_relayout_jit.py`, `runtime/layers/attention/parallel/usp.py`, and `runtime/models/dits/minimax_h3.py`
 - Use cases: one destination-major QKV pack plus one collective replaces three separately prepared Ulysses input exchanges; the output JIT kernel replaces `permute(...).contiguous()` when merging gathered heads.
 - Constraints: packed QKV fast packing requires CUDA fp16/bf16 Q/K/V with matching dtypes, contiguous head dimension, and eager execution. `usp_merge_heads` requires a nonempty contiguous 5D CUDA fp16/bf16/fp32 tensor and is disabled inside `torch.compile`.
 - Related transport: 2-rank, peer-accessible CUDA groups can use the existing IPC A2A transport; larger or unsupported groups fall back to the normal collective path.
@@ -368,6 +369,39 @@ framework-specific optimization workflow.
   `dup_up3d_add` bias case in `test_layout.py`, and
   `test_qwen_image21_vae_fast_paths.py`.
 
+19. MiniMax-H3 video VAE batched decode and output kernels
+- Kernels: `minimax_h3_vae_temporal_blend_write`, `minimax_h3_vae_denorm_clamp`.
+- Locations: `layout/minimax_h3_vae_output_jit.py` (with its `.cuh`),
+  `runtime/models/vaes/minimax_h3_video_vae/klvae.py`, `processor.py` and
+  `batching.py`, and `runtime/models/vaes/minimax_h3_vae_cuda_opt.py` (one
+  `VaeFastPathGate` shared with the fused QK RMSNorm+RoPE / cuDNN SDPA
+  attention; mounted from `optimize_vae` in `platforms/cuda.py`).
+- Not quality-gated and bit-exact (SM100+): the temporal window blend
+  written straight into the output frames and the RGB de-normalization +
+  clamp run as one kernel each at every level. The blend write spells klvae's
+  `a * (1 - w) + b * w` and the denorm `(x - mean) / std` with one fp32
+  rounding per op; `sites/bitexact_gate.py`
+  verifies each site against the eager chain on first sight and falls back for
+  good on a mismatch. The denorm kernel runs in place when the decode stage
+  owns the frames.
+- Under `quality=lossless` / `high` (`VaeFastPathGate`, decode scoped): the
+  ViT decoder blocks fuse each scaled residual add into the next RMSNorm
+  (`vae_vit.py`, CUDA only, rounding-level differences), and the
+  tiled decode runs up to `vae_config.decoder_tile_batch` (64) spatial tiles
+  and `vae_config.window_batch` (1) temporal windows per decoder forward, in
+  the original order. Batching changes cuBLAS/cuDNN algorithm selection, so it
+  stays behind the gate, which the CUDA installer registers (other platforms
+  keep one tile per forward); `exact` keeps one tile and one window per forward,
+  `--performance-mode memory` does so at every level, and FastH3 sets the tile
+  cap to 0 (all of a rank's tiles).
+- Validation: `test/registered/kernels/ops/diffusion/test_minimax_h3_vae_output.py` and
+  `multimodal_gen/test/unit/test_minimax_h3_vae_fast_path.py`.
+- Workflow rule: if a `lossless` H3 decode trace still runs one decoder
+  forward per tile, check the gate around the decode (`use_vae_fast_path`)
+  and the config caps before proposing another kernel. If the temporal blend
+  or denorm kernel is absent from an SM100+ trace, look for the first-sight
+  fallback warning.
+
 **Faster CUDA Kernel Usage Points**
 
 1. sgl-kernel RMSNorm and fused add RMSNorm
@@ -512,7 +546,7 @@ framework-specific optimization workflow.
   in `zimage.py` and `sites/fused_gate_rmsnorm_site.py`.
 - HunyuanVideo VAE and LTX upsampler GroupNorm+SiLU: `apply_group_norm_silu` in `hunyuanvae.py` and `latent_upsampler.py`; default-eligible when wrapper guards pass.
 - MiniMax-H3 indexed modulation: `_modulate_scale_shift` and `_modulate_gate` in `minimax_h3.py`, backed by `kernels/ops/diffusion/modulate/indexed_modulation_triton.py`.
-- MiniMax-H3 Ulysses relayout: `_usp_input_all_to_all_packed_qkv` and `usp_merge_heads` through `runtime/layers/usp.py`.
+- MiniMax-H3 Ulysses relayout: `_usp_input_all_to_all_packed_qkv` and `usp_merge_heads` through `runtime/layers/attention/parallel/usp.py`.
 - QK norm: `apply_qk_norm` used in `flux.py`, `flux_2.py`, `qwen_image.py`, `zimage.py`, `wanvideo.py`, `ltx_2.py`, `hunyuanvideo.py`.
 - QK norm + RoPE: `apply_qk_norm_rope` in `layernorm.py`; use this path when the model wants fused attention prep instead of separate QK norm and RoPE calls.
 - LTX2 split RoPE: `apply_ltx2_split_rotary_emb` in `ltx_2.py`.

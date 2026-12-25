@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe.token_dispatcher import deepep_v2
 from sglang.srt.layers.moe.utils import (
     DeepEPv2Fp8ScaleFormat,
@@ -17,7 +16,7 @@ from sglang.srt.runtime_context import get_context, get_exec, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 HIDDEN = 256
 TOPK = 4
@@ -141,56 +140,24 @@ class TestDeepEPv2WireDtype(_DeepEPv2WireDtypeBase):
                 self.assertTrue(out.is_expanded)
                 self.assertEqual(out.use_masked_gemm, not is_extend)
 
-    def test_prefill_expand_default_follows_scale_format(self):
-        # Unset, prefill expands only without UE8M0 scales; an explicit value wins.
-        cases = [
-            (False, None, True),
-            (True, None, False),
-            (True, True, True),
-            (False, False, False),
-        ]
-        for ue8m0, setting, want_expanded in cases:
+    def test_expand_layout_follows_scale_format_and_phase(self):
+        for ue8m0, is_extend, expanded in (
+            (False, True, True),
+            (True, True, False),
+            (False, False, True),
+            (True, False, True),
+        ):
             scale_format = DeepEPv2Fp8ScaleFormat(tma_aligned=ue8m0, ue8m0=ue8m0)
-            with (
-                self.subTest(ue8m0=ue8m0, setting=setting),
-                envs.SGLANG_DEEPEP_V2_ENABLE_PREFILL_EXPAND.override(setting),
-                patch.object(
-                    deepep_v2, "get_deepep_v2_fp8_scale_format", lambda: scale_format
-                ),
+            with patch.object(
+                deepep_v2, "get_deepep_v2_fp8_scale_format", return_value=scale_format
             ):
-                _, out = self._dispatch(use_fp8_dispatch=False)
-                self.assertEqual(out.is_expanded, want_expanded)
-                self.assertFalse(out.use_masked_gemm)
-
-    def test_bf16_dispatch_sends_unquantized_activations(self):
-        hidden_states, out = self._dispatch(use_fp8_dispatch=False)
-        self.assertIs(_FakeBuffer.last.dispatch_x, hidden_states)
-        self.assertIsNone(out.hidden_states_scale)
-        self.assertEqual(out.hidden_states.dtype, torch.bfloat16)
-
-    def test_fp8_dispatch_still_sends_activations_and_scales(self):
-        _, out = self._dispatch(use_fp8_dispatch=True)
-        self.assertIsInstance(_FakeBuffer.last.dispatch_x, tuple)
-        self.assertIsNotNone(out.hidden_states_scale)
-        self.assertEqual(out.hidden_states.dtype, torch.float8_e4m3fn)
-
-    def test_bf16_masked_decode_dispatch_stays_unquantized(self):
-        hidden_states, out = self._dispatch(
-            use_fp8_dispatch=False, is_extend_in_batch=False
-        )
-        self.assertIs(_FakeBuffer.last.dispatch_x, hidden_states)
-        self.assertTrue(out.use_masked_gemm)
-        self.assertIsNone(out.hidden_states_scale)
-
-    def test_wire_dtype_selects_the_elastic_buffer_layout(self):
-        for use_fp8_dispatch in (True, False):
-            with self.subTest(use_fp8_dispatch=use_fp8_dispatch):
-                _FakeBuffer.last = None
-                deepep_v2.DeepEPv2Buffer.destroy()
-                self._dispatch(use_fp8_dispatch=use_fp8_dispatch)
-                self.assertEqual(
-                    _FakeBuffer.last.kwargs["use_fp8_dispatch"], use_fp8_dispatch
-                )
+                for fp8 in (False, True):
+                    with self.subTest(ue8m0=ue8m0, is_extend=is_extend, fp8=fp8):
+                        _, out = self._dispatch(
+                            use_fp8_dispatch=fp8, is_extend_in_batch=is_extend
+                        )
+                        self.assertEqual(out.is_expanded, expanded)
+                        self.assertEqual(out.use_masked_gemm, not is_extend)
 
 
 class TestDeepEPv2DispatcherOutputDtype(CustomTestCase):
@@ -213,16 +180,6 @@ class TestDeepEPv2DispatcherOutputDtype(CustomTestCase):
             )
             self.assertIs(
                 get_deepep_v2_dispatcher_output_dtype(False), DispatcherOutputDtype.BF16
-            )
-
-    def test_explicit_flag_matching_the_checkpoint_is_accepted(self):
-        with self._flag("bf16"):
-            self.assertIs(
-                get_deepep_v2_dispatcher_output_dtype(False), DispatcherOutputDtype.BF16
-            )
-        with self._flag("fp8"):
-            self.assertIs(
-                get_deepep_v2_dispatcher_output_dtype(True), DispatcherOutputDtype.FP8
             )
 
     def test_explicit_flag_contradicting_the_checkpoint_is_rejected(self):

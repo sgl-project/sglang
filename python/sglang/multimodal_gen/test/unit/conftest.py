@@ -8,11 +8,21 @@ import pytest
 
 from sglang.multimodal_gen.runtime import server_args as server_args_module
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_tp_group,
     maybe_init_distributed_environment_and_model_parallel,
     model_parallel_is_initialized,
+    use_tensor_parallel_group,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
 from sglang.srt.utils.network import get_free_port_below_ephemeral
+
+# The PR workflow runs from the base branch. Keep its explicit four-GPU
+# node IDs valid while excluding these suites from recursive unit discovery.
+collect_ignore = [
+    "test_kandinsky6_sequence_parallel.py",
+    "test_kandinsky6_sr_decode_parallel.py",
+    "test_kandinsky6_sr_sequence_parallel.py",
+]
 
 
 @pytest.fixture(scope="module")
@@ -28,6 +38,22 @@ def single_process_model_parallel():
             ).items():
                 patch.setenv(key, value)
             maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
+        yield
+
+
+@pytest.fixture(scope="module")
+def srt_runtime(single_process_model_parallel):
+    """Bind the active single-rank group to a test-local SRT context."""
+    from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
+    from sglang.srt.server_args import ServerArgs as SrtServerArgs
+
+    group = get_tp_group()
+    context = create_context(
+        SrtServerArgs(model_path="dummy", tp_size=1),
+        role="diffusion_gpu_worker",
+        ranks=SpawnRanks(world_rank=0),
+    )
+    with use_context(context), use_tensor_parallel_group(group):
         yield
 
 
@@ -61,6 +87,7 @@ def _make_unit_server_args():
         comfyui_mode=False,
         disable_autocast=False,
         enable_cfg_parallel=False,
+        enable_attention_backend_autotune=False,
         enable_breakable_cuda_graph=False,
         enable_layerwise_nvtx_marker=False,
         enable_torch_compile=False,
@@ -124,8 +151,17 @@ def mock_cuda_platform(
             side_effect=get_available_gpu_memory,
         ),
         patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+            side_effect=get_available_gpu_memory,
+        ),
+        patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.enable_dit_layerwise_offload_by_default",
             return_value=True,
+        ),
+        # checkpoint sizing reads the local HF cache; tests that need it pass a size
+        patch(
+            "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+            return_value=None,
         ),
     ):
         yield
