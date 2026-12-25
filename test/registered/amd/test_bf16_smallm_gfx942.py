@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest import mock
 
@@ -34,8 +35,52 @@ def _layer(w):
     "gfx942 (MI300X / MI325X) with AITER only",
 )
 class TestBf16SmallMGfx942(CustomTestCase):
+    @staticmethod
+    def _reordered(on):
+        return mock.patch.object(
+            B.envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED, "get", return_value=on
+        )
+
     def setUp(self):
         torch.manual_seed(0)
+        env = mock.patch.dict(os.environ, {"SGLANG_ROCM_BF16_SMALLM_GFX942": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_default_on_mi300x_only(self):
+        self.addCleanup(B._is_mi300x.cache_clear)
+        switch = "SGLANG_ROCM_BF16_SMALLM_GFX942"
+        for (n, k), fast in B.REORDERED.items():
+            w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+            layer, x = _layer(w), _x(1, k, "randn")
+            method = unquant.UnquantizedLinearMethod()
+            for card, value, on in (
+                ("AMD Instinct MI300X", None, True),
+                ("AMD Instinct MI300X VF", None, True),
+                ("AMD Instinct MI325X", None, False),
+                ("AMD Instinct MI325X", "1", True),
+                ("AMD Instinct MI300X", "0", False),
+            ):
+                env = (
+                    {}
+                    if value is None
+                    else {switch: value, f"{switch}_REORDERED": value}
+                )
+                B._is_mi300x.cache_clear()
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(torch.cuda, "get_device_name", return_value=card),
+                    mock.patch.object(B.HipKernel, "launch", autospec=True) as launch,
+                ):
+                    if value is None:
+                        os.environ.pop(switch, None)
+                        os.environ.pop(f"{switch}_REORDERED", None)
+                    method.process_weights_after_loading(layer)
+                    method.apply(layer, x)
+                    self.assertEqual(launch.call_count, int(on), (n, k, card, value))
+                    if on:
+                        kernel = launch.call_args.args[0]
+                        self.assertIs(kernel, B._fns[(x.device.index, fast[0])])
 
     def test_bit_identical_to_default(self):
         for (n, k), table in B.SHAPES.items():
@@ -43,7 +88,8 @@ class TestBf16SmallMGfx942(CustomTestCase):
             for m in range(1, len(table) + 2):
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
-                    out = B.try_bf16_smallm_linear(x, w)
+                    with self._reordered(False):
+                        out = B.try_bf16_smallm_linear(x, w)
                     if m > len(table):
                         self.assertIsNone(out, f"{n=} {k=} {m=}")
                         continue
@@ -52,18 +98,16 @@ class TestBf16SmallMGfx942(CustomTestCase):
                     )
 
     def test_reordered_error_not_larger(self):
-        on = mock.patch.object(
-            B.envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED, "get", return_value=True
-        )
         for (n, k), fast in B.REORDERED.items():
             table = B.SHAPES.get((n, k), fast)
             w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
             if (n, k) not in B.SHAPES:
-                self.assertIsNone(B.try_bf16_smallm_linear(_x(1, k, "randn"), w))
+                with self._reordered(False):
+                    self.assertIsNone(B.try_bf16_smallm_linear(_x(1, k, "randn"), w))
             for m in range(1, len(table) + 2):
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
-                    with on:
+                    with self._reordered(True):
                         out = B.try_bf16_smallm_linear(x, w)
                     if m > len(table):
                         self.assertIsNone(out, f"{n=} {k=} {m=}")
@@ -73,40 +117,47 @@ class TestBf16SmallMGfx942(CustomTestCase):
                         self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=}")
                         continue
                     exact = x.double() @ w.double().t()
-                    for err in (
-                        lambda y: (y.double() - exact).norm() / exact.norm(),
-                        lambda y: (y.double() - exact).abs().mean(),
+                    for err, slack in (
+                        (lambda y: (y.double() - exact).norm(), 1.000001),
+                        (lambda y: (y.double() - exact).abs().mean(), 1.000001),
+                        (lambda y: (y.double() - exact).abs().max(), 1.0),
                     ):
                         self.assertLessEqual(
-                            err(out), err(ref) * 1.001, f"{n=} {k=} {m=} {kind}"
+                            err(out), err(ref) * slack, f"{n=} {k=} {m=} {kind}"
                         )
 
     def test_layer_takes_kernel(self):
         layer = _layer((torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16())
         method = unquant.UnquantizedLinearMethod()
+        method.process_weights_after_loading(layer)
         x = _x(4, 2048, "randn")
         with mock.patch.object(
             B, "try_bf16_smallm_linear", wraps=B.try_bf16_smallm_linear
         ) as hook:
             out = method.apply(layer, x)
             self.assertEqual(hook.call_count, 1)
+            method.apply(layer, _x(10, 2048, "randn"))
+            other = _layer(torch.zeros(4096, 512, device="cuda").bfloat16())
+            method.process_weights_after_loading(other)
+            method.apply(other, _x(1, 512, "randn"))
+            self.assertEqual(hook.call_count, 1)
         self.assertTrue(torch.equal(out, F.linear(x, layer.weight)))
 
     def test_graph_on_side_stream(self):
         w = (torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16()
         stream = torch.cuda.Stream()
-        for m in (1, 6, 16):
+        for m in (1, 6, 9):
             x = _x(m, 2048, "randn")
             graph = torch.cuda.CUDAGraph()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                self.assertIsNotNone(B.try_bf16_smallm_linear(x, w))
+                ref = B.try_bf16_smallm_linear(x, w)
                 with torch.cuda.graph(graph, stream=stream):
                     out = B.try_bf16_smallm_linear(x, w)
             out.zero_()
             graph.replay()
             torch.cuda.synchronize()
-            self.assertTrue(torch.equal(out, F.linear(x, w)), m)
+            self.assertTrue(torch.equal(out, ref), m)
 
     def test_fallback(self):
         w = (torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16()
@@ -117,7 +168,7 @@ class TestBf16SmallMGfx942(CustomTestCase):
             (unaligned, w),
             (torch.randn(4, 4096, device="cuda").bfloat16()[:, ::2], w),
             (x.view(1, 4, 2048), w),
-            (_x(4, 4096, "randn"), torch.zeros(4096, 4096, device="cuda").bfloat16()),
+            (_x(4, 512, "randn"), torch.zeros(4096, 512, device="cuda").bfloat16()),
             (x, w.t().contiguous().t()),
             (x.cpu(), w),
             (x, w.cpu()),

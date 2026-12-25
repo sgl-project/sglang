@@ -1,6 +1,7 @@
 """gfx942 BF16 GEMM for decode-sized M; bit-identical to F.linear except REORDERED."""
 
 import ctypes
+import functools
 import logging
 import os
 
@@ -17,20 +18,16 @@ KERNELS = {
     "d": ("bf16_gfx942_n4096_k2048_d.co", "glm_oproj_gfx942_d", 512, 512),
     "r": ("bf16_gfx942_n4096_k2048_r.co", "glm_oproj_gfx942_r1", 2048, 256),
     "s": ("bf16_gfx942_n4096_k2048_r.co", "glm_oproj_gfx942_r2", 2048, 256),
-    "e": ("bf16_gfx942_n6416_k4096_a.co", "glm_kda_inproj_gfx942_a", 3208, 64),
-    "f": ("bf16_gfx942_n6416_k4096_b.co", "glm_kda_inproj_gfx942_b", 6416, 128),
-    "g": ("bf16_gfx942_n6416_k4096_c.co", "glm_kda_inproj_gfx942_c", 3208, 128),
     "k": ("bf16_gfx942_n4096_k4096_a.co", "bf16_gfx942_n4096_k4096_a", 4096, 64),
     "l": ("bf16_gfx942_n4096_k4096_b.co", "bf16_gfx942_n4096_k4096_b", 4096, 256),
     "m": ("bf16_gfx942_n4096_k4096_c.co", "bf16_gfx942_n4096_k4096_c", 2048, 128),
 }
 # (N, K) -> kernel per M (index M - 1); MI300X.
 SHAPES = {
-    (4096, 2048): "aabcbddcdddddddd",
+    (4096, 2048): "aabcbddcd",
 }
 REORDERED = {
     (4096, 2048): "rs",
-    (6416, 4096): "efgg",
     (4096, 4096): "klmm",
 }
 _fns = {}
@@ -47,6 +44,22 @@ class Args(ctypes.Structure):
     ]
 
 
+@functools.cache
+def _is_mi300x():
+    return "MI300X" in torch.cuda.get_device_name()
+
+
+def _on(switch):
+    value = switch.get()
+    return _is_mi300x() if value is None else value
+
+
+def max_rows(N, K):
+    if not _on(envs.SGLANG_ROCM_BF16_SMALLM_GFX942):
+        return 0
+    return max(len(SHAPES.get((N, K), ())), len(REORDERED.get((N, K), ())))
+
+
 def try_bf16_smallm_linear(x, weight):
     """Return F.linear(x, weight) from a prebuilt kernel, or None for fallback."""
     if not (x.dim() == 2 and x.is_cuda):
@@ -54,11 +67,11 @@ def try_bf16_smallm_linear(x, weight):
     (M, K), N = x.shape, weight.shape[0]
     table = SHAPES.get((N, weight.shape[1]))
     fast = REORDERED.get((N, weight.shape[1]))
-    if fast and M <= len(fast) and envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED.get():
+    if fast and M <= len(fast) and _on(envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED):
         table = fast
     if not (
         table is not None
-        and envs.SGLANG_ROCM_BF16_SMALLM_GFX942.get()
+        and _on(envs.SGLANG_ROCM_BF16_SMALLM_GFX942)
         and 1 <= M <= len(table)
         and K == weight.shape[1]
         and x.dtype == torch.bfloat16
