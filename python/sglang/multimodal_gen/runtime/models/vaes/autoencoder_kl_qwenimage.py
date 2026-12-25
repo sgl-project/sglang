@@ -1,5 +1,6 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Optional, Tuple, Union
@@ -14,7 +15,6 @@ from diffusers.models.autoencoders.vae import (
     DiagonalGaussianDistribution,
 )
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
-
 from sglang.multimodal_gen.configs.models.vaes.qwenimage import QwenImageVAEConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
@@ -43,16 +43,31 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     remap_official_wan_vae_state_key,
 )
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import _weight_key
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 if current_platform.is_cuda():
     try:
-        from sglang.kernels.ops.diffusion import cat_pad_channels_last_3d
+        from sglang.kernels.ops.diffusion import (
+            bias_residual_add,
+            can_use_bias_residual_add,
+            can_use_conv_bias_epilogue,
+            cat_pad_channels_last_3d,
+            conv_bias_epilogue,
+        )
     except ImportError:  # pragma: no cover
+        bias_residual_add = None
+        can_use_bias_residual_add = None
+        can_use_conv_bias_epilogue = None
         cat_pad_channels_last_3d = None
+        conv_bias_epilogue = None
 else:
+    bias_residual_add = None
+    can_use_bias_residual_add = None
+    can_use_conv_bias_epilogue = None
     cat_pad_channels_last_3d = None
+    conv_bias_epilogue = None
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
 
@@ -169,7 +184,72 @@ class QwenImageCausalConv3d(nn.Conv3d):
         )
         self.padding = (0, 0, 0)
 
+    def _can_use_t1_conv2d(self, x: torch.Tensor, cache_x) -> bool:
+        gate = getattr(self, "_sgl_gate", None)
+        return (
+            gate is not None
+            and gate.enabled
+            and cache_x is None
+            and x.dim() == 5
+            and x.shape[2] == 1
+            and x.is_cuda
+            and not torch.compiler.is_compiling()
+            and self.stride[0] == 1
+            and self.dilation[0] == 1
+            and self._padding[4] == self.kernel_size[0] - 1
+            and self._padding[5] == 0
+            and self._padding[0] == self._padding[1]
+            and self._padding[2] == self._padding[3]
+        )
+
+    def _t1_conv2d_weight(self) -> torch.Tensor:
+        w = self.weight
+        key = _weight_key(w)
+        cached = getattr(self, "_sgl_folded", None)
+        if cached is not None and getattr(self, "_sgl_folded_key", None) == key:
+            return cached
+        w2d = w[:, :, -1, :, :].contiguous(memory_format=torch.channels_last)
+        if not torch.cuda.is_current_stream_capturing() and hasattr(
+            self, "_sgl_folded"
+        ):
+            self._sgl_folded = w2d
+            self._sgl_folded_key = key
+        return w2d
+
+    def _forward_t1_conv2d(
+        self, x: torch.Tensor, *, with_bias: bool = True
+    ) -> torch.Tensor:
+        x2d = x.squeeze(2)
+        if not x2d.is_contiguous(memory_format=torch.channels_last):
+            x2d = x2d.contiguous(memory_format=torch.channels_last)
+        w2d = self._t1_conv2d_weight()
+        bias = self.bias if with_bias else None
+        # Defer bias on NHWC outputs to the vectorized Triton bias epilogue
+        # instead of aten's unvectorized NHWC bias add kernel.
+        defer_epilogue = (
+            bias is not None
+            and can_use_conv_bias_epilogue is not None
+            and x2d.dtype == torch.bfloat16
+        )
+        y2d = F.conv2d(
+            x2d,
+            w2d,
+            None if defer_epilogue else bias,
+            stride=(self.stride[1], self.stride[2]),
+            padding=(self._padding[2], self._padding[0]),
+            dilation=(self.dilation[1], self.dilation[2]),
+            groups=self.groups,
+        )
+        y = y2d.unsqueeze(2)
+        if defer_epilogue:
+            if can_use_conv_bias_epilogue(y, bias):
+                return conv_bias_epilogue(y, bias)
+            return y + bias.to(y.dtype).view(1, -1, 1, 1, 1)
+        return y
+
     def forward(self, x, cache_x=None):
+        if self._can_use_t1_conv2d(x, cache_x):
+            return self._forward_t1_conv2d(x, with_bias=True)
         padding = list(self._padding)
         if (
             any(padding)
@@ -395,15 +475,27 @@ class QwenImageResidualBlock(nn.Module):
         x = self.norm1(x)
         x = self.nonlinearity(x)
 
+        defer_conv1_bias = (
+            feat_cache is None
+            and type(self.conv1) is QwenImageCausalConv3d
+            and self.conv1.bias is not None
+            and self.conv1._can_use_t1_conv2d(x, None)
+            and getattr(self.norm2, "_sgl_gate", None) is not None
+        )
         if feat_cache is not None:
             idx = feat_idx[0]
             x = _run_cached_causal_conv(self.conv1, x, feat_cache, idx)
             feat_idx[0] += 1
+        elif defer_conv1_bias:
+            x = self.conv1._forward_t1_conv2d(x, with_bias=False)
         else:
             x = self.conv1(x)
 
         # Second normalization and activation
-        x = self.norm2(x)
+        if defer_conv1_bias:
+            x = self.norm2(x, conv_bias=self.conv1.bias)
+        else:
+            x = self.norm2(x)
         x = self.nonlinearity(x)
 
         # Dropout
@@ -413,6 +505,16 @@ class QwenImageResidualBlock(nn.Module):
             idx = feat_idx[0]
             x = _run_cached_causal_conv(self.conv2, x, feat_cache, idx)
             feat_idx[0] += 1
+        elif (
+            type(self.conv2) is QwenImageCausalConv3d
+            and self.conv2.bias is not None
+            and self.conv2._can_use_t1_conv2d(x, None)
+            and can_use_bias_residual_add is not None
+        ):
+            y = self.conv2._forward_t1_conv2d(x, with_bias=False)
+            if can_use_bias_residual_add(y, self.conv2.bias, h):
+                return bias_residual_add(y, self.conv2.bias, h)
+            return y + self.conv2.bias.to(y.dtype).view(1, -1, 1, 1, 1) + h
         else:
             x = self.conv2(x)
 
@@ -454,7 +556,37 @@ class QwenImageAttentionBlock(nn.Module):
         q, k, v = qkv.chunk(3, dim=-1)
 
         # apply attention
-        x = F.scaled_dot_product_attention(q, k, v)
+        gate = getattr(self, "_sgl_gate", None)
+        seq_len = height * width
+        if (
+            gate is not None
+            and gate.enabled
+            and x.is_cuda
+            and not torch.compiler.is_compiling()
+            and channels > 256
+            and seq_len >= 16384
+            and q.dtype in (torch.bfloat16, torch.float16)
+        ):
+            # head_dim > 256 (e.g. 384/512) exceeds FlashAttention/cuDNN's max
+            # head_dim=256 and falls back to an SM80 memory-efficient kernel.
+            # Chunked cuBLAS GEMMs + softmax hit tensor-core throughput (~3.3x
+            # faster at 2K) with >110 dB PSNR while bounding scratch <=512 MiB.
+            bq = max(
+                256,
+                min(4096, (512 * 1024 * 1024) // max(seq_len * q.element_size(), 1)),
+            )
+            qs = q * (1.0 / math.sqrt(channels))
+            kt = k.contiguous().transpose(-2, -1)
+            vc = v.contiguous()
+            attn_out = torch.empty_like(q)
+            for start in range(0, seq_len, bq):
+                end = min(start + bq, seq_len)
+                scores = torch.matmul(qs[:, :, start:end, :], kt)
+                probs = torch.softmax(scores, dim=-1)
+                attn_out[:, :, start:end, :] = torch.matmul(probs, vc)
+            x = attn_out
+        else:
+            x = F.scaled_dot_product_attention(q, k, v)
 
         x = (
             x.squeeze(1)
@@ -1032,6 +1164,10 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         if self.use_tiling and (width > self.tile_sample_min_width or height > self.tile_sample_min_height):
             return self.tiled_encode(x)
 
+        if num_frame == 1:
+            out = self.encoder(x, feat_cache=None)
+            return self.quant_conv(out)
+
         iter_ = 1 + (num_frame - 1) // 4
         with self._fresh_feature_cache():
             for i in range(iter_):
@@ -1108,6 +1244,11 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
 
         if self.use_tiling and (width > tile_latent_min_width or height > tile_latent_min_height):
             return self.tiled_decode(z).sample
+
+        gate = getattr(getattr(self.decoder, "norm_out", None), "_sgl_gate", None)
+        if num_frame == 1 and gate is not None and gate.enabled:
+            x = self.post_quant_conv(z)
+            return self.decoder(x, feat_cache=None)
 
         with self._fresh_feature_cache():
             x = self.post_quant_conv(z)
