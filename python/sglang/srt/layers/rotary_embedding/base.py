@@ -476,9 +476,9 @@ class RotaryEmbedding(BaseFusedOp):
         """``q_out``: a buffer shaped like ``query`` in another dtype (e.g. fp8)
         that receives the rotated query, cast to its dtype; the caller uses it
         as the query. The JIT kernel writes it directly for full-head rotary
-        and leaves ``query`` untouched; every other path rotates ``query`` and
-        casts it into ``q_out``."""
-        # q_out the JIT kernel writes itself
+        and leaves ``query`` untouched, as does the HIP fused KV-store kernel;
+        every other path rotates ``query`` and casts it into ``q_out``."""
+        # q_out a kernel writes itself
         jit_q_out = None
         if not self.use_fallback_kernel:
             batch_size = positions.size(0)
@@ -500,8 +500,7 @@ class RotaryEmbedding(BaseFusedOp):
             )
         else:
             if fused_set_kv_buffer_arg is not None and _is_hip:
-                extra_args = dict(fused_set_kv_buffer_arg)
-                q_out_dtype = extra_args.pop("q_out_dtype", None)
+                extra_args = fused_set_kv_buffer_arg
                 k_cache = fused_set_kv_buffer_arg["key_cache"]
                 # 5D SHUFFLE pool feeds raw (N, H, D/x, page, x) K cache;
                 # NHD 3D pool feeds the legacy 4D paged view. Auto-detect.
@@ -518,11 +517,10 @@ class RotaryEmbedding(BaseFusedOp):
                 tokens = key.shape[0]
                 query = query.view(tokens, -1, qk_head_dim)
 
+                # The fused kernel writes q_out itself, saturating to its fp8 range.
                 fused_q_out = query
-                if q_out_dtype is not None:
-                    fused_q_out = torch.empty(
-                        query.shape, dtype=q_out_dtype, device=query.device
-                    )
+                if q_out is not None:
+                    fused_q_out = jit_q_out = q_out.view(query.shape)
 
                 query, key, k_cache, v_cache = fused_qk_rope_reshape_and_cache(
                     q=query,

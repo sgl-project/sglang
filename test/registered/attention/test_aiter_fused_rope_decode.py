@@ -115,6 +115,7 @@ def test_native_writer_backend_decode_graph(gfx1250, window):
         tp_q_head_num=qh,
         tp_k_head_num=kh,
         tp_v_head_num=kh,
+        head_dim=d,
         qk_head_dim=d,
         v_head_dim=d,
         is_cross_attention=False,
@@ -124,6 +125,9 @@ def test_native_writer_backend_decode_graph(gfx1250, window):
         k_scale=k_scale,
         v_scale=v_scale,
         rope_output_dtype=None,
+        # RoPE runs in the fused KV-store writer below.
+        rotary_emb=SimpleNamespace(can_fuse_kv_store=lambda head_dim: True),
+        allow_fused_kv_store=True,
     )
     batch = SimpleNamespace(
         forward_mode=ForwardMode.DECODE,
@@ -132,7 +136,7 @@ def test_native_writer_backend_decode_graph(gfx1250, window):
         seq_lens=seq_lens,
         out_cache_loc=slots,
     )
-    assert backend.get_fused_rope_q_dtype(layer, batch, kc, vc) == fp8_dtype
+    assert backend.fp8_query_dtype(layer, batch) == fp8_dtype
 
     def writer(output, key_cache, value_cache):
         return fused_qk_rope_reshape_and_cache(

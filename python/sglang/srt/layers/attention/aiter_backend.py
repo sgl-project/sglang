@@ -1440,14 +1440,17 @@ class AiterAttnBackend(AttentionBackend):
             and not layer.is_cross_attention
         )
 
-    def get_fused_rope_q_dtype(
-        self, layer, forward_batch, key_cache, value_cache
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> Optional[torch.dtype]:
+        # Only the fused RoPE + KV-write kernel produces this Q: it saturates like
+        # _quantize_q_fp8 at the unit static scale. A layer whose RoPE runs
+        # elsewhere keeps its 16-bit Q and the quantizer below.
         if (
             self._rope_fp8_q_applies(layer, forward_batch)
-            and key_cache.ndim == value_cache.ndim == 4
-            and key_cache.shape[1] == value_cache.shape[1] == self.page_size
-            and key_cache.dtype == value_cache.dtype == self.kv_cache_dtype
+            and layer.rotary_emb is not None
+            and layer.allow_fused_kv_store
+            and layer.rotary_emb.can_fuse_kv_store(layer.head_dim)
             and layer.rope_output_dtype in (None, self.kv_cache_dtype)
         ):
             return self.kv_cache_dtype
@@ -6310,8 +6313,7 @@ class AiterAttnBackend(AttentionBackend):
         # branch below; only the non-MLA path takes FP8 Q from the fused RoPE writer.
         if not self.use_mla and q.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             assert (
-                q.dtype == self.kv_cache_dtype
-                and self._rope_fp8_q_applies(layer, forward_batch)
+                q.dtype == self.fp8_query_dtype(layer, forward_batch)
                 and not save_kv_cache
             ), "FP8 decode Q must be requested by the consuming attention backend"
             prepared_q_descale = self.q_scale

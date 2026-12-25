@@ -12,14 +12,26 @@ import sglang.srt.layers.attention.fused_set_kv_buffer as model_utils
 import sglang.srt.layers.rotary_embedding.base as rotary_base
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+from sglang.srt.layers import radix_attention
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+class _FusedRope:
+    """Module dispatch stand-in: calls RotaryEmbedding's HIP fused KV-store branch."""
+
+    use_fallback_kernel = True
+    cos_sin_cache = None
+    is_neox_style = True
+
+    def can_fuse_kv_store(self, head_dim):
+        return True
+
+    def __call__(self, *args, **kwargs):
+        return rotary_base.RotaryEmbedding.forward_cuda(self, *args, **kwargs)
 
 
 def _runner():
@@ -91,6 +103,7 @@ def case(monkeypatch):
         tp_q_head_num=4,
         tp_k_head_num=2,
         tp_v_head_num=2,
+        head_dim=64,
         qk_head_dim=64,
         v_head_dim=64,
         is_cross_attention=False,
@@ -100,6 +113,8 @@ def case(monkeypatch):
         k_scale=backend.k_scale,
         v_scale=backend.v_scale,
         rope_output_dtype=None,
+        rotary_emb=_FusedRope(),
+        allow_fused_kv_store=True,
     )
     batch = SimpleNamespace(
         forward_mode=ForwardMode.DECODE,
@@ -114,8 +129,8 @@ def case(monkeypatch):
 
 
 def dtype_for(case):
-    backend, layer, batch, kc, vc = case
-    return backend.get_fused_rope_q_dtype(layer, batch, kc, vc)
+    backend, layer, batch, _, _ = case
+    return backend.fp8_query_dtype(layer, batch)
 
 
 @pytest.mark.parametrize(
@@ -131,6 +146,10 @@ def dtype_for(case):
         (1, "is_cross_attention", True),
         (1, "v_head_dim", 128),
         (1, "tp_v_head_num", 1),
+        # RoPE outside the fused writer (a model's own call) keeps 16-bit Q.
+        (1, "rotary_emb", None),
+        (1, "allow_fused_kv_store", False),
+        (1, "rope_output_dtype", torch.bfloat16),
         (2, "forward_mode", ForwardMode.EXTEND),
         (2, "forward_mode", ForwardMode.MIXED),
         (2, "forward_mode", ForwardMode.TARGET_VERIFY),
@@ -165,26 +184,16 @@ def test_mla_fp8_q_is_not_rejected(case):
     torch.testing.assert_close(output, expected.flatten(1))
 
 
-def test_unsupported_device_arena_and_layout(case, monkeypatch):
-    backend, layer, batch, kc, vc = case
+def test_unsupported_device_arena_and_rope(case, monkeypatch):
+    backend, layer, _, _, _ = case
     monkeypatch.setattr(aiter_backend, "_is_gfx1250_device", lambda: False)
     assert dtype_for(case) is None
     monkeypatch.setattr(aiter_backend, "_is_gfx1250_device", lambda: True)
     backend.token_to_kv_pool.requires_physical_write_loc = True
     assert dtype_for(case) is None
     backend.token_to_kv_pool.requires_physical_write_loc = False
-    assert backend.get_fused_rope_q_dtype(layer, batch, kc.flatten(0, 1), vc) is None
-    assert backend.get_fused_rope_q_dtype(layer, batch, kc, vc.bfloat16()) is None
-
-
-def test_hybrid_uses_the_consuming_backend(case):
-    backend, layer, batch, kc, vc = case
-    # HybridAttnBackend reads the spec bag in __init__; it is unpublished here.
-    with get_context().override_server_args():
-        hybrid = HybridAttnBackend(_runner(), AttentionBackend(), backend)
-    assert hybrid.get_fused_rope_q_dtype(layer, batch, kc, vc) == backend.kv_cache_dtype
-    batch.forward_mode = ForwardMode.EXTEND
-    assert hybrid.get_fused_rope_q_dtype(layer, batch, kc, vc) is None
+    layer.rotary_emb.can_fuse_kv_store = lambda head_dim: False
+    assert dtype_for(case) is None
 
 
 @pytest.mark.parametrize("wrong_dtype", [False, True])
@@ -210,27 +219,35 @@ def test_unrequested_fp8_q_is_rejected_before_reshape(case, wrong_dtype):
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("output_dtype", [None, torch.bfloat16])
 def test_writer_to_unified_attention_contract(case, monkeypatch, enabled, output_dtype):
-    backend, layer, batch, _, _ = case
+    backend, _, batch, _, _ = case
     backend._rope_fp8_q_enabled = enabled
-    layer.rope_output_dtype = output_dtype
     fused_q = enabled and output_dtype is None
+    layer = radix_attention.RadixAttention(
+        4, 64, 0.125, 2, 0, rotary_emb=_FusedRope(), rope_output_dtype=output_dtype
+    )
+    layer.k_scale, layer.v_scale = backend.k_scale, backend.v_scale
+    # The backend's decode entry; its generic forward() dispatch is not under test.
+    consumer = SimpleNamespace(
+        fp8_query_dtype=backend.fp8_query_dtype,
+        forward=lambda q, k, v, layer, batch, save_kv_cache: backend.forward_decode(
+            q, k, v, layer, batch, save_kv_cache=save_kv_cache
+        ),
+    )
+    monkeypatch.setattr(radix_attention, "get_attn_backend", lambda: consumer)
+    monkeypatch.setattr(radix_attention, "padded_extend_real_tokens", lambda *_: None)
+    monkeypatch.setattr(model_utils, "enable_fused_set_kv_buffer", lambda _: True)
     monkeypatch.setattr(model_utils, "_is_hip", True)
-    monkeypatch.setattr(model_utils, "get_attn_backend", lambda: backend)
     monkeypatch.setattr(
         model_utils, "get_token_to_kv_pool", lambda: backend.token_to_kv_pool
     )
     monkeypatch.setattr(model_utils, "get_kv_layers", lambda: backend.kv_layers)
-    q = torch.randn(2, 256, dtype=torch.bfloat16)
-    k = torch.randn(2, 128, dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    args = model_utils.create_fused_set_kv_buffer_arg(v, layer, batch)
-    before = q.clone()
+    written = {}
 
     def writer(**kwargs):
-        # Stand in for GPU RoPE: inspect allocation, preserve the returned view,
-        # and keep input Q untouched when a separate FP8 output was requested.
+        # Stand in for GPU RoPE: fill the requested output and return its view.
         output = kwargs["q_out"]
         output.copy_(kwargs["q"])
+        written["q_out"] = output
         return (
             output.view(2, -1),
             kwargs["k_out"],
@@ -242,21 +259,19 @@ def test_writer_to_unified_attention_contract(case, monkeypatch, enabled, output
     monkeypatch.setattr(
         rotary_base, "fused_qk_rope_reshape_and_cache", writer, raising=False
     )
-    rotary = SimpleNamespace(
-        use_fallback_kernel=True, cos_sin_cache=None, is_neox_style=True
+    quant = Mock(
+        side_effect=lambda q, scale: (q.to(backend.kv_cache_dtype), backend.q_scale)
     )
-    q_out, _ = rotary_base.RotaryEmbedding.forward_cuda(
-        rotary, torch.arange(2), q, k, fused_set_kv_buffer_arg=args
-    )
-    torch.testing.assert_close(q, before)
-    assert ("q_out_dtype" in args) is fused_q  # the writer never mutates args
-    quant = Mock(return_value=(q_out.to(backend.kv_cache_dtype), backend.k_scale))
     attention = Mock()
     monkeypatch.setattr(aiter_backend, "scaled_fp8_quant", quant)
     monkeypatch.setattr(aiter_backend, "unified_attention", attention, raising=False)
-    # Views/copies between RoPE and attention keep the stateless contract.
-    q_out = q_out.view(2, 4, 64).clone()
-    backend.forward_decode(q_out, None, None, layer, batch, save_kv_cache=False)
+    q = torch.randn(2, 256, dtype=torch.bfloat16)
+    k = torch.randn(2, 128, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    before = q.clone()
+    layer(q, k, v, batch, positions=torch.arange(2))
+    torch.testing.assert_close(q, before)
+    assert (written["q_out"].dtype == backend.kv_cache_dtype) is fused_q
     assert quant.call_count == (0 if fused_q else 1)
     observed = attention.call_args.kwargs
     assert observed["q"].dtype == backend.kv_cache_dtype
