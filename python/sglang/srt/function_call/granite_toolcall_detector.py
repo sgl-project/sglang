@@ -68,6 +68,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
         self._args_open: bool = False
         self._in_call: bool = False
         self._active_func: Optional[str] = None
+        self._active_param_schemas: dict = {}
+        self._active_root_schema: dict = {}
 
     def has_tool_call(self, text: str) -> bool:
         return self.call_open in text
@@ -226,6 +228,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                         parameter_prefix=self.param_open,
                         parameter_end=self.param_close,
                         function_end=self.func_close,
+                        expected_parameters=schema_map,
                     ):
                         args[pname] = self._coerce(
                             self._trim_value(pvalue),
@@ -298,6 +301,10 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 self._params_emitted = 0
                 self._args_open = False
                 self._active_func = func_name
+                (
+                    self._active_param_schemas,
+                    self._active_root_schema,
+                ) = self._lookup_param_schema(func_name, tools)
 
                 calls.append(
                     ToolCallItem(
@@ -319,6 +326,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                     parameter_prefix=self.param_open,
                     parameter_end=self.param_close,
                     function_end=self.func_close,
+                    expected_parameters=self._active_param_schemas,
                 )
                 if boundary is None:
                     break
@@ -333,11 +341,12 @@ class GraniteToolCallDetector(BaseFormatDetector):
                     )
                     self._args_open = True
 
-                schema_map, root_schema = self._lookup_param_schema(
-                    self._active_func, tools
-                )
                 typed = self._coerce(
-                    value, pname, schema_map, self._active_func, root_schema
+                    value,
+                    pname,
+                    self._active_param_schemas,
+                    self._active_func,
+                    self._active_root_schema,
                 )
                 piece = f"{json.dumps(pname)}: {json.dumps(typed, ensure_ascii=False)}"
                 if self._params_emitted > 0:
@@ -362,6 +371,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 )
                 self._cursor += len(self.func_close)
                 self._active_func = None
+                self._active_param_schemas = {}
+                self._active_root_schema = {}
                 continue
 
             # </tool_call>

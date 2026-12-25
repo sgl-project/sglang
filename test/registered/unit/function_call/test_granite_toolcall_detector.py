@@ -141,9 +141,38 @@ class TestGraniteToolCallDetector(CustomTestCase):
             "<parameter=text>\nhi\n</parameter>\n"
             "</function>\n</tool_call>"
         )
+        inline_known_name_text = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nreadme.txt\n</parameter>\n"
+            "<parameter=text>\nUse <parameter=text>hello</parameter> here.\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        line_start_unknown_name_text = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nreadme.txt\n</parameter>\n"
+            "<parameter=text>\nThe grammar uses:\n"
+            "<parameter=other>\nhello\n</parameter>\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
         cases = [
             ("nested_tags", nested_text, {"path": "functions.xml", "text": file_text}),
             ("missing_close", missing_close_text, {"path": "a.txt", "text": "hi"}),
+            (
+                "inline_known_name",
+                inline_known_name_text,
+                {
+                    "path": "readme.txt",
+                    "text": "Use <parameter=text>hello</parameter> here.",
+                },
+            ),
+            (
+                "line_start_unknown_name",
+                line_start_unknown_name_text,
+                {
+                    "path": "readme.txt",
+                    "text": "The grammar uses:\n<parameter=other>\nhello\n</parameter>",
+                },
+            ),
         ]
 
         for case_name, text, expected in cases:

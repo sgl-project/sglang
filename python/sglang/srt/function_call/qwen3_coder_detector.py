@@ -54,6 +54,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         # Initialize attributes that were missing in the original PR
         self.current_func_name: Optional[str] = None
+        self.current_param_config: dict = {}
+        self.current_root_schema: dict = {}
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
@@ -214,6 +216,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                         parameter_prefix=self.parameter_prefix,
                         parameter_end=self.parameter_end_token,
                         function_end=self.function_end_token,
+                        expected_parameters=param_config,
                     ):
                         # Remove prefixing and trailing \n
                         if p_val.startswith("\n"):
@@ -290,6 +293,10 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     self.current_tool_param_count = 0
                     self.json_started = False
                     self.current_func_name = func_name
+                    (
+                        self.current_param_config,
+                        self.current_root_schema,
+                    ) = self._get_arguments_config(func_name, tools)
 
                     calls.append(
                         ToolCallItem(
@@ -319,6 +326,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                         parameter_prefix=self.parameter_prefix,
                         parameter_end=self.parameter_end_token,
                         function_end=self.function_end_token,
+                        expected_parameters=self.current_param_config,
                     )
                     if boundary is not None:
                         end_pos, end_token_len = boundary
@@ -343,15 +351,12 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             )
                             self.json_started = True
 
-                        param_config, parameters = self._get_arguments_config(
-                            self.current_func_name, tools
-                        )
                         converted_val = self._convert_param_value(
                             raw_value,
                             param_name,
-                            param_config,
+                            self.current_param_config,
                             self.current_func_name,
-                            parameters,
+                            self.current_root_schema,
                         )
 
                         # Construct JSON fragment: "key": value
@@ -393,6 +398,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
                 self.parsed_pos += len(self.function_end_token)
                 self.current_func_name = None
+                self.current_param_config = {}
+                self.current_root_schema = {}
                 continue
 
             # -------------------------------------------------------

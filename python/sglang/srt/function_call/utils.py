@@ -94,6 +94,50 @@ def _xml_tag_followed_by(
     )
 
 
+def _find_next_xml_parameter(
+    value: str,
+    *,
+    parameter_prefix: str,
+    expected_parameters: Optional[Iterable[str]],
+) -> Optional[int]:
+    """Find the next plausible structural ``<parameter=...>`` tag.
+
+    A ``<parameter=...>`` inside a value can be literal content (for example,
+    when the tool writes documentation for this same format). Missing-close
+    recovery only accepts a tag that starts a line (optionally indented) and,
+    when the tool schema is available, names one of the current function's
+    parameters.
+    """
+    expected = set(expected_parameters) if expected_parameters else None
+    search = 0
+    while True:
+        pos = value.find(parameter_prefix, search)
+        if pos == -1:
+            return None
+
+        line_start = not value[:pos].rsplit("\n", 1)[-1].strip(" \t")
+        if not line_start:
+            search = pos + len(parameter_prefix)
+            continue
+
+        name_start = pos + len(parameter_prefix)
+        name_end = value.find(">", name_start)
+        if name_end == -1:
+            return None
+
+        name = value[name_start:name_end]
+        if (
+            not name
+            or "<" in name
+            or "\n" in name
+            or "\r" in name
+            or (expected is not None and name not in expected)
+        ):
+            search = pos + len(parameter_prefix)
+            continue
+        return pos
+
+
 def find_xml_parameter_end(
     value: str,
     *,
@@ -101,6 +145,7 @@ def find_xml_parameter_end(
     parameter_end: str,
     function_end: str,
     allow_end: bool = False,
+    expected_parameters: Optional[Iterable[str]] = None,
 ) -> Optional[Tuple[int, int]]:
     """Find the structural end of an XML-style parameter value.
 
@@ -109,7 +154,11 @@ def find_xml_parameter_end(
     next structural tag (or the end of a complete non-streaming body). Return
     ``(end_pos, consume_len)`` or ``None`` when more streamed text is needed.
     """
-    next_param = value.find(parameter_prefix)
+    next_param = _find_next_xml_parameter(
+        value,
+        parameter_prefix=parameter_prefix,
+        expected_parameters=expected_parameters,
+    )
 
     # A structural </function> is both the missing-</parameter> fallback and a
     # hard boundary: never let a later call's <parameter= win over it.
@@ -129,7 +178,7 @@ def find_xml_parameter_end(
             break
         search = pos + len(function_end)
 
-    next_param_is_inside_function = next_param != -1 and (
+    next_param_is_inside_function = next_param is not None and (
         structure_end is None or next_param < structure_end
     )
 
@@ -145,12 +194,16 @@ def find_xml_parameter_end(
             (parameter_prefix, function_end, "</tool_call>", "<tool_call>"),
             allow_end,
         ):
-            if next_param_is_inside_function and next_param < pos:
+            if (
+                next_param_is_inside_function
+                and next_param is not None
+                and next_param < pos
+            ):
                 return next_param, 0
             return pos, len(parameter_end)
         search = after
 
-    if next_param_is_inside_function:
+    if next_param_is_inside_function and next_param is not None:
         return next_param, 0
     if structure_end is not None:
         return structure_end, 0
@@ -207,6 +260,7 @@ def iter_xml_parameters(
     parameter_prefix: str,
     parameter_end: str,
     function_end: str,
+    expected_parameters: Optional[Iterable[str]] = None,
 ) -> Iterable[Tuple[str, str]]:
     """Yield ``(name, raw_value)`` pairs from XML-style tool parameters."""
     search = 0
@@ -226,6 +280,7 @@ def iter_xml_parameters(
             parameter_end=parameter_end,
             function_end=function_end,
             allow_end=True,
+            expected_parameters=expected_parameters,
         )
         assert boundary is not None
         end_pos, consume = boundary
