@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from functools import lru_cache
 from math import isqrt, prod
 from typing import Optional, cast
@@ -78,6 +79,17 @@ def should_run_spatial_shard_parallel_decode(
     return world_size > 1 and should_use_spatial_shard_parallel_decode(
         config, z, world_size
     )
+
+
+class PartialLoadVAEMixin:
+    """Derives ``checkpoint_key_filter`` from optional submodules registered as ``None``."""
+
+    @property
+    def checkpoint_key_filter(self) -> Callable[[str], bool] | None:
+        skipped = tuple(
+            f"{name}." for name, module in self._modules.items() if module is None
+        )
+        return (lambda key: not key.startswith(skipped)) if skipped else None
 
 
 class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):

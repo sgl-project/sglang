@@ -34,7 +34,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
 )
 from sglang.multimodal_gen.runtime.loader.skipped_component import (
     SkippedVAEStub,
-    is_skipped_component,
+    is_encoder_only_vae,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
     VAE_COMPONENT_TYPES,
@@ -54,6 +54,7 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args.server_args import VAELoadMode
 from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     get_diffusers_component_config,
@@ -336,6 +337,8 @@ def _hold_decoder_weights_in_decode_dtype(
     """
     component_type = component_type or _normalize_component_type(component_name)
     if component_type not in ("vae", "video_vae"):
+        return
+    if getattr(vae, "decoder", None) is None:
         return
     if envs.SGLANG_DIFFUSION_DISABLE_EARLY_VAE_DECODER_CAST:
         return
@@ -627,6 +630,7 @@ class VAELoader(WeightOverrideComponentLoader):
 
     component_names = list(VAE_COMPONENT_TYPES)
     expected_library = "diffusers"
+    supports_encoder_only_vae_load = True
 
     def _resolve_vae_config_and_dtype(
         self, server_args: ServerArgs, component_name: str
@@ -681,11 +685,20 @@ class VAELoader(WeightOverrideComponentLoader):
             0.0,
         )
 
+    def validate_native_fallback(
+        self, server_args: ServerArgs, component_name: str
+    ) -> None:
+        if server_args.vae_load_mode == VAELoadMode.ENCODER_ONLY.value:
+            raise ComponentCheckpointUnsupportedError(
+                "--vae-load-mode encoder_only is not supported for native "
+                f"library fallback on VAE component {component_name!r}"
+            )
+
     def load(self, component_model_path, server_args, component_name, *args, **kwargs):
         result = super().load(
             component_model_path, server_args, component_name, *args, **kwargs
         )
-        if not is_skipped_component(result[0]):
+        if server_args.vae_load_mode == VAELoadMode.FULL.value:
             from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
                 maybe_load_light_decoder,
             )
@@ -772,7 +785,11 @@ class VAELoader(WeightOverrideComponentLoader):
         component_type, vae_config, vae_precision, vae_dtype = (
             self._resolve_vae_config_and_dtype(server_args, component_name)
         )
+        encoder_only = server_args.vae_load_mode == VAELoadMode.ENCODER_ONLY.value
         vae_config.update_model_arch(config)
+        if encoder_only:
+            vae_config.load_encoder = True
+            vae_config.load_decoder = False
         if hasattr(vae_config, "post_init"):
             # NOTE: some post init logics are only available after updated with config
             vae_config.post_init()
@@ -800,6 +817,11 @@ class VAELoader(WeightOverrideComponentLoader):
                 "consume a weights-only override"
             )
         if auto_model_map and not native_only:
+            if encoder_only:
+                raise ComponentCheckpointUnsupportedError(
+                    "--vae-load-mode encoder_only is not supported for custom "
+                    f"auto_map VAE component {component_name!r}"
+                )
             if not server_args.trust_remote_code:
                 raise ComponentCheckpointUnsupportedError(
                     f"{component_name!r} uses custom auto_map code; "
@@ -900,11 +922,18 @@ class VAELoader(WeightOverrideComponentLoader):
             enable_winograd()
         if configure_checkpoint is not None:
             configure_checkpoint(vae)
-        if not stream_checkpoint:
-            vae = vae.to(target_device)
 
         checkpoint_key_filter = getattr(vae, "checkpoint_key_filter", None)
         checkpoint_key_mapper = getattr(vae, "checkpoint_key_mapper", None)
+        if encoder_only and not is_encoder_only_vae(vae):
+            raise ComponentCheckpointUnsupportedError(
+                f"--vae-load-mode encoder_only is not supported for VAE class "
+                f"{type(vae).__name__} (component {component_name!r}): the VAE "
+                "must keep its encoder, omit its decoder, and expose "
+                "checkpoint_key_filter when load_decoder=False"
+            )
+        if not stream_checkpoint:
+            vae = vae.to(target_device)
         if stream_checkpoint:
             adaptations = _assign_direct_gpu_vae_state(
                 vae,

@@ -1340,6 +1340,9 @@ class AutoencoderKLLegacy(AutoencoderKL):
         scaling_factor=1.0,
         # pixel normalization
         pixel_norm_type="imagenet",
+        # partial loading
+        load_encoder: bool = True,
+        load_decoder: bool = True,
         # others
         **kwargs,
     ):
@@ -1385,12 +1388,12 @@ class AutoencoderKLLegacy(AutoencoderKL):
             "causal": causal_encoder,
             "use_t_isolated_gn": use_t_isolated_gn,
         }
-        self.encoder = EncoderFCN3D(**encoder_config)
-
-        # init pointwise quant/post_quant conv
-        self.quant_conv = nn.Conv3d(z_channels * 2, 2 * embed_dim, 1)
-        post_quant_conv_cls = nn.Conv2d if vit_decoder_2d else nn.Conv3d
-        self.post_quant_conv = post_quant_conv_cls(embed_dim, z_channels, 1)
+        if load_encoder:
+            self.encoder = EncoderFCN3D(**encoder_config)
+            self.quant_conv = nn.Conv3d(z_channels * 2, 2 * embed_dim, 1)
+        else:
+            self.register_module("encoder", None)
+            self.register_module("quant_conv", None)
 
         self.use_vit_decoder = use_vit_decoder
         self.vit_decoder_2d = vit_decoder_2d
@@ -1402,20 +1405,36 @@ class AutoencoderKLLegacy(AutoencoderKL):
             "out_channels": out_ch,
             **(vit_decoder_kwargs or {}),
         }
-        if vit_decoder_2d:
-            self.decoder = ViT2DDecoder(patch_size_t=1, t_causal=False, **vit_kwargs)
+        if load_decoder:
+            post_quant_conv_cls = nn.Conv2d if vit_decoder_2d else nn.Conv3d
+            self.post_quant_conv = post_quant_conv_cls(embed_dim, z_channels, 1)
+            if vit_decoder_2d:
+                self.decoder = ViT2DDecoder(
+                    patch_size_t=1, t_causal=False, **vit_kwargs
+                )
+            else:
+                vit_kwargs.setdefault("patch_size_t", self.vae_ratio_t)
+                vit_kwargs.setdefault("t_causal", causal_decoder)
+                self.decoder = ViT3DDecoder(**vit_kwargs)
         else:
-            vit_kwargs.setdefault("patch_size_t", self.vae_ratio_t)
-            vit_kwargs.setdefault("t_causal", causal_decoder)
-            self.decoder = ViT3DDecoder(**vit_kwargs)
+            self.register_module("post_quant_conv", None)
+            self.register_module("decoder", None)
 
     @torch.no_grad()
     @cached_vae_encode
     def encode(self, x):
+        if self.encoder is None or self.quant_conv is None:
+            raise RuntimeError(
+                "AutoencoderKLLegacy encoder is not loaded (load_encoder=False)"
+            )
         return self.quant_conv(self.encoder(x))
 
     @torch.no_grad()
     def decode(self, z):
+        if self.decoder is None or self.post_quant_conv is None:
+            raise RuntimeError(
+                "AutoencoderKLLegacy decoder is not loaded (load_decoder=False)"
+            )
         if self.vit_decoder_2d:
             # Tiling stays BC1HW; the image decoder consumes the single frame.
             return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)

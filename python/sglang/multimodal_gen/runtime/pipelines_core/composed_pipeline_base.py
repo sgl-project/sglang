@@ -35,7 +35,10 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     ComponentLoader,
     PipelineComponentLoader,
 )
-from sglang.multimodal_gen.runtime.loader.skipped_component import is_skipped_component
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    is_encoder_only_vae,
+    is_skipped_component,
+)
 from sglang.multimodal_gen.runtime.loader.utils import _normalize_component_type
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_loading_order import (
     ComponentLoadSpec,
@@ -256,15 +259,23 @@ class ComposedPipelineBase(ABC):
                 continue
             role = get_module_role(self._extra_config_module_map.get(name, name))
             if skip_dit and role == RoleType.DENOISER:
-                flag = "--skip-dit-load"
+                flag, reason = "--skip-dit-load", "instead of a skipped stub"
             elif vae_mode == VAELoadMode.NONE.value and role == RoleType.DECODER:
-                flag = "--vae-load-mode none"
+                flag, reason = "--vae-load-mode none", "instead of a skipped stub"
+            elif (
+                vae_mode == VAELoadMode.ENCODER_ONLY.value
+                and role == RoleType.DECODER
+                and not is_encoder_only_vae(module)
+            ):
+                flag, reason = (
+                    "--vae-load-mode encoder_only",
+                    "without an encoder-only VAE implementation",
+                )
             else:
                 continue
             raise ComponentCheckpointUnsupportedError(
                 f"{flag} is not supported by {type(self).__name__}: "
-                f"component {name!r} loaded {type(module).__name__} instead of "
-                "a skipped stub"
+                f"component {name!r} loaded {type(module).__name__} {reason}"
             )
 
     def _check_light_decoder_support(self) -> None:
