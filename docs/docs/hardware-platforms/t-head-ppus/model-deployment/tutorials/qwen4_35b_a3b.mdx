@@ -1,0 +1,22 @@
+---
+title: "Qwen4-35B-A3B"
+metatags:
+  description: "Configuration reference for Qwen4-35B-A3B on T-Head PPUs."
+---
+
+<Note>
+**Model source:** The [SGLang Cookbook PPU recipe](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) documents BF16 on ZhenWu M890 and ZhenWu 810E, and FP8 on ZhenWu M890. The Cookbook measurements apply to the Cookbook environment. A matching T-Head/FlyTiger release image has yet to be verified for this recipe. Open the Cookbook and select **PPU (M890 / 810E)** in the Deployment section.
+</Note>
+
+## Supported configurations
+
+| Platform | Checkpoint | Tensor parallelism |
+| --- | --- | --- |
+| ZhenWu M890 | BF16 or FP8 | TP1 |
+| ZhenWu 810E | BF16 | TP1 |
+
+## Prepare the environment and weights
+
+Follow the [PPU installation guide](/docs/hardware-platforms/t-head-ppus/getting-started/installation) to prepare the host. Model weights are published by Qwen ([BF16](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)).
+
+See the [Qwen4-35B-A3B best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b) for the recipe settings and provenance.

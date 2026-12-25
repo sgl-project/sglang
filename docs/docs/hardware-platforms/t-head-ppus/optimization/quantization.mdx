@@ -1,0 +1,111 @@
+---
+title: "Quantization on T-Head"
+metatags:
+    description: "Load, export, and serve quantized models on T-Head PPUs with SGLang."
+---
+This guide covers loading pre-quantized checkpoints with SGLang-for-SAIL v0.5.23 and preparing checkpoints offline with QLean-for-SAIL.
+
+## T-Head standard quantization schemes
+
+[Section 3.3 of the FlyTiger v0.5.23 user guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) documents the following quantization schemes.
+
+- per-token/per-channel w8a8-int8
+- per-token/per-channel w4a8-int8
+- per-token/per-channel w8a8-fp8 (fp8 channel-wise)
+- mxfp4-fp8
+
+- **w8a8-int8**: the current version is heavily optimized for per-token/per-channel w8a8-int8; T-Head provides pre-quantized INT8 models for download.
+- **w4a8-int8**: compresses MoE weights from int8 to int4 and dequantizes to int8 inside the kernel at runtime; requires T-Head pre-quantized w4a8-int8 models.
+- **fp8 channel-wise**: open-source models mostly use block-wise fp8; T-Head adds channel-wise fp8 quantized models and kernel support, with better performance on ZhenWu M890.
+- **mxfp4-fp8**: T-Head provides mxfp4-fp8 channel-wise quantized models with better performance on ZhenWu M890.
+
+## Offline quantization with QLean-for-SAIL
+
+For offline quantization on T-Head PPUs, use [QLean-for-SAIL](https://github.com/t-head/QLean-for-SAIL), the official T-Head offline quantization tool. It converts Hugging Face checkpoints into quantized checkpoints and writes a standard `quantization_config` into the exported `config.json`, so SGLang can load the result automatically.
+
+**Requirements**
+
+- T-Head PPU hardware with PPU driver and SAIL SDK installed
+- Python >= 3.10, < 3.15
+- A compatible PPU PyTorch build (`torch>=2.7,<2.14`) and Triton (`>=3.4,<3.8`)
+
+**Install**
+
+These commands are from the [QLean v0.3.0 README](https://github.com/t-head/QLean-for-SAIL/blob/30ccd6efbefc8fd41c112cc0ef2ce328d02afd07/README.md). Use that documented revision when reproducing the examples.
+
+```bash
+git clone https://github.com/t-head/QLean-for-SAIL.git && cd QLean-for-SAIL
+pip install .
+```
+
+For GPTQ calibration, the upstream recipe adds the optional dependency set.
+
+```bash
+pip install ".[gptq]"   # compressed-tensors>=0.18 (torch>=2.10), transformers>=5.16
+```
+
+**Quick start**
+
+```bash
+qlean --model_name Qwen/Qwen3-235B-A22B \
+      --model_path /path/to/Qwen3-235B-A22B \
+      --save_path /path/to/Qwen3-235B-A22B-INT8
+```
+
+The default output format is `INT8_W8A8`. The tool can detect the input format from the weight files.
+
+```bash
+# FP8 source -> INT8, source format detected automatically
+qlean --model_name deepseek-ai/DeepSeek-V3.2 \
+      --model_path /path/to/DeepSeek-V3.2 \
+      --save_path /path/to/DeepSeek-V3.2-INT8
+
+# change the target format
+qlean --model_name Qwen/Qwen3.5-397B-A17B \
+      --model_path /path/to/Qwen3.5-397B-A17B \
+      --save_path /path/to/Qwen3.5-397B-A17B-MXFP4 \
+      --output-format MXFP4
+
+# custom recipe; overrides --output-format and built-in recipes
+qlean --model_name Qwen/Qwen3-8B \
+      --model_path /path/to/Qwen3-8B \
+      --save_path /path/to/Qwen3-8B-custom \
+      --recipe /path/to/recipe.yaml
+```
+
+**CLI options**
+
+| Option | Description |
+| --- | --- |
+| `--model_name` | Official model name, matching the Hugging Face model stub. |
+| `--model_path` | Path to the input checkpoint. |
+| `--save_path` | Output directory; must not be the same as or nested under `--model_path`. |
+| `--output-format` | Output quantization format. Default: `INT8_W8A8`. |
+| `--input-format` | Input format. Auto-detected from `BF16` / `FP8` / `NVFP4`. |
+| `--recipe` | Custom quantization recipe. |
+| `--verify` | Verification mode: `off` (default) or `bound`. |
+| `--log-level` | Logging verbosity. |
+
+**Output formats**
+
+| Format | Aliases | Weight / activation scheme |
+| --- | --- | --- |
+| `INT8_W8A8` | `W8A8`, `INT8` | int8 static per-channel weights, int8 dynamic per-token activations |
+| `FP8_BLOCK` | `FP8-BLOCK` | FP8 static per-block (128x128) weights, FP8 dynamic per-group (128) activations |
+| `FP8_DYNAMIC` | `FP8-DYNAMIC`, `FP8-CHANNEL` | FP8 static per-channel weights, FP8 dynamic per-token activations |
+| `MXFP4` | — | OCP MXFP4 static weights, dynamic activations |
+| `GPTQ_INT4` / `GPTQ_INT8` / `GPTQ_MXFP4` / `GPTQ_INT4_GROUP` / `GPTQ_INT8_GROUP` | — | GPTQ calibrated variants (requires `.[gptq]`); `*_GROUP` variants use group size 128 |
+| `BF16` | — | Dequantize to BF16 |
+
+The export directory contains the converted model plus `qlean_config.json`, which records the conversion. SGLang reads `quantization_config` from `config.json`; `qlean_config.json` itself is not required at serving time.
+
+**Serve the quantized model**
+
+When `quantization_config` is present in `config.json`, SGLang detects the quantization method automatically. See section 3.3 of the [FlyTiger v0.5.23 user guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) for SGLang launch examples for the supported checkpoint formats.
+
+
+If the checkpoint does not carry `quantization_config`, pass the matching scheme explicitly, for example `--quantization w8a8_int8`.
+
+Pre-quantized checkpoints are also published on ModelScope under the [T-HEAD organization](https://modelscope.cn/organization/T-HEAD).
+
+Check the [supported models and quantization formats](/docs/hardware-platforms/t-head-ppus/reference/support_models) for your model and device before serving a converted checkpoint. QLean conversion support and SGLang-for-SAIL serving support depend on the checkpoint format.

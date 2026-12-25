@@ -1,0 +1,24 @@
+---
+title: "DeepSeek-V4-Flash"
+metatags:
+  description: "Deploy DeepSeek-V4-Flash with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** FlyTiger documents this recipe with its SGLang-for-SAIL v0.5.17 image. Use the image, weights, and prerequisites from the [original recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=195).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | MXFP4-FP8 |
+| ZhenWu 810E | W8A8-INT8 |
+
+## Prepare the environment and weights
+
+For driver and SDK setup, follow the [PPU installation guide](/docs/hardware-platforms/t-head-ppus/getting-started/installation). Use the model weights and the software environment listed in the [original FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=195) for your hardware.
+
+## Deploy and verify
+
+Follow the [DeepSeek-V4-Flash best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_flash) for the launch sequence, the benchmark client, and the source measurements.

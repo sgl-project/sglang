@@ -1,0 +1,94 @@
+---
+title: "Troubleshooting and FAQ"
+metatags:
+  description: "Troubleshooting and frequently asked questions for T-Head PPU"
+---
+
+Contributions are welcome. Feel free to add more.
+
+## 1. Where to find Mooncake setup for PD disaggregation
+
+Use the [PPU installation guide](./getting-started/installation#installing-sglang-from-pypi-index) to find the Mooncake wheel for your release. For prefill, decode, and router settings, follow the model-specific PD recipe linked from [Supported Models](./reference/support_models).
+
+## 2. Out of PPU memory
+
+Use `ppu-smi` to check the memory available on the target PPUs. If other processes occupy the devices, select idle devices. If model weights leave too little room for the KV cache, consider a tensor-parallel configuration from the matching [model recipe](./reference/support_models).
+
+If serving runs out of memory during prefill or decoding, decreasing `--mem-fraction-static` reduces the KV cache allocation and leaves more room for activations. See [Hyperparameter Tuning](/docs/advanced_features/hyperparameter_tuning) for how to distinguish KV cache capacity from runtime memory pressure.
+
+## 3. How to update PPU kernel packages
+
+### Solution
+
+The PPU kernel packages are part of the [sglang-for-sail](https://github.com/t-head/sglang-for-sail) repository and published on the SAIL PyPI index. Use the PyPI package versions and installation commands for your target release in the [PyPI installation instructions](/docs/hardware-platforms/t-head-ppus/getting-started/installation#installing-sglang-from-pypi-index).
+
+To build the kernels from source, compile them inside the sglang-for-sail repository with the PPU SDK environment sourced, following the PPU Dockerfile flow in the release branch (for example `release/v0.5.23`).
+
+## 4. `[Errno 101] Network is unreachable` when downloading HuggingFace datasets
+
+### Error message
+
+```text
+[Errno 101] Network is unreachable
+```
+
+### Cause
+
+The machine cannot directly access the HuggingFace server due to network restrictions (firewall, proxy, or regional access limitations).
+
+### Solution
+
+Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
+
+- **Use an HF mirror site** — set the `HF_ENDPOINT` environment variable to a mirror (for example, hf-mirror.com).
+
+- **Use a proxy** — if you have an HTTP proxy available:
+
+  ```bash
+  export http_proxy=http://your-proxy:port
+  export https_proxy=http://your-proxy:port
+  ```
+
+- **Download the dataset manually** — use a machine with network access to download the file, then transfer it to the target machine. Use `--dataset-path` to specify the local file path.
+
+## 5. Which FP8 checkpoints can I serve?
+
+Check the format listed for your exact model and device in [Supported Models](./reference/support_models). The [quantization guide](./optimization/quantization#t-head-standard-quantization-schemes) describes the documented checkpoint formats and links to the vendor deployment examples.
+
+## 6. Docker image versions: stable release vs. daily build
+
+Docker images for T-Head PPU are available in two types:
+
+- **Stable release** — validated version with a specific tag, e.g., `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`. Recommended for production deployments.
+- **Daily build** — includes the latest development changes. Use this if you need the latest features or bug fixes that have not yet been included in a stable release.
+
+If you encounter issues with a stable release, try switching to a daily build to see if the issue has been resolved in the latest development version.
+
+## 7. Known issues in SGLang-for-SAIL v0.5.23
+
+See [section 4 of the FlyTiger v0.5.23 user guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) for the release limitations.
+
+- **Hardware limits of fused paths:** PPU MegaMoE and FlashMLA MegaAttention require ZhenWu M890 or newer; they are not available on ZhenWu 810E.
+- **MegaMoE overlap limits:** MegaMoE cannot be combined with two-batch overlap or single-batch overlap. Per-rank token capacity must cover the largest valid prefill, decode, and speculative-verification forward; some model paths have no oversized-batch fallback.
+- **Kimi-K3.1 configuration scope:** the v0.5.23 adaptation does not include prefill BCG and CP16; do not infer these combinations from CP8 / PP2 / PD support.
+- **MiniMax-M3.1-Flash prefill:** SAIL MSA with FP8 index-K cache runs prefill in eager mode (no prefill CUDA Graph capture).
+- **Operator interface requirements:** DeepGEMM, FlashMLA, DeepSelect, PLA, and MSA must match the v0.5.23 build. Same-name packages with the same upstream version number do not necessarily contain the required PPU interfaces.
+- **Configuration combinations.** Support depends on the device, checkpoint, quantization, attention backend, speculative decoding, and parallel configuration. Use the matching model recipe.
+- **Fused-path performance.** Measure throughput, latency, memory use, and accuracy for your workload.
+
+For DeepGEMM cache setup and tuning, see [DeepGEMM Autotune](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#deepgemm-autotune).
+
+## 8. How to install `evalscope` in an isolated venv
+
+Accuracy evaluation uses the `evalscope` package. To avoid dependency conflicts with the serving environment, install
+it in a separate virtual environment. Follow the [EvalScope installation guide](https://evalscope.readthedocs.io/en/latest/get_started/installation.html).
+
+Run the evaluation from inside the venv while the SGLang server keeps running in the main environment.
+
+## 9. How to determine `<network-interface>` for `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
+
+In multi-node and PD-disaggregated deployments, `<network-interface>` is the actual name of the host NIC used for
+inter-node communication (for example, `bond0`), not an IP address. The name depends on the host — check the network configuration on each host; on a homogeneous cluster it is usually the same on every node. For single-node deployments, these
+variables can be left unset.
+
+Identify which interface owns the node address used by the other workers. Set both variables to that interface name.
