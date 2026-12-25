@@ -475,14 +475,6 @@ def _req_to_token_table_mb(cfg: Any, context_len: int) -> float:
 _VLM_FIXED_RESERVE_MB = 8 * 1024
 
 
-def _vision_config_int(vision_config: Any, names: Sequence[str], default: int) -> int:
-    for name in names:
-        value = getattr(vision_config, name, None)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
-    return default
-
-
 def adjust_mem_fraction_for_vlm(
     mem_fraction_static: float,
     model_config,
@@ -510,15 +502,8 @@ def adjust_mem_fraction_for_vlm(
     # a base mem_fraction_static factor for regular Vit
     base_mem_fraction_reduction_ratio = 0.95
 
-    # Qwen-VL and GLM-V vision configs declare layer count as ``depth`` rather
-    # than ``num_hidden_layers``; Qwen2-VL also stores ViT width in ``embed_dim``
-    # while ``hidden_size`` holds the language-model width.
-    vit_num_layers = _vision_config_int(
-        vision_config, ("num_hidden_layers", "depth", "num_layers"), 24
-    )
-    vit_hidden_size = _vision_config_int(
-        vision_config, ("embed_dim", "hidden_size"), 1024
-    )
+    vit_num_layers = getattr(vision_config, "num_hidden_layers", 24)
+    vit_hidden_size = getattr(vision_config, "hidden_size", 1024)
 
     # baseline ViT params (ViT-L/14)
     baseline_vit_layers = 24

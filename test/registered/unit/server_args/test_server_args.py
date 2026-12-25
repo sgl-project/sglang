@@ -5994,33 +5994,6 @@ class TestVlmMemFractionReserve(CustomTestCase):
             0.905 * 0.95 * (1.0 - 0.1 * (32 / 24 - 1.0)),
         )
 
-    def test_vision_config_reads_depth_num_layers_and_embed_dim(self):
-        # Qwen3-VL / Qwen3.5 / GLM-V use ``depth`` rather than ``num_hidden_layers``.
-        qwen3_style = SimpleNamespace(depth=27, hidden_size=1152)
-        qwen3_ratio = (27 * 1152**2) / (24 * 1024**2)
-        fallback_ratio = (24 * 1152**2) / (24 * 1024**2)
-        expected_qwen3 = 0.905 * 0.95 * (1.0 - 0.1 * (qwen3_ratio - 1.0))
-        fallback_24 = 0.905 * 0.95 * (1.0 - 0.1 * (fallback_ratio - 1.0))
-        got_qwen3 = self._adjust(SimpleNamespace(vision_config=qwen3_style))
-        self.assertAlmostEqual(got_qwen3, expected_qwen3)
-        self.assertLess(got_qwen3, fallback_24)
-
-        # Qwen2-VL stores ViT width in ``embed_dim`` while ``hidden_size`` is the LLM width.
-        qwen2_style = SimpleNamespace(depth=32, embed_dim=1280, hidden_size=3584)
-        qwen2_ratio = (32 * 1280**2) / (24 * 1024**2)
-        expected_qwen2 = 0.905 * 0.95 * (1.0 - 0.1 * (qwen2_ratio - 1.0))
-        self.assertAlmostEqual(
-            self._adjust(SimpleNamespace(vision_config=qwen2_style)),
-            expected_qwen2,
-        )
-
-        # ``num_layers`` and ignoring non-positive/bool fields.
-        alt = SimpleNamespace(num_hidden_layers=0, num_layers=32, hidden_size=1024)
-        self.assertAlmostEqual(
-            self._adjust(SimpleNamespace(vision_config=alt)),
-            0.905 * 0.95 * (1.0 - 0.1 * (32 / 24 - 1.0)),
-        )
-
 
 class TestDcpKvEventContract(CustomTestCase):
     """DCP widens the radix-tree page to page_size * dcp_size, which the
