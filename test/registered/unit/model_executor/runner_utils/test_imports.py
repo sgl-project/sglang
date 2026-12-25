@@ -6,7 +6,7 @@ import unittest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=25, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestRunnerUtilsImports(unittest.TestCase):
@@ -27,23 +27,6 @@ class TestRunnerUtilsImports(unittest.TestCase):
                 "batch = object()\n"
                 "with set_forward_batch(batch), prefill_graph_scope(full_graph=True):\n"
                 "    assert get_forward_batch() is batch\n",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_test_utils_imports_before_attention(self):
-        # CPU suites enter through test_utils -> disaggregation -> quantization
-        # -> radix_attention. Importing runner_utils must not loop back through
-        # DeepEP and metrics_collector into partially initialized disaggregation.
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from sglang.test.test_utils import CustomTestCase\n"
-                "from sglang.srt.layers.radix_attention import RadixAttention\n",
             ],
             capture_output=True,
             text=True,

@@ -279,10 +279,11 @@ def can_defer_draft_vocab_allocation(config) -> bool:
     embedding and LM head from the target worker before any forward pass runs,
     so materializing full vocabulary tables on device during ``__init__`` is
     pure transient memory overhead."""
-    from sglang.srt.runtime_context import get_flags, get_parallel, get_spec
+    from sglang.srt.layers.moe.utils import is_draft_moe_model
+    from sglang.srt.runtime_context import get_parallel, get_spec
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    if not get_flags().moe.in_speculative_scope:
+    if not is_draft_moe_model():
         return False
     if get_parallel().pp_group.world_size > 1:
         return False

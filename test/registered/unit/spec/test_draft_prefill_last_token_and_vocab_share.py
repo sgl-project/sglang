@@ -12,7 +12,6 @@ from sglang.srt.layers.attention.torch_native_backend import TorchNativeAttnBack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe.utils import draft_model_build_scope
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -597,6 +596,7 @@ class TestPreProfilingVocabShareAndDeferredInit(CustomTestCase):
                 shared_events.append(("set_embed_and_head", embed, head))
 
             def set_lm_head_from_target(self, lm_head):
+                self.lm_head = lm_head
                 shared_events.append(("set_lm_head_from_target", lm_head))
 
         fake_draft_model = FakeDraftModel()
@@ -660,12 +660,7 @@ class TestPreProfilingVocabShareAndDeferredInit(CustomTestCase):
             ),
             mock.patch("sglang.srt.speculative.eagle_worker_v2.draft_tp_context"),
             mock.patch("sglang.srt.speculative.eagle_worker_v2.draft_pp_context"),
-            mock.patch(
-                "sglang.srt.speculative.eagle_worker_v2.speculative_moe_backend_context"
-            ),
-            mock.patch(
-                "sglang.srt.speculative.eagle_worker_v2.speculative_moe_a2a_backend_context"
-            ),
+            mock.patch("sglang.srt.speculative.eagle_worker_v2.draft_model_scope"),
             mock.patch(
                 "sglang.srt.speculative.eagle_worker_v2.get_pp_stage_load_group",
                 return_value=None,
@@ -717,10 +712,12 @@ class TestPreProfilingVocabShareAndDeferredInit(CustomTestCase):
         spec_override.__enter__()
         self.addCleanup(lambda: spec_override.__exit__(None, None, None))
 
-        # Outside draft_model_build_scope -> False (target model must allocate normally)
+        # Outside draft model construction -> False (target model must allocate normally)
         self.assertFalse(can_defer_draft_vocab_allocation(cfg))
 
-        with draft_model_build_scope():
+        with mock.patch(
+            "sglang.srt.layers.moe.utils.is_draft_moe_model", return_value=True
+        ):
             self.assertTrue(can_defer_draft_vocab_allocation(cfg))
 
             emb = defer_draft_vocab_module(
