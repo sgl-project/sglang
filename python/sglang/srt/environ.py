@@ -856,8 +856,8 @@ class Envs:
     # stage gains, with an even pp_size and SGLANG_PP_COMM_OVERLAP off: with an odd
     # pp_size it sends before it receives, so the copies wait for that forward anyway.
     SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(True)
-    # PP rank 0 posts its output recv only after its own forward. Enable it if PP
-    # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
+    # Order each PP output recv after its local forward. When unset, the
+    # scheduler enables this for CUDA FlashInfer MLA decode.
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
     SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH = EnvBool(False)
     # Opt-in: keep receiving prefill requests while forward results are pending.

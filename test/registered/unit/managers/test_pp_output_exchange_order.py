@@ -110,21 +110,22 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     streams[0].popleft()
                     streams[1].popleft()
 
-    def test_only_first_rank_fences_output_recv_on_its_forward(self):
-        """With the fence on, rank 0 must not post its output recv before its own
-        forward finishes: an early recv holds an SM through the forward and hangs
-        flashinfer MLA."""
+    def test_output_fence_orders_both_receives_after_forward(self):
+        """The output and its relay must both wait for the local forward."""
         with envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(True):
             self.assertEqual(
                 _posted_output_ops(0, False, "relay", "output"),
                 [("send", "relay"), ("wait", "own-forward"), ("recv", "output")],
             )
-            # Later ranks receive relays that already exist, the spec relay
-            # exchanges before its forward, and depth > 0 receives before launch.
+            self.assertEqual(
+                _posted_output_ops(1, False, "output", "relay"),
+                [("wait", "own-forward"), ("recv", "relay"), ("send", "output")],
+            )
             for pp_rank, spec_relay, server_args in (
-                (1, False, {}),
                 (0, True, {}),
+                (1, True, {}),
                 (0, False, {"pp_async_batch_depth": 1}),
+                (1, False, {"pp_async_batch_depth": 1}),
             ):
                 with self.subTest(
                     pp_rank=pp_rank, spec_relay=spec_relay, **server_args
