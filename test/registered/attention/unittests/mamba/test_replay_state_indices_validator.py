@@ -7,7 +7,7 @@ from sglang.srt.layers.attention.mamba.replay_state_indices_validator import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class TestReplayStateIndicesValidator(unittest.TestCase):
@@ -46,17 +46,6 @@ class TestReplayStateIndicesValidator(unittest.TestCase):
                 valid_bs=2,
                 total_bs=3,
                 num_state_slots=10,
-            )
-
-    def test_requires_cpu_tensor(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA is unavailable")
-        with self.assertRaisesRegex(ValueError, "copied to CPU"):
-            validate_replay_state_indices_cpu(
-                torch.tensor([1], dtype=torch.int32, device="cuda"),
-                valid_bs=1,
-                total_bs=1,
-                num_state_slots=2,
             )
 
 

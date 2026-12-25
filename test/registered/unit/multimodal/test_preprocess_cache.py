@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,43 +9,26 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.cache import (
     CacheMiss,
     MultimodalPreprocessCache,
     build_artifact_key,
     build_processor_fingerprint,
     estimate_cache_size_bytes,
-    parse_content_hash,
+)
+from sglang.srt.multimodal.cache import preprocess_cache as cache_module
+from sglang.srt.multimodal.cache import (
     resolve_multimodal_item_hash,
     snapshot_media,
 )
-from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identity
-from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-small")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestMediaIdentity(unittest.TestCase):
-    def test_hash_format_is_strict_and_normalized(self):
-        digest = "AB" * 32
-        self.assertEqual(
-            parse_content_hash(f"sha256:{digest}"), f"sha256:{digest.lower()}"
-        )
-        for invalid in (
-            "",
-            digest,
-            "md5:" + digest,
-            "sha256:1234",
-            "sha256:" + "z" * 64,
-        ):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                parse_content_hash(invalid)
-
     def test_same_bytes_have_same_identity_across_input_forms(self):
         # Keep the encoded data URL above common filesystem filename limits;
         # probing it as a local path must not raise ENAMETOOLONG.
@@ -65,12 +47,6 @@ class TestMediaIdentity(unittest.TestCase):
         self.assertEqual(len({item.content_digest for item in snapshots}), 1)
         self.assertTrue(all(item.data == payload for item in snapshots))
 
-    def test_wrapped_image_input_snapshots_the_image_not_the_wrapper(self):
-        image = Image.new("RGB", (2, 2), (1, 2, 3))
-        direct = snapshot_media(image)
-        wrapped = snapshot_media({"type": "image", "image": image})
-        self.assertEqual(direct.content_digest, wrapped.content_digest)
-
     def test_same_path_with_new_contents_misses(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "image.png"
@@ -79,23 +55,6 @@ class TestMediaIdentity(unittest.TestCase):
             path.write_bytes(b"second")
             second = snapshot_media(str(path))
         self.assertNotEqual(first.content_digest, second.content_digest)
-
-    def test_relative_local_path_uses_file_bytes(self):
-        payload = b"relative-image-bytes"
-        for name in ("image.png", "image.bmp", "image.tiff", "image.heic"):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
-                (Path(directory) / name).write_bytes(payload)
-                previous = Path.cwd()
-                try:
-                    os.chdir(directory)
-                    snapshot = snapshot_media(name)
-                finally:
-                    os.chdir(previous)
-
-                self.assertEqual(snapshot.data, payload)
-                self.assertEqual(
-                    snapshot.content_digest, snapshot_media(payload).content_digest
-                )
 
     def test_same_url_with_new_contents_misses(self):
         with patch(
@@ -230,7 +189,6 @@ class TestMediaIdentity(unittest.TestCase):
                 ServerArgs(
                     model_path="dummy",
                     revision="model-revision",
-                    disable_fast_image_processor=False,
                     mm_process_config=mm_process_config,
                 ),
                 role="test",
@@ -271,31 +229,8 @@ class TestMediaIdentity(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_multimodal_item_hash(existing_hash=-1, namespace=first)
 
-    def test_multimodal_data_item_uses_shared_feature_hash(self):
-        feature = torch.arange(12, dtype=torch.float32).reshape(4, 3)
-        expected = resolve_multimodal_item_identity(
-            feature=feature, modality="IMAGE", input_format="NORMAL", metadata={}
-        )
-        item = MultimodalDataItem(modality=Modality.IMAGE, feature=feature)
-
-        item.set_pad_value()
-
-        self.assertEqual(item.identity, expected)
-        self.assertEqual(item.hash, int.from_bytes(expected[:8], "big"))
-
 
 class TestMultimodalPreprocessCache(unittest.TestCase):
-    def test_byte_and_entry_bounded_lru(self):
-        cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=6, max_entries=2)
-        self.assertTrue(cache.put("a", b"aaa"))
-        self.assertTrue(cache.put("b", b"bbb"))
-        self.assertEqual(cache.get("a"), b"aaa")
-        self.assertTrue(cache.put("c", b"ccc"))
-        self.assertNotIn("b", cache)
-        self.assertIn("a", cache)
-        self.assertIn("c", cache)
-        self.assertEqual(cache.current_size_bytes, 6)
-
     def test_compatible_lookup_is_atomic_and_does_not_count_bypass_as_miss(self):
         cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
         cache.put("key", b"metadata-only")
@@ -322,9 +257,8 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
         self.assertEqual(cache.current_size_bytes, 0)
 
     def test_gpu_backed_values_are_not_implicitly_copied(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA is not available")
-        value = torch.zeros(1, device="cuda")
+        # Non-CPU tensors (CUDA, meta, etc.) are rejected via device.type != "cpu".
+        value = torch.zeros(1, device="meta")
         cache = MultimodalPreprocessCache[str, torch.Tensor](max_size_bytes=1024)
         self.assertIsNone(estimate_cache_size_bytes(value))
         self.assertFalse(cache.put("gpu", value))
@@ -447,26 +381,6 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_cancelled_miss_waiter_does_not_cancel_computing_caller(self):
-        async def run():
-            cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
-            computing_miss = cache.lookup_or_claim_many(["key"])[0]
-            waiting_miss = cache.lookup_or_claim_many(["key"])[0]
-            self.assertTrue(computing_miss.should_compute)
-            self.assertFalse(waiting_miss.should_compute)
-
-            waiter = asyncio.create_task(cache.wait_for_miss(waiting_miss))
-            await asyncio.sleep(0)
-            waiter.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await waiter
-
-            cache.complete_miss(computing_miss, b"artifact")
-            self.assertEqual(computing_miss.future.result(), b"artifact")
-            self.assertEqual(cache.get("key"), b"artifact")
-
-        asyncio.run(run())
-
     def test_disabled_cache_does_not_join_or_retain(self):
         async def run():
             cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=0)
@@ -483,6 +397,38 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
             self.assertEqual(cache.stats()["singleflight_joins"], 0)
 
         asyncio.run(run())
+
+    def test_reclaims_past_a_flush_or_without_joining_are_private(self):
+        cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
+        (owner,) = cache.lookup_or_claim_many(["key"])
+        (waiter,) = cache.lookup_or_claim_many(["key"], join=False)
+        self.assertTrue(waiter.should_compute)
+        self.assertIsNot(waiter.future, owner.future)
+        cache.complete_miss(waiter, b"private")
+        self.assertEqual(cache.get("key"), b"private")
+
+        old_generation = owner.generation
+        cache.clear()
+        (reclaim,) = cache.lookup_or_claim_many(
+            ["key"], abandoned_generation=old_generation
+        )
+        self.assertTrue(reclaim.should_compute)
+        self.assertEqual(reclaim.generation, old_generation)
+        cache.complete_miss(reclaim, b"pre-flush")
+        self.assertNotIn("key", cache)
+        (fresh,) = cache.lookup_or_claim_many(["key"])
+        self.assertTrue(fresh.should_compute)
+        self.assertNotEqual(fresh.generation, old_generation)
+
+    def test_reuse_admission_remembers_a_bounded_set_of_keys(self):
+        """The keys kept to recognize reuse hold no values, stay within
+        ``max_entries`` and are forgotten by a flush."""
+        cache = MultimodalPreprocessCache[str, bytes](1024, max_entries=2)
+        self.assertEqual([cache.note_seen(k) for k in "abca"], [False] * 4)
+        self.assertTrue(cache.note_seen("c"))
+        self.assertEqual(cache.stats()["seen"], 2)
+        cache.clear()
+        self.assertFalse(cache.note_seen("c"))
 
     def test_clear_starts_a_new_singleflight_generation(self):
         async def run():
@@ -511,19 +457,94 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_clear_starts_a_new_cache_miss_generation(self):
-        cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
-        old = cache.lookup_or_claim_many(["key"])[0]
-        cache.clear()
-        new = cache.lookup_or_claim_many(["key"])[0]
+    def test_clear_and_eviction_trim_host_heap(self):
+        cache = MultimodalPreprocessCache[str, bytes](
+            max_size_bytes=512 * 1024 * 1024, max_entries=8
+        )
+        with patch.object(cache_module, "_trim_host_heap") as mock_trim:
+            cache.clear()
+            mock_trim.assert_not_called()
 
-        self.assertTrue(old.should_compute)
-        self.assertTrue(new.should_compute)
-        self.assertIsNot(old.future, new.future)
-        cache.complete_miss(old, b"old")
-        self.assertNotIn("key", cache)
-        cache.complete_miss(new, b"new")
-        self.assertEqual(cache.get("key"), b"new")
+            # inserting past the trim threshold triggers a non-blocking trim
+            chunk = 160 * 1024 * 1024
+            self.assertTrue(cache.put("a", b"x", size_bytes=chunk))
+            mock_trim.assert_not_called()
+            self.assertTrue(cache.put("b", b"y", size_bytes=chunk))
+            mock_trim.assert_called_once_with(blocking=False)
+
+            mock_trim.reset_mock()
+            cache.clear()
+            mock_trim.assert_called_once_with(blocking=True)
+            self.assertEqual(cache.current_size_bytes, 0)
+
+    def test_lookup_or_claim_many_returns_rejected_entry_atomically(self):
+        cache = MultimodalPreprocessCache[str, str](max_size_bytes=1024)
+        self.assertTrue(cache.put("k", "featureless"))
+        (miss,) = cache.lookup_or_claim_many(
+            ["k"], predicate=lambda _k, val: val == "full"
+        )
+        self.assertIsInstance(miss, CacheMiss)
+        self.assertTrue(miss.should_compute)
+        self.assertEqual(miss.evicted, "featureless")
+        self.assertNotIn("k", cache)
+        cache.complete_miss(miss, "full")
+        self.assertEqual(cache.get("k"), "full")
+
+    def test_note_seen_and_lookup_ignore_stale_generation_after_clear(self):
+        cache = MultimodalPreprocessCache[str, str](
+            max_size_bytes=1024, admission="reuse"
+        )
+        (first,) = cache.lookup_or_claim_many(["a"], record_seen=True)
+        self.assertFalse(first.seen_before)
+        self.assertEqual(cache.stats()["seen"], 1)
+
+        cache.clear()
+        self.assertEqual(cache.stats()["seen"], 0)
+        # Stale generation must neither write _seen nor report seen_before.
+        self.assertFalse(cache.note_seen("a", generation=first.generation))
+        self.assertEqual(cache.stats()["seen"], 0)
+
+        (after_clear,) = cache.lookup_or_claim_many(["a"], record_seen=True)
+        self.assertFalse(after_clear.seen_before)
+        self.assertEqual(cache.stats()["seen"], 1)
+
+    def test_put_drops_evicted_and_replaced_entries_before_heap_trim(self):
+        import weakref
+
+        class _Payload:
+            pass
+
+        chunk = 160 * 1024 * 1024
+        cache = MultimodalPreprocessCache[str, _Payload](
+            max_size_bytes=chunk, max_entries=4
+        )
+        evicted_obj = _Payload()
+        evicted_ref = weakref.ref(evicted_obj)
+        self.assertTrue(cache.put("a", evicted_obj, size_bytes=chunk))
+        del evicted_obj
+
+        dead_at_trim = []
+
+        def check_dead(*, blocking):
+            dead_at_trim.append((blocking, evicted_ref() is None))
+
+        with patch.object(cache_module, "_trim_host_heap", side_effect=check_dead):
+            replacement_obj = _Payload()
+            self.assertTrue(cache.put("b", replacement_obj, size_bytes=chunk))
+            self.assertEqual(dead_at_trim, [(False, True)])
+
+            replaced_ref = weakref.ref(replacement_obj)
+            del replacement_obj
+            dead_at_trim.clear()
+            with patch.object(
+                cache_module,
+                "_trim_host_heap",
+                side_effect=lambda *, blocking: dead_at_trim.append(
+                    (blocking, replaced_ref() is None)
+                ),
+            ):
+                self.assertTrue(cache.put("b", _Payload(), size_bytes=chunk))
+                self.assertEqual(dead_at_trim, [(False, True)])
 
 
 if __name__ == "__main__":

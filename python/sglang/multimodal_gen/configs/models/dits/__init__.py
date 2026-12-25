@@ -3,7 +3,10 @@
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import Cosmos3VideoConfig
 from sglang.multimodal_gen.configs.models.dits.helios import HeliosConfig
 from sglang.multimodal_gen.configs.models.dits.hunyuan3d import Hunyuan3DDiTConfig
-from sglang.multimodal_gen.configs.models.dits.hunyuanvideo import HunyuanVideoConfig
+from sglang.multimodal_gen.configs.models.dits.hunyuanvideo import (
+    HunyuanVideo15Config,
+    HunyuanVideoConfig,
+)
 from sglang.multimodal_gen.configs.models.dits.ideogram import (
     Ideogram4DistilledDiTConfig,
     Ideogram4DiTConfig,
@@ -27,12 +30,14 @@ from sglang.multimodal_gen.configs.models.dits.wan_animate_2 import (
     WanAnimate2Config,
     WanAnimate2DistilledConfig,
 )
+from sglang.multimodal_gen.configs.models.dits.wan_s2v import WanS2VConfig
 from sglang.multimodal_gen.configs.models.dits.wanvideo import WanVideoConfig
 
 __all__ = [
     "Cosmos3VideoConfig",
     "HeliosConfig",
     "HunyuanVideoConfig",
+    "HunyuanVideo15Config",
     "Ideogram4DiTConfig",
     "Ideogram4DistilledDiTConfig",
     "LingBotWorldVideoConfig",
@@ -42,6 +47,7 @@ __all__ = [
     "MiniMaxH3DiTConfig",
     "WanAnimate2Config",
     "WanAnimate2DistilledConfig",
+    "WanS2VConfig",
     "WanVideoConfig",
     "Hunyuan3DDiTConfig",
     "MOVAAudioConfig",
