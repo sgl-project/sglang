@@ -2,13 +2,14 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 
@@ -57,6 +58,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     Qwen3VLTextRotaryEmbedding,
     qwen3_apply_rotary_pos_emb,
+)
+from sglang.multimodal_gen.runtime.loader.checkpoints.ideogram import (
+    inspect_ideogram_safetensors,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
     TransformerLoader,
@@ -1804,6 +1808,119 @@ class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
                 server_based_warmup=True,
             )
         self.assertEqual([(r.width, r.height) for r in reqs], [(1920, 1072)])
+
+
+def _write_ideogram_shard(tmp_path, tensors, name="model.safetensors"):
+    path = tmp_path / name
+    save_file(tensors, str(path))
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    "prefix", ["input_proj", "language_model.layers.0.self_attn.q_proj"]
+)
+@pytest.mark.parametrize(
+    "sharded,scale_dtype", [(False, torch.float32), (True, torch.bfloat16)]
+)
+def test_ideogram_checkpoint_fp8_with_scales(tmp_path, prefix, sharded, scale_dtype):
+    """A weight and its row scales can be stored in different shards."""
+    weights = {
+        f"{prefix}.weight": torch.zeros(4, 8).to(FP8_WEIGHT_DTYPE),
+        "norm.weight": torch.ones(8, dtype=torch.bfloat16),
+    }
+    scales = {f"{prefix}.weight_scale": torch.ones(4, dtype=scale_dtype)}
+    if sharded:
+        paths = [
+            _write_ideogram_shard(tmp_path, weights, "weights.safetensors"),
+            _write_ideogram_shard(tmp_path, scales, "scales.safetensors"),
+        ]
+    else:
+        paths = [_write_ideogram_shard(tmp_path, weights | scales)]
+    assert inspect_ideogram_safetensors(paths) == "fp8"
+
+
+def test_ideogram_checkpoint_bf16(tmp_path):
+    path = _write_ideogram_shard(
+        tmp_path,
+        {
+            "input_proj.weight": torch.zeros(4, 8, dtype=torch.bfloat16),
+            "input_proj.bias": torch.zeros(4, dtype=torch.bfloat16),
+        },
+    )
+    assert inspect_ideogram_safetensors([path]) == "bf16"
+
+
+def test_ideogram_checkpoint_missing_scale(tmp_path):
+    path = _write_ideogram_shard(
+        tmp_path, {"input_proj.weight": torch.zeros(4, 8).to(FP8_WEIGHT_DTYPE)}
+    )
+    with pytest.raises(ValueError, match="input_proj.weight.*missing scale"):
+        inspect_ideogram_safetensors([path])
+
+
+@pytest.mark.parametrize("layout", ["bf16", "mixed", "orphan"])
+def test_ideogram_checkpoint_rejects_scale_without_fp8_weight(tmp_path, layout):
+    """A scale needs its own FP8 weight even if another projection is FP8."""
+    tensors = {"input_proj.weight_scale": torch.ones(4, dtype=torch.bfloat16)}
+    if layout != "orphan":
+        tensors["input_proj.weight"] = torch.zeros(4, 8, dtype=torch.bfloat16)
+    if layout != "bf16":
+        tensors["output_proj.weight"] = torch.zeros(4, 8).to(FP8_WEIGHT_DTYPE)
+        tensors["output_proj.weight_scale"] = torch.ones(4)
+
+    path = _write_ideogram_shard(tmp_path, tensors)
+    with pytest.raises(ValueError, match=r"input_proj\.weight_scale.*FP8 weight"):
+        inspect_ideogram_safetensors([path])
+
+
+@pytest.mark.parametrize("shape", [(1,), (4, 1), (8,)])
+def test_ideogram_checkpoint_invalid_scale_shape(tmp_path, shape):
+    path = _write_ideogram_shard(
+        tmp_path,
+        {
+            "input_proj.weight": torch.zeros(4, 8).to(FP8_WEIGHT_DTYPE),
+            "input_proj.weight_scale": torch.ones(shape),
+        },
+    )
+    with pytest.raises(ValueError, match="Invalid row-wise scale.*input_proj.weight"):
+        inspect_ideogram_safetensors([path])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float8_e5m2])
+def test_ideogram_checkpoint_unsupported_layout(tmp_path, dtype):
+    path = _write_ideogram_shard(
+        tmp_path, {"input_proj.weight": torch.zeros(4, 8).to(dtype)}
+    )
+    with pytest.raises(ValueError, match="Ideogram"):
+        inspect_ideogram_safetensors([path])
+
+
+def test_ideogram_checkpoint_rejects_empty_input():
+    with pytest.raises(ValueError, match="No tensors"):
+        inspect_ideogram_safetensors([])
+
+
+def test_ideogram_checkpoint_duplicate_tensor(tmp_path):
+    path = _write_ideogram_shard(tmp_path, {"input_proj.weight": torch.zeros(4, 8)})
+    with pytest.raises(ValueError, match="Duplicate.*input_proj.weight"):
+        inspect_ideogram_safetensors([path, path])
+
+
+def test_ideogram_checkpoint_only_reads_headers(tmp_path, monkeypatch):
+    path = _write_ideogram_shard(
+        tmp_path, {"input_proj.weight": torch.zeros(4, 8, dtype=torch.bfloat16)}
+    )
+
+    @contextmanager
+    def open_headers(*args, **kwargs):
+        with safe_open(*args, **kwargs) as checkpoint:
+            yield SimpleNamespace(keys=checkpoint.keys, get_slice=checkpoint.get_slice)
+
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.loader.checkpoints.ideogram.safe_open",
+        open_headers,
+    )
+    assert inspect_ideogram_safetensors([path]) == "bf16"
 
 
 def _tiny_ideogram_dit():

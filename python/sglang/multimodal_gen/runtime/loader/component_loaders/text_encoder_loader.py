@@ -60,6 +60,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     normalize_quanto_int8_weights,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
+from sglang.multimodal_gen.runtime.loader.checkpoints.ideogram import (
+    inspect_ideogram_safetensors,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     NativeComponentLoaderRequired,
@@ -71,9 +74,6 @@ from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     names_gguf_checkpoint,
     read_gguf_tensor_meta,
     remap_gguf_tensor_meta,
-)
-from sglang.multimodal_gen.runtime.loader.ideogram_weights import (
-    inspect_ideogram_safetensors,
 )
 from sglang.multimodal_gen.runtime.loader.quantization import (
     get_quant_config,

@@ -26,6 +26,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
     quant_sub_configs,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.ideogram import (
+    inspect_ideogram_safetensors,
+)
 from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     comfy_quant_key_filter,
     inspect_minimax_h3_safetensors,
@@ -37,9 +40,6 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     OnlineQuantizationComponentLoader,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weights
-from sglang.multimodal_gen.runtime.loader.ideogram_weights import (
-    inspect_ideogram_safetensors,
-)
 from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
     replicated_load_group,
 )
