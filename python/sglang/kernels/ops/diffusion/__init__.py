@@ -84,6 +84,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_group_norm_silu_rows": "norm.group_norm_silu_twopass_triton",
     "group_norm_silu_4d": "norm.group_norm_silu_twopass_triton",
     "group_norm_silu_rows": "norm.group_norm_silu_twopass_triton",
+    "can_use_channel_rmsnorm_modulated_silu": "norm.channel_rmsnorm_modulated_silu",
+    "channel_rmsnorm_modulated_silu": "norm.channel_rmsnorm_modulated_silu",
     "can_use_fused_layernorm_modulate": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
     "can_use_fused_qk_head_layernorm": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
     "fused_layernorm_modulate": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
@@ -499,6 +501,7 @@ _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
 _register("residual_gate_add", KernelBackend.KDA)
 _register("residual_gate_add2", KernelBackend.JIT)
+_register("channel_rmsnorm_modulated_silu", KernelBackend.TRITON)
 for _op, _symbol in (
     ("flux3_fp8_linear", "flux3_clustered_fp8_linear"),
     ("flux3_fp8_linear_swiglu", "flux3_fused_mlp_up"),
