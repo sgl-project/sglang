@@ -213,8 +213,6 @@ class CompressedTensorsConfig(QuantizationConfig):
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
         from sglang.srt.model_loader.auto_loader import WeightsMapper
 
-        # Catch-all "" prefix rules apply to dotted layer paths only,
-        # not bare names ("Linear", "lm_head") or "re:" patterns.
         non_path_mapper = WeightsMapper(
             orig_to_new_substr=hf_to_sglang_mapper.orig_to_new_substr,
             orig_to_new_prefix={
@@ -224,25 +222,32 @@ class CompressedTensorsConfig(QuantizationConfig):
         )
 
         def map_target(name: str) -> Optional[str]:
-            is_path = "." in name and not name.startswith("re:")
-            mapper = hf_to_sglang_mapper if is_path else non_path_mapper
+            mapper = (
+                hf_to_sglang_mapper
+                if "." in name and not name.startswith("re:")
+                else non_path_mapper
+            )
             mapped = mapper.apply_list([name])
             return mapped[0] if mapped else None
 
-        def map_list(names: List[str]) -> List[str]:
-            return [new for name in names if (new := map_target(name)) is not None]
-
-        def map_dict(mapping: Dict[str, Any]) -> Dict[str, Any]:
-            return {
-                new: value
-                for name, value in mapping.items()
-                if (new := map_target(name)) is not None
-            }
-
-        self.target_scheme_map = map_dict(self.target_scheme_map)
-        self.ignore = map_list(self.ignore)
-        self.sparsity_scheme_map = map_dict(self.sparsity_scheme_map)
-        self.sparsity_ignore_list = map_list(self.sparsity_ignore_list)
+        self.target_scheme_map = {
+            new: value
+            for name, value in self.target_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.ignore = [
+            new for name in self.ignore if (new := map_target(name)) is not None
+        ]
+        self.sparsity_scheme_map = {
+            new: value
+            for name, value in self.sparsity_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.sparsity_ignore_list = [
+            new
+            for name in self.sparsity_ignore_list
+            if (new := map_target(name)) is not None
+        ]
         # kv_cache_scheme is deliberately not remapped: it holds schema fields
         # (type/num_bits/strategy), never module names, and apply_dict drops
         # keys a mapper deletion rule happens to match.
