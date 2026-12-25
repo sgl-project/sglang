@@ -24,14 +24,14 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.dequantization import dequantize_nvfp4
 from sglang.srt.models.inkling_common.inkling2_moe import (
     BF16_COMBINE_MIN_TOKENS,
     RoutedOutput,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils.device import is_gfx95_supported, is_hip
+from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.device import is_gfx95_supported
 
 # e2m1 code -> value (bit 3 is the sign)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -122,9 +122,8 @@ def applies(
     return (
         fmt in ("nvfp4", "mxfp8")
         and num_local <= MAX_LOCAL_EXPERTS
-        and is_hip()
+        and use_aiter()
         and is_gfx95_supported()
-        and envs.SGLANG_USE_AITER.get()
         and moe_tp_size == 1
         and hidden % 256 == 0
         and intermediate % 256 == 0
