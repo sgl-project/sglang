@@ -1009,14 +1009,14 @@ def _use_prefill_fp8_h64(
     )
 
 
-def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
+def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices, topk):
     """The Gluon prefill kernel when it is enabled, usable and takes these shapes."""
     from sglang.srt.environ import envs
 
     # the JIT specializes on TILES = topk // 64, so a build failure only rules out
     # the top-k it was compiled for
     if (
-        indices.shape[-1] in _GLUON_PREFILL_STATE["errors"]
+        topk in _GLUON_PREFILL_STATE["errors"]
         or not envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.get()
         or not _gluon_prefill_importable()
     ):
@@ -1056,10 +1056,10 @@ _GLUON_PREFILL_STATE = {"launched": set(), "errors": {}}
 
 
 def _run_gluon_sparse_mla_prefill(
-    gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse
+    gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse, topk
 ):
     """Run the Gluon prefill, or return None if this top-k never compiled."""
-    topk = indices.shape[-1]
+    launched = _GLUON_PREFILL_STATE["launched"]
     try:
         res = gluon_prefill(
             q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
@@ -1067,7 +1067,7 @@ def _run_gluon_sparse_mla_prefill(
     except Exception as e:
         # Only the first launch of a specialization can fail over a missing Gluon API;
         # once it has run, a failure is a real runtime error and belongs to the caller.
-        if topk in _GLUON_PREFILL_STATE["launched"]:
+        if topk in launched:
             raise
         _GLUON_PREFILL_STATE["errors"][topk] = f"{type(e).__name__}: {e}"
         # a default-on kernel that turns itself off is worth more than a log line
@@ -1077,7 +1077,8 @@ def _run_gluon_sparse_mla_prefill(
             f"using Triton: {e}"
         )
         return None
-    _GLUON_PREFILL_STATE["launched"].add(topk)
+    if topk not in launched:
+        launched.add(topk)
     return res
 
 
@@ -2351,10 +2352,10 @@ def triton_sparse_mla_fwd(
     if not kv_mxfp4 and _use_prefill_fp8_h64(
         q_nope, q_rope, kv, indices, d_v, bf16_dot
     ):
-        gluon_prefill = _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices)
+        gluon_prefill = _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices, topk)
         if gluon_prefill is not None:
             res = _run_gluon_sparse_mla_prefill(
-                gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse
+                gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse, topk
             )
             if res is not None:
                 if return_lse:

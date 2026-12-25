@@ -183,7 +183,10 @@ def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
     assert "mfma_scaled" in gluon_state["errors"][1024]  # the reason survives
     # a build failure at one top-k leaves the other specializations alone
     other = _inputs(2048, torch.bfloat16, seed=2)
-    assert tsm._gluon_sparse_mla_prefill(*other[:3], other[3].unsqueeze(1)) is not None
+    assert (
+        tsm._gluon_sparse_mla_prefill(*other[:3], other[3].unsqueeze(1), 2048)
+        is not None
+    )
     ref, _ = _reference(q_nope, q_rope, kv, idx)
     keep = torch.arange(_ROWS, device=first.device) != 0
     assert _snr_db(ref[keep], first[0][keep]) > _MIN_SNR_DB
