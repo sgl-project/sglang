@@ -39,25 +39,30 @@ class GlmDSparkQuaRotAdapter(DraftQuaRotAdapter):
 @dataclass(frozen=True)
 class MiniMaxDSparkQuaRotAdapter(DraftQuaRotAdapter):
     original_model_path: Path
-    draft_quantization = "mxfp8"
 
     @classmethod
     def try_create(cls, target_model_config, description, draft_model_config):
         if not cls._matches_export(description, draft_model_config):
             return None
+        method = draft_model_config.hf_quant_config.get("quant_method")
+        # An unquantized draft may already have the rotation folded into its FC.
+        if method is None:
+            if not envs.SGLANG_NPU_MINIMAX_DSPARK_APPLY_QUAROT_TO_BF16_DRAFT.get():
+                return None
+        elif method != "mxfp8":
+            return None
+
         original = cls._resolve_original_model_path(draft_model_config)
         return cls(
-            ModelSlimRotation.from_target(target_model_config, description), original
+            ModelSlimRotation.from_target(target_model_config, description),
+            original,
+            draft_quantization=method,
         )
 
-    @classmethod
-    def _matches_export(cls, description: dict, draft_model_config) -> bool:
+    @staticmethod
+    def _matches_export(description: dict, draft_model_config) -> bool:
         draft = getattr(draft_model_config, "hf_config", None)
-        if (
-            getattr(draft, "architectures", None) != ["DSparkMiniMaxDraftModel"]
-            or draft_model_config.hf_quant_config.get("quant_method")
-            != cls.draft_quantization
-        ):
+        if getattr(draft, "architectures", None) != ["DSparkMiniMaxDraftModel"]:
             return False
         # MiniMax can export a rotation map without an is_rot_used flag.
         if "is_rot_used" in description:
@@ -110,23 +115,10 @@ class MiniMaxDSparkQuaRotAdapter(DraftQuaRotAdapter):
             yield "language_model.model.dspark." + name, table
 
 
-class MiniMaxBF16DSparkQuaRotAdapter(MiniMaxDSparkQuaRotAdapter):
-    draft_quantization = None
-
-    @classmethod
-    def _matches_export(cls, description: dict, draft_model_config) -> bool:
-        return (
-            envs.SGLANG_NPU_MINIMAX_DSPARK_APPLY_QUAROT_TO_BF16_DRAFT.get()
-            and super()._matches_export(description, draft_model_config)
-        )
-
-
 # Each target explicitly opts in. Rotation metadata alone says nothing about
 # the coordinate system of a separately exported draft.
-# Ordered pairs allow different draft exports for the same target.
 _DSPARK_ADAPTERS = (
     ("MiniMaxM3SparseForCausalLM", MiniMaxDSparkQuaRotAdapter),
-    ("MiniMaxM3SparseForCausalLM", MiniMaxBF16DSparkQuaRotAdapter),
     ("GlmMoeDsaForCausalLM", GlmDSparkQuaRotAdapter),
 )
 

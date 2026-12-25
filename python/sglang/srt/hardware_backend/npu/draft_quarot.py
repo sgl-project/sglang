@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar, Iterable, Optional, Tuple
+from typing import Iterable, Optional, Tuple
 
 import msgspec
 import torch
@@ -103,7 +103,7 @@ class DraftQuaRotAdapter(ABC):
     """Describe one unrotated draft export and its target coordinate system."""
 
     rotation: ModelSlimRotation
-    draft_quantization: ClassVar[Optional[str]] = None
+    draft_quantization: Optional[str] = field(default=None, kw_only=True)
 
     @classmethod
     @abstractmethod

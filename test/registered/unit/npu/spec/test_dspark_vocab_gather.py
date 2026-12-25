@@ -64,10 +64,22 @@ def test_minimax_quarot_selection(tmp_path):
     draft.hf_config.architectures = ["OtherDraft"]
     assert build(**args) is None
     draft.hf_config.architectures = ["DSparkMiniMaxDraftModel"]
-    draft.hf_quant_config = {}
-    assert build(**args) is None
-    draft.hf_quant_config = {"quant_method": "fp8"}
-    assert build(**args) is None
+    (tmp_path / "model.safetensors.index.json").write_text("{}")
+    bf16_opt_in = envs.SGLANG_NPU_MINIMAX_DSPARK_APPLY_QUAROT_TO_BF16_DRAFT
+    with bf16_opt_in.override(False):
+        mxfp8 = build(**args)
+        draft.hf_quant_config = {}
+        assert build(**args) is None
+    with bf16_opt_in.override(True):
+        bf16 = build(**args)
+        draft.hf_quant_config = {"quant_method": "fp8"}
+        assert build(**args) is None
+
+    quant_config = SimpleNamespace(get_name=lambda: "mxfp8")
+    mxfp8.validate_draft(4, quant_config)
+    bf16.validate_draft(4, None)
+    with pytest.raises(ValueError, match="draft quantization"):
+        bf16.validate_draft(4, quant_config)
 
 
 def test_glm_quarot_selection(tmp_path):
