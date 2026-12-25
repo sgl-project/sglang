@@ -399,8 +399,13 @@ class StagingBuffer:
         device: str,
         gpu_id: int,
         custom_mem_pool=None,
+        # A PD DCP pack buffer: its gathers are short copies that a send waits
+        # on, so they run ahead of the forward. Every other buffer keeps the
+        # default priority, where a gather must not jump the next forward.
+        high_priority_gather: bool = False,
     ):
         self.size_bytes = size_bytes
+        self.high_priority_gather = high_priority_gather
         if isinstance(device, str):
             device = torch.device(device)
 
@@ -487,11 +492,10 @@ class StagingBuffer:
 
     def get_gather_stream(self) -> torch.Stream:
         if self._gather_stream is None:
-            if self.device.type == "cuda":
-                # The gathers are short copies that a send waits on; at the
-                # default priority they queue behind the prefill forward's
-                # kernels. The driver clamps a priority the device does not
-                # offer, so -1 is safe everywhere.
+            if self.high_priority_gather and self.device.type == "cuda":
+                # At the default priority these queue behind the prefill
+                # forward's kernels. The driver clamps a priority the device
+                # does not offer, so -1 is safe everywhere.
                 self._gather_stream = torch.cuda.Stream(device=self.device, priority=-1)
             else:
                 self._gather_stream = self.create_stream()

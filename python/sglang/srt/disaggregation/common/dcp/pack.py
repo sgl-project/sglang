@@ -178,7 +178,12 @@ def init_dcp_pack_buffers(
     device = f"{device_type}:{gpu_id}"
     custom_mem_pool, _ = _get_custom_mem_pool(device)
     make_buffer = partial(
-        StagingBuffer, size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool
+        StagingBuffer,
+        size_bytes,
+        device,
+        gpu_id,
+        custom_mem_pool=custom_mem_pool,
+        high_priority_gather=True,
     )
     return allocate_registered_pack_buffers(
         register_fn, make_buffer, count, size_bytes, max_tokens

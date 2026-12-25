@@ -291,6 +291,24 @@ class TestReceiverControlMessages(CustomTestCase):
         with patch.object(self.mori_legacy, "EngineDesc", fake_engine):
             return self.mori_legacy.parse_register(frames[1:])
 
+    def test_a_refused_registration_tells_the_prefill(self):
+        """The prefill is already waiting on the room. Failing only locally
+        leaves it in bootstrap until its own timeout, so the decode sends the
+        abort while it still holds the endpoints."""
+        receiver, sent = self._make_receiver("mooncake")
+        receiver.kv_mgr.registration_unsupported_reason = lambda version: "nope"
+        receiver.kv_mgr.record_failure = Mock()
+        receiver.kv_mgr.update_status = Mock()
+
+        self.assertFalse(receiver._register_kv_args())
+
+        receiver.kv_mgr.record_failure.assert_called_once_with(17, "nope")
+        receiver.kv_mgr.update_status.assert_called_once_with(17, KVPoll.Failed)
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        # One abort per endpoint, and no registration.
+        self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
+        self.assertTrue(all(len(frames) <= 4 for _, frames in sent))
+
     def test_mori_validates_aux_layout_once_per_peer(self):
         sender, _ = self._make_receiver("mori")
         prefill = sender.kv_mgr

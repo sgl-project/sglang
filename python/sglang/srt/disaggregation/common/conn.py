@@ -4033,6 +4033,9 @@ class CommonKVReceiver(BaseKVReceiver):
         reason = self.kv_mgr.registration_unsupported_reason(self.wire_version)
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
+            # The prefill is already waiting on this room and never hears from
+            # it otherwise, so it would sit in bootstrap until its timeout.
+            self.ensure_abort_notified()
             self.conclude_state = KVPoll.Failed
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             return False
