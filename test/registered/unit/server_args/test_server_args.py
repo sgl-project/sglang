@@ -7142,6 +7142,22 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
                 page_size=64,
             )
 
+        # Breadth 1 can still branch across matched suffixes, so it does not
+        # exempt paged NGRAM from the verify backend check.
+        with self.assertRaisesRegex(
+            ValueError, r"only supported on \('flashinfer', 'intel_xpu'\)"
+        ):
+            self._resolve_bert_args(
+                hidden_size=768,
+                num_attention_heads=12,
+                is_embedding=False,
+                attention_backend="flashinfer",
+                prefill_attention_backend="triton",
+                speculative_algorithm="NGRAM",
+                speculative_ngram_max_bfs_breadth=1,
+                page_size=64,
+            )
+
         # Supported head_dim=64 with verify on flashinfer (default prefill or
         # explicit decode mode) is allowed.
         for kwargs in (
@@ -7194,6 +7210,15 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
                 "page_size": 64,
             },
             {
+                # More than 2 tokens still leaves >1 draft slot, so breadth 1
+                # does not guarantee a chain.
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_num_draft_tokens": 3,
+                "speculative_ngram_max_bfs_breadth": 1,
+                "page_size": 1,
+            },
+            {
                 # FA3 prefill + FlashInfer decode with decode-mode verify.
                 "attention_backend": "fa3",
                 "decode_attention_backend": "flashinfer",
@@ -7229,6 +7254,21 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
                 "attention_backend": "triton",
                 "speculative_algorithm": "NGRAM",
                 "page_size": 1,
+            },
+            {
+                # Ngram::batchMatch reserves one slot for the root, so a
+                # two-token NGRAM draft is a chain and needs no custom mask,
+                # including with paged KV.
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_num_draft_tokens": 2,
+                "page_size": 1,
+            },
+            {
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_num_draft_tokens": 2,
+                "page_size": 64,
             },
         ):
             with self.subTest(allowed=True, **kwargs):

@@ -1941,6 +1941,12 @@ def _handle_ngram(server_args: ServerArgs) -> None:
     # page layout of the verify window does not matter to it.
     view = resolved_view(server_args)
     verify_backend = target_verify_backend_of(view)
+    # NGRAM drafts can branch even at max_bfs_breadth=1: buildRecency seeds a
+    # fresh BFS from the root for each matching suffix, and PROB/SAM results can
+    # add more root branches. Ngram::batchMatch reserves one slot for the root,
+    # so only a <=2-token draft is guaranteed to be a linear chain with no
+    # siblings to mask.
+    ngram_draft_can_branch = cfg.speculative_num_draft_tokens > 2
     if cfg.device == "npu":
         if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
             raise ValueError(
@@ -1964,29 +1970,32 @@ def _handle_ngram(server_args: ServerArgs) -> None:
             disable_overlap_schedule=True,
         )
         logger.warning("NGRAM on NPU uses synchronous scheduling.")
-    # NGRAM drafts can branch even at max_bfs_breadth=1: buildRecency seeds a
-    # fresh BFS from the root for each matching suffix, and PROB/SAM results can
-    # add more root branches. So FlashInfer MLA is never safe for NGRAM.
-    elif verify_backend == "flashinfer" and use_mla_backend(view):
+    elif (
+        ngram_draft_can_branch
+        and verify_backend == "flashinfer"
+        and use_mla_backend(view)
+    ):
         raise ValueError(
             "FlashInfer's MLA attention backend does not apply the NGRAM tree "
             "verify mask, so a draft candidate can attend to an earlier "
-            "sibling. NGRAM can branch across matching suffixes even with "
+            "sibling. NGRAM can branch across matching suffixes when "
+            "speculative_num_draft_tokens > 2, even with "
             "--speculative-ngram-max-bfs-breadth 1. Use a verify backend that "
             "implements the tree mask (for example "
             "--prefill-attention-backend triton with "
             "--speculative-attention-mode prefill)."
         )
     elif (
-        cfg.speculative_eagle_topk > 1
+        ngram_draft_can_branch
         and (view.page_size or 1) > 1
         and not supports_paged_tree_verify(
             view, verify_backend, NGRAM_PAGED_TREE_VERIFY_BACKENDS
         )
     ):
         raise ValueError(
-            f"speculative_eagle_topk({cfg.speculative_eagle_topk}) > 1 "
-            f"with page_size({view.page_size}) > 1 is unstable "
+            f"NGRAM with speculative_num_draft_tokens("
+            f"{cfg.speculative_num_draft_tokens}) > 2 "
+            f"and page_size({view.page_size}) > 1 is unstable "
             "and produces incorrect results for paged attention backends. "
             f"This combination is only supported on "
             f"{NGRAM_PAGED_TREE_VERIFY_BACKENDS} "
