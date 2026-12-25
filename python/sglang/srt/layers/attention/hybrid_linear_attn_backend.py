@@ -29,7 +29,7 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
     verify_scratch_source_rows,
 )
-from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
+from sglang.srt.layers.attention.mamba.mamba import MambaMixer2, mamba2_conv_state_view
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     ForwardStateSlots,
@@ -476,7 +476,10 @@ class MambaAttnBackendBase(AttentionBackend):
                     logical_num_tokens = int(query_start_loc[-1])
                 if has_mamba_track_mask:
                     track_conv_indices = self._init_track_conv_indices(
-                        query_start_loc, forward_batch, track_mask_indices
+                        query_start_loc,
+                        logical_num_tokens,
+                        forward_batch,
+                        track_mask_indices,
                     )
 
                     (
@@ -671,6 +674,7 @@ class MambaAttnBackendBase(AttentionBackend):
     def _init_track_conv_indices(
         self,
         query_start_loc: torch.Tensor,
+        num_tokens: int,
         forward_batch: ForwardBatch,
         track_mask_indices: Optional[torch.Tensor] = None,
     ):
@@ -703,8 +707,8 @@ class MambaAttnBackendBase(AttentionBackend):
             dtype=start_indices.dtype,
         )
 
-        # A tensor bound: a 0-dim CUDA tensor passed as a Python scalar syncs the host.
-        return torch.minimum(indices.clamp(min=0), query_start_loc[-1] - 1)
+        # num_tokens is query_start_loc[-1], already on the host.
+        return indices.clamp(min=0, max=num_tokens - 1)
 
     def _init_track_ssm_indices(
         self, mamba_cache_indices: torch.Tensor, forward_batch: ForwardBatch
@@ -1444,7 +1448,9 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
-        self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
+        self.conv_states_shape = mamba2_conv_state_view(
+            self.state_pool.mamba_cache.conv[0]
+        ).shape
 
         if get_exec().mamba.enable_mamba_extra_buffer:
             assert self.conv_states_shape[-1] < self.mamba_chunk_size, (
