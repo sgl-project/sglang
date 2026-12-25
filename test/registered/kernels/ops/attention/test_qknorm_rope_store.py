@@ -813,5 +813,38 @@ def test_qknorm_rope_store_fp8_torch_compile(quantize_q: bool):
     assert out.dtype == (torch.float8_e4m3fn if quantize_q else torch.bfloat16)
 
 
+def test_qknorm_rope_store_rejects_misaligned_and_overlapping_inputs():
+    """Direct C++ kernel wrappers must reject misaligned pointers and overlapping rows."""
+    T, nq, nk, D = 4, 4, 2, 128
+    qw = torch.randn(D, device="cuda", dtype=torch.bfloat16)
+    kw = torch.randn(D, device="cuda", dtype=torch.bfloat16)
+    cos_sin = torch.randn(128, D, device="cuda", dtype=torch.float32)
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+
+    q_raw = torch.randn(T * nq * D + 1, device="cuda", dtype=torch.bfloat16)
+    q_unaligned = q_raw[1:].view(T, nq, D)
+    k_ok = torch.randn(T, nk, D, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="alignment"):
+        apply_qknorm_rope_inplace(
+            q_unaligned, k_ok, qw, kw, cos_sin, pos, eps=1e-6, is_neox=True, head_dim=D
+        )
+
+    q_overlap = torch.randn(1, nq, D, device="cuda", dtype=torch.bfloat16).expand(
+        T, -1, -1
+    )
+    with pytest.raises(RuntimeError, match="overlap"):
+        apply_qknorm_rope_inplace(
+            q_overlap,
+            k_ok.clone(),
+            qw,
+            kw,
+            cos_sin,
+            pos,
+            eps=1e-6,
+            is_neox=True,
+            head_dim=D,
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

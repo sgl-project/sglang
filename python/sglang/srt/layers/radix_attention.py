@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from torch import nn
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.srt.layers.attention.graph_utils import (
     _attention_on_real_rows,
     _zero_padded_tokens,
@@ -192,6 +193,59 @@ class RadixAttention(nn.Module):
         # Shared KV cache does not make two decoder layers the same graph layer.
         return self.layer_id if self._graph_layer_id is None else self._graph_layer_id
 
+    @staticmethod
+    def _is_tensor_aligned(t: torch.Tensor, align_bytes: int) -> bool:
+        if align_bytes <= 1:
+            return True
+        if torch._subclasses.fake_tensor.is_fake(t):
+            return (t.storage_offset() * t.element_size()) % align_bytes == 0
+        return t.data_ptr() % align_bytes == 0
+
+    @classmethod
+    def _can_view_heads_3d(
+        cls,
+        t: torch.Tensor,
+        batch_size: int,
+        head_dim: int,
+        min_align: int,
+        *,
+        require_non_overlapping_rows: bool = True,
+    ) -> bool:
+        if t.ndim == 2:
+            if (
+                t.shape[0] != batch_size
+                or t.shape[1] <= 0
+                or t.shape[1] % head_dim != 0
+                or t.stride(1) != 1
+            ):
+                return False
+            num_heads = t.shape[1] // head_dim
+            row_stride = t.stride(0)
+        elif t.ndim == 3:
+            if (
+                t.shape[0] != batch_size
+                or t.shape[1] <= 0
+                or t.shape[2] != head_dim
+                or t.stride(2) != 1
+                or (t.shape[1] > 1 and t.stride(1) != head_dim)
+            ):
+                return False
+            num_heads = t.shape[1]
+            row_stride = t.stride(0)
+        else:
+            return False
+        if row_stride < 0:
+            return False
+        if (
+            require_non_overlapping_rows
+            and batch_size > 1
+            and row_stride < num_heads * head_dim
+        ):
+            return False
+        return cls._is_tensor_aligned(t, min_align) and (
+            (row_stride * t.element_size()) % min_align == 0
+        )
+
     def _resolve_bf16_fused_kv_arg(
         self,
         q: torch.Tensor,
@@ -208,6 +262,7 @@ class RadixAttention(nn.Module):
 
         kv_heads = k_3d.shape[1]
         kv_dim = kv_heads * self.head_dim
+        min_in_align = self.head_dim // 16
         if (
             self.rope_output_dtype is not None
             or getattr(forward_batch, "out_cache_loc", None) is None
@@ -220,8 +275,13 @@ class RadixAttention(nn.Module):
             or self.v_head_dim != self.head_dim
             or v.shape
             not in ((batch_size, kv_dim), (batch_size, kv_heads, self.head_dim))
-            or v.stride(-1) != 1
-            or (v.ndim == 3 and v.stride(-2) != self.head_dim)
+            or not self._can_view_heads_3d(
+                v,
+                batch_size,
+                self.head_dim,
+                min_in_align,
+                require_non_overlapping_rows=False,
+            )
         ):
             return None
 
@@ -271,11 +331,19 @@ class RadixAttention(nn.Module):
             or fused_arg.k_buffer.shape != fused_arg.v_buffer.shape
             or fused_arg.k_buffer.stride() != fused_arg.v_buffer.stride()
             or fused_arg.k_buffer.shape[1] != kv_dim
+            or fused_arg.k_buffer.stride(0) < kv_dim
             or fused_arg.k_buffer.stride(-1) != 1
             or fused_arg.k_buffer.dtype != q.dtype
             or fused_arg.v_buffer.dtype != q.dtype
             or fused_arg.k_buffer.device != q.device
             or fused_arg.v_buffer.device != q.device
+            or not self._is_tensor_aligned(fused_arg.k_buffer, min_in_align)
+            or not self._is_tensor_aligned(fused_arg.v_buffer, min_in_align)
+            or (
+                (fused_arg.k_buffer.stride(0) * fused_arg.k_buffer.element_size())
+                % min_in_align
+                != 0
+            )
             or fused_arg.cache_loc is None
             or fused_arg.cache_loc.shape != (batch_size,)
             or not fused_arg.cache_loc.is_contiguous()
@@ -310,23 +378,49 @@ class RadixAttention(nn.Module):
                 and self.v_scale is None
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
+                and get_fused_op_backend() is None
             )
             if self.q_norm is not None and self.k_norm is not None:
+                from sglang.kernels.ops.attention.qknorm_rope_store import (
+                    apply_qknorm_rope_inplace,
+                    apply_qknorm_rope_inplace_with_kvcache,
+                    apply_qknorm_rope_with_fp8_kvcache,
+                    fused_qknorm_rope_runtime_allowed,
+                )
+
+                min_in_align = self.head_dim // 16
+                cos_align = 8 if getattr(self.rotary_emb, "is_neox_style", False) else 4
+                batch_size = positions.size(0) if positions.ndim == 1 else -1
                 if (
-                    q.is_cuda
+                    self.head_dim in (64, 128, 256)
+                    and q.is_cuda
                     and q.dtype in (torch.bfloat16, torch.float16)
                     and k.dtype == q.dtype
+                    and k.device == q.device
                     and self.q_norm.weight.dtype == q.dtype
                     and self.k_norm.weight.dtype == q.dtype
+                    and self.q_norm.weight.device == q.device
+                    and self.k_norm.weight.device == q.device
+                    and self.rotary_emb.cos_sin_cache.device == q.device
                     and positions.ndim == 1
-                ):
-                    from sglang.kernels.ops.attention.qknorm_rope_store import (
-                        apply_qknorm_rope_inplace,
-                        apply_qknorm_rope_inplace_with_kvcache,
-                        apply_qknorm_rope_with_fp8_kvcache,
+                    and positions.is_contiguous()
+                    and positions.dtype in (torch.int32, torch.int64)
+                    and positions.device == q.device
+                    and self._is_tensor_aligned(self.q_norm.weight, min_in_align)
+                    and self._is_tensor_aligned(self.k_norm.weight, min_in_align)
+                    and self._is_tensor_aligned(
+                        self.rotary_emb.cos_sin_cache, cos_align
                     )
-
-                    batch_size = positions.size(0)
+                    and self._can_view_heads_3d(
+                        q, batch_size, self.head_dim, min_in_align
+                    )
+                    and self._can_view_heads_3d(
+                        k, batch_size, self.head_dim, min_in_align
+                    )
+                    and fused_qknorm_rope_runtime_allowed(
+                        self.q_norm, self.k_norm, self.rotary_emb
+                    )
+                ):
                     q_3d = q.view(batch_size, -1, self.head_dim)
                     k_3d = k.view(batch_size, -1, self.head_dim)
                     fused_arg = (
@@ -356,12 +450,28 @@ class RadixAttention(nn.Module):
                         save_kv_cache = False
                     else:
                         fp8_target = None
+                        kv_heads = k_3d.shape[1]
+                        kv_dim = kv_heads * self.head_dim
+                        min_fp8_align = self.head_dim // 32
                         if (
                             self.allow_fused_kv_store
                             and save_kv_cache
                             and self.rope_output_dtype is None
                             and v is not None
                             and v.dtype == q.dtype
+                            and v.device == q.device
+                            and v.shape
+                            in (
+                                (batch_size, kv_dim),
+                                (batch_size, kv_heads, self.head_dim),
+                            )
+                            and self._can_view_heads_3d(
+                                v,
+                                batch_size,
+                                self.head_dim,
+                                min_in_align,
+                                require_non_overlapping_rows=False,
+                            )
                             and getattr(forward_batch, "dcp_kv_mask", None) is None
                             and getattr(forward_batch, "out_cache_loc", None)
                             is not None
@@ -395,6 +505,21 @@ class RadixAttention(nn.Module):
                                 )
                         if (
                             fp8_target is not None
+                            and fp8_target.k_cache.ndim == 2
+                            and fp8_target.v_cache.ndim == 2
+                            and fp8_target.k_cache.shape == fp8_target.v_cache.shape
+                            and fp8_target.k_cache.stride()
+                            == fp8_target.v_cache.stride()
+                            and fp8_target.k_cache.shape[1] == kv_dim
+                            and fp8_target.k_cache.stride(0) >= kv_dim
+                            and fp8_target.k_cache.stride(1) == 1
+                            and self._is_tensor_aligned(
+                                fp8_target.k_cache, min_fp8_align
+                            )
+                            and self._is_tensor_aligned(
+                                fp8_target.v_cache, min_fp8_align
+                            )
+                            and fp8_target.k_cache.stride(0) % min_fp8_align == 0
                             and fp8_target.cache_loc.shape == (batch_size,)
                             and fp8_target.cache_loc.is_contiguous()
                             and fp8_target.cache_loc.dtype in (torch.int32, torch.int64)
@@ -438,12 +563,23 @@ class RadixAttention(nn.Module):
                 else:
                     from sglang.srt.layers.qk_norm import apply_qk_norm
 
+                    allow_inplace_qknorm = (
+                        batch_size >= 0
+                        and self._can_view_heads_3d(
+                            q, batch_size, self.head_dim, min_in_align
+                        )
+                        and self._can_view_heads_3d(
+                            k, batch_size, self.head_dim, min_in_align
+                        )
+                        and fused_qknorm_rope_runtime_allowed(self.q_norm, self.k_norm)
+                    )
                     q, k = apply_qk_norm(
                         q=q,
                         k=k,
                         q_norm=self.q_norm,
                         k_norm=self.k_norm,
                         head_dim=self.head_dim,
+                        allow_inplace=allow_inplace_qknorm,
                     )
                     if can_fuse_kv:
                         q, k = self.rotary_emb(

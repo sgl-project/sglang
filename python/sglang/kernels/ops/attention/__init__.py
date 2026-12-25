@@ -651,3 +651,16 @@ register_op(
     spec.CUDA_SM9X_SM10X,
     module="clover_gdn_triton",
 )
+
+for _fn in (
+    "apply_qknorm_rope_inplace",
+    "apply_qknorm_rope_inplace_with_kvcache",
+    "apply_qknorm_rope_with_fp8_kvcache",
+):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_ONLY,
+        module="qknorm_rope_store",
+    )
+del _fn

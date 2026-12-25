@@ -599,8 +599,10 @@ class Qwen3MoeAttention(nn.Module):
 
         self.use_fused_qknorm_rope_store = (
             _is_cuda
+            and type(self) is Qwen3MoeAttention
             and not self.use_fused_qk_norm_rope
             and get_exec().kernel.enable_fused_qk_norm_rope is not False
+            and get_exec().deterministic.rl_on_policy_target is None
             and can_use_fused_qknorm_rope_store(
                 self.head_dim,
                 self.rotary_emb,
@@ -727,7 +729,7 @@ class Qwen3MoeAttention(nn.Module):
                     self.rotary_emb.rotary_dim,
                 )
             rope_positions = None
-        elif self.use_fused_qknorm_rope_store:
+        elif self.use_fused_qknorm_rope_store and positions.ndim == 1:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             rope_positions = positions
         else:
