@@ -224,8 +224,10 @@ class IndexerKPool(MultiPlatformOp):
         if is_cuda() and self.alt_stream is not None:
             self.compress_gate_stream = torch.cuda.Stream()
         self.h26_side_stream = None
+        self.h26_meta_stream = None
         if is_cuda() and self.alt_stream is not None and _H26_DSA_SCHED:
             self.h26_side_stream = torch.cuda.Stream()
+            self.h26_meta_stream = torch.cuda.Stream()
 
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
@@ -1897,7 +1899,8 @@ class IndexerKPool(MultiPlatformOp):
         _forward_cuda_target_verify (dual stream, fused q path, no rope) with only the true data edges:
 
           main:  wq_b -> [wait head gate] -> fused q path -> [wait k-pool write, meta] -> logits -> top-k
-          side:  head gate -> paged-MQA / top-k metadata
+          side:  head gate
+          meta:  paged-MQA / top-k metadata (pooled page table, DeepGEMM schedule)
           gate:  compress-gate GEMM
           alt:   wk -> k_norm -> [wait compress gate] -> k-pool tail write + compress
 
@@ -1909,15 +1912,18 @@ class IndexerKPool(MultiPlatformOp):
         num_draft_tokens = plan.num_draft_tokens
         cur = torch.cuda.current_stream()
         side, gate, alt = self.h26_side_stream, self.compress_gate_stream, self.alt_stream
+        meta_s = self.h26_meta_stream
         side.wait_stream(cur)
         gate.wait_stream(cur)
         alt.wait_stream(cur)
+        meta_s.wait_stream(cur)
 
+        with torch.cuda.stream(meta_s):
+            pre = self._h26_topk_meta(forward_batch, metadata)
         with torch.cuda.stream(side):
             head_weights = self._project_and_scale_head_gates(x)
             ev_hg = torch.cuda.Event()
             ev_hg.record(side)
-            pre = self._h26_topk_meta(forward_batch, metadata)
 
         with torch.cuda.stream(gate):
             gate_score = F.linear(x, self.index_kpool_compress_gate)
@@ -1961,6 +1967,7 @@ class IndexerKPool(MultiPlatformOp):
         )
         cur.wait_stream(alt)
         cur.wait_stream(side)
+        cur.wait_stream(meta_s)
         return self._get_topk_paged(
             forward_batch, layer_id, q_fp8, weights, metadata, pre=pre
         )

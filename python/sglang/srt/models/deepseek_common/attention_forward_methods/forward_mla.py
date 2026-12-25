@@ -81,10 +81,9 @@ _DSA_QFP8_ON_ALT = os.environ.get("SGLANG_OPT_DSA_QFP8_ON_ALT", "0").strip() not
     "0",
 )
 
-# SGLANG_OPT_H26_ABSORB_STREAM=1 (H26): on the absorb-under-indexer path, the q chain (q_b, w_kc bmm, FP8 cast)
-# runs on its own stream and the no-RoPE KV write on another, both forked from the q/kv norms, instead of
-# queueing on alt_stream behind the indexer's k-pool write (verify / draft extend) or behind each other (draft
-# decode). Same kernels, same inputs: bit-exact.
+# SGLANG_OPT_H26_ABSORB_STREAM=1 (H26): in the draft's decode steps (absorb-under-indexer path, no indexer run),
+# the q chain (q_b, w_kc bmm, FP8 cast) and the no-RoPE KV write run on two streams forked from the q/kv norms
+# instead of one after the other on alt_stream. Same kernels, same inputs: bit-exact.
 _H26_ABSORB_STREAM = os.environ.get("SGLANG_OPT_H26_ABSORB_STREAM", "0").strip() not in (
     "",
     "0",
@@ -568,8 +567,12 @@ class DeepseekMLAForwardMixin:
             ):
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
+                # Decode only (the draft's decode steps, which reuse the extend's top-k and run no
+                # indexer): in verify / draft extend the absorb chain must stay behind the indexer's
+                # GEMMs on alt_stream, or it takes their SMs (measured: wk starts 9 us late).
                 h26 = (
                     _H26_ABSORB_STREAM
+                    and forward_batch.forward_mode.is_decode_or_idle()
                     and self.dsa_decode_absorb_under_indexer
                     and not q_replicate_active
                     and self._decode_absorb_on_alt_stream()
