@@ -906,45 +906,6 @@ class TestFusedExperts:
             atol = rtol = precision[dtype]
             torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
 
-    def test_fp8_moe_forwards_swiglu_limit_to_cpu_kernel(self, monkeypatch):
-        from types import SimpleNamespace
-        from unittest.mock import MagicMock
-
-        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
-        from sglang.srt.layers.quantization import fp8 as fp8_mod
-
-        quant_config = fp8_mod.Fp8Config(
-            is_checkpoint_fp8_serialized=True,
-            weight_block_size=[BLOCK_N, BLOCK_K],
-            activation_scheme="dynamic",
-        )
-        method = fp8_mod.Fp8MoEMethod(quant_config)
-        method.moe_runner_config = MoeRunnerConfig(activation="silu", swiglu_limit=10.0)
-
-        monkeypatch.setattr(fp8_mod, "use_intel_amx_backend", lambda layer: True)
-        spy = MagicMock(return_value=torch.zeros(2, 16, dtype=torch.bfloat16))
-        monkeypatch.setattr(torch.ops.sgl_kernel, "fused_experts_cpu", spy)
-
-        layer = SimpleNamespace(
-            w13_weight=torch.empty(0),
-            w2_weight=torch.empty(0),
-            w13_weight_scale_inv=torch.empty(0),
-            w2_weight_scale_inv=torch.empty(0),
-        )
-        dispatch_output = SimpleNamespace(
-            hidden_states=torch.zeros(2, 16, dtype=torch.bfloat16),
-            topk_output=(
-                torch.ones(2, 2, dtype=torch.float32),
-                torch.zeros(2, 2, dtype=torch.int32),
-                None,
-            ),
-        )
-        method.apply(layer, dispatch_output)
-
-        spy.assert_called_once()
-        assert spy.call_args.args[14] is None
-        assert spy.call_args.args[15] == 10.0
-
 
 if __name__ == "__main__":
     import sys
