@@ -29,9 +29,17 @@ _MXFP8_SHAPES = frozenset(
 )
 
 
-def _has_complete_table(gemm) -> bool:
-    shapes = getattr(gemm, "tuned_shapes", None)
-    return callable(shapes) and _MXFP8_SHAPES.issubset(shapes())
+def _projection_blocker(gemm) -> str | None:
+    # API 2 also covers wheels released before the standard shape query.
+    shapes = getattr(gemm, "mxfp8_linear_shapes", None)
+    if shapes is None:
+        shapes = getattr(gemm, "tuned_shapes", None)
+    if not callable(shapes):
+        return "missing MXFP8 shape query"
+    missing = _MXFP8_SHAPES.difference(shapes())
+    if missing:
+        return f"missing packed MXFP8 coverage for {sorted(missing)}"
+    return None
 
 
 def _is_m31_quark(hf_config) -> bool:
@@ -150,7 +158,14 @@ def _kernels_ready(world_size: int) -> bool:
 
     try:
         # Resolve the entire serving path before converting the first weight.
-        linear = mono.gemm().linear
+        gemm = mono.gemm()
+        if reason := _projection_blocker(gemm.linear):
+            logger.warning("MiniMax-M3.1 TP4 disabled: %s", reason)
+            return False
+        # These optional imports for linear-only users are required by DSpark.
+        for name in ("concat", "draft_head", "gate_up", "lm_head", "vocab_project"):
+            if getattr(gemm, name, None) is None:
+                raise ImportError(f"missing MiniMax GEMM operation {name}")
         mono.attention()
         mono.moe()
         mono.norm()
@@ -158,9 +173,6 @@ def _kernels_ready(world_size: int) -> bool:
         mono.comm(world_size)
     except (ImportError, OSError) as exc:
         logger.warning("MiniMax-M3.1 TP4 disabled: %s", exc)
-        return False
-    if not _has_complete_table(linear):
-        logger.warning("MiniMax-M3.1 TP4 disabled: incomplete MXFP8 shape coverage")
         return False
     return True
 

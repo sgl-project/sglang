@@ -105,6 +105,18 @@ module. With unchanged inputs, outputs and workspace ownership, only mono's
 implementation, selection rule and tests change. The same local operation
 can run wherever those tensors occur. Current IPC kernels require four peers.
 
+Keep compatible variants in flat files beside the model's family module
+in mono. The model owns schedules and selects by local layout and padded
+rows. The [add-kernel workflow](https://github.com/sgl-project/sgl-amd-mono/pull/380)
+covers reference tests, compilation and measurements.
+
+For a new selectable operation, `op_shapes()` reports covered shapes and
+`op_blocker(...)` checks the call's host metadata. A stateful
+`prepare_op(...)` binds a callable or returns a reason before any mutation.
+For example, MiniMax's `prepare_mxfp8_linear` makes a packed copy for
+standalone use. The TP4 loader keeps its in-place packing to save memory.
+Existing API 2 builds expose `tuned_shapes()` for MXFP8 coverage.
+
 Before packing any weights, check every required family and projection shape
 for the serving configuration. If coverage is incomplete, keep the original
 SGLang path, including AITER where configured. After packing, propagate

@@ -15,7 +15,7 @@ from sglang.srt.kernel_plugins.amd.minimax_m31 import (
     _MXFP8_SHAPES,
     _compatible,
     _environment_compatible,
-    _has_complete_table,
+    _projection_blocker,
     tp4_enabled,
 )
 from sglang.srt.server_args import ServerArgs
@@ -121,13 +121,14 @@ class TestMiniMaxM31TP4(CustomTestCase):
                 self.assertFalse(_compatible(_args(**{field: value}), hf, "quark"))
 
     def test_full_projection_coverage_before_repacking(self):
-        self.assertFalse(_has_complete_table(SimpleNamespace()))
+        self.assertIsNotNone(_projection_blocker(SimpleNamespace()))
         gemm = SimpleNamespace(tuned_shapes=lambda: _MXFP8_SHAPES)
-        self.assertTrue(_has_complete_table(gemm))
+        self.assertIsNone(_projection_blocker(gemm))
         for shape in _MXFP8_SHAPES:
             with self.subTest(shape=shape):
-                gemm.tuned_shapes = lambda shape=shape: _MXFP8_SHAPES - {shape}
-                self.assertFalse(_has_complete_table(gemm))
+                # A newer query can refuse a shape even if the legacy query accepts it.
+                gemm.mxfp8_linear_shapes = lambda shape=shape: _MXFP8_SHAPES - {shape}
+                self.assertIn(str(shape), _projection_blocker(gemm))
 
     def test_checkpoint_contract(self):
         args, hf = _args(), _checkpoint()
