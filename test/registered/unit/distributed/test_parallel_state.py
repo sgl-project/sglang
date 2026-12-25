@@ -143,6 +143,7 @@ def test_all_reduce_method_names_the_path_all_reduce_takes(
 
 
 _OUTPLACE_METHODS = (
+    "tlx",
     "ca",
     "pcie_ipc",
     "qr",

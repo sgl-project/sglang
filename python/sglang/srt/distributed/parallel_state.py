@@ -904,9 +904,9 @@ class GroupCoordinator:
         """The path ``all_reduce(input_)`` takes now, without running it.
 
         One of "none" (single rank), "cpu_shm", "cpu", "hpu", "xpu", "pynccl_symm",
-        "flashinfer", "inplace", the out-of-place method ("ca", "pcie_ipc", "qr",
-        "pymscclpp", "torch_symm_mem", "pynccl"), or "auto" under Dynamo tracing when
-        the out-of-place op picks its method at runtime.
+        "flashinfer", "inplace", the out-of-place method ("tlx", "ca", "pcie_ipc",
+        "qr", "pymscclpp", "torch_symm_mem", "pynccl"), or "auto" under Dynamo tracing
+        when the out-of-place op picks its method at runtime.
         """
         if self.world_size == 1:
             return "none"
