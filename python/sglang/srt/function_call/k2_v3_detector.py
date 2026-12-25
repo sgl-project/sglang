@@ -41,6 +41,8 @@ class K2V3Detector(BaseFormatDetector):
     _TOOL_CALL_END = "</ifm|tool_call>"
 
     _ARG_KEY_START = "<ifm|arg_key>"
+    _ARG_VALUE_START = "<ifm|arg_value>"
+    _ARG_VALUE_END = "</ifm|arg_value>"
 
     _THINK_PAIRS = (
         ("<ifm|think>", "</ifm|think>"),
@@ -93,7 +95,9 @@ class K2V3Detector(BaseFormatDetector):
         group_start = working.find(self._TOOL_CALLS_START)
         if group_start != -1:
             group_body_start = group_start + len(self._TOOL_CALLS_START)
-            group_end = working.find(self._TOOL_CALLS_END, group_body_start)
+            group_end = self._find_end_outside_arg_value(
+                working, self._TOOL_CALLS_END, group_body_start
+            )
             if group_end != -1:
                 parsed_group = self._parse_complete_region(
                     working[group_body_start:group_end], tools
@@ -124,7 +128,9 @@ class K2V3Detector(BaseFormatDetector):
 
             normal_parts.append(working[cursor:start])
             body_start = start + len(self._TOOL_CALL_START)
-            end = working.find(self._TOOL_CALL_END, body_start)
+            end = self._find_end_outside_arg_value(
+                working, self._TOOL_CALL_END, body_start
+            )
             if end == -1:
                 # Preserve an unterminated block verbatim instead of silently
                 # dropping the model's output.
@@ -206,7 +212,9 @@ class K2V3Detector(BaseFormatDetector):
             self._buffer = self._buffer[start:]
 
             body_start = len(self._TOOL_CALL_START)
-            end = self._buffer.find(self._TOOL_CALL_END, body_start)
+            end = self._find_end_outside_arg_value(
+                self._buffer, self._TOOL_CALL_END, body_start
+            )
             if end == -1:
                 if flush:
                     normal_parts.append(self._buffer)
@@ -224,6 +232,25 @@ class K2V3Detector(BaseFormatDetector):
             self._buffer = self._buffer[end + len(self._TOOL_CALL_END) :]
 
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+
+    def _find_end_outside_arg_value(self, text: str, token: str, start: int) -> int:
+        """Locate a closing tag, skipping literal occurrences inside argument
+        values: a value may quote the model's own tool-call framing.
+        """
+        cursor = start
+        while True:
+            end = text.find(token, cursor)
+            if end == -1:
+                return -1
+            value_start = text.find(self._ARG_VALUE_START, cursor)
+            if value_start == -1 or value_start > end:
+                return end
+            value_end = text.find(
+                self._ARG_VALUE_END, value_start + len(self._ARG_VALUE_START)
+            )
+            if value_end == -1:
+                return -1
+            cursor = value_end + len(self._ARG_VALUE_END)
 
     def _parse_complete_region(
         self, text: str, tools: List[Tool]
@@ -243,7 +270,9 @@ class K2V3Detector(BaseFormatDetector):
             if text[cursor:start].strip():
                 return None
             body_start = start + len(self._TOOL_CALL_START)
-            end = text.find(self._TOOL_CALL_END, body_start)
+            end = self._find_end_outside_arg_value(
+                text, self._TOOL_CALL_END, body_start
+            )
             if end == -1:
                 return None
             block_calls = self._parse_block(text[body_start:end], tools)
