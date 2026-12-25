@@ -223,6 +223,7 @@ def _cache_for_wrapper(**kwargs):
         "pp_group": None,
         "metrics_collector": None,
         "token_to_kv_pool_allocator": None,
+        "prefetch_rejected_tokens_by_reqid": {},
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
@@ -432,6 +433,70 @@ class _StagedObjectStore:
                 offset : offset + size
             ]
         return [sum(s) for s in sizes]
+
+
+class TestFullComponentSuicidalEvictionGuard(CustomTestCase):
+    """A LOAD transfer that even full eviction cannot fit must not evict."""
+
+    def _component(self, available, evictable, fit):
+        from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
+
+        storage = SimpleNamespace(
+            units_fit=lambda sub_pool, count: fit,
+            available_units=lambda sub_pool: available,
+            take_units=MagicMock(return_value=torch.arange(8, dtype=torch.int64)),
+        )
+        slot = SimpleNamespace(component="FULL")
+        params = SimpleNamespace(tree_slots=(slot,))
+        cache = SimpleNamespace(
+            page_size=1,
+            enable_session_radix_cache=False,
+            token_to_kv_pool_allocator=SimpleNamespace(),
+            evictable_size=lambda: evictable,
+            evict_for_alloc=MagicMock(),
+        )
+        comp = FullComponent(cache, params, slot)
+        comp.storage_and_sub_pool = lambda: (storage, "full")
+        return comp, storage
+
+    def test_impossible_fit_returns_none_without_evicting(self):
+        comp, storage = self._component(available=4, evictable=2, fit=False)
+        with patch(
+            "sglang.srt.mem_cache.unified_cache.components.full.shares_memory",
+            return_value=False,
+        ):
+            result = comp.build_external_linker_transfer(
+                LinkerTransferPhase.LOAD, None, ["k"] * 8
+            )
+        self.assertIsNone(result)
+        comp.cache.evict_for_alloc.assert_not_called()
+        storage.take_units.assert_not_called()
+
+    def test_possible_fit_evicts_and_allocates(self):
+        comp, storage = self._component(available=4, evictable=6, fit=False)
+        with patch(
+            "sglang.srt.mem_cache.unified_cache.components.full.shares_memory",
+            return_value=False,
+        ):
+            result = comp.build_external_linker_transfer(
+                LinkerTransferPhase.LOAD, None, ["k"] * 8
+            )
+        self.assertIsNotNone(result)
+        comp.cache.evict_for_alloc.assert_called_once()
+        storage.take_units.assert_called_once()
+
+    def test_shared_memory_pool_still_evicts(self):
+        # On shared-memory allocators eviction is the allocator's own decision.
+        comp, storage = self._component(available=0, evictable=0, fit=False)
+        with patch(
+            "sglang.srt.mem_cache.unified_cache.components.full.shares_memory",
+            return_value=True,
+        ):
+            result = comp.build_external_linker_transfer(
+                LinkerTransferPhase.LOAD, None, ["k"] * 8
+            )
+        self.assertIsNotNone(result)
+        comp.cache.evict_for_alloc.assert_called_once()
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -1160,6 +1225,185 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert full.session_ref(cache.tree_core.node_by_id(published)) == 0
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
+
+    def test_alloc_failure_records_rejected_tokens(self):
+        cache, backend, req, allocator = self._fixture()
+        # The transfer builder bails out before allocating when HBM cannot fit.
+        component = cache.linker._components[0]
+        captured = {}
+        real_build = component.build_external_linker_transfer
+
+        def refuse(phase, node, keys):
+            # Only the LOAD allocation is impossible; LOOKUP/OFFLOAD must
+            # still build or the prefetch never starts.
+            if phase != LinkerTransferPhase.LOAD:
+                return real_build(phase, node, keys)
+            captured["keys"] = list(keys) if keys else keys
+            return None
+
+        component.build_external_linker_transfer = MagicMock(side_effect=refuse)
+        self._enqueue(cache, req, complete_lookup=True)
+
+        self.assertFalse(backend.prefetch_futures)
+        self.assertNotIn(req.cache_request_handle, cache.linker.prefetches)
+        rejected = cache.pop_prefetch_rejected_tokens(req.cache_request_handle)
+        self.assertGreater(rejected, 0)
+        self.assertEqual(rejected, len(captured["keys"]) * cache.page_size)
+        # Popped once, gone the second time.
+        self.assertEqual(
+            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
+        )
+
+    def test_backend_rejection_does_not_record_rejected_tokens(self):
+        cache, backend, req, allocator = self._fixture()
+        # Transfers build fine, but the backend refuses the submission.
+        backend.prefetch = MagicMock(return_value=None)
+        self._enqueue(cache, req, complete_lookup=True)
+
+        self.assertNotIn(req.cache_request_handle, cache.linker.prefetches)
+        self.assertEqual(
+            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
+        )
+
+    def test_lease_exception_runs_collective_without_alloc_rejection(self):
+        cache, backend, req, allocator = self._fixture()
+        cache.linker._lease_agreed_prefix = MagicMock(
+            side_effect=RuntimeError("re-lookup failed")
+        )
+        self._enqueue(cache, req, complete_lookup=True)
+
+        self.assertNotIn(req.cache_request_handle, cache.linker.prefetches)
+        self.assertEqual(
+            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
+        )
+
+    def test_two_rank_asymmetric_availability_prevents_divergent_eviction(self):
+        """When rank 1 cannot fit even after evicting, rank 0 must not evict."""
+        from sglang.srt.mem_cache.unified_cache.components import FullComponent
+
+        def make_rank(avail: int, evictable: int):
+            evicted = []
+            storage = SimpleNamespace(
+                units_fit=lambda sp, n: avail >= n,
+                available_units=lambda sp: avail,
+                take_units=MagicMock(return_value=torch.arange(8, dtype=torch.int64)),
+            )
+            slot = SimpleNamespace(component="FULL")
+            params = SimpleNamespace(tree_slots=(slot,))
+            cache = _cache_for_wrapper(
+                page_size=1,
+                enable_session_radix_cache=False,
+                token_to_kv_pool_allocator=SimpleNamespace(pools_share_memory=False),
+                evictable_size=lambda: evictable,
+                evict=lambda ep: evicted.append(ep.num_tokens),
+                evict_for_alloc=MagicMock(),
+            )
+            comp = FullComponent(cache, params, slot)
+            comp.storage_and_sub_pool = lambda: (storage, "full")
+            cache._components_tuple = (comp,)
+            cache.components = {ComponentType.FULL: comp}
+            wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
+            return wrapper, cache, evicted
+
+        w0, c0, ev0 = make_rank(avail=4, evictable=4)
+        w1, c1, ev1 = make_rank(avail=3, evictable=4)
+        c0._all_reduce_attn_groups = lambda v, op: v.copy_(
+            torch.minimum(v, torch.tensor([1, 0, 0, 1, 3, 4, 0], dtype=torch.int64))
+        )
+        c1._all_reduce_attn_groups = lambda v, op: v.copy_(
+            torch.minimum(v, torch.tensor([1, 1, 0, 1, 4, 4, 0], dtype=torch.int64))
+        )
+        self.assertEqual(w0._prefetch_pre_evict_consensus(True, 8), (True, False))
+        self.assertEqual(w1._prefetch_pre_evict_consensus(True, 8), (True, False))
+        self.assertEqual(ev0, [])
+        self.assertEqual(ev1, [])
+
+        # When both can fit (rank 0 avail=5, rank 1 avail=3, evictable=6, need 8),
+        # both evict the identical shortfall of 5 tokens.
+        r0_state = {"avail": 5, "evictable": 6}
+        r1_state = {"avail": 3, "evictable": 6}
+        ev_r0, ev_r1 = [], []
+
+        def make_evicting_rank(st, log):
+            storage = SimpleNamespace(
+                units_fit=lambda sp, n: st["avail"] >= n,
+                available_units=lambda sp: st["avail"],
+            )
+            slot = SimpleNamespace(component="FULL")
+            params = SimpleNamespace(tree_slots=(slot,))
+
+            def do_evict(ep):
+                log.append(ep.num_tokens)
+                st["avail"] += ep.num_tokens
+                st["evictable"] -= ep.num_tokens
+
+            cache = _cache_for_wrapper(
+                page_size=1,
+                enable_session_radix_cache=False,
+                token_to_kv_pool_allocator=SimpleNamespace(pools_share_memory=False),
+                evictable_size=lambda: st["evictable"],
+                evict=do_evict,
+            )
+            comp = FullComponent(cache, params, slot)
+            comp.storage_and_sub_pool = lambda: (storage, "full")
+            cache._components_tuple = (comp,)
+            cache.components = {ComponentType.FULL: comp}
+            wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
+            return wrapper, cache
+
+        w0, c0 = make_evicting_rank(r0_state, ev_r0)
+        w1, c1 = make_evicting_rank(r1_state, ev_r1)
+        steps0 = [
+            torch.tensor([1, 1, 0, 1, 3, 6, 0], dtype=torch.int64),
+            torch.tensor([1, 1, 1, 1, 8, 1, 0], dtype=torch.int64),
+        ]
+        steps1 = [
+            torch.tensor([1, 1, 0, 1, 3, 6, 0], dtype=torch.int64),
+            torch.tensor([1, 1, 1, 1, 8, 1, 0], dtype=torch.int64),
+        ]
+        c0._all_reduce_attn_groups = lambda v, op: v.copy_(steps0.pop(0))
+        c1._all_reduce_attn_groups = lambda v, op: v.copy_(steps1.pop(0))
+        self.assertEqual(w0._prefetch_pre_evict_consensus(True, 8), (True, True))
+        self.assertEqual(w1._prefetch_pre_evict_consensus(True, 8), (True, True))
+        self.assertEqual(ev_r0, [5])
+        self.assertEqual(ev_r1, [5])
+
+    def test_partial_rejection_publishes_immediately_and_release_prevents_late_leak(
+        self,
+    ):
+        cache, backend, req, allocator = self._fixture()
+        orig_reduce = cache._all_reduce_attn_groups
+
+        def peer_alloc_failed(tensor, op):
+            if tensor.numel() == 3 and tensor.dtype == torch.int:
+                tensor.copy_(torch.tensor([0, 0, 0], dtype=torch.int))
+            else:
+                orig_reduce(tensor, op)
+
+        cache._all_reduce_attn_groups = peer_alloc_failed
+        orig_prefetch = backend.prefetch
+
+        def running_prefetch(transfers):
+            fut = orig_prefetch(transfers)
+            self.assertTrue(fut.set_running_or_notify_cancel())
+            return fut
+
+        backend.prefetch = running_prefetch
+        self._enqueue(cache, req, complete_lookup=True)
+
+        # Rejection is published immediately while the local load is still draining.
+        self.assertIn(req.cache_request_handle, cache.linker.prefetches)
+        self.assertGreater(
+            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
+        )
+        # Releasing the request while the Future is running must not leak a second entry.
+        cache.linker.release_request(req.cache_request_handle)
+        backend.prefetch_futures[-1].set_result(True)
+        cache._all_reduce_attn_groups = lambda t, op: None
+        cache.linker.check_prefetch_events()
+        self.assertEqual(
+            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
+        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
@@ -2551,6 +2795,40 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
         )
         wrapper.prefetch(prefetch_req)
         assert prefetch_req.cache_request_handle not in wrapper.prefetches
+
+
+def test_prefetch_pre_evict_consensus_covers_mamba_state_slots():
+    from sglang.srt.mem_cache.unified_cache.components import MambaComponent
+
+    state_avail = [0]
+    evict_calls = []
+
+    def fake_evict(params):
+        evict_calls.append(params)
+        if params.mamba_num > 0:
+            state_avail[0] += params.mamba_num
+
+    allocator = SimpleNamespace(
+        pools_share_memory=False,
+        state_slots=SimpleNamespace(available_size=lambda: state_avail[0]),
+    )
+    cache = _cache_for_wrapper(
+        page_size=1,
+        token_to_kv_pool_allocator=allocator,
+        mamba_evictable_size=lambda include_pinned=True: (
+            1 if state_avail[0] == 0 else 0
+        ),
+        evict=fake_evict,
+        _all_reduce_attn_groups=lambda _t, _op: None,
+    )
+    wrapper = UnifiedCacheLinkerWrapper(cache=cache, cache_linker=_FakeLinker())
+    mamba_stub = object.__new__(MambaComponent)
+    wrapper._components = [mamba_stub]
+
+    all_can_load, all_can_fit = wrapper._prefetch_pre_evict_consensus(True, 1)
+    assert (all_can_load, all_can_fit) == (True, True)
+    assert len(evict_calls) == 1
+    assert evict_calls[0].mamba_num == 1
 
 
 if __name__ == "__main__":
