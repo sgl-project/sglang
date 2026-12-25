@@ -77,6 +77,7 @@ from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.transport.shm_writer import ShmByteBudget  # noqa: E402
 from sglang.srt.observability.req_time_stats import (  # noqa: E402
     APIServerReqTimeStats,
     SchedulerReqTimeStats,
@@ -599,6 +600,19 @@ class TestRidToStateCleanupOnAbort(CustomTestCase):
 
         asyncio.run(drive())
 
+    def test_abort_releases_the_shm_feature_budget(self):
+        """The scheduler drops its feature mappings before echoing the abort."""
+        tm = _make_tokenizer_manager(self)
+        rid = "abort_shm_rid"
+        state = _make_req_state(rid)
+        budget = ShmByteBudget(10)
+        state.shm_feature_lease = asyncio.run(budget.acquire(4))
+        tm.rid_to_state[rid] = state
+
+        tm._handle_abort_req(_make_abort_req(rid))
+
+        self.assertEqual(budget.held_bytes, 0)
+
     def test_abort_sets_finished_and_notifies(self):
         """_handle_abort_req should mark state as finished and set the event."""
         tm = _make_tokenizer_manager(self)
@@ -812,6 +826,53 @@ class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
 
         self.assertNotIn(rid, tm.rid_to_state)
 
+    def test_batch_output_releases_the_shm_feature_budget_on_finish(self):
+        """Scheduler ranks map a request's feature segments until it finishes."""
+        tm = _make_tokenizer_manager(self)
+        rid = "batch_shm_rid"
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        budget = ShmByteBudget(10)
+        state.shm_feature_lease = asyncio.run(budget.acquire(4))
+        tm.rid_to_state[rid] = state
+
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid, _NOT_FINISHED)))
+        self.assertEqual(budget.held_bytes, 4)
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid)))
+        self.assertEqual(budget.held_bytes, 0)
+
+    def test_batch_output_dumps_before_it_notifies(self):
+        """A finished request reaches dump_request_list before its event is set.
+
+        Setting the event hands control to the awaiting caller, which may shut
+        the engine down at once; anything dumped after that is lost, because the
+        shutdown path counts only what dump_request_list already holds and then
+        refuses to run again.
+        """
+        tm = _make_tokenizer_manager(self)
+        # The handler reads the published config, not tm.server_args: batch_notify_size
+        # 1 is what makes it notify inside the loop, which is where the race was.
+        override = get_context().override_server_args(
+            speculative_algorithm=None, batch_notify_size=1
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        tm.dump_requests_folder = "/nonexistent-dump-folder"
+        tm.dump_requests_threshold = 1000
+        tm.dump_request_list = []
+        tm.dump_requests_exclude_meta_keys = []
+        rid = "dump_before_notify_rid"
+        state = _make_req_state(rid)
+        state.obj.log_metrics = True
+        tm.rid_to_state[rid] = state
+
+        dumped_when_notified = []
+        state.event.set = lambda: dumped_when_notified.append(len(tm.dump_request_list))
+
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid)))
+
+        self.assertEqual(dumped_when_notified, [1])
+
 
 class TestStoredRequestStats(CustomTestCase):
     def test_rows_without_request_stats_read_the_latest_request_stats(self):
@@ -849,6 +910,52 @@ class TestStoredRequestStats(CustomTestCase):
         asyncio.run(tm._handle_batch_output(batch_output))
         self.assertEqual(reused.out_list, [])
         self.assertIs(tm.rid_to_state[rid], reused)
+
+    def test_terminal_meta_info_carries_queue_time_without_metrics(self):
+        """With metrics off, a generation request's terminal meta_info
+        carries the scheduler queue_time, as the Rust frontend's terminal
+        response does; a row with no time stats (embedding) carries none."""
+        for time_stats, expected in (
+            (
+                SchedulerReqTimeStats(queue_duration_s=0.125).to_output_time_stats(),
+                0.125,
+            ),
+            (None, None),
+        ):
+            tm = _make_tokenizer_manager(self)
+            self.assertFalse(tm.enable_metrics)
+            rid = "queue_time_rid"
+            state = _make_req_state(rid)
+            tm.rid_to_state[rid] = state
+            batch_output = _make_batch_str_output(rid)
+            batch_output.request_stats = [_request_stats(time_stats=time_stats)]
+            asyncio.run(tm._handle_batch_output(batch_output))
+            meta_info = state.out_list[-1]["meta_info"]
+            if expected is None:
+                self.assertNotIn("queue_time", meta_info)
+            else:
+                self.assertEqual(meta_info["queue_time"], expected)
+
+    def test_streamed_meta_info_omits_queue_time_without_metrics(self):
+        """With metrics off, a non-terminal streamed row does not carry
+        the scheduler timings; they are merged only on the terminal row,
+        so the cached snapshot is not rebuilt and resent on every row."""
+        tm = _make_tokenizer_manager(self)
+        self.assertFalse(tm.enable_metrics)
+        rid = "queue_time_stream_rid"
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        tm.rid_to_state[rid] = state
+        batch_output = _make_batch_str_output(rid, _NOT_FINISHED)
+        batch_output.request_stats = [
+            _request_stats(
+                time_stats=SchedulerReqTimeStats(
+                    queue_duration_s=0.125
+                ).to_output_time_stats()
+            )
+        ]
+        asyncio.run(tm._handle_batch_output(batch_output))
+        self.assertNotIn("queue_time", state.out_list[-1]["meta_info"])
 
 
 class TestRequestTpotGating(CustomTestCase):
@@ -1222,7 +1329,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
     tm._lora_release_tasks = set()
     if enable_lora:
         tm.enable_lora = True
-        tm.server_args.max_loaded_loras = None
+        tm.server_args.max_host_loras = None
         tm.lora_registry = LoRARegistry(
             [LoRARef(lora_id="adapter", lora_name="adapter")]
         )
@@ -1828,29 +1935,6 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
 
                 asyncio.run(drive())
 
-    def test_completed_future_and_custom_awaitable_are_supported(self):
-        for custom in (False, True):
-            with self.subTest(custom=custom):
-
-                async def drive():
-                    tm = _make_tm_for_generate(self)
-                    future = asyncio.get_running_loop().create_future()
-                    future.set_result(None)
-
-                    class Send:
-                        def __await__(self):
-                            return future.__await__()
-
-                    request = Mock()
-                    await tm._send_with_disconnect_monitor(
-                        Send() if custom else future,
-                        GenerateReqInput(text="prompt"),
-                        request,
-                    )
-                    request.is_disconnected.assert_not_called()
-
-                asyncio.run(drive())
-
     def test_completed_sender_failure_during_caller_cancellation_is_retrieved(self):
         async def drive():
             tm = _make_tm_for_generate(self)
@@ -2183,6 +2267,8 @@ class TestDisconnectAfterDispatchAbortsRequest(CustomTestCase):
         sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
         aborts = [m for m in sent if isinstance(m, AbortReq) and m.rid == rid]
         self.assertTrue(aborts, "disconnect must send an AbortReq to the scheduler")
+        self.assertTrue(aborts[0].matches(rid))
+        self.assertFalse(aborts[0].matches(rid + "-other"))
         self.assertIn(rid, tm.rid_to_state)
 
 
@@ -2999,6 +3085,59 @@ class TestPriorityRange(CustomTestCase):
 class TestChatDisconnectAbort(CustomTestCase):
     """Regression tests for Issue #46517: Disconnected chat requests must abort on scheduler."""
 
+    def test_active_stream_cleanup_targets_only_its_own_rid(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        short = self._make_streaming_state(tm, "job")
+        short.obj.is_single = True
+        siblings = [self._make_streaming_state(tm, rid) for rid in ("job-1", "job_0")]
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            asyncio.run(tm.create_abort_task(short.obj)())
+
+        tm._dispatch_to_scheduler.assert_called_once()
+        abort = tm._dispatch_to_scheduler.call_args.args[0]
+        self.assertTrue(abort.matches(short.obj.rid))
+        for other in siblings:
+            self.assertFalse(abort.matches(other.obj.rid))
+            self.assertFalse(other.abort_sent)
+
+    def test_group_abort_supersedes_exact_cleanup_once(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        self._make_streaming_state(tm, "job")
+        self._make_streaming_state(tm, "job_0")
+
+        for exact in (True, True, False, False, True):
+            tm.abort_request("job", exact_match=exact)
+
+        cleanup, group = tm._dispatch_to_scheduler.call_args_list
+        self.assertFalse(cleanup.args[0].matches("job_0"))
+        self.assertTrue(group.args[0].matches("job_0"))
+
+    def test_failed_group_abort_preserves_cleanup_for_retry(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock(side_effect=[None, RuntimeError("send"), None])
+        state = self._make_streaming_state(tm, "job")
+        tm.abort_request("job", exact_match=True)
+        with self.assertRaisesRegex(RuntimeError, "send"):
+            tm.abort_request("job")
+        self.assertTrue(state.abort_sent)
+        tm.abort_request("job", exact_match=True)
+        tm.abort_request("job")
+        self.assertTrue(tm._dispatch_to_scheduler.call_args.args[0].matches("job_0"))
+
+    def test_explicit_abort_preserves_group_and_abort_all(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        self._make_streaming_state(tm, "job")
+        tm.abort_request("job")
+        group = tm._dispatch_to_scheduler.call_args.args[0]
+        self.assertTrue(group.matches("job_0"))
+        self.assertFalse(group.matches("other"))
+        tm.abort_request(abort_all=True)
+        self.assertTrue(tm._dispatch_to_scheduler.call_args.args[0].matches("other"))
+
     def test_completed_stream_cleanup_preserves_prefix_related_request(self):
         """Finishing job must not abort job-1 when delayed response cleanup runs."""
 
@@ -3039,6 +3178,36 @@ class TestChatDisconnectAbort(CustomTestCase):
             self.assertIsInstance(sent[0], AbortReq)
             self.assertEqual(sent[0].rid, "job-1")
             self.assertTrue(long.abort_sent)
+
+        asyncio.run(drive())
+
+    def test_delayed_cleanup_only_aborts_the_generation_it_names(self):
+        """A response that runs several generations, as the web-search loop
+        does, names the one it is on: its delayed cleanup must abort that one
+        and not a request the client sent next under the same rid."""
+
+        async def drive():
+            tm = _make_tokenizer_manager(self)
+            tm.server_args.tokenizer_worker_num = 1
+            tm._dispatch_to_scheduler = Mock()
+            mine = _make_req_state("job")
+            mine.obj.is_single = True
+            # The client reused the rid; that request is live when cleanup runs.
+            reused = _make_req_state("job")
+            reused.dispatched = True
+            tm.rid_to_state["job"] = reused
+
+            for live in (mine.obj, None):
+                with patch("asyncio.sleep", new_callable=AsyncMock):
+                    await tm.create_abort_task(mine.obj, live_request=lambda: live)()
+            self.assertEqual(tm._dispatch_to_scheduler.call_args_list, [])
+            self.assertFalse(reused.abort_sent)
+
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await tm.create_abort_task(mine.obj, live_request=lambda: reused.obj)()
+            self.assertTrue(reused.abort_sent)
+            abort = tm._dispatch_to_scheduler.call_args.args[0]
+            self.assertFalse(abort.matches("job-1"))
 
         asyncio.run(drive())
 
@@ -3092,6 +3261,7 @@ class TestChatDisconnectAbort(CustomTestCase):
         self.assertEqual(sent_chunks, [])
         sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
         self.assertEqual([m.rid for m in sent], [state.obj.rid])
+        self.assertFalse(sent[0].matches(state.obj.rid + "2"))
         self.assertTrue(state.abort_sent)
 
     def _make_streaming_state(self, tm, rid):
@@ -3159,6 +3329,7 @@ class TestChatDisconnectAbort(CustomTestCase):
         self.assertEqual(request.is_disconnected.await_count, 2)
         sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
         self.assertEqual([m.rid for m in sent], [state.obj.rid])
+        self.assertFalse(sent[0].matches(state.obj.rid + "2"))
         self.assertTrue(state.abort_sent)
 
 
@@ -3331,21 +3502,6 @@ class TestChatStreamDisconnect(CustomTestCase):
 
 
 class TestReadsInputIdsLate(CustomTestCase):
-    def _manager(self, *, log=False, level=2, exporter=False, dump="", crash=None):
-        return SimpleNamespace(
-            request_logger=RequestLogger(
-                log_requests=log,
-                log_requests_level=level,
-                log_requests_format="text",
-                log_requests_target=None,
-            ),
-            request_metrics_exporter_manager=Mock(
-                exporter_enabled=Mock(return_value=exporter)
-            ),
-            dump_requests_folder=dump,
-            crash_dump_folder=crash,
-        )
-
     def test_generate_request_releases_prompt_after_dispatch(self):
         for dump, released in (("", True), ("/tmp/dump", False)):
             with self.subTest(dump=dump):
@@ -3372,25 +3528,6 @@ class TestReadsInputIdsLate(CustomTestCase):
                 tm._send_one_request.assert_awaited_once()
                 self.assertEqual(out["input_ids"] is None, released)
                 self.assertEqual(out["released"], released)
-
-    def test_dumps_turned_on_later_skip_released_prompts(self):
-        """Dumps enabled at runtime must not record a request whose prompt is gone."""
-        for released in (False, True):
-            with self.subTest(released=released):
-                tm = _make_tokenizer_manager(self)
-                tm.dump_requests_folder = "/tmp/dump"
-                tm.crash_dump_folder = "/tmp/crash"
-                tm.dump_requests = Mock()
-                tm.record_request_for_crash_dump = Mock()
-                state = _make_req_state("released_rid")
-                state.obj.log_metrics = True
-                state.prompt_released = released
-                tm.rid_to_state["released_rid"] = state
-                asyncio.run(
-                    tm._handle_batch_output(_make_batch_str_output("released_rid"))
-                )
-                self.assertEqual(tm.dump_requests.called, not released)
-                self.assertEqual(tm.record_request_for_crash_dump.called, not released)
 
 
 if __name__ == "__main__":

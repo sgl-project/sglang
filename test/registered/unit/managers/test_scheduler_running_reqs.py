@@ -25,13 +25,16 @@ from sglang.srt.managers.scheduler_components.invariant_checker import (
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
+    KeyedReqList,
     ListKind,
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.scheduler_test_utils import empty_request_lists
 
@@ -46,7 +49,7 @@ def _finish(req):
     req.finished_reason = FINISH_LENGTH(length=1)
 
 
-def _invariant_checker(s):
+def _invariant_checker(**getters):
     return SchedulerInvariantChecker(
         page_size=1,
         tree_cache=None,
@@ -54,9 +57,7 @@ def _invariant_checker(s):
         req_to_token_pool=None,
         pool_stats_observer=None,
         scheduler_stage_metrics=None,
-        get_request_lists=s.request_lists,
-        get_chunked_req=lambda: s.chunked_req,
-        get_running_batches=lambda: (s.running_batch,),
+        **getters,
     )
 
 
@@ -65,7 +66,11 @@ def _scheduler():
     empty_request_lists(s)
     s.dllm_manager = SimpleNamespace(waiting_queue=IndexedReqList(ListKind.DLLM))
     s.running_batch = ScheduleBatch(reqs=[])
-    s.invariant_checker = _invariant_checker(s)
+    s.invariant_checker = _invariant_checker(
+        get_request_lists=s.request_lists,
+        get_chunked_req=lambda: s.chunked_req,
+        get_running_batches=lambda: (s.running_batch,),
+    )
     s.enable_hisparse = False
     # run_batch up to the forward
     s.scheduler_stage_metrics = None
@@ -93,20 +98,35 @@ def _scheduler():
 class TestRequestListsCheck(CustomTestCase):
     def setUp(self):
         super().setUp()
-        self.s = _scheduler()
-        self.check = partial(self.s.invariant_checker.run, CheckPhase.LAUNCH)
+        self.waiting_queue = IndexedReqList(ListKind.WAITING)
+        self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        self.running_reqs = KeyedReqList(ListKind.DECODING)
+        self.running_batch = ScheduleBatch(reqs=[])
+        lists = {
+            ListKind.WAITING: self.waiting_queue,
+            ListKind.CHUNKED: self.chunked_reqs,
+            ListKind.PREFILL_LAUNCHED: self.prefill_launched_reqs,
+            ListKind.DECODING: self.running_reqs,
+        }
+        checker = _invariant_checker(
+            get_request_lists=lambda: lists,
+            get_chunked_req=lambda: next(iter(self.chunked_reqs), None),
+            get_running_batches=lambda: (self.running_batch,),
+        )
+        self.check = partial(checker.run, CheckPhase.LAUNCH)
         enter_scope(self, published_topology())
         enter_scope(self, envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.override(True))
 
     def _start_running(self, reqs):
-        self.s.running_batch = ScheduleBatch(reqs=reqs)
-        move(reqs, self.s.running_reqs)
+        self.running_batch = ScheduleBatch(reqs=reqs)
+        move(reqs, self.running_reqs)
 
     def test_fails_a_request_owned_by_another_list(self):
         req = _req("a")
         move([req], IndexedReqList(ListKind.WAITING))
         # Corrupt the lists: running also holds the request another list owns.
-        self.s.running_reqs._reqs[req] = None
+        self.running_reqs._reqs[req] = None
 
         with self.assertRaisesRegex(
             RuntimeError, "a is in DECODING but owned by WAITING"
@@ -123,34 +143,34 @@ class TestRequestListsCheck(CustomTestCase):
     def test_fails_a_running_batch_row_not_running(self):
         decoding, retracted, chunk = _req("r"), _req("w"), _req("c")
         self._start_running([decoding])
-        self.s.running_batch.reqs += [retracted, chunk]
-        move([retracted], self.s.waiting_queue)
-        move([chunk], self.s.chunked_reqs)
+        self.running_batch.reqs += [retracted, chunk]
+        move([retracted], self.waiting_queue)
+        move([chunk], self.chunked_reqs)
 
         with self.assertRaisesRegex(
             RuntimeError, r"running batch but not in running: \['w'\]"
         ):
-            self.check(self.s.running_batch)
+            self.check(self.running_batch)
 
     def test_fails_a_running_request_held_by_nothing(self):
         decoding, lost = _req("r"), _req("l")
         self._start_running([decoding])
-        move([lost], self.s.running_reqs)
+        move([lost], self.running_reqs)
 
         with self.assertRaisesRegex(
             RuntimeError, r"in no running batch or step: \['l'\]"
         ):
-            self.check(self.s.running_batch)
+            self.check(self.running_batch)
 
     def test_fails_a_launched_prefill_in_a_running_batch(self):
         merged = _req("m")
-        self.s.running_batch = ScheduleBatch(reqs=[merged])
-        move([merged], self.s.prefill_launched_reqs)
+        self.running_batch = ScheduleBatch(reqs=[merged])
+        move([merged], self.prefill_launched_reqs)
 
         with self.assertRaisesRegex(
             RuntimeError, r"prefill_launched but in a running batch: \['m'\]"
         ):
-            self.check(self.s.running_batch)
+            self.check(self.running_batch)
 
 
 class TestRunningReqsHooks(CustomTestCase):
@@ -166,8 +186,9 @@ class TestRunningReqsHooks(CustomTestCase):
         waiting = SimpleNamespace(
             owner_list=None,
             beam_group=None,
+            session=None,
             init_next_round_input=Mock(),
-            kv=SimpleNamespace(holds_mamba=False),
+            kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
         )
 
         class _Adder(PrefillAdder):
@@ -176,6 +197,8 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
+                self.chunked_req_waits = False
+                self.counted_reqs = []
 
             def budget_state(self):
                 return AddReqResult.CONTINUE
@@ -185,7 +208,9 @@ class TestRunningReqsHooks(CustomTestCase):
                 return True
 
             def add_one_req(self, req, **_):
-                return AddReqResult.NO_TOKEN
+                return PrefillOutcome(
+                    admitted=False, scan_verdict=AddReqResult.NO_TOKEN
+                )
 
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = True
@@ -207,10 +232,11 @@ class TestRunningReqsHooks(CustomTestCase):
         s.get_prefill_adder_class = lambda: _Adder
         s.request_retirer = None
         s.page_size = 1
-        s.tree_cache = SimpleNamespace(buffer_pipeline=None)
+        s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
+        s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
         s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False

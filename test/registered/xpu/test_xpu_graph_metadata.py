@@ -1,4 +1,6 @@
 import gc
+import inspect
+import os
 import sys
 import unittest
 from collections import namedtuple
@@ -6,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from sgl_kernel import merge_state_v2
 
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
     FullXPUGraphBackend,
@@ -24,10 +27,31 @@ from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
 )
 from sglang.srt.layers.attention.xpu_backend import (
     XPUAttentionBackend,
+    _check_tree_spec_compat,
     _decode_layer_shapes,
+    _tree_expand_entry_shapes,
+    _tree_expand_scratch_layout,
+)
+from sglang.srt.layers.attention.xpu_tree_verify import (
+    TREE_MLA_SCRATCH_PAGE,
+    TreeCascade,
+    apply_attention_sinks,
+    tree_chunked_local_cascade,
+    tree_expand_attention,
+    tree_expand_mla_attention,
+    tree_expand_scratch_buffers,
+    tree_expand_scratch_page,
+    tree_mla_prefix_attention,
+    tree_mla_workspace,
+    tree_prefix_attention,
+    tree_sliding_window_cascade,
+    tree_verify_expand_metadata,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.cuda_graph_config import (
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
@@ -36,7 +60,64 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
+
+
+def _make_xpu_attention_backend(**backend_kwargs):
+    req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+    model_runner = SimpleNamespace(
+        model=None,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_attention_heads=8),
+            is_encoder_decoder=False,
+            attention_arch=None,
+            has_attention_sinks=False,
+            v_head_dim=128,
+            head_dim=128,
+        ),
+        req_to_token_pool=SimpleNamespace(row_width=256, req_to_token=req_to_token),
+        token_to_kv_pool=SimpleNamespace(
+            layer_router=SimpleNamespace(routes_to=lambda _kind: False)
+        ),
+        runner_ids=(),
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_dtype_str="auto",
+        page_size=64,
+        device=torch.device("cpu"),
+        sliding_window_size=None,
+        is_hybrid_swa=False,
+        attention_chunk_size=None,
+        is_draft_worker=False,
+    )
+    parallel = SimpleNamespace(
+        tp_size=1,
+        attn_dcp_size=1,
+        attn_dcp_rank=0,
+        dcp_group=None,
+        dcp_comm_backend=None,
+    )
+    exec_state = SimpleNamespace(
+        deterministic=SimpleNamespace(enable_deterministic_inference=False),
+        kernel=SimpleNamespace(enable_xpu_monokernel=False),
+    )
+    spec_state = SimpleNamespace(
+        speculative_eagle_topk=0, speculative_num_draft_tokens=0
+    )
+    with (
+        patch(
+            "sglang.srt.layers.attention.xpu_backend.get_parallel",
+            return_value=parallel,
+        ),
+        patch(
+            "sglang.srt.layers.attention.xpu_backend.get_exec",
+            return_value=exec_state,
+        ),
+        patch(
+            "sglang.srt.layers.attention.xpu_backend.get_spec",
+            return_value=spec_state,
+        ),
+    ):
+        return XPUAttentionBackend(model_runner, **backend_kwargs)
 
 
 class TestXPUGraphMetadata(CustomTestCase):
@@ -251,7 +332,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                         attention_chunk_size=(
                             512 if owner_name == "model_config" else None
                         ),
-                        hf_config=SimpleNamespace(model_type=None),
+                        hf_config=SimpleNamespace(model_type=None, architectures=[]),
                     )
                     model = SimpleNamespace(quant_config=None)
                     lora_manager = None
@@ -259,6 +340,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                     spec_algorithm = SimpleNamespace(
                         is_eagle=lambda: False,
                         is_dflash_family=lambda: False,
+                        is_dfly=lambda: False,
                         uses_block_verify=lambda: False,
                     )
                     dtype = torch.float16
@@ -390,6 +472,52 @@ class TestXPUGraphMetadata(CustomTestCase):
         )
         self.assertNotIn("intel_xpu", CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS)
 
+    def _make_mla_backend(self, req_slots, num_heads=40, max_kv_len=32768):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.use_sliding_window_kv_pool = False
+        backend.use_mla = True
+        backend.page_size = 128
+        backend.max_kv_len = max_kv_len
+        backend.max_num_pages = -(-max_kv_len // 128)
+        backend.is_encoder_decoder = False
+        backend.device = "cpu"
+        backend.topk = 1
+        backend.num_local_heads = num_heads
+        backend.req_to_token = torch.zeros((req_slots, 8), dtype=torch.int32)
+        backend.workspace_decode = torch.empty(0, dtype=torch.uint8)
+        backend.workspace_prefill = torch.empty(0, dtype=torch.uint8)
+        return backend
+
+    def test_mla_workspace_size_overflow_fails_loudly(self):
+        """A negative size from the kernel's int32 computation raises, not torch.empty."""
+        backend = self._make_mla_backend(req_slots=16)
+        for kind in ("decode", "prefill"):
+            with self.subTest(kind=kind):
+                with patch(
+                    f"sglang.srt.layers.attention.xpu_backend.flash_mla_{kind}_get_workspace_size",
+                    return_value=-2058313728,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "overflowed"):
+                        getattr(backend, f"_ensure_mla_{kind}_workspace")(2049)
+
+    def test_mla_workspaces_preallocated_once_and_never_rebound(self):
+        """Large request pools (int32 overflow with num_kv_splits=-1) must not crash init,
+        must create both workspaces, and no later call may rebind them (identity check)."""
+        for req_slots in (16, 257, 2049, 4097):
+            with self.subTest(req_slots=req_slots):
+                backend = self._make_mla_backend(req_slots)
+                backend.init_cuda_graph_state(max_bs=8, max_num_tokens=8)
+                decode_ws = backend.workspace_decode
+                prefill_ws = backend.workspace_prefill
+                backend.init_prefill_cuda_graph_state(max_num_tokens=8, max_req_slots=8)
+                # Eager / replay calls up to (and beyond) the request-pool size.
+                for batch_size in (1, 4, 8, 64, req_slots):
+                    backend._ensure_mla_decode_workspace(batch_size)
+                    backend._ensure_mla_prefill_workspace(batch_size)
+                self.assertIs(backend.workspace_decode, decode_ws)
+                self.assertIs(backend.workspace_prefill, prefill_ws)
+
     def test_decode_full_graph_context_optimization_and_bakes_bound(self):
         """Verify capture bakes variant-specific max_seq_len_k bounds and replay updates dynamically."""
         page_size = 64
@@ -402,6 +530,9 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.max_num_pages = -(-max_context_len // page_size)
         backend.is_encoder_decoder = False
         backend.device = "cpu"
+        backend.topk = 1
+        # __init__ always sets use_mla; this fixture bypasses __init__.
+        backend.use_mla = False
 
         backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
@@ -458,6 +589,118 @@ class TestXPUGraphMetadata(CustomTestCase):
                 make_batch([128, 64]), in_capture=False
             )
             self.assertEqual(backend.forward_metadata.max_seq_len_k, 128)
+
+    def test_tree_expand_scratch_follows_layer_kv_shapes(self):
+        """topk > 1 scratch is sized from the layers' KV entry shapes, never the
+        pool's (hybrid linear-attention and routed pools have no v_head_dim):
+        one entry per distinct shape, as sliding-window and full layers can
+        differ, and each scratch page holds that shape's KV."""
+
+        # (num_kv_heads, head_dim, v_head_dim, sliding_window_size) per layer.
+        layer_shapes = ((2, 128, 96, 127), (1, 256, 256, -1), (2, 128, 96, 127))
+
+        class DummySwaModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList(
+                    RadixAttention(
+                        num_heads=8,
+                        head_dim=head_dim,
+                        v_head_dim=v_head_dim,
+                        scaling=1.0,
+                        num_kv_heads=num_kv_heads,
+                        layer_id=layer_id,
+                        sliding_window_size=window,
+                    )
+                    for layer_id, (num_kv_heads, head_dim, v_head_dim, window) in (
+                        enumerate(layer_shapes)
+                    )
+                )
+
+        # A runner with only the model: the shapes must not come from a pool.
+        model_runner = SimpleNamespace(model=DummySwaModel())
+        shapes = (((2, 128), (2, 96)), ((1, 256), (1, 256)))
+        self.assertEqual(_tree_expand_entry_shapes(model_runner, use_mla=False), shapes)
+        self.assertEqual(
+            _tree_expand_entry_shapes(model_runner, use_mla=True),
+            (((128,), None), ((256,), None)),
+        )
+
+        page_size = 64
+        for k_shape, v_shape in shapes:
+            with self.subTest(k_shape=k_shape):
+                scratch_k, scratch_v, page_table = tree_expand_scratch_buffers(
+                    rows=12,
+                    width=11,
+                    k_shape=k_shape,
+                    v_shape=v_shape,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    page=page_size,
+                )
+                self.assertEqual(tuple(scratch_k.shape), (12, page_size, *k_shape))
+                self.assertEqual(tuple(scratch_v.shape), (12, page_size, *v_shape))
+                self.assertEqual(tuple(page_table.shape), (12, 1))
+
+    def test_tree_scratch_layout_without_a_tree(self):
+        """A backend without a topk > 1 tree, whose width is None when
+        speculative decoding is off, gets no expand-pass scratch."""
+        for topk, width in ((0, None), (1, 4)):
+            for use_mla in (False, True):
+                with self.subTest(topk=topk, use_mla=use_mla):
+                    self.assertEqual(
+                        _tree_expand_scratch_layout(
+                            topk=topk,
+                            width=width,
+                            use_mla=use_mla,
+                            has_sliding_window=True,
+                        ),
+                        (0, 0),
+                    )
+        layout = dict(topk=2, use_mla=False, has_sliding_window=False)
+        self.assertEqual(_tree_expand_scratch_layout(width=6, **layout), (6, 64))
+        self.assertEqual(_tree_expand_scratch_layout(width=100, **layout), (100, 128))
+        layout["has_sliding_window"] = True
+        self.assertEqual(_tree_expand_scratch_layout(width=40, **layout), (79, 128))
+        layout["use_mla"] = True
+        self.assertEqual(
+            _tree_expand_scratch_layout(width=6, **layout),
+            (11, TREE_MLA_SCRATCH_PAGE),
+        )
+
+    def test_tree_spec_compat_rejects_unsupported_models(self):
+        """topk > 1 refuses at startup what its cascade cannot serve, instead of
+        failing at the first verify; each supported feature, and topk 1 with
+        any of them, stays allowed."""
+        supported = dict(
+            topk=2,
+            tree_width=6,
+            use_mla=False,
+            sliding_windows=(),
+            has_attention_sinks=False,
+            attention_chunk_size=None,
+            page_size=64,
+        )
+        for override in (
+            {"use_mla": True},
+            {"has_attention_sinks": True, "sliding_windows": (127,)},
+            {"attention_chunk_size": 8192},
+            {"sliding_windows": (6,)},
+            {"topk": 1, "use_mla": True, "sliding_windows": (3, 5)},
+        ):
+            with self.subTest(supported=override):
+                _check_tree_spec_compat(**{**supported, **override})
+        for override, name in (
+            ({"use_mla": True, "has_attention_sinks": True}, "MLA with"),
+            ({"use_mla": True, "sliding_windows": (127,)}, "MLA with"),
+            ({"use_mla": True, "attention_chunk_size": 8192}, "MLA with"),
+            ({"sliding_windows": (127, 511)}, "different sliding windows"),
+            ({"sliding_windows": (5,)}, "no wider than the draft tree depth"),
+            ({"attention_chunk_size": 100}, "not a multiple of the page size"),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, name):
+                    _check_tree_spec_compat(**{**supported, **override})
 
     def test_xpu_context_graph_variants_splits(self):
         """Verify XPUAttentionBackend.get_decode_graph_variants tiers and exclusions."""
@@ -1062,20 +1305,19 @@ class TestXPUGraphMetadata(CustomTestCase):
     def test_full_xpu_graph_backend_retains_capture_inputs_and_cleans_up(self):
         from contextlib import nullcontext
 
-        backend = FullXPUGraphBackend.__new__(FullXPUGraphBackend)
-        backend._graphs = {}
-        backend._outputs = {}
-        backend._capture_inputs = {}
-        backend._output_buffer = None
-        backend._pool = None
-        backend._reuse_output_buffer = False
-        backend._cuda_graph_runner = SimpleNamespace(enable_profile_cuda_graph=False)
-        backend._device_module = SimpleNamespace(
-            synchronize=lambda: None,
-            graph=lambda **kw: nullcontext(),
+        runner = SimpleNamespace(
+            enable_profile_cuda_graph=False,
+            device_module=SimpleNamespace(
+                synchronize=lambda: None,
+                graph=lambda **kw: nullcontext(),
+            ),
         )
-        backend._tp_group = SimpleNamespace(barrier=lambda: None)
-        backend._capture_stream = None
+        tp_group = SimpleNamespace(barrier=lambda: None)
+        with patch(
+            "sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend.get_parallel",
+            return_value=SimpleNamespace(tp_group=tp_group),
+        ):
+            backend = FullXPUGraphBackend(runner)
 
         reset_called = []
         mock_graph = SimpleNamespace(reset=lambda: reset_called.append(True))
@@ -1098,6 +1340,1152 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(len(backend._graphs), 0)
         self.assertEqual(len(backend._outputs), 0)
         self.assertEqual(reset_called, [True])
+
+    def test_full_prefill_metadata_clears_bidirectional_block_ids(self):
+        backend = _make_xpu_attention_backend()
+        backend.attention_chunk_size = None
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.use_sliding_window_kv_pool = False
+        backend.req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+        backend.bidirectional_block_ids = torch.zeros((8,), dtype=torch.int32)
+        backend.bidirectional_sliding_layers_only = True
+
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.tensor([16, 0], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([16, 0], dtype=torch.int64),
+            extend_seq_lens=torch.tensor([16, 0], dtype=torch.int64),
+            req_pool_indices=torch.tensor([1, 0], dtype=torch.int64),
+            out_cache_loc=torch.zeros((32,), dtype=torch.int64),
+            positions=torch.zeros((32,), dtype=torch.int64),
+        )
+        backend._init_full_cg_prefill_metadata(forward_batch, in_capture=True)
+        self.assertIsNone(backend.bidirectional_block_ids)
+        self.assertFalse(backend.bidirectional_sliding_layers_only)
+
+    def test_full_prefill_bidirectional_mm_routes_to_eager(self):
+        backend = _make_xpu_attention_backend()
+        fake_model = SimpleNamespace(prepare_attn_masks=lambda *args, **kwargs: None)
+        backend.model_runner = SimpleNamespace(model=fake_model)
+
+        with patch.object(backend, "_is_full_prefill_graph", return_value=True):
+            # 1. Multimodal forward batch should be rejected under full prefill graph
+            mm_batch = SimpleNamespace(
+                contains_mm_inputs=lambda: True,
+            )
+            self.assertFalse(backend.can_run_prefill_cuda_graph(mm_batch))
+
+            # 2. Text-only forward batch is accepted
+            text_batch = SimpleNamespace(
+                contains_mm_inputs=lambda: False,
+            )
+            self.assertTrue(backend.can_run_prefill_cuda_graph(text_batch))
+
+            # 3. Schedule batch with multimodal input votes false
+            mm_item = SimpleNamespace(contains_mm_input=lambda: True)
+            sched_batch_mm = SimpleNamespace(multimodal_inputs=[mm_item])
+            self.assertFalse(backend.vote_prefill_cuda_graph(sched_batch_mm))
+
+            # 4. Schedule batch without multimodal input votes true
+            sched_batch_text = SimpleNamespace(multimodal_inputs=[])
+            self.assertTrue(backend.vote_prefill_cuda_graph(sched_batch_text))
+
+        with patch.object(backend, "_is_full_prefill_graph", return_value=False):
+            # Under breakable prefill graph (BCG), multimodal is allowed
+            self.assertTrue(backend.can_run_prefill_cuda_graph(mm_batch))
+            self.assertTrue(backend.vote_prefill_cuda_graph(sched_batch_mm))
+
+    def test_forward_decode_rejects_missing_local_attn_metadata_with_irope(self):
+        backend = _make_xpu_attention_backend()
+        backend.attention_chunk_size = 1024
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.forward_metadata = SimpleNamespace(local_attn_metadata=None)
+
+        layer_irope = SimpleNamespace(
+            use_irope=True,
+            is_cross_attention=False,
+            attn_type=None,
+            sliding_window_size=-1,
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=1,
+            spec_info=None,
+            out_cache_loc=None,
+            encoder_out_cache_loc=None,
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "XPU decode graph does not support models with attention_chunk_size and use_irope",
+        ):
+            backend.forward_decode(
+                q=torch.zeros((1, 1, 16)),
+                k=None,
+                v=None,
+                layer=layer_irope,
+                forward_batch=forward_batch,
+                save_kv_cache=False,
+            )
+
+    def test_mla_decode_workspace_is_not_reallocated_after_graph_capture(self):
+        backend = _make_xpu_attention_backend()
+        backend.device = torch.device("cpu")
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.num_local_heads = 4
+        backend.use_mla = True
+        backend.use_sliding_window_kv_pool = False
+        backend.is_encoder_decoder = False
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.attention_chunk_size = None
+        backend.workspace_decode = None
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.zeros((4, 256), dtype=torch.int32)
+        )
+
+        decode_splits = []
+        prefill_splits = []
+
+        def decode_workspace_size(**kwargs):
+            num_kv_splits = kwargs["num_kv_splits"]
+            decode_splits.append(num_kv_splits)
+            return 64 if num_kv_splits == 1 else 128
+
+        def prefill_workspace_size(**kwargs):
+            prefill_splits.append(kwargs["num_kv_splits"])
+            return 32
+
+        forward_batch = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=torch.tensor([8], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([8], dtype=torch.int32),
+            req_pool_indices=torch.tensor([0], dtype=torch.int64),
+            spec_info=None,
+            encoder_lens=None,
+            out_cache_loc=None,
+        )
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.xpu_backend.flash_mla_decode_get_workspace_size",
+                side_effect=decode_workspace_size,
+            ),
+            patch(
+                "sglang.srt.layers.attention.xpu_backend.flash_mla_prefill_get_workspace_size",
+                side_effect=prefill_workspace_size,
+            ),
+        ):
+            backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+            self.assertIsNotNone(backend.workspace_decode)
+            captured_workspace_ptr = backend.workspace_decode.data_ptr()
+
+            backend.init_forward_metadata(forward_batch)
+
+        self.assertEqual(backend.workspace_decode.data_ptr(), captured_workspace_ptr)
+        self.assertEqual(decode_splits, [1, 1, 1])
+        self.assertEqual(prefill_splits, [1, 1])
+
+    def test_decode_metadata_handles_variable_draft_extend_and_restores_identity_ramp(
+        self,
+    ):
+        backend = _make_xpu_attention_backend()
+        backend.device = "cpu"
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.use_mla = False
+        backend.use_sliding_window_kv_pool = False
+        backend.is_encoder_decoder = False
+        backend.topk = 1
+        backend.req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+        backend._set_decode_page_metadata = lambda **kwargs: None
+        backend._get_decode_tier_limits = lambda: ()
+        backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+
+        # DRAFT_EXTEND_V2 variable extend_seq_lens_tensor updates cu_seqlens_q.
+        plain_decode_capture_bs1 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64),
+            seq_lens=torch.tensor([23], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode_capture_bs1, in_capture=True)
+        m1 = backend.decode_cuda_graph_metadata[1]
+
+        draft_extend_capture = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([20, 30, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([20, 30, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([4, 4, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=[4, 4, 4],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_capture, in_capture=True)
+        m = backend.decode_cuda_graph_metadata[3]
+        self.assertEqual(m.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 4, 8, 12], dtype=torch.int32))
+        )
+
+        # Replay with variable accepted lengths [2, 3, 4] (req0 accepted 2, req1 accepted 3, req2 padded 4)
+        draft_extend_replay = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([22, 33, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=[2, 3, 4],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_replay, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 9], dtype=torch.int32))
+        )
+
+        # Replay with unpadded extend_seq_lens_tensor (length 2 < bs 3)
+        draft_extend_unpadded = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([22, 33, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3], dtype=torch.int32),
+                extend_seq_lens_cpu=[2, 3],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_unpadded, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 3)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 5], dtype=torch.int32))
+        )
+
+        # Replay with extend_seq_lens_cpu=None (falls back to q_len_per_req without D2H sync)
+        draft_extend_no_cpu = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=None,
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=None,
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_no_cpu, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 4)
+
+        # 3. Switching back to plain DECODE:
+        # First replay bs=1, which must fully restore the underlying identity ramp.
+        plain_decode_bs1 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1], dtype=torch.int64),
+            seq_lens=torch.tensor([23], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode_bs1, in_capture=False)
+        self.assertEqual(m1.max_seq_len_q, 1)
+        self.assertTrue(
+            torch.equal(m1.cu_seqlens_q, torch.tensor([0, 1], dtype=torch.int32))
+        )
+
+        # Next replay bs=3: slots [2..3] must not contain stale values [5, 9] from DRAFT_EXTEND!
+        plain_decode = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int64),
+            seq_lens=torch.tensor([23, 34, 15], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23, 34, 15], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 1)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+        )
+
+    def test_breakable_backend_registers_xpu_scratchpad_owner(self):
+        import sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner as xpu_gr
+        from sglang.srt.hardware_backend.xpu.graph_runner.breakable_xpu_graph_backend import (
+            BreakableXPUGraphBackend,
+        )
+        from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+            BreakableCudaGraphBackend,
+        )
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_global_graph_memory_pool,
+            set_global_graph_memory_pool,
+        )
+
+        reset_sgl_kernel_graph_scratchpads()
+        saved_pool = get_global_graph_memory_pool()
+        set_global_graph_memory_pool(None)
+        self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
+        sync_called = []
+        dm = SimpleNamespace(
+            graph_pool_handle=lambda: (0, 1),
+            synchronize=lambda: sync_called.append(True),
+        )
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(device="xpu", token_to_kv_pool=None),
+            device_module=dm,
+            cuda_graph_output_rows=lambda out: None,
+            cuda_graph_output_capacity_rows=lambda out: None,
+        )
+        tp_patch = SimpleNamespace(tp_group=SimpleNamespace(barrier=lambda: None))
+        with (
+            patch(
+                "sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend.get_parallel",
+                return_value=tp_patch,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend.get_parallel",
+                return_value=tp_patch,
+            ),
+        ):
+            # 1. Generic BreakableCudaGraphBackend stays device-neutral (never touches XPU state)
+            cuda_bcg = BreakableCudaGraphBackend(runner, enable_memory_saver=False)
+            self.assertNotIn(id(cuda_bcg), _ACTIVE_GRAPH_FINALIZERS)
+            cuda_bcg.cleanup()
+
+            # 1b. XPUGraphRunner initializes runtime without registering itself as scratchpad owner
+            from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+                XPUGraphRunner,
+            )
+            from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
+
+            def _fake_decode_runner_init(self, mr):
+                self.enable_two_batch_overlap = False
+                self.require_mlp_tp_gather = False
+                self.require_mlp_sync = False
+                self.require_gathered_buffer = False
+
+            with (
+                patch(
+                    "sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner.get_exec",
+                    return_value=SimpleNamespace(
+                        features=SimpleNamespace(enable_memory_saver=False)
+                    ),
+                ),
+                patch.object(
+                    DecodeCudaGraphRunner, "__init__", _fake_decode_runner_init
+                ),
+            ):
+                xpu_runner = XPUGraphRunner(SimpleNamespace())
+                self.assertNotIn(id(xpu_runner), _ACTIVE_GRAPH_FINALIZERS)
+
+            # 2. BreakableXPUGraphBackend + FullXPUGraphBackend co-own scratchpads cleanly
+            bcg_backend = BreakableXPUGraphBackend(runner, enable_memory_saver=False)
+            full_backend = FullXPUGraphBackend(runner, enable_memory_saver=False)
+            self.assertIsNone(bcg_backend.build_deduped_cuda_graph())
+            self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            # FullXPUGraphBackend registers immediately on instantiation (before capture_session)
+            self.assertIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
+            with full_backend.capture_session(stream=None):
+                self.assertIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
+            if torch.xpu.is_available():
+                self.assertTrue(xpu_gr._fake_ops_registered)
+
+            # 2b. XPU leaves pre-carving off by default and rejects it when enabled.
+            with patch.dict(os.environ, {"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "0"}):
+                for _ in range(2):
+                    with bcg_backend._precarve.measure():
+                        pass
+                bcg_backend._precarve.mint()
+                self.assertTrue(bcg_backend._precarve.minted)
+            with patch.dict(os.environ, {"SGLANG_ENABLE_GRAPH_POOL_PRECARVE": "1"}):
+                with self.assertRaisesRegex(
+                    NotImplementedError, "only supported on CUDA devices"
+                ):
+                    with bcg_backend._precarve.measure():
+                        pass
+
+            # 3a. Prefill BCG tensor buffer allocation, copy, and slicing
+            out_tokens = torch.ones((16, 8), dtype=torch.float32)
+            self.assertEqual(bcg_backend._output_rows(out_tokens, 16), 16)
+            buf = bcg_backend._alloc_full_buffer(out_tokens, 16)
+            self.assertEqual(buf.shape, (16, 8))
+            live_out = torch.full((10, 8), 3.0, dtype=torch.float32)
+            bcg_backend._copy_output_to_buffer(live_out, buf, 10)
+            sliced = bcg_backend._slice_output(buf, 10)
+            self.assertEqual(sliced.shape, (10, 8))
+            self.assertTrue(torch.all(sliced == 3.0).item())
+
+            # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
+            full_backend.cleanup()
+            self.assertNotIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
+            self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            self.assertEqual(sync_called, [])
+
+            seg_reset_called = []
+            bcg_backend._graphs[64] = SimpleNamespace(
+                reset=lambda: seg_reset_called.append(True)
+            )
+            bcg_backend.cleanup()
+            self.assertEqual(seg_reset_called, [True])
+            self.assertEqual(sync_called, [True])
+            self.assertNotIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+            self.assertEqual(len(_ACTIVE_GRAPH_FINALIZERS), 0)
+
+        # 5. On non-XPU hosts (is_xpu() == False), init_xpu_graph_runtime never mutates dynamo.config
+        import torch._dynamo.config as dynamo_cfg
+
+        saved_suppress = dynamo_cfg.suppress_errors
+        dynamo_cfg.suppress_errors = False
+        try:
+            with patch.object(xpu_gr, "is_xpu", return_value=False):
+                xpu_gr.init_xpu_graph_runtime()
+                self.assertFalse(dynamo_cfg.suppress_errors)
+        finally:
+            dynamo_cfg.suppress_errors = saved_suppress
+
+    def test_decode_context_tier_limits_kernel_delegation_and_fallback(self):
+        import sglang.srt.layers.attention.xpu_backend as xpu_backend_mod
+        from sglang.srt.layers.attention.xpu_backend import (
+            _decode_context_tier_limits,
+            _decode_layer_shapes,
+        )
+
+        # 1. _decode_layer_shapes detects attention sink modules as 3-tuples
+        class SinkAttentionBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.sinks = torch.nn.Parameter(torch.zeros(8))
+                self.attn = RadixAttention(
+                    num_heads=8,
+                    head_dim=64,
+                    scaling=1.0,
+                    num_kv_heads=2,
+                    layer_id=0,
+                )
+
+        sink_shapes = _decode_layer_shapes(SimpleNamespace(model=SinkAttentionBlock()))
+        self.assertEqual(sink_shapes, ((64, -1, True),))
+
+        # Direct attribute or nested wrapper around RadixAttention is also detected
+        nested_attn = RadixAttention(
+            num_heads=8, head_dim=64, scaling=1.0, num_kv_heads=2, layer_id=0
+        )
+        nested_attn.sinks = torch.nn.Parameter(torch.zeros(8))
+        self.assertEqual(
+            _decode_layer_shapes(
+                SimpleNamespace(model=torch.nn.Sequential(nested_attn))
+            ),
+            ((64, -1, True),),
+        )
+
+        delegated_calls = []
+
+        def fake_kernel_tier_limits(max_ctx, page_size, layer_shapes):
+            delegated_calls.append((max_ctx, page_size, layer_shapes))
+            return (("short", 2048),)
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=fake_kernel_tier_limits,
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64),
+                (("short", 2048),),
+            )
+        self.assertEqual(delegated_calls, [(32768, 64, ((128, -1),))])
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            None,
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64),
+                (("short", 2048),),
+            )
+
+        # 2. Live sgl_kernel query path (architecture-agnostic: matches Xe20 & Xe35)
+        kernel_fn = xpu_backend_mod._kernel_get_decode_context_tier_limits
+        if kernel_fn is not None:
+            for shapes in (((128, -1),), sink_shapes):
+                self.assertEqual(
+                    _decode_context_tier_limits(32768, 64, shapes),
+                    kernel_fn(32768, 64, shapes),
+                )
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=AttributeError("legacy API"),
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, ((128, -1),)),
+                (("short", 2048),),
+            )
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=RuntimeError("kernel failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "kernel failure"):
+                _decode_context_tier_limits(32768, 64, ((128, -1),))
+
+        with patch.object(
+            xpu_backend_mod, "_kernel_get_decode_context_tier_limits", None
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((128, -1),)),
+                (("short", 4096),),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((512, -1),)),
+                (),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, sink_shapes),
+                (("short", 2048),),
+            )
+
+        # 3. Simulated Xe35 kernel response (1023 for non-sink, () for sink)
+        def fake_xe35_tier_limits(max_ctx, page_size, layer_shapes):
+            has_splittable = any(
+                not (len(s) > 2 and s[2])
+                and (min(max_ctx, s[1] + 1) if s[1] >= 0 else max_ctx) > 1023
+                for s in layer_shapes
+            )
+            return (("short", 1023),) if has_splittable else ()
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=fake_xe35_tier_limits,
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((128, -1),)),
+                (("short", 1023),),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, sink_shapes),
+                (),
+            )
+
+    def test_register_fake_ops_traces_fwd_and_mla_decode(self):
+        if not torch.xpu.is_available():
+            self.skipTest("torch.xpu not available")
+
+        import sgl_kernel  # noqa: F401
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            fake_fwd,
+            register_fake_ops,
+        )
+
+        schema = torch.ops.sgl_kernel.fwd.default._schema
+        drift_msg = (
+            "sgl_kernel::fwd schema drifted; update fake_fwd in xpu_graph_runner.py"
+        )
+        core_params = [
+            name
+            for name, param in inspect.signature(fake_fwd).parameters.items()
+            if param.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ]
+        schema_args = [arg.name for arg in schema.arguments]
+        self.assertGreaterEqual(len(schema_args), len(core_params), drift_msg)
+        self.assertEqual(schema_args[: len(core_params)], core_params, drift_msg)
+        self.assertEqual(
+            [str(r.type) for r in schema.returns],
+            ["Tensor", "Optional[Tensor]"],
+            drift_msg,
+        )
+
+        register_fake_ops()
+        device = torch.device("xpu:0")
+
+        with FakeTensorMode():
+            q = torch.empty((2, 8, 128), dtype=torch.bfloat16, device=device)
+            k_cache = torch.empty((4, 64, 2, 128), dtype=torch.bfloat16, device=device)
+            v_cache = torch.empty_like(k_cache)
+            cu_q = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+            sk = torch.tensor([32, 48], dtype=torch.int32, device=device)
+            pt = torch.zeros((2, 1), dtype=torch.int32, device=device)
+            out, lse = torch.ops.sgl_kernel.fwd.default(
+                q,
+                k_cache,
+                v_cache,
+                None,
+                cu_q,
+                sk,
+                1,
+                64,
+                pt,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.1,
+                None,
+                True,
+                -1,
+                -1,
+                0.0,
+                False,
+                None,
+                0,
+                None,
+                0,
+                None,
+                True,
+            )
+            self.assertEqual(out.shape, (2, 8, 128))
+            self.assertEqual(out.stride(), (1024, 128, 1))
+            self.assertEqual(out.dtype, q.dtype)
+            self.assertEqual(lse.shape, (8, 2))
+            self.assertEqual(lse.stride(), (2, 1))
+            self.assertEqual(lse.dtype, torch.float32)
+
+            # 4D non-varlen Q: LSE shape should be (batch, num_heads, seqlen_q)
+            q_4d = torch.empty((2, 5, 8, 128), dtype=torch.bfloat16, device=device)
+            out_4d, lse_4d = torch.ops.sgl_kernel.fwd.default(
+                q_4d,
+                k_cache,
+                v_cache,
+                None,
+                cu_q,
+                sk,
+                5,
+                64,
+                pt,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.1,
+                None,
+                True,
+                -1,
+                -1,
+                0.0,
+                False,
+                None,
+                0,
+                None,
+                0,
+                None,
+                True,
+            )
+            self.assertEqual(out_4d.shape, (2, 5, 8, 128))
+            self.assertEqual(out_4d.stride(), (5120, 1024, 128, 1))
+            self.assertEqual(out_4d.dtype, q_4d.dtype)
+            self.assertEqual(lse_4d.shape, (2, 8, 5))
+            self.assertEqual(lse_4d.stride(), (40, 5, 1))
+            self.assertEqual(lse_4d.dtype, torch.float32)
+
+            wr_in = torch.empty_strided(
+                (3, 4), (7, 1), dtype=torch.bfloat16, device=device
+            )
+            wr_out = torch.ops.sgl_kernel.weak_ref_tensor.default(wr_in)
+            self.assertEqual(wr_out.shape, wr_in.shape)
+            self.assertEqual(wr_out.stride(), wr_in.stride())
+            self.assertEqual(wr_out.dtype, wr_in.dtype)
+            self.assertTrue(torch._C._is_alias_of(wr_out, wr_in))
+
+            mla_out = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+            q_nope = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+            q_pe = torch.empty((2, 16, 64), dtype=torch.bfloat16, device=device)
+            kv = torch.empty((4, 64, 576), dtype=torch.bfloat16, device=device)
+            ws = torch.empty((1024,), dtype=torch.uint8, device=device)
+            torch.ops.sgl_kernel.flash_mla_decode.default(
+                mla_out, None, q_nope, q_pe, kv, sk, pt, ws, 0.1, 1
+            )
+            self.assertEqual(mla_out.shape, (2, 16, 512))
+            self.assertEqual(mla_out.stride(), (8192, 512, 1))
+            self.assertEqual(mla_out.dtype, torch.bfloat16)
+
+
+_TREE_HQ, _TREE_HK, _TREE_D = 32, 8, 128
+_TREE_PAGE_SIZE = 64
+
+
+def _tree_inputs(device, prefix_lens, branches):
+    """Two requests sharing one tree shape; ``branches[i]`` lists the draft
+    columns query row i attends. Slots are a fixed permutation so a wrong
+    gather cannot accidentally read the right KV."""
+    num_draft = len(branches)
+    num_slots = 4 * _TREE_PAGE_SIZE
+    perm = torch.randperm(num_slots, generator=torch.Generator().manual_seed(0))
+    width = max(prefix_lens) + num_draft
+    req_to_token = torch.stack(
+        [perm[r * width : (r + 1) * width] for r in range(len(prefix_lens))]
+    ).to(device=device, dtype=torch.int32)
+    rows = []
+    for prefix_len in prefix_lens:
+        for branch in branches:
+            row = [True] * prefix_len + [j in branch for j in range(num_draft)]
+            rows.append(torch.tensor(row))
+    custom_mask = torch.cat(rows).to(device)
+    seq_lens = torch.tensor(prefix_lens, device=device, dtype=torch.int64)
+    req_pool_indices = torch.arange(len(prefix_lens), device=device)
+    return req_to_token, custom_mask, seq_lens, req_pool_indices
+
+
+def _reference(q, k_flat, v_flat, page_table, cache_seqlens, scale):
+    rows, width = page_table.shape
+    keys = k_flat[page_table.long()].float()
+    values = v_flat[page_table.long()].float()
+    scores = torch.einsum(
+        "rhgd,rkhd->rhgk",
+        q.float().view(rows, _TREE_HK, _TREE_HQ // _TREE_HK, _TREE_D),
+        keys,
+    )
+    scores = scores * scale
+    valid = torch.arange(width, device=q.device) < cache_seqlens[:, None]
+    scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
+    out = torch.einsum("rhgk,rkhd->rhgd", torch.softmax(scores, dim=-1), values)
+    return out.reshape(rows, _TREE_HQ, _TREE_D), torch.logsumexp(scores, -1).reshape(
+        rows, _TREE_HQ
+    )
+
+
+class TestXPUTreeVerifyExpand(CustomTestCase):
+    """topk > 1 target-verify expand: each draft query row attends exactly
+    its tree branch, and the scratch-page pass replays under XPU graphs."""
+
+    def test_metadata_selects_each_rows_tree_branch(self):
+        """Rows list exactly their branch slots first, also for the second
+        request's offset mask rows and for a padded row past the real mask."""
+        device = "xpu"
+        branches = [[0], [0, 1], [0, 2], [0, 1, 3]]
+        prefix_lens = [5, 9]
+        req_to_token, custom_mask, seq_lens, req_pool_indices = _tree_inputs(
+            device, prefix_lens, branches
+        )
+        page_table, cache_seqlens = tree_verify_expand_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            custom_mask=custom_mask,
+            num_draft_tokens=len(branches),
+        )
+        for req, prefix_len in enumerate(prefix_lens):
+            for i, branch in enumerate(branches):
+                row = req * len(branches) + i
+                want = [int(req_to_token[req, prefix_len + j]) for j in branch]
+                self.assertEqual(int(cache_seqlens[row]), len(branch))
+                self.assertEqual(page_table[row, : len(branch)].tolist(), want)
+
+        # Graph replay pads the batch but keeps the real (smaller) custom_mask.
+        padded_seq_lens = torch.cat([seq_lens, seq_lens.new_ones(1)])
+        padded_indices = torch.cat([req_pool_indices, req_pool_indices.new_zeros(1)])
+        page_table, cache_seqlens = tree_verify_expand_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=padded_indices,
+            seq_lens=padded_seq_lens,
+            custom_mask=custom_mask,
+            num_draft_tokens=len(branches),
+        )
+        real_rows = len(prefix_lens) * len(branches)
+        self.assertEqual(
+            cache_seqlens[:real_rows].tolist(),
+            [len(b) for b in branches] * len(prefix_lens),
+        )
+        self.assertTrue(bool((cache_seqlens[real_rows:] >= 1).all()))
+
+    def test_expand_attention_matches_reference_in_graph(self):
+        """Eager and XPU-graph replay both match an fp32 reference (output
+        and natural-log LSE, which merge_state_v2 consumes)."""
+        device = torch.device("xpu")
+        gen = torch.Generator(device=device).manual_seed(0)
+        num_draft = 8
+        rows = 3 * num_draft
+        num_pages = 32
+        k_cache = torch.randn(
+            num_pages,
+            _TREE_PAGE_SIZE,
+            _TREE_HK,
+            _TREE_D,
+            device=device,
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        v_cache = torch.randn_like(k_cache)
+        k_flat = k_cache.view(-1, _TREE_HK, _TREE_D)
+        v_flat = v_cache.view(-1, _TREE_HK, _TREE_D)
+
+        def random_tree():
+            slots = torch.stack(
+                [
+                    torch.randperm(
+                        num_pages * _TREE_PAGE_SIZE, device=device, generator=gen
+                    )[:num_draft]
+                    for _ in range(rows)
+                ]
+            ).to(torch.int32)
+            lens = torch.randint(
+                1,
+                num_draft + 1,
+                (rows,),
+                device=device,
+                dtype=torch.int32,
+                generator=gen,
+            )
+            return slots, lens
+
+        q = torch.randn(
+            rows, _TREE_HQ, _TREE_D, device=device, dtype=torch.bfloat16, generator=gen
+        )
+        page_table, cache_seqlens = random_tree()
+        cu_seqlens_q = torch.arange(rows + 1, device=device, dtype=torch.int32)
+        page = tree_expand_scratch_page(num_draft)
+        scratch_k = torch.zeros(
+            rows, page, _TREE_HK, _TREE_D, device=device, dtype=torch.bfloat16
+        )
+        scratch_v = torch.zeros_like(scratch_k)
+        scratch_page_table = torch.arange(rows, device=device, dtype=torch.int32)[
+            :, None
+        ]
+        scale = _TREE_D**-0.5
+
+        def run():
+            return tree_expand_attention(
+                q=q,
+                key_cache=k_cache,
+                value_cache=v_cache,
+                page_table=page_table,
+                cache_seqlens=cache_seqlens,
+                cu_seqlens_q=cu_seqlens_q,
+                scratch_k=scratch_k,
+                scratch_v=scratch_v,
+                scratch_page_table=scratch_page_table,
+                scale=scale,
+                softcap=0.0,
+            )
+
+        def check(out, lse):
+            ref_out, ref_lse = _reference(
+                q, k_flat, v_flat, page_table, cache_seqlens, scale
+            )
+            torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(lse.T.float(), ref_lse, atol=1e-3, rtol=1e-3)
+
+        out, lse, *_ = run()
+        check(out, lse)
+
+        stream = torch.xpu.Stream()
+        with torch.xpu.stream(stream):
+            run()
+        torch.xpu.synchronize()
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph, stream=stream):
+            graph_out, graph_lse, *_ = run()
+
+        new_page_table, new_cache_seqlens = random_tree()
+        page_table.copy_(new_page_table)
+        cache_seqlens.copy_(new_cache_seqlens)
+        q.copy_(torch.randn(q.shape, device=device, dtype=q.dtype, generator=gen))
+        graph.replay()
+        torch.xpu.synchronize()
+        check(graph_out, graph_lse)
+
+
+# Draft columns of each query row's branch, root first; a parent precedes its
+# children, as in an EAGLE or NGRAM tree.
+_CASCADE_BRANCHES = [[0], [0, 1], [0, 2], [0, 1, 3], [0, 1, 3, 4], [0, 2, 5]]
+_CASCADE_PAGE = 64
+
+
+def _paged_tree_batch(device, prefix_lens, gen):
+    """Requests whose prefix and draft tokens sit on page-contiguous slots, as
+    the paged allocator lays them out: page table, req_to_token, custom_mask
+    and the full cascade over them."""
+    num_draft = len(_CASCADE_BRANCHES)
+    pages_per_req = max(-(-(n + num_draft) // _CASCADE_PAGE) for n in prefix_lens)
+    num_pages = len(prefix_lens) * pages_per_req + 1
+    page_ids = torch.randperm(num_pages - 1, generator=gen)[
+        : len(prefix_lens) * pages_per_req
+    ].view(len(prefix_lens), pages_per_req)
+    width = pages_per_req * _CASCADE_PAGE
+    offsets = torch.arange(width)
+    req_to_token = (
+        page_ids[:, offsets // _CASCADE_PAGE] * _CASCADE_PAGE + offsets % _CASCADE_PAGE
+    ).to(device=device, dtype=torch.int32)
+    rows = [
+        torch.tensor([True] * n + [j in b for j in range(num_draft)])
+        for n in prefix_lens
+        for b in _CASCADE_BRANCHES
+    ]
+    seq_lens = torch.tensor(prefix_lens, device=device)
+    req_pool_indices = torch.arange(len(prefix_lens), device=device)
+    expand_page_table, expand_lens = tree_verify_expand_metadata(
+        req_to_token=req_to_token,
+        req_pool_indices=req_pool_indices,
+        seq_lens=seq_lens,
+        custom_mask=torch.cat(rows).to(device),
+        num_draft_tokens=num_draft,
+    )
+    total_rows = len(prefix_lens) * num_draft
+    full = TreeCascade(
+        prefix_page_table=req_to_token[:, ::_CASCADE_PAGE] // _CASCADE_PAGE,
+        prefix_cache_seqlens=seq_lens.to(torch.int32),
+        prefix_cu_seqlens_q=torch.arange(
+            0, total_rows + 1, num_draft, device=device, dtype=torch.int32
+        ),
+        prefix_max_seqlen_q=num_draft,
+        prefix_max_seqlen_k=max(prefix_lens),
+        expand_page_table=expand_page_table,
+        expand_cache_seqlens=expand_lens,
+        expand_cu_seqlens_q=torch.arange(
+            total_rows + 1, device=device, dtype=torch.int32
+        ),
+    )
+    return num_pages, req_to_token, req_pool_indices, full
+
+
+def _cascade_reference_keys(req_to_token, prefix_lens, *, window=None, chunk=None):
+    """Per query row, the KV slots it attends: prefix positions and its
+    ancestors (draft depth i at position seq_len + i), cut to the window or
+    to its own chunk."""
+    keys = []
+    for req, prefix_len in enumerate(prefix_lens):
+        for branch in _CASCADE_BRANCHES:
+            pos = prefix_len + len(branch) - 1
+            lo = 0
+            if window is not None:
+                lo = max(lo, pos - window)
+            if chunk is not None:
+                lo = max(lo, pos // chunk * chunk)
+            cols = [j for j in range(prefix_len) if j >= lo] + [
+                prefix_len + c
+                for depth, c in enumerate(branch)
+                if prefix_len + depth >= lo
+            ]
+            keys.append(req_to_token[req, cols].long())
+    return keys
+
+
+def _attention_reference(q, k_flat, v_flat, keys, scale, sinks=None):
+    """fp32 GQA attention of each row of ``q`` over its own key slots."""
+    hq, hk = q.shape[1], k_flat.shape[1]
+    outs = []
+    for row, slots in enumerate(keys):
+        k = k_flat[slots].float().repeat_interleave(hq // hk, dim=1)
+        v = v_flat[slots].float().repeat_interleave(hq // hk, dim=1)
+        scores = torch.einsum("hd,khd->hk", q[row].float(), k) * scale
+        if sinks is not None:
+            scores = torch.cat([scores, sinks.float()[:, None]], dim=1)
+            v = torch.cat([v, v.new_zeros(1, *v.shape[1:])])
+        outs.append(torch.einsum("hk,khd->hd", torch.softmax(scores, -1), v))
+    return torch.stack(outs)
+
+
+class TestXPUTreeCascade(CustomTestCase):
+    """topk > 1 cascade (prefix pass + expand pass + LSE merge) for each layer
+    kind matches an fp32 reference built from token positions."""
+
+    def _run_mha(self, *, prefix_lens, derive, window=None, chunk=None, sinks=None):
+        device = torch.device("xpu")
+        gen = torch.Generator().manual_seed(0)
+        num_pages, req_to_token, req_pool_indices, full = _paged_tree_batch(
+            device, prefix_lens, gen
+        )
+        cascade = derive(full, req_to_token, req_pool_indices)
+        rows = cascade.expand_page_table.shape[0]
+        hq, hk, d = 8, 2, 128
+
+        def randn(*shape):
+            return torch.randn(*shape, generator=gen).to(device, torch.bfloat16)
+
+        k_cache = randn(num_pages, _CASCADE_PAGE, hk, d)
+        v_cache = randn(num_pages, _CASCADE_PAGE, hk, d)
+        q = randn(rows, hq, d)
+        scale = d**-0.5
+        out, lse = tree_prefix_attention(
+            q=q,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            cascade=cascade,
+            scale=scale,
+            softcap=0.0,
+            num_splits=0,
+        )
+        scratch_k, scratch_v, scratch_page_table = tree_expand_scratch_buffers(
+            rows=rows,
+            width=cascade.expand_page_table.shape[1],
+            k_shape=(hk, d),
+            v_shape=(hk, d),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        out_expand, lse_expand, *_ = tree_expand_attention(
+            q=q,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            page_table=cascade.expand_page_table,
+            cache_seqlens=cascade.expand_cache_seqlens,
+            cu_seqlens_q=cascade.expand_cu_seqlens_q,
+            scratch_k=scratch_k,
+            scratch_v=scratch_v,
+            scratch_page_table=scratch_page_table,
+            scale=scale,
+            softcap=0.0,
+        )
+        out, lse = merge_state_v2(out, lse, out_expand, lse_expand.T.contiguous())
+        if sinks is not None:
+            out = apply_attention_sinks(out=out, lse=lse, sinks=sinks)
+        keys = _cascade_reference_keys(
+            req_to_token.cpu(), prefix_lens, window=window, chunk=chunk
+        )
+        ref = _attention_reference(
+            q.cpu(),
+            k_cache.cpu().view(-1, hk, d),
+            v_cache.cpu().view(-1, hk, d),
+            keys,
+            scale,
+            None if sinks is None else sinks.cpu(),
+        )
+        torch.testing.assert_close(out.float().cpu(), ref, atol=2e-2, rtol=2e-2)
+
+    def test_sliding_window_reads_each_rows_window(self):
+        """Window starts differ by depth: the prefix pass keeps the window all
+        rows share, and each row's remainder joins its expand pass. One request
+        is shorter than the window, one cuts its prefix mid page."""
+        window = 20
+
+        def derive(full, req_to_token, req_pool_indices):
+            return tree_sliding_window_cascade(
+                full=full,
+                prefix_page_table=full.prefix_page_table,
+                req_to_token=req_to_token,
+                req_pool_indices=req_pool_indices,
+                window=window,
+                max_depth=len(_CASCADE_BRANCHES) - 1,
+                to_window_slots=None,
+            )
+
+        self._run_mha(prefix_lens=[7, 100, 150], derive=derive, window=window)
+
+    def test_chunked_local_starts_each_row_at_its_chunk(self):
+        """A branch crossing into the next chunk skips the prefix and its own
+        tokens before that chunk; a prefix ending on the boundary is skipped by
+        every row; a long prefix starts its pass at a later page."""
+        chunk = 2 * _CASCADE_PAGE
+
+        def derive(full, req_to_token, req_pool_indices):
+            return tree_chunked_local_cascade(
+                full=full,
+                prefix_page_table=full.prefix_page_table,
+                chunk_size=chunk,
+                page_size=_CASCADE_PAGE,
+                to_window_slots=None,
+            )
+
+        self._run_mha(prefix_lens=[126, 128, 200], derive=derive, chunk=chunk)
+
+    def test_sinks_fold_into_the_merged_softmax(self):
+        """The kernel returns no LSE with sinks, so both passes run without
+        them and the merged output is rescaled by sigmoid(lse - sink)."""
+        sinks = (torch.randn(8, generator=torch.Generator().manual_seed(1)) * 2).to(
+            "xpu", torch.bfloat16
+        )
+        self._run_mha(
+            prefix_lens=[3, 90],
+            derive=lambda full, *_: full,
+            sinks=sinks,
+        )
+
+    def test_mla_rows_fold_into_heads(self):
+        """flash_mla_decode masks a request's query rows causally, so the MLA
+        prefix pass carries them in the head dim, in several calls once they
+        exceed 128 heads."""
+        device = torch.device("xpu")
+        gen = torch.Generator().manual_seed(0)
+        prefix_lens = [5, 140]
+        num_pages, req_to_token, _, full = _paged_tree_batch(device, prefix_lens, gen)
+        rows = full.expand_page_table.shape[0]
+        d_latent, d_rope, heads = 512, 64, 32
+        kv_cache = (
+            torch.randn(num_pages, _CASCADE_PAGE, d_latent + d_rope, generator=gen)
+            * 0.3
+        ).to(device, torch.bfloat16)
+        q_nope = (torch.randn(rows, heads, d_latent, generator=gen) * 0.3).to(
+            device, torch.bfloat16
+        )
+        q_rope = (torch.randn(rows, heads, d_rope, generator=gen) * 0.3).to(
+            device, torch.bfloat16
+        )
+        scale = (d_latent + d_rope) ** -0.5
+        workspace = tree_mla_workspace(
+            max_seq_len=req_to_token.shape[1],
+            max_rows=rows,
+            page_size=_CASCADE_PAGE,
+            device=device,
+        )
+        out, lse = tree_mla_prefix_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            cascade=full,
+            workspace=workspace,
+            scale=scale,
+        )
+        scratch, _, scratch_page_table = tree_expand_scratch_buffers(
+            rows=rows,
+            width=full.expand_page_table.shape[1],
+            k_shape=(d_latent + d_rope,),
+            v_shape=None,
+            dtype=torch.bfloat16,
+            device=device,
+            page=TREE_MLA_SCRATCH_PAGE,
+        )
+        out_expand, lse_expand = tree_expand_mla_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            page_table=full.expand_page_table,
+            cache_seqlens=full.expand_cache_seqlens,
+            scratch=scratch,
+            scratch_page_table=scratch_page_table,
+            workspace=workspace,
+            scale=scale,
+        )
+        out, _ = merge_state_v2(out, lse, out_expand, lse_expand)
+
+        kv_flat = kv_cache.cpu().view(-1, 1, d_latent + d_rope)
+        ref = _attention_reference(
+            torch.cat([q_nope, q_rope], dim=-1).cpu(),
+            kv_flat,
+            kv_flat[..., :d_latent],
+            _cascade_reference_keys(req_to_token.cpu(), prefix_lens),
+            scale,
+        )
+        torch.testing.assert_close(out.float().cpu(), ref, atol=2e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":

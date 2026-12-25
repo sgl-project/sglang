@@ -7,11 +7,13 @@ import json
 import logging
 import os
 import pickle
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 from functools import wraps
+from hashlib import sha256
 from itertools import product
 from typing import Callable, Dict, List, Optional, Sequence, TypeVar
 
@@ -250,6 +252,18 @@ def can_actually_p2p(
 _gpu_p2p_access_cache: Optional[Dict[str, bool]] = None
 
 
+def _gpu_p2p_cache_filename(visible_devices: str) -> str:
+    prefix = "gpu_p2p_access_cache_for_"
+    filename = f"{prefix}{visible_devices}.json"
+    # Keep existing cache names for ordinal masks that fit in one path component.
+    if re.fullmatch(r"[0-9,]*", visible_devices) and len(filename) <= 255:
+        return filename
+    # The probe subprocess inherits this exact mask. Hash it without another
+    # NVML lookup so cache readers can compute the key independently.
+    digest = sha256(os.fsencode(visible_devices)).hexdigest()[:16]
+    return f"{prefix}sha256-{digest}.json"
+
+
 def gpu_p2p_access_check(src: int, tgt: int) -> bool:
     """Check if GPU src can access GPU tgt."""
 
@@ -270,7 +284,7 @@ def gpu_p2p_access_check(src: int, tgt: int) -> bool:
     # "~/.cache/vllm" -> envs.SGLANG_CACHE_DIR
     SGLANG_CACHE_ROOT = os.path.expanduser(sglang_envs.SGLANG_CACHE_DIR.get())
     path = os.path.join(
-        SGLANG_CACHE_ROOT, f"gpu_p2p_access_cache_for_{cuda_visible_devices}.json"
+        SGLANG_CACHE_ROOT, _gpu_p2p_cache_filename(cuda_visible_devices)
     )
     cache_dir = os.path.dirname(path)
     try:
@@ -396,7 +410,6 @@ def is_full_nvlink(physical_device_ids: List[int], world_size: int) -> bool:
         return True
 
 
-@with_nvml_context
 def is_one_nvlink_clique(
     group: torch.distributed.ProcessGroup, device: torch.device
 ) -> bool:

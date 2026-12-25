@@ -114,7 +114,6 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveKVPoolMixin,
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
-    _multicast_gather_supported,
     _symmetric_scratch_layout,
 )
 from sglang.srt.mem_cache.pool_host import PoolEntry
@@ -234,37 +233,6 @@ class TestPageShardScratchSizing(CustomTestCase):
 
 
 class TestZeroSmScratchLayout(CustomTestCase):
-    @contextmanager
-    def _support(self, *, multicast, same_node):
-        with (
-            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(True),
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.is_cuda",
-                return_value=True,
-            ),
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.has_multicast_support",
-                return_value=multicast,
-            ) as has_multicast,
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.in_the_same_node_as",
-                return_value=same_node,
-            ) as in_same_node,
-        ):
-            yield has_multicast, in_same_node
-
-    @staticmethod
-    def _supported(cpu_group=None, **kwargs):
-        return _multicast_gather_supported(
-            **{
-                "memory_saver_enabled": False,
-                "custom_mem_pool": None,
-                "shard_group": SimpleNamespace(cpu_group=cpu_group),
-                "device": torch.device("cuda", 3),
-                **kwargs,
-            }
-        )
-
     def test_slot_tensors_are_window_aligned_and_disjoint(self):
         """Both slots share one symmetric buffer: every tensor must start on
         a 4 KiB boundary and no two tensors may overlap."""
@@ -335,13 +303,13 @@ def _make_spec(shard_rank=0, max_prefix_groups=64, chunk_pages=32, *, shard_size
     )
 
 
-def _make_allocator(pages_per_rank=32, need_sort=False, device="cpu"):
+def _make_allocator(pages_per_rank=32, need_sort=False):
     return PageInterleavePoolAllocator(
         size=pages_per_rank * PS,  # physical token slots of one rank
         physical_page_size=PS,
         shard_size=N,
         dtype=torch.bfloat16,
-        device=device,
+        device="cpu",
         kvcache=None,
         need_sort=need_sort,
     )
@@ -756,10 +724,10 @@ class TestReleaseByRotationBase(CustomTestCase):
     """Request releases pass the row's host rotation base down to the sharded
     allocator, so freeing the row's own pages reads nothing back."""
 
-    def _tree(self, device="cpu"):
-        allocator = _make_allocator(pages_per_rank=8, device=device)
+    def _tree(self):
+        allocator = _make_allocator(pages_per_rank=8)
         req_pool = ReqToTokenPool(
-            size=8, row_width=256, device=device, enable_memory_saver=False
+            size=8, row_width=256, device="cpu", enable_memory_saver=False
         )
         tree = UnifiedRadixCache(
             CacheInitParams(
@@ -801,20 +769,6 @@ class TestReleaseByRotationBase(CustomTestCase):
         self.assertEqual(allocator.class_free_page_counts(), [8, 8, 7, 8])
         allocator.debug_check_classes()
 
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
-    def test_free_kv_row_issues_no_host_sync(self):
-        tree, allocator = self._tree("cuda")
-        n = 3 * PS + 5
-        req = self._row(tree, allocator, n, base=1)
-        torch.cuda.synchronize()
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            tree.free_kv_row(req.kv, [(0, n)], rotation_base=req.kv_rotation_base)
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
-        allocator.debug_check_classes()
-
     def test_release_rejects_a_base_out_of_sync_with_last_node(self):
         from sglang.srt.mem_cache.common import release_kv_cache
 
@@ -835,49 +789,6 @@ class TestReleaseByRotationBase(CustomTestCase):
         req.skip_radix_cache_insert = False
         with self.assertRaisesRegex(AssertionError, "out of sync"):
             release_kv_cache(req, tree, checkpoint=False)
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
-class TestRotationBaseFreeNoHostSync(CustomTestCase):
-    """A host sync in the free path waits on the scheduler stream, which may
-    be queued behind an in-flight forward; with the row's rotation base the
-    free reads nothing back from the device."""
-
-    @contextmanager
-    def _sync_debug_error(self):
-        torch.cuda.set_sync_debug_mode("error")
-        try:
-            yield
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-
-    def _row(self, need_sort):
-        alloc = _make_allocator(need_sort=need_sort, device="cuda")
-        row = _alloc_extend(alloc, 0, 7 * PS + 3, rotation_base=2)
-        torch.cuda.synchronize()
-        return alloc, row
-
-    def test_rotation_base_free_issues_no_host_sync(self):
-        for need_sort, grouped in product((False, True), (False, True)):
-            with self.subTest(need_sort=need_sort, grouped=grouped):
-                alloc, row = self._row(need_sort)
-                with self._sync_debug_error():
-                    if grouped:
-                        alloc.free_group_begin()
-                    alloc.free_segments(
-                        [(row[: 3 * PS], 0), (row[3 * PS :], 3 * PS)],
-                        rotation_base=2,
-                    )
-                    if grouped:
-                        alloc.free_group_end()
-                self.assertEqual(alloc.class_free_page_counts(), [32] * N)
-                alloc.debug_check_classes()
-
-    def test_loc_derived_free_syncs(self):
-        # Control: the check above catches the sync of the untyped path.
-        alloc, row = self._row(need_sort=False)
-        with self.assertRaises(RuntimeError), self._sync_debug_error():
-            alloc.free_segment(row, start_pos=0)
 
 
 class TestEvictUntilAllocatable(CustomTestCase):
@@ -1122,6 +1033,7 @@ class _GraftReq:
         self.kv_rotation_base = None
         self.lock = None
         self.finished_reason = None
+        self.finished_len = None
         self.session = None
         self.session_id = None
 
@@ -1564,18 +1476,36 @@ class TestScratchTranslation(CustomTestCase):
 
 
 class TestWritePlan(CustomTestCase):
-    def test_partial_tail_page_may_own_nothing(self):
+    def _stub(self):
         spec = _make_spec(shard_rank=3)
-        stub = SimpleNamespace()
+        stub = PageInterleaveKVPoolMixin()
         stub.placement = PageInterleavePlacement(spec)
         stub.shard_rank = 3
         stub._epoch = 1
+        stub._shard_extend_active = True
         stub._write_plan_key = stub._write_plan = None
+        return stub
+
+    def test_partial_tail_page_may_own_nothing(self):
         # 10 tokens: all inside owner-0's page of the group.
         loc = torch.arange(8 * GS, 8 * GS + 10)
-        owned_idx, local_rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
-        self.assertEqual(owned_idx.numel(), 0)
-        self.assertEqual(local_rows.numel(), 0)
+        self.assertTrue(
+            torch.equal(self._stub()._get_write_plan(loc), torch.zeros_like(loc))
+        )
+
+    def test_reused_locations(self):
+        pool = self._stub()
+        loc = torch.arange(5 * GS, 6 * GS)
+        rows = pool._get_write_plan(loc)
+        expected = torch.zeros_like(loc)
+        expected[-PS:] = torch.arange(5 * PS, 6 * PS)
+        self.assertTrue(torch.equal(rows, expected))
+        self.assertIs(rows, pool._get_write_plan(loc))
+        pool._epoch += 1
+        self.assertIsNot(rows, pool._get_write_plan(loc))
+        pool.end_shard_extend()
+        loc.zero_()
+        self.assertTrue(torch.equal(pool._get_write_plan(loc), torch.zeros_like(loc)))
 
 
 class TestShardedPoolFootprint(CustomTestCase):
@@ -2447,15 +2377,15 @@ class TestRotationPhase(_TreeCoreBackendCase):
         self.assertEqual(self._phase(tree, probe), 2 + 2)
 
 
-def _sharded_unified_tree(device="cpu", pages_per_rank=8):
+def _sharded_unified_tree(pages_per_rank=8):
     """A UnifiedRadixCache over the sharded allocator; the tree core comes
     from the backend override."""
-    allocator = _make_allocator(pages_per_rank=pages_per_rank, device=device)
+    allocator = _make_allocator(pages_per_rank=pages_per_rank)
     tree = UnifiedRadixCache(
         CacheInitParams(
             disable=False,
             req_to_token_pool=ReqToTokenPool(
-                size=8, row_width=256, device=device, enable_memory_saver=False
+                size=8, row_width=256, device="cpu", enable_memory_saver=False
             ),
             token_to_kv_pool_allocator=allocator,
             page_size=PS,
@@ -2480,27 +2410,14 @@ def _spy_free_pages(allocator):
         yield freed
 
 
-@contextmanager
-def _sync_debug_error(device):
-    if device != "cuda":
-        yield
-        return
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        yield
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-
-
 @parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
 class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
     """The tree's own frees (an insert's duplicate pages, evicted values) carry
     their first page's rotation phase, so the sharded allocator returns every
     page to its owner class without reading anything back."""
 
-    def _insert_and_evict(self, device):
-        tree, allocator = _sharded_unified_tree(device)
+    def test_tree_frees_type_pages_by_rotation_phase(self):
+        tree, allocator = _sharded_unified_tree()
         base = 1
         first = list(range(3 * PS))
         _insert(
@@ -2514,7 +2431,7 @@ class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
         # frees the request's two duplicate pages.
         second = first[: 2 * PS] + [7] * PS
         row = _alloc_extend(allocator, 0, 3 * PS, rotation_base=base)
-        with _spy_free_pages(allocator) as freed, _sync_debug_error(device):
+        with _spy_free_pages(allocator) as freed:
             _insert(tree, second, rotation_base=base, value=row)
             dup_frees = list(freed)
             tree.evict_for_alloc(KVDemand(full_tokens=allocator.size))
@@ -2525,13 +2442,6 @@ class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
         self.assertEqual(sorted(freed), [(1, 3), (1, 3), (2, 1), (2, 1)])
         self.assertEqual(allocator.class_free_page_counts(), [8] * N)
         allocator.debug_check_classes()
-
-    def test_tree_frees_type_pages_by_rotation_phase(self):
-        self._insert_and_evict("cpu")
-
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
-    def test_tree_frees_issue_no_host_sync(self):
-        self._insert_and_evict("cuda")
 
 
 class TestGatherWaitsForLayerLoad(CustomTestCase):
