@@ -773,4 +773,17 @@ fast_sigmoid_glu(const at::vec::Vectorized<float>& x, const at::vec::Vectorized<
 #endif
 }
 
+inline float fast_softplus(float x, float threshold = 20.f) {
+  return x <= threshold ? std::log1p(std::exp(x)) : x;
+}
+
+inline at::vec::Vectorized<float> fast_softplus(const at::vec::Vectorized<float>& x, float threshold = 20.f) {
+  using fVec = at::vec::Vectorized<float>;
+  const fVec mask_hi = x > fVec(threshold);
+  const fVec mask_lo = x < fVec(-threshold);
+  const fVec expx = x.exp_u20();
+  const fVec log1pex = (expx + fVec(1.f)).log();
+  return fVec::blendv(fVec::blendv(log1pex, expx, mask_lo), x, mask_hi);
+}
+
 }  // anonymous namespace
