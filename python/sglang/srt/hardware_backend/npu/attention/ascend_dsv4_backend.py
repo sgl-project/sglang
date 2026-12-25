@@ -1395,9 +1395,6 @@ class LowRatioCompressAscendBackendMixin:
     # compressor for this layer inside the tail.
     tail_source_kv_layer_id: Optional[int] = None
     request_window_controller = None
-    # Latched when the split compressor's tilelang/deep_gemm imports fail once:
-    # every later call takes the fused ds41 op without retrying the imports.
-    _dsv41_split_compress_broken = False
     # Same latch for the fused compress tail's vendored kernel imports.
     _dsv41_fused_tail_broken = False
 
@@ -1630,14 +1627,10 @@ class LowRatioCompressAscendBackendMixin:
         DeepGEMM plus the tilelang state-ring compressor.
 
         Opt-in through ``SGLANG_NPU_DSV41_SPLIT_COMPRESSOR``. Returns None on
-        any gate miss (mode, token layout, missing kernels) so the caller keeps
-        the fused ds41 op; a failed import latches permanently.
+        any gate miss (mode, token layout) so the caller keeps the fused ds41
+        op.
         """
-        if (
-            self._dsv41_split_compress_broken
-            or not is_npu_arch35()
-            or not envs.SGLANG_NPU_DSV41_SPLIT_COMPRESSOR.get()
-        ):
+        if not is_npu_arch35() or not envs.SGLANG_NPU_DSV41_SPLIT_COMPRESSOR.get():
             return None
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_target_verify()):
@@ -1649,21 +1642,11 @@ class LowRatioCompressAscendBackendMixin:
         if rows is None:
             return None
         banks, start_pos, seqused, tokens_per_req = rows
-        try:
-            import deep_gemm
-            from sglang.srt.hardware_backend.npu.dsv4.dsv41_compress_state import (
-                compress_and_update_state_decode,
-            )
-        except ImportError as e:
-            # tilelang / deep_gemm unavailable on this build: permanent
-            # fallback to the fused op.
-            logger.warning(
-                "DSV4.1 split compressor disabled (%s); keeping the fused "
-                "ds41 op.",
-                e,
-            )
-            self._dsv41_split_compress_broken = True
-            return None
+        import deep_gemm
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_compress_state import (
+            compress_and_update_state_decode,
+        )
+
         compressor = layer.compressor
         weight = getattr(compressor, "_dsv41_split_weight", None)
         if weight is None:
