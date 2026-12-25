@@ -1236,9 +1236,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     do_sample_frames=False,
                 )
             elif self.model_type == "qwen2_5_vl" and video_metadata:
-                # The temporal positions follow the sampled frame rate, which the HF
-                # processor takes from the metadata, falling back to 24 fps. Frames
-                # sent without a video get the configured rate, as in qwen-vl-utils.
+                # The HF processor scales temporal positions by the sampled frame rate
+                # and assumes 24 fps without it. Bare frames get the configured fps.
                 processor_kwargs.update(
                     video_metadata=[
                         metadata

@@ -508,6 +508,66 @@ class TestQwenTokenizedMedia(CustomTestCase):
             ],
         )
 
+    def test_qwen2_5_vl_positions_span_the_duration_of_the_video(self):
+        """The temporal M-RoPE positions follow the rate the frames were sampled at,
+        and the configured fps (2 by default) for frames that come without a video."""
+        hf_processor = _make_hf_processor(Qwen2_5_VLProcessor, 14)._processor
+        config = _qwen3_vl_config()
+        config.architectures = ["Qwen2_5_VLForConditionalGeneration"]
+        config.model_type = "qwen2_5_vl"
+        config.to_dict = lambda: {"model_type": "qwen2_5_vl"}
+        prompt = "<|vision_start|><|video_pad|><|vision_end|>" * 2
+        frames = torch.zeros(8, 3, 56, 84, dtype=torch.uint8)
+        # 12 s of video, then the 8 frames; max_frames lowers the rate to 0.5 fps.
+        for video_config, seconds_per_grid in (
+            ({}, [1.0, 1.0]),
+            ({"max_frames": 6}, [4.0, 1.0]),
+            ({"fps": 0.5}, [4.0, 4.0]),
+        ):
+            with self.subTest(video_config=video_config):
+                server_args = ServerArgs(
+                    model_path="dummy",
+                    model_impl="sglang",
+                    mm_process_config={"video": video_config},
+                    mm_feature_transport="cpu",
+                    image_processor_backend="pil",
+                )
+                reset_context()
+                publish(server_args, role="test")
+                processor = QwenVLImageProcessor(
+                    config, server_args, hf_processor, None
+                )
+                self.addCleanup(processor.shutdown)
+                video = _VideoDecoder(
+                    torch.zeros(120, 56, 84, 3, dtype=torch.uint8), fps=10.0
+                )
+                loaded = base_processor.BaseMultiModalProcessorOutput(
+                    input_text=prompt, videos=[video, frames]
+                )
+                with patch.object(
+                    processor, "load_mm_data", AsyncMock(return_value=loaded)
+                ):
+                    output = asyncio.run(
+                        processor.process_mm_data_async(
+                            [],
+                            prompt,
+                            GenerateReqInput(text=prompt, video_data=[video, frames]),
+                        )
+                    )
+                (item,) = output.mm_items
+                for grid, (start, end), seconds in zip(
+                    item.video_grid_thw.tolist(),
+                    item.offsets,
+                    seconds_per_grid,
+                    strict=True,
+                ):
+                    pairs, height, width = grid
+                    temporal = output.mrope_positions[0, start : end + 1]
+                    steps = temporal[:: height * width // 4].diff().tolist()
+                    self.assertEqual(
+                        steps, [seconds * processor._tokens_per_second] * (pairs - 1)
+                    )
+
     def test_served_pixels_travel_in_the_model_dtype_as_legacy(self):
         """Built by the server's factory, the token-space route hands the scheduler
         pixel values in the model dtype, with the legacy route's bytes."""
