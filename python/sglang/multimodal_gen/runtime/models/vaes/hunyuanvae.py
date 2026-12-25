@@ -22,7 +22,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.kernels.ops.diffusion import apply_group_norm_silu
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    apply_group_norm_silu,
+)
 from sglang.multimodal_gen.configs.models.vaes import (
     HunyuanVAEConfig,
     HunyuanVideo15VAEConfig,
@@ -53,6 +56,23 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     register_vae_fast_path_gate,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+if current_platform.is_cuda():
+    try:
+        from sglang.kernels.ops.diffusion import (
+            can_use_rmsnorm_silu_causal_pad,
+            rmsnorm_silu_causal_pad,
+        )
+    except ImportError:  # pragma: no cover
+        can_use_rmsnorm_silu_causal_pad = None
+        rmsnorm_silu_causal_pad = None
+else:
+    can_use_rmsnorm_silu_causal_pad = None
+    rmsnorm_silu_causal_pad = None
+
+logger = init_logger(__name__)
 
 
 def prepare_causal_attention_mask(
@@ -988,6 +1008,75 @@ def _dcae_unpack(x: torch.Tensor, r1: int) -> torch.Tensor:
     return x.permute(0, 4, 5, 1, 6, 2, 7, 3).reshape(b, c, f * r1, h * 2, w * 2)
 
 
+_CAUSAL_CONV_PAD_3X3 = (1, 1, 1, 1, 2, 0)
+# Bit-exact by construction; the gate only catches a platform whose
+# aten dispatch differs from the one the kernel replays.
+_RMSNORM_SILU_PAD_FUSION = BitExactFusionGate(
+    "HunyuanVideo-1.5 VAE RMSNorm + SiLU + causal pad", per_signature=True
+)
+
+
+def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    bits = torch.int16 if a.element_size() == 2 else torch.int32
+    return a.dtype == b.dtype and torch.equal(a.view(bits), b.view(bits))
+
+
+def _norm_silu_causal_conv(
+    norm: WanRMS_norm, conv: HunyuanVideoCausalConv3d, x: torch.Tensor
+) -> torch.Tensor | None:
+    """``conv(F.silu(norm(x)))`` with the norm chain, SiLU, the causal
+    replicate pad and the conv's autocast cast fused into one pass.
+
+    Bit-identical to the eager chain: the activation is fp32 either way and
+    is rounded once to ``x.dtype``. ``None`` when the exact fast path does
+    not apply; the caller then runs the original ops.
+    """
+    if (
+        rmsnorm_silu_causal_pad is None
+        or type(norm) is not WanRMS_norm
+        or not norm.channel_first
+        or isinstance(norm.bias, torch.Tensor)
+        or type(conv) is not HunyuanVideoCausalConv3d
+        or type(conv.conv) is not nn.Conv3d
+        or conv.spatial_parallel
+        or conv.pad_mode != "replicate"
+        or conv.time_causal_padding != _CAUSAL_CONV_PAD_3X3
+        or not x.is_cuda
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or x.ndim != 5
+    ):
+        return None
+    # Keep aten's L2 reduction outside the kernel: its order is the reference's.
+    # CUDA autocast promotes it to fp32; a half denominator is the half chain
+    # outside autocast, which this kernel does not replay.
+    denominator = x.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12)
+    if denominator.dtype != torch.float32:
+        return None
+    sig = (x.device, x.dtype, denominator.dtype, norm.gamma.dtype)
+    if not _RMSNORM_SILU_PAD_FUSION.can_attempt(sig):
+        return None
+    padded = torch.empty(
+        (x.shape[0], x.shape[1], x.shape[2] + 2, x.shape[3] + 2, x.shape[4] + 2),
+        dtype=x.dtype,
+        device=x.device,
+    )
+    if not can_use_rmsnorm_silu_causal_pad(x, denominator, norm.gamma, padded):
+        return None
+    try:
+        rmsnorm_silu_causal_pad(x, denominator, norm.gamma, float(norm.scale), padded)
+        out = conv.conv(padded)
+    except Exception as exc:
+        _RMSNORM_SILU_PAD_FUSION.on_exception(exc, logger=logger)
+        return None
+    if _RMSNORM_SILU_PAD_FUSION.is_verified(sig):
+        return out
+    reference = conv(F.silu(norm(x)))
+    return _RMSNORM_SILU_PAD_FUSION.accept_or_fallback(
+        out, reference, sig=sig, equal=_bits_equal, logger=logger
+    )
+
+
 class HunyuanVideo15ResnetBlock(nn.Module):
     def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
@@ -1002,8 +1091,10 @@ class HunyuanVideo15ResnetBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.conv1(F.silu(self.norm1(x)))
-        h = self.conv2(F.silu(self.norm2(h)))
+        fused = _norm_silu_causal_conv(self.norm1, self.conv1, x)
+        h = self.conv1(F.silu(self.norm1(x))) if fused is None else fused
+        fused = _norm_silu_causal_conv(self.norm2, self.conv2, h)
+        h = self.conv2(F.silu(self.norm2(h))) if fused is None else fused
         if self.conv_shortcut is not None:
             x = self.conv_shortcut(x)
         return x + h
@@ -1199,7 +1290,10 @@ class HunyuanVideo15Encoder3D(nn.Module):
             x = block(x)
         x = self.mid_block(x)
         shortcut = x.unflatten(1, (-1, self.group_size)).mean(dim=2)
-        return self.conv_out(F.silu(self.norm_out(x))) + shortcut
+        out = _norm_silu_causal_conv(self.norm_out, self.conv_out, x)
+        if out is None:
+            out = self.conv_out(F.silu(self.norm_out(x)))
+        return out + shortcut
 
 
 class HunyuanVideo15Decoder3D(nn.Module):
@@ -1242,7 +1336,10 @@ class HunyuanVideo15Decoder3D(nn.Module):
         x = self.mid_block(x)
         for block in self.up_blocks:
             x = block(x)
-        return self.conv_out(F.silu(self.norm_out(x)))
+        out = _norm_silu_causal_conv(self.norm_out, self.conv_out, x)
+        if out is None:
+            out = self.conv_out(F.silu(self.norm_out(x)))
+        return out
 
 
 class AutoencoderKLHunyuanVideo15(ParallelTiledVAE):

@@ -115,6 +115,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
+    "can_use_rmsnorm_silu_causal_pad": "norm.rmsnorm_silu_causal_pad_triton",
+    "rmsnorm_silu_causal_pad": "norm.rmsnorm_silu_causal_pad_triton",
     "can_use_fused_rmsnorm_modulation": "norm.rmsnorm_scale_shift_bitexact",
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
@@ -612,6 +614,7 @@ _register(
 _register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
 _register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
 _register("pixel_norm_silu", KernelBackend.TRITON)
+_register("rmsnorm_silu_causal_pad", KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("vdn_delta_factors", KernelBackend.JIT)
 for _symbol in (
     "vdn_temporal_conv_act",
