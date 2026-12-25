@@ -66,12 +66,13 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeMLP
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_stream
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_use_aiter = _is_hip and get_bool_env_var("SGLANG_USE_AITER")
+_use_aiter = use_aiter()
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import (

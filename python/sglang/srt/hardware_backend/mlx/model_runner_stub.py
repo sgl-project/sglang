@@ -10,7 +10,6 @@ from typing import Tuple
 import torch
 
 from sglang.srt.configs.hybrid_arch import mambaish_config
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
     MlxAuxiliaryStateReqToTokenPool,
 )
@@ -85,10 +84,6 @@ class _DummyKVCache(KVCache):
 class _DummyModel:
     """Minimal stand-in so that `inspect.signature(model.forward)` and
     `getattr(model, ...)` calls in ModelRunner.__init__ don't crash."""
-
-    # The model loader sets this on every Torch model, and the graph runners
-    # read it during warmup. No Torch MoE layers exist here, so nothing is fused.
-    shared_experts_config = SharedExpertsConfig()
 
     @staticmethod
     def forward():
@@ -257,6 +252,9 @@ class MlxModelRunnerStub(ModelRunner):
         with a dummy KV cache (zero GPU memory) so the scheduler works.
         """
         from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+        # MLX owns the Metal memory; every Torch table a batch indexes is on the host.
+        self.device = "cpu"
 
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=get_exec().features.enable_memory_saver

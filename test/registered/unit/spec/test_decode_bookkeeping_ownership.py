@@ -20,7 +20,7 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=23, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SRT_DIR = _REPO_ROOT / "python" / "sglang" / "srt"
@@ -43,7 +43,6 @@ _KV_WATERMARK_METHODS = (
     "commit_prealloc",
     "commit_decode",
     "commit_finished",
-    "truncate_committed",
     "truncate",
 )
 _COUNTED_NAMES = (*_TRACKED_ATTRS, _EVICT_METHOD, *_KV_WATERMARK_METHODS)
@@ -64,7 +63,7 @@ _UNO_DECODE = (
 )
 _RESOLVE = (
     "managers/scheduler_components/batch_result_processor.py",
-    "SchedulerBatchResultProcessor._resolve_spec_v2_tokens",
+    "SchedulerBatchResultProcessor._settle_spec_v2_verify",
 )
 _SS = "session/streaming_session.py"
 _OWNER_SITES = {
@@ -94,7 +93,13 @@ _OWNER_SITES = {
         "allocate_spec_decode",
     ): 1,
     (*_RESOLVE, "commit_decode"): 1,
-    (*_RESOLVE, "spec_verify_ct"): 1,
+    # One verify step is counted once: by emit_decode_output when it streams a
+    # result ahead of its retire, else by the settle path.
+    (
+        "managers/scheduler_components/batch_result_processor.py",
+        "_record_spec_verify",
+        "spec_verify_ct",
+    ): 1,
     # Mixed-chunk spec tails: the mixed prefill step commits the pending
     # bonus token, advancing the watermark by exactly that one token.
     (
@@ -105,13 +110,17 @@ _OWNER_SITES = {
     # disaggregation decode prealloc: kv_allocated_len is settled inside the
     # owned-kv alloc_for_decode_prealloc(_hisparse) functions (op42).
     (
-        "disaggregation/decode.py",
-        "DecodePreallocQueue._pre_alloc",
+        "mem_cache/decode_allocation.py",
+        "allocate_decode_receive",
         "commit_prealloc",
     ): 1,
-    ("disaggregation/decode.py", "alloc_for_decode_prealloc", "allocate_prealloc"): 1,
     (
-        "disaggregation/decode.py",
+        "mem_cache/decode_allocation.py",
+        "alloc_for_decode_prealloc",
+        "allocate_prealloc",
+    ): 1,
+    (
+        "mem_cache/decode_allocation.py",
         "alloc_for_decode_prealloc_hisparse",
         "allocate_prealloc",
     ): 1,
@@ -145,8 +154,6 @@ _OWNER_SITES = {
     (_SS, "StreamingSession._trim_overshoot", "truncate"): 1,
     # Inherit the authoritative finished length (not the lagging req clock).
     (_SS, "StreamingSession.try_cache_finished_req", "commit_finished"): 1,
-    # NPU page-boundary clamp on the shared req/slot clock.
-    (_SS, "StreamingSession.try_match_prefix", "truncate_committed"): 1,
 }
 
 

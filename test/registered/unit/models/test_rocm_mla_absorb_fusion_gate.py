@@ -21,10 +21,10 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_amd_ci(est_time=9, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _CAN_FUSE = forward_mla_rocm._can_fuse_bmm_rope_cat_and_cache
 
@@ -79,7 +79,7 @@ class _Mqa:
         self.k_scale = torch.tensor(0.5)
         self.save_kv_cache = None
 
-    def __call__(self, q, k, v, forward_batch, *, save_kv_cache):
+    def __call__(self, q, k, v, forward_batch, *, save_kv_cache=True, **kwargs):
         self.save_kv_cache = save_kv_cache
         raise _CoreDone
 
@@ -127,6 +127,8 @@ class _Gfx1250Case(CustomTestCase):
         # The first term is the platform and short-circuits everything else;
         # patch it so the remaining terms are reachable off gfx1250.
         self.patch_attr(forward_mla_rocm, "_use_gfx1250_fused_mla_rope", True)
+        self.patch_attr(forward_mla_rocm, "_use_aiter_gfx95", False)
+        self.patch_attr(forward_mla_rocm, "_is_gfx95_supported", False)
         self.use_pool(SimpleNamespace(dtype=torch.bfloat16))
 
     def patch_attr(self, target, name, value):
@@ -165,8 +167,24 @@ class TestGfx1250RopePlacement(_Gfx1250Case):
                 llama_4_scaling=None,
             )
         # The fused kernel writes the cache, so the backend must not write it again.
-        self.assertEqual(attn.attn_mqa.save_kv_cache, not calls)
+        self.assertEqual(attn.attn_mqa.save_kv_cache, attn.save_kv_cache and not calls)
         return bool(calls)
+
+    def test_shared_kv_write_ownership(self):
+        """Shared-KV consumers must preserve provider rows on both decode routes."""
+        for dcp_size in (1, 2):
+            for save_kv_cache in (True, False):
+                with self.subTest(dcp_size=dcp_size, save_kv_cache=save_kv_cache):
+                    attn = _RocmAttn(
+                        current_attention_backend="dsa",
+                        use_dsa=True,
+                        rotary_emb=None,
+                        dcp_size=dcp_size,
+                        save_kv_cache=save_kv_cache,
+                        is_dcp_mla_decode_phase=lambda batch: dcp_size > 1,
+                    )
+                    attn.attn_mqa_for_dcp_decode = attn.attn_mqa
+                    self.assertFalse(self.run_core(attn, _batch()))
 
     def test_rope_is_applied_exactly_once(self):
         """Prepare skips rope exactly when core fuses it; a mismatch rotates

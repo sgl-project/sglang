@@ -37,7 +37,6 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -49,7 +48,7 @@ if _is_cuda:
     from sglang.kernels.ops.attention.rope import apply_rope_with_cos_sin_cache_inplace
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import rope as npu_rope_ops
 
     # `fused_rope_qk_mqa` is an optional fast-path kernel shipped with
     # `sgl_kernel_npu`. Older NPU CANN / sgl_kernel_npu builds may not include
@@ -170,6 +169,11 @@ class RotaryEmbedding(BaseFusedOp):
                 disable=_is_npu,
             )(apply_rotary_emb)
         self.position_cos, self.position_sin = None, None
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
+        # The fused store covers only the rotated part of each head.
+        return self.rotary_dim == head_dim
 
     def try_bf16_rope_store(
         self,
@@ -332,6 +336,7 @@ class RotaryEmbedding(BaseFusedOp):
         key: torch.Tensor,
         offsets: Optional[torch.Tensor] = None,
         fused_set_kv_buffer_arg: Optional[FusedSetKVBufferArg] = None,
+        q_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """A PyTorch-native implementation of forward()."""
         assert fused_set_kv_buffer_arg is None, (
@@ -365,6 +370,8 @@ class RotaryEmbedding(BaseFusedOp):
         key_pass = key[..., self.rotary_dim :]
         key_rot = self._apply_rotary_emb_wrapped(key_rot, cos, sin, self.is_neox_style)
         key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
+        if q_out is not None:
+            q_out.copy_(query)
         return query, key
 
     def forward_npu(
@@ -413,7 +420,7 @@ class RotaryEmbedding(BaseFusedOp):
         query = query.reshape(query.shape[0], -1)
         key = key.reshape(key.shape[0], -1)
 
-        query_out, key_out = torch_npu.npu_mrope(
+        query_out, key_out = npu_rope_ops.mrope(
             positions,
             query,
             key,
@@ -464,7 +471,15 @@ class RotaryEmbedding(BaseFusedOp):
         key: torch.Tensor,
         offsets: Optional[torch.Tensor] = None,
         fused_set_kv_buffer_arg: Optional[Union[FusedSetKVBufferArg, dict]] = None,
+        q_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``q_out``: a buffer shaped like ``query`` in another dtype (e.g. fp8)
+        that receives the rotated query, cast to its dtype; the caller uses it
+        as the query. The JIT kernel writes it directly for full-head rotary
+        and leaves ``query`` untouched; every other path rotates ``query`` and
+        casts it into ``q_out``."""
+        # q_out the JIT kernel writes itself
+        jit_q_out = None
         if not self.use_fallback_kernel:
             batch_size = positions.size(0)
             q_rope = query.view(batch_size, -1, self.head_size)
@@ -472,6 +487,8 @@ class RotaryEmbedding(BaseFusedOp):
             if self.head_size != self.rotary_dim:
                 q_rope = q_rope[..., : self.rotary_dim]
                 k_rope = k_rope[..., : self.rotary_dim]
+            elif q_out is not None and fused_set_kv_buffer_arg is None:
+                jit_q_out = q_out.view(batch_size, -1, self.head_size)
             apply_rope_with_cos_sin_cache_inplace(
                 positions=positions,
                 q=q_rope,
@@ -479,6 +496,7 @@ class RotaryEmbedding(BaseFusedOp):
                 cos_sin_cache=self.cos_sin_cache,
                 is_neox=self.is_neox_style,
                 fused_args=fused_set_kv_buffer_arg,
+                q_out=jit_q_out,
             )
         else:
             if fused_set_kv_buffer_arg is not None and _is_hip:
@@ -535,6 +553,8 @@ class RotaryEmbedding(BaseFusedOp):
                     cos_sin_cache,
                     self.is_neox_style,
                 )
+        if q_out is not None and jit_q_out is None:
+            q_out.copy_(query)
         return query, key
 
     def extra_repr(self) -> str:
@@ -629,7 +649,11 @@ class RotaryEmbedding(BaseFusedOp):
         if self.cos_sin_cache.dtype != query.dtype or (
             self.cos_sin_cache.dtype != key.dtype
         ):
-            return self.forward_native(positions, query, key, offsets)
+            # Native DeepSeek YaRN broadcasts over heads, even for single-head DSA keys.
+            q = query.unflatten(-1, (-1, self.head_size)) if query.ndim == 2 else query
+            k = key.unflatten(-1, (-1, self.head_size)) if key.ndim == 2 else key
+            q, k = self.forward_native(positions, q, k, offsets)
+            return q.reshape_as(query), k.reshape_as(key)
 
         if offsets is not None:
             positions = positions + offsets

@@ -1,6 +1,5 @@
 import asyncio
 import unittest
-from unittest.mock import Mock
 
 from utils import (
     StreamFixture,
@@ -11,7 +10,10 @@ from utils import (
     make_serving,
 )
 
-from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageGenericParam,
+    ResponsesRequest,
+)
 from sglang.srt.entrypoints.openai.responses_adapters import (
     decode_custom_tool_input,
     decode_custom_tool_input_prefix,
@@ -23,7 +25,7 @@ from sglang.srt.entrypoints.openai.serving_responses import OpenAIServingRespons
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 CUSTOM_TOOL = {
     "type": "custom",
@@ -88,7 +90,6 @@ class CustomToolShimTestCase(CustomTestCase):
         output_items = serving._make_response_output_items(
             request,
             '[{"name": "emit_command", "parameters": {"input": "pwd"}}]',
-            tokenizer=Mock(),
             require_reasoning=False,
         )
         (item,) = output_items
@@ -116,7 +117,7 @@ class CustomToolShimTestCase(CustomTestCase):
                     )
                     raw = '[{"name":"emit_command","parameters":{"input":"pwd"}}]'
                     (item,) = serving._make_response_output_items(
-                        request, raw, tokenizer=Mock(), require_reasoning=False
+                        request, raw, require_reasoning=False
                     )
                     self.assertEqual(
                         item.type,
@@ -183,6 +184,29 @@ class CustomToolReplayTestCase(CustomTestCase):
             }
         )
         self.assertEqual(parts["content"], "/workspace")
+
+        with_image = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_1",
+                "output": [
+                    {"type": "output_text", "text": "/work"},
+                    {"text": "space"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA"},
+                ],
+            }
+        )
+        ChatCompletionMessageGenericParam(**with_image)
+        self.assertEqual(
+            with_image["content"],
+            [
+                {"type": "text", "text": "/workspace"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA", "detail": "auto"},
+                },
+            ],
+        )
 
 
 class CustomToolStreamTestCase(CustomTestCase):
@@ -267,7 +291,6 @@ class ReasoningEncryptedContentTestCase(CustomTestCase):
         output_items = serving._make_response_output_items(
             request,
             "because</think>answer",
-            tokenizer=Mock(),
             require_reasoning=True,
         )
         self.assertEqual(

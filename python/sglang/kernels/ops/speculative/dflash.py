@@ -1,8 +1,12 @@
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.ops.speculative.dflash_ring_locs import (
+    dflash_ring_locs_from_positions,
+)
 
 
 @triton.jit
@@ -130,10 +134,10 @@ def _is_row_major_contiguous_2d(x: torch.Tensor) -> bool:
 def _compute_dflash_accept_bonus_triton_unchecked(
     candidates: torch.Tensor,
     target_top1: torch.Tensor,
-    accept_lens_out: torch.Tensor,
-    commit_lens_out: torch.Tensor,
-    bonus_ids_out: torch.Tensor,
-    out_tokens_out: torch.Tensor,
+    num_correct_drafts_out: torch.Tensor,
+    num_accept_tokens_out: torch.Tensor,
+    bonus_tokens_out: torch.Tensor,
+    out_tokens: torch.Tensor,
     prefix_lens: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
 ) -> None:
@@ -145,21 +149,19 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         raise ValueError("DFLASH Triton accept_bonus requires contiguous candidates.")
     if not _is_row_major_contiguous_2d(target_top1):
         raise ValueError("DFLASH Triton accept_bonus requires contiguous target_top1.")
-    if not _is_row_major_contiguous_2d(out_tokens_out):
+    if not _is_row_major_contiguous_2d(out_tokens):
+        raise ValueError("DFLASH Triton accept_bonus requires contiguous out_tokens.")
+    if not num_correct_drafts_out.is_contiguous():
         raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous out_tokens_out."
+            "DFLASH Triton accept_bonus requires contiguous num_correct_drafts_out."
         )
-    if not accept_lens_out.is_contiguous():
+    if not num_accept_tokens_out.is_contiguous():
         raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous accept_lens_out."
+            "DFLASH Triton accept_bonus requires contiguous num_accept_tokens_out."
         )
-    if not commit_lens_out.is_contiguous():
+    if not bonus_tokens_out.is_contiguous():
         raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous commit_lens_out."
-        )
-    if not bonus_ids_out.is_contiguous():
-        raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous bonus_ids_out."
+            "DFLASH Triton accept_bonus requires contiguous bonus_tokens_out."
         )
     if prefix_lens.ndim != 1:
         raise ValueError("DFLASH Triton accept_bonus requires 1D prefix_lens.")
@@ -173,18 +175,18 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     _dflash_accept_bonus_contig_kernel[(batch_size,)](
         candidates,
         target_top1,
-        accept_lens_out,
-        commit_lens_out,
-        bonus_ids_out,
-        out_tokens_out,
+        num_correct_drafts_out,
+        num_accept_tokens_out,
+        bonus_tokens_out,
+        out_tokens,
         prefix_lens,
         new_seq_lens_out,
         candidates.stride(0),
         target_top1.stride(0),
-        accept_lens_out.stride(0),
-        commit_lens_out.stride(0),
-        bonus_ids_out.stride(0),
-        out_tokens_out.stride(0),
+        num_correct_drafts_out.stride(0),
+        num_accept_tokens_out.stride(0),
+        bonus_tokens_out.stride(0),
+        out_tokens.stride(0),
         prefix_lens.stride(0),
         new_seq_lens_out.stride(0),
         block_size,
@@ -340,6 +342,13 @@ def _prepare_dflash_draft_block_contig_kernel(
     req_to_token_width,
     block_size,
     mask_token_id,
+    ring_locs_out_ptr,
+    ring_min_pos_ptr,
+    ring_rows_per_req,
+    ring_dcp_size,
+    ring_sink_add,
+    RING: tl.constexpr,
+    RING_HAS_MIN_POS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -370,6 +379,19 @@ def _prepare_dflash_draft_block_contig_kernel(
         slot_ids.to(tl.int64),
         mask=row_mask,
     )
+    if RING:
+        # Must stay equal to dflash_ring_block_locs on the positions stored above.
+        ring_pos = logical_pos
+        if RING_HAS_MIN_POS:
+            ring_pos = ring_pos - tl.load(ring_min_pos_ptr + req_idx).to(tl.int64)
+        ring_locs = dflash_ring_locs_from_positions(
+            req_idx.to(tl.int64),
+            ring_pos,
+            ring_rows_per_req,
+            ring_dcp_size,
+            ring_sink_add,
+        )
+        tl.store(ring_locs_out_ptr + row * block_size + cols, ring_locs, mask=row_mask)
 
 
 def _prepare_dflash_draft_block_unchecked(
@@ -381,6 +403,11 @@ def _prepare_dflash_draft_block_unchecked(
     positions_out: torch.Tensor,
     cache_loc_out: torch.Tensor,
     mask_token_id: int,
+    ring_locs_out: Optional[torch.Tensor] = None,
+    ring_rows_per_req: int = 1,
+    ring_dcp_size: int = 1,
+    ring_min_pos: Optional[torch.Tensor] = None,
+    ring_sink_add: int = 0,
 ) -> None:
     batch_size = int(bonus_tokens.numel())
     if batch_size == 0:
@@ -402,6 +429,20 @@ def _prepare_dflash_draft_block_unchecked(
         )
 
     block_size = int(block_ids_out.shape[1])
+    if ring_locs_out is not None and (
+        ring_locs_out.dtype != torch.int64
+        or not ring_locs_out.is_contiguous()
+        or ring_locs_out.numel() != batch_size * block_size
+    ):
+        raise ValueError(
+            "DFLASH Triton prepare_block requires contiguous int64 ring_locs_out "
+            "with batch_size * block_size elements."
+        )
+    if ring_min_pos is not None and (
+        ring_min_pos.dim() != 1 or ring_min_pos.stride(0) != 1
+    ):
+        raise ValueError("DFLASH Triton prepare_block requires a contiguous min_pos.")
+
     block = triton.next_power_of_2(block_size)
     num_warps = _pick_num_warps(block)
     _prepare_dflash_draft_block_contig_kernel[(batch_size,)](
@@ -422,6 +463,13 @@ def _prepare_dflash_draft_block_unchecked(
         int(req_to_token.shape[1]),
         block_size,
         int(mask_token_id),
+        block_ids_out if ring_locs_out is None else ring_locs_out,
+        block_ids_out if ring_min_pos is None else ring_min_pos,
+        int(ring_rows_per_req),
+        int(ring_dcp_size),
+        int(ring_sink_add),
+        RING=ring_locs_out is not None,
+        RING_HAS_MIN_POS=ring_min_pos is not None,
         BLOCK_SIZE=block,
         num_warps=num_warps,
     )

@@ -47,6 +47,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 from tqdm.auto import tqdm
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
     LoadConfig,
@@ -70,20 +71,23 @@ from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
 from sglang.srt.model_loader.ci_weight_validation import (
+    _raise_if_read_only_cache,
     ci_download_with_validation_and_retry,
     ci_validate_and_cleanup_local_snapshot,
 )
+from sglang.srt.model_loader.utils import _is_moe_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import (
     BAR_FORMAT,
     find_local_repo_dir,
     is_cpu,
+    is_cuda_alike,
     is_hip,
+    is_xpu,
     log_info_on_rank0,
     print_warning_once,
 )
-from sglang.srt.utils.device import is_cuda_alike
 
 try:
     from fastsafetensors import SafeTensorsFileLoader, SingleGroup
@@ -153,6 +157,8 @@ def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
 _PREFETCH_BLOCK_SIZE = None
 _PREFETCH_STOP_TIMEOUT_SECONDS = 60.0
 CAPTURE_SAFE_WEIGHT_SENTINEL = 1e-3
+# Arbitrary; bounds the float16 buffer of a dummy FP8 fill to 128 MiB.
+_DUMMY_FP8_CHUNK_NUMEL = 1 << 26
 
 
 def _get_prefetch_block_size() -> int:
@@ -174,6 +180,10 @@ temp_dir = tempfile.gettempdir()
 def get_lock(
     model_name_or_path: str, cache_dir: Optional[str] = None, suffix: str = ""
 ):
+    if cache_dir is not None:
+        _raise_if_read_only_cache(
+            "an explicit download directory would place a lock in the model cache"
+        )
     lock_dir = cache_dir or temp_dir
     os.makedirs(os.path.dirname(lock_dir), exist_ok=True)
     model_name = model_name_or_path.replace("/", "-")
@@ -427,8 +437,23 @@ def _modelopt_quant_section(config: dict) -> dict:
     return config
 
 
-# TODO(woosuk): Move this to other place.
 def get_quant_config(
+    model_config: ModelConfig,
+    load_config: LoadConfig,
+    packed_modules_mapping: Dict[str, List[str]],
+    remap_prefix: Dict[str, str] | None = None,
+) -> QuantizationConfig:
+    quant_config = _get_quant_config(
+        model_config, load_config, packed_modules_mapping, remap_prefix
+    )
+    if getattr(quant_config, "is_nvfp4_online", False):
+        quant_config.set_quantize_dense_linears(
+            not _is_moe_model(model_config, model_config.hf_config.architectures)
+        )
+    return quant_config
+
+
+def _get_quant_config(
     model_config: ModelConfig,
     load_config: LoadConfig,
     packed_modules_mapping: Dict[str, List[str]],
@@ -441,12 +466,11 @@ def get_quant_config(
         return quant_cls.from_config({})
 
     checkpoint_quant_spec = resolve_checkpoint_quant_spec(model_config.hf_config)
-    if checkpoint_quant_spec is not None:
-        hf_quant_config = checkpoint_quant_spec.config
-        # For modelopt_mixed, config.json's quantization_config may not
-        # contain all runtime metadata. Fall through to the file-based
-        # hf_quant_config.json path when the per-layer map or KV-cache
-        # quantization metadata is missing.
+    hf_quant_config = (
+        checkpoint_quant_spec.config if checkpoint_quant_spec is not None else None
+    )
+    if hf_quant_config is not None:
+        # ModelOpt can put the layer map or KV-cache settings in the sidecar.
         modelopt_mixed_config_incomplete = (
             model_config.quantization == "modelopt_mixed"
             and (
@@ -457,7 +481,12 @@ def get_quant_config(
                 )
             )
         )
-        if not modelopt_mixed_config_incomplete:
+        # Backend-only ModelSlim metadata has its per-layer descriptions in
+        # quant_model_description.json rather than config.json.
+        modelslim_config_incomplete = model_config.quantization == "modelslim" and not (
+            hf_quant_config.keys() - {"quant_method"}
+        )
+        if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
             hf_quant_config["hf_config"] = model_config.hf_config
 
@@ -538,14 +567,26 @@ def get_quant_config(
                 online_scheme=model_config.quantization,
                 hf_config=model_config.hf_config,
             )
+        if model_config.quantization == "nvfp4_online":
+            return quant_cls(packed_modules_mapping=packed_modules_mapping)
         return quant_cls()
 
-    config_files = glob.glob(os.path.join(hf_folder, "*.json"))
+    config_files = glob.glob(os.path.join(glob.escape(hf_folder), "*.json"))
 
     quant_config_files = [
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)
     ]
     if len(quant_config_files) == 0:
+        if (
+            model_config.quantization == "modelopt_mixed"
+            and hf_quant_config is not None
+            and hf_quant_config.get("quantized_layers")
+        ):
+            # An inline-only export may leave the KV cache unquantized.
+            hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
+            return _resolve_explicit_draft_quant_config(
+                model_config, quant_cls.from_config(hf_quant_config)
+            )
         if model_config.quantization == "modelopt_fp4":
             # Without serialized metadata, quantize MoE expert weights online;
             # leave dense layers in source precision.
@@ -574,11 +615,11 @@ def get_quant_config(
                     for key in quant_section[exclude_key]
                 ]
         config["packed_modules_mapping"] = packed_modules_mapping
+        if getattr(quant_cls, "needs_hf_config_for_sidecar", False):
+            config["hf_config"] = model_config.hf_config
 
         if model_config.quantization == "bitsandbytes":
             config["adapter_name_or_path"] = model_name_or_path
-        elif model_config.quantization == "modelslim":
-            config["hf_config"] = model_config.hf_config
         elif model_config.quantization.startswith("modelopt") and (
             config.get("producer", {}).get("name", "").startswith("modelopt")
         ):
@@ -738,8 +779,10 @@ def _find_local_hf_snapshot_dir_unlocked(
         for pattern in allow_patterns:
             matched_files = glob.glob(os.path.join(found_local_snapshot_dir, pattern))
             for f in matched_files:
-                # os.path.exists returns False for broken symlinks.
-                if not os.path.exists(f):
+                # Skip trie metadata and broken symlinks.
+                if os.path.basename(
+                    f
+                ) == TRIE_OUTPUT_HEAD_FILENAME or not os.path.exists(f):
                     continue
                 local_weight_files.append(f)
     except Exception as e:
@@ -836,6 +879,10 @@ def download_weights_from_hf(
             # Valid local cache found, skip download
             return path
 
+        _raise_if_read_only_cache(
+            f"no complete validated snapshot for {model_name_or_path}"
+        )
+
         # In CI, skip HF API calls if we're in offline mode or want to avoid rate limits
         # But we already checked for local cache above, so if we're here we need to download
         if not huggingface_hub.constants.HF_HUB_OFFLINE:
@@ -854,6 +901,11 @@ def download_weights_from_hf(
                 local_dir = find_local_repo_dir(model_name_or_path, revision)
                 file_list = os.listdir(local_dir) if local_dir else []
 
+            file_list = [
+                path
+                for path in file_list
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+            ]
             # depending on what is available we download different things
             for pattern in allow_patterns:
                 matching = fnmatch.filter(file_list, pattern)
@@ -911,7 +963,10 @@ def download_safetensors_index_file_from_hf(
                 filename=index_file,
                 cache_dir=cache_dir,
                 revision=revision,
-                local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+                local_files_only=(
+                    huggingface_hub.constants.HF_HUB_OFFLINE
+                    or envs.SGLANG_HF_CACHE_READ_ONLY.get()
+                ),
             )
         # If file not found on remote or locally, we should not fail since
         # only some models will have index_file.
@@ -926,6 +981,23 @@ def download_safetensors_index_file_from_hf(
                 index_file,
                 model_name_or_path,
             )
+
+
+def filter_safetensors_files_by_weight_name(
+    hf_weights_files: List[str],
+    is_unused_weight: Optional[Callable[[str], bool]],
+) -> List[str]:
+    """Keep shards containing at least one weight required by the model."""
+    if is_unused_weight is None:
+        return hf_weights_files
+    kept = []
+    for path in hf_weights_files:
+        with safetensors.safe_open(path, framework="pt") as weights:
+            names = weights.keys()
+            if any(not is_unused_weight(name) for name in names):
+                kept.append(path)
+    # Preserve the model's existing missing-weight validation on empty selection.
+    return kept or hf_weights_files
 
 
 # For models like Mistral-7B-v0.3, there are both sharded
@@ -960,9 +1032,10 @@ def filter_duplicate_safetensors_files(
     weight_files_in_index = set()
     for weight_name in weight_map:
         weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Fail fast if the index references shard files that are not on disk (e.g. an
-    # incomplete or interrupted download). For subfolder-scoped loads, only
-    # validate the indexed shards that match the requested source patterns.
+    # Fail fast if the index references shard files missing from the directory
+    # listing or from disk (e.g. an incomplete download, or stale FUSE/cache
+    # metadata where stat and readdir disagree). For subfolder-scoped loads,
+    # only validate the indexed shards that match the requested source patterns.
     if allow_patterns is None:
         files_to_validate = weight_files_in_index
     else:
@@ -972,18 +1045,35 @@ def filter_duplicate_safetensors_files(
             if any(fnmatch.fnmatch(rel_path, pattern) for pattern in allow_patterns):
                 files_to_validate.add(f)
 
-    if "://" in hf_folder:
-        missing_files = sorted(files_to_validate.difference(hf_weights_files))
-    else:
-        missing_files = sorted(f for f in files_to_validate if not os.path.isfile(f))
+    is_uri = "://" in hf_folder
+    norm = (lambda p: p) if is_uri else os.path.abspath
+
+    listed_files = {norm(f) for f in hf_weights_files}
+    sorted_files_to_validate = sorted(files_to_validate)
+    unlisted_files = [
+        f for f in sorted_files_to_validate if norm(f) not in listed_files
+    ]
+    missing_files = (
+        unlisted_files
+        if is_uri
+        else [f for f in sorted_files_to_validate if not os.path.isfile(f)]
+    )
     if missing_files:
         raise RuntimeError(
             f"{index_file} references {len(missing_files)} shard file(s) missing "
             f"from {hf_folder} (incomplete download?): "
             f"{[os.path.basename(f) for f in missing_files]}"
         )
+    if unlisted_files:
+        raise RuntimeError(
+            f"{index_file} references {len(unlisted_files)} shard file(s) that "
+            f"pass os.path.isfile() but are missing from the directory listing of "
+            f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
+            f"{[os.path.basename(f) for f in unlisted_files]}"
+        )
     # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    indexed_files = {norm(f) for f in weight_files_in_index}
+    hf_weights_files = [f for f in hf_weights_files if norm(f) in indexed_files]
     return hf_weights_files
 
 
@@ -1110,6 +1200,66 @@ def np_cache_weights_iterator(
         with open(param_path, "rb") as f:
             param = np.load(f)
         yield name, torch.from_numpy(param)
+
+
+_PREFETCH_RAM_THRESHOLD_PCT = 90
+
+
+def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
+    """Enable prefetch on shared storage when the checkpoint fits in available RAM."""
+    if not files:
+        return False
+
+    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+    from sglang.srt.utils.weight_page_cache_prefetch import (
+        _filesystem_type,
+        _is_shared_filesystem,
+        _mount_table,
+    )
+
+    try:
+        fs_type = _filesystem_type(files[0], _mount_table())
+    except OSError:
+        fs_type = None
+    is_shared_fs = _is_shared_filesystem(fs_type)
+
+    try:
+        total_bytes = sum(os.path.getsize(f) for f in files)
+        avail_bytes = host_memory_headroom_bytes()
+    except (OSError, RuntimeError):
+        logger.debug("Could not size checkpoints or RAM; skipping auto-prefetch.")
+        return False
+
+    fits_in_ram = total_bytes <= (_PREFETCH_RAM_THRESHOLD_PCT / 100.0) * avail_bytes
+    fs_name = fs_type.upper() if fs_type else "unknown"
+
+    if not is_shared_fs:
+        logger.debug(
+            "Auto-prefetch disabled: %s is not a shared filesystem. "
+            "Pass --weight-loader-prefetch-checkpoints to force it.",
+            fs_name,
+        )
+        return False
+
+    if not fits_in_ram:
+        logger.warning(
+            "Shared filesystem (%s) detected, but checkpoint (%.2f GiB) "
+            "exceeds %d%% of available RAM (%.2f GiB); skipping auto-prefetch.",
+            fs_name,
+            total_bytes / 1024**3,
+            _PREFETCH_RAM_THRESHOLD_PCT,
+            avail_bytes / 1024**3,
+        )
+        return False
+
+    logger.info(
+        "Shared filesystem (%s) detected; enabling checkpoint prefetch (%.2f GiB / %.2f GiB available). "
+        "Pass --no-weight-loader-prefetch-checkpoints to disable.",
+        fs_name,
+        total_bytes / 1024**3,
+        avail_bytes / 1024**3,
+    )
+    return True
 
 
 def _prefetch_checkpoint_file(
@@ -1810,6 +1960,9 @@ def gguf_quant_weights_iterator(
             if weight_type.name != "F32":
                 name = name.replace("weight", "qweight")
             param = torch.tensor(weight)
+            if weight_type == gguf.GGMLQuantizationType.BF16:
+                # gguf-py exposes BF16 data as raw bytes.
+                param = param.view(torch.bfloat16)
             yield name, param
 
 
@@ -1923,6 +2076,8 @@ def runai_safetensors_weights_iterator(
     """Iterate over the weights in the model safetensor files."""
     from runai_model_streamer import SafetensorsStreamer
 
+    from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
+
     # RunAI's distributed mode spans the whole world; a stage-local draft load
     # must stream independently to avoid waiting for the other PP stages.
     if load_group is None or (
@@ -1934,7 +2089,16 @@ def runai_safetensors_weights_iterator(
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
-    device = device if is_distributed and is_cuda_alike() else "cpu"
+    # Without distributed streaming every rank reads each whole tensor and keeps
+    # one slice of it. Streaming to the GPU would put the whole tensor on every
+    # rank's GPU, so those ranks stream to host memory and copy only the slice.
+    one_rank = model_parallel_is_initialized() and get_parallel().tp_size == 1
+    device = (
+        device
+        if (is_distributed and (is_cuda_alike() or is_xpu()))
+        or (one_rank and is_cuda_alike())
+        else "cpu"
+    )
 
     with SafetensorsStreamer() as streamer:
         streamer.stream_files(
@@ -2031,17 +2195,24 @@ def initialize_dummy_weights(
             if name.endswith(("weight_scale_inv", "weight_scale_2")):
                 param.fill_(1.0)
                 continue
+            # A unit SSMax factor (s = 0, b = 1); the DSA indexer rejects non-positive ones.
+            if name.endswith(("ssmax_scaling_s", "ssmax_scaling_b")):
+                param.fill_(1.0 if name.endswith("_b") else 0.0)
+                continue
             generator = torch.Generator(device=param.data.device)
             generator.manual_seed(seed)
             # Tensor subclasses such as MXFP8 wrappers expose a low-bit raw
             # storage dtype through `.data`, but their wrapper `uniform_` also
             # updates side tensors such as block scales.
             if torch.finfo(param.dtype).bits < 16:
-                # uniform_ doesn't support < 16-bit datatypes (FP8)
-                dtype = param.data.dtype
-                tmp_param = param.data.to(torch.float16)
-                tmp_param = tmp_param.uniform_(low, high, generator=generator).to(dtype)
-                param.data.copy_(tmp_param)
+                # uniform_ doesn't support < 16-bit datatypes (FP8);
+                # a float16 copy of a whole weight may not fit in free memory.
+                for chunk in param.data.view(-1).split(_DUMMY_FP8_CHUNK_NUMEL):
+                    chunk.copy_(
+                        torch.empty_like(chunk, dtype=torch.float16).uniform_(
+                            low, high, generator=generator
+                        )
+                    )
             else:
                 param.uniform_(low, high, generator=generator)
 
@@ -2337,3 +2508,19 @@ def pad_loaded_weight(loaded_weight, output_dim, output_sizes):
         return torch.cat(loaded_weight_pad, dim=output_dim)
     else:
         return loaded_weight
+
+
+def resolve_expert_param_name(
+    name: str, params_dict: Dict[str, torch.nn.Parameter]
+) -> Optional[str]:
+    """The registered parameter an expert checkpoint tensor loads into.
+
+    Mxfp4MoEMethod fuses the experts into `w13_weight` / `w2_weight` while
+    compressed-tensors names the packed tensor `weight_packed`; a scheme that
+    registers the packed name, such as NPU's MXFP4 MoE, matches before the
+    rename. Returns None when no parameter claims the tensor.
+    """
+    if name in params_dict:
+        return name
+    unpacked = name.replace("weight_packed", "weight")
+    return unpacked if unpacked in params_dict else None

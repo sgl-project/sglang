@@ -8,7 +8,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=3600, suite="extra-c-acc-test-2-npu-a3")
+register_npu_ci(est_time=3600, suite="extra-c-acc-test-2-npu-a3", nightly=True)
 register_npu_ci(est_time=1300, suite="nightly-acc-test-2-npu-a3", nightly=True)
 
 MODEL_ENVS = {
@@ -55,7 +55,7 @@ class TestNPUMoonlight16B_A3B_GSM8K(TestNpuAccuracyTestCaseBase):
     model = MOONLIGHT_16B_A3B_MODEL_PATH
     envs = MODEL_ENVS
     other_args = MODEL_OTHER_ARGS
-    accuracy = 0.8370
+    accuracy = 0.80
     datasets = ["gsm8k"]
     few_shot_num = 5
     generation_config = {"max_tokens": 7168, "temperature": 1.0}

@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.base_config import (  # noqa: E501
@@ -15,6 +14,7 @@ from sglang.srt.layers.quantization.base_config import (  # noqa: E501
     LinearMethodBase,
     QuantizationConfig,
     QuantizeMethodBase,
+    SchemeLinearMethodMixin,
 )
 from sglang.srt.layers.quantization.fp8 import (
     Fp8Config,
@@ -45,6 +45,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -311,8 +312,8 @@ _NAMED_MOE_LAYER = re.compile(
 #
 # The restriction is deliberate, and it carries more weight now that the opt-in
 # is --enforce-shared-experts-fusion: the DeepSeek-V4 recipes pass that flag as a
-# matter of course. can_fuse_shared_expert() is also reached from
-# quant_blocks_shared_experts_fusion() in models/deepseek_common/utils.py, so
+# matter of course. can_fuse_shared_expert() is also reached from the
+# DeepSeek-family shared-expert fusion gates, so
 # without this list a DeepSeek-family Quark MXFP4 checkpoint that excludes its
 # shared-expert body would silently start quantizing it. That combination is
 # unmeasured, and DeepSeek's layer 0 is a dense MLP, so the layer-0 probe below
@@ -1190,7 +1191,7 @@ class QuarkConfig(QuantizationConfig):
         # naming it would point the user at the wrong fix.
         if not is_hip():
             return self._warn_online_mxfp4_unavailable("this is not a ROCm build")
-        if not envs.SGLANG_USE_AITER.get():
+        if not use_aiter():
             return self._warn_online_mxfp4_unavailable("SGLANG_USE_AITER is not set")
         if not is_gfx95_supported():
             return self._warn_online_mxfp4_unavailable(
@@ -1362,56 +1363,10 @@ class QuarkConfig(QuantizationConfig):
         )
 
 
-class QuarkLinearMethod(LinearMethodBase):
+class QuarkLinearMethod(SchemeLinearMethodMixin, LinearMethodBase):
     def __init__(self, quantization_config: QuarkConfig):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.scheme.process_weights_after_loading(layer)
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        """
-        Use the QuarkLinearScheme associated with the layer to create
-        the necessary parameters for the layer. See LinearMethodBase for param
-        details
-        """
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.scheme.create_weights(
-            layer=layer,
-            input_size=input_size,
-            input_size_per_partition=input_size_per_partition,
-            output_partition_sizes=output_partition_sizes,
-            output_size=output_size,
-            params_dtype=params_dtype,
-            weight_loader=weight_loader,
-        )
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ):
-        """
-        Use the output of create_weights and the QuarkLinearScheme
-        associated with the layer to apply the forward pass with the
-        layer input.  See LinearMethodBase for param details
-
-        """
-        scheme = layer.scheme
-        if scheme is None:
-            raise ValueError("A scheme must be defined for each layer")
-        return scheme.apply_weights(layer, x, bias=bias)
 
 
 class QuarkFusedMoEMethod(FusedMoEMethodBase):
