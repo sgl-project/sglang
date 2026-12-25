@@ -274,6 +274,7 @@ def test_weight_update_resolves_producer_gpu_uuid():
 
 def test_comfyui_cuda_generator_roundtrips_to_worker_gpu():
     _require_cuda()
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
     from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
     gen = torch.Generator("cuda").manual_seed(2026)
@@ -283,6 +284,7 @@ def test_comfyui_cuda_generator_roundtrips_to_worker_gpu():
     expected_next = torch.randn(8, device="cuda", generator=ref_gen)
 
     req = Req(
+        sampling_params=SamplingParams(prompt="", width=64, height=64, num_frames=1),
         latents=torch.ones(1, 4, 4, device="cuda"),
         generator=[gen],
         extra={"comfyui_session_id": "cuda-sampler-step"},
