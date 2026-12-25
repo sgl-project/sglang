@@ -167,3 +167,11 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
             generate_req_input.bootstrap_host = FAKE_BOOTSTRAP_HOST
 
         await tokenizer_manager.generate_request(generate_req_input, None).__anext__()
+
+
+@warmup("serving_shapes")
+async def serving_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """--warmups serving_shapes: the startup serving warmup (serving_warmup.py)."""
+    from sglang.srt.entrypoints.serving_warmup import run_serving_warmup
+
+    await run_serving_warmup(tokenizer_manager)

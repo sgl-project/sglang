@@ -3321,6 +3321,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     async def freeze_gc(self):
         """Send a freeze_gc message to the scheduler first, then freeze locally."""
+        # launch_server and Dynamo's worker both call this after their warmup and
+        # before serving: run the opt-in serving-shape warmup first (once).
+        from sglang.srt.entrypoints import serving_warmup
+
+        if serving_warmup.enabled():
+            await serving_warmup.run_serving_warmup(self)
         gc_threshold = get_device().gc_threshold
         self._dispatch_to_scheduler(FreezeGCReq(gc_threshold=gc_threshold))
         freeze_gc("Tokenizer Manager", gc_threshold)
