@@ -509,6 +509,28 @@ def get_context_length_sentence(max_tokens: int) -> str:
     return f"This model's maximum context length is {max_tokens} tokens on this server."
 
 
+def validate_nonempty_input(
+    input_ids: Optional[List[int]],
+    *,
+    input_embeds: Optional[List[List[float]]] = None,
+    session_params: Optional[dict] = None,
+) -> None:
+    """Reject a prompt with no tokens before it reaches the scheduler.
+
+    A session may intentionally leave the entire prompt to its history, and an
+    input-embeds request has no token IDs but is still non-empty.
+    """
+    if input_ids:
+        return
+    if input_embeds is not None and len(input_embeds) > 0:
+        return
+    if isinstance(session_params, dict) and session_params.get("id"):
+        return
+    raise ValueError(
+        "The input is empty (0 tokens). The prompt must contain at least one token."
+    )
+
+
 def get_input_length_error(
     input_len: int,
     max_req_input_len: int,

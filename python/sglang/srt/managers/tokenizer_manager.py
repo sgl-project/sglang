@@ -186,6 +186,7 @@ from sglang.srt.managers.utils import (
     get_preserve_last_token_id,
     is_health_check_generate_req,
     truncate_input_ids,
+    validate_nonempty_input,
 )
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.model_executor.forward_batch_info import (
@@ -2197,6 +2198,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        validate_nonempty_input(
+            input_ids,
+            input_embeds=obj.input_embeds,
+            session_params=getattr(obj, "session_params", None),
+        )
         if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
             validate_packed_decision_request(
                 obj,
