@@ -39,10 +39,9 @@ from sglang.srt.distributed.device_communicators.gated_transfer import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils.cuda_vmm_utils import check_drv
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 register_cuda_ci(est_time=45, stage="base-c", runner_config="4-gpu-b200")
 
 _MiB = 1 << 20
