@@ -10,6 +10,7 @@
 
 mod common;
 
+mod api_only_startup;
 mod bucket_routing;
 mod cache_aware_input_ids;
 mod chat_routing;
