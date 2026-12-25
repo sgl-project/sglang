@@ -218,7 +218,11 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             draft_worker=(
                 None
                 if draft is None
-                else SimpleNamespace(weight_update_runners=lambda: [("draft", draft)])
+                else SimpleNamespace(
+                    weight_update_runners=lambda: [("draft", draft)],
+                    refresh_weight_copies=lambda: None,
+                    draft_weight_update_error=None,
+                )
             ),
             memory_saver_adapter=None,
             flush_cache=lambda **kwargs: True,

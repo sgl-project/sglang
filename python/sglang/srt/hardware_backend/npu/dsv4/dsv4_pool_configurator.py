@@ -43,7 +43,11 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             )
             assert self._draft_swa_layers > 0, "DSpark draft layer count is required"
             self._draft_kv_priced_exactly = True
-        v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
+        v4_layout = NPUDSV4KVLayout.for_v4(arch35, cfg.hf_config)
+        self._bf16_v4 = (
+            v4_layout is NPUDSV4KVLayout.V4_FULL_BF16
+            and self._compressed_layout is None
+        )
         self._npu_kv_row_bytes: dict[int, int] = {}
         for ratio in dict.fromkeys((0, *stage_ratios)):
             layout = v4_layout
@@ -142,6 +146,21 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         )
 
         padding_bytes = 0
+        if self._bf16_v4:
+            from sglang.srt.runtime_context import get_schedule
+
+            # SWA, C4 and C4 index K each reserve one native page. C128
+            # uses an independently paged sidecar, including a partial tail.
+            c4 = self.page_size // 4 * (self.kv_bytes + self.indexer_bytes_per_token)
+            page = get_schedule().c128_page_size
+            rows = full_tokens // 128
+            c128 = (pa_nd_num_pages(rows, page) * page - rows) * self.kv_bytes
+            return (
+                self.page_size * self.kv_bytes * self.num_swa_layers
+                + c4 * self.num_layers(4)
+                + c128 * self.num_layers(128)
+            )
+
         if self._compressed_layout is not None or self.swa_cap_tokens is None:
             padding_bytes = self.page_size * self.kv_bytes * self.num_swa_layers
 

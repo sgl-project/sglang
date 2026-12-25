@@ -54,6 +54,15 @@ register_cpu_ci(est_time=35, suite="base-a-test-cpu")
 parallel_state = pytest.importorskip("sglang.srt.distributed.parallel_state")
 
 
+@pytest.fixture(autouse=True)
+def isolate_parallel_topology():
+    # publish_build_topology also publishes widths that outlive the groups.
+    from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
+
+    with use_context(RuntimeContext(ParallelContext())):
+        yield
+
+
 @pytest.mark.parametrize(
     "tp,cp,dp,pp,shared", [(8, 8, 1, 1, 8), (16, 8, 2, 2, 8), (8, 4, 1, 2, 4)]
 )
