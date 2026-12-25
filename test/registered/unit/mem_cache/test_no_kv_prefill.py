@@ -118,6 +118,7 @@ class TestNoKVPrefill(CustomTestCase):
                 is_encoder_decoder=False, vocab_size=128, token_id_vocab_size=128
             ),
             SpeculativeAlgorithm.NONE,
+            device="cpu",
         )
 
     def test_page_rounded_admission_and_reservation_by_request(self):
