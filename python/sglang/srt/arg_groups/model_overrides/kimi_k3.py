@@ -5,7 +5,6 @@ import logging
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
-    _dspark_verify_on_decode_backend,
     _is_mxfp4_pack_quantized,
     _register_for,
     attention_backends_of,
@@ -82,11 +81,13 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             # lacks that DCP path (TypeError: unexpected kwarg 'causal_seqs').
             overrides["speculative_attention_mode"] = "decode"
 
+        if cfg.dcp_replicate_q_proj is None and cfg.dcp_comm_backend in (
+            "a2a",
+            "fi_a2a",
+        ):
+            logger.info("Kimi-K3 DCP enables replicated Q projection by default.")
+            overrides["dcp_replicate_q_proj"] = True
         if get_platform().is_npu:
-            overrides.update(
-                dcp_comm_backend="a2a",
-                dcp_replicate_q_proj=False,
-            )
             return overrides
 
         prefill_backend, decode_backend = attention_backends_of(cfg)
@@ -119,12 +120,6 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
                 f"Decode attention backend for Kimi-K3 DCP must be 'cutedsl_mla' or 'aiter', got {decode_backend!r}."
             )
 
-        if cfg.dcp_replicate_q_proj is None and cfg.dcp_comm_backend in (
-            "a2a",
-            "fi_a2a",
-        ):
-            logger.info("Kimi-K3 DCP enables replicated Q projection by default.")
-            overrides["dcp_replicate_q_proj"] = True
         return overrides
 
     if not (get_platform().is_sm100 and get_platform().device_sm in (100, 103)):
@@ -160,7 +155,9 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
         # that still needs declaring -- else verify stays on the prefill backend,
         # whose host-side plan (flashinfer by default) forces a per-step D2H.
         _, backend = attention_backends_of(cfg)
-    if _dspark_verify_on_decode_backend(backend, q_len):
+    # CuTe DSL folds the verify tokens into the head dimension, so both
+    # decode backends support every DSpark verify width.
+    if backend in ("trtllm_mla", "cutedsl_mla"):
         overrides["speculative_attention_mode"] = "decode"
         logger.info(
             "Kimi-K3 DSPARK on SM100/SM103: decode/verify attention backend "
@@ -179,6 +176,8 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
 
 @_register_for("KimiK31ForConditionalGeneration")
 def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
+    if get_platform().is_npu:
+        return {"decode_state_free_radix_default": True}
     cfg = resolving_view(server_args)
     overrides = {}
     if cfg.dcp_size > 1:
