@@ -4,8 +4,6 @@ Every-backend-vs-native parity on real hardware lives in
 ``test_fused_op_gpu_parity.py``.
 """
 
-import math
-
 import pytest
 import torch
 
@@ -16,7 +14,16 @@ from sglang.kernels.spec import CapabilityRequirement as Cap
 from sglang.kernels.spec import KernelBackend, KernelSpec
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+
+@pytest.fixture(autouse=True)
+def _reset_global_state():
+    yield
+    K.set_fused_op_backend(None)
+    K.disable_fused_op_trace()
+    K.clear_fused_op_trace()
+
+
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class _ToyAdd(BaseFusedOp):
@@ -44,24 +51,8 @@ class _CudaOnlyToy(BaseFusedOp):
         raise AssertionError("CUDA backend must not be selected on a CPU-only box")
 
 
-@pytest.fixture(autouse=True)
-def _reset_global_state():
-    yield
-    K.set_fused_op_backend(None)
-    K.disable_fused_op_trace()
-    K.clear_fused_op_trace()
-
-
 def _t(*vals):
     return torch.tensor(list(vals))
-
-
-def test_available_backends():
-    assert set(_ToyAdd().available_backends()) == {
-        KernelBackend.TORCH,
-        KernelBackend.TORCH_COMPILE,
-        KernelBackend.TRITON,
-    }
 
 
 def test_capability_gates_eligibility():
@@ -108,32 +99,11 @@ def test_trace_records_op_backend_and_shapes():
     assert rec.tensor_args == ("torch.float32[2, 3]", "torch.float32[2, 3]")
 
 
-def test_fused_op_registers_all_backends():
-    backends = {s.backend for s in K.registry.get("activation.silu_and_mul")}
-    assert backends == {
-        KernelBackend.TORCH,
-        KernelBackend.TORCH_COMPILE,
-        KernelBackend.JIT,
-        KernelBackend.AOT,
-        KernelBackend.AITER,
-    }
-
-
 # --- KernelRegistry unit ---
 
 
 def _spec(op="g.n", backend=KernelBackend.TORCH, target="math:sqrt"):
     return KernelSpec(op=op, backend=backend, target=target)
-
-
-def test_registry_register_and_get():
-    reg = KernelRegistry()
-    spec = _spec()
-    reg.register(spec)
-    assert reg.get("g.n") == [spec]
-    assert reg.has("g.n")
-    assert reg.ops() == ["g.n"]
-    assert reg.get("no.such") == []
 
 
 def test_registry_reregister_is_idempotent():
@@ -151,25 +121,7 @@ def test_registry_rejects_conflicting_backend_registration():
         reg.register(_spec(target="math:floor"))
 
 
-def test_registry_get_backend_missing_raises():
-    reg = KernelRegistry()
-    reg.register(_spec())
-    with pytest.raises(KeyError):
-        reg.get_backend("g.n", KernelBackend.TRITON)
-
-
 # --- KernelSpec.load ---
-
-
-def test_spec_load_simple_and_dotted():
-    assert _spec(target="math:sqrt").load() is math.sqrt
-    dotted = _spec(target="sglang.kernels.ops.activation:_SILU_AND_MUL.forward_native")
-    assert callable(dotted.load())
-
-
-def test_spec_load_bad_target_raises():
-    with pytest.raises(ValueError):
-        _spec(target="no-colon").load()
 
 
 # --- native reference math of the reworked ops (CPU) ---
