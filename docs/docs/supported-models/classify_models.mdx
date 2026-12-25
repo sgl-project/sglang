@@ -139,6 +139,7 @@ print(json.dumps(result, indent=2))
 The classification API works with any classification model supported by SGLang, including:
 
 ### Classification Models (Multi-class)
+- `DebertaV2ForSequenceClassification` - DeBERTa-v2/v3 classification, including `cross-encoder/nli-deberta-v3-xsmall`. For sentence pairs, supply the paired input token IDs from the checkpoint tokenizer.
 - `LlamaForSequenceClassification` - Multi-class classification
 - `Qwen2ForSequenceClassification` - Multi-class classification
 - `Qwen3ForSequenceClassification` - Multi-class classification

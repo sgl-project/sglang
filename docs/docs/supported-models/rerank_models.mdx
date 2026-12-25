@@ -104,6 +104,12 @@ The response is sorted by descending raw score. Scores are not probabilities and
 
 ## Cross-Encoder Rerank (embedding runner)
 
+DeBERTa-v2/v3 scalar rerankers such as `mixedbread-ai/mxbai-rerank-xsmall-v1` can serve text pairs on a single GPU. The server batches the complete pairs using the checkpoint's disentangled attention and applies the scalar cross-encoder activation (sigmoid by default).
+
+```shell
+sglang serve --model-path mixedbread-ai/mxbai-rerank-xsmall-v1
+```
+
 ### Launch Command
 
 ```shell
