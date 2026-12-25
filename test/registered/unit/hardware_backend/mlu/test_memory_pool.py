@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlu.memory_pool import (
     MLUMHATokenToKVPool,
@@ -14,9 +15,11 @@ from sglang.srt.hardware_backend.mlu.memory_pool import (
 from sglang.srt.mem_cache.device_pool_info import KVBufferLayout, KVScaleLayout
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.static_kv_storage import has_per_token_kv_scales
+from sglang.srt.model_executor.pool_configurator import create_memory_pool_configurator
 from sglang.srt.platforms.mlu import MluSRTPlatform
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, get_spec
 from sglang.test.ci.ci_register import register_mlu_ci
+from sglang.test.pool_configurator_fixtures import make_model_runner
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=60, suite="extra-test-1-mlu")
@@ -411,6 +414,81 @@ class TestMLUMLATokenToKVPool(CustomTestCase):
             with self.subTest(dtype=dtype, use_dsa=use_dsa):
                 with self.assertRaises(NotImplementedError):
                     self._create_pool(dtype=dtype, use_dsa=use_dsa)
+
+
+class TestMLUInt8PoolConfigurator(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(get_parallel().override(attn_tp_size=1, attn_cp_size=1))
+
+    def _make_int8_runner(self, **kwargs):
+        mr = make_model_runner(self, **kwargs)
+        mr.kv_cache_dtype = torch.int8
+        mr.kv_cache_dtype_str = "int8"
+        return mr
+
+    def test_int8_mha_cell_includes_scales_and_shared_workspace(self):
+        mr = self._make_int8_runner(
+            num_kv_heads=2, head_dim=128, v_head_dim=128, num_layers=3
+        )
+        cfg = create_memory_pool_configurator(mr)
+
+        workspace = 2 * (128 + 128) * 2
+        self.assertEqual(cfg._cell_size, 3 * 2 * (128 + 128 + 4 + 4) + workspace)
+
+    def test_int8_mla_cell_includes_scales_and_shared_workspace(self):
+        mr = self._make_int8_runner(use_mla_backend=True, num_layers=3)
+        cfg = create_memory_pool_configurator(mr)
+
+        # One FP32 scale covers both the 512 latent and 64 RoPE elements.
+        workspace = (512 + 64) * 2
+        self.assertEqual(cfg._cell_size, 3 * (512 + 64 + 4) + workspace)
+
+    def test_int8_target_with_standalone_draft(self):
+        """Check uncapped capacity with the draft's own dtype and KV geometry."""
+        mr = self._make_int8_runner(
+            num_layers=28, num_kv_heads=8, head_dim=128, v_head_dim=128
+        )
+        mr.spec_algorithm.is_standalone.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 12
+        mr.draft_attn_tp_size = 2
+        mr.spec_aux_config.draft_model_config = SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            dtype=torch.bfloat16,
+            get_num_kv_heads=lambda tp: 12 // tp,
+            head_dim=128,
+            v_head_dim=128,
+        )
+
+        available = 8 << 30
+        target = 28 * 8 * 2 * (128 + 4) + 8 * 2 * 128 * 2
+        for flag, draft in (
+            ("bf16", 12 * 6 * 2 * 128 * 2),
+            (None, 12 * 6 * 2 * (128 + 4) + 6 * 2 * 128 * 2),
+        ):
+            with (
+                self.subTest(draft_dtype=flag),
+                get_spec().override(speculative_draft_kv_cache_dtype=flag),
+            ):
+                cfg = create_memory_pool_configurator(mr)
+                config = cfg.calculate_pool_sizes(available, page_size=16)
+                self.assertEqual(
+                    config.max_total_num_tokens,
+                    available // (target + draft) // 16 * 16,
+                )
+
+    def test_int8_mla_draft_has_its_own_workspace(self):
+        """Verify that the one-layer draft gets a full dequantization workspace."""
+        mr = self._make_int8_runner(use_mla_backend=True, num_layers=28)
+        mr.model_dtype = torch.float16
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+
+        cfg = create_memory_pool_configurator(mr)
+
+        self.assertEqual(cfg._cell_size, (28 + 1) * (576 + 4) + 2 * 576 * 2)
 
 
 if __name__ == "__main__":
