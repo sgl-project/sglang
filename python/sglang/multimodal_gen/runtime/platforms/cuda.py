@@ -322,11 +322,11 @@ class _VideoSparseAttentionH3BackendResolver(_CudaAttentionBackendResolver):
                 f"(B300 / GB300); this device reports {found}."
             )
         try:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (  # noqa: F401
+            from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (  # noqa: F401
                 VideoSparseAttentionH3Backend,
             )
 
-            return "sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3.VideoSparseAttentionH3Backend"
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse.VideoSparseAttentionH3Backend"
         except Exception as e:
             logger.error("Failed to import VSA-H3 attention backend: %s", str(e))
             raise ImportError(
@@ -369,11 +369,11 @@ class _HybridWindowAttentionH3BackendResolver(_CudaAttentionBackendResolver):
                 "hybrid_window_attn_h3 requires FlashAttention for its dense legs"
             )
         try:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3 import (  # noqa: F401
+            from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (  # noqa: F401
                 HybridWindowAttentionH3Backend,
             )
 
-            return "sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3.HybridWindowAttentionH3Backend"
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window.HybridWindowAttentionH3Backend"
         except Exception as e:
             logger.error("Failed to import hybrid_window_attn_h3 backend: %s", str(e))
             raise ImportError(

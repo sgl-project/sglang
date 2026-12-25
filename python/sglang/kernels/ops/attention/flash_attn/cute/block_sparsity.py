@@ -7,10 +7,7 @@ from typing import Callable, NamedTuple, Tuple
 import cutlass.cute as cute
 import torch
 
-from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
-    get_broadcast_dims,
-    to_cute_tensor,
-)
+from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import get_broadcast_dims, to_cute_tensor
 
 
 def ceildiv(a: int, b: int) -> int:
@@ -73,9 +70,7 @@ def _ordered_to_dense_simple(
     col_range = torch.arange(max_entries, device=device)
     valid = col_range[None, None, None, :] < num_blocks[:, :, :, None]
     safe_indices = torch.where(valid, indices.long(), num_cols)
-    row_idx = torch.arange(num_rows, device=device)[None, None, :, None].expand_as(
-        indices
-    )
+    row_idx = torch.arange(num_rows, device=device)[None, None, :, None].expand_as(indices)
     b_idx = torch.arange(B, device=device)[:, None, None, None].expand_as(indices)
     h_idx = torch.arange(H, device=device)[None, :, None, None].expand_as(indices)
     dense[b_idx, h_idx, row_idx, safe_indices] = 1
@@ -140,9 +135,7 @@ def compute_dq_write_order(
     def _gather_write_order(bwd_idx, bwd_cnt):
         b_i = torch.arange(B, device=device)[:, None, None, None].expand_as(bwd_idx)
         h_i = torch.arange(H, device=device)[None, :, None, None].expand_as(bwd_idx)
-        n_i = torch.arange(bwd_idx.shape[2], device=device)[
-            None, None, :, None
-        ].expand_as(bwd_idx)
+        n_i = torch.arange(bwd_idx.shape[2], device=device)[None, None, :, None].expand_as(bwd_idx)
         m_vals = bwd_idx.long().clamp(0, num_m - 1)
         return rank_table[b_i, h_i, m_vals, n_i].to(torch.int32)
 
@@ -187,18 +180,18 @@ def compute_dq_write_order_from_block_mask(
 
 def get_sparse_q_block_size(
     tensors: BlockSparseTensorsTorch | None,
-    seqlen_q: int,
+    seqlen_q: int | None,
 ) -> int | None:
     """Return the Q sparse block size, or None when sparsity is unset or ambiguous."""
     if tensors is None:
         return None
     if tensors.block_size is not None:
         return tensors.block_size[0]
+    if seqlen_q is None or tensors.cu_total_m_blocks is not None:
+        return None  # Flattened per-sequence block counts do not determine a Q block size.
     num_m_blocks = tensors.mask_block_idx.shape[2]
     min_block_size = ceildiv(seqlen_q, num_m_blocks)
-    max_block_size = (
-        seqlen_q if num_m_blocks == 1 else (seqlen_q - 1) // (num_m_blocks - 1)
-    )
+    max_block_size = seqlen_q if num_m_blocks == 1 else (seqlen_q - 1) // (num_m_blocks - 1)
     if min_block_size != max_block_size:
         return None
     return min_block_size
@@ -215,9 +208,7 @@ def _expand_sparsity_tensor(
     needs_expand = tensor.shape != expected_shape
     if not needs_expand:
         return tensor
-    can_expand = all(
-        map(lambda cur, tgt: cur == tgt or cur == 1, tensor.shape, expected_shape)
-    )
+    can_expand = all(map(lambda cur, tgt: cur == tgt or cur == 1, tensor.shape, expected_shape))
     if not can_expand:
         context_clause = f" ({context})" if context else ""
         resolved_hint = hint() if callable(hint) else hint
@@ -247,9 +238,7 @@ def _check_and_expand_block(
     if cnt.dtype != torch.int32 or idx.dtype != torch.int32:
         raise ValueError(f"{name}_block tensors must have dtype torch.int32")
     if cnt.device != idx.device:
-        raise ValueError(
-            f"{name}_block_cnt and {name}_block_idx must be on the same device"
-        )
+        raise ValueError(f"{name}_block_cnt and {name}_block_idx must be on the same device")
     if not cnt.is_cuda or not idx.is_cuda:
         raise ValueError(f"{name}_block tensors must live on CUDA")
     expanded_cnt = _expand_sparsity_tensor(
@@ -323,7 +312,7 @@ def infer_block_sparse_expected_shapes(
     Expectations:
     - mask_block_cnt is (B, H, M) and mask_block_idx is (B, H, M, N).
     - Batch/head dims may be 1 for broadcast, or match the requested sizes.
-    - sparse_block_size_kv must match tile_n.
+    - sparse_block_size_kv must be a multiple of tile_n.
     - sparse_block_size_q must be a multiple of q_stage * tile_m.
     - If sparse_block_size_q is omitted and seqlen_q/num_m_blocks is ambiguous,
       the caller must provide block_size to disambiguate. TODO will make this required in a future PR.
@@ -332,14 +321,12 @@ def infer_block_sparse_expected_shapes(
     base_n_block = n_block_size
     if sparse_block_size_kv is None:
         sparse_block_size_kv = base_n_block
-    if sparse_block_size_kv != base_n_block:
+    if sparse_block_size_kv % base_n_block != 0:
         raise ValueError(
-            f"Block sparse tensors{context} require BLOCK_SIZE_KV={base_n_block}."
+            f"Block sparse tensors{context} require BLOCK_SIZE_KV to be a multiple of {base_n_block}."
         )
     if tensors.mask_block_idx is None:
-        raise ValueError(
-            "mask_block_cnt and mask_block_idx must be provided for block sparsity."
-        )
+        raise ValueError("mask_block_cnt and mask_block_idx must be provided for block sparsity.")
     num_m_blocks = tensors.mask_block_idx.shape[2]
 
     if sparse_block_size_q is None:
@@ -367,9 +354,7 @@ def infer_block_sparse_expected_shapes(
     mask_block_cnt = tensors.mask_block_cnt
     mask_block_idx = tensors.mask_block_idx
     if mask_block_cnt is None or mask_block_idx is None:
-        raise ValueError(
-            "mask_block_cnt and mask_block_idx must be provided for block sparsity."
-        )
+        raise ValueError("mask_block_cnt and mask_block_idx must be provided for block sparsity.")
     if mask_block_cnt.ndim != 3 or mask_block_idx.ndim != 4:
         raise ValueError(
             f"Block sparse tensors{context} must have shapes (B, H, M) and (B, H, M, N)."
@@ -379,21 +364,15 @@ def infer_block_sparse_expected_shapes(
         ("head", mask_block_cnt.shape[1], expected_count_shape[1]),
     ):
         if cur != tgt and cur != 1:
-            raise ValueError(
-                f"Block sparse tensors{context} {dim_name} dim must be {tgt} or 1."
-            )
+            raise ValueError(f"Block sparse tensors{context} {dim_name} dim must be {tgt} or 1.")
     for dim_name, cur, tgt in (
         ("batch", mask_block_idx.shape[0], expected_index_shape[0]),
         ("head", mask_block_idx.shape[1], expected_index_shape[1]),
     ):
         if cur != tgt and cur != 1:
-            raise ValueError(
-                f"Block sparse tensors{context} {dim_name} dim must be {tgt} or 1."
-            )
+            raise ValueError(f"Block sparse tensors{context} {dim_name} dim must be {tgt} or 1.")
     if mask_block_cnt.shape[2] != mask_block_idx.shape[2]:
-        raise ValueError(
-            f"Block sparse tensors{context} must share the same m-block dimension."
-        )
+        raise ValueError(f"Block sparse tensors{context} must share the same m-block dimension.")
     # [Note] Allow Compact block sparse indices: FA4 only accesses indices 0..cnt-1
     # per query tile, so idx.shape[3] can be <= expected_n_blocks.
     if mask_block_idx.shape[3] > expected_n_blocks:
@@ -416,17 +395,19 @@ def get_block_sparse_expected_shapes_bwd(
     seqlen_k: int,
     m_block_size: int,
     n_block_size: int,
-    subtile_factor: int,
+    q_subtile_factor: int,
+    kv_subtile_factor: int = 1,
 ) -> Tuple[Tuple[int, int, int], Tuple[int, int, int, int]]:
     """Return (expected_count_shape, expected_index_shape) for backward block sparse normalization.
 
     Backward uses Q-direction indexing (transposed from forward), where shapes are
     indexed by N-blocks first, then M-blocks. The sparse_block_size_q is determined
-    by subtile_factor * m_block_size.
+    by q_subtile_factor * m_block_size.
     """
-    sparse_block_size_q = subtile_factor * m_block_size
+    sparse_block_size_q = q_subtile_factor * m_block_size
+    sparse_block_size_kv = kv_subtile_factor * n_block_size
     expected_m_blocks = ceildiv(seqlen_q, sparse_block_size_q)
-    expected_n_blocks = ceildiv(seqlen_k, n_block_size)
+    expected_n_blocks = ceildiv(seqlen_k, sparse_block_size_kv)
     expected_count_shape = (batch_size, num_head, expected_n_blocks)
     expected_index_shape = (batch_size, num_head, expected_n_blocks, expected_m_blocks)
     return expected_count_shape, expected_index_shape
@@ -441,9 +422,7 @@ def normalize_block_sparse_tensors(
     hint: str | Callable[[], str] | None = None,
 ) -> BlockSparseTensorsTorch:
     if tensors.mask_block_cnt is None or tensors.mask_block_idx is None:
-        raise ValueError(
-            "mask_block_cnt and mask_block_idx must be provided for block sparsity."
-        )
+        raise ValueError("mask_block_cnt and mask_block_idx must be provided for block sparsity.")
 
     mask_cnt, mask_idx = _check_and_expand_block(
         "mask",
@@ -455,9 +434,7 @@ def normalize_block_sparse_tensors(
         hint,
     )
     if mask_cnt is None or mask_idx is None:
-        raise ValueError(
-            "mask_block_cnt and mask_block_idx must be provided for block sparsity."
-        )
+        raise ValueError("mask_block_cnt and mask_block_idx must be provided for block sparsity.")
 
     full_cnt, full_idx = _check_and_expand_block(
         "full",
@@ -545,6 +522,15 @@ def get_block_sparse_broadcast_pattern(
     return tuple(patterns)
 
 
+class NormalizedBlockSparseConfig(NamedTuple):
+    """Result of validating and normalizing a user block-sparse config."""
+
+    tensors: BlockSparseTensorsTorch
+    broadcast_pattern: Tuple[Tuple[bool, ...], ...] | None
+    q_subtile_factor: int
+    kv_subtile_factor: int
+
+
 def normalize_block_sparse_config(
     tensors: BlockSparseTensorsTorch,
     *,
@@ -554,7 +540,8 @@ def normalize_block_sparse_config(
     seqlen_k: int,
     block_size: tuple[int, int],
     q_stage: int,
-) -> tuple[BlockSparseTensorsTorch, Tuple[Tuple[bool, ...], ...] | None, int]:
+    allow_kv_subtile: bool = False,
+) -> NormalizedBlockSparseConfig:
     """Validate the block-sparse config, infer expected shapes, and normalize.
 
     Handles both fixed-length (3D `[B, H, M]` / 4D `[B, H, M, N]`) and varlen
@@ -567,9 +554,15 @@ def normalize_block_sparse_config(
         sparse_block_size_q, sparse_block_size_kv = None, n_block_size
     else:
         sparse_block_size_q, sparse_block_size_kv = tensors.block_size
-    if sparse_block_size_kv != n_block_size:
+    if sparse_block_size_kv % n_block_size != 0:
         raise ValueError(
-            f"Block sparsity requires sparse_block_size[1]={n_block_size} to match tile_n."
+            f"Block sparsity requires sparse_block_size[1] to be a multiple of tile_n={n_block_size}."
+        )
+    kv_subtile_factor = sparse_block_size_kv // n_block_size
+    if kv_subtile_factor != 1 and not allow_kv_subtile:
+        raise ValueError(
+            f"Block sparsity requires sparse_block_size[1]={sparse_block_size_kv} to match "
+            f"tile_n={n_block_size}."
         )
     if tensors.cu_total_m_blocks is not None:
         base_m_block = q_stage * m_block_size
@@ -604,10 +597,11 @@ def normalize_block_sparse_config(
         expected_count_shape=expected_count_shape,
         expected_index_shape=expected_index_shape,
     )
-    return (
-        normalized_tensors,
-        get_block_sparse_broadcast_pattern(normalized_tensors),
-        q_subtile_factor,
+    return NormalizedBlockSparseConfig(
+        tensors=normalized_tensors,
+        broadcast_pattern=get_block_sparse_broadcast_pattern(normalized_tensors),
+        q_subtile_factor=q_subtile_factor,
+        kv_subtile_factor=kv_subtile_factor,
     )
 
 
@@ -619,24 +613,24 @@ def normalize_block_sparse_config_bwd(
     seqlen_q: int,
     seqlen_k: int,
     block_size: tuple[int, int],
-    subtile_factor: int,
+    q_subtile_factor: int,
+    kv_subtile_factor: int = 1,
 ) -> tuple[BlockSparseTensorsTorch, Tuple[Tuple[bool, ...], ...] | None]:
     m_block_size, n_block_size = block_size
     if tensors.block_size is None:
-        sparse_block_size_q, sparse_block_size_kv = (
-            subtile_factor * m_block_size,
-            n_block_size,
-        )
+        sparse_block_size_q, sparse_block_size_kv = q_subtile_factor * m_block_size, n_block_size
     else:
         sparse_block_size_q, sparse_block_size_kv = tensors.block_size
-    if sparse_block_size_q != subtile_factor * m_block_size:
+    if sparse_block_size_q != q_subtile_factor * m_block_size:
         raise ValueError(
-            f"Block sparsity expects sparse_block_size_q={subtile_factor * m_block_size} "
-            f"for subtile_factor={subtile_factor}."
+            f"Block sparsity expects sparse_block_size_q={q_subtile_factor * m_block_size} "
+            f"for q_subtile_factor={q_subtile_factor}."
         )
-    if sparse_block_size_kv != n_block_size:
+    expected_sparse_block_size_kv = kv_subtile_factor * n_block_size
+    if sparse_block_size_kv != expected_sparse_block_size_kv:
         raise ValueError(
-            f"Block sparsity expects sparse_block_size[1]={n_block_size} to match tile_n."
+            f"Block sparsity expects sparse_block_size[1]={expected_sparse_block_size_kv} "
+            f"for kv_subtile_factor={kv_subtile_factor}."
         )
     expected_count_shape, expected_index_shape = get_block_sparse_expected_shapes_bwd(
         batch_size,
@@ -645,7 +639,8 @@ def normalize_block_sparse_config_bwd(
         seqlen_k,
         m_block_size,
         n_block_size,
-        subtile_factor,
+        q_subtile_factor,
+        kv_subtile_factor,
     )
     normalized_tensors = normalize_block_sparse_tensors(
         tensors,
@@ -655,7 +650,7 @@ def normalize_block_sparse_config_bwd(
         hint=lambda: (
             f"Backward expects Q-direction block-sparse tensors (q_mask_cnt/q_mask_idx, "
             f"and optionally full_q_cnt/full_q_idx). Regenerate the backward BlockMask with "
-            f"BLOCK_SIZE=({subtile_factor * m_block_size}, {n_block_size})."
+            f"BLOCK_SIZE=({q_subtile_factor * m_block_size}, {expected_sparse_block_size_kv})."
         ),
     )
     return normalized_tensors, get_block_sparse_broadcast_pattern(normalized_tensors)
@@ -668,39 +663,25 @@ def to_cute_block_sparse_tensors(
     if not is_block_sparsity_enabled(tensors):
         return None
     mask_block_cnt_tensor, mask_block_idx_tensor = [
-        to_cute_tensor(
-            t, assumed_align=4, leading_dim=-1, enable_tvm_ffi=enable_tvm_ffi
-        )
+        to_cute_tensor(t, assumed_align=4, leading_dim=-1, enable_tvm_ffi=enable_tvm_ffi)
         for t in (tensors.mask_block_cnt, tensors.mask_block_idx)
     ]
     full_block_cnt_tensor, full_block_idx_tensor = [
-        (
-            to_cute_tensor(
-                t, assumed_align=4, leading_dim=-1, enable_tvm_ffi=enable_tvm_ffi
-            )
-            if t is not None
-            else None
-        )
+        to_cute_tensor(t, assumed_align=4, leading_dim=-1, enable_tvm_ffi=enable_tvm_ffi)
+        if t is not None
+        else None
         for t in (tensors.full_block_cnt, tensors.full_block_idx)
     ]
     cu_total_m_blocks_tensor, cu_block_idx_offsets_tensor = [
-        (
-            to_cute_tensor(
-                t, assumed_align=4, leading_dim=0, enable_tvm_ffi=enable_tvm_ffi
-            )
-            if t is not None
-            else None
-        )
+        to_cute_tensor(t, assumed_align=4, leading_dim=0, enable_tvm_ffi=enable_tvm_ffi)
+        if t is not None
+        else None
         for t in (tensors.cu_total_m_blocks, tensors.cu_block_idx_offsets)
     ]
     dq_write_order_tensor, dq_write_order_full_tensor = [
-        (
-            to_cute_tensor(
-                t, assumed_align=4, leading_dim=-1, enable_tvm_ffi=enable_tvm_ffi
-            )
-            if t is not None
-            else None
-        )
+        to_cute_tensor(t, assumed_align=4, leading_dim=-1, enable_tvm_ffi=enable_tvm_ffi)
+        if t is not None
+        else None
         for t in (tensors.dq_write_order, tensors.dq_write_order_full)
     ]
 
