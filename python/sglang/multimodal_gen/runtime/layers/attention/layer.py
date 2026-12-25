@@ -34,6 +34,9 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gathe
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather import (
     ipc_kv_gather as _ipc_kv_gather,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.mori_ulysses import (
+    pipeline_groups,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
@@ -2211,20 +2214,17 @@ class USPAttention(nn.Module):
     ) -> torch.Tensor | None:
         """ROCm: overlap the Ulysses exchanges with attention over head groups.
 
-        Opt-in with SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS=<n> (n > 1; the
-        default auto value keeps the plain exchange on ROCm). The packed q/k/v
-        exchange of every head group is queued up front on the collective
-        stream, and group g's output exchange runs while group g + 1 attends.
-        Heads attend independently, so the result equals the sequential path's.
-        Returns None, so the caller runs the plain exchange, when it does not
-        apply (batch > 1, heads not divisible, compile or graph capture).
+        Opt-in, see ``pipeline_groups``. The result equals the sequential path's,
+        except with FP8 attention, which then takes one scale per head group.
+        Returns None when it does not apply; the caller then runs the plain exchange.
         """
-        groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+        groups = pipeline_groups(q, default=0)
         if (
-            groups <= 1
+            groups == 0
             or not current_platform.is_rocm()
             or not q.is_cuda
             or q.shape[0] != 1
+            or not (q.shape == k.shape == v.shape)
             or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
         ):

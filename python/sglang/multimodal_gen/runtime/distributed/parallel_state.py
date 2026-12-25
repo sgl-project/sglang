@@ -965,11 +965,13 @@ def destroy_model_parallel() -> None:
     from .device_communicators.flashinfer_ulysses import close_all
     from .device_communicators.ipc_a2a import IPC_A2A
     from .device_communicators.ipc_a2a_multi import IPC_A2A_MULTI
+    from .device_communicators.mori_ulysses import MORI_ULYSSES
     from .parallel_groups import PROCESS_GROUP
 
     close_all()
     IPC_A2A.reset()
     IPC_A2A_MULTI.reset()
+    MORI_ULYSSES.reset()
     import sys
 
     prepared_sage = sys.modules.get(

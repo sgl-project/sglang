@@ -43,8 +43,8 @@ def _call(shape, groups, rocm=True, world=2, is_cuda=True, helper=None, attend=N
 
 
 class TestRocmUlyssesHeadGroupPipelineGate(unittest.TestCase):
-    """The ROCm head-group pipeline only engages for an explicit group count that
-    divides the heads per rank; every other call keeps the plain exchange."""
+    """Without SDMA, the ROCm head-group pipeline only engages for an explicit group
+    count that divides the heads per rank; every other call keeps the plain exchange."""
 
     SHAPE = (1, 16, 40, 128)  # [B, S_local, H, D]
 
