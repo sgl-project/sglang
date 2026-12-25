@@ -25,6 +25,16 @@ register_op(
 )
 register_op("embeddings.fused_engram_gate", KernelBackend.TRITON, module="engram_gate")
 
+register_kernel(
+    KernelSpec(
+        op="embeddings.nvfp4_embedding",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.embeddings.nvfp4_embedding:nvfp4_embedding",
+        # Triton enables the E4M3 scale dtype on NVIDIA SM 8.9 and newer only.
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+
 __all__ = []
 
 
