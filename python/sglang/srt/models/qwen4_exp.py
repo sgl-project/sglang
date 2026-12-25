@@ -61,6 +61,7 @@ from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPool
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
     SumGroup,
+    TokenAxis,
     append_stages,
     declare_attn,
     declare_ffn,
@@ -2064,7 +2065,17 @@ class Qwen4ExpLayerExtensionMixin:
         finally:
             self._ple_forward_batch = self._ple_batch = None
         if captured is not None:
-            captured.capture(hidden_states)
+            # Linear attention already reads the full sequence in token order.
+            if (
+                _shards_rows_over_cp(forward_batch)
+                and TokenAxis.ATTN_CP
+                in self.attn_boundary.entry(forward_batch).input_rows.sharded
+            ):
+                captured.capture(
+                    cp_gather_after_forward(hidden_states, forward_batch), owned=True
+                )
+            else:
+                captured.capture(hidden_states)
         return hidden_states
 
     def _run_ffn_stage(
@@ -2590,8 +2601,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             forward_batch,
             _MixStreams(self.hyper_connection_mixer, prepared_norm),
         )
-        if self.capture_final_mix:
-            aux_hidden_states.capture(hidden_states)
         if shards_rows:
             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
             # Only hidden-state capture reads the streams; gather them for it.
@@ -2601,6 +2610,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
+        if self.capture_final_mix:
+            aux_hidden_states.capture(hidden_states)
         if forward_batch.forward_mode.is_idle():
             hc_hidden_states = None
         return hidden_states, hc_hidden_states, aux_hidden_states
