@@ -4,7 +4,11 @@ overwritten before that copy ends; a copy that touches no moved page holds
 nothing. Host-cache copies are waited on the GPU; a network transfer, which runs
 outside every stream, is waited for on the host, never on the GPU."""
 
+import os
 import unittest
+
+# Must precede CUDA init: lazy kernel loads wait for an idle GPU and fail timing checks.
+os.environ.setdefault("CUDA_MODULE_LOADING", "EAGER")
 
 import torch
 
