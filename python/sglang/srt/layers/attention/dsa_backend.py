@@ -1562,17 +1562,6 @@ class DeepseekSparseAttnBackend(
         else:
             metadata.paged_mqa_schedule_metadata.copy_(new_schedule)
 
-    def _dcp_topk_length_buffer(
-        self, forward_mode: ForwardMode, seqlens_expanded: torch.Tensor
-    ) -> Optional[torch.Tensor]:
-        # the sharded indexer writes each query row's local top-k count here
-        if not (
-            self.dsa_shards_index_k
-            and (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
-        ):
-            return None
-        return seqlens_expanded.new_empty(seqlens_expanded.shape[0])
-
     def _build_topk_v2_plan(
         self, seqlens_expanded: torch.Tensor
     ) -> Optional[torch.Tensor]:
