@@ -967,6 +967,14 @@ class EncoderPreprocessor:
                 and modality == Modality.IMAGE
             ):
                 return self._kimi_tokens_from_patch_grid(grid)
+            if self.model_type == "deepseek_v41" and modality == Modality.IMAGE:
+                from sglang.srt.multimodal.deepseek_v41_image_processing import (
+                    num_image_tokens,
+                )
+
+                r = self.model_config.hf_config.vision_downsample_ratio
+                h, w = int(grid[-2]), int(grid[-1])
+                return num_image_tokens((h + r - 1) // r, (w + r - 1) // r)
             merge_size = getattr(self.image_processor, "merge_size", 2)
             return self.get_num_patches(grid, modality) // (merge_size**2)
 

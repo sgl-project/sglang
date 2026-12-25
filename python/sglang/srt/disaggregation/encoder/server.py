@@ -488,6 +488,40 @@ def _get_mm_feature(mm_inputs, modality):
     )
 
 
+def _to_2d_encoder_embedding(emb: torch.Tensor) -> torch.Tensor:
+    if not isinstance(emb, torch.Tensor) or emb.ndim == 0:
+        detail = f" with ndim={emb.ndim}" if isinstance(emb, torch.Tensor) else ""
+        raise ValueError(
+            f"Encoder output must be a non-scalar tensor, got {type(emb).__name__}{detail}"
+        )
+    return emb if emb.ndim == 2 else emb.reshape(-1, emb.shape[-1])
+
+
+def _normalize_encoder_embeddings(
+    embeddings, expected_counts: Optional[List[int]] = None
+) -> torch.Tensor:
+    """Normalize a 2D/ND tensor or per-item tensor sequence into a 2D tensor."""
+    if isinstance(embeddings, (list, tuple)):
+        if not embeddings:
+            raise ValueError("Encoder returned an empty embedding sequence")
+        normalized = [_to_2d_encoder_embedding(emb) for emb in embeddings]
+        if expected_counts is not None:
+            if len(normalized) == len(expected_counts):
+                for idx, (emb, expected) in enumerate(zip(normalized, expected_counts)):
+                    if emb.shape[0] != expected:
+                        raise InternalError(
+                            f"Encoder item {idx} returned {emb.shape[0]} tokens, "
+                            f"expected {expected}"
+                        )
+            elif not (len(normalized) == 1 and len(expected_counts) > 1):
+                raise InternalError(
+                    f"Encoder returned {len(normalized)} tensors for "
+                    f"{len(expected_counts)} items"
+                )
+        return normalized[0] if len(normalized) == 1 else torch.cat(normalized, dim=0)
+    return _to_2d_encoder_embedding(embeddings)
+
+
 def _normalize_aux_value(val):
     """Keep numeric arrays as tensors and normalize object arrays to lists."""
     if val is None:
@@ -1010,17 +1044,41 @@ class MMEncoder:
             mm_feature, preprocess_result, indices, modality
         )
 
+        expected_counts = [int(token_counts[i]) for i in indices]
         forward_start = time.perf_counter()
         with torch.inference_mode():
-            new_embeddings = get_feature_fn(mm_items)
-            if new_embeddings.ndim != 2:
-                new_embeddings = new_embeddings.reshape(-1, new_embeddings.shape[-1])
+            raw_embeddings = get_feature_fn(mm_items)
         if encoder_metrics_collector is not None:
             encoder_metrics_collector.observe_model_forward(
                 time.perf_counter() - forward_start, modality=modality.name.lower()
             )
 
-        return self.slice_embedding(new_embeddings, (token_counts[i] for i in indices))
+        return self._split_encoder_embeddings(raw_embeddings, expected_counts)
+
+    def _split_encoder_embeddings(
+        self, raw_embeddings, expected_counts: List[int]
+    ) -> List[torch.Tensor]:
+        if isinstance(raw_embeddings, (list, tuple)):
+            if not raw_embeddings:
+                raise ValueError("Encoder returned an empty embedding sequence")
+            normalized = [_to_2d_encoder_embedding(emb) for emb in raw_embeddings]
+            if len(normalized) == len(expected_counts):
+                for idx, (emb, expected) in enumerate(zip(normalized, expected_counts)):
+                    if emb.shape[0] != expected:
+                        raise InternalError(
+                            f"Encoder item {idx} returned {emb.shape[0]} tokens, "
+                            f"expected {expected}"
+                        )
+                return normalized
+            if len(normalized) == 1 and len(expected_counts) > 1:
+                return self.slice_embedding(normalized[0], expected_counts)
+            raise InternalError(
+                f"Encoder returned {len(normalized)} tensors for "
+                f"{len(expected_counts)} items"
+            )
+        return self.slice_embedding(
+            _to_2d_encoder_embedding(raw_embeddings), expected_counts
+        )
 
     def _build_model_mm_items(
         self,
@@ -1749,13 +1807,15 @@ class MMEncoder:
                         cache_hit = True
 
             if mm_embedding is None:
+                expected_counts = [int(c) for c in ctx.preprocess_result.token_counts]
                 forward_start = time.perf_counter()
                 with torch.inference_mode():
-                    mm_embedding: torch.Tensor = ctx.get_feature_fn(mm_items)
+                    mm_embedding: torch.Tensor = _normalize_encoder_embeddings(
+                        ctx.get_feature_fn(mm_items),
+                        expected_counts=expected_counts,
+                    )
                     if not keep_on_gpu:
                         mm_embedding = mm_embedding.cpu()
-                if len(mm_embedding.shape) != 2:
-                    mm_embedding = mm_embedding.reshape(-1, mm_embedding.shape[-1])
                 if encoder_metrics_collector is not None and not ctx.is_health_check:
                     encoder_metrics_collector.observe_model_forward(
                         time.perf_counter() - forward_start, modality=modality_str
