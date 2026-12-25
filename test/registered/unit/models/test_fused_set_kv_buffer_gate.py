@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.layers import radix_attention
 from sglang.srt.layers.attention import fused_set_kv_buffer
+from sglang.srt.layers.rotary_embedding import base as rope_base
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PublicSubPool
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -171,6 +172,65 @@ class TestRadixAttentionRopeStore(CustomTestCase):
                 can_fuse=args[1], enabled=args[2], rope=args[0] is not None
             ):
                 self.assertEqual(self._forward(*args), expected)
+
+    def test_can_fuse_kv_store_rejects_cuda_fallback_and_force_native(self):
+        """Non-standard CUDA head_dim (e.g. Phi-3 head_dim=96) uses the fallback
+        kernel and _force_native uses forward_native; both reject fused KV store."""
+        cases = [
+            # (is_cuda, is_hip, head_dim, rotary_dim, force_native, expected)
+            (True, False, 128, 128, False, True),
+            (True, False, 96, 96, False, False),
+            (True, False, 128, 64, False, False),
+            (True, False, 128, 128, True, False),
+            (False, True, 128, 128, False, True),
+            (False, True, 128, 128, True, False),
+        ]
+        for is_cuda, is_hip, head_dim, rotary_dim, force_native, expected in cases:
+            with (
+                self.subTest(
+                    is_cuda=is_cuda,
+                    is_hip=is_hip,
+                    head_dim=head_dim,
+                    rotary_dim=rotary_dim,
+                    force_native=force_native,
+                ),
+                patch.object(rope_base, "_is_cuda", is_cuda),
+                patch.object(rope_base, "_is_hip", is_hip),
+                patch.object(rope_base, "_is_cpu", False),
+                patch.object(rope_base, "_is_xpu", False),
+                patch.object(rope_base, "_is_npu", False),
+                patch.object(rope_base, "_is_musa", False),
+                patch.object(rope_base, "_is_mps", False),
+                patch.object(rope_base, "_is_mlu", False),
+                patch.object(
+                    rope_base.current_platform,
+                    "is_out_of_tree",
+                    return_value=False,
+                ),
+                patch.object(
+                    rope_base,
+                    "publish_role",
+                    return_value="actor" if force_native else None,
+                ),
+                patch.object(
+                    rope_base,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        deterministic=SimpleNamespace(
+                            rl_on_policy_target="x" if force_native else None
+                        )
+                    ),
+                ),
+                patch.object(
+                    rope_base.RotaryEmbedding,
+                    "_compute_cos_sin_cache",
+                    lambda self: torch.zeros(128, self.rotary_dim),
+                ),
+            ):
+                rope = rope_base.RotaryEmbedding(
+                    head_dim, rotary_dim, 128, 10000, True, torch.bfloat16
+                )
+                self.assertEqual(rope.can_fuse_kv_store(head_dim), expected)
 
 
 if __name__ == "__main__":
