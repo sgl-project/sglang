@@ -28,10 +28,7 @@ See [Install SGLang](/docs/get-started/install) for host driver and container to
 
 <Accordion title="Install and prepare Ascend NPUs">
 
-Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to prepare the 950PR/DT environment.
-
-<Tabs>
-<Tab title="950PR/DT series">
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to prepare the environment for both 950PR and 950DT.
 
 ```bash Command
 docker pull quay.io/ascend/sglang:cann9.2.0-950-glm54
@@ -46,19 +43,19 @@ SGLANG_ROOT=/workspace/sglang
 export PYTHONPATH="${SGLANG_ROOT}/python:${PYTHONPATH:-}"
 ```
 
-</Tab>
-</Tabs>
-
 Run the generated **Python** command inside the container with your MXFP8 checkpoint path and network settings.
+
+- **950PR** — Single Node (TP8) or two-node 1P1D with the Ascend transfer backend (PD Prefill, PD Decode, and PD Router).
+- **950DT** — Multi-Node (TP16 across two nodes with eight NPUs each).
 
 </Accordion>
 
 Choose your hardware, checkpoint, deployment mode, and strategy. NVIDIA and PPU recipes use automatic parser detection. AMD and TPU7x recipes specify `glm45` for reasoning and `glm47` for tool calls.
 
-- **Low Latency** (`TP8`, `TP4`, `TP16`, or `4D TP4`) — minimizes per-token decode latency (TPOT) for interactive chat, coding, and single-agent reasoning. Use `Single Node` (TP8) on 950PR or `Multi-Node` (TP16) on 2x8 950DT.
+- **Low Latency** (`TP8`, `TP4`, `TP16`, or `4D TP4`) — minimizes per-token decode latency (TPOT) for interactive chat, coding, and single-agent reasoning.
 - **High Throughput** (`DEP8`, `DEP4`, `DEP16`, `WideEP16`, or `4D DEP4`) combines DP-Attention and expert parallelism for concurrent requests. On Zhenwu 810E, select DEP16 with DeepEP and EAGLE (3/1/4).
 - **Long Context** uses prefill context parallelism or pipeline parallelism; tested active context depends on hardware HBM and KV dtype (`991K` on Blackwell MXFP8, native `1M` on Blackwell NVFP4, `~256K–320K` on 8x H200 FP8, up to `964K` in `fp8_e4m3` KV or `578K` KV pool in `bfloat16` KV on single-node Zhenwu M890 MXFP4-FP8, `1M` in `1.80M` `bfloat16` KV on two-node M890 FP8 PP3, and up to `100K–120K` input in `128K` `bfloat16` KV on 16x Zhenwu 810E W8A8 INT8).
-- **PD Prefill / PD Decode / PD Router** — disaggregated `4P + 4D` serving behind `sgl-router` on 8x B300 (NIXL for MXFP8, Mooncake for NVFP4) and 2x4 GB300 (cross-tray Mooncake RDMA). On 6x8 Zhenwu M890, choose `4P + 1D WideEP16` or `4P + 2D DEP8` over 400G RoCE with Mooncake. On 2x8 Ascend 950PR, use `1P + 1D` with the Ascend transfer backend.
+- **PD Prefill / PD Decode / PD Router** — disaggregated `4P + 4D` serving behind `sgl-router` on 8x B300 (NIXL for MXFP8, Mooncake for NVFP4) and 2x4 GB300 (cross-tray Mooncake RDMA). On 6x8 Zhenwu M890, choose `4P + 1D WideEP16` or `4P + 2D DEP8` over 400G RoCE with Mooncake.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/zai-org/glm-5.4.jsx";
