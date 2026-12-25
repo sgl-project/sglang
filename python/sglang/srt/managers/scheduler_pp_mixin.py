@@ -20,8 +20,10 @@ from sglang.srt.disaggregation.utils import (
     defers_decode_allocation,
     is_aborted,
     poll_and_all_reduce_attn_cp_tp_group,
+    pp_sync_polls,
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
@@ -31,12 +33,15 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
     CheckpointReqType,
+    CheckpointState,
     FlushCacheReqInput,
+    TokenizedGenerateReqInput,
     request_batch_wire,
+    tokenized_requests,
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import LOAD_BACK_REFUSAL_LIMIT, Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
@@ -46,11 +51,14 @@ from sglang.srt.managers.utils import (
     copy_pp_prefill_result_to_host,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
+    is_health_check_generate_req,
     pp_output_rows_to_host,
     pp_output_rows_to_lists,
 )
+from sglang.srt.mem_cache.common import holds_kv_resources
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -556,6 +564,198 @@ class SchedulerPPMixin:
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
+    def _pp_coalesce_pending_tokens(self: Scheduler) -> int:
+        budget = self.prefill_delayer._coalesce_params.chunk
+        cache = self.tree_cache
+        # Subclasses can dispatch external loads or maintain additional trees.
+        local = type(cache) is RadixCache and not envs.SGLANG_RADIX_FORCE_MISS.get()
+        pending = 0
+        for req in self.waiting_queue:
+            length = len(req.origin_input_ids) + len(req.output_ids)
+            cached = 0
+            if (
+                local
+                and req.input_embeds is None
+                and req.positional_embed_overrides is None
+                and req.load_back_refusals < LOAD_BACK_REFUSAL_LIMIT
+                and not req.is_dllm()
+            ):
+                ids = req.origin_input_ids
+                if req.output_ids:
+                    ids = ids + req.output_ids
+                # Admission caps raw tokens before bigram conversion and paging.
+                key = RadixKey.from_req(
+                    req,
+                    ids,
+                    is_bigram=cache.is_eagle,
+                    limit=req._compute_max_prefix_len(length),
+                )
+                cached = cache.peek_prefix_len(key)
+                if cached < req.bidir_prefix_len:
+                    cached = 0
+            pending += max(1, length - cached)
+            if pending >= budget:
+                return budget
+        return pending
+
+    @staticmethod
+    def _pp_needs_progress(r: Req) -> bool:
+        return (
+            r.is_retracted
+            or r.to_finish is not None
+            or r.finished_reason is not None
+            or r.discard_output_reason is not None
+            or r.pp_linker_verdict_pending
+        )
+
+    def _pp_coalesce_interrupted(self: Scheduler, frame: List) -> bool:
+        if (
+            not self.pause_state.may_launch()
+            or self.chunked_req is not None
+            or self.enable_unified_cache_external_linker
+        ):
+            return True
+        for req in frame:
+            inputs = tokenized_requests(req)
+            if not inputs or any(
+                not isinstance(r, TokenizedGenerateReqInput)
+                or is_health_check_generate_req(r)
+                for r in inputs
+            ):
+                return True
+        return any(
+            self._pp_needs_progress(r) or r.session is not None or holds_kv_resources(r)
+            for r in self.waiting_queue
+        )
+
+    def _pp_stop_coalescing(self: Scheduler, mb_id: int) -> bool:
+        bootstrap = self.disagg_prefill_bootstrap_queue
+        gate = self.kv_release_gate
+        if (
+            self._pp_flush_probe
+            or self.flush_wrapper._pending is not None
+            or self._pp_checkpoint_step is not None
+            or self.checkpoint_manager.state != CheckpointState.RUNNING
+            or self._pp_reqs_awaiting_verdict
+            or self.weight_updater.offload_tags
+            or (gate is not None and (gate.closed or gate.holds_inputs()))
+            or self._pending_chunked_abort_req is not None
+            or self.prefill_admission_no_token
+            or self.running_batch.batch_is_full
+            or self.disagg_prefill_transfer_queue
+            or self.disagg_prefill_deferred_frees
+            or bootstrap.room_waiters
+            or bootstrap.req_to_metadata_buffer_idx_allocator.available_size() <= 0
+            or self.get_num_allocatable_reqs(len(self.running_batch.reqs)) <= 0
+            # Keep the paired device send/receive intact.
+            or (_is_npu and self.pp_outputs is not None)
+        ):
+            return True
+
+        # The current slot still holds its retired batch.
+        active = [b for i, b in enumerate(self.mbs) if i != mb_id and b is not None]
+        if active:
+            if self.disagg_prefill_early_send_on and any(
+                b.contains_last_prefill_chunk for b in active
+            ):
+                return True
+            last = self.mbs[mb_id - 1]
+            budget = self.prefill_delayer._coalesce_params.chunk
+            if not (
+                last is not None
+                and last.reqs
+                and last.forward_mode.is_extend()
+                # A page-aligned full chunk leaves less than one page unused.
+                and last.extend_num_tokens > budget - self.page_size
+                and self.launch_event is not None
+                and not self.launch_event.query()
+            ):
+                return True
+        return any(
+            self._pp_needs_progress(r)
+            for queue in (bootstrap.queue, *(b.reqs for b in active))
+            for r in queue
+        )
+
+    def _pp_coalesce_prefill(
+        self: Scheduler,
+        mb_id: int,
+        frame: List,
+        next_first_rank_mb_id: int,
+        held_inputs: bool,
+    ) -> List[P2PWork]:
+        parallel = get_parallel()
+        bootstrap = self.disagg_prefill_bootstrap_queue
+        window = bootstrap.pp_poll_send_window
+        early_work = []
+        tick = 0
+        # Group both tags so no poll waits on a stage blocked on our output.
+        with window.grouped_round():
+            while True:
+                if not self.pp_group.is_last_rank:
+                    self.send_req_work.extend(self._pp_send_reqs_to_next_stage(frame))
+                    if tick == 0:
+                        self._pp_send_capacity_digest()
+
+                queued = len(bootstrap.queue) + len(self.waiting_queue)
+                self.process_bootstrapped_queue()
+                command = None
+                if parallel.pp_rank == 0:
+                    pending = len(bootstrap.queue) + len(self.waiting_queue)
+                    # Moving to waiting preserves the count. A drop signals failure.
+                    stop = (
+                        held_inputs
+                        or pending < queued
+                        or self._pp_coalesce_interrupted(frame)
+                        or self._pp_stop_coalescing(mb_id)
+                    )
+                    usage, tokens = 0.0, 0
+                    if not stop:
+                        stats = self.pool_stats_observer.get_pool_stats()
+                        stop = stats.full_available_size <= 0
+                        usage = stats.get_max_pool_usage()
+                        tokens = self._pp_coalesce_pending_tokens()
+                    result = self.prefill_delayer.negotiate_coalesce(
+                        local_prefillable=bool(self.waiting_queue),
+                        running_batch=0,
+                        pending_tokens=tokens,
+                        waiting_queue_len=pending,
+                        partial=self.chunked_req is not None,
+                        token_usage=usage,
+                        force_release=stop,
+                        poll_empty=bool(bootstrap.queue)
+                        or self.mbs[mb_id - 1] is not None,
+                    )
+                    command = [mb_id, tick, result.output_allow]
+
+                slot, sequence, release = pp_sync_polls(
+                    command,
+                    self.pp_group,
+                    parallel.pp_rank,
+                    parallel.pp_size,
+                    window,
+                    P2PTag.PREFILL_COALESCE_PP_SYNC,
+                )
+                assert (slot, sequence) == (mb_id, tick), (
+                    "Out-of-order PP coalesce command"
+                )
+                if release:
+                    return early_work
+
+                # PP0 sends first. Forward its output before polling again,
+                # so the next stage can retire the previous slot.
+                if parallel.pp_rank == 0 and self.pp_outputs is not None:
+                    self._pp_commit_comm_work(self.send_output_work)
+                    early_work = self._pp_send_output_to_next_stage(
+                        next_first_rank_mb_id,
+                        self.mbs,
+                        self.last_rank_comm_queue,
+                        self.pp_outputs,
+                    )
+                    self.pp_outputs = None
+                tick += 1
+                frame = self._pp_ingest_requests()
+
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
         """
@@ -564,6 +764,9 @@ class SchedulerPPMixin:
         Notes:
         1. Following the same rules as the event_loop_pp.
         2. Adds extra steps for KV transfer process: bootstrap + release.
+
+        With coalescing, each request frame is sent before its bootstrap poll.
+        The remaining steps still run once per slot.
 
         Prefill Server Schedule:
         ====================================================================
@@ -641,6 +844,8 @@ class SchedulerPPMixin:
                 # for a checkpoint of this iteration to find.
                 self.disagg_prefill_result_wait_event = self.launch_event
 
+                # A held pause and its suffix may be dispatched without a new frame.
+                held_inputs = self.pause_state.holds_inputs()
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
@@ -648,7 +853,13 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
-                self.process_bootstrapped_queue()
+                early_output_work = None
+                if self.prefill_delayer is not None:
+                    early_output_work = self._pp_coalesce_prefill(
+                        mb_id, recv_reqs, next_first_rank_mb_id, held_inputs
+                    )
+                else:
+                    self.process_bootstrapped_queue()
 
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
@@ -709,6 +920,9 @@ class SchedulerPPMixin:
                         )
                     )
 
+                if early_output_work:
+                    self.send_output_work.extend(early_output_work)
+
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
@@ -724,8 +938,9 @@ class SchedulerPPMixin:
 
                 self.process_disagg_prefill_transfer_queue()
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
-                    self._pp_send_capacity_digest()
+                    if self.prefill_delayer is None:
+                        self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                        self._pp_send_capacity_digest()
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()

@@ -1621,6 +1621,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         self.pause_state = PauseState()
+        self.prefill_delayer = None
         self.dp_attn_adapter = SimpleNamespace(
             maybe_prepare_mlp_sync_batch=lambda batch: batch
         )

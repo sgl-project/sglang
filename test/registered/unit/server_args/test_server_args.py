@@ -4340,6 +4340,15 @@ class TestPipelineParallelCompat(CustomTestCase):
             enable_multi_layer_eagle=False,
             disaggregation_mode="prefill",
             enable_prefill_delayer=False,
+            pp_size=2,
+            dp_size=1,
+            attn_dp_size=1,
+            enable_flexkv=False,
+            radix_cache_backend=None,
+            hicache_storage_backend=None,
+            chunked_prefill_size=-1,
+            max_prefill_tokens=1024,
+            ep_join_mode=None,
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
@@ -4351,21 +4360,71 @@ class TestPipelineParallelCompat(CustomTestCase):
         with self.assertRaisesRegex(AssertionError, "overlap schedule"):
             check_pipeline_parallel_compat(self._cfg(disable_overlap_schedule=False))
 
-    def test_prefill_delayer_only_ignored_on_decode(self):
-        """Pipeline stages cannot negotiate prefill independently. Decode skips it."""
-        for mode in ("null", "prefill"):
-            with (
-                self.subTest(mode=mode),
-                self.assertRaisesRegex(
-                    ValueError, "--enable-prefill-delayer requires --pp-size 1"
-                ),
-            ):
-                check_pipeline_parallel_compat(
-                    self._cfg(enable_prefill_delayer=True, disaggregation_mode=mode)
-                )
-        check_pipeline_parallel_compat(
-            self._cfg(enable_prefill_delayer=True, disaggregation_mode="decode")
+    def test_pp_delayer_requires_synchronized_prefill(self):
+        """Only early, non-optimistic prefill participates in the slot relay."""
+        cfg = self._cfg(
+            enable_prefill_delayer=True,
+            prefill_delayer_mode="coalesce",
+            disaggregation_decode_allocation_policy="early",
+            optimistic_prefill_attempts=0,
         )
+        with validation_hook.envs.SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION.override(
+            True
+        ):
+            check_pipeline_parallel_compat(cfg)
+        with (
+            validation_hook.envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(True),
+            self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_COLOCATED_BATCH_GEN"),
+        ):
+            check_pipeline_parallel_compat(cfg)
+        for change in (
+            dict(enable_flexkv=True),
+            dict(radix_cache_backend="flexkv"),
+            dict(hicache_storage_backend="flexkv"),
+            dict(dp_size=2, tp_size=2, moe_dense_tp_size=1),
+            dict(attn_dp_size=2, enable_dp_attention_local_control_broadcast=True),
+            dict(attn_dp_size=2, enable_dp_attention_local_control_broadcast=False),
+            dict(ep_join_mode="scale"),
+            dict(disaggregation_mode="null"),
+            dict(prefill_delayer_mode="legacy"),
+            dict(optimistic_prefill_attempts=1),
+            dict(disaggregation_decode_allocation_policy="prefill_start"),
+            dict(disaggregation_decode_allocation_policy="prefill_complete"),
+        ):
+            with (
+                self.subTest(change),
+                self.assertRaisesRegex(ValueError, "prefill-delayer"),
+            ):
+                check_pipeline_parallel_compat(self._cfg(**(vars(cfg) | change)))
+
+    def test_pp_delayer_effective_budget_and_decode_noop(self):
+        """Only an active coalescer needs a positive chunk or fallback budget."""
+        for mode in ("legacy", "coalesce"):
+            check_pipeline_parallel_compat(
+                self._cfg(
+                    disaggregation_mode="decode",
+                    enable_prefill_delayer=True,
+                    prefill_delayer_mode=mode,
+                    max_prefill_tokens=0,
+                )
+            )
+        for chunk, maximum in ((-1, 0), (0, -1), (None, 0), (16, 0), (-1, 16)):
+            cfg = self._cfg(
+                enable_prefill_delayer=True,
+                prefill_delayer_mode="coalesce",
+                disaggregation_decode_allocation_policy="early",
+                optimistic_prefill_attempts=0,
+                chunked_prefill_size=chunk,
+                max_prefill_tokens=maximum,
+            )
+            with self.subTest(chunk=chunk, maximum=maximum):
+                if chunk == 16 or maximum == 16:
+                    check_pipeline_parallel_compat(cfg)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "positive prefill token budget"
+                    ):
+                        check_pipeline_parallel_compat(cfg)
 
     def test_scheduler_recv_interval_must_be_one(self):
         with self.assertRaisesRegex(AssertionError, "--scheduler-recv-interval"):

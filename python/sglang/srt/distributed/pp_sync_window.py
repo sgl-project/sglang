@@ -6,6 +6,7 @@ from __future__ import annotations
 import queue
 import threading
 from collections import deque
+from contextlib import contextmanager
 from typing import Any, Callable, Iterable, Protocol
 
 import msgspec
@@ -34,9 +35,22 @@ class PPSyncSendWindow:
     def __init__(self, rounds: int) -> None:
         self.rounds = max(1, rounds)
         self._outstanding: deque[list[_Waitable]] = deque([[]])
+        self._grouped = False
+
+    @contextmanager
+    def grouped_round(self):
+        """Charge all polls in one micro-batch slot to a single round."""
+        self.begin_round()
+        self._grouped = True
+        try:
+            yield
+        finally:
+            self._grouped = False
 
     def begin_round(self) -> None:
         """Open a round and wait out the rounds that fell behind the window."""
+        if self._grouped:
+            return
         self._outstanding.append([])
         while len(self._outstanding) > self.rounds:
             for work in self._outstanding.popleft():

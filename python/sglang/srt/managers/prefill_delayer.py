@@ -86,6 +86,7 @@ COALESCE_REASONS = frozenset(
         "fill",
         "stall",
         "fill_wait",
+        "barrier",
     }
 )
 
@@ -126,6 +127,8 @@ def decide_coalesce(
     queue: Sequence[int],
     partial: Sequence[int],
     kv_high: Sequence[int],
+    force_release: bool = False,
+    poll_empty: bool = False,
 ) -> Tuple[CoalesceState, bool, str]:
     """One coalesce tick from the DP-gathered per-rank state; identical on every rank.
 
@@ -159,7 +162,17 @@ def decide_coalesce(
         ticks = state.hold_ticks + 1 if count else state.hold_ticks
         return dataclasses.replace(base, hold_ticks=ticks), False, reason
 
+    if force_release:
+        return fire("barrier")
     if num_prefillable == 0:
+        # PP can still receive a frame behind a running full chunk,
+        # or advance bootstrap. Neither counts toward the fill target.
+        if (
+            poll_empty
+            and state.hold_ticks < params.ttft_ticks
+            and stall < params.stall_ticks
+        ):
+            return hold("fill_wait")
         return fire("")
     if remaining > 0 and running_decode > 0:
         return hold("interval", count=False)
@@ -224,6 +237,7 @@ class PrefillDelayer:
 
         schedule = get_schedule()
         self.coalesce = schedule.prefill_delayer_mode == "coalesce"
+        self.pp_coalesce = self.coalesce and parallel.pp_size > 1
         assert self.coalesce or not schedule.disable_overlap_schedule, (
             "To use PrefillDelayer in legacy mode, disable_overlap_schedule must be False."
         )
@@ -257,13 +271,13 @@ class PrefillDelayer:
         self.skip_first_delayer = True
 
         if self.coalesce:
-            assert chunk_tokens is not None and chunk_tokens > 0, (
-                "--prefill-delayer-mode coalesce needs a chunked prefill size"
-            )
+            if chunk_tokens is None or chunk_tokens <= 0:
+                raise ValueError(
+                    "--prefill-delayer-mode coalesce requires a positive prefill token budget"
+                )
             disagg = get_disagg()
             coalesce_disagg_prefill = (
                 disagg.disaggregation_mode == "prefill"
-                and parallel.pp_size == 1
                 and disagg.optimistic_prefill_attempts == 0
                 and disagg.disaggregation_decode_allocation_policy == "early"
             )
@@ -280,8 +294,13 @@ class PrefillDelayer:
             self._coalesce_state = CoalesceState()
             self._coalesce_armed = False
             # Per rank: prefillable, running, pending tokens, waiting queue, partial, kv_high.
+            # PP also gathers a veto and a reason to poll an empty slot.
             self._coalesce_buffer = torch.empty(
-                (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+                (
+                    dp_size_dim,
+                    parallel.attn_cp_size * parallel.attn_tp_size,
+                    8 if self.pp_coalesce else 6,
+                ),
                 dtype=torch.int64,
                 device=self._gather_device,
             )
@@ -544,6 +563,8 @@ class PrefillDelayer:
         waiting_queue_len: int,
         partial: bool,
         token_usage: float,
+        force_release: bool = False,
+        poll_empty: bool = False,
     ) -> _NegotiateOutput:
         local_info = torch.tensor(
             [
@@ -553,6 +574,7 @@ class PrefillDelayer:
                 waiting_queue_len,
                 int(partial),
                 int(token_usage >= self._kv_high_watermark),
+                *([int(force_release), int(poll_empty)] if self.pp_coalesce else []),
             ],
             device=self._gather_device,
             dtype=torch.int64,
@@ -560,6 +582,12 @@ class PrefillDelayer:
         all_gather_single(
             self._coalesce_buffer.flatten(), local_info, group=self._gather_group
         )
+        if self.pp_coalesce:
+            # Event completion and pressure can vary within a replica,
+            # so even an idle lane can veto the hold.
+            flags = self._coalesce_buffer[:, :, 5:]
+            force_release = bool(flags[:, :, :2].any())
+            poll_empty = bool(flags[:, :, 2].any())
         cols = self._coalesce_buffer[:, 0, :].T.tolist()
         prev = self._coalesce_state
         self._coalesce_state, allow, reason = decide_coalesce(
@@ -572,6 +600,8 @@ class PrefillDelayer:
             queue=cols[3],
             partial=cols[4],
             kv_high=cols[5],
+            force_release=force_release,
+            poll_empty=poll_empty,
         )
         self._coalesce_armed = False
         self._holding = not allow

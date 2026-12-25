@@ -279,8 +279,10 @@ class Schedule(msgspec.Struct):
     # -------------------------------------------------------------------------
     enable_prefill_delayer: A[
         bool,
-        "Delay prefill to align DP ranks or batch bursts. Requires --pp-size 1 "
-        "on aggregate and prefill workers. Ignored on decode workers.",
+        "Delay prefill to align DP ranks or batch bursts. Pipeline parallelism "
+        "requires coalesce mode on disaggregated prefill workers with one "
+        "replica, no DP attention and no colocated batch generation. Ignored "
+        "on decode workers.",
     ] = False
     prefill_delayer_max_delay_passes: A[
         int,
@@ -324,8 +326,9 @@ class Schedule(msgspec.Struct):
                 "'coalesce' negotiates once per pass, enforcing --prefill-decode-interval "
                 "while decoding, then waiting for DP alignment and --prefill-delayer-fill-ratio "
                 "subject to stall, TTFT and KV pressure limits. It also batches bursts "
-                "on disaggregated prefill workers with --pp-size 1, early decode "
-                "allocation and no optimistic prefill. Sparse arrivals may see higher TTFT."
+                "on disaggregated prefill workers with early decode allocation and no "
+                "optimistic prefill. With pipeline parallelism, each tick polls within "
+                "the same micro-batch slot. Sparse arrivals may see higher TTFT."
             ),
             choices=["legacy", "coalesce"],
         ),
@@ -340,11 +343,15 @@ class Schedule(msgspec.Struct):
     ] = 10
     prefill_delayer_ttft_ticks: A[
         int,
-        "Coalesce mode: release after holding a prefill-ready group this many passes.",
+        "Coalesce mode: release after this many holds. Pipeline parallelism "
+        "also counts polls waiting only for bootstrap or for arrivals during "
+        "a full chunk.",
     ] = 200
     prefill_delayer_kv_high_watermark: A[
         float,
-        "Coalesce mode: release at once when any prefillable rank's KV usage reaches this.",
+        "Coalesce mode: release when any prefillable rank reaches this KV usage. "
+        "With pipeline parallelism, any lane on the first stage can trigger "
+        "release, even when idle.",
     ] = 0.9
 
     # -------------------------------------------------------------------------

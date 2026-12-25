@@ -515,6 +515,23 @@ class RadixCache(BasePrefixCache):
             best_match_node=last_node,
         )
 
+    def peek_prefix_len(self, key: RadixKey) -> int:
+        """Count complete cached pages without touching access times or splitting nodes."""
+        if self.disable:
+            return 0
+        node = self.root_node
+        matched = 0
+        while matched + self.page_size <= len(key):
+            child = node.children.get(key.child_key_at(matched, self.page_size))
+            if child is None:
+                break
+            common = child.key.match_at(key, matched, self.page_size)
+            matched += common
+            if common < len(child.key):
+                break
+            node = child
+        return matched
+
     def touch_prefix(self, key: RadixKey) -> None:
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if self.disable or len(key) == 0:

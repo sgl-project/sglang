@@ -112,6 +112,29 @@ class TestPrefillDelayerRoleSwitch(CustomTestCase):
                     self.assertFalse(s._pd_role_switch_unhealthy)
                     self.assertFalse(s._event_loop_should_restart)
 
+    def test_pp_switch_is_unsupported_even_without_a_delayer(self):
+        """Neither switch phase may restart a stage before its request relay."""
+        for role, target in (("decode", "prefill"), ("prefill", "decode")):
+            with (
+                self.subTest(role=role),
+                published_topology(
+                    pp_size=3,
+                    disaggregation_mode=role,
+                    enable_pd_role_switch=True,
+                    disable_overlap_schedule=True,
+                ) as args,
+            ):
+                worker = _DelayerScheduler(args)
+                for prepare in (True, False):
+                    result = _switch_role(worker, target, prepare_only=prepare)
+                    self.assertFalse(result.success)
+                    self.assertTrue(result.safe_to_restore)
+                    self.assertIn(
+                        "--enable-pd-role-switch requires --pp-size 1", result.message
+                    )
+                    self.assertFalse(worker._event_loop_should_restart)
+                    worker.init_disaggregation.assert_not_called()
+
     def test_coalescing_follows_role_switches(self):
         """A new prefill role owns the interval, while decode has no delayer."""
         with (

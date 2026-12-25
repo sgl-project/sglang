@@ -641,7 +641,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-prefill-delayer`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Delay prefill to align DP ranks or batch bursts. Requires `--pp-size` 1 on aggregate and prefill workers. Ignored on decode workers.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Delay prefill to align DP ranks or batch bursts. Pipeline parallelism requires `coalesce` mode on disaggregated prefill workers with one replica, no DP attention and no colocated batch generation. Ignored on decode workers.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
@@ -671,7 +671,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-delayer-mode`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`legacy` uses slot and queue triggers and requires overlap scheduling. `coalesce` negotiates once per pass, enforcing `--prefill-decode-interval` while decoding, then waiting for DP alignment and `--prefill-delayer-fill-ratio` subject to stall, TTFT and KV pressure limits. It also batches bursts on disaggregated prefill workers with `--pp-size` 1, early decode allocation and no optimistic prefill. Sparse arrivals may see higher TTFT.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`legacy` uses slot and queue triggers and requires overlap scheduling. `coalesce` negotiates once per pass, enforcing `--prefill-decode-interval` while decoding, then waiting for DP alignment and `--prefill-delayer-fill-ratio` subject to stall, TTFT and KV pressure limits. It also batches bursts on disaggregated prefill workers with early decode allocation and no optimistic prefill. With pipeline parallelism, each tick polls within the same micro-batch slot. Sparse arrivals may see higher TTFT.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`legacy`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>legacy</code>, <code>coalesce</code></td>
     </tr>
@@ -689,13 +689,13 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-delayer-ttft-ticks`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Coalesce mode: release after holding a prefill-ready group this many passes.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Coalesce mode: release after this many holds. Pipeline parallelism also counts polls waiting only for bootstrap or for arrivals during a full chunk.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`200`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-delayer-kv-high-watermark`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Coalesce mode: release at once when any prefillable rank's KV usage reaches this.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Coalesce mode: release when any prefillable rank reaches this KV usage. With pipeline parallelism, any lane on the first stage can trigger release, even when idle.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0.9`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
     </tr>

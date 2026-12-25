@@ -233,9 +233,9 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
             lambda: "instance is not running in PD disaggregation mode",
         ),
         (
-            will_enable_delayer and get_parallel().pp_size > 1,
+            get_parallel().pp_size > 1,
             True,
-            lambda: "--enable-prefill-delayer requires --pp-size 1",
+            lambda: "--enable-pd-role-switch requires --pp-size 1",
         ),
         (
             will_enable_delayer

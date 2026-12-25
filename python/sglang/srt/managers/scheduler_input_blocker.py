@@ -16,10 +16,22 @@ from contextlib import contextmanager
 from enum import Enum, auto
 from typing import Any, Callable, List, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import BlockReqInput, BlockReqType
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
 from sglang.srt.utils.poll_based_barrier import PollBasedBarrier
 
 logger = logging.getLogger(__name__)
+
+
+def colocated_batch_gen_enabled() -> bool:
+    # Recheck at runtime in case the environment changed after validation.
+    # A WORLD poll before PP0 relays input would wait on its receivers.
+    return envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get() and not (
+        get_parallel().pp_size > 1
+        and get_schedule().enable_prefill_delayer
+        and get_disagg().disaggregation_mode == "prefill"
+    )
 
 
 class SchedulerInputBlocker:

@@ -66,7 +66,7 @@ from sglang.srt.observability.req_time_stats import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import maybe_stub_sgl_kernel, published_topology
 
 
 @pytest.fixture(autouse=True)
@@ -1973,6 +1973,7 @@ async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock(
             writer,
             created,
         ),
+        published_topology(),
         envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(True),
     ):
         if reserved_bytes < 42:
@@ -2064,6 +2065,7 @@ async def test_colocated_batch_undispatched_paths_cancel_cuda_ipc_leases(
             writer,
             _,
         ),
+        published_topology(),
         envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(True),
     ):
         manager.mm_processor = SimpleNamespace(cudaipc_mmfeature_pool=pool)

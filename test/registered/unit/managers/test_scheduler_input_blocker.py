@@ -304,6 +304,10 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
 
 
 class TestColocatedHttpBatchGuards(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+
     async def _wait_for_sends(self, entered, tasks):
         waiter = asyncio.create_task(entered.wait())
         try:

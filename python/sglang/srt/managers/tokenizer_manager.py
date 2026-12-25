@@ -176,7 +176,10 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
     get_request_return_hidden_states_mode,
 )
-from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
+from sglang.srt.managers.scheduler_input_blocker import (
+    colocated_batch_gen_enabled,
+    input_blocker_guard_region,
+)
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
 from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerScoreMixin
 from sglang.srt.managers.utils import (
@@ -3993,10 +3996,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                     )
                     rids.append(tmp_obj.rid)
-            elif (
-                envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
-                and self.shm_feature_writer is not None
-            ):
+            elif colocated_batch_gen_enabled() and self.shm_feature_writer is not None:
                 # Reserve the whole guarded batch's SHM budget before BLOCK so
                 # a batch larger than the budget cannot deadlock waiting for
                 # earlier guarded requests that the scheduler holds until UNBLOCK.
@@ -4112,7 +4112,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 clear_tracked_waiter()
             else:
                 # Sequential tokenization and processing
-                use_colocated_blocker = envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
+                use_colocated_blocker = colocated_batch_gen_enabled()
                 deferred_tokenized_objs = []
                 try:
                     with (

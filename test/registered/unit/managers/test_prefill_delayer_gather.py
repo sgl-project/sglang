@@ -35,7 +35,14 @@ def _all_gather_over_tp(output, local, group=None):
 
 class TestPrefillDelayerGather(CustomTestCase):
     def _negotiate(
-        self, *, rank=0, partial=False, kv_high=False, non_overlap=False, **cfg
+        self,
+        *,
+        rank=0,
+        partial=False,
+        kv_high=False,
+        non_overlap=False,
+        pp_size=1,
+        **cfg,
     ):
         tp_group = SimpleNamespace(
             cpu_group=object(), device_group=object(), device="cpu"
@@ -48,14 +55,17 @@ class TestPrefillDelayerGather(CustomTestCase):
             rows.copy_(local)
             if partial or kv_high:
                 # In the two-rank scenarios only rank 1 signals a release.
-                rows[1 - rank, 4:] = (
+                if pp_size > 1:
+                    # The nonleader has no work of its own but can veto a hold.
+                    rows[1, :4] = 0
+                rows[1 - rank, 4:6] = (
                     torch.tensor([partial, kv_high]) if rank == 0 else 0
                 )
 
         with (
             published_topology(
                 ranks=dict(world_rank=rank),
-                pp_size=1,
+                pp_size=pp_size,
                 disaggregation_mode="prefill",
                 enable_prefill_delayer=True,
                 prefill_delayer_mode="coalesce",
@@ -117,6 +127,14 @@ class TestPrefillDelayerGather(CustomTestCase):
                         kv_high=reason == "kv_high",
                     )
                     self.assertEqual(decision, (True, reason))
+
+    def test_pp_pressure_on_a_nonleader_ends_the_slot(self):
+        """One TP lane at the KV watermark must release the entire first stage."""
+        for rank in (0, 1):
+            allowed, _ = self._negotiate(
+                tp_size=2, pp_size=3, non_overlap=True, rank=rank, kv_high=True
+            )
+            self.assertTrue(allowed)
 
     def test_bootstrap_policies_skip_coalescing(self):
         """Optimistic prefill and deferred allocation must not wait for a burst."""

@@ -386,7 +386,10 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
     SchedulerWeightUpdaterManager,
 )
-from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
+from sglang.srt.managers.scheduler_input_blocker import (
+    SchedulerInputBlocker,
+    colocated_batch_gen_enabled,
+)
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
@@ -1934,7 +1937,7 @@ class Scheduler(
         self.recv_skipper = SchedulerRecvSkipper.maybe_create()
         self.input_blocker = (
             SchedulerInputBlocker(noop=get_parallel().attn_tp_rank != 0)
-            if envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
+            if colocated_batch_gen_enabled()
             else None
         )
 
@@ -5513,7 +5516,8 @@ class Scheduler(
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
-        if self.prefill_delayer:
+        # PP0 already negotiated inside the slot. No stage may delay admission again.
+        if self.prefill_delayer and not self.prefill_delayer.pp_coalesce:
             # Get max usage across all pools for prefill delay decision
             max_pool_usage = (
                 self.pool_stats_observer.get_pool_stats().get_max_pool_usage()
@@ -5537,7 +5541,7 @@ class Scheduler(
             running_batch=running_batch,
         )
 
-        if self.prefill_delayer:
+        if prefill_delayer_single_pass is not None:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
                 actual_prefill_bs=ret.batch_size() if ret is not None else 0
             )

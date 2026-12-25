@@ -327,16 +327,53 @@ def validate_training_free_loop(server_args: Any) -> None:
         )
 
 
+def _check_coalesce_budget(cfg: Any) -> None:
+    if (cfg.chunked_prefill_size or 0) <= 0 and (cfg.max_prefill_tokens or 0) <= 0:
+        raise ValueError(
+            "--prefill-delayer-mode coalesce requires a positive prefill token "
+            "budget from --chunked-prefill-size or --max-prefill-tokens"
+        )
+
+
 def check_pipeline_parallel_compat(cfg: Any) -> None:
     """Validate features used with pipeline parallelism."""
     assert cfg.disable_overlap_schedule, (
         "Pipeline parallelism is not compatible with overlap schedule"
     )
     if cfg.enable_prefill_delayer and cfg.disaggregation_mode != "decode":
-        raise ValueError(
-            "--enable-prefill-delayer requires --pp-size 1 because "
-            "prefill decisions are not synchronized across pipeline stages."
-        )
+        if (
+            cfg.disaggregation_mode != "prefill"
+            or cfg.prefill_delayer_mode != "coalesce"
+            or cfg.disaggregation_decode_allocation_policy != "early"
+            or cfg.optimistic_prefill_attempts != 0
+        ):
+            raise ValueError(
+                "With pipeline parallelism, --enable-prefill-delayer requires "
+                "--disaggregation-mode prefill, --prefill-delayer-mode coalesce, "
+                "early decode allocation and no optimistic prefill."
+            )
+        # Shards can pause independently.
+        # MLP sync can keep ordinary replicas issuing idle batches during a flush.
+        if cfg.dp_size > 1 or attn_dp_enabled_of(cfg):
+            raise ValueError(
+                "Pipeline-parallel --enable-prefill-delayer requires "
+                "--dp-size 1 and no DP attention."
+            )
+        if envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get():
+            raise ValueError(
+                "Pipeline-parallel --enable-prefill-delayer is incompatible "
+                "with SGLANG_ENABLE_COLOCATED_BATCH_GEN."
+            )
+        # FlexKV retrieval can wait for stages still retiring an output.
+        if (
+            cfg.enable_flexkv
+            or cfg.radix_cache_backend == "flexkv"
+            or cfg.hicache_storage_backend == "flexkv"
+        ):
+            raise ValueError(
+                "Pipeline-parallel --enable-prefill-delayer is incompatible with FlexKV."
+            )
+        _check_coalesce_budget(cfg)
     if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
         assert cfg.disaggregation_mode == "prefill", (
             f"Pipeline parallel {cfg.speculative_algorithm} requires "
@@ -457,6 +494,12 @@ def check_server_args(server_args: Any):
 
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
+    elif (
+        cfg.enable_prefill_delayer
+        and cfg.disaggregation_mode != "decode"
+        and cfg.prefill_delayer_mode == "coalesce"
+    ):
+        _check_coalesce_budget(cfg)
 
     if cfg.checkpoint_prepare_on_startup:
         assert cfg.enable_memory_saver, (
