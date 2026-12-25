@@ -7,7 +7,6 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.configs.quant_utils import get_quantization_config
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.runtime_context import get_platform
 
 register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
@@ -56,6 +55,8 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         and not cfg.skip_tokenizer_init
         and cfg.grammar_backend in (None, "xgrammar")
     ):
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
         tkw = {"tokenizer_mode": cfg.tokenizer_mode, "revision": cfg.revision}
         tkw |= {"trust_remote_code": cfg.trust_remote_code}
         tkw |= {"tokenizer_backend": cfg.tokenizer_backend}
