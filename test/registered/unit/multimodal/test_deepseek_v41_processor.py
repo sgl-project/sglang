@@ -3,21 +3,29 @@
 import asyncio
 import base64
 import io
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 import torch
 from PIL import Image
 
+from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
     patchify_image,
     plan_image_grid,
     prepare_image_gpu,
+    unpack_patches,
 )
 from sglang.srt.multimodal.media_io import ImageData
-from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
+from sglang.srt.multimodal.processors.deepseek_v41 import (
+    DeepseekV41ImageProcessor,
+    _pack_patches,
+)
 from sglang.srt.parser.deepseek_recipe_renderer import IMAGE_TOKEN, DeepSeekRecipe
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -168,7 +176,9 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
 
     def test_tokenized_prompt_counts_placeholders_by_id(self):
         """Text that spells the image token is not an image placeholder: the prompt
-        keeps it, and each image expands at its own placeholder in order."""
+        keeps it, and each image expands at its own placeholder in order. A
+        request's images are patchified in one worker call; one call per image
+        put the request behind every other request's work for each image."""
         literal = f"literal {IMAGE_TOKEN}"
         tool = {"function": {"name": "create_ticket", "parameters": {"type": "object"}}}
         for names, content, tools in (
@@ -190,7 +200,11 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             with self.subTest(names=names, tools=bool(tools)):
                 ids, images = self._prompt(content, tools)
                 self.assertEqual(ids.count(self.image_token_id), len(names))
-                output = self._process(ids, images)
+                with patch.object(
+                    asyncio, "to_thread", wraps=asyncio.to_thread
+                ) as to_thread:
+                    output = self._process(ids, images)
+                self.assertEqual(to_thread.call_count, 1)
                 expected_ids, expected_offsets, expected_grids = [], [], []
                 expanded = iter(self._expanded(name) for name in names)
                 for token_id in ids:
@@ -216,6 +230,45 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         ):
             self._process(ids, images * 2)
 
+    def test_each_image_moves_to_the_device_before_the_next_is_prepared(self):
+        """With features kept on the device, the worker copies each image to the
+        device as soon as it is prepared. Copying them after the whole request was
+        prepared held a host copy of every image at once, and ran the copies on
+        the event loop."""
+        live, peak, copy_threads = [0], [0], []
+        prepare = self.processor.cpu_patchify
+
+        class StagedPatches:
+            def __init__(self, patches):
+                self.patches = patches
+                live[0] += 1
+
+            def to(self, device):
+                peak[0] = max(peak[0], live[0])
+                live[0] -= 1
+                copy_threads.append(threading.current_thread())
+                return self.patches
+
+        def staged_patchify(image, config):
+            patches, *grid = prepare(image, config)
+            return (StagedPatches(patches), *grid)
+
+        ids, images = self._prompt([_image("tall"), _image("wide"), _image("square")])
+        with (
+            patch.object(self.processor, "cpu_patchify", staged_patchify),
+            patch.object(
+                DeepseekV41ImageProcessor,
+                "keep_mm_features_on_device",
+                new_callable=PropertyMock,
+                return_value=True,
+            ),
+        ):
+            output = self._process(ids, images)
+        self.assertEqual(len(output.mm_items), 3)
+        self.assertEqual(len(copy_threads), 3)
+        self.assertEqual(peak[0], 1)
+        self.assertNotIn(threading.current_thread(), copy_threads)
+
     def test_text_prompt_counts_placeholders_by_spelling(self):
         """A text prompt has only spellings, so each one needs an image."""
         output = self._process(f"see {IMAGE_TOKEN}", [ImageData(url=_png("wide"))])
@@ -235,6 +288,183 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                     ValueError, f"{placeholders} image placeholders but 2 image inputs"
                 ):
                     self._process(prompt, images)
+
+    def test_conversation_resending_screenshots_matches_the_uncached_output(self):
+        """With the preprocess cache on, every turn of a conversation that resends
+        its screenshots gets the uncached output; a screenshot is patchified on
+        first sight and when first resent, then served from the cache."""
+        args = ServerArgs(
+            model_path="dummy",
+            image_processor_backend="pil",
+            mm_process_config={},
+            mm_preprocess_cache_size_mb=64,
+        )
+        publish(args, role="tokenizer")
+        values = dict(vars(self.config))
+        config = SimpleNamespace(**values, to_dict=lambda: values)
+        cached = DeepseekV41ImageProcessor(config, args, self.tokenizer, "default")
+        self.addCleanup(cached.shutdown)
+        patchify = cached._patchify
+        patchified = []
+
+        def record(image):
+            patchified.append(image.size)
+            return patchify(image)
+
+        cached._patchify = record
+        turns = (["wide"], ["wide", "tall"], ["wide", "tall", "square"])
+        identities = {}
+        for names in turns:
+            with self.subTest(names=names):
+                patchified.clear()
+                ids, images = self._prompt([_image(name) for name in names])
+                expected = self._process(ids, images)
+                output = asyncio.run(
+                    cached.process_mm_data_async(images, ids, request_obj=None)
+                )
+                self.assertEqual(output.input_ids, expected.input_ids)
+                for name, item, want in zip(names, output.mm_items, expected.mm_items):
+                    self.assertEqual(item.offsets, want.offsets)
+                    is_packed = bool(item.model_specific_data.get(PACKED_PATCHES_KEY))
+                    self.assertEqual(is_packed, len(names) > 1)
+                    expected_meta = dict(want.model_specific_data)
+                    if is_packed:
+                        expected_meta[PACKED_PATCHES_KEY] = True
+                        self.assertEqual(item.feature.dtype, torch.uint8)
+                        restored = unpack_patches(item.feature, want.feature.dtype)
+                    else:
+                        restored = item.feature
+                    self.assertEqual(item.model_specific_data, expected_meta)
+                    self.assertTrue(torch.equal(restored, want.feature))
+                    # Set here, so no scheduler rank hashes the patches.
+                    self.assertIsNotNone(item.identity)
+                    self.assertEqual(
+                        identities.setdefault(name, item.identity), item.identity
+                    )
+                self.assertEqual(
+                    patchified,
+                    {1: [SIZES["wide"]], 2: [SIZES["wide"], SIZES["tall"]]}.get(
+                        len(names), [SIZES["square"]]
+                    ),
+                )
+        # All three are cached, as uint8 at half the bytes of their bf16 patches.
+        bf16_bytes = sum(item.feature.nbytes for item in expected.mm_items)
+        stats = cached.mm_preprocess_cache.stats()
+        self.assertEqual(stats["entries"], 3)
+        self.assertLess(stats["size_bytes"], 0.6 * bf16_bytes)
+        # Cache hits hand out the cached uint8 tensor directly without host copies.
+        ids, images = self._prompt([_image(name) for name in turns[-1]])
+        hit_output = asyncio.run(
+            cached.process_mm_data_async(images, ids, request_obj=None)
+        )
+        for prev_item, hit_item in zip(output.mm_items, hit_output.mm_items):
+            self.assertEqual(prev_item.feature.data_ptr(), hit_item.feature.data_ptr())
+        cached.clear_preprocess_cache()
+        self.assertEqual(cached.mm_preprocess_cache.stats()["entries"], 0)
+        self.assertEqual(cached.mm_preprocess_cache.stats()["size_bytes"], 0)
+
+    def test_only_patches_normalized_from_uint8_are_packed(self):
+        pixels = torch.arange(256, dtype=torch.uint8)
+        unpacked = unpack_patches(pixels)
+        self.assertTrue(torch.equal(_pack_patches(unpacked), pixels))
+        if torch.cuda.is_available():
+            self.assertTrue(torch.equal(unpack_patches(pixels.cuda()).cpu(), unpacked))
+        for value in (0.0, 2.0, -2.0, float("nan")):
+            patches = torch.tensor([value], dtype=torch.bfloat16)
+            self.assertIsNone(_pack_patches(patches))
+        self.assertIsNone(_pack_patches(unpacked.float()))
+
+    def test_cache_off_skips_artifact_cache_path(self):
+        ids, images = self._prompt([_image("wide")])
+        self.assertFalse(self.processor.mm_preprocess_cache.enabled)
+        self.assertFalse(self.processor._uses_artifact_cache(images))
+
+        def fail_if_called(*args, **kwargs):
+            raise AssertionError("cache-off path must not enter artifact caching")
+
+        self.processor._process_cached_images = fail_if_called
+        output = self._process(ids, images)
+        self.assertEqual(len(output.mm_items), 1)
+        self.assertEqual(output.mm_items[0].feature.dtype, torch.bfloat16)
+        self.assertNotIn(PACKED_PATCHES_KEY, output.mm_items[0].model_specific_data)
+
+    def test_model_get_image_feature_unpacks_packed_patches_identically(self):
+        """DeepseekV4ForCausalLM.get_image_feature restores packed uint8 patches
+        bit-identically to the uncached bfloat16 patch tensor."""
+        args = ServerArgs(
+            model_path="dummy",
+            image_processor_backend="pil",
+            mm_process_config={},
+            mm_preprocess_cache_size_mb=64,
+            mm_preprocess_cache_admission="all",
+        )
+        publish(args, role="tokenizer")
+        values = dict(vars(self.config))
+        config = SimpleNamespace(**values, to_dict=lambda: values)
+        cached = DeepseekV41ImageProcessor(config, args, self.tokenizer, "default")
+        self.addCleanup(cached.shutdown)
+
+        ids, images = self._prompt([_image("wide")])
+        uncached_out = self._process(ids, images)
+        cached_out = asyncio.run(
+            cached.process_mm_data_async(images, ids, request_obj=None)
+        )
+        self.assertEqual(cached_out.mm_items[0].feature.dtype, torch.uint8)
+        self.assertTrue(
+            cached_out.mm_items[0].model_specific_data.get(PACKED_PATCHES_KEY)
+        )
+
+        seen_patches = []
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        hidden = 8
+
+        class _StubModel:
+            config = SimpleNamespace(vision_downsample_ratio=3, hidden_size=hidden)
+            image_start = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
+            image_newline = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
+            image_end = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
+
+            def vision(self, patches, h, w):
+                seen_patches.append(patches.cpu())
+                return patches
+
+            def aligner(self, x, h, w):
+                r = self.config.vision_downsample_ratio
+                n = ((h + r - 1) // r) * ((w + r - 1) // r)
+                return torch.zeros((n, hidden), device=x.device, dtype=x.dtype)
+
+        stub = _StubModel()
+        DeepseekV4ForCausalLM.get_image_feature(stub, uncached_out.mm_items)
+        DeepseekV4ForCausalLM.get_image_feature(stub, cached_out.mm_items)
+        self.assertEqual(len(seen_patches), 2)
+        self.assertTrue(torch.equal(seen_patches[0], seen_patches[1]))
+
+    def test_cached_processing_accepts_embedding_request_without_mm_content_hashes(
+        self,
+    ):
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        args = ServerArgs(
+            model_path="dummy",
+            image_processor_backend="pil",
+            mm_process_config={},
+            mm_preprocess_cache_size_mb=64,
+            mm_preprocess_cache_admission="all",
+        )
+        publish(args, role="tokenizer")
+        values = dict(vars(self.config))
+        config = SimpleNamespace(**values, to_dict=lambda: values)
+        cached = DeepseekV41ImageProcessor(config, args, self.tokenizer, "default")
+        self.addCleanup(cached.shutdown)
+
+        ids, images = self._prompt([_image("wide")])
+        embedding_req = EmbeddingReqInput(input_ids=ids, image_data=images)
+        self.assertFalse(hasattr(embedding_req, "mm_content_hashes"))
+        output = asyncio.run(
+            cached.process_mm_data_async(images, ids, request_obj=embedding_req)
+        )
+        self.assertEqual(len(output.mm_items), 1)
+        self.assertEqual(output.mm_items[0].feature.dtype, torch.uint8)
 
     def test_empty_tokenized_prompt_rejects_images_before_loading(self):
         images = [ImageData(url=_png("wide"))]
