@@ -501,7 +501,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.capture_num_tokens is not None
             else self.max_bs * self.captured_req_width
         )
-        self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
+        self.graph_slot_capacity = (
+            max(self._ragged_capture_slots(tier) for tier in self.capture_num_tokens)
+            if self.ragged_verify_mode
+            else self.max_bs
+        )
+        self.attn_backend.init_cuda_graph_state(
+            self.graph_slot_capacity, self.max_num_token
+        )
 
         self.seq_len_fill_value = (
             self.attn_backend.get_cuda_graph_seq_len_fill_value()
@@ -535,7 +542,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # A verify's commit writes checkpoint slots that have no graph input;
         # the replay prep resolves them from this stable buffer.
         self._verify_checkpoint_ids: Optional[torch.Tensor] = (
-            torch.zeros(self.max_bs, dtype=torch.int64, device=self.device)
+            torch.zeros(self.graph_slot_capacity, dtype=torch.int64, device=self.device)
             if get_exec().mamba.enable_mamba_extra_buffer
             and not enable_mamba_track
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
@@ -555,7 +562,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         self.buffers: DecodeInputBuffers = DecodeInputBuffers.create(
             device=self.device,
-            max_bs=self.max_bs,
+            max_bs=self.graph_slot_capacity,
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
             # A DFlash draft uses the target's embeddings, so this buffer needs the
@@ -620,7 +627,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # the unified fill_from / slot access surface for capture/replay.
         self.buffer_registry: CudaGraphBufferRegistry = build_decode_registry(
             device=self.device,
-            max_bs=self.max_bs,
+            max_bs=self.graph_slot_capacity,
             max_num_token=self.max_num_token,
             seq_len_fill_value=self.seq_len_fill_value,
             cache_loc_dtype=self._cache_loc_dtype(),
@@ -892,6 +899,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _ragged_capture_slots(self, num_tokens: int) -> int:
         if envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get():
             return num_tokens // self.captured_req_width
+        if (
+            self.attn_backend.resolve(ForwardMode.TARGET_VERIFY)
+            .requires_full_coverage_ragged_padding
+        ):
+            from sglang.srt.speculative.ragged_verify import (
+                full_coverage_ragged_capture_slots,
+            )
+
+            return full_coverage_ragged_capture_slots(
+                num_tokens=num_tokens,
+                max_live_bs=self.max_bs,
+                num_draft_tokens=self.captured_req_width,
+            )
         return min(num_tokens, self.max_bs)
 
     def _capture_ragged_verify_layout(self, num_tokens: int):
@@ -1074,9 +1094,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return False
 
         admission_tokens = ragged_layout.graph_num_tokens
-        is_tokens_supported = admission_tokens <= self.capture_num_tokens[
-            -1
-        ] and forward_batch.batch_size <= self._ragged_capture_slots(admission_tokens)
+        is_tokens_supported = (
+            admission_tokens <= self.capture_num_tokens[-1]
+            and forward_batch.batch_size <= self.max_bs
+            and forward_batch.batch_size <= self._ragged_capture_slots(admission_tokens)
+        )
 
         is_dp_supported = (
             forward_batch.can_run_decode_cuda_graph if self.require_mlp_sync else True

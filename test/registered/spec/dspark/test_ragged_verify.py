@@ -5,6 +5,7 @@ import torch
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     build_ragged_target_verify_geometry,
+    full_coverage_ragged_capture_slots,
     ragged_verify_token_rows,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -62,6 +63,43 @@ class TestRaggedVerifyTokenRows(CustomTestCase):
         self.assertEqual(
             ragged_verify_token_rows(layout, 9).tolist(), [0, 0, 2, 2, 2, 3, 5, 5, 5]
         )
+
+
+class TestFullCoverageCaptureSlots(CustomTestCase):
+    def test_focal_and_forced_padding(self):
+        for lengths, tier, capacity, width in (
+            ([30, 29, 24, 32, 30, 20, 32, 32], 256, 8, 32),
+            ([1] * 8, 64, 8, 8),
+            ([1] * 8, 256, 8, 32),
+            ([8, 1, 3], 32, 4, 8),
+        ):
+            with self.subTest(lengths=lengths, tier=tier, width=width):
+                slots = full_coverage_ragged_capture_slots(
+                    num_tokens=tier, max_live_bs=capacity, num_draft_tokens=width
+                )
+                raw = RaggedVerifyLayout.from_verify_lens(
+                    verify_lens_cpu=lengths, device=_DEVICE, grid=[tier]
+                )
+                padded = raw.padded_to_bucket(padded_bs=slots)
+                actual = padded.verify_lens.tolist()
+                self.assertEqual(actual[: len(lengths)], lengths)
+                self.assertEqual(sum(actual), tier)
+                self.assertLessEqual(max(actual), width)
+
+    def test_bound_is_tight_for_all_live_totals(self):
+        for width in (1, 2, 8, 16, 32):
+            for capacity in (1, 2, 4, 8, 32):
+                for tier in range(1, capacity * width + 1):
+                    slots = full_coverage_ragged_capture_slots(
+                        num_tokens=tier, max_live_bs=capacity, num_draft_tokens=width
+                    )
+                    self.assertLessEqual(slots, tier)
+                    for n in range(1, min(capacity, tier) + 1):
+                        self.assertLessEqual(
+                            n + (tier - n + width - 1) // width, slots
+                        )
+                    n = min(capacity, tier)
+                    self.assertEqual(n + (tier - n + width - 1) // width, slots)
 
 
 class TestCaptureVerifyLens(CustomTestCase):
