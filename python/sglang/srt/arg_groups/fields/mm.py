@@ -181,9 +181,13 @@ class Mm(msgspec.Struct):
                 "artifacts. Unset selects a model-specific default (256 MiB for "
                 "Kimi-K3 and Muse Spark; off for others); 0 disables the cache. The "
                 "budget is divided across tokenizer workers, counts the bytes of "
-                "the stored tensors, and does not reserve GPU memory. Only "
-                "processors that support the cache use it (Qwen-VL family, "
-                "Kimi-K3, Muse Spark, DeepSeek-V4.1)."
+                "the stored tensors, and does not reserve GPU memory. Single-frame "
+                "Qwen-VL images (4x smaller than BF16, 8x smaller than FP32) and "
+                "DeepSeek-V4.1 images (2x smaller than BF16) are stored as lossless "
+                "packed uint8 patches and unpacked on the encoder device. Only "
+                "processors that support "
+                "the cache use it (Qwen-VL family, Kimi-K3, Muse Spark, "
+                "DeepSeek-V4.1)."
             ),
             resolvable=True,
         ),
@@ -200,7 +204,9 @@ class Mm(msgspec.Struct):
         "MiB that multimodal features sent through /dev/shm (CPU feature "
         "transport) may hold at once; a request's features count until it "
         "finishes. A request that does not fit waits, and one larger than the "
-        "budget runs alone. 0 selects half of /dev/shm, or no budget when "
+        "budget runs alone. Under a budget, large multi-segment writes move off "
+        "the tokenizer's event loop; a single segment and small multi-segment "
+        "writes still block it. 0 selects half of /dev/shm, or no budget when "
         "/dev/shm is under 1 GiB or missing; -1 turns the budget off. Divided "
         "across tokenizer workers. A waiting request also counts against "
         "--max-queued-requests per worker; that check only pre-screens, as the "
