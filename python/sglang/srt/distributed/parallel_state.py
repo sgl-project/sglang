@@ -50,6 +50,10 @@ from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.distributed.device_communicators.xpu_communicator import (
     xpu_all_reduce_in_place,
 )
+from sglang.srt.distributed.npu_collective_sharding import (
+    sharded_all_gather_dim0,
+    sharded_all_reduce_dim0,
+)
 from sglang.srt.distributed.utils import (
     all_gather_single,
     reduce_scatter_single,
@@ -115,6 +119,14 @@ _FUSED_AR_RMS_1STAGE_MAX_READ_BYTES = 8 * 128 * 1024
 # HIGH-priority HCCL stream to stay ahead of it. Group options consult this
 # flag at creation.
 _DCP_PG_PRIORITY = False
+
+
+def _npu_all_reduce_max_bytes() -> int:
+    return envs.SGLANG_NPU_ALLREDUCE_MAX_BYTES.get() or 0
+
+
+def _npu_all_gather_max_bytes() -> int:
+    return envs.SGLANG_NPU_ALLGATHER_MAX_BYTES.get() or 0
 
 
 # WORLD active_ranks handle (WORLD PG has no GroupCoordinator wrapper).
@@ -1262,6 +1274,19 @@ class GroupCoordinator:
         else:
             if input_.is_xpu:
                 xpu_all_reduce_in_place(input_, self.device_group)
+            elif _is_npu and self.world_size > 1:
+                max_bytes = _npu_all_reduce_max_bytes()
+                if max_bytes > 0:
+                    sharded_all_reduce_dim0(
+                        input_,
+                        max_bytes=max_bytes,
+                        all_reduce_fn=functools.partial(
+                            torch.distributed.all_reduce,
+                            group=self.device_group,
+                        ),
+                    )
+                else:
+                    torch.distributed.all_reduce(input_, group=self.device_group)
             else:
                 torch.distributed.all_reduce(input_, group=self.device_group)
 
@@ -1584,6 +1609,19 @@ class GroupCoordinator:
         ):
             torch.ops.sgl_kernel.shm_allgather_into_tensor(output, input)
         else:
+            if _is_npu and self.world_size > 1:
+                max_bytes = _npu_all_gather_max_bytes()
+                if max_bytes > 0:
+                    sharded_all_gather_dim0(
+                        output,
+                        input,
+                        max_bytes=max_bytes,
+                        world_size=self.world_size,
+                        all_gather_fn=lambda out, inp: all_gather_single(
+                            out, inp, group=self.device_group
+                        ),
+                    )
+                    return
             all_gather_single(output, input, group=self.device_group)
 
     def aiter_all_gather_staged(
