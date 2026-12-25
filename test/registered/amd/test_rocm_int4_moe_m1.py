@@ -2,6 +2,7 @@
 same bits with the kernel on and off; two tokens stay on Triton."""
 
 import os
+import sys
 
 import pytest
 import torch
@@ -135,3 +136,7 @@ def test_two_tokens_use_triton(inter, monkeypatch):
     x, ids, tw = _tokens(2, 99)
     _moe(_weights(inter), inter, x, ids, tw, kernel=True)
     assert runs[0] == 0
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
