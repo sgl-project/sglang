@@ -1546,6 +1546,15 @@ class ModelRunner:
                 return (w.to(torch.bfloat16) * w_scale).contiguous()
             return None
 
+        # Replicas are gathered once here and read by decode and the captured
+        # graphs, so an in-place loader write would serve startup weights. Set
+        # before the loop: a PP stage that prepares none must refuse too.
+        self.model._derived_weight_cache_error = (
+            "Online weight updates are not supported with --dcp-replicate-q-proj: "
+            "the full-head Q and absorb weights are gathered once at startup and "
+            "captured CUDA graphs retain them. Restart without "
+            "--dcp-replicate-q-proj to update weights."
+        )
         n_prepared = 0
         for m in self.model.modules():
             if (
@@ -1591,15 +1600,6 @@ class ModelRunner:
                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
                 if w_vc is not None:
                     m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
-            # The replicas are gathered once here and are read by decode and by
-            # the captured graphs; an in-place loader write to the local shards
-            # would leave them serving the startup weights.
-            m._derived_weight_cache_error = (
-                "Online weight updates are not supported with "
-                "--dcp-replicate-q-proj: the full-head Q and absorb weights are "
-                "gathered once at startup and captured CUDA graphs retain them. "
-                "Restart without --dcp-replicate-q-proj to update weights."
-            )
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",

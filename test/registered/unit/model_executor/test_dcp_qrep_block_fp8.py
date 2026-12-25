@@ -78,11 +78,13 @@ class TestDcpQrepBlockFp8(CustomTestCase):
 
 
 class TestDcpQrepRejectsOnlineUpdates(CustomTestCase):
-    def test_a_prepared_layer_rejects_an_online_weight_update(self):
+    def test_the_model_itself_carries_the_rejection(self):
+        """It is set on the model, not on the prepared layers: a PP stage that
+        replicates no layer has to refuse the same update."""
         model = torch.nn.Module()
         model.layer = torch.nn.Module()
         self.assertIsNone(_unsupported_derived_weight_cache_error(model))
-        model.layer._derived_weight_cache_error = (
+        model._derived_weight_cache_error = (
             "Online weight updates are not supported with --dcp-replicate-q-proj"
         )
         reason = _unsupported_derived_weight_cache_error(model)
