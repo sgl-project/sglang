@@ -37,9 +37,19 @@ class Mm(msgspec.Struct):
     mm_attention_backend: A[
         Optional[str],
         Arg(
-            help="Set multimodal attention backend.",
+            help="Set multimodal attention backend. `auto` (CUDA) times the platform "
+            "default against the other kernels this GPU runs in a vision model's "
+            "first forward, normally the startup warmup, on representative image, "
+            "video and window layouts, and per shape bucket switches only to a kernel "
+            "at least 5% faster back to back and no slower on the GPU, also at the "
+            "bucket's extremes. A bucket first met later runs the default until the "
+            "next start; decisions are kept in SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR. "
+            "Multi-rank DP encoders keep the platform default. "
+            "`fa2` is PyTorch's bundled FlashAttention-2.",
             choices=[
+                "auto",
                 "sdpa",
+                "fa2",
                 "fa3",
                 "fa4",
                 "triton_attn",
@@ -97,6 +107,19 @@ class Mm(msgspec.Struct):
         "Number of threads for multimodal data loading and decoding. 0 selects "
         "the model-specific default. SGLANG_IO_WORKERS remains supported as an "
         "environment override when this argument is 0.",
+    ] = 0
+    mm_decode_slots: A[
+        int,
+        "Maximum number of requests whose decoded media may be held at once, "
+        "whether decoding or waiting for the multimodal processor. A higher "
+        "value overlaps decoding with processing at the cost of up to one more "
+        "decoded set in memory per slot. 0 selects the default: the processor "
+        "worker count, plus one when the processor's GPU temporaries are freed "
+        "between calls. Applies to video requests of the Qwen-VL processors, "
+        "Intern-S1-Pro included (2 with the CPU feature transport, 1 with CUDA "
+        "IPC; not used with --enable-token-space-processor), and of the "
+        "MiniMax-M3 processor (which preprocesses video on the CPU and so "
+        "defaults to one slot per processor worker).",
     ] = 0
     allowed_media_domains: A[
         List[str],
@@ -156,12 +179,39 @@ class Mm(msgspec.Struct):
             help=(
                 "CPU memory budget for content-addressed multimodal preprocessing "
                 "artifacts. Unset selects a model-specific default (256 MiB for "
-                "Kimi-K3); 0 disables the cache. The budget is divided across "
-                "tokenizer workers and does not reserve GPU memory."
+                "Kimi-K3 and Muse Spark; off for others); 0 disables the cache. The "
+                "budget is divided across tokenizer workers, counts the bytes of "
+                "the stored tensors, and does not reserve GPU memory. Single-frame "
+                "Qwen-VL images (4x smaller than BF16, 8x smaller than FP32) and "
+                "DeepSeek-V4.1 images (2x smaller than BF16) are stored as lossless "
+                "packed uint8 patches and unpacked on the encoder device. Only "
+                "processors that support "
+                "the cache use it (Qwen-VL family, Kimi-K3, Muse Spark, "
+                "DeepSeek-V4.1)."
             ),
             resolvable=True,
         ),
     ] = None
+    mm_preprocess_cache_admission: A[
+        Literal["reuse", "all"],
+        "Which preprocessed media the cache keeps. 'reuse' keeps an input "
+        "seen before, or one sent with an input the cache has seen (a "
+        "conversation resending its history), so one-off media never displace "
+        "reused media. 'all' keeps every input on first sight.",
+    ] = "reuse"
+    mm_feature_shm_budget_mb: A[
+        int,
+        "MiB that multimodal features sent through /dev/shm (CPU feature "
+        "transport) may hold at once; a request's features count until it "
+        "finishes. A request that does not fit waits, and one larger than the "
+        "budget runs alone. Under a budget, large multi-segment writes move off "
+        "the tokenizer's event loop; a single segment and small multi-segment "
+        "writes still block it. 0 selects half of /dev/shm, or no budget when "
+        "/dev/shm is under 1 GiB or missing; -1 turns the budget off. Divided "
+        "across tokenizer workers. A waiting request also counts against "
+        "--max-queued-requests per worker; that check only pre-screens, as the "
+        "scheduler enforces the limit process-wide.",
+    ] = 0
     trust_mm_content_hashes: A[
         bool,
         "Trust caller-provided multimodal SHA-256 content hashes. This can "

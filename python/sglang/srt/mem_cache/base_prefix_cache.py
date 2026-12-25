@@ -3,7 +3,8 @@ from __future__ import annotations
 import dataclasses
 import time
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from enum import Enum, auto
 from types import MappingProxyType
 from typing import (
@@ -24,9 +25,16 @@ import torch
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import (
+    MatchScope,
+    PrefillScan,
+    PrefixMatchMode,
+)
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_RADIX_CACHE,
@@ -42,12 +50,14 @@ if TYPE_CHECKING:
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         CacheAction,
         ComponentAction,
     )
+    from sglang.srt.session.streaming_session import StreamingSession
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +94,12 @@ class MatchPrefixParams:
     req: Optional[Req] = None
     # Whether a match with a req also probes the external KV store (linker).
     probe_external: bool = True
+    # Ranking and prefetch probes must leave a parked row available for admission.
+    is_probe: bool = False
+    # The scan owns a provisional loan. Direct decode preallocation has no scan.
+    match_scope: MatchScope | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclasses.dataclass
@@ -102,8 +118,20 @@ class InsertParams:
     # waits until the insert key is known, so a leaf that already has mamba
     # never pays the D2H.
     mamba_host_src: Optional[torch.Tensor] = None
+    # The request frees mamba_host_src right after the insert (finished), so
+    # the host waits for the copy; otherwise later forwards and loads wait on it.
+    mamba_host_src_freed: bool = False
+    # Finished request's tracking-slot index for mamba_host_src: the slot is parked
+    # (kept out of the free list) until its copy lands, instead of a host wait.
+    mamba_host_src_keep_idx: Optional[int] = None
+    mamba_host_parked: bool = False
+    # The D2H copy into mamba_host_value; freeing an unused host value waits on it.
+    mamba_host_copy_done: Optional[torch.cuda.Event] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
+    mamba_reuse_value: Optional[torch.Tensor] = dataclasses.field(
+        default=None, kw_only=True
+    )
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
     # Prepare held the running request's state back from the tree; the request
@@ -189,7 +217,6 @@ def retained_target_window(
     retained length), or None for a model without a sliding window."""
     if sliding_window_size is None:
         return None
-    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
     return (
         kv_storage_of(req_to_token_pool, allocator)
@@ -490,6 +517,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
     supports_media_prefix = False
+    # Whether every write into a newly allocated KV slot is ordered behind the
+    # forward stream; release then frees a slot the in-flight forward still writes.
+    fences_loads_behind_forward = True
 
     metrics_collector: Optional[RadixCacheMetricsCollector] = (
         None  # metrics collector for the cache
@@ -499,6 +529,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     # events (HiCacheStorage.publishes_kv_events) through this cache.
     storage_kv_events_enabled: bool = False
     buffer_pipeline: Optional[BufferModePipeline] = None
+    session: Optional[StreamingSession] = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches with an L3 storage backend and storage metrics enabled.
     storage_metrics_collector: Optional[StorageMetricsCollector] = None
@@ -548,6 +579,46 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     @abstractmethod
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         pass
+
+    @contextmanager
+    def prefill_scan(
+        self, budget: PrefillBudget, *, num_candidates: int
+    ) -> Iterator[PrefillScan]:
+        """Group eager slot allocations until all candidates and aborts are handled."""
+        allocator = self.token_to_kv_pool_allocator
+        slots = allocator.state_slots
+        # Admission prices a deferred destination before taking it.
+        defer_slot = budget.has_state_slots or shares_memory(allocator)
+        mode = (
+            PrefixMatchMode.PREFILL_DEFERRED_SLOT
+            if defer_slot
+            else PrefixMatchMode.PREFILL
+        )
+        group = None if defer_slot else slots
+        if group is not None:
+            group.alloc_group_begin(num_candidates)
+        try:
+            yield PrefillScan(
+                cache=self, mode=mode, track_state=slots is not None, budget=budget
+            )
+        finally:
+            if group is not None:
+                group.alloc_group_end()
+
+    def discard_prefill_match(self, req: Req, scope: MatchScope) -> None:
+        """Drop the staged copy and release only a destination taken by this match."""
+        kv = req.kv
+        if kv is not scope.previous_kv:
+            return
+        # A borrowed record and its state belong to the session.
+        if self.is_session_owned(req):
+            return
+        kv.mamba_cow_src_index = None
+        kv.mamba_needs_clear = False
+        if kv.holds_mamba and not scope.had_state_slot:
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_state_slot(req)
 
     def supports_fast_match_prefix(self) -> bool:
         return False
@@ -770,6 +841,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """A cache that keeps records across requests (a streaming session) takes
         the just-allocated row and the request's tree lock; the request borrows it."""
 
+    def is_session_owned(self, req: Req) -> bool:
+        """Whether the request borrows a session's KV record."""
+        return self.session is not None and self.session.borrowed_slot(req) is not None
+
     def claim_kv_row(self, req: Req) -> bool:
         """A streaming session keeps the request's kv row for the next turn.
         Return True after taking the row; the caller then releases nothing."""
@@ -949,6 +1024,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
     def release_session(self, session_id: str) -> None:
         pass
+
+    def streaming_session_reusable_prefix_len(self, session_id: str) -> Optional[int]:
+        """Reusable prefix length parked for a streaming session, or None if
+        this cache does not track streaming slots."""
+        return None
 
     def release_radix_session(self, session_id: str) -> None:
         pass

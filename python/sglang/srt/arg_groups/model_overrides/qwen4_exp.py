@@ -117,7 +117,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     fp4_kv_supported = platform.is_cuda and platform.is_blackwell
     fp4_kv_unsupported_features = (
         cfg.attn_cp_size > 1
-        or cfg.enable_nvidia_megakernel
+        or cfg.enable_megakernel
         or cfg.disaggregation_mode != "null"
         or cfg.enable_hierarchical_cache
         or cfg.enable_lmcache
@@ -153,7 +153,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         if fp4_kv_unsupported_features:
             raise ValueError(
                 "--kv-cache-dtype fp4_e4m3_block16 does not support prefill context "
-                "parallelism, --enable-nvidia-megakernel, PD disaggregation or host "
+                "parallelism, --enable-megakernel, PD disaggregation or host "
                 "KV tiers yet"
             )
     if dflash_draft == "dmtp" and kv_cache_dtype == "fp4_e4m3_block16":
@@ -181,8 +181,16 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         # Compressed slot = full_slot // ratio; all backends need page-aligned pages.
         # mamba_radix_cache_strategy resolves later, so do not gate on it.
         overrides["page_size"] = 64
+        if get_platform().is_npu:
+            from sglang.srt.hardware_backend.npu.attention.qsa_config import (
+                supports_npu_qsa_block_path,
+            )
+
+            if supports_npu_qsa_block_path(profile):
+                overrides["page_size"] = 128
         logger.info(
-            "Setting page size to 64 for compressed QSA "
-            "(full//ratio compressed addressing)."
+            "Setting page size to %d for compressed QSA "
+            "(full//ratio compressed addressing).",
+            overrides["page_size"],
         )
     return overrides

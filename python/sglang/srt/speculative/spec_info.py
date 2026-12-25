@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
 
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.runtime_context import get_spec as get_spec_config
+from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 from sglang.srt.speculative.spec_registry import (
     _RESERVED_ALIASES,
     CustomSpecAlgo,
@@ -59,6 +60,7 @@ class SpeculativeAlgorithm(Enum):
     STANDALONE = auto()
     NGRAM = auto()
     NONE = auto()
+    CLOVER = auto()
 
     @classmethod
     def from_string(
@@ -67,6 +69,8 @@ class SpeculativeAlgorithm(Enum):
         if name is None:
             return cls.NONE
         upper = name.upper()
+        if upper == "DSPINE":
+            return cls.DFLASH
         try:
             return cls[upper]
         except KeyError:
@@ -127,6 +131,9 @@ class SpeculativeAlgorithm(Enum):
 
     def is_frozen_kv_mtp(self) -> bool:
         return self == SpeculativeAlgorithm.FROZEN_KV_MTP
+
+    def is_clover(self) -> bool:
+        return self == SpeculativeAlgorithm.CLOVER
 
     def is_dflash(self) -> bool:
         return self == SpeculativeAlgorithm.DFLASH
@@ -221,10 +228,14 @@ class SpeculativeAlgorithm(Enum):
         return self.is_eagle()
 
     def has_draft_model(self) -> bool:
-        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
-        propose without a draft model of their own."""
+        """Whether the worker builds a draft model runner. NGRAM, UNO, DFLY,
+        and CLOVER propose without a draft model of their own."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none()
+            or self.is_ngram()
+            or self.is_uno()
+            or self.is_dfly()
+            or self.is_clover()
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
@@ -310,7 +321,11 @@ class SpeculativeAlgorithm(Enum):
 
         read_ragged_verify_mode()
 
-        if self.is_dflash():
+        if self.is_clover():
+            from sglang.srt.speculative.clover_config import configure_clover
+
+            configure_clover(server_args)
+        elif self.is_dflash():
             _handle_dflash(server_args)
         elif self.is_dfly():
             _handle_dfly(server_args)
@@ -371,7 +386,6 @@ class SpeculativeAlgorithm(Enum):
     def create_worker(
         self, server_args: ServerArgs
     ) -> Optional[Union[Type[BaseSpecWorker], Type[TpModelWorker], Type[NGRAMWorker]]]:
-
         cfg = resolving_view(server_args)
         assert not self.is_none(), (
             "Cannot create worker for NONE speculative algorithm."
@@ -380,6 +394,11 @@ class SpeculativeAlgorithm(Enum):
         platform_worker_cls = self.get_platform_worker_cls()
         if platform_worker_cls is not None:
             return platform_worker_cls
+
+        if self.is_clover():
+            from sglang.srt.speculative.clover_worker import CloverWorker
+
+            return CloverWorker
 
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
@@ -400,9 +419,16 @@ class SpeculativeAlgorithm(Enum):
             return DFlashWorkerV2
 
         if self.is_dfly():
-            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+            from sglang.srt.speculative.dfly_worker_v2 import (
+                DFlyWorkerV2,
+                HY4DFlyWorkerV2,
+            )
 
-            return DFlyWorkerV2
+            if dfly_targets_hy4_flash(
+                model_config_of(server_args).hf_config.architectures
+            ):
+                return DFlyWorkerV2
+            return HY4DFlyWorkerV2
 
         if self.is_uno():
             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
@@ -410,7 +436,6 @@ class SpeculativeAlgorithm(Enum):
             return UnoWorkerV2
 
         if self.is_dspark():
-            from sglang.srt.arg_groups.model_override_base import model_config_of
             from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 
             if model_config_of(server_args).hf_config.architectures in [
@@ -477,6 +502,8 @@ class SpecInputType(IntEnum):
     # every stage rebuilds its verify input from. Neither a draft nor a verify
     # input -- no forward ever runs on it.
     PP_SPEC_RELAY = auto()
+    CLOVER_DRAFT = auto()
+    CLOVER_VERIFY = auto()
 
 
 class SpecInput(ABC):
@@ -515,6 +542,7 @@ class SpecInput(ABC):
     # their own draft / verify SpecInput subclasses).
     def is_draft_input(self) -> bool:
         return self.spec_input_type in {
+            SpecInputType.CLOVER_DRAFT,
             SpecInputType.EAGLE_DRAFT,
             SpecInputType.EAGLE_DRAFT_EXTEND,
             SpecInputType.FROZEN_KV_MTP_DRAFT,
@@ -524,6 +552,7 @@ class SpecInput(ABC):
 
     def is_verify_input(self) -> bool:
         return self.spec_input_type in {
+            SpecInputType.CLOVER_VERIFY,
             SpecInputType.EAGLE_VERIFY,
             SpecInputType.FROZEN_KV_MTP_VERIFY,
             SpecInputType.DFLASH_VERIFY,
@@ -573,7 +602,13 @@ def create_dummy_verify_input(
     spec = get_spec_config()
 
     spec_info = None
-    if spec_algorithm.is_eagle() or spec_algorithm.is_standalone():
+    if spec_algorithm.is_clover():
+        from sglang.srt.speculative.clover_info import CloverVerifyInput
+
+        spec_info = CloverVerifyInput(
+            draft_token=None, positions=None, draft_token_num=num_tokens_per_req
+        )
+    elif spec_algorithm.is_eagle() or spec_algorithm.is_standalone():
         from sglang.srt.speculative.eagle_info import EagleVerifyInput
 
         if is_draft_worker:

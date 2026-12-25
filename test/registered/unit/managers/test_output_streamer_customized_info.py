@@ -325,7 +325,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(steps, [{"probe": [[200, 201]]}, {"probe": [[202]]}])
 
-    def test_additional_customized_info_uses_the_existing_payload(self):
+    def _request_info_streamer(self):
         class Streamer(SchedulerOutputStreamer):
             has_additional_customized_info = True
 
@@ -348,6 +348,10 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             skip_tokenizer_init=False,
             enable_hicache_storage=lambda: False,
         )
+        return outputs, streamer
+
+    def test_additional_customized_info_uses_the_existing_payload(self):
+        outputs, streamer = self._request_info_streamer()
 
         streamer._stream_output_generation([_FakeReq("r0", [], finished=True)], False)
 
@@ -358,28 +362,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         )
 
     def test_additional_customized_info_only_indexes_emitted_requests(self):
-        class Streamer(SchedulerOutputStreamer):
-            has_additional_customized_info = True
-
-            def get_cached_tokens_details(self, req):
-                return None
-
-            def build_additional_customized_info(self, reqs):
-                return {"request_info": [[req.rid] for req in reqs]}
-
-        outputs = []
-        streamer = Streamer(
-            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                stream_interval=1,
-                enable_request_time_stats_logging=False,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-        )
+        outputs, streamer = self._request_info_streamer()
         quiet = _FakeReq("quiet", [10, 11])
         quiet.stream = True
         quiet.sampling_params.stream_interval = 2
@@ -395,28 +378,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         )
 
     def test_additional_customized_info_handles_suppressed_request_last(self):
-        class Streamer(SchedulerOutputStreamer):
-            has_additional_customized_info = True
-
-            def get_cached_tokens_details(self, req):
-                return None
-
-            def build_additional_customized_info(self, reqs):
-                return {"request_info": [[req.rid] for req in reqs]}
-
-        outputs = []
-        streamer = Streamer(
-            send_to_detokenizer=SimpleNamespace(send_output=outputs.append),
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                stream_interval=1,
-                enable_request_time_stats_logging=False,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-        )
+        outputs, streamer = self._request_info_streamer()
         terminal = _FakeReq("terminal", [20], finished=True)
         quiet = _FakeReq("quiet", [10, 11])
         quiet.stream = True
@@ -457,6 +419,31 @@ class TestOutputStreamerWeightVersions(unittest.TestCase):
         )
 
 
+def _rust_streamer(
+    rust_server,
+    spec_algorithm,
+    *,
+    tree_cache=None,
+    hierarchical_cache=False,
+    external_linker=False,
+    enable_hicache_storage,
+):
+    return SchedulerOutputStreamer(
+        send_to_detokenizer=None,
+        tree_cache=tree_cache,
+        server_args=SimpleNamespace(
+            enable_hierarchical_cache=hierarchical_cache,
+            enable_lmcache=False,
+            enable_unified_cache_external_linker=external_linker,
+        ),
+        is_generation=True,
+        spec_algorithm=spec_algorithm,
+        skip_tokenizer_init=False,
+        enable_hicache_storage=enable_hicache_storage,
+        rust_server=rust_server,
+    )
+
+
 class TestOutputStreamerDecodeLatency(unittest.TestCase):
     def setUp(self):
         _enter_streamer_scope(self)
@@ -482,19 +469,8 @@ class TestOutputStreamerDecodeLatency(unittest.TestCase):
             return req
 
         rust_server = Mock()
-        streamer = SchedulerOutputStreamer(
-            send_to_detokenizer=None,
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                enable_hierarchical_cache=False,
-                enable_lmcache=False,
-                enable_unified_cache_external_linker=False,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
-            enable_hicache_storage=lambda: False,
-            rust_server=rust_server,
+        streamer = _rust_streamer(
+            rust_server, SpeculativeAlgorithm.NONE, enable_hicache_storage=lambda: False
         )
         with patch("time.perf_counter", return_value=1001.0):
             streamer._stream_output_generation(
@@ -701,21 +677,15 @@ class TestOutputStreamerCachedTokensSplit(unittest.TestCase):
         """The cached-token split and storage backend one Rust egress frame
         carries for a request with cached tokens on every tier."""
         rust_server = Mock()
-        streamer = SchedulerOutputStreamer(
-            send_to_detokenizer=None,
+        streamer = _rust_streamer(
+            rust_server,
+            SpeculativeAlgorithm.NONE,
             tree_cache=SimpleNamespace(
                 cache_controller=SimpleNamespace(storage_backend=storage_backend)
             ),
-            server_args=SimpleNamespace(
-                enable_hierarchical_cache=hierarchical_cache,
-                enable_lmcache=False,
-                enable_unified_cache_external_linker=external_linker,
-            ),
-            is_generation=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            skip_tokenizer_init=False,
+            hierarchical_cache=hierarchical_cache,
+            external_linker=external_linker,
             enable_hicache_storage=lambda: storage_backend is not None,
-            rust_server=rust_server,
         )
         req = _FakeReq("r0", [1])
         req.stream = True
@@ -781,21 +751,10 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         rust_server = Mock()
-        streamer = SchedulerOutputStreamer(
-            send_to_detokenizer=None,
-            tree_cache=None,
-            server_args=SimpleNamespace(
-                enable_hierarchical_cache=False,
-                enable_lmcache=False,
-                enable_unified_cache_external_linker=False,
-            ),
-            is_generation=True,
-            spec_algorithm=(
-                SpeculativeAlgorithm.EAGLE if speculative else SpeculativeAlgorithm.NONE
-            ),
-            skip_tokenizer_init=False,
+        streamer = _rust_streamer(
+            rust_server,
+            SpeculativeAlgorithm.EAGLE if speculative else SpeculativeAlgorithm.NONE,
             enable_hicache_storage=lambda: False,
-            rust_server=rust_server,
         )
         running = _FakeReq("running", [1])
         running.stream = True

@@ -25,6 +25,13 @@ class StreamDelta(msgspec.Struct, omit_defaults=True):
     content: Optional[str] = None
 
 
+class ToolCallStreamDelta(StreamDelta):
+    """A delta that also carries raw tool-call entries, which only the web
+    search loop forwards; ordinary deltas have no such field to encode."""
+
+    tool_calls: Optional[List[dict]] = None
+
+
 class StreamChoice(msgspec.Struct):
     """A single choice in a streaming response. No omit_defaults: the
     finish_reason key has to appear on every frame."""
@@ -60,6 +67,7 @@ def build_sse_content(
     role: Optional[str] = None,
     content: Optional[str] = None,
     reasoning_content: Optional[str] = None,
+    tool_calls: Optional[List[dict]] = None,
     finish_reason: Optional[str] = None,
     logprobs: Optional[dict] = None,
     matched_stop: Union[None, int, str] = None,
@@ -78,6 +86,7 @@ def build_sse_content(
         role: Message role (usually "assistant")
         content: Text content delta
         reasoning_content: Reasoning/thinking content delta
+        tool_calls: Raw tool-call delta entries
         finish_reason: Finish reason if done
         logprobs: Log probabilities if requested
         matched_stop: Stop token/string that was matched
@@ -88,11 +97,17 @@ def build_sse_content(
     """
     if reasoning_content is None and omit_null_reasoning:
         reasoning_content = msgspec.UNSET
-    delta = StreamDelta(
-        role=role,
-        content=content,
-        reasoning_content=reasoning_content,
-    )
+    if tool_calls is None:
+        delta = StreamDelta(
+            role=role, content=content, reasoning_content=reasoning_content
+        )
+    else:
+        delta = ToolCallStreamDelta(
+            role=role,
+            content=content,
+            reasoning_content=reasoning_content,
+            tool_calls=tool_calls,
+        )
     choice = StreamChoice(
         index=index,
         delta=delta,
