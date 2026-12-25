@@ -48,7 +48,7 @@ export const config = (() => {
 
     const modelName = 'zai-org/GLM-OCR';
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
     if (!isArcB && !isXeon) {
       cmd += ` \\\n  --mm-feature-transport cuda_ipc`;

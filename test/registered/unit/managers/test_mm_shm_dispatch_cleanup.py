@@ -7,6 +7,7 @@ import pickle
 import resource
 import sys
 import threading
+import weakref
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -1044,14 +1045,7 @@ def test_real_send_cancellation_transfers_ownership(
 
         manager._dispatch_to_scheduler = dispatch
         try:
-            with (
-                patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc),
-                patch.object(
-                    mm_utils.envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA,
-                    "get",
-                    return_value=True,
-                ),
-            ):
+            with patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc):
                 with pytest.raises(asyncio.CancelledError):
                     if batched:
                         await manager._send_batch_request([request])
@@ -1259,13 +1253,14 @@ def _async_test(fn):
 
 
 def _fake_shm_pointer_factory(created: list, *, on_create=None):
-    def fake_pointer(tensor, precomputed_hash=None):
+    def fake_pointer(tensor, precomputed_hash=None, *, use_pwrite=False):
         if on_create is not None:
             on_create()
         ptr = SimpleNamespace(
             shm_name=f"fake_{len(created)}",
             precomputed_hash=precomputed_hash,
             nbytes=tensor.numel() * tensor.element_size(),
+            use_pwrite=use_pwrite,
             thread=threading.current_thread(),
             unlinked=False,
         )
@@ -1384,6 +1379,7 @@ def _writer_ctx(
         manager = _manager()
         manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=budget_bytes)
     with ExitStack() as stack:
+        stack.callback(manager.shm_feature_writer.shutdown)
         if full:
             stack.enter_context(_tm_runtime_context(**runtime_kw))
         if fake_shm:
@@ -1586,6 +1582,120 @@ def _feature_values(request):
     return values
 
 
+def test_repeated_item_inline_fallback_preserves_next_shm_pointer():
+    request = _request(torch.arange(8)[:2])
+    first = request.mm_inputs.mm_items[0]
+    second = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(3))
+    request.mm_inputs.mm_items.extend([first, second])
+    pointer = object()
+
+    with patch.object(mm_utils, "_uses_shm_transport", return_value=True):
+        assert len(mm_utils.shm_feature_writes(request)) == 2
+        mm_utils.wrap_shm_features(request, written=iter([None, pointer]))
+
+    assert torch.equal(first.feature, torch.arange(2))
+    assert first.feature.untyped_storage().nbytes() == first.feature.nbytes
+    assert second.feature is pointer
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_threaded_shm_write_matches_the_loop_write(full):
+    """Writer matches wrap_shm_features; ENOSPC falls back inline on main thread."""
+    expected = [
+        None if v is None else v.clone() for v in _feature_values(_mixed_request())
+    ]
+    orig, compact, compact_threads = (
+        mm_utils.ShmPointerMMData,
+        mm_utils._compact_inline_tensors,
+        [],
+    )
+
+    def allocate(tensor, *args, **kwargs):
+        if full and tensor.untyped_storage().nbytes() > tensor.nbytes:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig(tensor, *args, **kwargs)
+
+    def compact_on(value, memo=None):
+        compact_threads.append(threading.current_thread())
+        return compact(value, memo)
+
+    loop_handles, handles = [], []
+    on_loop, threaded = _mixed_request(), _mixed_request()
+    with _writer_ctx() as (_, writer, _):
+        try:
+            with patch.object(
+                mm_utils.envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA,
+                "get",
+                return_value=True,
+            ):
+                mm_utils.wrap_shm_features(on_loop, pending_handles=loop_handles)
+                with patch.multiple(
+                    mm_utils,
+                    ShmPointerMMData=allocate,
+                    _compact_inline_tensors=compact_on,
+                ):
+                    lease = asyncio.run(writer.write(threaded, pending_handles=handles))
+            assert len(loop_handles) == 6 and len(handles) == 6 - full
+            assert writer.budget.held_bytes == lease.nbytes
+            assert set(compact_threads) == {threading.main_thread()}
+            assert threaded.mm_inputs.mm_items[0].feature.precomputed_hash == 1234
+            inline = 0
+            for val, loop_val, want in zip(
+                _feature_values(threaded), _feature_values(on_loop), expected
+            ):
+                if isinstance(val, ShmPointerMMData):
+                    assert isinstance(loop_val, ShmPointerMMData)
+                    val = pickle.loads(pickle.dumps(val)).materialize()
+                elif isinstance(loop_val, ShmPointerMMData):
+                    assert val.untyped_storage().nbytes() == val.nbytes
+                    inline += 1
+                assert (val is None and want is None) or torch.equal(val, want)
+            assert inline == full
+            lease.release()
+            assert writer.budget.held_bytes == 0
+        finally:
+            for p in [*loop_handles, *handles]:
+                p.close_and_unlink()
+
+
+@pytest.mark.parametrize("failure", ["cancel", "send"])
+@_async_test
+async def test_threaded_shm_write_failure_frees_segments_and_budget(failure):
+    """Cancellation waits for in-flight writes so segments unlink and budget returns."""
+    with _writer_ctx() as (manager, writer, _):
+        req = _request([torch.ones(16) for _ in range(5)])  # >= 5 -> async off-loop
+        orig, created = mm_utils.ShmPointerMMData, []
+        started, proceed = threading.Event(), threading.Event()
+        if failure == "send":
+            proceed.set()
+
+        def allocate(*a, **kw):
+            started.set()
+            assert proceed.wait(5)
+            created.append(ptr := orig(*a, **kw))
+            return ptr
+
+        manager._dispatch_to_scheduler = Mock(side_effect=RuntimeError("send failed"))
+        try:
+            with patch.object(mm_utils, "ShmPointerMMData", side_effect=allocate):
+                task = asyncio.create_task(manager._send_one_request(req))
+                if failure == "cancel":
+                    assert await asyncio.to_thread(started.wait, 5)
+                    task.cancel()
+                    await asyncio.sleep(0.05)
+                    assert not task.done()
+                    proceed.set()
+                err = asyncio.CancelledError if failure == "cancel" else RuntimeError
+                with pytest.raises(err):
+                    await task
+            assert created and writer.budget.held_bytes == 0
+            assert all(not os.path.exists(f"/dev/shm/{p.shm_name}") for p in created)
+        finally:
+            proceed.set()
+            for p in created:
+                p.close_and_unlink()
+
+
 @_async_test
 async def test_dispatched_shm_features_hold_the_budget_until_released():
     """A lone segment writes on the event loop and holds budget until released."""
@@ -1670,12 +1780,119 @@ async def test_pre_aborted_request_skips_shm_budget_and_writes():
             held.release()
 
 
+@pytest.mark.parametrize("failure", ["contiguous", "submit"])
+@_async_test
+async def test_threaded_shm_write_partial_setup_failure_leaks_nothing(failure):
+    """Contiguous or mid-loop submit failures clean up segments and return budget."""
+    started, proceed = threading.Event(), threading.Event()
+
+    def on_create():
+        started.set()
+        assert proceed.wait(5)
+
+    with _writer_ctx(fake_shm=(failure == "submit"), on_create=on_create) as (
+        manager,
+        writer,
+        created,
+    ):
+        first, second = torch.ones(16), torch.ones(16)
+        req = _request([first, second])
+        try:
+            if failure == "contiguous":
+                real_contig = torch.Tensor.contiguous
+
+                def fail_second(self, *a, **kw):
+                    if self is second:
+                        raise RuntimeError("contiguous failed")
+                    return real_contig(self, *a, **kw)
+
+                with (
+                    patch.object(torch.Tensor, "contiguous", fail_second),
+                    patch.object(writer._executor, "submit") as submit,
+                    pytest.raises(RuntimeError, match="contiguous failed"),
+                ):
+                    await manager._send_one_request(req)
+                submit.assert_not_called()
+            else:
+
+                def wait_and_unblock(*_):
+                    assert started.wait(5)
+                    proceed.set()
+
+                with (
+                    _fail_second_submit(
+                        writer._executor, "executor shutdown", wait_and_unblock
+                    ),
+                    pytest.raises(RuntimeError, match="executor shutdown"),
+                ):
+                    await manager._send_one_request(req)
+                assert len(created) == 1 and created[0].unlinked
+            assert writer.budget.held_bytes == 0
+        finally:
+            proceed.set()
+
+
 def test_duplicate_mm_item_wraps_once_without_leaking():
     """A duplicated MultimodalDataItem in mm_items yields a single SHM write."""
     item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(16))
     req = _request(None)
     req.mm_inputs = MultimodalProcessorOutput(mm_items=[item, item])
     assert len(mm_utils.shm_feature_writes(req)) == 1
+
+
+def test_pwrite_posix_segment_handles_scalar_bf16_and_short_write():
+    """The pwrite path handles 0-dim, bf16+grad, chunked pwrite, and 0-byte EIO."""
+    buffers, unlinked, unregistered, closed = {}, [], [], []
+
+    def fake_shm_open(name, flags, mode=0o600):
+        fd = 100 + len(buffers)
+        buffers[fd] = bytearray()
+        return fd
+
+    def chunked_pwrite(fd, data, offset):
+        chunk = bytes(data[:2])
+        assert offset == len(buffers[fd])
+        buffers[fd].extend(chunk)
+        return len(chunk)
+
+    with (
+        patch.object(mm_utils.sys, "platform", "linux"),
+        patch.object(mm_utils.shared_memory, "_USE_POSIX", True),
+        patch.multiple(
+            mm_utils.shared_memory._posixshmem,
+            shm_open=fake_shm_open,
+            shm_unlink=unlinked.append,
+        ),
+        patch.multiple(
+            mm_utils.resource_tracker,
+            ensure_running=Mock(),
+            register=Mock(),
+            unregister=lambda name, _rtype: unregistered.append(name),
+        ),
+        patch.object(mm_utils.os, "close", closed.append),
+    ):
+        with patch.object(mm_utils.os, "pwrite", chunked_pwrite):
+            scalar = torch.tensor(3.5, dtype=torch.float32)
+            assert ShmPointerMMData(scalar, use_pwrite=True).shape == ()
+            assert (
+                bytes(buffers[100])
+                == scalar.reshape(-1).view(torch.uint8).numpy().tobytes()
+            )
+            bf16 = torch.tensor(
+                [1.0, -2.5, 3.25], dtype=torch.bfloat16, requires_grad=True
+            )
+            ShmPointerMMData(bf16, use_pwrite=True)
+            assert (
+                bytes(buffers[101]) == bf16.detach().view(torch.uint8).numpy().tobytes()
+            )
+
+        with (
+            patch.object(mm_utils.os, "pwrite", return_value=0),
+            pytest.raises(OSError) as err,
+        ):
+            ShmPointerMMData(torch.ones(4), use_pwrite=True)
+        assert err.value.errno == errno.EIO and len(unlinked) == 1
+        assert unregistered == unlinked and closed == [100, 101, 102]
 
 
 def test_init_shm_feature_writer_skips_inactive_transport():
@@ -1692,6 +1909,59 @@ def test_init_shm_feature_writer_skips_inactive_transport():
         ):
             manager.init_shm_feature_writer()
             assert manager.shm_feature_writer is None
+
+
+@_async_test
+async def test_small_multi_segment_writes_sync_and_large_writes_async():
+    """2-4 small segments pwrite in parallel synchronously without yielding;
+    5+ segments write asynchronously off the event loop."""
+    in_write, release_write = threading.Event(), threading.Event()
+    release_write.set()
+
+    def gate():
+        in_write.set()
+        assert release_write.wait(5)
+
+    with _writer_ctx(fake_shm=True, on_create=gate) as (_, writer, _):
+        ran = asyncio.Event()
+
+        async def probe():
+            ran.set()
+
+        try:
+            # 3 small segments (< 5 and < 64 MiB): sync parallel pwrite, no yield.
+            h_small, pt = [], asyncio.create_task(probe())
+            lease_s = await writer.write(
+                _request([torch.ones(16) for _ in range(3)], rid="s"),
+                pending_handles=h_small,
+            )
+            assert not ran.is_set()
+            await pt
+            assert len(h_small) == 3 and all(p.use_pwrite for p in h_small)
+            assert any(p.thread is not threading.main_thread() for p in h_small)
+            lease_s.release()
+
+            # 5 segments (>= 5): async off-loop lets probe run mid-write.
+            ran.clear()
+            in_write.clear()
+            release_write.clear()
+            h_big = []
+            wt = asyncio.create_task(
+                writer.write(
+                    _request([torch.ones(16) for _ in range(5)], rid="b"),
+                    pending_handles=h_big,
+                )
+            )
+            assert await asyncio.to_thread(in_write.wait, 5)
+            pt = asyncio.create_task(probe())
+            await asyncio.wait_for(ran.wait(), 1)
+            assert not wt.done()
+            release_write.set()
+            (await asyncio.wait_for(wt, 2)).release()
+            await pt
+            assert len(h_big) == 5 and writer.budget.held_bytes == 0
+        finally:
+            release_write.set()
 
 
 @pytest.mark.parametrize("reserved_bytes", [42, 0, 8])
@@ -2270,6 +2540,95 @@ async def test_streaming_parallel_sampling_yields_first_chunk_while_sibling_wait
         assert (await step(dispatched[2].rid, "s2", True))["text"] == "s2"
         await gen.aclose()
         assert writer.budget.held_bytes == 0
+
+
+@_async_test
+async def test_first_worker_start_failure_releases_queued_tensor():
+    with _writer_ctx(fake_shm=True) as (manager, writer, created):
+        pool = writer._executor
+        tensor = torch.ones(16)
+        ref = weakref.ref(tensor)
+        req = _request([tensor, torch.ones(16)])
+        with (
+            patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("no thread")
+            ),
+            pytest.raises(RuntimeError, match="no thread"),
+        ):
+            await writer.write(req, pending_handles=[])
+        del req, tensor
+        gc.collect()
+        assert ref() is None
+        assert writer.budget.held_bytes == 0 and not created
+        assert writer._executor is not pool
+        manager._dispatch_to_scheduler = Mock(return_value=None)
+        await manager._send_one_request(_request([torch.ones(16), torch.ones(16)]))
+        manager._dispatch_to_scheduler.assert_called_once()
+        manager.rid_to_state["request"].shm_feature_lease.release()
+
+
+@pytest.mark.parametrize("reuse_rid", [False, True])
+@_async_test
+async def test_stream_closed_during_shm_write_skips_dispatch(reuse_rid):
+    with _writer_ctx(fake_shm=True) as (manager, writer, created):
+        manager._dispatch_to_scheduler = Mock()
+        req = _request([torch.ones(16) for _ in range(5)])
+        write = writer._write_on_threads
+
+        async def close_during_write(*args):
+            written = await write(*args)
+            del manager.rid_to_state[req.rid]
+            if reuse_rid:
+                manager.rid_to_state[req.rid] = SimpleNamespace(
+                    dispatched=False, abort_sent=False
+                )
+            return written
+
+        with patch.object(writer, "_write_on_threads", close_during_write):
+            await manager._send_one_request(req)
+        manager._dispatch_to_scheduler.assert_not_called()
+        assert len(created) == 5 and all(ptr.unlinked for ptr in created)
+        assert writer.budget.held_bytes == 0
+        if reuse_rid:
+            assert not manager.rid_to_state[req.rid].dispatched
+
+
+@pytest.mark.parametrize("num_segments", [2, 5])
+@_async_test
+async def test_thread_start_failure_unlinks_orphaned_late_shm_write(num_segments):
+    """When ThreadPoolExecutor.submit() queues a work item before raising on thread
+    creation, the closed per-request gate skips/unlinks late writes cleanly."""
+    started, proceed = threading.Event(), threading.Event()
+
+    def on_create():
+        started.set()
+        assert proceed.wait(5)
+
+    with _writer_ctx(fake_shm=True, on_create=on_create) as (manager, writer, created):
+        req = _request([torch.ones(16) for _ in range(num_segments)])
+        orphaned = []
+
+        def record_and_unblock(fn, a, kw):
+            # Raising before the first worker claims its future would let
+            # cancel() take the write back, leaving nothing to orphan.
+            assert started.wait(5)
+            proceed.set()
+            orphaned.append((fn, a, kw))
+
+        with (
+            _fail_second_submit(
+                writer._executor, "can't start new thread", record_and_unblock
+            ),
+            pytest.raises(RuntimeError, match="can't start new thread"),
+        ):
+            await manager._send_one_request(req)
+        assert len(created) == 1 and created[0].unlinked
+        assert writer.budget.held_bytes == 0
+
+        fn, args, kwargs = orphaned[0]
+        assert fn(*args, **kwargs) is None and len(created) == 1
+        late_ptr = _fake_shm_pointer_factory(created)(torch.ones(16))
+        assert not kwargs["gate"].add_or_unlink(late_ptr) and late_ptr.unlinked
 
 
 @_async_test
