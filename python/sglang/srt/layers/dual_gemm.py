@@ -1,6 +1,6 @@
 """Reusable model-layer integration for the small-batch dual GEMM kernel."""
 
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Literal, Optional, Union
 
 import torch
 
@@ -8,6 +8,7 @@ from sglang.kernels.arch import current_arch
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import is_cuda
+from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
@@ -39,7 +40,13 @@ def _is_prefill_forward() -> bool:
     prefill path. The prefill graph runner publishes its batch around capture
     and replay, and ModelRunner publishes every forward's batch. Decode
     CUDA-graph capture publishes neither, so it records the non-QuACK path.
-    Python-only: nothing is captured.
+
+    The executed ``forward_mode`` decides, not ``logical_forward_mode``: a
+    decode batch that DP attention runs as an extend (the scheduler's
+    ``convert_decode_to_extend``, or the MLP-sync relabel to a padded 1-token
+    extend) replays the extend CUDA graphs, which were captured as EXTEND with
+    this same choice, so eager must choose the same. Its MLP GEMM is the
+    (padded) token count either way. Python-only: nothing is captured.
     """
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.runner_utils.forward_batch import (
@@ -47,14 +54,9 @@ def _is_prefill_forward() -> bool:
     )
 
     forward_batch = peek_forward_batch() or get_forward().forward_batch
-    # logical_forward_mode: DP attention may relabel a decode batch as an extend
-    # padded to the peers' token count; those rows are still decode.
     if forward_batch is None:
         return False
-    return forward_batch.logical_forward_mode in (
-        ForwardMode.EXTEND,
-        ForwardMode.MIXED,
-    )
+    return forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
 def _has_forward_hooks(*modules) -> bool:
@@ -82,6 +84,10 @@ def _reaches_prefill_gate(x, min_tokens: int) -> bool:
     )
 
 
+# The fused kernel select() picks: QuACK prefill, or the layer's small-batch mode.
+DualGemmChoice = Literal["prefill", "mode"]
+
+
 class DualGemm:
     """Dispatch fused gate/up projection and activation for compatible layers."""
 
@@ -105,7 +111,10 @@ class DualGemm:
         self.quack_prefill_min_tokens: Optional[int] = (
             max(
                 QUACK_PREFILL_MIN_TOKENS,
-                -(-QUACK_PREFILL_MIN_OUTPUTS // gate_up_proj.output_size_per_partition),
+                ceil_div(
+                    QUACK_PREFILL_MIN_OUTPUTS,
+                    gate_up_proj.output_size_per_partition,
+                ),
             )
             if self._quack_prefill_eligible(gate_up_proj)
             else None
@@ -226,7 +235,7 @@ class DualGemm:
         gate_up_proj: "MergedColumnParallelLinear",
         act_fn,
         may_take_prefill: bool,
-    ) -> Optional[str]:
+    ) -> Optional[DualGemmChoice]:
         """The kernel this call takes ("prefill", "mode"), or None for the caller's path.
         Called by select() only, which has checked the token gate
         (``may_take_prefill``) and rejected short batches on prefill-only layers."""
@@ -262,7 +271,7 @@ class DualGemm:
 
     def select(
         self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None
-    ) -> Optional[str]:
+    ) -> Optional[DualGemmChoice]:
         """The fused kernel for this call ("prefill" or "mode"), or None for the
         caller's unfused path. Pass it to __call__. ``act_fn``: the caller's
         activation module, so a forward hook on it keeps the unfused path (the
@@ -278,16 +287,11 @@ class DualGemm:
             return None
         return self._select(x, gate_up_proj, act_fn, may_take_prefill)
 
-    def can_run(
-        self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None
-    ) -> bool:
-        return self.select(x, gate_up_proj, act_fn) is not None
-
     def __call__(
         self,
         x,
         gate_up_proj: "MergedColumnParallelLinear",
-        choice: str,
+        choice: DualGemmChoice,
     ):
         """``choice``: what select() returned for ``x`` ("prefill" or "mode"). Call
         only when it is not None."""

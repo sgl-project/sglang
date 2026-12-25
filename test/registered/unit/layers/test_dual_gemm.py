@@ -1,5 +1,6 @@
 """Integration tests for the reusable dual GEMM model layer."""
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,8 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=39, stage="base-b", runner_config="4-gpu-b200")
 # TestQuackSwigluSm90: the SM90 path (no decode dual GEMM).
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-large")
+# SM103 (B300 / GB300) takes the same SM10x paths.
+register_cuda_ci(est_time=39, stage="base-c", runner_config="2-gpu-gb300")
 
 _HIDDEN_SIZE = 2048
 _INTERMEDIATE_SIZE = 2048
@@ -116,6 +119,24 @@ def _forward_mode(mode):
     )
 
 
+def _dp_converted_decode_batch(num_reqs):
+    """A decode ScheduleBatch after DP attention's convert_decode_to_extend (a peer
+    rank runs extend), published as ModelRunner publishes its ForwardBatch."""
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+    batch = ScheduleBatch(
+        reqs=[SimpleNamespace(refresh_fill_ids=lambda: None) for _ in range(num_reqs)],
+        forward_mode=ForwardMode.DECODE,
+        seq_lens_cpu=torch.arange(10, 10 + num_reqs),
+    )
+    batch.convert_decode_to_extend()
+    return get_forward().scoped(
+        forward_batch=SimpleNamespace(
+            forward_mode=batch.forward_mode, logical_forward_mode=ForwardMode.DECODE
+        )
+    )
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestDualGemm(CustomTestCase):
     @classmethod
@@ -126,20 +147,20 @@ class TestDualGemm(CustomTestCase):
     def test_decode_token_gate(self):
         """The integration must fall back outside the kernel's token contract."""
         mlp, _ = _make_llama_mlp()
-        self.assertFalse(
-            mlp.dual_gemm.can_run(
+        self.assertIsNone(
+            mlp.dual_gemm.select(
                 torch.empty((0, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16),
                 mlp.gate_up_proj,
             )
         )
-        self.assertTrue(
-            mlp.dual_gemm.can_run(
+        self.assertIsNotNone(
+            mlp.dual_gemm.select(
                 torch.empty((16, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16),
                 mlp.gate_up_proj,
             )
         )
-        self.assertFalse(
-            mlp.dual_gemm.can_run(
+        self.assertIsNone(
+            mlp.dual_gemm.select(
                 torch.empty((17, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16),
                 mlp.gate_up_proj,
             )
@@ -178,7 +199,7 @@ class TestDualGemm(CustomTestCase):
 
             wrapper = GateUpWrapper(mlp.gate_up_proj)
             mlp.gate_up_proj = wrapper
-            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+            self.assertIsNone(mlp.dual_gemm.select(x, mlp.gate_up_proj))
             actual = mlp(x)
 
         self.assertTrue(wrapper.called)
@@ -254,7 +275,7 @@ class TestDualGemm(CustomTestCase):
             self.assertFalse(
                 mlp.dual_gemm.select(x[:16], mlp.gate_up_proj) == "prefill"
             )
-            self.assertTrue(mlp.dual_gemm.can_run(x[:16], mlp.gate_up_proj))
+            self.assertIsNotNone(mlp.dual_gemm.select(x[:16], mlp.gate_up_proj))
             self.assertTrue(mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill")
             gate_up, _ = mlp.gate_up_proj(x)
             expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
@@ -278,21 +299,30 @@ class TestDualGemm(CustomTestCase):
         self.assertEqual(
             wide.dual_gemm.quack_prefill_min_tokens, QUACK_PREFILL_MIN_TOKENS
         )
-        narrow, generator = _make_llama_mlp(intermediate_size=256)
-        min_tokens = QUACK_PREFILL_MIN_OUTPUTS // 512
-        self.assertEqual(narrow.dual_gemm.quack_prefill_min_tokens, min_tokens)
-        x = torch.randn(
-            (min_tokens, _HIDDEN_SIZE),
-            device="cuda",
-            dtype=torch.bfloat16,
-            generator=generator,
-        )
-        with torch.inference_mode(), _forward_mode(ForwardMode.EXTEND):
-            self.assertNotEqual(
-                narrow.dual_gemm.select(x[: min_tokens - 1], narrow.gate_up_proj),
-                "prefill",
-            )
-            self.assertEqual(narrow.dual_gemm.select(x, narrow.gate_up_proj), "prefill")
+        # 512 columns divide 4M; 384 do not (ceil, not floor: 10923 tokens).
+        for intermediate_size in (256, 192):
+            with self.subTest(columns=2 * intermediate_size):
+                narrow, generator = _make_llama_mlp(intermediate_size=intermediate_size)
+                min_tokens = math.ceil(
+                    QUACK_PREFILL_MIN_OUTPUTS / (2 * intermediate_size)
+                )
+                self.assertEqual(narrow.dual_gemm.quack_prefill_min_tokens, min_tokens)
+                x = torch.randn(
+                    (min_tokens, _HIDDEN_SIZE),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=generator,
+                )
+                with torch.inference_mode(), _forward_mode(ForwardMode.EXTEND):
+                    self.assertNotEqual(
+                        narrow.dual_gemm.select(
+                            x[: min_tokens - 1], narrow.gate_up_proj
+                        ),
+                        "prefill",
+                    )
+                    self.assertEqual(
+                        narrow.dual_gemm.select(x, narrow.gate_up_proj), "prefill"
+                    )
 
     def test_quack_swiglu_prefill_skips_non_extend_modes(self):
         """A batch above the token gate takes QuACK only in an EXTEND or MIXED forward."""
@@ -315,7 +345,7 @@ class TestDualGemm(CustomTestCase):
                     self.assertFalse(
                         mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill"
                     )
-                    self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+                    self.assertIsNone(mlp.dual_gemm.select(x, mlp.gate_up_proj))
             with _forward_mode(ForwardMode.DECODE):
                 gate_up, _ = mlp.gate_up_proj(x)
                 expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
@@ -331,23 +361,71 @@ class TestDualGemm(CustomTestCase):
                         mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill"
                     )
 
-    def test_quack_prefill_skips_dp_padded_decode(self):
-        """DP attention may relabel a decode batch as an extend padded to a peer's
-        token count; its logical mode is still decode, so it keeps the decode path."""
+    def test_dp_decode_run_as_extend_takes_quack_prefill(self):
+        """DP attention runs a decode batch as an extend when a peer rank runs extend
+        (convert_decode_to_extend, or the MLP-sync relabel to a padded 1-token extend).
+        It replays the extend CUDA graphs, so above the gate it takes QuACK like any
+        extend; below the gate it keeps the decode path."""
         with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         x = torch.randn(
             (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
         )
-        padded = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND, logical_forward_mode=ForwardMode.DECODE
+        relabelled = get_forward().scoped(
+            forward_batch=SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND, logical_forward_mode=ForwardMode.DECODE
+            )
         )
+        for name, published in (
+            ("converted", _dp_converted_decode_batch(64)),
+            ("relabelled", relabelled),
+        ):
+            with (
+                self.subTest(name),
+                torch.inference_mode(),
+                get_parallel().override(tp_group=object()),
+                published,
+            ):
+                self.assertEqual(mlp.dual_gemm.select(x, mlp.gate_up_proj), "prefill")
+                self.assertEqual(mlp.dual_gemm.select(x[:16], mlp.gate_up_proj), "mode")
+
+    def test_dp_converted_decode_graph_replay_matches_eager(self):
+        """A CUDA graph captured with a DP-converted decode batch published replays
+        the same kernel the eager forward picks: outputs are bitwise equal."""
+        with _quack_prefill_gate(64):
+            mlp, generator = _make_llama_mlp()
+
+        def rand():
+            return torch.randn(
+                (64, _HIDDEN_SIZE),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=generator,
+            )
+
+        static_x = rand()
         with (
             torch.inference_mode(),
             get_parallel().override(tp_group=object()),
-            get_forward().scoped(forward_batch=padded),
+            _dp_converted_decode_batch(64),
         ):
-            self.assertNotEqual(mlp.dual_gemm.select(x, mlp.gate_up_proj), "prefill")
+            self.assertEqual(
+                mlp.dual_gemm.select(static_x, mlp.gate_up_proj), "prefill"
+            )
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                mlp(static_x)  # compile before capture
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                static_out = mlp(static_x)
+            x = rand()
+            static_x.copy_(x)
+            graph.replay()
+            eager = mlp(x)
+            torch.cuda.synchronize()
+        self.assertTrue(torch.equal(static_out, eager))
 
     def test_cpu_input_keeps_unfused_path(self):
         """A CPU tensor (the CPU engine on a host with a CUDA GPU) never takes a
@@ -361,7 +439,7 @@ class TestDualGemm(CustomTestCase):
         ):
             for tokens in (16, 64):
                 x = torch.empty((tokens, _HIDDEN_SIZE), dtype=torch.bfloat16)
-                self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+                self.assertIsNone(mlp.dual_gemm.select(x, mlp.gate_up_proj))
 
     def test_forward_hooks_keep_unfused_path(self):
         """The fused kernels skip gate_up_proj and act_fn, so a forward hook on either
@@ -384,8 +462,8 @@ class TestDualGemm(CustomTestCase):
                             dtype=torch.bfloat16,
                             generator=generator,
                         )
-                        self.assertFalse(
-                            mlp.dual_gemm.can_run(x, mlp.gate_up_proj, mlp.act_fn)
+                        self.assertIsNone(
+                            mlp.dual_gemm.select(x, mlp.gate_up_proj, mlp.act_fn)
                         )
                         before = len(calls)
                         mlp(x)
@@ -395,7 +473,7 @@ class TestDualGemm(CustomTestCase):
         # Without hooks the fused paths come back.
         x = torch.empty((16, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16)
         with torch.inference_mode(), get_parallel().override(tp_group=object()):
-            self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj, mlp.act_fn))
+            self.assertIsNotNone(mlp.dual_gemm.select(x, mlp.gate_up_proj, mlp.act_fn))
 
     def test_selection_is_passed_to_call(self):
         """select() returns the kernel and __call__ takes it as given: a decode-sized
@@ -439,7 +517,7 @@ class TestDualGemm(CustomTestCase):
             get_parallel().override(tp_group=object()),
             _forward_mode(ForwardMode.EXTEND),
         ):
-            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+            self.assertIsNone(mlp.dual_gemm.select(x, mlp.gate_up_proj))
             gate_up, _ = mlp.gate_up_proj(x)
             expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
             with patch(
@@ -487,7 +565,7 @@ class TestDualGemm(CustomTestCase):
             "sglang.srt.layers.dual_gemm.get_forward",
             side_effect=AssertionError("SP state read for a short batch"),
         ):
-            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+            self.assertIsNone(mlp.dual_gemm.select(x, mlp.gate_up_proj))
 
     def test_fp8_decode_selects_mode(self):
         """Without a QuACK prefill path, a decode-sized call selects the dual GEMM."""
@@ -642,8 +720,8 @@ class TestQuackSwigluSm90(CustomTestCase):
                 patch("sglang.srt.models.qwen2.get_exec", return_value=execution),
                 _forward_mode(ForwardMode.EXTEND),
             ):
-                self.assertFalse(mlp.dual_gemm.can_run(x[:63], mlp.gate_up_proj))
-                self.assertTrue(mlp.dual_gemm.can_run(x[:64], mlp.gate_up_proj))
+                self.assertIsNone(mlp.dual_gemm.select(x[:63], mlp.gate_up_proj))
+                self.assertIsNotNone(mlp.dual_gemm.select(x[:64], mlp.gate_up_proj))
                 for m in (63, 64, 256):
                     gate_up, _ = mlp.gate_up_proj(x[:m])
                     expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
