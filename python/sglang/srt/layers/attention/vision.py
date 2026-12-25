@@ -92,6 +92,7 @@ if _is_musa:
 if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
+from sglang.kernels.ops.attention.flash_attention_v3 import is_fa3_available
 from sglang.kernels.ops.attention.prefill_attention import context_attention_fwd
 from sglang.srt.distributed import (
     split_tensor_along_last_dim,
@@ -1548,7 +1549,7 @@ def _default_backend(
 ) -> str:
     """The constructor's backend, else the platform default:
 
-    - CUDA (Hopper SM90): "fa3"
+    - CUDA (Hopper SM90): "fa3", or "fa2" without the FA3 kernels (e.g. GH200)
     - CUDA (Blackwell SM100/SM103/SM120/SM121): "fa4"
     - CUDA (other): "triton_attn"
     - Ascend NPU: "ascend_attn"
@@ -1559,7 +1560,12 @@ def _default_backend(
     if is_cuda():
         major, _ = get_device_capability()
         if major == 9:
-            return "fa3"
+            if is_fa3_available():
+                return "fa3"
+            # FA2 ships with PyTorch; it takes the head sizes 'auto' offers it at
+            if head_size is None or (head_size % 8 == 0 and head_size <= 256):
+                return "fa2"
+            return "triton_attn"
         if major in (10, 12):
             # SM120/SM121 use SGLang's architecture-owned fa4_sm120 kernels.
             return "fa4"

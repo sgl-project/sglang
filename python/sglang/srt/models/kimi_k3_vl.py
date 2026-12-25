@@ -12,7 +12,6 @@ mm_projector.proj.0/proj.2, mm_projector.post_norm), so loading needs no
 renames.
 """
 
-import importlib.util
 from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple, Union
 
@@ -70,18 +69,6 @@ def _resolve_grid_thw_list(
 ) -> Tuple[GridTHW, ...]:
     values = grid_thws.tolist() if grid_thw_list is None else grid_thw_list
     return tuple((int(t), int(h), int(w)) for t, h, w in values)
-
-
-def _is_fa3_available() -> bool:
-    if envs.SGLANG_USE_SGL_FA3_KERNEL.get():
-        return importlib.util.find_spec("sgl_fa3") is not None
-    try:
-        from sglang.kernels.ops.attention.flash_attention_v3 import _load_fa3_kernels
-
-        _load_fa3_kernels()
-    except Exception:
-        return False
-    return True
 
 
 def _is_fa4_available() -> bool:
@@ -144,7 +131,7 @@ def _resolve_attention_backend(
         return override_backend, None, False
 
     incumbent = _default_backend(None, head_size=head_dim)
-    if incumbent == "fa3" and is_cuda() and not _is_fa3_available():
+    if incumbent == "fa2":
         incumbent = "sdpa"
     elif incumbent == "fa4" and is_cuda() and not _is_fa4_available():
         incumbent = "sdpa"

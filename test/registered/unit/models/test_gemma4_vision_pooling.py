@@ -1,8 +1,11 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from transformers import Gemma4VisionConfig
 
+from sglang.srt.models.gemma_common import gemma4_vision
 from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -49,6 +52,24 @@ class TestGemma4VisionPooling(CustomTestCase):
         torch.testing.assert_close(
             pooled, torch.full((1, 1, 16), 8192, dtype=torch.float16)
         )
+
+
+class TestGemma4VisionBackend(CustomTestCase):
+    def test_hopper_uses_fa3_only_when_its_kernels_load(self):
+        """Gemma 4 has its own selection; it must not pick fa3 without kernels."""
+        mm = SimpleNamespace(mm_attention_backend=None)
+        for has_fa3, expected in ((True, "fa3"), (False, "triton_attn")):
+            with (
+                self.subTest(has_fa3=has_fa3),
+                patch.object(gemma4_vision, "get_mm", return_value=mm),
+                patch.object(gemma4_vision, "is_cuda", return_value=True),
+                patch.object(
+                    gemma4_vision, "get_device_capability", return_value=(9, 0)
+                ),
+                patch.object(gemma4_vision, "is_fa3_available", return_value=has_fa3),
+            ):
+                backend = gemma4_vision.Gemma4VisionAttention._select_backend()
+                self.assertEqual(backend, expected)
 
 
 if __name__ == "__main__":
