@@ -6,6 +6,7 @@ import sys
 import pytest
 import torch
 import torch.nn.functional as F
+
 from sglang.kernels.ops.gemm import hc_mix
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 from sglang.test.ci.ci_register import register_cuda_ci
