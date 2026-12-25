@@ -81,6 +81,24 @@ class DeviceResidency:
         self.dst = torch.zeros(num_slots, **i32)
         self.count = torch.zeros(1, **i32)
         self._step = 0  # the step the last ``load_into`` read
+        # An event after a pre-copy into this layer (``precopy``), which its next step waits for.
+        self.precopy_join = None
+
+    def decide_args(self, topk, weights, run_ids, run_w):
+        """Shared inputs and outputs for standalone and fused device decisions."""
+        return (
+            topk,
+            weights,
+            self.step,
+            self.slot_expert,
+            self.expert_slot,
+            self.slot_lastuse,
+            self.src,
+            self.dst,
+            self.count,
+            run_ids,
+            run_w,
+        )
 
     def load_into(self, policy: LRUPolicy, counts: torch.Tensor) -> List[int]:
         """Make ``policy`` hold this state: the same residents, least recently used first. The
@@ -107,7 +125,9 @@ class DeviceResidency:
         host = torch.tensor(
             slot_expert + lastuse + [base + k] + expert_slot, dtype=torch.int32
         )
-        if self.step.is_cuda:
+        from sglang.srt.utils.device import is_pin_memory_available
+
+        if is_pin_memory_available(self.step.device):
             host = host.pin_memory()
         host = host.to(self.step.device, non_blocking=True)
         states = (self.slot_expert, self.slot_lastuse, self.step, self.expert_slot)

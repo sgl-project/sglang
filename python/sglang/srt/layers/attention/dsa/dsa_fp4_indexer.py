@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple, Type
+from typing import TYPE_CHECKING, Optional, Tuple, Type
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.head_gate import indexer_head_gate
+from sglang.kernels.ops.attention.dsa.litetopk_prefill import halops_fp4_indexer_topk
 from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import store_fp4_index_k_cache
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
@@ -33,13 +35,12 @@ class Fp4Indexer(Indexer):
 
     # 64 bytes of packed E2M1 values and four exponent bytes per token.
     _HEAD_DIM_WITH_SF = 68
+    _INDEX_K_DTYPE = "mxfp4"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # The CuTe DSL paged MQA kernel has no FP4 variant.
         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
-        # The DSA LiteTopK prefill kernel scores FP8 queries and index K only.
-        self.use_prefill_lite_topk = False
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         # The fused Q/K kernels write FP8.
@@ -49,11 +50,14 @@ class Fp4Indexer(Indexer):
         return query, None
 
     def _fused_q_quant(
-        self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
+        self,
+        q: torch.Tensor,
+        weights_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Reached from the merged no-RoPE K / head-gate GEMM only, whose gate is BF16.
-        weights = (weights_raw * self.n_heads**-0.5).float()
-        return q, weights.unsqueeze(-1) * self.softmax_scale
+        return q, indexer_head_gate(weights_raw, self.softmax_scale)
 
     @torch.compile(dynamic=True)
     def _get_logits_head_gate_fp32(self, x, q_scale):
@@ -115,6 +119,33 @@ class Fp4Indexer(Indexer):
             ks,
             ke,
             clean_logits=False,
+        )
+
+    def _halops_prefill_topk(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        kv: Tuple[torch.Tensor, torch.Tensor],
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        *,
+        out_offsets: Optional[torch.Tensor],
+        out: torch.Tensor,
+    ) -> None:
+        q_fp4, q_sf = self._quantize_fp4(q)
+        k, k_scale = kv
+        halops_fp4_indexer_topk(
+            q_fp4,
+            q_sf,
+            weights,
+            k.view(torch.uint8),
+            k_scale.view(torch.int32),
+            ks,
+            ke,
+            self.index_topk,
+            num_sms=self.sm_count,
+            out_offsets=out_offsets,
+            out=out,
         )
 
     def _write_index_k_cache(
