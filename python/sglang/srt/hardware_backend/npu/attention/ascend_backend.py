@@ -2594,6 +2594,17 @@ class AscendAttnBackend(AttentionBackend):
             and not forward_batch.forward_mode.is_target_verify()
         )
 
+        # A PP stage may start on a shared-index DSA layer. It receives top-k
+        # indices from the previous stage before running a local indexer, so
+        # prepare the rank-local CP metadata before sparse attention consumes it.
+        if (
+            is_prefill
+            and forward_batch.attn_cp_metadata is not None
+            and not getattr(forward_batch, "dsa_cp_metadata_prepared", False)
+            and is_dsa_enable_prefill_cp()
+        ):
+            self.prepare_dsa_cp_metadata(forward_batch)
+
         if save_kv_cache:
             k = k.view(-1, layer.tp_k_head_num, self.kv_lora_rank)
             k_rope = k_rope.reshape(
