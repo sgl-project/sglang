@@ -21,10 +21,8 @@ def _rms_norm(dim: int) -> RMSNorm:
     return RMSNorm(dim, eps=1e-6, weight_dtype=torch.float32, force_native=True)
 
 
-# The encoder's norms, rotary and gated activation run in fp32 and cost several
-# eager kernels each; compiled, each is one kernel. dynamic=True keeps one graph
-# across image sizes. ROCm only: compiled fp32 rounding differs from eager, and
-# only ROCm has been measured.
+# One fused kernel each instead of several eager ones. ROCm only: results differ
+# from eager by bf16 rounding, and only ROCm has been measured.
 _compile_on_rocm = partial(
     torch.compile, dynamic=True, backend=get_compiler_backend(), disable=not is_hip()
 )
