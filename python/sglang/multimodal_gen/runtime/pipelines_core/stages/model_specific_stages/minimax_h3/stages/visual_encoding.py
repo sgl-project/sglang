@@ -100,11 +100,28 @@ class MiniMaxH3VisualEncodingStage(ConditionEncodingStage):
             output_keys = self._visual_output_keys(plan, routed)
             replica_world, replica_rank = minimax_h3_replica_ctx()
             parallel_encode = replica_world > 1 and bool(self.video_vae.parallel_tiling)
+            needs_encoding = any(key not in batch.extra for key in output_keys)
+
+            # The planned rows identify the same DiT as the denoising stage.
+            # Non-encoding ranks can prefetch while waiting for the broadcast.
+            manager = self._component_residency_manager
+            if (
+                needs_encoding
+                and plan.output_modality == "video"
+                and manager is not None
+                and manager.get_module("transformer_2") is not None
+                and MINIMAX_H3_REFERENCE_VIDEO_ROWS_EXTRA_KEY not in output_keys
+                and not plan.encoders.get("audio")
+            ):
+                manager.prefetch_offloaded_component(
+                    "transformer_2"
+                    if MINIMAX_H3_REFERENCE_IMAGE_ROWS_EXTRA_KEY in output_keys
+                    else "transformer"
+                )
+
             owner_exception = None
             owner_error = None
-            if (parallel_encode or replica_rank == 0) and any(
-                key not in batch.extra for key in output_keys
-            ):
+            if (parallel_encode or replica_rank == 0) and needs_encoding:
                 try:
                     with self.use_declared_component(
                         component_name="video_vae",

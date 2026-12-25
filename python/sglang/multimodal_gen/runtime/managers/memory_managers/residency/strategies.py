@@ -307,7 +307,9 @@ def _device_free_bytes() -> int | None:
         return None
 
 
-def _prefetch_fits_device_memory(module: nn.Module, use: ComponentUse) -> bool:
+def prefetch_fits_device_memory(
+    module: nn.Module, use: ComponentUse, *, concurrent: bool = False
+) -> bool:
     if _module_ready_on_local_device(module, dtype=use.target_dtype):
         return True
     required_bytes = _cpu_module_nbytes(module, dtype=use.target_dtype)
@@ -320,7 +322,11 @@ def _prefetch_fits_device_memory(module: nn.Module, use: ComponentUse) -> bool:
         )
         * 1024**3
     )
-    if required_bytes <= free_bytes - _PREFETCH_MARGIN_BYTES:
+    # A concurrent load must also leave room for the active stage's activations.
+    margin = (
+        SHARED_POOL_NEXT_STAGE_HEADROOM_BYTES if concurrent else _PREFETCH_MARGIN_BYTES
+    )
+    if required_bytes <= free_bytes - margin:
         return True
     logger.warning_once(
         "Skipping prefetch of %s (%.2f GiB needed, %.2f GiB free); "
@@ -493,7 +499,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         use: ComponentUse,
         state: ResidencyState,
     ) -> bool:
-        if current_platform.is_xpu() and not _prefetch_fits_device_memory(module, use):
+        if current_platform.is_xpu() and not prefetch_fits_device_memory(module, use):
             return False
         if not current_platform.is_cuda():
             self.prepare_for_use(module, use, state)

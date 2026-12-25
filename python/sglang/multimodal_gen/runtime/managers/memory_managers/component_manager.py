@@ -28,6 +28,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies
     ResidentStrategy,
     SnapshotOffloadStrategy,
     is_fsdp_managed_module,
+    prefetch_fits_device_memory,
 )
 from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
     DiffusionNvtxHooks,
@@ -753,9 +754,35 @@ class ComponentResidencyManager:
             parts.append(use.phase)
         return ".".join(parts)
 
-    def _prefetch_use(self, use: ComponentUse, *, request_tail: bool = False) -> None:
+    def prefetch_offloaded_component(self, component_name: str) -> None:
+        """Prefetch a request-selected future use alongside the active component."""
+        if (
+            not current_platform.is_cuda()
+            or current_platform.device_shares_host_memory()
+            or self.server_args.explicit_residency_mode(component_name)
+            != COMPONENT_OFFLOAD
+        ):
+            return
+        for use in self.state.future_uses:
+            if use.component_name != component_name:
+                continue
+            try:
+                self._prefetch_use(use, request_selected=True)
+            except torch.OutOfMemoryError:
+                # Memory can change after the fit check. Retry on demand once
+                # the active component has been released.
+                self._finish_use(use, keep_on_warmup=False, force=True)
+            return
+
+    def _prefetch_use(
+        self,
+        use: ComponentUse,
+        *,
+        request_tail: bool = False,
+        request_selected: bool = False,
+    ) -> None:
         """Prepare a future memory-intensive component without waiting."""
-        if not use.allow_prefetch:
+        if not use.allow_prefetch and not request_selected:
             return
         if self._use_key(use) in self._prefetched_use_keys:
             return
@@ -763,7 +790,12 @@ class ComponentResidencyManager:
         if module is None:
             return
         strategy = self.strategy_for(use.component_name, module)
-        if (
+        if request_selected:
+            if not isinstance(strategy, ComponentOffloadStrategy):
+                return
+            if not prefetch_fits_device_memory(module, use, concurrent=True):
+                return
+        elif (
             isinstance(strategy, ComponentOffloadStrategy)
             and self._active_use is not None
         ):

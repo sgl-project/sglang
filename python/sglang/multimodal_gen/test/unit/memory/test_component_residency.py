@@ -3184,6 +3184,44 @@ def test_component_is_not_kept_across_another_component_use():
     strategy.finish_use.assert_called_once_with(module, text_use, manager.state)
 
 
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform.is_cuda())
+    or current_platform.device_shares_host_memory(),
+    reason="requires a discrete CUDA GPU",
+)
+@pytest.mark.parametrize("free_gib, prefetch", [(8, False), (64, True)])
+def test_request_selected_prefetch_keeps_the_idle_dit_on_cpu(
+    monkeypatch, free_gib, prefetch
+):
+    """The active encoder and only the selected DiT may overlap in memory."""
+    monkeypatch.setattr(
+        current_platform, "get_available_gpu_memory", lambda **kwargs: free_gib
+    )
+    encoder = ComponentUse("stage", "vae")
+    dits = [
+        ComponentUse("stage", name, memory_intensive=True, allow_prefetch=False)
+        for name in ("transformer", "transformer_2")
+    ]
+    modules = {use.component_name: torch.nn.Linear(2, 2) for use in (encoder, *dits)}
+    manager, args = _manager_for_stage(_Stage(encoder, *dits), modules)
+    args.explicit_residency_mode = args.residency_mode = lambda _: "component-offload"
+    selected = modules["transformer_2"]
+    original = selected.weight.detach().clone()
+
+    manager.begin_use(encoder)
+    manager.prefetch_offloaded_component("transformer_2")
+    assert modules["vae"].weight.is_cuda
+    assert not modules["transformer"].weight.is_cuda
+    assert selected.weight.is_cuda == prefetch
+
+    # With no spare space, the regular use must still load the same weights.
+    manager.begin_use(dits[1])
+    assert selected.weight.is_cuda
+    assert torch.equal(selected.weight.cpu(), original)
+    manager.finish_request()
+    assert not selected.weight.is_cuda
+
+
 def _dual_expert_manager():
     names = ("transformer", "transformer_2")
     uses = {

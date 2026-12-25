@@ -361,6 +361,10 @@ sglang serve --model-path Pika-Labs/Pika-H3-Flex --model-variant fl2va+ref2va --
   fast as one without; on H200 the denoise stage took 7.7–8.1 s after a swap
   against 5.0–5.3 s without one, and 57.5 s and 46.6 s at the first swap to
   each transformer.
+  With `--component-residency dit=component-offload` on discrete CUDA GPUs,
+  image-only conditioning lets each rank start loading the requested transformer
+  while the video VAE encodes the images. If there is too little free memory,
+  the rank loads the transformer at denoising time instead.
 - **Adapters.** [Pika H3 Flex](#pika-h3-flex-six-step-adapters) applies each
   partition's bundled adapter to its own transformer. `--lora-path` applies an
   adapter to both; the [LoRA API](/docs/sglang-diffusion/api/openai_api#lora-management)
