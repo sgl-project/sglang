@@ -9,7 +9,7 @@ from typing import Any, Iterable
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
-    ep_offset_joiner_of,
+    local_worker_gpu_ids,
     mamba_extra_buffer_of,
     model_config_of,
     resolved_view,
@@ -46,11 +46,11 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
-from sglang.srt.utils.device import get_device_sm, local_worker_gpu_id
+from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
 
@@ -142,34 +142,6 @@ def check_fa4_mla_decode_gpus(gpu_ids: Iterable[int]) -> None:
             f"GPU {', '.join(map(str, unsupported))} cannot run it for an MLA "
             "model. Use --decode-attention-backend fa3."
         )
-
-
-def _local_worker_gpu_ids(cfg: Any) -> set[int]:
-    # Mirrors the launch placement: engine._calculate_rank_ranges per node, plus one
-    # GPU block per replica for plain DP (attention DP shares one TP group).
-    nnodes_per_pp_rank = max(cfg.nnodes // cfg.pp_size, 1)
-    pp_size_per_node = max(cfg.pp_size // cfg.nnodes, 1)
-    tp_size_per_node = cfg.tp_size // nnodes_per_pp_rank
-    # Offset joiners launch their full TP span on this node (data_parallel_controller);
-    # a split that leaves no rank here would check nothing, so use the full span too.
-    if ep_offset_joiner_of(cfg) or tp_size_per_node < 1:
-        tp_size_per_node = cfg.tp_size
-    num_replicas = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
-    replica_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
-    return {
-        local_worker_gpu_id(
-            base_gpu_id=cfg.base_gpu_id,
-            gpu_id_step=cfg.gpu_id_step,
-            tp_size_per_node=tp_size_per_node,
-            tp_rank=tp_rank,
-            pp_rank=pp_rank,
-            pp_size_per_node=pp_size_per_node,
-            dp_gpu_offset=replica * replica_stride,
-        )
-        for replica in range(num_replicas)
-        for pp_rank in range(pp_size_per_node)
-        for tp_rank in range(tp_size_per_node)
-    }
 
 
 def handle_attention_backend_compatibility(server_args: Any):
@@ -321,7 +293,7 @@ def handle_attention_backend_compatibility(server_args: Any):
             enable_pd_role_switch=cfg.enable_pd_role_switch,
         )
     ):
-        check_fa4_mla_decode_gpus(_local_worker_gpu_ids(cfg))
+        check_fa4_mla_decode_gpus(local_worker_gpu_ids(cfg))
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
