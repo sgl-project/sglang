@@ -183,20 +183,28 @@ class TestFusedExpertScaleLoading(CustomTestCase):
             self.assertTrue(torch.equal(gate_up, scale[expert_id]))
 
 
-class TestGraphCapturePrepareForwarding(unittest.TestCase):
+class _RecordingBackbone:
+    """Stands in for the text backbone, which owns the graph-capture hook."""
+
+    def __init__(self):
+        self.model_runners = []
+
+    def prepare_before_cuda_graph_capture(self, model_runner):
+        self.model_runners.append(model_runner)
+
+
+class TestGraphCapturePrepareForwarding(CustomTestCase):
     def test_dense_vl_entry_forwards_to_backbone(self):
         """The model runner calls prepare_before_cuda_graph_capture on the
-        entry class only. Without a forwarder on the dense VL entry class
-        (dense Qwen3.5-family checkpoints) the GDN in_proj packing in the text
-        backbone silently never ran."""
-        model = object.__new__(Qwen3_5ForConditionalGeneration)
-        object.__setattr__(model, "model", MagicMock())
-        runner = object()
+        entry class only, so the dense VL entry class has to forward it or the
+        GDN in_proj packing in the text backbone silently never runs."""
+        backbone, model_runner = _RecordingBackbone(), object()
 
-        prepare = getattr(model, "prepare_before_cuda_graph_capture", None)
-        self.assertIsNotNone(prepare)
-        prepare(runner)
-        model.model.prepare_before_cuda_graph_capture.assert_called_once_with(runner)
+        Qwen3_5ForConditionalGeneration.prepare_before_cuda_graph_capture(
+            SimpleNamespace(model=backbone), model_runner
+        )
+
+        self.assertEqual(backbone.model_runners, [model_runner])
 
 
 if __name__ == "__main__":
