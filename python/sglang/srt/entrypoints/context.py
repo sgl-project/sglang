@@ -118,6 +118,8 @@ class HarmonyContext(ConversationContext):
                     self.num_cached_tokens = meta_info["cached_tokens"]
                 if "completion_tokens" in meta_info:
                     self.num_output_tokens += meta_info["completion_tokens"]
+                if "reasoning_tokens" in meta_info:
+                    self.num_reasoning_tokens += meta_info["reasoning_tokens"]
                 self._record_finish_reason(meta_info)
 
         else:
@@ -274,8 +276,9 @@ class StreamingHarmonyContext(HarmonyContext):
         self._message_end_tokens = frozenset(self.encoding.stop_tokens())
         self.last_tok = None
         self.num_processed_tokens = 0
-        # Output tokens of the generation turns before the current one.
+        # Output and reasoning tokens of the generation turns before the current one.
         self.num_prior_turns_output_tokens = 0
+        self.num_prior_turns_reasoning_tokens = 0
 
     @property
     def num_history_messages(self) -> int:
@@ -318,6 +321,12 @@ class StreamingHarmonyContext(HarmonyContext):
                 self.num_output_tokens = (
                     self.num_prior_turns_output_tokens + completion_tokens
                 )
+            if "reasoning_tokens" in meta_info:
+                # Cumulative within one generation turn, like completion_tokens.
+                self.num_reasoning_tokens = (
+                    self.num_prior_turns_reasoning_tokens
+                    + meta_info["reasoning_tokens"]
+                )
             self._record_finish_reason(meta_info)
 
             ended_a_message = False
@@ -333,6 +342,7 @@ class StreamingHarmonyContext(HarmonyContext):
             # The next turn is a new request whose output_ids start over.
             self.num_processed_tokens = 0
             self.num_prior_turns_output_tokens = self.num_output_tokens
+            self.num_prior_turns_reasoning_tokens = self.num_reasoning_tokens
             msg = output[0]
             # Sometimes the recipient is not set for tool messages,
             # so we set it to "assistant"
