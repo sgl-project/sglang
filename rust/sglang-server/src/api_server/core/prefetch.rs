@@ -90,6 +90,9 @@ pub async fn prefetch_all(
             processor
                 .check_media_with_prompt(mm, ids)
                 .map_err(MediaError::Client)?;
+            if processor.resolves_media(mm) {
+                return Ok(Vec::new());
+            }
         }
         Ok(modalities
             .iter()
@@ -526,6 +529,48 @@ mod tests {
             mm: Some(Box::new(MmData {
                 image_data: vec![src("custom://server")],
                 audio_data: vec![src("custom://server")],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        let err = prefetch_all(&mut requests, &[], Some(&processor), &fixture_policy())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, MediaError::Client("no audio".into()));
+    }
+
+    /// A processor that resolves its media itself is checked as any other,
+    /// then fetches none of it.
+    #[tokio::test]
+    async fn media_the_processor_resolves_is_checked_but_not_fetched() {
+        struct Resolving;
+        impl MmProcessor for Resolving {
+            fn process(
+                &self,
+                _input_ids: crate::message::types::TokenIds,
+                _mm: MmData,
+            ) -> Result<crate::multi_modality::worker::MmProcessOutput, MediaError> {
+                unreachable!("prefetch never processes")
+            }
+            fn check_media(&self, mm: &MmData) -> Result<(), String> {
+                CustomScheme.check_media(mm)
+            }
+            fn resolves_media(&self, _mm: &MmData) -> bool {
+                true
+            }
+        }
+        let processor: Arc<dyn MmProcessor> = Arc::new(Resolving);
+        // Fetched, the source would fail the request.
+        let mut requests = vec![mm_request(vec![src("http://127.0.0.1:1/nope.png")])];
+        prefetch_all(&mut requests, &[], Some(&processor), &fixture_policy())
+            .await
+            .unwrap();
+        assert!(requests[0].mm.as_ref().unwrap().prefetched.is_empty());
+
+        let mut requests = vec![GenerateRequest {
+            mm: Some(Box::new(MmData {
+                audio_data: vec![src("http://127.0.0.1:1/nope.wav")],
                 ..Default::default()
             })),
             ..Default::default()
