@@ -748,6 +748,82 @@ def test_npu_rewind_requires_state_at_the_aligned_depth(monkeypatch):
     assert turn.kv.mamba_cow_src_index.tolist() == [2]
 
 
+@pytest.mark.parametrize(
+    "consumed, latest, previous, block, expected, source",
+    [
+        (128, None, None, None, 128, None),  # Aligned working state.
+        (129, None, None, None, None, None),  # Cannot replay from state 129.
+        (129, 128, None, None, 128, 3),
+        (200, 128, None, None, 128, 3),
+        (384, 256, None, None, 384, None),
+        (385, 256, None, None, 256, 3),  # Deepest readable page.
+        (385, 384, None, 256, None, None),  # Page but not block aligned.
+        (385, 384, 256, 256, 256, 2),
+    ],
+)
+def test_npu_mamba_checkpoint_on_page_rewind(
+    monkeypatch, consumed, latest, previous, block, expected, source
+):
+    """Parking can trim KV without rewinding the live Mamba state."""
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    monkeypatch.setattr(
+        streaming_session,
+        "get_spec",
+        lambda: SimpleNamespace(speculative_algorithm=None),
+    )
+    cache = _recurrent_cache(page_size=128)
+    first = _tracked_turn(consumed, latest, previous)
+    first.decode_batch_idx = 0
+    turn = _FakeReq("session-a", None, 0, 0)
+    if block is not None:
+        first.dllm_config = turn.dllm_config = DllmConfig(
+            "LowConfidence", {}, block, 15, 8
+        )
+    slot = _finished_turn(cache, first)
+    if expected is None:
+        assert slot is None
+        assert cache.req_to_token_pool.free_slots == [0]
+        return
+
+    assert slot.kv.kv_committed_len == expected
+    assert slot.parked.working_depth == consumed
+    probe = MatchPrefixParams(req=turn, key=range(consumed), is_probe=True)
+    assert cache.session.try_match_prefix(probe).device_prefix_len == expected
+    assert slot.kv.mamba_cow_src_index is None
+
+    _admit(cache, turn, consumed)
+    assert turn.prefix_len == expected
+    if source is None:
+        assert turn.kv.mamba_cow_src_index is None
+    else:
+        assert turn.kv.mamba_last_track_seqlen == expected
+        assert turn.kv.mamba_cow_src_index.tolist() == [source]
+
+
+def test_non_npu_session_keeps_exact_recurrent_prefix(monkeypatch):
+    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: False)
+    previous = _tracked_turn(depth=129, latest=128, previous=None)
+    cache, slot, turn = _recurrent_slot(previous, page_size=128)
+    _admit(cache, turn, 129)
+    assert turn.prefix_len == 129
+    assert turn.kv is slot.kv
+    assert turn.kv.mamba_cow_src_index is None
+
+
+@pytest.mark.parametrize("retained", [0, 8])
+def test_attention_eviction_keeps_live_state_on_admission(retained):
+    cache, slot, turn = _recurrent_slot(page_size=1)
+    slot.kv.truncate(retained)
+    turn.eviction_request = SimpleNamespace(previous_committed_len=retained)
+    _admit(cache, turn, retained)
+    assert turn.prefix_len == retained
+    assert turn.kv is slot.kv
+    assert turn.kv.mamba_pool_idx.item() == 1
+    assert turn.kv.mamba_cow_src_index is None
+
+
 def test_short_matches_cannot_consume_the_next_turn():
     cache = _single_row_cache()
     slot = _finished_turn(cache, _FakeReq("s", 0, 12, 12))

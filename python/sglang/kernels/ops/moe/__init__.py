@@ -28,6 +28,12 @@ for _op, _mod, _caps in (
 del _op, _mod, _caps
 
 register_op(
+    "moe.clover_block_coreset",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    target="sglang.kernels.ops.moe.clover_coreset_triton:clover_block_coreset_triton",
+)
+register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
 
