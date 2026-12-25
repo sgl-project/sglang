@@ -771,6 +771,10 @@ _DEFERRED_SHARED_OVERLAP_MAX_TOKENS = 512
 
 
 class DeepseekV2MoE(nn.Module):
+    # SGLANG_HIP_GLM5_SHARED_EP_FUSION; a class default keeps forward_normal valid for
+    # instances built without __init__ (e.g. unit tests that assemble the module by hand)
+    _striped_shared_slots = False
+
     def __init__(
         self,
         config: PretrainedConfig,
