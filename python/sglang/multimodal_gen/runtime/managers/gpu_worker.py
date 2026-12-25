@@ -65,8 +65,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     get_global_component_residency_manager,
     peek_global_component_residency_manager,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseUsageTracker,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
@@ -1474,7 +1476,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._release_warmup_pool_before_serving = False
         if current_platform.is_cpu() or current_platform.is_mps():
             return
-        from sglang.multimodal_gen.runtime.layers.usp import drop_a2a_staging_buffers
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            drop_a2a_staging_buffers,
+        )
 
         IPC_A2A.drop_staging()
         IPC_A2A_MULTI.drop_staging()
