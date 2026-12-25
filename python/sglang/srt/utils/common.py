@@ -627,7 +627,13 @@ def ceil_div(x: int, y: int) -> int:
 
 
 def lru_cache_frozenset(maxsize=128):
+    numeric_key = object()
+
     def _to_hashable(o):
+        # JSON model overrides may distinguish True, 1 and 1.0, which
+        # otherwise compare equal even inside a nested cache key.
+        if type(o) in (bool, int, float):
+            return (numeric_key, type(o), o)
         try:
             hash(o)
             return o
