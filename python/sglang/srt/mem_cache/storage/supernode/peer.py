@@ -87,19 +87,24 @@ class SlotGuard:
         self._pending_release_by_pool: dict[PoolName, set[int]] = defaultdict(set)
         self._in_eviction = False
 
-    def _remove_owner(self, key: str, name: PoolName, slot: tuple) -> None:
-        pool, pid = slot
-        owners = self.by_slot[slot]
-        owners.remove((key, name))
-        if not owners:
+    def _remove_slot_owner(self, key: str, logical_pool: PoolName, slot: tuple) -> None:
+        allocator_pool, slot_id = slot
+        remaining_owners = self.by_slot[slot]
+        remaining_owners.remove((key, logical_pool))
+        is_pinned = self.refs[slot] > 0
+
+        if not remaining_owners:
             del self.by_slot[slot]
-            self.tracked_by_pool[pool] -= 1
-            if self.refs[slot]:
-                self.resident_pinned_slots_by_pool[pool] -= 1
-        if owners or self.refs[slot]:
-            self._pending_release_by_pool[pool].add(pid)
+            self.tracked_by_pool[allocator_pool] -= 1
+            if is_pinned:
+                self.resident_pinned_slots_by_pool[allocator_pool] -= 1
+
+        # A physical free must invalidate surviving aliases and protect readers.
+        pending = self._pending_release_by_pool[allocator_pool]
+        if remaining_owners or is_pinned:
+            pending.add(slot_id)
         else:
-            self._pending_release_by_pool[pool].discard(pid)
+            pending.discard(slot_id)
 
     def publish(self, entries) -> None:
         with self.lock:
@@ -210,8 +215,8 @@ class SlotGuard:
                 records = self.catalog.pop(key, None)
                 if not records:
                     continue
-                for name, (_, slot) in records.items():
-                    self._remove_owner(key, name, slot)
+                for logical_pool, (_, slot) in records.items():
+                    self._remove_slot_owner(key, logical_pool, slot)
                 changes.add(key)
             if changes:
                 self.on_change(changes)
