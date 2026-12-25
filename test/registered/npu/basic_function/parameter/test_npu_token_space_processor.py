@@ -26,6 +26,7 @@ from sglang.test.test_utils import (
 )
 
 register_npu_ci(est_time=800, suite="nightly-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=800, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 
 class TestNpuTokenSpaceProcessor(CustomTestCase):

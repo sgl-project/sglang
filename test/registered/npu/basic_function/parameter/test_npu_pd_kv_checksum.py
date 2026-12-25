@@ -15,6 +15,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 )
 
 register_npu_ci(est_time=300, suite="nightly-test-4-npu-a3", nightly=True)
+register_npu_ci(est_time=300, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 PROMPTS = [
     "The capital of France is",

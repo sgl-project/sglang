@@ -29,6 +29,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
 register_npu_ci(est_time=1200, suite="nightly-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=1200, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 CLOUD_METADATA_URL = "http://169.254.169.254/latest/meta-data/"
 

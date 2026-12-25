@@ -18,6 +18,7 @@ from sglang.test.ascend.npu_new_args_test_utils import (
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=1200, suite="nightly-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=1200, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 DEFERRED_POLICY_REJECTION = (
     "does not yet support transfer backends other than Mooncake and NIXL"

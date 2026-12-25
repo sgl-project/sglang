@@ -23,6 +23,7 @@ from sglang.test.test_utils import (
 )
 
 register_npu_ci(est_time=600, suite="nightly-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=600, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 # Decode graph capture must stay enabled for `overlap`; the prefill graph is
 # disabled because tc_piecewise prefill graphs are not supported by the mode.

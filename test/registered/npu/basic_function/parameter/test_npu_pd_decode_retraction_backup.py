@@ -17,6 +17,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 )
 
 register_npu_ci(est_time=600, suite="nightly-test-4-npu-a3", nightly=True)
+register_npu_ci(est_time=600, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 # Force a decode retraction every N scheduler steps so the backup path runs.
 RETRACT_ENV = {
