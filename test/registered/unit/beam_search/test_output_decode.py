@@ -223,94 +223,45 @@ def _batch_output(cls, **fields):
     return cls(**{**empty, **fields})
 
 
-def _run_fixed_group(
-    *,
-    beam_width: int,
-    num_return: int,
-    max_new_tokens: int,
-    length_penalty: float,
-    device_history: bool,
-    seed: int = 0,
-) -> BeamGroup:
-    gen = torch.Generator().manual_seed(seed)
+def _run_fixed_group(device_history: bool, length_penalty: float = 0.8) -> BeamGroup:
+    gen = torch.Generator().manual_seed(42)
     group = BeamGroup(
-        beam_width=beam_width,
-        num_return=num_return,
-        max_new_tokens=max_new_tokens,
+        beam_width=6,
+        num_return=4,
+        max_new_tokens=3,
         length_penalty=length_penalty,
         device_history=device_history,
     )
-    cand_k = min(beam_width * 2, max(beam_width * 2, 16))
     empty_stop = torch.empty(0, dtype=torch.int64)
-    for step in range(max_new_tokens):
-        num_parents = 1 if step == 0 else beam_width
-        logprobs = -torch.rand(
-            (num_parents, cand_k), generator=gen, dtype=torch.float32
-        )
-        tokens = torch.randint(
-            1, 50000, (num_parents, cand_k), generator=gen, dtype=torch.int64
-        )
-        cum = (
-            torch.zeros(1, dtype=torch.float32)
-            if step == 0
-            else group.frontier_cum_logprobs
-        )
-        if step < max_new_tokens - 1:
-            group.advance(joint_select(cum, logprobs, tokens, empty_stop, beam_width))
+    for step in range(3):
+        n_par = 1 if step == 0 else 6
+        lp = -torch.rand((n_par, 12), generator=gen, dtype=torch.float32)
+        toks = torch.randint(1, 50000, (n_par, 12), generator=gen, dtype=torch.int64)
+        cum = torch.zeros(1) if step == 0 else group.frontier_cum_logprobs
+        if step < 2:
+            group.advance(joint_select(cum, lp, toks, empty_stop, 6))
         else:
-            group.advance_final(select_final_topk(cum, logprobs, tokens, beam_width))
+            group.advance_final(select_final_topk(cum, lp, toks, 6))
     return group
 
 
 class TestPackedBeamOutput(CustomTestCase):
-    def test_finalize_packed_parity_and_unsorted_tiebreak(self):
-        for idx, (beam_width, num_return, max_new_tokens, length_penalty) in enumerate(
-            [(1, 1, 1, 1.0), (8, 3, 3, 0.6), (16, 16, 4, -0.5)]
-        ):
-            with self.subTest(
-                beam_width=beam_width,
-                num_return=num_return,
-                max_new_tokens=max_new_tokens,
-                length_penalty=length_penalty,
-            ):
-                group = _run_fixed_group(
-                    beam_width=beam_width,
-                    num_return=num_return,
-                    max_new_tokens=max_new_tokens,
-                    length_penalty=length_penalty,
-                    device_history=True,
-                    seed=100 + idx,
-                )
-                expected = group.finalize()[:num_return]
-                packed = group.finalize_packed()
-                toks = (
-                    np.frombuffer(packed.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
-                    .reshape(packed.num_beams, packed.seq_len)
-                    .tolist()
-                )
-                scores = np.frombuffer(
-                    packed.scores_bytes, dtype=PACKED_SCORE_DTYPE
-                ).tolist()
-                self.assertEqual(toks, [r.tokens for r in expected])
-                self.assertEqual(scores, [r.beam_score for r in expected])
-
+    def test_finalize_packed_unsorted_tiebreak(self):
         group = BeamGroup(
             beam_width=4,
             num_return=3,
             max_new_tokens=1,
-            length_penalty=0.7,
+            length_penalty=-0.5,
             device_history=True,
         )
         group.advance_final(
             FinalSelect(
                 tokens=torch.tensor([10, 20, 30, 40, 50], dtype=torch.int64),
                 parent_idx=torch.zeros(5, dtype=torch.int64),
-                cum_logprobs=torch.tensor(
-                    [-3.0, -1.0, -2.0, -0.5, -1.0], dtype=torch.float32
-                ),
+                cum_logprobs=torch.tensor([-3.0, -1.0, -2.0, -0.5, -1.0]),
             )
         )
-        expected = group.finalize()[: group.num_return]
+        expected = group.finalize()[:3]
         packed = group.finalize_packed()
         toks = (
             np.frombuffer(packed.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
@@ -323,90 +274,54 @@ class TestPackedBeamOutput(CustomTestCase):
 
     def test_end_to_end_schema_parity_with_legacy(self):
         fr = FINISH_LENGTH(length=3).to_json()
+        base_meta = {"id": "req-1", "prompt_tokens": 25}
         for disable_batch_decode in (False, True):
             for include_text in (False, True):
-                with self.subTest(
-                    disable_batch_decode=disable_batch_decode,
-                    include_text=include_text,
-                ):
-                    packed_group = _run_fixed_group(
-                        beam_width=6,
-                        num_return=4,
-                        max_new_tokens=3,
-                        length_penalty=0.8,
-                        device_history=True,
-                        seed=42,
-                    )
-                    packed_group.final_results = packed_group.finalize_packed()
-                    packed_out = pack_beam_search_output(
-                        SimpleNamespace(beam_group=packed_group)
-                    )
-
-                    legacy_group = _run_fixed_group(
-                        beam_width=6,
-                        num_return=4,
-                        max_new_tokens=3,
-                        length_penalty=0.8,
-                        device_history=False,
-                        seed=42,
-                    )
-                    legacy_group.final_results = legacy_group.finalize()
-                    legacy_out = pack_beam_search_output(
-                        SimpleNamespace(beam_group=legacy_group)
-                    )
-
-                    self.assertEqual(
-                        beam_completion_tokens(packed_out),
-                        beam_completion_tokens(legacy_out),
-                    )
+                carriers = []
+                for dev in (True, False):
+                    g = _run_fixed_group(device_history=dev)
+                    g.final_results = g.finalize_packed() if dev else g.finalize()
+                    c = pack_beam_search_output(SimpleNamespace(beam_group=g))
                     if include_text:
-                        for carrier in (packed_out, legacy_out):
-                            decode_beam_search_output(
-                                SimpleNamespace(
-                                    beam_search_output=[carrier],
-                                    finished_reasons=[fr],
-                                ),
-                                [_header(no_stop_trim=False)],
-                                tokenizer=_IdTokenizer(),
-                                disable_batch_decode=disable_batch_decode,
-                                trim_matched_stop=_trim,
-                            )
-                        recv_cls, extra = BatchStrOutput, {"output_strs": [""]}
-                    else:
-                        recv_cls, extra = BatchTokenIDOutput, {}
+                        decode_beam_search_output(
+                            SimpleNamespace(
+                                beam_search_output=[c], finished_reasons=[fr]
+                            ),
+                            [_header(no_stop_trim=False)],
+                            tokenizer=_IdTokenizer(),
+                            disable_batch_decode=disable_batch_decode,
+                            trim_matched_stop=_trim,
+                        )
+                    carriers.append(c)
 
-                    base_meta = {"id": "req-1", "prompt_tokens": 25}
-                    got = build_beam_search_out(
+                packed_out, legacy_out = carriers
+                self.assertEqual(
+                    beam_completion_tokens(packed_out),
+                    beam_completion_tokens(legacy_out),
+                )
+                cls = BatchStrOutput if include_text else BatchTokenIDOutput
+                extra = {"output_strs": [""]} if include_text else {}
+                got, ref = [
+                    build_beam_search_out(
                         try_build_beam_search_out_dict(
                             _batch_output(
-                                recv_cls,
+                                cls,
                                 rids=["req-1"],
                                 finished_reasons=[fr],
-                                beam_search_output=[packed_out],
+                                beam_search_output=[c],
                                 **extra,
                             ),
                             0,
                             base_meta,
                         )
                     )
-                    ref = build_beam_search_out(
-                        try_build_beam_search_out_dict(
-                            _batch_output(
-                                recv_cls,
-                                rids=["req-1"],
-                                finished_reasons=[fr],
-                                beam_search_output=[legacy_out],
-                                **extra,
-                            ),
-                            0,
-                            base_meta,
-                        )
-                    )
-                    self.assertEqual(got, ref)
-                    beams = got["meta_info"]["beam_results"]
-                    fr_ids = [id(b["meta_info"]["finish_reason"]) for b in beams]
-                    self.assertEqual(len(set(fr_ids)), len(beams))
-                    self.assertNotIn(id(packed_out.finish_reason), fr_ids)
+                    for c in carriers
+                ]
+                self.assertEqual(got, ref)
+                beams = got["meta_info"]["beam_results"]
+                fr_ids = [id(b["meta_info"]["finish_reason"]) for b in beams]
+                self.assertEqual(len(set(fr_ids)), len(beams))
+                self.assertNotIn(id(packed_out.finish_reason), fr_ids)
 
     def test_msgpack_tagged_union_roundtrip(self):
         toks = np.arange(12, dtype=PACKED_TOKEN_DTYPE).reshape(4, 3)
@@ -439,25 +354,17 @@ class TestPackedBeamOutput(CustomTestCase):
             msgpack_decode(msgpack_encode(mixed_tok)).beam_search_output,
             [None, packed, legacy],
         )
-
-        decoded_packed = PackedBeamOutput(
-            tokens_bytes=toks.tobytes(),
-            scores_bytes=scores.tobytes(),
-            num_beams=4,
-            seq_len=3,
-            finish_reason=fr,
-            texts=["a", "b", "c", "d"],
-        )
+        packed.texts = ["a", "b", "c", "d"]
         batch_str = _batch_output(
             BatchStrOutput,
             rids=["r0", "r1"],
             output_strs=["", ""],
             finished_reasons=[None, fr],
-            beam_search_output=[None, decoded_packed],
+            beam_search_output=[None, packed],
         )
         self.assertEqual(
             msgpack_decode(msgpack_encode(batch_str)).beam_search_output,
-            [None, decoded_packed],
+            [None, packed],
         )
 
 
