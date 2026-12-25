@@ -36,7 +36,9 @@ class Serving(msgspec.Struct):
         "requests. Disabled by default; unsupported with prefill-decode "
         "disaggregation. Storage has no TTL or size limit.",
     ] = False
-    tokenizer_path: A[Optional[str], "The path of the tokenizer."] = None
+    tokenizer_path: A[
+        Optional[str], Arg(help="The path of the tokenizer.", resolvable=True)
+    ] = None
     tokenizer_mode: A[
         str,
         Arg(
@@ -186,7 +188,10 @@ class Serving(msgspec.Struct):
     ] = "default"
     chat_template: A[
         Optional[str],
-        "The buliltin chat template name or the path of the chat template file. This is only used for OpenAI-compatible API server.",
+        Arg(
+            help="The builtin chat template name or path to a template file for the OpenAI-compatible API server.",
+            resolvable=True,
+        ),
     ] = None
     trust_request_chat_template: A[
         bool,

@@ -3145,6 +3145,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
 
 multimodal_model_archs = [
     "CLIPModel",
+    "LlavaLlamaModel",
     "Cohere2VisionForConditionalGeneration",
     "Cosmos3EdgeForConditionalGeneration",
     "Cosmos3ForConditionalGeneration",
@@ -3335,6 +3336,7 @@ def is_multimodal_chunked_prefill_supported(model_architectures: List[str]):
         "Grok1VForCausalLM",
         "Grok1AForCausalLM",
         "LlavaLlamaForCausalLM",
+        "LlavaLlamaModel",
         "MllamaForConditionalGeneration",
         "MossVLForConditionalGeneration",
         "CLIPModel",

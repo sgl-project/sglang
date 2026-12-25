@@ -577,6 +577,25 @@ def _get_quant_config(
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)
     ]
     if len(quant_config_files) == 0:
+        hf_config = model_config.hf_config
+        if (
+            model_config.quantization == "awq"
+            and getattr(hf_config, "model_type", None) == "llava_llama"
+            and getattr(hf_config, "architectures", None) == ["LlavaLlamaModel"]
+            and getattr(getattr(hf_config, "vision_config", None), "model_type", None)
+            == "siglip_vision_model"
+            and getattr(hf_config, "mm_projector_type", None) == "mlp_downsample"
+        ):
+            # VILA1.5 AWQ is a TinyChat .pt export and does not ship the
+            # quant_config.json required by the generic AWQ loader.
+            return quant_cls.from_config(
+                {
+                    "bits": 4,
+                    "group_size": 128,
+                    "zero_point": True,
+                    "modules_to_not_convert": ["lm_head"],
+                }
+            )
         if (
             model_config.quantization == "modelopt_mixed"
             and hf_quant_config is not None
@@ -1029,9 +1048,14 @@ def filter_duplicate_safetensors_files(
     # to identify weights that we should use.
     with open(index_file_name) as f:
         weight_map = json.load(f)["weight_map"]
+    weight_folder = (
+        hf_folder
+        if os.path.isabs(index_file)
+        else os.path.join(hf_folder, os.path.dirname(index_file))
+    )
     weight_files_in_index = set()
     for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
+        weight_files_in_index.add(os.path.join(weight_folder, weight_map[weight_name]))
     # Fail fast if the index references shard files missing from the directory
     # listing or from disk (e.g. an incomplete download, or stale FUSE/cache
     # metadata where stat and readdir disagree). For subfolder-scoped loads,
