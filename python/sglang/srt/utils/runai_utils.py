@@ -62,44 +62,22 @@ def read_safetensors_header(path: str) -> dict:
             return FileChunks.contiguous(0, path, offset, [size])
         return FileChunks(0, path, offset, [size])
 
-    credentials = None
-    if (
-        path.lower().startswith("s3://")
-        and os.getenv("RUNAI_STREAMER_S3_ENDPOINT") is None
-        and os.getenv("AWS_ENDPOINT_URL") is not None
-    ):
-        try:
-            from runai_model_streamer.s3_utils.s3_utils import S3Credentials
-
-            credentials = S3Credentials(endpoint=os.getenv("AWS_ENDPOINT_URL"))
-        except ImportError:
-            pass
-
-    stream_kwargs: dict = {"device": "cpu"}
-    if credentials is not None:
-        stream_kwargs["credentials"] = credentials
-
     with FileStreamer() as fs:
-        fs.stream_files([_make_chunk(0, 8)], **stream_kwargs)
-        raw_len = b""
-        for _, _, buf in fs.get_chunks():
-            raw_len = buf.numpy().tobytes()
-        if len(raw_len) < 8:
-            raise ValueError(f"Truncated safetensors file: {path}")
-        (header_len,) = struct.unpack("<Q", raw_len)
+
+        def _read(offset: int, size: int) -> bytes:
+            fs.stream_files([_make_chunk(offset, size)])
+            data = b"".join(buf.numpy().tobytes() for _, _, buf in fs.get_chunks())
+            if len(data) < size:
+                raise ValueError(
+                    f"Truncated safetensors read in {path}: "
+                    f"expected {size} bytes at offset {offset}, got {len(data)}"
+                )
+            return data
+
+        (header_len,) = struct.unpack("<Q", _read(0, 8))
         if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
             raise ValueError(f"Invalid safetensors header size {header_len} in {path}")
-
-        fs.stream_files([_make_chunk(8, header_len)], **stream_kwargs)
-        raw_header = b""
-        for _, _, buf in fs.get_chunks():
-            raw_header = buf.numpy().tobytes()
-        if len(raw_header) < header_len:
-            raise ValueError(
-                f"Truncated safetensors header in {path}: "
-                f"expected {header_len} bytes, got {len(raw_header)}"
-            )
-        return json.loads(raw_header)
+        return json.loads(_read(8, header_len))
 
 
 class ObjectStorageModel:
