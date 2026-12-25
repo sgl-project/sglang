@@ -642,6 +642,7 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
         block_size=4,
         _target_tp_rank=1,
         selector=None,
+        xpress=None,
         lilicorr=None,
         corrector=object(),
         domino_candidate_pool_size=2048,

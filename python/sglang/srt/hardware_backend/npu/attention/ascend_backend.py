@@ -78,6 +78,11 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_lens,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+)
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -194,6 +199,14 @@ class ForwardMetadata:
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
     dcp_spec_block_tables: Optional[torch.Tensor] = None
     index_k_prefill_gather_plan: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+
+    # Pre-planned quant_lightning_indexer (v2) inputs, computed once per
+    # forward batch in init_forward_metadata and shared by all DSA indexer
+    # layers of this batch (None when the quant indexer is not active or the
+    # backend did not pre-plan, e.g. cuda-graph capture).
+    quant_indexer_cu_seqlens_q: Optional[torch.Tensor] = None
+    quant_indexer_seqused_k: Optional[torch.Tensor] = None
+    quant_indexer_metadata: Optional[torch.Tensor] = None
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
@@ -471,6 +484,41 @@ class AscendAttnBackend(AttentionBackend):
                 in model_runner.model_config.hf_config.architectures
             ):
                 self.use_native_sdpa = True
+        # DSA quantized indexer (quant_lightning_indexer v2) constants, used
+        # to pre-plan the per-batch metadata in init_forward_metadata. The
+        # pre-plan only serves the v2 op (quant modes 1/3/5); the INT8 recipe
+        # (mode 0) runs the self-contained v1 npu_quant_lightning_indexer op,
+        # which reads none of this metadata, so keep it disabled there.
+        self.quant_indexer_enabled = (
+            self.use_mla
+            and getattr(model_runner.token_to_kv_pool, "index_k_scale_buffer", None)
+            is not None
+            and getattr(model_runner.token_to_kv_pool, "indexer_quant_mode", None)
+            in (QUANT_MODE_TOKEN_FP8, QUANT_MODE_MXFP8, QUANT_MODE_MXFP4)
+        )
+        if self.quant_indexer_enabled:
+            from sglang.srt.configs.model_config import (
+                get_dsa_index_head_dim,
+                get_dsa_index_n_heads,
+                get_dsa_index_topk,
+            )
+
+            hf_config = model_runner.model_config.hf_config
+            self.quant_indexer_n_heads = get_dsa_index_n_heads(hf_config)
+            self.quant_indexer_topk = get_dsa_index_topk(hf_config)
+            self.quant_indexer_head_dim = get_dsa_index_head_dim(hf_config)
+            # quant_lightning_indexer (v2) quant_mode of the indexer cache
+            # (1 = token-wise FP8 + FP32 scale, 3 = block-32 MXFP8 + E8M0,
+            # 5 = block-32 MXFP4 + E8M0), picked at pool-build time from
+            # --indexer-kv-cache-dtype.
+            self.quant_indexer_quant_mode = getattr(
+                model_runner.token_to_kv_pool, "indexer_quant_mode", QUANT_MODE_MXFP8
+            )
+        else:
+            self.quant_indexer_n_heads = None
+            self.quant_indexer_topk = None
+            self.quant_indexer_head_dim = None
+            self.quant_indexer_quant_mode = QUANT_MODE_MXFP8
         self.native_attn = AscendTorchNativeAttnBackend()
         self.graph_metadata = {}
         # Pool refs — captured at construction so they survive deletion of the
@@ -857,6 +905,61 @@ class AscendAttnBackend(AttentionBackend):
             torch.where(page_starts < metadata.seq_lens[:bs, None], pages, 0)
         )
 
+    def _plan_quant_indexer_metadata(self, forward_batch: ForwardBatch) -> None:
+        # Pre-plan the quant_lightning_indexer (v2) task list once per
+        # forward batch; every DSA indexer layer of this step reads it from
+        # forward_metadata instead of calling the metadata op per layer.
+        # CP prefill takes the legacy op path in the indexer and never calls
+        # quant_lightning_indexer, so it is skipped here. getattr: tests may
+        # build the backend via __new__ without running __init__.
+        if not getattr(self, "quant_indexer_enabled", False):
+            return
+        if (
+            forward_batch.forward_mode.is_extend()
+            and forward_batch.attn_cp_metadata is not None
+        ):
+            return
+        base_q = self.forward_metadata.actual_seq_lengths_q
+        if base_q is None:  # plain extend: cumsum of per-seq q lengths
+            base_q = forward_batch.extend_seq_lens.int().cumsum(0)
+        # NPU cumsum upcasts int32 -> int64; the op requires int32
+        # cu_seqlens_q.
+        base_q = base_q.to(torch.int32)
+        fm = self.forward_metadata
+        fm.quant_indexer_cu_seqlens_q = torch.cat([base_q.new_zeros(1), base_q])
+        if fm.seq_lens_cpu_int is not None:
+            fm.quant_indexer_seqused_k = fm.seq_lens_cpu_int.to(
+                self.device, dtype=torch.int32
+            )
+        elif fm.seq_lens is not None:
+            # Mirrorless (seq_lens_cpu not published): the device lengths
+            # already carry the draft offset applied above for spec decode
+            # (the same adjustment the mirror gets) and are the same source
+            # FIA and the indexer's inline fallback consume.
+            fm.quant_indexer_seqused_k = fm.seq_lens.to(self.device, dtype=torch.int32)
+        else:
+            # No length source: leave unplanned so the indexer falls back to
+            # per-layer inline metadata planning.
+            return
+        fm.quant_indexer_metadata = (
+            torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
+                self.quant_indexer_n_heads,
+                1,
+                self.quant_indexer_head_dim,
+                self.quant_indexer_topk,
+                self.quant_indexer_quant_mode,
+                cu_seqlens_q=fm.quant_indexer_cu_seqlens_q,
+                seqused_k=fm.quant_indexer_seqused_k,
+                batch_size=int(fm.quant_indexer_seqused_k.numel()),
+                max_seqlen_q=-1,
+                max_seqlen_k=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+            )
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         layout = self._get_ragged_verify_layout(forward_batch)
@@ -889,7 +992,6 @@ class AscendAttnBackend(AttentionBackend):
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
         ):
-            seq_lens_max = forward_batch.seq_lens.max()
             if forward_batch.forward_mode.is_target_verify():
                 if (
                     forward_batch.spec_algorithm is not None
@@ -908,21 +1010,26 @@ class AscendAttnBackend(AttentionBackend):
                     seq_lens_max = (
                         forward_batch.seq_lens_cpu.max().item() + spec_tokens_per_req
                     )
-            elif (
-                forward_batch.forward_mode.is_decode_or_idle()
-                and forward_batch.spec_info is not None
-            ):
-                seq_lens_max = forward_batch.seq_lens.max()
-                seq_lens_max += self.speculative_step_id + 1
+            elif forward_batch.forward_mode == ForwardMode.EXTEND:
+                # Prefill publishes the sequence lengths on both devices.
+                # A device scalar used as a slice bound would synchronize.
+                seq_lens_max = forward_batch.seq_lens_cpu.max().item()
             else:
                 seq_lens_max = forward_batch.seq_lens.max()
+                if (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    and forward_batch.spec_info is not None
+                ):
+                    seq_lens_max += self.speculative_step_id + 1
             self.forward_metadata.block_tables = (
                 self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, :seq_lens_max
                 ][:, :: self.page_size]
                 // self.page_size
             )
-            if self.is_hybrid_swa:
+            # Encoder replay keeps SWA in the request window, so the paged
+            # full-to-SWA mapping does not exist.
+            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
                 self.forward_metadata.block_tables_swa = (
                     (
                         self.full_to_swa_index_mapping[
@@ -978,8 +1085,11 @@ class AscendAttnBackend(AttentionBackend):
             )
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
+            extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
             self.forward_metadata.extend_seq_lens_cpu_int = (
-                forward_batch.extend_seq_lens.cpu().int()
+                torch.tensor(extend_seq_lens_cpu, dtype=torch.int32, device="cpu")
+                if extend_seq_lens_cpu is not None
+                else forward_batch.extend_seq_lens.cpu().int()
             )
         if not dense_mla_dcp_partial:
             if forward_batch.seq_lens is not None:
@@ -1144,6 +1254,8 @@ class AscendAttnBackend(AttentionBackend):
                     dcp_packed_kv_lens(
                         forward_batch, dcp_metadata.extend_gather_plan, self.device
                     )
+
+        self._plan_quant_indexer_metadata(forward_batch)
 
         if (
             self.use_mla
@@ -1542,7 +1654,7 @@ class AscendAttnBackend(AttentionBackend):
             max_len = attention_kv_lens_cpu.max().item()
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
 
-            if self.is_hybrid_swa:
+            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
                 full_page_locs = self.req_to_token[
                     req_pool_indices[:bs],
                     0 : max_len : self.page_size,

@@ -263,6 +263,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_moe_a2a_backend",
                     "disable_shared_experts_fusion",
                     "kv_cache_dtype",
+                    "indexer_kv_cache_dtype",
                     "reasoning_parser",
                     "tool_call_parser",
                     "default_chat_template_kwargs",
@@ -935,6 +936,158 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
         with self.assertRaises(ValueError):
             _deterministic_attention_backend(view)
+
+    def test_deterministic_dsa_runs_without_the_radix_cache(self):
+        """An accepted dsa setup on an absorbed-MLA model (GLM-5.3-Flash) must neither be
+        refused nor keep the radix cache: an extend from a cached prefix is not yet
+        verified to give a cold run's bits there."""
+        from sglang.srt.arg_groups import attention_hook
+
+        view = SimpleNamespace(
+            rl_on_policy_target=None,
+            enable_deterministic_inference=True,
+            enable_aiter_allreduce_fusion=False,
+            enable_mixed_chunk=False,
+            model_path="amd/GLM-5.3-Flash-Quark-MXFP4",
+            attention_backend="dsa",
+            tp_size=1,
+        )
+        declared = {}
+        hf_config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        with (
+            patch.object(attention_hook, "resolving_view", return_value=view),
+            patch.object(attention_hook, "resolved_view", return_value=view),
+            patch.object(attention_hook, "run_post_process_pass"),
+            patch.object(
+                attention_hook,
+                "model_config_of",
+                return_value=SimpleNamespace(hf_config=hf_config),
+            ),
+            patch.object(
+                attention_hook,
+                "declare_resolution",
+                side_effect=lambda _args, _source, **fields: declared.update(fields),
+            ),
+        ):
+            attention_hook.handle_deterministic_inference(SimpleNamespace())
+        self.assertIs(declared.get("disable_radix_cache"), True)
+
+    def test_deterministic_dsa_only_with_tilelang_on_gfx950(self):
+        """dsa is batch-invariant only with the TileLang prefill and decode kernels on
+        gfx950; every other dsa setup must still be refused."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        cases = [
+            # (gfx950, index_kpool, dsa prefill, dsa decode, speculative, accepted)
+            (True, 4, "tilelang", "tilelang", None, True),
+            (False, 4, "tilelang", "tilelang", None, False),
+            (True, 1, "tilelang", "tilelang", None, False),  # no pooled indexer
+            (True, 4, "flashmla_sparse", "tilelang", None, False),
+            (True, 4, "tilelang", None, None, False),
+            (True, 4, "tilelang", "tilelang", "EAGLE", False),
+        ]
+        for gfx950, kpool, prefill, decode, spec, accepted in cases:
+            with (
+                self.subTest(
+                    gfx950=gfx950,
+                    kpool=kpool,
+                    prefill=prefill,
+                    decode=decode,
+                    spec=spec,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+                    return_value=gfx950,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides._dsa_index_kpool",
+                    return_value=kpool,
+                ),
+            ):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        enable_deterministic_inference=True,
+                        attention_backend="dsa",
+                        prefill_attention_backend=None,
+                        decode_attention_backend=None,
+                        dsa_prefill_backend=prefill,
+                        dsa_decode_backend=decode,
+                        speculative_algorithm=spec,
+                    )
+                )
+                if accepted:
+                    self.assertEqual(_deterministic_attention_backend(view), {})
+                else:
+                    with self.assertRaisesRegex(ValueError, "dsa"):
+                        _deterministic_attention_backend(view)
+
+    def test_deterministic_dsa_cuda_requires_sgl_kernel_topk_and_flashmla(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        cases = [
+            # (prefill, decode, topk, spec, spec_topk, accepted)
+            ("flashmla_sparse", "flashmla_kv", "sgl-kernel", None, "sgl-kernel", True),
+            (
+                "flashmla_sparse",
+                "flashmla_sparse",
+                "sgl-kernel",
+                None,
+                "sgl-kernel",
+                True,
+            ),
+            ("flashmla_kv", "flashmla_kv", "sgl-kernel", None, "sgl-kernel", True),
+            ("flashmla_auto", "flashmla_kv", "sgl-kernel", None, "sgl-kernel", True),
+            ("flashmla_sparse", "flashmla_kv", "flashinfer", None, "sgl-kernel", False),
+            ("flashmla_sparse", "flashmla_kv", "torch", None, "sgl-kernel", False),
+            ("trtllm", "trtllm", "sgl-kernel", None, "sgl-kernel", False),
+            (
+                "flashmla_sparse",
+                "flashmla_kv",
+                "sgl-kernel",
+                "EAGLE",
+                "flashinfer",
+                False,
+            ),
+        ]
+        platform = SimpleNamespace(is_cuda=True)
+        for prefill, decode, topk, spec, spec_topk, accepted in cases:
+            with (
+                self.subTest(
+                    prefill=prefill,
+                    decode=decode,
+                    topk=topk,
+                    spec=spec,
+                    spec_topk=spec_topk,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+                    return_value=False,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.get_platform",
+                    return_value=platform,
+                ),
+            ):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        enable_deterministic_inference=True,
+                        attention_backend="dsa",
+                        prefill_attention_backend=None,
+                        decode_attention_backend=None,
+                        dsa_prefill_backend=prefill,
+                        dsa_decode_backend=decode,
+                        dsa_topk_backend=topk,
+                        speculative_algorithm=spec,
+                        speculative_dsa_topk_backend=spec_topk,
+                    )
+                )
+                if accepted:
+                    self.assertEqual(_deterministic_attention_backend(view), {})
+                else:
+                    with self.assertRaisesRegex(ValueError, "dsa"):
+                        _deterministic_attention_backend(view)
 
     def test_deterministic_incompatible_phase_backend_raises(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1931,7 +2084,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 qsa_indexer_dtype=None,
                 kv_cache_dtype="auto",
                 attn_cp_size=1,
-                enable_nvidia_megakernel=False,
+                enable_megakernel=False,
                 enable_hierarchical_cache=False,
                 enable_lmcache=False,
                 prefill_only_disable_kv_cache=False,
@@ -2011,7 +2164,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
         for feature in (
             dict(attn_cp_size=2),
-            dict(enable_nvidia_megakernel=True),
+            dict(enable_megakernel=True),
             dict(disaggregation_mode="prefill"),
             dict(enable_hierarchical_cache=True),
             dict(enable_lmcache=True),
@@ -2371,6 +2524,28 @@ class TestQwen3VLHopperServingOverrides(CustomTestCase):
         )
         self.assertEqual(envs.SGLANG_VLM_CACHE_SIZE_MB.get(), 0)
         self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+    @patch.object(
+        qwen3_vl_module,
+        "large_hopper_qwen3_vl_model_type",
+        return_value="qwen3_vl",
+    )
+    def test_only_the_gpu_embedding_cache_gives_up_cuda_ipc(self, _mock_model_type):
+        """The preprocess cache holds host copies, so turning it on keeps the
+        GPU feature transport; the GPU embedding cache still turns it off."""
+        updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(
+            self._args(mm_preprocess_cache_size_mb=4096), None
+        )
+        self.assertEqual(updates["mm_feature_transport"], "cuda_ipc")
+        self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+        envs.SGLANG_MM_FEATURE_CACHE_MB.clear()
+        envs.SGLANG_VLM_CACHE_SIZE_MB.set(1024)
+        updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(
+            self._args(mm_preprocess_cache_size_mb=4096), None
+        )
+        self.assertNotIn("mm_feature_transport", updates)
+        self.assertFalse(envs.SGLANG_MM_FEATURE_CACHE_MB.is_set())
 
 
 def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None):

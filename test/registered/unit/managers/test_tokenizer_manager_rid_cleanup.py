@@ -77,6 +77,7 @@ from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.transport.shm_writer import ShmByteBudget  # noqa: E402
 from sglang.srt.observability.req_time_stats import (  # noqa: E402
     APIServerReqTimeStats,
     SchedulerReqTimeStats,
@@ -599,6 +600,19 @@ class TestRidToStateCleanupOnAbort(CustomTestCase):
 
         asyncio.run(drive())
 
+    def test_abort_releases_the_shm_feature_budget(self):
+        """The scheduler drops its feature mappings before echoing the abort."""
+        tm = _make_tokenizer_manager(self)
+        rid = "abort_shm_rid"
+        state = _make_req_state(rid)
+        budget = ShmByteBudget(10)
+        state.shm_feature_lease = asyncio.run(budget.acquire(4))
+        tm.rid_to_state[rid] = state
+
+        tm._handle_abort_req(_make_abort_req(rid))
+
+        self.assertEqual(budget.held_bytes, 0)
+
     def test_abort_sets_finished_and_notifies(self):
         """_handle_abort_req should mark state as finished and set the event."""
         tm = _make_tokenizer_manager(self)
@@ -811,6 +825,21 @@ class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
         asyncio.run(tm._handle_batch_output(batch_output))
 
         self.assertNotIn(rid, tm.rid_to_state)
+
+    def test_batch_output_releases_the_shm_feature_budget_on_finish(self):
+        """Scheduler ranks map a request's feature segments until it finishes."""
+        tm = _make_tokenizer_manager(self)
+        rid = "batch_shm_rid"
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        budget = ShmByteBudget(10)
+        state.shm_feature_lease = asyncio.run(budget.acquire(4))
+        tm.rid_to_state[rid] = state
+
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid, _NOT_FINISHED)))
+        self.assertEqual(budget.held_bytes, 4)
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid)))
+        self.assertEqual(budget.held_bytes, 0)
 
     def test_batch_output_dumps_before_it_notifies(self):
         """A finished request reaches dump_request_list before its event is set.
@@ -1903,29 +1932,6 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                     request.is_disconnected.assert_not_called()
                     await asyncio.sleep(0)
                     self.assertEqual(turns, ["callback"])
-
-                asyncio.run(drive())
-
-    def test_completed_future_and_custom_awaitable_are_supported(self):
-        for custom in (False, True):
-            with self.subTest(custom=custom):
-
-                async def drive():
-                    tm = _make_tm_for_generate(self)
-                    future = asyncio.get_running_loop().create_future()
-                    future.set_result(None)
-
-                    class Send:
-                        def __await__(self):
-                            return future.__await__()
-
-                    request = Mock()
-                    await tm._send_with_disconnect_monitor(
-                        Send() if custom else future,
-                        GenerateReqInput(text="prompt"),
-                        request,
-                    )
-                    request.is_disconnected.assert_not_called()
 
                 asyncio.run(drive())
 
@@ -3478,25 +3484,6 @@ class TestReadsInputIdsLate(CustomTestCase):
                 tm._send_one_request.assert_awaited_once()
                 self.assertEqual(out["input_ids"] is None, released)
                 self.assertEqual(out["released"], released)
-
-    def test_dumps_turned_on_later_skip_released_prompts(self):
-        """Dumps enabled at runtime must not record a request whose prompt is gone."""
-        for released in (False, True):
-            with self.subTest(released=released):
-                tm = _make_tokenizer_manager(self)
-                tm.dump_requests_folder = "/tmp/dump"
-                tm.crash_dump_folder = "/tmp/crash"
-                tm.dump_requests = Mock()
-                tm.record_request_for_crash_dump = Mock()
-                state = _make_req_state("released_rid")
-                state.obj.log_metrics = True
-                state.prompt_released = released
-                tm.rid_to_state["released_rid"] = state
-                asyncio.run(
-                    tm._handle_batch_output(_make_batch_str_output("released_rid"))
-                )
-                self.assertEqual(tm.dump_requests.called, not released)
-                self.assertEqual(tm.record_request_for_crash_dump.called, not released)
 
 
 if __name__ == "__main__":

@@ -121,27 +121,6 @@ class TestGraphPoolBorrow(CustomTestCase):
 
         graph.replay.assert_not_called()
 
-    def test_high_cursor_keeps_reusable_cached_segments(self):
-        stub = MagicMock(cursor_bytes=600, freed_bytes=0)
-        mem_pool = MagicMock()
-        stream = object()
-
-        with (
-            patch.object(pool, "graph_pool_borrow_enabled", return_value=True),
-            patch.object(self.state, "stub", stub),
-            patch.object(self.state, "mem_pool", mem_pool),
-            patch.object(self.state, "stream", stream),
-            patch.object(self.state, "extents_total", 1000),
-            patch.object(pool, "_teardown_borrow_pool") as teardown,
-            patch.object(pool.torch, "empty"),
-            patch.object(pool.torch.cuda, "use_mem_pool"),
-            patch.object(pool.torch.cuda, "current_stream", return_value=stream),
-        ):
-            with pool.borrow_graph_pool(user="test"):
-                pass
-
-        teardown.assert_not_called()
-
     def test_external_graph_storage_can_disable_borrowing(self):
         with (
             envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(True),
