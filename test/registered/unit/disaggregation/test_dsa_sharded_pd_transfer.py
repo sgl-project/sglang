@@ -1,20 +1,33 @@
-"""CPU byte-exact tests of page-sharded target/draft DSA PD transfer.
+"""CPU byte-exact tests of page-sharded and layer-split DSA PD transfer.
 
 Exercise the production owner filter and Mooncake and NIXL descriptor builders with a
 memory-copy transport. No GPU, RDMA engine or model weights are required.
 """
 
 import ctypes
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
 
-from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferMetric, StateType
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.base.conn import (
+    KVArgs,
+    KVPoll,
+    KVTransferMetric,
+    StateType,
+)
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVBootstrapServer,
+    MooncakeKVManager,
+    MooncakeKVReceiver,
+    MooncakeKVSender,
+)
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import (
     attach_mooncake_transport,
@@ -22,9 +35,9 @@ from sglang.test.mooncake_utils import (
     peer_layout,
 )
 from sglang.test.nixl_utils import nixl_peer, nixl_peer_layout
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, find_available_port
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 _ROOM = 7
 _INDEX_PAGE_BYTES = 64 * (128 + 4)
@@ -202,6 +215,163 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         expected = np.full_like(dst[0], 0xA5)
         expected[7] = src[0][0]  # logical page 3 on rank 3 is local page 0
         np.testing.assert_array_equal(dst[0], expected)
+
+
+class TestDSALayerSplitPDTransfer(CustomTestCase):
+    """Each prefill CP rank owns the latent KV and index-K of its own layers, so
+    a decode rank needs both from every CP rank."""
+
+    KV_BYTES, INDEX_BYTES, PAGES, LAYERS = 64, 33, 8, 4
+
+    def _rank(self, mode, engine_rank, first_layer, kv, index, *, attn_tp, attn_cp):
+        aux = np.zeros((1, 8), np.uint8)
+        # Runs after teardown(): the transfer threads hold raw pointers to these.
+        self.addCleanup(lambda: (kv, index, aux))
+        args = KVArgs()
+        args.engine_rank = engine_rank
+        args.kv_data_ptrs = [x.ctypes.data for x in kv]
+        args.kv_data_lens = [x.nbytes for x in kv]
+        args.kv_item_lens = [self.KV_BYTES] * len(kv)
+        args.kv_layer_ids = []
+        args.num_draft_entries = 0
+        args.kv_cache_dtype_str = "fp8_e4m3"
+        args.aux_data_ptrs = [aux.ctypes.data]
+        args.aux_data_lens = args.aux_item_lens = [aux.nbytes]
+        args.state_types = [StateType.DSA]
+        args.state_sub_pools = args.state_wire_keys = args.state_window_tails = [None]
+        args.state_data_ptrs = [[x.ctypes.data for x in index]]
+        args.state_data_lens = [[x.nbytes for x in index]]
+        args.state_item_lens = [[self.INDEX_BYTES] * len(index)]
+        args.state_layer_ids = args.state_dim_per_tensor = [[]]
+        args.state_slice_outer_counts = args.state_conv_shard_groups = [[]]
+        args.is_hybrid_mla_backend = False
+        args.swa_kv_cache_layout = None
+        args.gpu_id = args.pp_rank = args.system_dp_rank = 0
+        args.kv_head_num = args.total_kv_head_num = 1
+        args.page_size = 1
+        args.prefill_start_layer = args.prefill_swa_start_layer = first_layer
+        args.prefill_end_layer = first_layer + len(kv)
+        (tp_size, tp_rank), (cp_size, cp_rank) = attn_tp, attn_cp
+        with get_parallel().override(
+            tp_size=tp_size * cp_size,
+            tp_rank=cp_rank * tp_size + tp_rank,
+            moe_tp_size=tp_size * cp_size,
+            attn_tp_size=tp_size,
+            attn_tp_rank=tp_rank,
+            attn_cp_size=cp_size,
+            attn_cp_rank=cp_rank,
+        ):
+            # Role switching polls the control socket, so teardown() can stop it.
+            server_args = SimpleNamespace(enable_pd_role_switch=True)
+            manager = MooncakeKVManager(args, mode, server_args, is_mla_backend=True)
+        self.addCleanup(manager.teardown)
+        return manager
+
+    def _wait(self, peers, status):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if all(peer.poll() == status for peer in peers):
+                return
+            time.sleep(0.01)
+        self.assertEqual([peer.poll() for peer in peers], [status] * len(peers))
+
+    def _transfer(self, *, cp_size, prefill_tp, decode_tp):
+        def copy_blocks(session, blocks):
+            for src, dst, length in blocks:
+                ctypes.memmove(dst, src, length)
+            return 0
+
+        def make_engine():
+            engine = engine_writes(copy_blocks)
+            engine.get_session_id = lambda: f"cpu:{id(engine)}"
+            engine.batch_deregister = lambda ptrs: 0
+            return engine
+
+        port = find_available_port(20000)
+        addr = f"127.0.0.1:{port}"
+        enter_scope(
+            self,
+            get_context().override_server_args(
+                host="127.0.0.1",
+                disaggregation_bootstrap_port=port,
+                disaggregation_transfer_backend="mooncake",
+            ),
+        )
+        enter_scope(
+            self,
+            get_parallel().override(
+                attn_dp_size=1,
+                attn_dp_rank=0,
+                attn_dcp_size=1,
+                attn_dcp_rank=0,
+                pp_group=None,
+                enable_dsa_cache_layer_split=True,
+            ),
+        )
+        enter_scope(
+            self,
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.get_mooncake_transfer_engine",
+                side_effect=make_engine,
+            ),
+        )
+        server = MooncakeKVBootstrapServer("127.0.0.1", port)
+        self.addCleanup(server.close)
+
+        rng = np.random.default_rng(92)
+        shape = (self.LAYERS, self.PAGES)
+        kv = rng.integers(1, 256, (*shape, self.KV_BYTES), dtype=np.uint8)
+        index = rng.integers(1, 256, (*shape, self.INDEX_BYTES), dtype=np.uint8)
+        per_rank = self.LAYERS // cp_size
+        prefills = [
+            self._rank(
+                DisaggregationMode.PREFILL,
+                cp * prefill_tp + tp,
+                cp * per_rank,
+                kv[cp * per_rank : (cp + 1) * per_rank],
+                index[cp * per_rank : (cp + 1) * per_rank],
+                attn_tp=(prefill_tp, tp),
+                attn_cp=(cp_size, cp),
+            )
+            for cp in range(cp_size)
+            for tp in range(prefill_tp)
+        ]
+        received = [(np.zeros_like(kv), np.zeros_like(index)) for _ in range(decode_tp)]
+        decodes = [
+            self._rank(
+                DisaggregationMode.DECODE,
+                tp,
+                0,
+                *received[tp],
+                attn_tp=(decode_tp, tp),
+                attn_cp=(1, 0),
+            )
+            for tp in range(decode_tp)
+        ]
+
+        src, dst = np.array([5, 6, 2], np.int32), np.array([1, 4, 3], np.int32)
+        senders = [MooncakeKVSender(mgr, addr, _ROOM) for mgr in prefills]
+        receivers = []
+        for mgr in decodes:
+            self.assertTrue(mgr.try_ensure_parallel_info(addr))
+            receivers.append(MooncakeKVReceiver(mgr, addr, _ROOM))
+            receivers[-1].init(0)
+            receivers[-1].send_metadata(dst, 0, [dst])
+        self._wait(senders, KVPoll.WaitingForInput)
+        for sender in senders:
+            sender.init(len(src), 0)
+            sender.send(src, [src])
+        self._wait(senders + receivers, KVPoll.Success)
+        for dst_kv, dst_index in received:
+            np.testing.assert_array_equal(dst_kv[:, dst], kv[:, src])
+            np.testing.assert_array_equal(dst_index[:, dst], index[:, src])
+
+    def test_wider_decode_receives_every_layer(self):
+        self._transfer(cp_size=4, prefill_tp=1, decode_tp=4)
+
+    def test_equal_attention_tp_receives_every_layer(self):
+        # Each prefill rank hears from one decode rank, not from the whole TP group.
+        self._transfer(cp_size=2, prefill_tp=2, decode_tp=2)
 
 
 class TestDSANIXLShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):

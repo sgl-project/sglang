@@ -3768,9 +3768,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
-                            state_peer_only = (
-                                self.kv_shard_state_peer_only
-                                or get_parallel().enable_dsa_cache_layer_split
+                            # Without group sharing, each layer-split rank owns
+                            # index-K that every decode rank needs.
+                            state_peer_only = self.kv_shard_state_peer_only or (
+                                get_parallel().enable_dsa_cache_layer_split
+                                and get_parallel().enable_cp_tp_group_sharing
                             )
                             is_request_peer = (
                                 not state_peer_only
