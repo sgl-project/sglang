@@ -1,23 +1,4 @@
-"""Unit tests for ``FullCudaGraphBackend.capture_one`` profiling hooks — CPU-only.
-
-These cover the changes from the "cuda graph profile traces" PR that wire the
-runner's torch profiler into the capture loop:
-
-  * When profiling is disabled, ``capture_one`` runs exactly two warmups + one
-    capture and never touches a profiler (behavior-identical to before the PR).
-  * When the runner exposes an active ``_profiler`` (per-bs capture profiling,
-    ``--enable-profile-cuda-graph`` + ``SGLANG_GRAPH_BATCH_CAPTURE``),
-    ``capture_one`` calls ``profiler.step()`` past the two warmups and once after
-    the capture (schedule ``wait=2, warmup=0, active=1``). The captured forward is
-    NOT wrapped in a ``record_function``; per-bs trace naming is handled by the
-    profiler's ``on_trace_ready`` callback instead.
-  * The ``getattr`` guards mean a runner that sets the flag but has no
-    ``_profiler`` attribute degrades gracefully (no stepping, no crash).
-
-The real capture path needs CUDA (``torch.cuda.CUDAGraph`` + device graph
-context), so those are mocked; the logic under test (call counts, ordering,
-profiler stepping) is pure-Python and runs on CPU.
-"""
+"""Unit tests for ``FullCudaGraphBackend`` capture and memory-saver wiring (CPU-only)."""
 
 import contextlib
 import unittest
@@ -39,10 +20,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
-# Sentinel: distinguishes "runner has no _profiler attribute" from
-# "_profiler is None" in the test fixtures.
-_UNSET = object()
 
 
 class _FakeGraphCtx:
@@ -76,25 +53,23 @@ def _make_backend(runner):
     return backend
 
 
-def _make_runner(*, enable_profile, profiler, num_tokens_per_bs=1, mode_name="DECODE"):
+def _make_runner(*, mode_name="DECODE"):
     device_module = SimpleNamespace(
         synchronize=mock.Mock(name="synchronize"),
         graph=mock.Mock(name="graph", side_effect=lambda **kw: _FakeGraphCtx()),
     )
-    runner = SimpleNamespace(
+    return SimpleNamespace(
         device_module=device_module,
-        num_tokens_per_bs=num_tokens_per_bs,
+        num_tokens_per_bs=1,
         capture_forward_mode=SimpleNamespace(name=mode_name),
-        enable_profile_cuda_graph=enable_profile,
+        enable_profile_cuda_graph=False,
+        _profiler=None,
     )
-    if profiler is not _UNSET:
-        runner._profiler = profiler
-    return runner
 
 
-class TestCaptureOneNoProfiling(CustomTestCase):
+class TestFullCudaGraphBackendCaptureOne(CustomTestCase):
     def test_capture_inputs_stay_alive_until_graph_reset(self):
-        backend = _make_backend(_make_runner(enable_profile=False, profiler=None))
+        backend = _make_backend(_make_runner())
         counts = torch.tensor([64, 64])
         reference = weakref.ref(counts)
         graph = mock.Mock()
@@ -111,7 +86,7 @@ class TestCaptureOneNoProfiling(CustomTestCase):
         self.assertIsNone(reference())
 
     def test_prefill_shapes_share_one_output_storage(self):
-        runner = _make_runner(enable_profile=False, profiler=None, mode_name="EXTEND")
+        runner = _make_runner(mode_name="EXTEND")
         backend = _make_backend(runner)
         backend._reuse_output_buffer = True
 
@@ -140,7 +115,7 @@ class TestCaptureOneNoProfiling(CustomTestCase):
         # A model whose forward returns a tuple of row-major tensors shares one
         # buffer per leaf, and a later output that does not match the buffer's
         # structure keeps its own storage without disturbing the shared views.
-        runner = _make_runner(enable_profile=False, profiler=None, mode_name="EXTEND")
+        runner = _make_runner(mode_name="EXTEND")
         backend = _make_backend(runner)
         backend._reuse_output_buffer = True
 
