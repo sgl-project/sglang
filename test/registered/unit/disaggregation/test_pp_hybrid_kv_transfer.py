@@ -14,11 +14,18 @@ from sglang.srt.disaggregation.prefill import (
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    is_mla_backend,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    MLATokenToKVPool,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.mori_stub import mori_stub
@@ -58,6 +65,51 @@ class TestTransferStartLayer(CustomTestCase):
             ),
             7,
         )
+
+
+class TestSlidingWindowMLATransfer(CustomTestCase):
+    """Transfer every latent entry, including the last one of an odd-sized list."""
+
+    def test_odd_lists(self):
+        pool = object.__new__(SWAKVPool)
+        pool.swa_kv_pool = object.__new__(MLATokenToKVPool)
+        for full in (MLATokenToKVPool, DSATokenToKVPool):
+            pool.full_kv_pool = object.__new__(full)
+            manager = object.__new__(MooncakeKVManager)
+            manager.is_mla_backend = is_mla_backend(pool)
+            manager.is_hybrid_mla_backend = False
+            manager.pp_size = 1
+            manager.kv_args = SimpleNamespace(
+                prefill_start_layer=0, prefill_swa_start_layer=0
+            )
+            for state, count in ((None, 3), (StateType.SWA, 5), (StateType.DSA, 3)):
+                with self.subTest(full=full, state=state):
+                    pairs = manager._generic_entry_pairs(
+                        num_src_entries=count,
+                        num_dst_entries=count,
+                        item_lens=[64] * count,
+                        dst_item_lens=[64] * count,
+                        state_type=state,
+                        force_flat=False,
+                        src_layer_ids=[],
+                        dst_layer_ids=[],
+                    )
+                    self.assertEqual(pairs, [(i, i, 64) for i in range(count)])
+
+        pool.full_kv_pool = object.__new__(MHATokenToKVPool)
+        self.assertFalse(is_mla_backend(pool))
+        pool.swa_kv_pool = object.__new__(MHATokenToKVPool)
+        self.assertFalse(is_mla_backend(pool))
+
+    def test_distinct_stage_offsets(self):
+        """A window list starts at the number of earlier window layers."""
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            prefill_start_layer=1, prefill_swa_start_layer=3, hidden_swa_kv_layers=6
+        )
+        for state, expected in ((None, [1, 2]), (StateType.SWA, [3, 4])):
+            _, dst, _ = manager.get_mla_kv_ptrs_with_pp([10, 11], list(range(6)), state)
+            self.assertEqual(dst, expected)
 
 
 class TestSwaHybridStageOffsets(CustomTestCase):
