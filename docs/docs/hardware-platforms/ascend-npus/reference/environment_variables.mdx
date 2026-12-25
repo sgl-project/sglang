@@ -33,6 +33,16 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_DSV41_FLASHMLA_PREFILL</code></td>
+      <td>Enables FlashMLA sparse prefill with TileLang paged KV dequantization (<code>load_paged_kv_cache</code>) for DeepSeek-V4.1 on Ascend 950 (arch35) using the existing 544B SWA and 320B compressed KV pools.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_FUSED_FLASHMLA_PREFILL</code></td>
+      <td>When <code>SGLANG_NPU_DSV41_FLASHMLA_PREFILL=1</code>, fuses Q-RoPE, sparse prefill attention, inverse O-RoPE, and per-32 MXFP8 quantization via <code>fused_flash_mla_prefill</code> for MXFP8 <code>wo_a</code> layers on Ascend 950.</td>
+      <td><code>true</code></td>
+    </tr>
+    <tr>
       <td><code>ASCEND_USE_PAGED_MTP</code></td>
       <td>Enables <code>paged_mtp_attention_decode</code> for draft-model MHA attention in DSpark, such as the Kimi-K3 DSpark draft model. Applies to eager execution and graph replay. Does not change target-model attention or ordinary non-speculative decode.</td>
       <td><code>false</code></td>
