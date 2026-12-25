@@ -150,6 +150,66 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
     assert batch.seq_lens_sum == 28
 
 
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text"])
+def test_ragged_verify_dsv41_uses_upper_bound_without_verify_lens_d2h(model_type):
+    from sglang.srt.speculative.dspark_components import dspark_verify
+
+    target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type=model_type)
+            )
+        ),
+        random_seed=0,
+    )
+    executor = dspark_verify.TargetVerifyExecutor(
+        target_worker=target_worker,
+        gamma=7,
+        verify_num_draft_tokens=8,
+        model_runner=target_worker.model_runner,
+        tp_sync=SimpleNamespace(),
+    )
+    executor._forward_prepared_verify = Mock(return_value="launched")
+
+    prefix = torch.tensor([7, 15])
+    batch = SimpleNamespace(seq_lens_cpu=prefix, seq_lens_sum=22)
+
+    class _NoD2HTensor:
+        def cpu(self):
+            raise AssertionError("unexpected D2H sync on layout.verify_lens")
+
+    layout = SimpleNamespace(verify_lens=_NoD2HTensor(), verify_lens_cpu=None)
+    window = SimpleNamespace(
+        verify_ids=torch.arange(8),
+        positions=torch.arange(8),
+        verify_cache_loc=torch.arange(8),
+        window_index=torch.arange(8),
+    )
+    with patch.object(dspark_verify, "_is_npu", True):
+        result = executor._run_ragged(
+            batch=batch,
+            layout=layout,
+            ragged_window=window,
+            iteration_ids=None,
+        )
+    assert result == "launched"
+    assert batch.seq_lens_cpu.tolist() == [15, 23]
+    assert batch.seq_lens_sum == 38
+
+    # When verify_lens_cpu is already available on host, keep exact lengths.
+    batch_exact = SimpleNamespace(seq_lens_cpu=prefix, seq_lens_sum=22)
+    layout_exact = SimpleNamespace(verify_lens=_NoD2HTensor(), verify_lens_cpu=[2, 4])
+    with patch.object(dspark_verify, "_is_npu", True):
+        executor._run_ragged(
+            batch=batch_exact,
+            layout=layout_exact,
+            ragged_window=window,
+            iteration_ids=None,
+        )
+    assert batch_exact.seq_lens_cpu.tolist() == [9, 19]
+    assert batch_exact.seq_lens_sum == 28
+
+
 @pytest.mark.parametrize(
     ("backend", "needs_confidence_relay", "expected_d2h_syncs"),
     [

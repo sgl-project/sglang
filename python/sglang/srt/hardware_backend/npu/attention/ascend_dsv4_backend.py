@@ -2094,7 +2094,32 @@ class LowRatioCompressAscendBackendMixin:
     # (ori 544B, cmp 320B).
 
     @staticmethod
+    def _align_1d_zero_padded(
+        src: torch.Tensor,
+        num_tokens: int,
+        *,
+        device: torch.device,
+        dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        """Flatten ``src`` and slice/zero-pad it to length ``num_tokens``."""
+        flat = src if src.ndim == 1 else src.reshape(-1)
+        target_device = torch.device(device)
+        target_dtype = flat.dtype if dtype is None else dtype
+        if (
+            flat.numel() == num_tokens
+            and flat.device == target_device
+            and flat.dtype == target_dtype
+        ):
+            return flat
+        out = torch.zeros(num_tokens, dtype=target_dtype, device=target_device)
+        if flat.numel() > 0 and num_tokens > 0:
+            m = min(int(flat.numel()), num_tokens)
+            out[:m] = flat[:m].to(device=target_device, dtype=target_dtype)
+        return out
+
+    @classmethod
     def _dsv41_ragged_live_mask(
+        cls,
         layout,
         *,
         num_tokens: int,
@@ -2108,16 +2133,9 @@ class LowRatioCompressAscendBackendMixin:
             return torch.zeros(num_tokens, dtype=torch.bool, device=device)
 
         request_rows = ragged_verify_token_rows(layout, num_tokens).to(device=device)
-        raw_out_loc = out_cache_loc.reshape(-1)
-        if raw_out_loc.numel() == num_tokens:
-            out_loc = raw_out_loc
-        else:
-            out_loc = raw_out_loc.new_zeros(num_tokens)
-            if raw_out_loc.numel() > 0:
-                m = min(int(raw_out_loc.numel()), num_tokens)
-                out_loc[:m] = raw_out_loc[:m]
+        out_loc = cls._align_1d_zero_padded(out_cache_loc, num_tokens, device=device)
 
-        mask = (request_rows < int(raw_bs)) & (out_loc.to(device=device) > 0)
+        mask = (request_rows < int(raw_bs)) & (out_loc > 0)
         if live_seq_lens is not None:
             per_req = live_seq_lens.reshape(-1).to(device=device) > 0
             if per_req.numel() == 0:
@@ -3072,14 +3090,12 @@ class LowRatioCompressAscendBackendMixin:
         fm = ctx.fm
         n = int(ctx.bs)
         live = ctx.live_seq_lens[:n].to(torch.int64)
-        raw_out_loc = ctx.forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
         # The replay view's out_cache_loc is UNPADDED (raw rows) while live/n
         # span the padded bucket, so scatter it into a padded vector and let the
         # slot filter below skip the tail rows.
-        out_loc = torch.zeros_like(live)
-        if raw_out_loc.numel() > 0:
-            m = min(int(raw_out_loc.numel()), n)
-            out_loc[:m] = raw_out_loc[:m]
+        out_loc = self._align_1d_zero_padded(
+            ctx.forward_batch.out_cache_loc, n, device=live.device, dtype=torch.int64
+        )
         positions = torch.clamp(live - 1, min=0)
         for ratio in self._dsv41_low_ratios():
             self._dsv41_fill_ratio_rows(
@@ -3145,11 +3161,9 @@ class LowRatioCompressAscendBackendMixin:
             )
         # The replay view's out_cache_loc is UNPADDED: scatter it into the
         # padded window; padding rows keep 0 and the slot filter drops them.
-        raw_out_loc = ctx.forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
-        out_loc = torch.zeros(n, dtype=torch.int64, device=ctx.device)
-        if raw_out_loc.numel() > 0:
-            m = min(int(raw_out_loc.numel()), n)
-            out_loc[:m] = raw_out_loc[:m]
+        out_loc = self._align_1d_zero_padded(
+            ctx.forward_batch.out_cache_loc, n, device=ctx.device, dtype=torch.int64
+        )
         self._write_dsv41_verify_rows(fm, positions, out_loc)
 
     def _write_dsv41_verify_rows(
@@ -4439,26 +4453,17 @@ class DeepseekV4AscendAttnBackend(
                     final_seq_lens_cpu = live_seq_lens_cpu
                 elif self._is_dspark_algorithm or explicit_live_cpu is not None:
                     # DSpark/DFLASH temporarily expand seq_lens_cpu to the final
-                    # target-verify length and carry the committed/live prefix
+                    # target-verify length (or full-block upper bound on DSV4.1
+                    # compact steps) and carry the committed/live prefix
                     # separately. Graph replay batches are lightweight namespace
                     # views and do not necessarily retain spec_algorithm.
-                    final_seq_lens_cpu = raw_seq_lens_cpu
-                    if explicit_live_cpu is None:
-                        # DSpark draft-block forward uses TARGET_VERIFY mode but its
-                        # reusable spec_info does not carry live_seq_lens_cpu.
-                        # Recover the committed/live prefix from the expanded KV lengths.
-                        live_seq_lens_cpu = torch.clamp(
-                            final_seq_lens_cpu - int(tokens_per_bs),
-                            min=0,
-                        )
-                    else:
+                    if explicit_live_cpu is not None:
                         explicit_live_cpu = torch.as_tensor(
                             explicit_live_cpu,
-                            dtype=final_seq_lens_cpu.dtype,
-                            device=final_seq_lens_cpu.device,
+                            dtype=raw_seq_lens_cpu.dtype,
+                            device=raw_seq_lens_cpu.device,
                         ).flatten()
-
-                        live_seq_lens_cpu = torch.zeros_like(final_seq_lens_cpu)
+                        live_seq_lens_cpu = torch.zeros_like(raw_seq_lens_cpu)
                         num_live_rows = min(
                             raw_bs if ragged_layout is not None else bs,
                             explicit_live_cpu.numel(),
@@ -4467,26 +4472,47 @@ class DeepseekV4AscendAttnBackend(
                             live_seq_lens_cpu[:num_live_rows].copy_(
                                 explicit_live_cpu[:num_live_rows]
                             )
-
-                    if ragged_layout is not None:
-                        final_seq_lens_cpu = raw_seq_lens_cpu.clone()
-                        final_seq_lens_cpu[raw_bs:].zero_()
-                        if explicit_live_cpu is not None:
-                            effective_verify_lens_cpu = (
-                                final_seq_lens_cpu - live_seq_lens_cpu
-                            ).clamp(min=0)
-                            verify_lens = effective_verify_lens_cpu.to(
-                                device=device, dtype=torch.int32
-                            )
+                        if ragged_layout is not None:
+                            final_seq_lens_cpu = raw_seq_lens_cpu.clone()
+                            final_seq_lens_cpu[raw_bs:].zero_()
+                            if (
+                                getattr(self, "_dsv4_has_low_ratio", False)
+                                and raw_ragged_layout.verify_lens_cpu is None
+                            ):
+                                # Device-trimmed compact step: seq_lens_cpu carries
+                                # the full-block upper bound for page-table sizing,
+                                # so derive exact verify_lens on device without D2H.
+                                verify_lens = _unpadded_device_verify_lens()
+                                effective_verify_lens_cpu = None
+                            else:
+                                effective_verify_lens_cpu = (
+                                    final_seq_lens_cpu - live_seq_lens_cpu
+                                ).clamp(min=0)
+                                verify_lens = effective_verify_lens_cpu.to(
+                                    device=device, dtype=torch.int32
+                                )
                         else:
-                            verify_lens = _unpadded_device_verify_lens()
-                            effective_verify_lens_cpu = verify_lens.cpu()
-                            live_seq_lens_cpu = (
-                                final_seq_lens_cpu - effective_verify_lens_cpu
-                            ).clamp(min=0)
+                            final_seq_lens_cpu = raw_seq_lens_cpu
+                    elif ragged_layout is not None:
                         # Query rows beyond raw_bs are graph-tier ghosts. Keep their
                         # Q indptr geometry intact, but do not allocate/write target
                         # compressor state for them.
+                        final_seq_lens_cpu = raw_seq_lens_cpu.clone()
+                        final_seq_lens_cpu[raw_bs:].zero_()
+                        verify_lens = _unpadded_device_verify_lens()
+                        effective_verify_lens_cpu = verify_lens.cpu()
+                        live_seq_lens_cpu = (
+                            final_seq_lens_cpu - effective_verify_lens_cpu
+                        ).clamp(min=0)
+                    else:
+                        # DSpark draft-block forward uses TARGET_VERIFY mode but its
+                        # reusable spec_info does not carry live_seq_lens_cpu.
+                        # Recover the committed/live prefix from the expanded KV lengths.
+                        final_seq_lens_cpu = raw_seq_lens_cpu
+                        live_seq_lens_cpu = torch.clamp(
+                            final_seq_lens_cpu - int(tokens_per_bs),
+                            min=0,
+                        )
                 else:
                     # EAGLE and the other uniform verify callers keep
                     # seq_lens_cpu at the committed/live prefix length.
@@ -4586,30 +4612,47 @@ class DeepseekV4AscendAttnBackend(
                     device=ctx.device, dtype=torch.int32
                 )
             )
+        mirrorless = getattr(ctx, "mirrorless", False)
+        skip_cpu_mirror = mirrorless or (
+            getattr(self, "_dsv4_has_low_ratio", False)
+            and ctx.ragged_layout is not None
+            and getattr(ctx, "effective_verify_lens_cpu", None) is None
+        )
         attn_seq_lens = ctx.live_seq_lens
         if ctx.graph_mode.is_target_verify():
             valid_verify_rows = ctx.live_seq_lens > 0
-            final_seq_lens = ctx.final_seq_lens_cpu.to(
-                device=ctx.device, dtype=torch.int32
-            )
+            if ctx.ragged_layout is not None and ctx.verify_lens is not None:
+                final_seq_lens = (ctx.live_seq_lens + ctx.verify_lens).to(
+                    device=ctx.device, dtype=torch.int32
+                )
+            else:
+                final_seq_lens = ctx.final_seq_lens_cpu.to(
+                    device=ctx.device, dtype=torch.int32
+                )
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                int(ctx.final_seq_lens_cpu.numel())
-            )
-            fm.seq_lens_cpu_int.copy_(
-                torch.where(
-                    ctx.live_seq_lens_cpu > 0,
-                    ctx.final_seq_lens_cpu,
-                    ctx.live_seq_lens_cpu,
+            if skip_cpu_mirror:
+                fm.seq_lens_cpu_int = None
+            else:
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                    int(ctx.final_seq_lens_cpu.numel())
                 )
-            )
+                fm.seq_lens_cpu_int.copy_(
+                    torch.where(
+                        ctx.live_seq_lens_cpu > 0,
+                        ctx.final_seq_lens_cpu,
+                        ctx.live_seq_lens_cpu,
+                    )
+                )
         else:
-            # CPU mirror of the kv buffer written below, so the host metadata op
-            # reads it instead of syncing D2H.
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
-            fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
+            if skip_cpu_mirror:
+                fm.seq_lens_cpu_int = None
+            else:
+                # CPU mirror of the kv buffer written below, so the host metadata op
+                # reads it instead of syncing D2H.
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
+                fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
         # Refresh the live-row mask the captured graphs read; this is the only
         # live mask the replay's in-graph length recompute sees.
         mask_buf = getattr(fm, "dsv41_live_mask_buf", None)

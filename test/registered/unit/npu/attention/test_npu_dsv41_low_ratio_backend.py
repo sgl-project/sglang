@@ -56,7 +56,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 from sglang.srt.mem_cache.dsv41_request_window import RequestWindowSpec, WindowLayout
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout, RaggedVerifyMode
 
 
 class TestDraftRingLayout(CustomTestCase):
@@ -3198,6 +3198,97 @@ class TestVerifyGraphRefresh(CustomTestCase):
         self.assertEqual(metadata.dsv41_win_topk_length.tolist(), [[0]] * 6)
         self.assertEqual(metadata.start_pos.tolist(), [0, 0])
         self.assertEqual(metadata.seqused.tolist(), [0, 0])
+
+    def test_compact_verify_device_trimmed_avoids_host_mirror_and_uses_device_lens(
+        self,
+    ):
+        backend = _low_ratio_backend()
+        backend._is_dspark_algorithm = True
+        backend._is_dspark_draft_worker = False
+        backend._dsv4_has_c4 = False
+        backend._dsv4_has_c128 = False
+        backend._dsv4_graph_tokens_per_req = 4
+        metadata = self._graph_metadata(backend, bs=3, tokens_per_req=2)
+        metadata.actual_seq_lengths_q_pa = torch.zeros(4, dtype=torch.int32)
+        metadata.seq_lens_cpu_int = torch.tensor([99, 99, 99], dtype=torch.int32)
+        backend.forward_metadata = metadata
+
+        # Device-trimmed compact layout: verify_lens_cpu is None.
+        layout = RaggedVerifyLayout.from_verify_lens_device(
+            verify_lens=torch.tensor([2, 1], dtype=torch.int32),
+            graph_num_tokens=6,
+        )
+        # seq_lens_cpu carries the full-block upper bound (live + 4) from _run_ragged.
+        fb = SimpleNamespace(
+            forward_mode=_Mode("target_verify"),
+            actual_forward_mode=_Mode("target_verify"),
+            batch_size=3,
+            num_padding=1,
+            seq_lens=torch.tensor([10, 20, 0], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([14, 24, 99], dtype=torch.int32),
+            spec_info=SimpleNamespace(
+                live_seq_lens_cpu=torch.tensor([10, 20]),
+                draft_token_num=4,
+            ),
+            ragged_verify_layout=layout,
+            out_cache_loc=torch.tensor([100, 101, 200], dtype=torch.int64),
+        )
+        fb.forward_mode.is_idle = lambda: False
+        fb.actual_forward_mode.is_idle = lambda: False
+
+        ctx = backend._build_dsv4_graph_replay_ctx(fb)
+        self.assertIsNone(ctx.effective_verify_lens_cpu)
+        self.assertEqual(ctx.verify_lens.tolist(), [2, 1, 0])
+        self.assertEqual(ctx.live_seq_lens.tolist(), [10, 20, 0])
+        # Host upper bound stays available for page-table sizing (ghost zeroed).
+        self.assertEqual(ctx.final_seq_lens_cpu.tolist(), [14, 24, 0])
+
+        with patch.object(
+            backend, "_seq_lens_cpu_int_view", side_effect=AssertionError("D2H")
+        ):
+            backend._refresh_graph_seq_metadata(ctx)
+        # Exact device-side final lengths: live + verify_lens (ghost clamped to 1).
+        self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [12, 21, 1])
+        self.assertIsNone(metadata.seq_lens_cpu_int)
+        # QLI kv_lens falls back to the exact device actual_seq_lengths_kv.
+        self.assertEqual(backend._dsv41_qli_kv_lens(fb).tolist(), [12, 21, 1])
+
+    def test_mirrorless_seq_metadata_skips_host_mirror_copy(self):
+        backend = _low_ratio_backend()
+        for mode_name, is_verify in (("decode", False), ("target_verify", True)):
+            with self.subTest(mode=mode_name):
+                metadata = self._graph_metadata(
+                    backend, bs=2, tokens_per_req=3 if is_verify else 1
+                )
+                metadata.seq_lens_cpu_int = torch.tensor([99, 99], dtype=torch.int32)
+                live = torch.tensor([6, 0], dtype=torch.int32)
+                final = torch.tensor([9, 0] if is_verify else [6, 0], dtype=torch.int32)
+                ctx = SimpleNamespace(
+                    fm=metadata,
+                    graph_mode=_Mode(mode_name),
+                    mirrorless=True,
+                    bs=2,
+                    raw_bs=1,
+                    tokens_per_bs=3 if is_verify else 1,
+                    device=torch.device("cpu"),
+                    is_idle_replay=False,
+                    ragged_layout=None,
+                    verify_lens=None,
+                    effective_verify_lens_cpu=None,
+                    live_seq_lens=live,
+                    live_seq_lens_cpu=live,
+                    final_seq_lens_cpu=final,
+                    forward_batch=SimpleNamespace(
+                        out_cache_loc=torch.tensor([300, 301, 302], dtype=torch.int64)
+                    ),
+                )
+                with patch.object(
+                    backend, "_seq_lens_cpu_int_view", side_effect=AssertionError("D2H")
+                ):
+                    backend._refresh_graph_seq_metadata(ctx)
+                self.assertIsNone(metadata.seq_lens_cpu_int)
+                expected_kv = [9, 1] if is_verify else [6, 1]
+                self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), expected_kv)
 
     def test_decode_replay_leaves_the_verify_rows_alone(self):
         # Decode owns the shared scalars and the c{1,2} rows; the verify-only

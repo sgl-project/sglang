@@ -75,10 +75,17 @@ _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNa
 _PADDING_LOGIT = -1.0e4
 
 
+_DSV41_MODEL_TYPES = ("deepseek_v41", "deepseek_v41_text")
+
+
 def target_model_type(target_worker) -> Optional[str]:
     return getattr(
         target_worker.model_runner.model_config.hf_text_config, "model_type", None
     )
+
+
+def is_dsv41_target_worker(target_worker) -> bool:
+    return target_model_type(target_worker) in _DSV41_MODEL_TYPES
 
 
 def draft_folds_static_commit(
@@ -162,7 +169,7 @@ class TargetVerifyExecutor:
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
-        self._target_is_dsv41 = target_model_type(target_worker) == "deepseek_v41"
+        self._target_is_dsv41 = is_dsv41_target_worker(target_worker)
         self.gamma = int(gamma)
         self.verify_num_draft_tokens = verify_num_draft_tokens
         self.model_runner = model_runner
@@ -611,14 +618,21 @@ class TargetVerifyExecutor:
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if seq_lens_cpu_backup is not None:
-            verify_lens_cpu = (
-                layout.verify_lens_cpu
-                if layout.verify_lens_cpu is not None
-                else layout.verify_lens.cpu().tolist()
-            )
-            batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
-                verify_lens_cpu, dtype=seq_lens_cpu_backup.dtype
-            )
+            if layout.verify_lens_cpu is not None:
+                batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
+                    layout.verify_lens_cpu, dtype=seq_lens_cpu_backup.dtype
+                )
+            elif getattr(self, "_target_is_dsv41", False):
+                # Avoid blocking on a per-step verify_lens D2H sync; pass the
+                # full-block upper bound (same as run_non_compact) for host-side
+                # page-table sizing and let the DSV4.1 backend derive exact
+                # verify lengths on device.
+                batch.seq_lens_cpu = seq_lens_cpu_backup + self.verify_num_draft_tokens
+            else:
+                batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
+                    layout.verify_lens.cpu().tolist(),
+                    dtype=seq_lens_cpu_backup.dtype,
+                )
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
 
         return self._forward_prepared_verify(
