@@ -358,7 +358,9 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             ("add_", "to_added_qkv"),
         ):
             shard_names = (
-                ("q", "k", "v") if proj_prefix == "to_" else ("q_proj", "k_proj", "v_proj")
+                ("q", "k", "v")
+                if proj_prefix == "to_"
+                else ("q_proj", "k_proj", "v_proj")
             )
             for shard_id, shard_name in enumerate(shard_names):
                 name = f"{prefix}.{proj_prefix}{shard_name}"
