@@ -22,10 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.kernels.ops.diffusion import (
-    BitExactFusionGate,
-    apply_group_norm_silu,
-)
+from sglang.kernels.ops.diffusion import BitExactFusionGate, apply_group_norm_silu
 from sglang.multimodal_gen.configs.models.vaes import (
     HunyuanVAEConfig,
     HunyuanVideo15VAEConfig,
@@ -1021,6 +1018,19 @@ def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.dtype == b.dtype and torch.equal(a.view(bits), b.view(bits))
 
 
+def _norm_chain_conv_dtype(x: torch.Tensor) -> torch.dtype | None:
+    """Dtype the Conv3d reads ``silu(norm(x))`` in when the norm chain is fp32.
+
+    Under autocast the norm promotes ``x`` to fp32 and the Conv3d casts the
+    fp32 activation to the autocast dtype. Without autocast only an fp32 ``x``
+    keeps the chain in fp32.
+    """
+    if torch.is_autocast_enabled(x.device.type):
+        dtype = torch.get_autocast_dtype(x.device.type)
+        return dtype if dtype in (torch.bfloat16, torch.float16) else None
+    return torch.float32 if x.dtype == torch.float32 else None
+
+
 def _norm_silu_causal_conv(
     norm: WanRMS_norm, conv: HunyuanVideoCausalConv3d, x: torch.Tensor
 ) -> torch.Tensor | None:
@@ -1028,8 +1038,10 @@ def _norm_silu_causal_conv(
     replicate pad and the conv's autocast cast fused into one pass.
 
     Bit-identical to the eager chain: the activation is fp32 either way and
-    is rounded once to ``x.dtype``. ``None`` when the exact fast path does
-    not apply; the caller then runs the original ops.
+    is rounded once to ``_norm_chain_conv_dtype(x)`` -- the dtype the conv
+    reads it in, so a half ``x`` under a different autocast dtype still gets
+    the single rounding the eager conv cast applies. ``None`` when the exact
+    fast path does not apply; the caller then runs the original ops.
     """
     if (
         rmsnorm_silu_causal_pad is None
@@ -1047,18 +1059,21 @@ def _norm_silu_causal_conv(
         or x.ndim != 5
     ):
         return None
+    out_dtype = _norm_chain_conv_dtype(x)
+    if out_dtype is None:
+        return None
     # Keep aten's L2 reduction outside the kernel: its order is the reference's.
     # CUDA autocast promotes it to fp32; a half denominator is the half chain
     # outside autocast, which this kernel does not replay.
     denominator = x.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12)
     if denominator.dtype != torch.float32:
         return None
-    sig = (x.device, x.dtype, denominator.dtype, norm.gamma.dtype)
+    sig = (x.device, x.dtype, out_dtype, denominator.dtype, norm.gamma.dtype)
     if not _RMSNORM_SILU_PAD_FUSION.can_attempt(sig):
         return None
     padded = torch.empty(
         (x.shape[0], x.shape[1], x.shape[2] + 2, x.shape[3] + 2, x.shape[4] + 2),
-        dtype=x.dtype,
+        dtype=out_dtype,
         device=x.device,
     )
     if not can_use_rmsnorm_silu_causal_pad(x, denominator, norm.gamma, padded):

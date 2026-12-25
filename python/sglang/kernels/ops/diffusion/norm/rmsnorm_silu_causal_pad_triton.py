@@ -25,7 +25,10 @@ the fp32 result rounded once to ``out.dtype`` at its replicate-padded position:
 ``out`` is the destination ``[B, C, T + 2, H + 2, W + 2]``: the
 ``(1, 1, 1, 1, 2, 0)`` replicate padding of a causal 3x3 kernel, i.e. spatial
 replicate by one on each side and two leading temporal frames replicated from
-frame 0. Callers verify the first call with ``BitExactFusionGate`` and keep the
+frame 0. Its dtype is the dtype the following conv reads the activation in --
+under autocast that is the autocast dtype, which may differ from ``x.dtype``;
+the store is then the single rounding the eager conv's autocast cast performs.
+Callers verify the first call with ``BitExactFusionGate`` and keep the
 eager chain as the fallback.
 
 Reference: ``F.pad(F.silu(F.normalize(x, dim=1) * scale * gamma + 0.0),
@@ -129,7 +132,10 @@ def can_use_rmsnorm_silu_causal_pad(
 
     ``denominator`` must be FP32: it carries the chain's dtype (autocast
     promotes the norm on half activations; the half chain outside autocast is
-    not replayed here). Never raises.
+    not replayed here). ``out`` carries the dtype the following conv reads the
+    activation in -- under autocast that is the autocast dtype and may differ
+    from ``x.dtype``; the store is then the one rounding the eager conv cast
+    performs. Never raises.
     """
     return (
         isinstance(x, torch.Tensor)
@@ -148,11 +154,11 @@ def can_use_rmsnorm_silu_causal_pad(
         and denominator.shape == (x.shape[0], 1, x.shape[2], x.shape[3], x.shape[4])
         and denominator.is_contiguous()
         and gamma.device == x.device
-        and gamma.dtype in (x.dtype, torch.float32)
+        and gamma.dtype in _SUPPORTED_DTYPES
         and gamma.numel() == x.shape[1]
         and gamma.is_contiguous()
         and out.device == x.device
-        and out.dtype == x.dtype
+        and out.dtype in _SUPPORTED_DTYPES
         and out.shape == (x.shape[0], x.shape[1], *(s + 2 for s in x.shape[2:]))
         and out.is_contiguous()
         # CUDA grid limits and 32-bit per-plane offsets (#54919).

@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
     can_use_rmsnorm_silu_causal_pad,
     rmsnorm_silu_causal_pad,
 )
@@ -188,3 +189,44 @@ def test_norm_silu_causal_conv_declines_unsupported_inputs():
             assert hunyuanvae._norm_silu_causal_conv(norm, conv, x) is None
         affine = WanRMS_norm(8, images=False, bias=True).cuda().to(torch.float16)
         assert hunyuanvae._norm_silu_causal_conv(affine, conv, x) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    "x_dtype,autocast_dtype",
+    [
+        (torch.float16, torch.bfloat16),
+        (torch.bfloat16, torch.float16),
+        (torch.float32, torch.bfloat16),
+        (torch.float32, torch.float16),
+    ],
+)
+def test_norm_silu_causal_conv_rounds_to_conv_autocast_dtype(
+    x_dtype, autocast_dtype, monkeypatch
+):
+    """The fused store rounds once to the dtype the Conv3d reads, like the
+    eager autocast cast, even when ``x.dtype`` differs from the autocast dtype."""
+    torch.manual_seed(0)
+    norm = WanRMS_norm(8, images=False).cuda().to(autocast_dtype)
+    _randomize_gamma(norm)
+    conv = hunyuanvae.HunyuanVideoCausalConv3d(8, 8, kernel_size=3)
+    conv = conv.cuda().to(autocast_dtype)
+    x = torch.randn(1, 8, 2, 4, 4, device="cuda", dtype=x_dtype)
+    calls = []
+    kernel = hunyuanvae.rmsnorm_silu_causal_pad
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return kernel(*args, **kwargs)
+
+    gate = BitExactFusionGate("test", per_signature=True)
+    with torch.no_grad(), torch.autocast("cuda", dtype=autocast_dtype):
+        monkeypatch.setattr(hunyuanvae, "_RMSNORM_SILU_PAD_FUSION", gate)
+        monkeypatch.setattr(hunyuanvae, "rmsnorm_silu_causal_pad", counting)
+        fused = hunyuanvae._norm_silu_causal_conv(norm, conv, x)
+        monkeypatch.setattr(hunyuanvae, "rmsnorm_silu_causal_pad", None)
+        eager = conv(F.silu(norm(x)))
+    assert len(calls) == 1
+    assert not gate.disabled and gate.verified
+    assert fused is not None and fused.dtype == eager.dtype == autocast_dtype
+    assert _equal(fused, eager)
