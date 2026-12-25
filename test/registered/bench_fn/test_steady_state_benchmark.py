@@ -76,6 +76,26 @@ class TestSteadyStateMetrics(unittest.TestCase):
         self.assertEqual(metrics.peak_concurrency, 3)
         self.assertEqual(metrics.peak_output_throughput, 3.0)
 
+    def test_untimed_output_is_counted_at_response_completion(self):
+        outputs = [
+            _request(0.0, 4.0, 0.0, [], 100),
+            _request(2.0, 4.0, 0.0, [], 10),
+            _request(2.0, 4.0, 0.0, [], 15),
+        ]
+
+        metrics = calculate_steady_state_metrics(
+            outputs=outputs,
+            tokenizer=_StringTokenizer(),
+            concurrency_ratio=1.0,
+        )
+
+        self.assertEqual((metrics.window_start, metrics.window_end), (2.0, 4.0))
+        self.assertEqual(metrics.completed, 1)
+        self.assertEqual(metrics.total_output, 100.0)
+        self.assertEqual(metrics.output_throughput, 50.0)
+        self.assertEqual(metrics.output_throughput_retokenized, 50.0)
+        self.assertEqual(metrics.peak_output_throughput, 100.0)
+
     def test_selects_longest_continuous_high_concurrency_span(self):
         outputs = [
             _request(0.0, 2.0, 0.5, [0.5], 2),
