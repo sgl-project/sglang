@@ -1,16 +1,10 @@
-from dataclasses import dataclass
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
+from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-
-
-@dataclass
-class SparseEmbeddingOutput:
-    embeddings: torch.Tensor  # [batch_size, vocab_size]
 
 
 class SparsePooler(nn.Module):
@@ -42,12 +36,17 @@ class SparsePooler(nn.Module):
             )
 
         self.vocab_size = config.vocab_size
+        self.special_tokens = [
+            token
+            for token in (config.bos_token_id, config.eos_token_id, config.pad_token_id)
+            if token is not None
+        ]
         self.sparse_linear = nn.Linear(config.hidden_size, 1)
         self._weights_loaded = False
 
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
-    ) -> SparseEmbeddingOutput:
+    ) -> EmbeddingPoolerOutput:
         """
         Forward pass for sparse pooling.
 
@@ -56,7 +55,7 @@ class SparsePooler(nn.Module):
             forward_batch: Batch information with sequence lengths and input_ids
 
         Returns:
-            SparseEmbeddingOutput with embeddings of shape [batch_size, vocab_size]
+            Coalesced sparse embeddings of shape [batch_size, vocab_size]
         """
         if not self._weights_loaded:
             raise ValueError(
@@ -68,29 +67,31 @@ class SparsePooler(nn.Module):
             -1
         )  # [total_tokens]
 
-        # Create batch indices for packed sequences
+        # Reduce repeated (request, token) pairs without materializing the vocabulary.
+        batch_size = len(forward_batch.extend_seq_lens)
         batch_indices = torch.repeat_interleave(
-            torch.arange(
-                len(forward_batch.extend_seq_lens), device=hidden_states.device
-            ),
+            torch.arange(batch_size, device=hidden_states.device),
             forward_batch.extend_seq_lens,
+            output_size=hidden_states.shape[0],
         )
-
-        # Initialize sparse embedding output
-        sparse_embedding = torch.zeros(
-            len(forward_batch.extend_seq_lens),
-            self.vocab_size,
-            dtype=token_weights.dtype,
-            device=token_weights.device,
-        )
-
-        # Map to vocabulary space using scatter_reduce with amax
         flat_indices = batch_indices * self.vocab_size + forward_batch.input_ids
-        sparse_embedding.view(-1).scatter_reduce_(
-            0, flat_indices, token_weights, reduce="amax"
-        )
+        unique_indices, inverse = torch.unique(flat_indices, return_inverse=True)
+        weights = token_weights.new_zeros(unique_indices.shape)
+        weights.scatter_reduce_(0, inverse, token_weights, reduce="amax")
 
-        return SparseEmbeddingOutput(embeddings=sparse_embedding)
+        token_ids = unique_indices % self.vocab_size
+        for special in self.special_tokens:
+            weights.masked_fill_(token_ids == special, 0)
+        keep = weights.nonzero().flatten()
+        keys = unique_indices[keep]
+        coordinates = torch.stack((keys // self.vocab_size, token_ids[keep]))
+        embedding = torch.sparse_coo_tensor(
+            coordinates,
+            weights[keep],
+            (batch_size, self.vocab_size),
+            is_coalesced=True,
+        )
+        return EmbeddingPoolerOutput(embedding)
 
     def load_weights(self, state_dict: dict):
         """Load weights from state dict (called by the model)."""
