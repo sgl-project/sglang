@@ -84,6 +84,7 @@ def supported(x, gate_weight, bias, w1, w2, w1_scale, w2_scale):
         )
         and getattr(w1, "is_shuffled", False)
         and getattr(w2, "is_shuffled", False)
+        and _counter(dev) is not None
     )
 
 
@@ -110,9 +111,19 @@ def _fn(dev):
     return f
 
 
-@functools.cache
-def _counter(dev, stream):
-    return torch.zeros(1, dtype=torch.int32, device=dev)
+_counters = {}
+
+
+def _counter(dev):
+    if dev not in _counters:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        zeros = torch.zeros((256, 16), dtype=torch.int32, device=dev)
+        torch.cuda.current_stream(dev).synchronize()
+        _counters[dev] = zeros.unbind(), {}
+    rows, used = _counters[dev]
+    n = used.setdefault(torch.cuda.current_stream(dev).cuda_stream, len(used))
+    return rows[n] if n < len(rows) else None
 
 
 def _launch(fn, grid, args, stream):
@@ -178,7 +189,7 @@ def route_sort_quant(x, logits, bias, routed_scaling_factor):
             ng,
             float(routed_scaling_factor),
             bf16_bias,
-            _counter(dev, s),
+            _counter(dev),
             nt,
         ],
         s,

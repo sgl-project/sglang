@@ -189,6 +189,52 @@ class TestDsr1RouteSortGfx942(CustomTestCase):
                     self.assertTrue(torch.equal(_bytes(eq), _bytes(gq)))
                     self.assertTrue(torch.equal(_bytes(es), _bytes(gs)))
 
+    def test_graphs_that_share_a_memory_pool(self):
+        pool, stream = torch.cuda.graph_pool_handle(), torch.cuda.Stream()
+
+        def capture(fn, *args):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool, stream=stream):
+                out = fn(*args)
+            return graph, out
+
+        def fill():
+            for block in [
+                torch.empty(128, dtype=torch.int32, device="cuda") for _ in range(2048)
+            ]:
+                block.fill_(7)
+
+        def run(x, lg):
+            return self.rs.route_sort_quant(x, lg, self.bias, RSF)[1]
+
+        inputs = {M: self._inputs(M) for M in (24, 20)}
+        refs = {M: run(*v) for M, v in inputs.items()}
+        overwrite, _ = capture(fill)
+        graphs = {M: capture(run, *v) for M, v in inputs.items()}
+        torch.cuda.synchronize()
+        for M in (20, 24, 20):
+            overwrite.replay()
+            graphs[M][0].replay()
+            outs = {"graph": graphs[M][1], "eager": run(*inputs[M])}
+            with torch.cuda.stream(torch.cuda.Stream()):
+                outs["second stream"] = run(*inputs[M])
+            torch.cuda.synchronize()
+            ref, tot = refs[M], int(refs[M][3][0])
+            for name, out in outs.items():
+                with self.subTest(M=M, run=name):
+                    self.assertTrue(torch.equal(ref[0][:tot], out[0][:tot]))
+                    self.assertTrue(
+                        torch.equal(_bytes(ref[1][:tot]), _bytes(out[1][:tot]))
+                    )
+
+    def test_first_call_in_a_capture(self):
+        moe = self._moe()
+        x, _ = self._inputs(20)
+        with mock.patch.object(self.rs, "_counters", {}):
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                self.assertIsNone(self.hm.dsr1_route_sort_output(moe, x))
+            self.assertIsNotNone(self.hm.dsr1_route_sort_output(moe, x))
+
     def _moe(self):
         cfg = types.SimpleNamespace(
             n_routed_experts=256,
