@@ -1,6 +1,5 @@
 """Exercise the SGLang HD128 route with quantized KV and non-unit scales."""
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,7 +9,7 @@ import torch
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=45, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=45, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 class _Pool:
@@ -83,7 +82,7 @@ class TestMiniMaxHD128AsmPrefill(unittest.TestCase):
             qo_indptr=cu_q,
             kv_last_page_len=None,
             max_q_len=max(q_lens),
-            max_kv_len=max(k_lens),
+            batch_max_kv_len=max(k_lens),
         )
         batch = SimpleNamespace(
             batch_size=len(q_lens),
@@ -115,17 +114,15 @@ class TestMiniMaxHD128AsmPrefill(unittest.TestCase):
             sum(q_lens), kv_heads, 128, device=device, dtype=torch.bfloat16
         )
         raw_v = torch.zeros_like(raw_k)
-        with patch.dict(os.environ):
-            os.environ.pop("SGLANG_AITER_ASM_PREFILL_HD128", None)
-            with patch.object(
-                self.ab,
-                "flash_attn_varlen_fp8_pertensor_func",
-                wraps=self.ab.flash_attn_varlen_fp8_pertensor_func,
-            ) as asm:
-                output = backend.forward_extend(
-                    q, raw_k, raw_v, layer, batch, save_kv_cache=False
-                ).view_as(q)
-                self.assertEqual(asm.call_count, 1)
+        with patch.object(
+            self.ab,
+            "flash_attn_varlen_fp8_pertensor_func",
+            wraps=self.ab.flash_attn_varlen_fp8_pertensor_func,
+        ) as asm:
+            output = backend.forward_extend(
+                q, raw_k, raw_v, layer, batch, save_kv_cache=False
+            ).view_as(q)
+            self.assertEqual(asm.call_count, 1)
 
         query_offset = key_offset = 0
         for q_len, k_len in zip(q_lens, k_lens):

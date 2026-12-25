@@ -20,6 +20,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from sglang.kernels.ops.diffusion import modulate_scale_shift, residual_gate_add
+from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
+    can_use_rmsnorm_mean_square,
+    rmsnorm_mean_square_bitexact,
+)
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
     sequence_model_parallel_all_to_all_4D,
@@ -30,8 +35,16 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_ctx,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.layers import nomas_ops
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all_qkv,
+)
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.visual_embedding import ModulateProjection
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+_MEAN_SQUARE = BitExactFusionGate("Nomas mean square", per_signature=True)
 
 
 def attention(q, k, v, attn_mask):
@@ -62,28 +75,8 @@ def modulate(x, shift, scale):
     return modulate_scale_shift(x, scale, shift)
 
 
-def _fused_ok(x):
-    return (
-        x.is_cuda and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-    )
-
-
-def _compile_exact(fn):
-    # emulate_precision_casts keeps every intermediate rounding (BF16 storage
-    # casts, separate FP32 multiply/add) so the fused kernel is bit-identical
-    # to the eager sequence it replaces. Dynamic shapes cover segment lengths.
-    return torch.compile(
-        fn, dynamic=True, fullgraph=True, options={"emulate_precision_casts": True}
-    )
-
-
 def _modulate_to(x, shift, scale, dtype):
     return (x * (1 + scale[:, None]) + shift[:, None]).to(dtype)
-
-
-@lru_cache(maxsize=1)
-def _compiled_modulate_to():
-    return _compile_exact(_modulate_to)
 
 
 def modulate_for_linear(x, shift, scale):
@@ -100,9 +93,9 @@ def modulate_for_linear(x, shift, scale):
     ):
         return modulate(x, shift, scale)
     dtype = torch.get_autocast_dtype(x.device.type)
-    if _fused_ok(x) and scale.dtype == shift.dtype:
+    if nomas_ops.can_fuse(x) and scale.dtype == shift.dtype:
         with torch.autocast(x.device.type, enabled=False):
-            return _compiled_modulate_to()(x, shift, scale, dtype)
+            return nomas_ops.compiled_exact(_modulate_to)(x, shift, scale, dtype)
     return modulate(x, shift, scale).to(dtype)
 
 
@@ -130,14 +123,20 @@ class PatchEmbed(nn.Module):
         return self.proj(x).flatten(2).transpose(1, 2)
 
 
+@lru_cache(maxsize=8)
+@torch.inference_mode(False)
+def _timestep_frequencies(half, max_period, device):
+    # Preserve the CPU exponential's rounding and finish the copy before capture.
+    return torch.exp(
+        -math.log(max_period)
+        * torch.arange(half, dtype=torch.float32, device="cpu")
+        / half
+    ).to(device)
+
+
 def timestep_embedding(t, dim=256, max_period=10000):
     """Sinusoidal embedding of fractional timesteps, (*t.shape, dim); dim is even."""
-    half = dim // 2
-    freqs = torch.exp(
-        -math.log(max_period)
-        * torch.arange(start=0, end=half, dtype=torch.float32)
-        / half
-    ).to(device=t.device)
+    freqs = _timestep_frequencies(dim // 2, max_period, t.device)
     args = t.flatten()[:, None].float() * freqs[None]
     embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
     return embedding.view(*t.shape, dim)
@@ -227,18 +226,13 @@ def _rotate(x, cos, sin):
     return (x.float() * cos + rotate_half(x.float()) * sin).type_as(x)
 
 
-@lru_cache(maxsize=1)
-def _compiled_rotate():
-    return _compile_exact(_rotate)
-
-
 def apply_rotary_emb_single(x, freqs_cis):
     """Rotate one [B, S, H, D] tensor with (cos, sin) tables of shape [S, D]."""
     cos, sin = _rope_tables(x, freqs_cis)
-    if _fused_ok(x):
+    if nomas_ops.can_fuse(x):
         # One kernel instead of the FP32 copy/negate/stack/multiply/add/cast chain.
         with torch.autocast(x.device.type, enabled=False):
-            return _compiled_rotate()(x, cos, sin)
+            return nomas_ops.compiled_exact(_rotate)(x, cos, sin)
     return _rotate(x, cos, sin)
 
 
@@ -259,23 +253,30 @@ def _norm_rotate(x, mean_square, eps, weight, cos, sin, dtype):
     return _rotate(normed, cos, sin)
 
 
-@lru_cache(maxsize=1)
-def _compiled_norm_rotate():
-    return _compile_exact(_norm_rotate)
-
-
 def rms_norm_rotate(norm, x, freqs_cis, dtype):
-    """``apply_rotary_emb_single(norm(x).to(dtype), freqs_cis)`` with one fused kernel.
+    """Normalize and rotate without materializing the FP32 input and its square.
 
-    The mean-square reduction stays in ATen so its summation order is unchanged;
-    the normalisation, weight, cast and rotation are fused with the same rounding.
+    The mean-square kernel preserves ATen's reduction order; the existing
+    compiled normalization and rotation keep their original rounding.
     """
-    if not _fused_ok(x):
+    if not nomas_ops.can_fuse(x):
         return apply_rotary_emb_single(norm(x).to(dtype), freqs_cis)
     cos, sin = _rope_tables(x, freqs_cis)
-    mean_square = x.float().pow(2).mean(-1, keepdim=True)
+
+    def reference():
+        return x.float().pow(2).mean(-1, keepdim=True)
+
+    if can_use_rmsnorm_mean_square(x):
+        mean_square = _MEAN_SQUARE.run(
+            lambda: rmsnorm_mean_square_bitexact(x),
+            reference,
+            sig=(x.shape, x.stride(), x.device),
+            logger=logger,
+        )
+    else:
+        mean_square = reference()
     with torch.autocast(x.device.type, enabled=False):
-        return _compiled_norm_rotate()(
+        return nomas_ops.compiled_exact(_norm_rotate)(
             x, mean_square, norm.eps, norm.weight, cos, sin, dtype
         )
 
@@ -330,6 +331,15 @@ def ulysses_all_to_all(x, info: ParallelInfo, scatter_dim: int, gather_dim: int)
     return sequence_model_parallel_all_to_all_4D(
         x, scatter_dim=scatter_dim, gather_dim=gather_dim
     )
+
+
+def ulysses_input_qkv(q, k, v, info: ParallelInfo):
+    if info.sp_size == 1:
+        return q, k, v
+    # The packed inference exchange has no backward implementation.
+    if info.sp_size == 2 and info.tp_size == 1 and not torch.is_grad_enabled():
+        return _usp_input_all_to_all_qkv(q, k, v)
+    return tuple(ulysses_all_to_all(x, info, 2, 1) for x in (q, k, v))
 
 
 def sp_all_gather(x, info: ParallelInfo, dim: int):

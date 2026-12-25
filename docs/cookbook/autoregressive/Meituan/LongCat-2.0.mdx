@@ -2,7 +2,11 @@
 title: LongCat-2.0
 description: "Deploy LongCat-2.0-FP8 with SGLang - config-driven recipes for Meituan's 1.6T sparse MoE model on B300, B200, H200, and H20 GPUs."
 tag: NEW
+modalities: [text]
+capabilities: [moe]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a></div>
 
 ## Deployment
 
@@ -34,9 +38,7 @@ Then run the **Python** output of the command panel below in that environment.
 <Tab title="Docker">
 
 ```bash Command
-# Choose the rolling nightly image for your hardware.
-SGLANG_DOCKER_IMAGE=lmsysorg/sglang:dev-cu13  # B300 / CUDA 13
-# SGLANG_DOCKER_IMAGE=lmsysorg/sglang:dev  # Other supported hardware
+SGLANG_DOCKER_IMAGE=lmsysorg/sglang-nightly:dev
 
 docker pull "${SGLANG_DOCKER_IMAGE}"
 ```
@@ -105,7 +107,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 - **LongCat sparse attention.** Keep `--dsa-prefill-backend fa3` with `--chunked-prefill-size 2048` for the model-card-aligned prefill path.
 - **Memory.** The recipe uses `--kv-cache-dtype bfloat16` and starts at `--mem-fraction-static 0.92`. Tune memory only after the generated command launches cleanly on your cluster.
 - **Weight loading.** `--model-loader-extra-config '{"enable_multithread_load":true,"num_threads":12}'` loads checkpoint shards in parallel and reduces startup time.
-- **FP8 backend selection.** Do not pass `--fp8-gemm-runner-backend` manually. SGLang selects the correct backend for the LongCat FP8 scale layout.
+- **FP8 backend selection.** Do not pass `--fp8-gemm-backend` manually. SGLang selects the correct backend for the LongCat FP8 scale layout.
 - **Host, port, and ranks.** Use the command panel environment fields for `HOST_IP`, `PORT`, `NODE0_IP`, and `NODE_RANK` instead of hardcoding them in the recipe.
 
 ## 3. Advanced Usage
