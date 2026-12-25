@@ -130,6 +130,7 @@ class TestKimiImageIdentity(CustomTestCase):
         )
         items = get_new_expanded_mm_items([item])
         self.assertEqual([len(entry.feature) for entry in items], [4, 8])
+        self.assertEqual([entry.raw_vit_patch_count() for entry in items], [4, 8])
         _IdentityOnly({}).assign_kimi_image_identities(items, None)
         self.assertNotEqual(items[0].identity, items[1].identity)
 
