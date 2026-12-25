@@ -25,6 +25,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack_weights
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
+from sglang.kernels.ops.attention.dsv4.rope import rope_rows
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
@@ -426,7 +427,7 @@ def prefill_requests(
         )
     assert inputs.seq_lens_cpu is not None
     inputs.reset_outputs()
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    q = indexer.queries(inputs.q_lora, rope_rows(inputs.freqs_cis, pos))
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
@@ -620,7 +621,7 @@ def decode_scores(
     if lmax == 0:
         inputs.reset_outputs()
         return None
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    q = indexer.queries(inputs.q_lora, rope_rows(inputs.freqs_cis, pos))
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:

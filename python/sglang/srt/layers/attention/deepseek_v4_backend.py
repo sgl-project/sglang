@@ -51,6 +51,7 @@ from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
 from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
     init_compression_metadata as _init_compression_metadata_triton,
 )
+from sglang.kernels.ops.attention.dsv4.rope import rope_rows
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import combined_topk_width
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     BuildBlockSeqLensCausal,
@@ -425,7 +426,12 @@ def _low_ratio_source_projections(
         # Only the captured consumers read these; a full top-k layer projects
         # once inside its eager break (index_q_and_weights), so skip them there.
         indexer = layer.indexer
-        put("q", indexer.queries(q_lora[:real], layer.freqs_cis[positions[:real]]))
+        put(
+            "q",
+            indexer.queries(
+                q_lora[:real], rope_rows(layer.freqs_cis, positions[:real])
+            ),
+        )
         put("w", indexer.head_weights(x[:real]))
 
 
@@ -4253,7 +4259,7 @@ class DeepseekV4AttnBackend(
     ) -> None:
         pool = self.token_to_kv_pool
         latent = layer.compressor.finish(pooled)
-        freqs = layer.freqs_cis[group_pos]
+        freqs = rope_rows(layer.freqs_cis, group_pos)
         # Index keys come from the pre-RoPE latent, so publish them first. Stored
         # as fp4 (per-32 ue8m0, no hadamard), matching the reference indexer.
         if layer.indexer is not None and layer.indexer.owns_k:

@@ -1086,6 +1086,18 @@ def _handle_dspark(server_args: ServerArgs) -> None:
 
     if gamma is not None:
         verify_window = int(gamma) + 1
+        # The MqaAttentionBase RoPE table only carries POSITION_HEADROOM rows
+        # past the context limit; a wider window would read the final row
+        # instead of its own position, which is a silent accuracy bug rather
+        # than a crash.
+        architectures = model_config_of(server_args).hf_config.architectures or ()
+        if any(
+            arch in ("DeepseekV4ForCausalLM", ERNIE5_5_MOE_ARCH)
+            for arch in architectures
+        ):
+            from sglang.kernels.ops.attention.dsv4_rope_headroom import require_headroom
+
+            require_headroom(verify_window)
         if (
             cfg.speculative_num_draft_tokens is not None
             and int(cfg.speculative_num_draft_tokens) != verify_window
