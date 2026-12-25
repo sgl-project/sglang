@@ -8,9 +8,9 @@ use super::pd_metadata::PrefillMetadata;
 use super::preparation::{
     append_fields, generate_room_id, generate_room_id_for_rank, BootstrapFields, PreparedRequest,
 };
-use crate::config::DpRankPolicy;
+use crate::config::{DpRankPolicy, PolicyKind};
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
+use crate::policies::dp_rank::{expected_rank_tokens, filter_prefix_depths, select_dp_rank};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::{ClosedConnection, Proxy};
@@ -293,6 +293,8 @@ async fn dispatch_once<T: Transport>(
         routed_dp_rank: None,
         disagg_prefill_dp_rank: None,
     };
+    let decode_worker = pd.as_ref().map(|(decode, _)| decode.as_ref());
+    request.keep_prefetch_for(std::iter::once(prefill.as_ref()).chain(decode_worker));
     let body = request.outgoing_body(
         &ctx.metrics,
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
@@ -861,7 +863,23 @@ fn prompt_dp_rank(
         .find_map(|name| nonempty_header(headers, name));
     let placement = match (key, &ctx.dp_rank_prefix_provider, &request.tokens) {
         (None, Some(provider), Some(tokens)) => {
-            provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url)
+            let mut placement =
+                provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url);
+            if model.policy == PolicyKind::CacheAware {
+                if let Some(affinity) = model.affinity.as_ref() {
+                    placement.depths = filter_prefix_depths(
+                        &placement.depths,
+                        &placement.media_winners,
+                        placement.query_blocks,
+                        request.sequence_token_count as u64,
+                        affinity,
+                    );
+                    if placement.depths.is_empty() {
+                        placement.preferred = None;
+                    }
+                }
+            }
+            placement
         }
         _ => RankDepths::default(),
     };

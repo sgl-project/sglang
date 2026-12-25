@@ -157,7 +157,6 @@ def humming_moe_runner_core_run(
         return runner._run_grouped_masked_gemm(
             hidden_states=hidden_states,
             topk_ids=topk_ids,
-            topk_weights=topk_weights,
             expected_m=expected_m,
             expert_num_tokens=expert_num_tokens,
             hidden_states_scale=hidden_states_scale,
@@ -744,7 +743,6 @@ class HummingRunnerCore(MoeRunnerCore):
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
         expert_num_tokens: torch.Tensor,
         expected_m: int,
         hidden_states_scale: torch.Tensor | None = None,

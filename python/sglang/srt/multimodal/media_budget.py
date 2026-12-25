@@ -107,6 +107,35 @@ class MediaThreadPool(ThreadPoolExecutor):
             copy_context().run, _run_task, prepare, fn, *args, **kwargs
         )
 
+    async def run_to_completion(self, fn, /, *args):
+        """Run ``fn`` on a worker and return its result.
+
+        Cancelling the caller drops a job that has not started, and otherwise
+        resumes the caller only after the worker returns, so whatever the job
+        holds is released before the caller's cleanup runs.
+        """
+        job = self.submit(fn, *args)
+        try:
+            # what run_in_executor awaits, so the uncancelled path costs nothing more
+            return await asyncio.wrap_future(job)
+        except asyncio.CancelledError:
+            # the cancelled wrapper already dropped the job if it had not started
+            if not job.done():
+                running = asyncio.wrap_future(job)
+                while not running.done():
+                    try:
+                        await asyncio.wait((running,))
+                    except asyncio.CancelledError:
+                        pass
+                if not running.cancelled():
+                    running.exception()
+            raise
+        finally:
+            # an error's traceback holds this frame, so the frame must not hold the
+            # job: the job holds the error, and the cycle would keep the worker's
+            # frames, decoded media included, until a cyclic collection
+            job = running = None
+
 
 def _run_task(prepare, fn, /, *args, **kwargs):
     if prepare is not None:

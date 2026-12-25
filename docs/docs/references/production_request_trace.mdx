@@ -7,6 +7,8 @@ SGLang exports request trace data based on the OpenTelemetry Collector. You can 
 
 You can find example screenshots of the visualization in https://github.com/sgl-project/sglang/issues/8965.
 
+Health check requests (`/health`, `/health_generate`) are not traced.
+
 ## Setup Guide
 This section explains how to configure the request tracing and export the trace data.
 1. Install the required packages and tools
@@ -31,7 +33,7 @@ This section explains how to configure the request tracing and export the trace 
     export SGLANG_OTLP_EXPORTER_SCHEDULE_DELAY_MILLIS=500
     export SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE=64
     # start the prefill and decode server
-    python -m sglang.launch_server --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other option>
+    sglang serve --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other option>
     ```
 
     Replace `0.0.0.0:4317` with the actual endpoint of the OpenTelemetry collector. If you launched the openTelemetry collector with tracing_compose.yaml, the default receiving port is 4317, published on `127.0.0.1` only; publish it on another address if SGLang runs elsewhere.
@@ -57,8 +59,10 @@ This section explains how to configure the request tracing and export the trace 
     ```
     **At startup** — set `SGLANG_TRACE_LEVEL` before launching the server:
     ```bash Command
-    SGLANG_TRACE_LEVEL=2 python -m sglang.launch_server --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
+    SGLANG_TRACE_LEVEL=2 sglang serve --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
     ```
+
+    By default, level `3` traces a `decode_loop` slice for every decode step. To reduce the span volume of long generations, set `SGLANG_TRACE_DECODE_MAX_STEPS=N` before server startup to trace only the first `N` decode steps of each request (e.g. `10`; `0` disables them; the default `-1` traces every step). Decode `schedule` events use the number of completed steps at scheduling time. With overlapping steps, their count can differ slightly from the number of `decode_loop` spans. Prefill and prebuilt scheduling events, metrics, and other spans are unchanged. Retraction does not reset the per-request budget. A step normally produces one token, but speculative decoding can accept multiple tokens per step; the prefill token does not consume this budget.
 
     **At runtime** — dynamically adjust via HTTP API without restarting:
     ```bash Command
@@ -83,7 +87,7 @@ When batch sizes are large, synchronous OTel span creation can degrade inference
 
 **Enable async tracing:**
 ```bash
-SGLANG_TRACE_ASYNC=1 python -m sglang.launch_server --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
+SGLANG_TRACE_ASYNC=1 sglang serve --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
 ```
 
 **How it works:**
@@ -98,6 +102,21 @@ SGLANG_TRACE_ASYNC=1 python -m sglang.launch_server --enable-trace --otlp-traces
 | --- | --- | --- |
 | `SGLANG_TRACE_ASYNC` | Enable async tracing | `false` |
 | `SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD` | Max buffered ops before auto-flush | `100` |
+
+## Request Span Attributes
+
+When a request finishes, its root span gets usage attributes named after the [OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai):
+
+| Attribute | Value |
+| --- | --- |
+| `gen_ai.provider.name` | `sglang` |
+| `gen_ai.usage.input_tokens` | Prompt tokens |
+| `gen_ai.usage.output_tokens` | Generated tokens (not set for embedding requests) |
+| `gen_ai.usage.cache_read.input_tokens` | Prompt tokens served from the prefix cache |
+| `gen_ai.response.model` | Served model name |
+| `gen_ai.response.finish_reasons` | Why generation stopped |
+
+The deprecated names `gen_ai.usage.prompt_tokens`, `gen_ai.usage.completion_tokens` and `gen_ai.usage.cached_tokens` are still set with the same values, so existing dashboards keep working.
 
 ## How to add Tracing for slices you're interested in?(API introduction)
 We have already inserted instrumentation points in the tokenizer and scheduler main threads. If you wish to trace additional request execution segments or perform finer-grained tracing, please use the APIs from the tracing package as described below.
