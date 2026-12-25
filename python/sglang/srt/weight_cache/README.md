@@ -4,6 +4,67 @@ This package provides SGLang's unified weight snapshot loading interface (`#5094
 
 A **snapshot** captures the already post-processed state of one rank after raw checkpoint loading and quantization `process_weights_after_loading()`. A snapshot reader constructs the model skeleton on `meta` (`_build_skeleton()`), attaches the owner's storages without re-running weight loading or post-processing, and verifies the result.
 
+## Snapshot sources, publishers and transports
+
+[`SnapshotLoader`](snapshot_loader.py) tries snapshot sources in order and
+coordinates the choice across ranks. For example, given a peer source and
+a persistent backend that implements both source and publisher interfaces:
+
+```python
+loader = SnapshotLoader(load_config, sources=[peer, store], publisher=store)
+model = loader.load_model(model_config=model_config, device_config=device_config)
+# Before any mutation, persist the validated weights if needed.
+manifest = loader.publish_snapshot()
+```
+
+Every source and publisher must return the same canonical `checkpoint_id()`
+for a request, even when used alone. Derive it locally from the request.
+The default uses the model path and revision. Use an immutable revision for
+mutable paths. A publisher-only load uses the publisher's ID, so a later
+store-only reader can find the publication. A mismatch aborts the load
+across ranks before lookup. All ranks agree on the ordered source IDs and
+which source, if any, is also the publisher.
+Use distinct, rank-independent `backend_id` values for multiple instances of
+the same backend.
+
+1. The leader calls `get_committed_version()` on the current source. Each
+   rank calls `lookup()` for its shard at that exact version. The manifest
+   and reader transport in `SnapshotLookupResult` stay local to the rank.
+   Ranks verify the version and exchange `LookupStatus(found=...)` before
+   any rank builds the model or fetches weights.
+2. A clean miss on any rank releases all partial hits. The rejected source's
+   `validate_fallback()` can veto the next source or raw checkpoint load.
+   `max_pending_wait` budgets retries on `Pending` separately for each marker
+   read and manifest lookup. An in-flight call may finish after the deadline.
+   Backends must set their own I/O timeouts. Errors stop the load on every rank.
+3. After a collective hit, ranks prepare the skeleton, fetch, install and
+   validate. If all sources miss, the configured raw checkpoint loader runs
+   its normal weight processing. A publisher with no sources starts there.
+   After either path, ranks exchange `LoadStatus(maps_shared=...)` so every
+   rank knows whether any rank has shared mappings.
+4. A hit from the publisher object itself needs no new publication. On a
+   hit elsewhere, `publish_snapshot()` reuses the validated bytes, load-diff
+   and attestation. The destination supplies its own transport metadata and
+   receives a fresh version. Each rank stages its manifest before the leader
+   commits. Each attempt needs a dedicated export transport to protect the
+   previous version's bytes. If the final collective fails after commit,
+   `discard()` restores the preceding valid version unless a newer commit
+   has superseded it. A discarded version cannot be committed later.
+
+Both raw exports and write-backs check the model's parameter and buffer
+storages. A registered buffer makes the entire underlying allocation private,
+even when its view is disjoint from a parameter. Write-back preserves private
+source storage. If a zero-copy source has already exposed a buffer through
+a read-only mapping, the loader rejects the snapshot.
+
+[`WeightTransport.fetch()`](transport.py) receives caller-owned
+`VmmWeightStorage`. Closing the reader session leaves installed mappings
+alive. [`VmmTransport`](vmm_transport.py) imports read-only shared CUDA
+allocations by file descriptor and receives private bytes separately.
+On the owner, `get_export_transport()` provides the transport that prepares
+the weights for later pulls. Drop the model before publishing when the
+export transport consumes and repacks its storages.
+
 ## Core Load-Diff Pipeline (Part D1)
 
 `load_diff` drives snapshot export on the owner and zero-post-processing installation on the reader using a single generic model walk (`load_diff.format.walk_model`) with no per-model code:
