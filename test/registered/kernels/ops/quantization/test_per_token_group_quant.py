@@ -17,6 +17,8 @@ Two guard strengths, chosen by what the kernel's numerics can actually pin:
 """
 
 import itertools
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -27,10 +29,13 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
     fp8_dtype,
     fp8_max,
+    sglang_per_token_group_quant_fp8,
 )
 from sglang.kernels.ops.quantization.per_token_group_quant import (
     per_token_group_quant,
 )
+from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.moe.moe_runner import deep_gemm as moe_deep_gemm
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -85,6 +90,153 @@ def ref_fp8_ue8m0(x, gs):
     quant_scale = ((127 + 127 - exp) << 23).view(torch.float32)  # 2^(127 - (exp-127))
     q = _quantize(x, gs, quant_scale, fp8_dtype, -FMAX, FMAX)
     return q, exp.to(torch.uint8)
+
+
+def ref_fp8_fp32_pow2(x, gs=32):
+    """Finite-input reference with FP32 power-of-two scales."""
+    xf = x.float().unflatten(-1, (-1, gs))
+    amax = xf.abs().amax(-1)
+    raw = (amax.clamp_min(EPS) * (1.0 / FMAX)).contiguous()
+    bits = raw.view(torch.int32)
+    exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()
+    scale = (exp << 23).view(torch.float32)
+    multiplier = ((254 - exp) << 23).view(torch.float32)
+    scaled = xf * multiplier.unsqueeze(-1)
+    q = scaled.clamp(-FMAX, FMAX).to(fp8_dtype).flatten(-2)
+    return q, scale
+
+
+def _check_fp32_pow2(x, public=False):
+    q_ref, s_ref = ref_fp8_fp32_pow2(x)
+    q = torch.empty_like(x, dtype=fp8_dtype)
+    s = torch.full((x.shape[0], x.shape[1] // 32), torch.nan, device=x.device)
+    if public:
+        sglang_per_token_group_quant_fp8(
+            x, 32, scale_ue8m0=True, output_q=q, output_s=s
+        )
+    else:
+        per_token_group_quant(x, q, s, 32, scale_ue8m0=True)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize(
+    "shape", [(0, 5120), (1, 32), (7, 96), (33, 160), (128, 1536), (4096, 5120)]
+)
+def test_fp32_pow2_group32(shape, public):
+    torch.manual_seed(42)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    _check_fp32_pow2(x, public)
+
+
+def test_fp32_pow2_public_batched():
+    """Unmasked batched inputs retain their shape and row-major FP32 scales."""
+    torch.manual_seed(42)
+    x = torch.randn(2, 3, 64, device="cuda", dtype=torch.bfloat16)
+    q, s = sglang_per_token_group_quant_fp8(x, 32, scale_ue8m0=True)
+    q_ref, s_ref = ref_fp8_fp32_pow2(x)
+    assert q.shape == x.shape
+    assert s.shape == (2, 3, 2)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("offset", [8, 16])
+def test_fp32_pow2_public_offset_view(offset):
+    # v2 admits a 16B-aligned view; the trait kernel requires 32B alignment.
+    x = torch.randn(3 * 160 + offset, device="cuda", dtype=torch.bfloat16)
+    _check_fp32_pow2(x[offset:].view(3, 160), public=True)
+
+
+@pytest.mark.parametrize("offset", [0, 8])
+def test_fp32_pow2_public_singleton_scale(offset):
+    """A contiguous transposed [8, 1] FP32 buffer must receive FP32 scales."""
+    torch.manual_seed(42)
+    # Exercise the Hopper trait path and its 16B-aligned v2 fallback.
+    storage = torch.randn(8 * 32 + offset, device="cuda", dtype=torch.bfloat16)
+    x = storage[offset:].view(8, 32)
+    q = torch.empty_like(x, dtype=fp8_dtype)
+    s = torch.full((1, 8), torch.nan, device="cuda", dtype=torch.float32).T
+    assert s.is_contiguous() and s.stride() == (1, 8)
+
+    q_out, s_out = sglang_per_token_group_quant_fp8(
+        x, 32, scale_ue8m0=True, output_q=q, output_s=s
+    )
+    q_ref, s_ref = ref_fp8_fp32_pow2(x)
+    assert q_out is q and s_out is s
+    assert s.stride() == (1, 8)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("mixed_groups", [False, True])
+def test_fp32_pow2_finite_bf16_encodings(mixed_groups):
+    # Includes signed zero, subnormals and exponent boundaries. Uniform groups
+    # exercise the full scale range; shuffled groups mix small and large values.
+    values = torch.arange(65536, device="cuda").to(torch.int16).view(torch.bfloat16)
+    values = values[torch.isfinite(values)]
+    if mixed_groups:
+        torch.manual_seed(42)
+        x = values[torch.randperm(values.numel(), device="cuda")].view(-1, 32)
+    else:
+        x = values[:, None].expand(-1, 32).contiguous()
+    _check_fp32_pow2(x)
+
+
+def test_fp32_pow2_graph_replay():
+    x = torch.zeros(33, 160, device="cuda", dtype=torch.bfloat16)
+    q = torch.empty_like(x, dtype=fp8_dtype)
+    s = torch.empty(33, 5, device="cuda")
+
+    def run():
+        sglang_per_token_group_quant_fp8(
+            x, 32, scale_ue8m0=True, output_q=q, output_s=s
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for value in (0.0, 1.0, -1.0):
+        x.normal_()
+        x[0, :32] = value
+        graph.replay()
+        q_ref, s_ref = ref_fp8_fp32_pow2(x)
+        assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("offset", [0, 8])
+@pytest.mark.parametrize("backend", ["eager", "inductor"])
+def test_fp32_pow2_compile(offset, backend):
+    # Dispatch must remain traceable, including the 16B-aligned v2 fallback.
+    def quantize(x):
+        return sglang_per_token_group_quant_fp8(x, 32, scale_ue8m0=True)
+
+    storage = torch.randn(33 * 160 + offset, device="cuda", dtype=torch.bfloat16)
+    x = storage[offset:].view(33, 160)
+    compiled = torch.compile(quantize, backend=backend, fullgraph=True)
+    for value in (0.0, 1.0):
+        x.normal_()
+        x[0, :32] = value
+        q, s = compiled(x)
+        q_ref, s_ref = ref_fp8_fp32_pow2(x)
+        assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+
+
+@pytest.mark.parametrize(
+    "dtype,group_size", [(torch.float16, 32), (torch.bfloat16, 128)]
+)
+def test_fp32_pow2_public_fallback(dtype, group_size):
+    x = torch.zeros(3, 128, device="cuda", dtype=dtype)
+    x[1] = torch.finfo(dtype).tiny
+    x[2] = torch.finfo(dtype).max
+    q, s = sglang_per_token_group_quant_fp8(x, group_size, scale_ue8m0=True)
+    q_ref, s_ref = ref_fp8_fp32_pow2(x, group_size)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
 
 
 def _decode_packed_exp(s_int32: torch.Tensor, ng: int) -> torch.Tensor:
@@ -492,6 +644,45 @@ def test_masked_post_quant_writes_exactly_the_real_rows(transposed, counts_kind)
             assert (scale[expert, count:] == sentinel).all()
 
 
+@pytest.mark.parametrize("hidden", [1536, 4096])
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+def test_silu_post_quant_matches_unfused_down_input(scale_ue8m0, hidden):
+    """DeepseekV2MLP's fused silu+FP8 down path hands the down GEMM the activation
+    that SiluAndMul plus per-token-group quant would, within FP8 rounding; both scale
+    layouts the MLP picks (FP32 row-major, UE8M0 column-major) are covered."""
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    torch.manual_seed(hidden + int(scale_ue8m0))
+    num_tokens, ng = 33, hidden // G
+    x = torch.randn(num_tokens, hidden * 2, device="cuda", dtype=torch.bfloat16) * 3
+    q = torch.empty(num_tokens, hidden, device="cuda", dtype=fp8_dtype)
+    s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=q.shape,
+        device="cuda",
+        group_size=G,
+        column_major_scales=scale_ue8m0,
+        scale_tma_aligned=scale_ue8m0,
+        scale_ue8m0=scale_ue8m0,
+    )
+    silu_and_mul_contig_post_quant(
+        x, q, s, G, scale_ue8m0=scale_ue8m0, transposed=scale_ue8m0
+    )
+    q_ref, s_ref = per_token_group_quant(
+        silu_and_mul(x), scale_ue8m0=scale_ue8m0, column_major_scales=scale_ue8m0
+    )
+
+    def dequant(codes, scale):
+        if scale_ue8m0:
+            scale = _packed_exp_to_dequant_scale(scale, ng)
+        return (codes.float().unflatten(-1, (-1, G)) * scale.unsqueeze(-1)).flatten(-2)
+
+    fused, unfused = dequant(q, s), dequant(q_ref, s_ref)
+    rel = ((fused - unfused).abs() / (unfused.abs() + 1e-6)).mean().item()
+    assert rel < 0.02, rel
+
+
 @pytest.mark.parametrize("column_major", [True, False])
 @pytest.mark.parametrize("scale_ue8m0", [True, False])
 def test_fused_silu(scale_ue8m0, column_major):
@@ -628,22 +819,34 @@ def test_dense_silu_graph_replay():
         assert torch.equal(s, expected_s)
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"silu_and_mul_mode": "unknown"},
-        {"fuse_silu_and_mul": False},
-        {"out_dtype": torch.int8},
-        {"group_size": 64},
-        {"masked_m": torch.tensor([1], dtype=torch.int32)},
-    ],
-)
-def test_dense_silu_invalid_mode(overrides):
-    x = torch.zeros(1, 256, device="cuda", dtype=torch.bfloat16)
-    kwargs = dict(fuse_silu_and_mul=True, silu_and_mul_mode="dense")
-    kwargs.update(overrides)
-    with pytest.raises(ValueError, match="mode"):
-        per_token_group_quant(x, **kwargs)
+@pytest.mark.parametrize("scale_ue8m0,hidden", [(False, 1408), (True, 1536)])
+def test_dense_silu_masked_bitexact(scale_ue8m0, hidden):
+    """Masked dense fusion quantizes each expert's first masked_m[e] rows exactly
+    as the flat dense mode does; an empty, a one-row, a partial and a full expert
+    exercise the masked counts."""
+    torch.manual_seed(7)
+    tokens_pad = 384
+    counts = [0, 1, 200, tokens_pad]
+    x = torch.randn(len(counts), tokens_pad, 2 * hidden, device="cuda") * 3
+    x = x.to(torch.bfloat16)
+    kwargs = dict(
+        fuse_silu_and_mul=True,
+        silu_and_mul_mode="dense",
+        column_major_scales=True,
+        scale_ue8m0=scale_ue8m0,
+    )
+    masked_m = torch.tensor(counts, device="cuda", dtype=torch.int32)
+    q, s = per_token_group_quant(x, masked_m=masked_m, expected_m=64, **kwargs)
+    for expert, count in enumerate(counts):
+        if count == 0:
+            continue
+        expected_q, expected_s = per_token_group_quant(
+            x[expert, :count].contiguous(), **kwargs
+        )
+        assert torch.equal(
+            q[expert, :count].view(torch.uint8), expected_q.view(torch.uint8)
+        )
+        assert torch.equal(s[expert, :count], expected_s)
 
 
 # --------------------------------------------------------------------------- #
@@ -806,6 +1009,23 @@ NON_FINITE_CASES = get_ci_test_range(
         (-float("inf"), True, True),
     ],
 )
+
+
+@pytest.mark.parametrize("column_major", [False, True])
+def test_fp16_packed_ue8m0_small_groups(column_major):
+    """Zero / tiny FP16 groups need a multiplier beyond the FP16 range (up to
+    2^42); scaling in FP16 turned them into +-448 codes."""
+    x = torch.zeros(4, 512, device="cuda", dtype=torch.float16)
+    x[1] = torch.finfo(torch.float16).tiny
+    x[2] = torch.finfo(torch.float16).smallest_normal / 4  # subnormal
+    x[3].normal_()
+    x[3, :G] = 0.0
+    q, s = per_token_group_quant(
+        x, group_size=G, scale_ue8m0=True, column_major_scales=column_major
+    )
+    q_ref, exp_ref = ref_fp8_ue8m0(x, G)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(_decode_packed_exp(s, 512 // G), exp_ref)
 
 
 @pytest.mark.parametrize("poison,scale_ue8m0,masked", NON_FINITE_CASES)
@@ -1002,6 +1222,168 @@ def test_auto_allocation(out_dtype, column_major_scales, scale_ue8m0):
     assert s_auto.dtype == s_buf.dtype and s_auto.shape == s_buf.shape
     assert torch.equal(q_auto.view(torch.int8), q_buf.view(torch.int8)), "codes differ"
     assert torch.equal(_as_int32(s_auto), _as_int32(s_buf)), "scales differ"
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] >= 10,
+    reason="SM100+ uses the tanh-form SiLU (as the AOT op), which flushes this group to 0",
+)
+def test_fused_silu_tiny_group():
+    """A group whose SiLU values are all tiny (gate=-20) keeps nonzero codes."""
+    x = torch.empty(1, 2 * G, device="cuda", dtype=torch.bfloat16)
+    x[:, :G] = -20.0
+    x[:, G:] = 32.0
+    x_q, x_s = per_token_group_quant(x, group_size=G, fuse_silu_and_mul=True)
+    torch.cuda.synchronize()
+    ref = (torch.nn.functional.silu(x[:, :G].float()) * x[:, G:].float()).flatten()
+    assert bool((x_q.view(torch.uint8) != 0).all()), "tiny SiLU group flushed to zero"
+    deq = x_q.float().flatten() * x_s.float().flatten()[0]
+    torch.testing.assert_close(deq, ref, rtol=0.13, atol=0.0)
+
+
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+@pytest.mark.parametrize("num_tokens,half_n_mult", [(1, 2), (17, 5)])
+def test_deepgemm_contig_fused_silu_quant_parity(scale_ue8m0, num_tokens, half_n_mult):
+    group_size = 128
+    torch.manual_seed(group_size + num_tokens)
+    half_n = group_size * half_n_mult
+    n = 2 * half_n
+    x = torch.randn(num_tokens, n, device="cuda", dtype=torch.bfloat16)
+    q_fused, s_fused = per_token_group_quant(
+        x,
+        group_size=group_size,
+        scale_ue8m0=scale_ue8m0,
+        fuse_silu_and_mul=True,
+        column_major_scales=scale_ue8m0,
+        silu_and_mul_mode="dense",
+    )
+    act = torch.empty(num_tokens, half_n, device="cuda", dtype=torch.bfloat16)
+    moe_deep_gemm._legacy_silu_and_mul(x, act)
+    q_ref, s_ref = sglang_per_token_group_quant_fp8(
+        act,
+        group_size,
+        column_major_scales=scale_ue8m0,
+        scale_tma_aligned=scale_ue8m0,
+        scale_ue8m0=scale_ue8m0,
+    )
+    torch.cuda.synchronize()
+    assert q_fused.shape == q_ref.shape and q_fused.dtype == q_ref.dtype
+    assert q_fused.stride() == q_ref.stride()
+    assert s_fused.shape == s_ref.shape and s_fused.dtype == s_ref.dtype
+    assert s_fused.stride() == s_ref.stride()
+    assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s_fused.view(torch.int32), s_ref.view(torch.int32))
+
+
+def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
+    dtype = torch.bfloat16
+    captured = {}
+    current = {"n": 1024, "scale": 1.0}
+
+    def fake_gemm(a, b, out, m_indices, recipe_a=None, recipe_b=None):
+        if out.shape == (1, current["n"]):
+            torch.manual_seed(0)
+            out.copy_(torch.randn_like(out) * current["scale"])
+        else:
+            captured["q"], captured["s"] = a[0], a[1]
+
+    monkeypatch.setattr(deep_gemm_wrapper, "grouped_gemm_nt_f8f8bf16_contig", fake_gemm)
+    monkeypatch.setattr(deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", False)
+    monkeypatch.setattr(deep_gemm_wrapper, "DEEPGEMM_NEED_TMA_ALIGNED_SCALES", False)
+    monkeypatch.setattr(
+        moe_deep_gemm, "use_symmetric_memory", lambda *a, **kw: nullcontext()
+    )
+    monkeypatch.setattr(moe_deep_gemm, "is_allocation_symmetric", lambda: False)
+    monkeypatch.setattr(
+        moe_deep_gemm, "get_parallel", lambda: SimpleNamespace(tp_group=None)
+    )
+    calls = {"legacy": 0, "clamp": 0}
+    legacy = moe_deep_gemm._legacy_silu_and_mul
+    clamp = moe_deep_gemm.silu_and_mul_clamp
+
+    def spy_legacy(a, b):
+        calls["legacy"] += 1
+        legacy(a, b)
+
+    def spy_clamp(a, b, limit):
+        calls["clamp"] += 1
+        clamp(a, b, limit)
+
+    monkeypatch.setattr(moe_deep_gemm, "_legacy_silu_and_mul", spy_legacy)
+    monkeypatch.setattr(moe_deep_gemm, "silu_and_mul_clamp", spy_clamp)
+
+    def run(limit, w2_block_shape, n=1024, ue8m0=False, input_scale=1.0):
+        current["n"] = n
+        current["scale"] = input_scale
+        half_n = n // 2
+        monkeypatch.setattr(deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", ue8m0)
+        quant = SimpleNamespace(
+            w13_weight=torch.empty(1, n, device="cuda", dtype=torch.float8_e4m3fn),
+            w13_scale=None,
+            w2_weight=None,
+            w2_scale=None,
+            block_shape=[1, 128],
+            use_mxfp8=False,
+            w2_block_shape=w2_block_shape,
+            scale_recipes=lambda **kw: ((1, 128), (1, 128)),
+        )
+        runner = moe_deep_gemm.DeepGemmRunnerCore.__new__(
+            moe_deep_gemm.DeepGemmRunnerCore
+        )
+        runner.config = SimpleNamespace(
+            is_gated=True,
+            no_combine=True,
+            activation="silu",
+            silu_mul_keep_fp32=False,
+            gemm1_alpha=None,
+            gemm1_clamp_limit=None,
+        )
+        runner.use_swizzle = False
+        runner.swiglu_limit = limit
+        runner_input = SimpleNamespace(
+            hidden_states=torch.zeros(
+                1, half_n, device="cuda", dtype=torch.float8_e4m3fn
+            ),
+            hidden_states_scale=torch.zeros(1, half_n // 128, device="cuda"),
+            activation_scale_block_size=128,
+            m_indices=None,
+        )
+        state = {
+            "all_tokens": 1,
+            "hidden_states_device": torch.device("cuda"),
+            "hidden_states_shape": (1, half_n),
+            "deepep_v2_expanded": False,
+        }
+        return runner._run_contiguous_gemm(runner_input, quant, state)
+
+    calls.update(legacy=0, clamp=0)
+    run(None, None)
+    assert calls == {"legacy": 0, "clamp": 0}
+    gate = torch.empty(1, 1024, device="cuda", dtype=dtype)
+    torch.manual_seed(0)
+    gate.copy_(torch.randn_like(gate))
+    act = torch.empty(1, 512, device="cuda", dtype=dtype)
+    legacy(gate, act)
+    q_ref, s_ref = sglang_per_token_group_quant_fp8(act, 128)
+    torch.cuda.synchronize()
+    assert torch.equal(captured["q"].view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(captured["s"].view(torch.int32), s_ref.view(torch.int32))
+
+    # SwiGLU clamp, group_size=32, and Hopper 128-wide whole-row shards stay unfused.
+    run(7.0, None)
+    assert calls == {"legacy": 0, "clamp": 1}
+    run(None, [1, 32])
+    assert calls == {"legacy": 1, "clamp": 1}
+    run(None, None, n=256, ue8m0=False, input_scale=1e-6)
+    assert calls == {"legacy": 2, "clamp": 1}
+    # Tiny Hopper 128-wide row preserves whole-row amax / 448 (no 1e-10 floor).
+    assert float(captured["s"].item()) < 1e-10 / 448.0
+    # Blackwell (UE8M0) 128-wide shard still uses the fused group kernel.
+    run(None, None, n=256, ue8m0=True)
+    assert calls == {"legacy": 2, "clamp": 1}
+    # UE8M0 with group_size=32 must still fall back to _legacy_silu_and_mul.
+    run(None, [1, 32], ue8m0=True)
+    assert calls == {"legacy": 3, "clamp": 1}
 
 
 if __name__ == "__main__":

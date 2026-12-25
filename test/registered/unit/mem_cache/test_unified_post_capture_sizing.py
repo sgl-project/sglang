@@ -28,21 +28,29 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    MLAGeometry,
+    StateLifetime,
+    WindowLifetime,
+)
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
+from sglang.srt.mem_cache.layout.token_major import draft_rows
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
+    largest_take,
     setup_allocator_context,
 )
 
@@ -93,6 +101,7 @@ def _bundle(
         post_capture_active=post_capture_active,
         need_sort=False,
         model_context_len=256,
+        req_to_token_row_width=256,
         sliding_window_size=64,
     )
 
@@ -104,6 +113,7 @@ def _final_config(bundle):
         KVSizingInputs(
             budget_bytes=_FINAL_BYTES,
             context_len=256,
+            req_to_token_row_width=256,
             floor_window=64,
             max_running_requests=1,
             state_slots=16,
@@ -138,7 +148,7 @@ def _capacities(bundle) -> dict:
         ("full", allocator.full_attn_allocator, kvcache.layer_router.view("full")),
         ("swa", allocator.swa_attn_allocator, kvcache.layer_router.view("swa")),
     ):
-        out[f"{name}.max_slots"] = shared.num_entries(name)
+        out[f"{name}.max_slots"] = shared.num_entries(sub.sub_pool_name)
         out[f"{name}.sub.max_slots"] = sub.max_slots
         out[f"{name}.sub.num_pages"] = sub.num_pages
         out[f"{name}.sub.ids.num_virtual_ids"] = sub.ids.num_virtual_ids
@@ -181,7 +191,9 @@ def _mla_draft_bundle(
             mc, num_layers=draft_layers, attn_tp_size=1, dcp_size=dcp_size
         ),
         num_runners=1,
-        ctx=PlacementContext(host_names=("full", "mamba"), dcp_size=dcp_size),
+        ctx=PlacementContext(
+            target_lifetimes=(FullLifetime(), StateLifetime()), dcp_size=dcp_size
+        ),
         store_dtype=torch.float16,
     ).placement
     return build_test_unified_pools(
@@ -206,8 +218,9 @@ def _mla_draft_bundle(
         total_bytes=total_bytes,
         max_num_reqs=2,
         model_context_len=512,
+        req_to_token_row_width=512,
         fused_draft=placement,
-        lazy_compaction=False,
+        lazy_compaction=True,
         post_capture_active=post_capture_active,
     )
 
@@ -229,7 +242,7 @@ def _flashinfer_draft_backend(reader, max_context_len, steps=3):
     multi.speculative_num_steps = steps
     multi.runner_ids = reader
     multi.page_size = 64
-    multi.max_context_len = max_context_len
+    multi.max_kv_len = max_context_len
     multi.kv_indptr = torch.zeros((steps, 3), dtype=torch.int32, device="cuda")
     multi.generate_draft_decode_kv_indices = generate_draft_decode_kv_indices
     multi.attn_backends = []
@@ -297,20 +310,19 @@ def _draft_mla_reference(reader, table, query, cache, factor, rank):
 class TestUnifiedPostCaptureSizing(CustomTestCase):
     def test_mla_window_context_writes_use_the_window_physical_rows(self):
         """Full and window MLA lanes use independent physical locations on replay."""
-        from sglang.srt.mem_cache.layout.fused_draft import DraftBand, MLADraftRegion
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
         from sglang.srt.models.dflash import DFlashMLAAttention
 
-        region = MLADraftRegion(
-            lane_num=1, kv_lora_rank=8, qk_rope_head_dim=8, store_dtype=torch.float16
+        region = MLAGeometry(
+            kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.float16
         )
         bundle = _bundle(
             total_bytes=1 << 20,
             post_capture_active=False,
             fused_draft=FusedDraftPlacement.from_counts(
                 counts={"full": [1], "draft_swa": [1]},
-                regions={"full": region, "draft_swa": region},
-                new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+                geometries={"full": region, "draft_swa": region},
+                lifetimes={"draft_swa": WindowLifetime(window=32)},
             ),
         )
         a = bundle.token_to_kv_pool_allocator
@@ -558,6 +570,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                         write_and_read()
                     before = runner.ids_in("full", live)[rank].item()
                     alloc.free(first)
+                    alloc.full_attn_allocator.flush_for_allocation()
                     k.add_(7)
                     graph.replay()
                     torch.cuda.synchronize()
@@ -580,27 +593,34 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         """Host retraction must preserve both window payloads at new device slots."""
         from unittest.mock import patch
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-        from sglang.srt.mem_cache.hicache_storage import PoolName
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.runtime_context import get_memory
         from sglang.srt.server_args import ServerArgs
 
-        for draft_window in (32, 96):
-            with self.subTest(draft_window=draft_window):
+        # One or two draft windows beside the target's: two or three window
+        # sub-pools, each with a host pool of its own.
+        for draft_windows in (
+            {"window_32": 32},
+            {"window_96": 96},
+            {"window_96": 96, "window_16": 16},
+        ):
+            with self.subTest(draft_windows=draft_windows):
                 placement = FusedDraftPlacement.from_counts(
-                    counts={"draft_swa": [1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=1,
+                    counts={name: [1] for name in draft_windows},
+                    geometries={
+                        name: MHAGeometry(
                             head_num=1,
                             head_dim=64,
-                            store_dtype=torch.float16,
+                            v_head_dim=64,
+                            kv_cache_dtype=torch.float16,
                         )
+                        for name in draft_windows
                     },
-                    new_bands={
-                        "draft_swa": DraftBand(kind="window", window=draft_window)
+                    lifetimes={
+                        name: WindowLifetime(window=window)
+                        for name, window in draft_windows.items()
                     },
                 )
                 bundle = _bundle(
@@ -631,6 +651,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 ):
                     cache.init_hicache(ServerArgs(model_path="dummy"), params)
                 self.addCleanup(cache.release_host_resources)
+                # Stands in for the scheduler's forward-stream fence.
+                cache.cache_controller.write_fence_stream = torch.cuda.current_stream()
                 req = SimpleNamespace(rid="window-backup", seqlen=130, kv=ReqKvInfo())
                 req.kv.req_pool_idx = 0
                 source = a.alloc(132)
@@ -644,9 +666,10 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     expected[band.sub_pool_name] = i + 11
                 backup = cache.backup_kv_cache(req)
                 self.assertIsNotNone(backup)
+                # Window host pools go by their sub-pools' names.
                 self.assertEqual(
                     {t.name for t in backup.pool_transfers},
-                    {PoolName.SWA, PoolName.AUXILIARY_SWA},
+                    {"window_64", *draft_windows},
                 )
                 a.free(source)
                 blocker = a.alloc(132)
@@ -659,7 +682,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 cache.restore_kv_cache(req, backup)
                 cache._finish_restore(req.kv)
                 for band in a.members:
-                    window = {"full": 132, "swa": 64, "draft_swa": draft_window}[
+                    window = {"full": 132, "window_64": 64, **draft_windows}[
                         band.sub_pool_name
                     ]
                     start = max(0, 129 - window) // 4 * 4
@@ -681,8 +704,9 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 a.free(destination)
                 self.assertEqual(bundle.storage.accounting_violations(), [])
 
-    def test_auxiliary_host_pool_attaches_to_its_own_cache_component(self):
-        """A separately retained draft window must survive final HiCache attachment."""
+    def test_every_window_host_pool_attaches_to_its_own_cache_component(self):
+        """Separately retained draft windows must survive final HiCache
+        attachment, each in a host pool named by its sub-pool."""
         from unittest.mock import patch
 
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -691,13 +715,17 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.runtime_context import get_memory
 
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=torch.float16
+        region = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
         )
+        draft_windows = {"window_32": 32, "window_16": 16}
         placement = FusedDraftPlacement.from_counts(
-            counts={"draft_swa": [1]},
-            regions={"draft_swa": region},
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            counts={name: [1] for name in draft_windows},
+            geometries={name: region for name in draft_windows},
+            lifetimes={
+                name: WindowLifetime(window=window)
+                for name, window in draft_windows.items()
+            },
         )
         bundle = _bundle(
             total_bytes=1 << 20,
@@ -728,21 +756,28 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
             host.attach_hybrid_pool_to_unified_cache(
                 cache, params, None, load_cache_event=None
             )
-        pools = (
-            cache.full_kv_pool_host,
-            cache.swa_kv_pool_host,
-            cache.auxiliary_swa_kv_pool_host,
+        windows = cache.window_slots()
+        self.assertEqual(len(windows), 3)
+        self.assertNotIn(ComponentType.SWA, windows)
+        pools = [cache.components[ct]._swa_kv_pool_host for ct in windows]
+        for pool in (cache.full_kv_pool_host, *pools):
+            self.addCleanup(pool.destroy)
+        # Each window's host pool lives on its own component; none is the
+        # cache's single-window pool.
+        self.assertFalse(hasattr(cache, "swa_kv_pool_host"))
+        self.assertEqual(len({id(pool) for pool in pools}), 3)
+        self.assertEqual(
+            [cache.components[ct].pool_name for ct in windows],
+            ["window_64", *draft_windows],
+        )
+        self.assertEqual(
+            {str(e.name) for e in cache.host_pool_group.entries},
+            {"kv", "window_64", *draft_windows},
         )
         for pool in pools:
-            self.addCleanup(pool.destroy)
-        self.assertIsNot(pools[1], pools[2])
-        self.assertIs(cache.components[ComponentType.SWA]._swa_kv_pool_host, pools[1])
-        self.assertIs(
-            cache.components[ComponentType.AUXILIARY_SWA]._swa_kv_pool_host, pools[2]
-        )
-        ids = pools[2].alloc(4)
-        self.assertIsNotNone(ids)
-        pools[2].free(ids)
+            ids = pool.alloc(4)
+            self.assertIsNotNone(ids)
+            pool.free(ids)
 
     def test_flashinfer_idle_spec_inputs_use_dummy_decode_metadata(self):
         """Padded idle target and draft ranks must plan without prepared draft CSR."""
@@ -913,6 +948,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                         )
                     before = reader.translate_dcp_read_ids(table[1, :1]).clone()
                     alloc.free(gap)
+                    alloc.full_attn_allocator.flush_for_allocation()
                     self.assertFalse(
                         torch.equal(before, reader.translate_dcp_read_ids(table[1, :1]))
                     )
@@ -1009,6 +1045,97 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
     def _post_capture_bundle(self, total_bytes=_RESERVED_BYTES):
         return _bundle(total_bytes=total_bytes, post_capture_active=True)
 
+    def test_resize_keeps_the_request_sub_pool(self):
+        """Post-capture resizing reaches every band, the request sub-pool's too:
+        it has no view of its own and keeps its request-row id space, so rows
+        bound after the resize still take units."""
+        from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+        from sglang.srt.mem_cache.kv.decl import (
+            MHAGeometry,
+            StateGeometry,
+            StateReplay,
+            kv_layer_decls,
+            with_state_replay,
+        )
+        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+
+        setup_allocator_context()
+        state = with_state_replay(
+            StateGeometry(
+                conv_state_shapes=((8, 8),),
+                conv_dtype=torch.float16,
+                temporal_state_shape=(1, 4, 8),
+                temporal_dtype=torch.float32,
+            ),
+            StateReplay(
+                decode=False, speculative=True, is_kda=False, cache_len=16, key_heads=1
+            ),
+            layer_ids=(1,),
+            speculative_num_draft_tokens=3,
+        )
+        plan = plan_kv_storage(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
+                ),
+                state_layer_ids=(1,),
+                state_geometry=state,
+            ),
+            page_size=4,
+            speculative_num_draft_tokens=3,
+        )
+        (request,) = plan.requests()
+        inputs = KVSizingInputs(
+            budget_bytes=1 << 22,
+            max_running_requests=4,
+            radix_cache=False,
+            context_len=16,
+            req_to_token_row_width=16,
+            alignment=1,
+        )
+        captured = size_plan(plan, inputs)
+        storage = build_kv_storage(
+            plan,
+            captured,
+            UnifiedBuildContext(
+                device="cuda",
+                start_layer=0,
+                end_layer=2,
+                enable_memory_saver=False,
+                need_sort=False,
+                max_num_reqs=4,
+                state_cache_params=SimpleNamespace(layers=(1,)),
+                speculative_num_draft_tokens=3,
+                post_capture_active=True,
+            ),
+        )
+        a = storage.allocator
+        band = a.request_allocators[request.name]
+        rows = band.ids.num_virtual_ids
+        self.assertEqual(rows, captured.request_rows)
+        final = size_plan(
+            plan,
+            msgspec.structs.replace(inputs, budget_bytes=(1 << 22) - (1 << 20)),
+            frozen=captured,
+        )
+        config = SimpleNamespace(
+            unified_memory_pool_bytes=final.total_bytes,
+            unified_full_cap_tokens=final.full_cap_tokens,
+            full_max_total_num_tokens=final.full_tokens,
+            swa_max_total_num_tokens=final.window_tokens,
+        )
+        a.get_kvcache().finalize_backing(config)
+        a.resize(config)
+        self.assertEqual(band.ids.num_virtual_ids, rows)
+        taken = storage.take_rows(2)
+        self.assertIsNotNone(taken)
+        units = a.request_id_spaces()[request.name].ids(
+            torch.tensor(taken, device="cuda")
+        )
+        self.assertTrue(bool((units > 0).all()))
+        storage.release_rows(taken)
+
     def test_auto_state_shrink_preserves_captured_buffers(self):
         from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
         from sglang.srt.mem_cache.kv.decl import (
@@ -1043,6 +1170,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 max_running_requests=10,
                 radix_cache=False,
                 context_len=16,
+                req_to_token_row_width=16,
                 alignment=1,
             ),
         )
@@ -1056,7 +1184,6 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 enable_memory_saver=False,
                 need_sort=False,
                 max_num_reqs=10,
-                model_context_len=16,
                 state_cache_params=SimpleNamespace(layers=(1,)),
                 speculative_num_draft_tokens=3,
                 post_capture_active=True,
@@ -1066,7 +1193,6 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         buffers = [
             a.arena.raw,
             storage.requests.req_to_token,
-            *storage.scratch.tensors.values(),
         ]
         buffers.extend(
             t
@@ -1092,6 +1218,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 max_running_requests=10,
                 radix_cache=False,
                 context_len=16,
+                req_to_token_row_width=16,
                 alignment=1,
             ),
             frozen=captured,
@@ -1150,6 +1277,24 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
             for table in (sub.ids.virtual_to_physical, sub.ids.physical_to_virtual)
         ]
         table_ptrs = [table.data_ptr() for table in tables]
+        # The memory clip prices an empty pool of the reserved size, then of
+        # the final size: what it priced before the resize is not kept.
+        clip = dict(
+            token_capacity=10**7,
+            sliding_window_size=64,
+            chunk_size=None,
+            prefill_retire_lag=0,
+            eviction_interval=1,
+        )
+        prompts = (1000, 60000, 120000, 250000)
+
+        def clipped(allocator):
+            return [
+                allocator.max_new_tokens_for_memory(prompt, 100000, **clip)
+                for prompt in prompts
+            ]
+
+        reserved = clipped(allocator)
 
         config = _final_config(bundle)
         bundle.token_to_kv_pool.finalize_backing(config)
@@ -1168,23 +1313,22 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         eager = _bundle(total_bytes=_FINAL_BYTES, post_capture_active=False)
         self.assertEqual(_capacities(bundle), _capacities(eager))
         self.assertEqual(allocator.verify_byte_accounting(), [])
+        final = clipped(allocator)
+        self.assertEqual(final, clipped(eager.token_to_kv_pool_allocator))
+        self.assertNotEqual(final, reserved)
 
         # The resized capacity is fully allocatable and accounted.
-        n = allocator.available_size()
+        n = largest_take(allocator)
         self.assertGreater(n, 0)
         self.assertIsNotNone(allocator.alloc(n))
-        self.assertEqual(allocator.available_size(), 0)
+        self.assertEqual(largest_take(allocator), 0)
 
     def test_retraction_restores_complete_entries_at_new_dcp_coordinates(self):
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [2]},
-            regions={
-                "full": DenseDraftRegion(
-                    lane_num=2,
-                    head_num=1,
-                    head_dim=3,
-                    v_head_dim=5,
-                    store_dtype=torch.bfloat16,
+            geometries={
+                "full": MHAGeometry(
+                    head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.bfloat16
                 )
             },
         )
@@ -1226,6 +1370,38 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                             )
                         )
 
+    def test_capacities_count_whole_pages_of_the_backed_bytes(self):
+        """A trailing partial page holds nothing allocatable: neither an eager
+        pool nor a resized one counts it, so both agree on every capacity."""
+        for chain in ("full", "swa", "state"):
+            # 3 entries of the 128-byte FULL entry past a page boundary.
+            total = _FINAL_BYTES + 3 * 128
+            with self.subTest(chain=chain):
+                eager = _bundle(
+                    total_bytes=total, post_capture_active=False, chain=chain
+                )
+                for band in eager.token_to_kv_pool_allocator.members:
+                    page = band.pool_page_size
+                    entries = eager.arena.num_entries(band.sub_pool_name)
+                    self.assertEqual(entries % page, 0)
+                    self.assertEqual(band.max_slots, band.num_pages * page)
+                    self.assertEqual(band.max_slots, entries)
+                resized = _bundle(
+                    total_bytes=_RESERVED_BYTES, post_capture_active=True, chain=chain
+                )
+                config = _final_config(resized)
+                config.unified_memory_pool_bytes = eager.arena.accessible_bytes
+                resized.token_to_kv_pool.finalize_backing(config)
+                resized.token_to_kv_pool_allocator.resize(config)
+                for a, b in zip(
+                    eager.token_to_kv_pool_allocator.members,
+                    resized.token_to_kv_pool_allocator.members,
+                ):
+                    self.assertEqual(
+                        (a.sub_pool_name, a.max_slots, a.num_pages, a.size),
+                        (b.sub_pool_name, b.max_slots, b.num_pages, b.size),
+                    )
+
     def test_every_chain_retains_captured_and_fixed_addresses(self):
         for chain, dcp in (
             ("full", 1),
@@ -1249,7 +1425,6 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 allocator = bundle.token_to_kv_pool_allocator
                 storage = allocator.storage
                 tensors = [bundle.arena.raw, storage.requests.req_to_token]
-                tensors.extend(storage.scratch.tensors.values())
                 for band in allocator.members:
                     tensors.extend(
                         (band.ids.virtual_to_physical, band.ids.physical_to_virtual)
@@ -1307,6 +1482,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                     self.assertEqual(
                         band.max_slots, bundle.arena.num_entries(band.sub_pool_name)
                     )
+                    if band.sub_pool_name not in allocator.views:
+                        continue  # a request sub-pool reads through its parts
                     view = allocator.views[band.sub_pool_name]
                     self.assertEqual(view.size, band.max_slots - band.pool_page_size)
                 if allocator.state is not None:
@@ -1322,14 +1499,14 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
     def test_short_draft_rows_store_and_replay_without_touching_host(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):
-                region = DenseDraftRegion(
-                    lane_num=2, head_num=1, head_dim=3, v_head_dim=5, store_dtype=dtype
+                region = MHAGeometry(
+                    head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=dtype
                 )
                 bundle = _bundle(
                     total_bytes=1 << 20,
                     post_capture_active=False,
                     fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"full": [2]}, regions={"full": region}
+                        counts={"full": [2]}, geometries={"full": region}
                     ),
                 )
                 arena = bundle.arena
@@ -1365,7 +1542,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 torch.testing.assert_close(view.k_buffer[1][loc], k)
                 torch.testing.assert_close(view.v_buffer[1][loc], v)
                 changed = torch.zeros_like(arena.raw, dtype=torch.bool)
-                for part in region.parts(spec.draft_offset_in_entry()):
+                for part in draft_rows(spec.draft_part, spec.draft_offset_in_entry()):
                     for row in (8, 13):
                         lo = row * spec.entry_bytes() + part.layer_offset_bytes(1)
                         changed[lo : lo + part.row_bytes()] = True
@@ -1379,20 +1556,17 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 self.subTest(dcp=factor),
                 get_parallel().override(attn_dcp_size=factor),
             ):
-                region = DenseDraftRegion(
-                    lane_num=1,
-                    head_num=1,
-                    head_dim=3,
-                    v_head_dim=5,
-                    store_dtype=torch.float16,
-                    token_replicas=factor,
+                region = MHAGeometry(
+                    head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.float16
                 )
                 bundle = _bundle(
                     total_bytes=1 << 20,
                     post_capture_active=False,
                     chain="state",
                     fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"full": [1]}, regions={"full": region}
+                        counts={"full": [1]},
+                        geometries={"full": region},
+                        token_replicas={"full": factor},
                     ),
                 )
                 alloc = bundle.token_to_kv_pool_allocator
@@ -1426,6 +1600,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 pointer = space.read_v2p.data_ptr()
                 before = coords.write(live).clone()
                 alloc.free(first)
+                alloc.full_attn_allocator.flush_for_allocation()
                 k.add_(7)
                 v.add_(11)
                 graph.replay()
@@ -1451,18 +1626,14 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 self.subTest(dcp=factor),
                 get_parallel().override(attn_dcp_size=factor),
             ):
-                region = DenseDraftRegion(
-                    lane_num=1,
-                    head_num=1,
-                    head_dim=3,
-                    v_head_dim=5,
-                    store_dtype=torch.float16,
-                    token_replicas=factor,
+                region = MHAGeometry(
+                    head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.float16
                 )
                 placement = FusedDraftPlacement.from_counts(
                     counts={"full": [1], "swa": [1]},
-                    regions={"full": region, "swa": region},
-                    new_bands={"swa": DraftBand(kind="window", window=32)},
+                    geometries={"full": region, "swa": region},
+                    lifetimes={"swa": WindowLifetime(window=32)},
+                    token_replicas={"full": factor, "swa": factor},
                 )
                 bundle = _bundle(
                     total_bytes=1 << 20,
@@ -1512,13 +1683,13 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 self.assertEqual(alloc.verify_byte_accounting(), [])
 
     def test_two_window_chain_resizes_after_capture(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=3, v_head_dim=5, store_dtype=torch.float16
+        region = MHAGeometry(
+            head_num=1, head_dim=3, v_head_dim=5, kv_cache_dtype=torch.float16
         )
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
-            regions={"draft_swa": region},
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            geometries={"draft_swa": region},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         captured = _bundle(
             total_bytes=_RESERVED_BYTES,
