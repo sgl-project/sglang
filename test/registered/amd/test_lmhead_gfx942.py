@@ -5,6 +5,7 @@ from unittest import mock
 import torch
 
 from sglang.kernels.ops.gemm import lmhead_gfx942 as L
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.layers import logits_processor
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -84,6 +85,22 @@ class TestLmHeadGfx942(CustomTestCase):
             L.envs.SGLANG_ROCM_LMHEAD_GFX942, "get", return_value=False
         ):
             self.assertTrue(torch.equal(_compute(head, x), ref))
+
+    def test_batch_invariant_mode(self):
+        for (n, k), table in L.SHAPES.items():
+            head = _lm_head(_w(n, k))
+            x = _x(max(table) + 1, k, "randn")
+            with set_batch_invariant_mode(True):
+                full = _compute(head, x)
+                for m in table:
+                    self.assertIsNone(L.try_lmhead_linear(x[:m], head.weight))
+                    buf = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
+                    for got in (_compute(head, x[:m]), _compute(head, x[:m], buf)):
+                        self.assertTrue(torch.equal(got, full[:m]), f"{n=} {k=} {m=}")
+            m = min(table)
+            self.assertIsNotNone(L.try_lmhead_linear(x[:m], head.weight))
+            del head, full
+            torch.cuda.empty_cache()
 
     def test_fallback(self):
         w = _w(38720, 4096)

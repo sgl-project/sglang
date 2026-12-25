@@ -8,6 +8,7 @@ import os
 import torch
 
 from sglang.kernels.jit.utils.hipcc import HipKernel, check_hip, hip_lib
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(__file__)
@@ -62,6 +63,7 @@ def try_lmhead_linear(x, weight, out=None):
     if not (
         entry is not None
         and envs.SGLANG_ROCM_LMHEAD_GFX942.get()
+        and not is_batch_invariant_mode_enabled()
         and K == KW
         and _ok(x, (M, K), weight.device)
         and _ok(weight, (N, K), weight.device)
