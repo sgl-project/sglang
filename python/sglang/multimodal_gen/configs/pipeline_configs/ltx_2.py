@@ -148,6 +148,20 @@ def sync_ltx23_runtime_vae_markers(
             setattr(arch_config, key, value)
 
 
+def _compute_shared_left_pad_len(attention_mask: torch.Tensor | None) -> int:
+    """Return leading all-zero left-padding column count shared across batch."""
+    if (
+        attention_mask is None
+        or attention_mask.dim() != 2
+        or attention_mask.shape[1] <= 1
+    ):
+        return 0
+    valid_any = attention_mask.bool().any(dim=0)
+    if not bool(valid_any.any().item()):
+        return 0
+    return int(valid_any.to(torch.int64).argmax().item())
+
+
 def _gemma_postprocess_func(
     outputs: BaseEncoderOutput,
     text_inputs: dict,
@@ -155,12 +169,59 @@ def _gemma_postprocess_func(
 ) -> torch.Tensor:
     # LTX-2 requires all hidden states concatenated for the connector
     if hasattr(outputs, "hidden_states") and outputs.hidden_states is not None:
-        hidden_states = torch.stack(outputs.hidden_states, dim=-1)
+        hidden_states_tuple = outputs.hidden_states
         attention_mask = text_inputs["attention_mask"]
-        if (
+        full_seq_len = attention_mask.shape[1]
+        use_v2 = (
             pipeline_config is not None
             and pipeline_config.dit_config.arch_config.caption_proj_before_connector
+        )
+        pad_len = int(getattr(outputs, "left_pad_len", 0) or 0)
+        if pad_len > 0:
+            # Encoder already compacted out the leading `pad_len` zero-mask tokens.
+            hidden_states = torch.stack(hidden_states_tuple, dim=-1)
+            compact_mask = attention_mask[:, pad_len:]
+            if use_v2:
+                packed = pack_text_embeds_v2(hidden_states, compact_mask)
+            else:
+                packed = pack_text_embeds(
+                    hidden_states, compact_mask.sum(dim=-1), padding_side="left"
+                )
+            full = packed.new_zeros((packed.shape[0], full_seq_len, packed.shape[2]))
+            full[:, pad_len:, :] = packed
+            return full
+
+        # Bit-exact compact packing: slice shared leading left-padding columns
+        # before stacking all 49 hidden states so normalization skips zero-masked prefix.
+        slice_pad = 0
+        if (
+            len(hidden_states_tuple) > 0
+            and hidden_states_tuple[0].dim() == 3
+            and hidden_states_tuple[0].shape[1] == full_seq_len
         ):
+            if use_v2:
+                slice_pad = _compute_shared_left_pad_len(attention_mask)
+            else:
+                seq_lens = attention_mask.sum(dim=-1)
+                max_valid = int(seq_lens.max().item()) if seq_lens.numel() > 0 else 0
+                if 0 < max_valid < full_seq_len:
+                    slice_pad = full_seq_len - max_valid
+
+        if slice_pad > 0:
+            compact_states = torch.stack(
+                [h[:, slice_pad:, :] for h in hidden_states_tuple], dim=-1
+            )
+            compact_mask = attention_mask[:, slice_pad:]
+            if use_v2:
+                packed = pack_text_embeds_v2(compact_states, compact_mask)
+            else:
+                packed = pack_text_embeds(compact_states, seq_lens, padding_side="left")
+            full = packed.new_zeros((packed.shape[0], full_seq_len, packed.shape[2]))
+            full[:, slice_pad:, :] = packed
+            return full
+
+        hidden_states = torch.stack(hidden_states_tuple, dim=-1)
+        if use_v2:
             return pack_text_embeds_v2(hidden_states, attention_mask)
 
         sequence_lengths = attention_mask.sum(dim=-1)
@@ -171,12 +232,16 @@ def _gemma_postprocess_func(
         )
 
 
+_gemma_postprocess_func._supports_compact_left_padding = True
+
+
 @dataclasses.dataclass
 class LTX2PipelineConfig(PipelineConfig):
     """Configuration for LTX-Video pipeline."""
 
     task_type: ModelTaskType = ModelTaskType.TI2V
     skip_input_image_preprocess: bool = True
+    supports_batched_cfg_tokenization: bool = True
     generator_device: str = "cpu"
     light_decoder_arch: str | None = "taeltx2"
     dit_config: LTX2Config = field(default_factory=LTX2Config)

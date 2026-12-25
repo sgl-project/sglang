@@ -19,6 +19,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import (
 from sglang.multimodal_gen.configs.pipeline_configs.kandinsky6 import (
     Kandinsky6TI2VAPipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
     prefer_conditioning_cache,
@@ -219,12 +220,16 @@ class TextEncodingStage(ConditionEncodingStage):
         self, batch: Req, server_args: ServerArgs, all_indices: list[int]
     ):
         """Encode negative conditioning through the shared encoder cache."""
+        quality = getattr(
+            getattr(batch, "sampling_params", None), "quality", "lossless"
+        )
         with prefer_conditioning_cache():
             return self.encode_text(
                 batch.negative_prompt,
                 server_args,
                 encoder_index=all_indices,
                 return_attention_mask=True,
+                allow_lossless=quality_allows(quality, "lossless"),
             )
 
     def _append_positive_text_outputs(
@@ -334,6 +339,29 @@ class TextEncodingStage(ConditionEncodingStage):
                 )
             )
 
+    def _can_batch_cfg_prompts(self, batch: Req, server_args: ServerArgs) -> bool:
+        quality = getattr(
+            getattr(batch, "sampling_params", None), "quality", "lossless"
+        )
+        if (
+            not quality_allows(quality, "lossless")
+            or not batch.do_classifier_free_guidance
+            or not isinstance(batch.negative_prompt, str)
+            or batch.max_sequence_length is not None
+            or not self.text_encoders
+            or not getattr(server_args, "disable_conditioning_cache", False)
+        ):
+            return False
+        if not all(
+            getattr(enc, "supports_cfg_batch_encode", False)
+            for enc in self.text_encoders
+        ):
+            return False
+        pipeline_cfg = server_args.pipeline_config
+        if not getattr(pipeline_cfg, "supports_batched_cfg_tokenization", False):
+            return False
+        return True
+
     @torch.no_grad()
     def forward(
         self,
@@ -355,32 +383,84 @@ class TextEncodingStage(ConditionEncodingStage):
         all_indices: list[int] = list(range(len(self.text_encoders)))
 
         max_seq_length = batch.max_sequence_length
-
-        (
-            prompt_embeds_list,
-            prompt_masks_list,
-            pooler_embeds_list,
-            prompt_embeds_masks_list,
-            prompt_seq_lens_list,
-        ) = self.encode_text(
-            prompt_text,
-            server_args,
-            encoder_index=all_indices,
-            return_attention_mask=True,
-            max_length=max_seq_length,
+        quality = getattr(
+            getattr(batch, "sampling_params", None), "quality", "lossless"
         )
+        allow_lossless = quality_allows(quality, "lossless")
 
-        if batch.do_classifier_free_guidance:
+        if self._can_batch_cfg_prompts(batch, server_args):
+            pos_texts = (
+                [prompt_text] if isinstance(prompt_text, str) else list(prompt_text)
+            )
+            n_pos = len(pos_texts)
             assert isinstance(batch.negative_prompt, str)
             (
-                neg_embeds_list,
-                neg_masks_list,
-                neg_pooler_embeds_list,
-                neg_embeds_masks_list,
-                neg_seq_lens_list,
-            ) = self.get_or_compute_negative_text_embedding(
-                batch, server_args, all_indices
+                all_embeds_list,
+                all_masks_list,
+                all_pooler_list,
+                all_embeds_masks_list,
+                all_seq_lens_list,
+            ) = self.encode_text(
+                pos_texts + [batch.negative_prompt],
+                server_args,
+                encoder_index=all_indices,
+                return_attention_mask=True,
+                max_length=None,
+                allow_lossless=allow_lossless,
             )
+            prompt_embeds_list = [e[:n_pos] for e in all_embeds_list]
+            neg_embeds_list = [e[n_pos:] for e in all_embeds_list]
+            prompt_masks_list = [
+                m[:n_pos] if m is not None else None for m in all_masks_list
+            ]
+            neg_masks_list = [
+                m[n_pos:] if m is not None else None for m in all_masks_list
+            ]
+            pooler_embeds_list = [
+                p[:n_pos] if p is not None else None for p in all_pooler_list
+            ]
+            neg_pooler_embeds_list = [
+                p[n_pos:] if p is not None else None for p in all_pooler_list
+            ]
+            prompt_embeds_masks_list = [
+                m[:n_pos] if m is not None else None for m in all_embeds_masks_list
+            ]
+            neg_embeds_masks_list = [
+                m[n_pos:] if m is not None else None for m in all_embeds_masks_list
+            ]
+            prompt_seq_lens_list = [
+                s[:n_pos] if s is not None else None for s in all_seq_lens_list
+            ]
+            neg_seq_lens_list = [
+                s[n_pos:] if s is not None else None for s in all_seq_lens_list
+            ]
+        else:
+            (
+                prompt_embeds_list,
+                prompt_masks_list,
+                pooler_embeds_list,
+                prompt_embeds_masks_list,
+                prompt_seq_lens_list,
+            ) = self.encode_text(
+                prompt_text,
+                server_args,
+                encoder_index=all_indices,
+                return_attention_mask=True,
+                max_length=max_seq_length,
+                allow_lossless=allow_lossless,
+            )
+
+            if batch.do_classifier_free_guidance:
+                assert isinstance(batch.negative_prompt, str)
+                (
+                    neg_embeds_list,
+                    neg_masks_list,
+                    neg_pooler_embeds_list,
+                    neg_embeds_masks_list,
+                    neg_seq_lens_list,
+                ) = self.get_or_compute_negative_text_embedding(
+                    batch, server_args, all_indices
+                )
 
         self._append_positive_text_outputs(
             batch,
@@ -510,6 +590,7 @@ class TextEncodingStage(ConditionEncodingStage):
         max_length: int | None = None,
         truncation: bool | None = None,
         padding: bool | str | None = None,
+        allow_lossless: bool = False,
     ):
         """
         Encode plain text using selected text encoder(s) and return embeddings.
@@ -654,8 +735,19 @@ class TextEncodingStage(ConditionEncodingStage):
                 }
                 if attention_mask is not None:
                     encoder_forward_kwargs["attention_mask"] = attention_mask
-                if "use_cache" in inspect.signature(text_encoder.forward).parameters:
+                encoder_params = inspect.signature(text_encoder.forward).parameters
+                if "use_cache" in encoder_params:
                     encoder_forward_kwargs["use_cache"] = False
+                if allow_lossless:
+                    if (
+                        getattr(
+                            postprocess_func, "_supports_compact_left_padding", False
+                        )
+                        and "compact_left_padding" in encoder_params
+                    ):
+                        encoder_forward_kwargs["compact_left_padding"] = True
+                    if "allow_lossless" in encoder_params:
+                        encoder_forward_kwargs["allow_lossless"] = True
                 self._begin_text_encoder_use(i)
                 postprocess_sig = inspect.signature(postprocess_func)
 
