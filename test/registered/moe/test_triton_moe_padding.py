@@ -45,7 +45,6 @@ class TestTritonMoePadding(CustomTestCase):
         scoped_flags = {
             name: getattr(moe_flags, name) for name in moe_flags.__struct_fields__
         }
-        scoped_flags["in_speculative_scope"] = False
         self.enterContext(moe_flags.override(**scoped_flags))
         initialize_moe_config()
         self.enterContext(

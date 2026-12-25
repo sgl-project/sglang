@@ -5,11 +5,13 @@ tuning and real-time previews.
 
 ## Prerequisites
 
-The WebUI runs on Gradio. To get started, install Gradio first:
+The WebUI runs on Gradio. To get started, install Gradio together with meteorjson's `orjson` extra:
 
 ```bash
-pip install gradio==6.1.0
+pip install gradio==6.1.0 'meteorjson[orjson]>=3.13.0,<4'
 ```
+
+Gradio imports orjson itself, and its default response class renders JSON with it. orjson has unpatched code-execution bugs, so `--webui` refuses to start unless that import loads meteorjson, Trail of Bits' fixed fork. The `orjson` extra makes it do so. The original `orjson` package stays installed, because Gradio requires it, but it is no longer loaded. Restart any WebUI that was running before you installed the extra.
 
 ## Launch WebUI Service
 
