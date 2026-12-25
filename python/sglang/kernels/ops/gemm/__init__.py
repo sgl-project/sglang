@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
     from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
+_SM80 = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0), max_sm=(8, 0))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
@@ -525,6 +526,12 @@ for _op in (
 ):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="dsv4_wo_a")
 del _op
+register_op(
+    "gemm.sm80_bf16_gemv",
+    KernelBackend.TRITON,
+    _SM80,
+    module="sm80_bf16_gemv",
+)
 register_op(
     "gemm.hopper_bf16_gemv",
     KernelBackend.JIT,

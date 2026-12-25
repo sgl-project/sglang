@@ -226,6 +226,8 @@ _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
+_sm80_bf16_gemv = None
+_use_sm80_bf16_gemv = None
 _hopper_bf16_tiny_gemv = None
 _use_hopper_bf16_tiny_gemv = None
 _sm12x_bf16_gemv = None
@@ -520,6 +522,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _active_warp_splitk_tactics
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
+    global _sm80_bf16_gemv, _use_sm80_bf16_gemv
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
     global _sm120_qwen_request_rows
 
@@ -536,20 +539,38 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         )
 
     backend = Bf16GemmBackend(backend_str)
+    _sm80_bf16_gemv = _use_sm80_bf16_gemv = None
 
     if backend.is_gemv():
-        if torch.cuda.get_device_capability()[0] not in (9, 12):
-            raise ValueError("--bf16-gemm-backend gemv requires SM90 (Hopper) or SM12x")
-
+        capability = torch.cuda.get_device_capability()
         global _hopper_bf16_gemv, _use_hopper_bf16_gemv
         global _hopper_bf16_tiny_gemv, _use_hopper_bf16_tiny_gemv
-        from sglang.kernels.ops.gemm.hopper_bf16_gemv import (
-            hopper_bf16_gemv,
-            use_hopper_bf16_gemv,
-        )
 
-        _hopper_bf16_gemv = hopper_bf16_gemv
-        _use_hopper_bf16_gemv = use_hopper_bf16_gemv
+        if capability[0] == 8:
+            if capability != (8, 0):
+                raise ValueError(
+                    "--bf16-gemm-backend gemv SM80 Triton kernels require "
+                    "compute capability 8.0; tuned on A100 80GB PCIe"
+                )
+            from sglang.kernels.ops.gemm.sm80_bf16_gemv import (
+                sm80_bf16_gemv,
+                use_sm80_bf16_gemv,
+            )
+
+            _sm80_bf16_gemv = sm80_bf16_gemv
+            _use_sm80_bf16_gemv = use_sm80_bf16_gemv
+        elif capability[0] in (9, 12):
+            from sglang.kernels.ops.gemm.hopper_bf16_gemv import (
+                hopper_bf16_gemv,
+                use_hopper_bf16_gemv,
+            )
+
+            _hopper_bf16_gemv = hopper_bf16_gemv
+            _use_hopper_bf16_gemv = use_hopper_bf16_gemv
+        else:
+            raise ValueError(
+                "--bf16-gemm-backend gemv requires SM80 (A100), SM90 (Hopper), or SM12x"
+            )
 
         if get_platform().is_sm90:
             from sglang.kernels.ops.gemm.hopper_bf16_tiny_gemv import (
@@ -787,6 +808,22 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_tiny_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
+    elif (
+        _use_sm80_bf16_gemv is not None
+        and not is_batch_invariant_mode_enabled()
+        and bias is None
+        and x.ndim == 2
+        and x.shape[1] == weight.shape[1]
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.device == weight.device
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and _use_sm80_bf16_gemv(m, weight.shape[0], weight.shape[1])
+    ):
+        output = _sm80_bf16_gemv(x, weight)
     elif (
         _use_hopper_bf16_gemv is not None
         and bias is None

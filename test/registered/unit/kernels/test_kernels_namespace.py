@@ -269,6 +269,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "mamba.kda_prefill_track",
         "gemm.dsv4_wo_a",
         "gemm.inkling_rel_proj",
+        "gemm.sm80_bf16_gemv",
         "gemm.hopper_bf16_gemv",
         "gemm.sm120_fp8_gemv",
         "gemm.fp8_blockwise_gemm",
