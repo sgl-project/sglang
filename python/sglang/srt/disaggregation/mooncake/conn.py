@@ -1222,7 +1222,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             return None
         try:
-            if self._slices_draft_heads(layout.attn_tp_size):
+            if self._slices_draft_heads(layout):
                 mismatch = self._sliced_draft_kv_mismatch(peer)
             elif _uses_flat_entry_layout(
                 mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
@@ -1260,13 +1260,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "use the same settings on both roles."
         )
 
-    def _slices_draft_heads(self, dst_attn_tp_size: int) -> bool:
+    def _slices_draft_heads(self, layout: PeerLayout) -> bool:
         """Whether ``send_kvcache`` head-slices the MHA draft K/V appended to a
-        hybrid-MLA pool; other drafts publish no head count and keep whole pages."""
+        hybrid-MLA pool. Drafts without a head count, or as wide on both sides
+        (one replicated head per rank), keep whole pages as on main."""
         return (
             self.is_hybrid_mla_backend
-            and dst_attn_tp_size != self.attn_tp_size
+            and layout.attn_tp_size != self.attn_tp_size
             and self.kv_args.draft_kv_head_num > 0
+            and layout.kv_item_lens[-1:] != self.kv_args.kv_item_lens[-1:]
         )
 
     def _skips_replicated_target_kv(self, layout: PeerLayout) -> bool:
@@ -1875,7 +1877,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_entries = set(range(host_backed_kv_count, num_dst_kv_entries))
         num_target = len(self.kv_args.kv_data_ptrs)
         draft_copies = []
-        if self._slices_draft_heads(layout.attn_tp_size):
+        if self._slices_draft_heads(layout):
             try:
                 draft_copies = self._draft_head_slice_copies(
                     peer,
@@ -2811,7 +2813,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         if layout is not None and self._skips_replicated_target_kv(layout):
             # A head-sliced draft differs per rank, so only its target is skipped.
-            skip_kv = not self._slices_draft_heads(layout.attn_tp_size)
+            skip_kv = not self._slices_draft_heads(layout)
             # Hybrid-MLA KV is replicated across these source ranks, but
             # TP-sharded state needs every rank for the aggregation path.
 
