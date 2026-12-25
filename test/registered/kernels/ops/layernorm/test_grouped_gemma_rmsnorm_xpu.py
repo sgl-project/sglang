@@ -47,6 +47,24 @@ def test_matches_reference(dtype, num_tokens, hidden_size, group_size):
     torch.testing.assert_close(out, expected, **_TOLERANCES[dtype])
 
 
+def test_contiguous_input_is_not_copied(monkeypatch):
+    import sgl_kernel
+
+    kernel = sgl_kernel.grouped_gemma_rmsnorm
+    seen = {}
+
+    def traced(x, *args, **kwargs):
+        seen["ptr"] = x.data_ptr()
+        return kernel(x, *args, **kwargs)
+
+    monkeypatch.setattr(sgl_kernel, "grouped_gemma_rmsnorm", traced)
+    torch.manual_seed(0)
+    x = torch.randn(2, 1024, dtype=torch.bfloat16, device="xpu")
+    weight = torch.randn(1024, dtype=torch.bfloat16, device="xpu") * 0.2
+    grouped_gemma_rmsnorm(x, weight, 512, 1e-6)
+    assert seen["ptr"] == x.data_ptr()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_non_contiguous_input(dtype):
     torch.manual_seed(0)

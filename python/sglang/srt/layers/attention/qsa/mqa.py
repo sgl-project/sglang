@@ -879,6 +879,8 @@ def qsa_mqa_prefill(
     ):
         import sgl_kernel
 
+        # Model callers already pass int32 contiguous metadata, so these
+        # conversions are no-ops for them; they keep int64 callers supported.
         return sgl_kernel.qsa_mqa_prefill(
             q.contiguous(),
             k.contiguous(),
@@ -951,6 +953,8 @@ def qsa_mqa_decode(
     ):
         import sgl_kernel
 
+        # Model callers already pass int32 contiguous metadata, so these
+        # conversions are no-ops for them; they keep int64 callers supported.
         return sgl_kernel.qsa_mqa_decode(
             q.contiguous(),
             k_cache.contiguous(),

@@ -68,7 +68,8 @@ def grouped_gemma_rmsnorm(
     if input.is_xpu:
         from sgl_kernel import grouped_gemma_rmsnorm as xpu_grouped_gemma_rmsnorm
 
-        # The XPU kernel rejects non-contiguous inputs.
+        # The XPU kernel rejects non-contiguous inputs; model callers pass
+        # contiguous tensors, so this is a no-op for them.
         return xpu_grouped_gemma_rmsnorm(
             input.contiguous(), weight, group_size, eps, out
         )

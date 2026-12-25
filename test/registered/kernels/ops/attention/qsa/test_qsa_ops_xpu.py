@@ -76,6 +76,42 @@ def test_qsa_xpu_mqa_decode_dispatch_and_reference(monkeypatch, dtype):
     torch.testing.assert_close(actual, expected, rtol=0.004, atol=0.004)
 
 
+def test_qsa_xpu_mqa_keeps_contiguous_int32_inputs_without_copy(monkeypatch):
+    import sgl_kernel  # noqa: F401
+
+    native_prefill = torch.ops.sgl_kernel.qsa_mqa_prefill
+    native_decode = torch.ops.sgl_kernel.qsa_mqa_decode
+    seen = {}
+
+    def traced_prefill(*args):
+        seen["prefill_starts"] = args[2].data_ptr()
+        seen["prefill_ends"] = args[3].data_ptr()
+        return native_prefill(*args)
+
+    def traced_decode(*args):
+        seen["decode_pages"] = args[2].data_ptr()
+        seen["decode_lens"] = args[3].data_ptr()
+        return native_decode(*args)
+
+    monkeypatch.setattr(torch.ops.sgl_kernel, "qsa_mqa_prefill", traced_prefill)
+    monkeypatch.setattr(torch.ops.sgl_kernel, "qsa_mqa_decode", traced_decode)
+    torch.manual_seed(65)
+    q = torch.randn(2, 4, 128, device="xpu", dtype=torch.bfloat16)
+    k = torch.randn(64, 1, 128, device="xpu", dtype=torch.bfloat16)
+    starts = torch.tensor([0, 9], device="xpu", dtype=torch.int32)
+    ends = starts + torch.tensor([32, 55], device="xpu", dtype=torch.int32)
+    qsa_mqa_prefill(q, k, starts, ends)
+    assert seen["prefill_starts"] == starts.data_ptr()
+    assert seen["prefill_ends"] == ends.data_ptr()
+
+    cache = k.reshape(1, 64, 1, 128)
+    pages = torch.tensor([[0, 1]], device="xpu", dtype=torch.int32)
+    lengths = torch.tensor([48], device="xpu", dtype=torch.int32)
+    qsa_mqa_decode(q[:1], cache, pages, lengths, 64)
+    assert seen["decode_pages"] == pages.data_ptr()
+    assert seen["decode_lens"] == lengths.data_ptr()
+
+
 def test_qsa_xpu_mqa_rejects_mixed_fp8_and_bf16():
     q = torch.ones(1, 4, 128, device="xpu", dtype=torch.bfloat16).to(
         torch.float8_e4m3fn

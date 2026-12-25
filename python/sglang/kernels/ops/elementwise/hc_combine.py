@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.jit.utils import (
     cache_once,
@@ -82,6 +83,18 @@ def hc_combine(
     y = block_output.reshape(-1, hidden_size)
     r = residual.reshape(-1, hc_count * hidden_size)
     n = normed_residual.reshape(-1, hc_count * hidden_size)
+    if residual.is_xpu:
+        from sgl_kernel import hc_combine as xpu_hc_combine
+
+        result = (
+            xpu_hc_combine(r, y, F.linear(n, inject_weight), hc_count)
+            .to(residual.dtype)
+            .reshape(residual.shape)
+        )
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
     if out is None:
         out = torch.empty_like(r)
     else:

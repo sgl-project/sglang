@@ -732,20 +732,6 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        elif _xpu_hc_ok(
-            self.input_mix_weight_down.weight,
-            self.input_mix_weight_up.weight,
-            rank2=(hyper_input_normed,),
-        ):
-            from sgl_kernel import hc_gate_mix, hc_silu
-
-            hidden = F.linear(hyper_input_normed, self.input_mix_weight_down.weight)
-            gate = F.linear(
-                hc_silu(hidden, self.hc_count), self.input_mix_weight_up.weight
-            )
-            mixed_input = hc_gate_mix(hyper_input_normed, gate, self.hc_count).to(
-                self.params_dtype
-            )
         elif (
             _is_hip
             and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS
@@ -854,15 +840,15 @@ class GatedResidual(nn.Module):
                 rank2=(block_output, hyper_input, hyper_input_normed),
             )
         ):
-            from sgl_kernel import hc_combine_norm as xpu_hc_combine_norm
-
-            return xpu_hc_combine_norm(
-                hyper_input,
+            return hc_combine_norm(
                 block_output,
-                F.linear(hyper_input_normed, self.block_inject_weight.weight),
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
                 next_norm.weight,
                 next_norm.variance_epsilon,
                 self.hc_count,
+                self.hidden_size,
             )
         if (
             _is_hip
@@ -978,13 +964,15 @@ class GatedResidual(nn.Module):
             self.block_inject_weight.weight,
             rank2=(block_output, hyper_input, hyper_input_normed),
         ):
-            from sgl_kernel import hc_combine
+            from sglang.kernels.ops.elementwise.hc_combine import hc_combine
 
             return hc_combine(
-                hyper_input,
                 block_output,
-                F.linear(hyper_input_normed, self.block_inject_weight.weight),
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
                 self.hc_count,
+                self.hidden_size,
             ).to(self.params_dtype)
 
         updated_residuals = self._combine_compute(
