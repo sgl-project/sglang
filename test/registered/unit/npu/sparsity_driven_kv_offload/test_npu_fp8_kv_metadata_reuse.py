@@ -7,7 +7,11 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from sglang.test.ascend.fp8_kv_fixtures import PACKED_ROW_BYTES, fp8_kv_manager
+from sglang.test.ascend.fp8_kv_fixtures import (
+    PACKED_ROW_BYTES,
+    fp8_kv_manager,
+    patch_sys_modules,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=1, suite="extra-a-test-npu")
@@ -34,7 +38,7 @@ def test_fp8_lim_reuses_base_metadata_but_consumes_per_layer_scales():
             prepare_copy_sfa_metadata=prepare_metadata
         )
     }
-    with fp8_kv_manager(resident_rows=2) as manager, patch.dict(sys.modules, kernels):
+    with fp8_kv_manager(resident_rows=2) as manager, patch_sys_modules(kernels):
         batch, width, capacity = 2, 4, manager.budget.cache_tokens
         rows = batch * width
         adapter = manager.lim_adapter
@@ -169,7 +173,7 @@ def test_fp8_prefill_resets_only_the_current_layer_resident_extent():
             torch.arange(2),
             torch.ones(2, dtype=torch.bool),
         )
-        with patch.dict(sys.modules, modules):
+        with patch_sys_modules(modules):
             manager.offload_v2(
                 torch.zeros((2, 1, 512)),
                 torch.zeros((2, 1, 64)),
@@ -186,6 +190,50 @@ def test_fp8_prefill_resets_only_the_current_layer_resident_extent():
         manager.host_pool.publish.assert_called_once()
         assert pack.call_args.kwargs["quant_block_size"] == 128
         assert pack.call_args.kwargs["dtype"] == torch.float8_e4m3fn
+
+
+def test_fp8_kv_manager_scopes_stub_mocks_per_fixture():
+    package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
+    stub_module_name = "sgl_kernel_npu.sparsity_driven_kv_offload"
+    manager_modules = (
+        f"{package}.fp8_kv_manager",
+        f"{package}.fused_manager",
+    )
+    seen = []
+    for _ in range(2):
+        with fp8_kv_manager():
+            stub_mock = sys.modules[stub_module_name].unidex_copy_inplace
+            for module_name in manager_modules:
+                assert sys.modules[module_name].unidex_copy_inplace is stub_mock
+            seen.append(stub_mock)
+
+    assert seen[0] is not seen[1]
+    for module_name in manager_modules:
+        bound = sys.modules[module_name].unidex_copy_inplace
+        assert all(bound is not mock for mock in seen)
+
+
+def test_patch_sys_modules_restores_blocked_module():
+    name = "sglang.test.ascend.fp8_kv_fixtures_blocked_module"
+    sys.modules[name] = None
+    try:
+        with patch_sys_modules({name: object()}):
+            assert sys.modules[name] is not None
+        assert sys.modules[name] is None
+    finally:
+        sys.modules.pop(name, None)
+
+
+def test_fp8_kv_manager_preserves_existing_kernel_binding():
+    package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
+    with fp8_kv_manager():
+        module = sys.modules[f"{package}.fp8_kv_manager"]
+
+    outer = Mock()
+    with patch.object(module, "unidex_copy_inplace", outer):
+        with fp8_kv_manager():
+            assert module.unidex_copy_inplace is not outer
+        assert module.unidex_copy_inplace is outer
 
 
 if __name__ == "__main__":

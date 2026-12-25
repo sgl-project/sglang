@@ -111,6 +111,11 @@ def _rmsnorm_tanh_residual_kernel(
 
     x_offsets = row * x_row_stride + offsets
     x = load_partial_sum(x_ptr + x_offsets, peer_ptr + x_offsets, mask, HAS_PEER)
+    if ROUND_SCALE_SQUARE and not HAS_PEER:
+        # Preserve the standalone kernel's bf16x2 FMA reduction layout when the
+        # fused scale epilogue is compiled into the same CTA.
+        x = tl.where(mask, x, 0.0)
+
     batch = row // seq_len
     gate = tl.load(gate_ptr + batch * gate_row_stride + offsets, mask=mask, other=0.0)
     residual = tl.load(
@@ -350,7 +355,7 @@ def _rmsnorm_tanh_residual(
             block_dim=triton.next_power_of_2(dim),
             HAS_PEER=peer is not None,
             WITH_SCALE=fuse_scale,
-            ROUND_SCALE_SQUARE=fuse_scale and round_scale_square,
+            ROUND_SCALE_SQUARE=fuse_scale and not fp32_math and round_scale_square,
             FP32_MATH=fp32_math,
             num_warps=8,
         )

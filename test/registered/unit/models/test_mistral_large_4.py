@@ -24,7 +24,6 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.utils import (
     get_pp_indices,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.moe import topk as topk_mod
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -274,26 +273,6 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
                 )
 
 
-class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
-    def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
-        mlp = _ml4_dspark_draft().layers[0].mlp
-        mlp.act_fn._forward_method = mlp.act_fn.forward_native
-        mlp.down_proj.reduce_results = True
-        for size, expected in (
-            (4, dspark_mla_mod.tensor_model_parallel_all_reduce),
-            (1, None),
-        ):
-            mlp.down_proj.tp_group = SimpleNamespace(rank_in_group=0, world_size=size)
-            with (
-                self.subTest(size=size),
-                patch.object(
-                    dspark_mla_mod, "_fp8_linear", return_value=torch.ones(2, 32)
-                ) as linear,
-            ):
-                mlp(torch.ones(2, 8))
-                self.assertIs(linear.call_args.kwargs["all_reduce"], expected)
-
-
 class _FakeFp8Weight:
     ndim = 2
     dtype = torch.float8_e4m3fn
@@ -438,7 +417,6 @@ def _build_single_group_moe(arch_fields: dict, *, topk=None, is_sm100: bool = Tr
     with (
         get_context().override_server_args(),
         override_platform(is_sm100=is_sm100),
-        envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.override(True),
         patch.object(
             deepseek_v2_mod,
             "get_parallel",

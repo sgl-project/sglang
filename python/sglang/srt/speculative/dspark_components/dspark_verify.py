@@ -543,8 +543,11 @@ class TargetVerifyExecutor:
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
         cache_loc = getattr(verify_window, "draft_ring_locs", None)
+        # Ring rows are addressed by position; the plan's window ids are pool slots.
+        inject_iteration_ids = None
         if cache_loc is None:
             cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+            inject_iteration_ids = verify_window.iteration_ids
         extra = {}
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
@@ -560,7 +563,7 @@ class TargetVerifyExecutor:
             positions=verify_window.positions_2d.reshape(-1),
             commit_lens=commit_lens,
             state_slot=state_slot,
-            iteration_ids=verify_window.iteration_ids,
+            iteration_ids=inject_iteration_ids,
             batch=batch,
             **extra,
         )
