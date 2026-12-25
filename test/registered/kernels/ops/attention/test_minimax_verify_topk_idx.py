@@ -1,11 +1,16 @@
 """The grouped verify indexer must select each draft row's per-row decode top-k."""
 
 import sys
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+from sglang.kernels.ops.attention.minimax_sparse.decode import (
+    flash_with_topk_idx as decode_module,
+)
 from sglang.kernels.ops.attention.minimax_sparse.decode import (
     verify_topk_idx as verify_module,
 )
@@ -15,14 +20,16 @@ from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx impo
 from sglang.kernels.ops.attention.minimax_sparse.decode.verify_topk_idx import (
     verify_topk_idx,
 )
-from sglang.srt.environ import envs
+from sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse import (
+    minimax_sparse_decode,
+)
 from sglang.srt.utils import get_device, is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.quant_ref_utils import nvfp4_kv_quantize
 
 # Portable Triton indexer; the MI35x suite also covers the gfx950 fused kernels.
-register_amd_ci(est_time=120, stage="jit-kernel-unit", runner_config="amd")
-register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=120, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 # MiniMax-M3 / M3.1 sparse layers: 128-token blocks, top-16, no init block.
 BLOCK_SIZE = 128
@@ -86,7 +93,12 @@ def _build(
 
 
 def _assert_matches_per_row(inputs, *, num_draft, local_blocks=1, radix_topk=True):
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(radix_topk):
+    # The grouped and per-row implementations share this dispatch limit.
+    with (
+        nullcontext()
+        if radix_topk
+        else patch.object(decode_module, "_JIT_TOPK_MAX_NUM_BLOCKS", 0)
+    ):
         _, ref_idx, _ = flash_decode_with_topk_idx(
             sink=None,
             v_cache=None,
@@ -119,6 +131,42 @@ def _assert_matches_per_row(inputs, *, num_draft, local_blocks=1, radix_topk=Tru
     grouped_sets = grouped_idx.sort(dim=-1).values
     mismatched = (ref_sets != grouped_sets).any(-1).nonzero().tolist()
     assert mismatched == [], "(head, row) pairs with a different top-k set"
+
+
+def _sparse_decode_args(inputs, *, seed, extra_rows=0):
+    """``minimax_sparse_decode`` arguments over ``inputs``; ``extra_rows`` appends rows
+    that repeat the first rows' lengths and slots."""
+    gen = torch.Generator(device=DEVICE).manual_seed(seed)
+
+    def randn(*shape):
+        return torch.randn(*shape, device=DEVICE, generator=gen).to(torch.bfloat16)
+
+    rows = inputs["q"].shape[0] + extra_rows
+    num_slots = inputs["k_cache"].shape[0]
+    idx_q = torch.cat([inputs["q"], randn(extra_rows, 1, HEAD_DIM)])
+    args = (
+        randn(rows, 16, HEAD_DIM),
+        None,
+        randn(num_slots, 1, HEAD_DIM),
+        randn(num_slots, 1, HEAD_DIM),
+        idx_q,
+        None,
+        inputs["k_cache"],
+        None,
+    )
+    kwargs = dict(
+        req_to_token=inputs["req_to_token"],
+        slot_ids=torch.cat([inputs["slot_ids"], inputs["slot_ids"][:extra_rows]]),
+        seq_lens=torch.cat([inputs["seq_lens"], inputs["seq_lens"][:extra_rows]]),
+        max_seqlen=inputs["max_seqlen"],
+        block_size_q=1,
+        block_size_k=BLOCK_SIZE,
+        topk=TOPK,
+        init_blocks=0,
+        local_blocks=1,
+        disable_index_value=True,
+    )
+    return args, kwargs
 
 
 @NUM_DRAFTS
@@ -201,6 +249,40 @@ def test_no_local_blocks_keeps_rows_causal(num_draft):
     _assert_matches_per_row(inputs, num_draft=num_draft, local_blocks=0)
 
 
+@NUM_DRAFTS
+@pytest.mark.parametrize(
+    "extra_rows,score_type", [(1, "max"), (0, "lse")], ids=["ragged", "lse"]
+)
+def test_unsupported_verify_batches_fall_back_to_per_row(
+    num_draft, extra_rows, score_type
+):
+    """A batch the grouped indexer cannot score (rows not a multiple of num_draft,
+    or the lse score) must run the per-row decode indexer instead."""
+    inputs = _build([BLOCK_SIZE * 20 - 2, 3000], req_slots=[2, 1], num_draft=num_draft)
+    args, kwargs = _sparse_decode_args(inputs, seed=3, extra_rows=extra_rows)
+    kwargs["score_type"] = score_type
+    _, ref_o = minimax_sparse_decode(*args, **kwargs)
+    _, verify_o = minimax_sparse_decode(*args, **kwargs, verify_num_draft=num_draft)
+    torch.testing.assert_close(verify_o, ref_o, rtol=0, atol=0)
+
+
+@NUM_DRAFTS
+@pytest.mark.parametrize("grouped", [False, True], ids=["per_row", "grouped"])
+def test_source_layer_publishes_topk_for_reuse_layers(num_draft, grouped):
+    """A top-k sharing source layer writes its selection straight into the shared
+    buffer; the reuse layers must read exactly that selection."""
+    inputs = _build([BLOCK_SIZE * 30 - 2, 6000], req_slots=[2, 1], num_draft=num_draft)
+    args, kwargs = _sparse_decode_args(inputs, seed=0)
+    kwargs["verify_num_draft"] = num_draft if grouped else None
+    _, ref_o = minimax_sparse_decode(*args, **kwargs)
+    rows = inputs["q"].shape[0]
+    shared = torch.full((1, rows, TOPK), -7, dtype=torch.int32, device=DEVICE)
+    _, source_o = minimax_sparse_decode(*args, **kwargs, topk_out=shared)
+    _, reuse_o = minimax_sparse_decode(*args, **kwargs, cached_topk_idx=shared)
+    torch.testing.assert_close(source_o, ref_o, rtol=0, atol=0)
+    torch.testing.assert_close(reuse_o, ref_o, rtol=0, atol=0)
+
+
 def _build_paged(prefixes, *, num_draft, k_dtype, seed, tied_pages=False):
     """Like _build, but slots are whole 128-token pages, as the paged KV pool hands out.
 
@@ -240,6 +322,25 @@ def _build_paged(prefixes, *, num_draft, k_dtype, seed, tied_pages=False):
     )
 
 
+def _fused_args(indexer, inputs, num_draft, init_blocks, local_blocks, **overrides):
+    kwargs = dict(
+        num_draft=num_draft,
+        block_size=BLOCK_SIZE,
+        topk=TOPK,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        sm_scale=overrides.pop("sm_scale", None),
+        q_scale=None,
+        k_scale=overrides.pop("k_scale", 0.5),
+        **overrides,
+        **inputs,
+    )
+    assert indexer.can_fuse_verify_topk(
+        inputs["q"], inputs["k_cache"], num_draft, TOPK, local_blocks, 128, 128
+    )
+    return kwargs
+
+
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 fused verify indexer")
 @NUM_DRAFTS
 @pytest.mark.parametrize("k_dtype", [torch.float8_e4m3fn, torch.bfloat16])
@@ -258,19 +359,8 @@ def test_fused_verify_indexer_matches_score_topk(
     prefixes = [BLOCK_SIZE * (60 + 37 * (r % 16)) - r for r in range(num_reqs)]
     prefixes[3], prefixes[9] = 3 * BLOCK_SIZE - 2, 777  # rows with <= topk blocks
     inputs = _build_paged(prefixes, num_draft=num_draft, k_dtype=k_dtype, seed=7)
-    kwargs = dict(
-        num_draft=num_draft,
-        block_size=BLOCK_SIZE,
-        topk=TOPK,
-        init_blocks=init_blocks,
-        local_blocks=local_blocks,
-        sm_scale=None,
-        q_scale=None,
-        k_scale=0.5,
-        **inputs,
-    )
-    assert verify_topk_gfx950.can_fuse_verify_topk(
-        inputs["q"], inputs["k_cache"], num_draft, TOPK, local_blocks, 128, 128
+    kwargs = _fused_args(
+        verify_topk_gfx950, inputs, num_draft, init_blocks, local_blocks
     )
     two_pass = verify_topk_idx(**kwargs)
     out = torch.full_like(two_pass, -7)
@@ -314,20 +404,14 @@ def test_fused_verify_indexer_on_nvfp4_matches_score_topk(
         prefixes, num_draft=num_draft, k_dtype=torch.bfloat16, seed=11
     )
     inputs["k_cache"] = _nvfp4_pool(inputs["k_cache"])
-    kwargs = dict(
-        num_draft=num_draft,
-        block_size=BLOCK_SIZE,
-        topk=TOPK,
-        init_blocks=init_blocks,
-        local_blocks=local_blocks,
+    kwargs = _fused_args(
+        verify_topk_gfx950,
+        inputs,
+        num_draft,
+        init_blocks,
+        local_blocks,
         sm_scale=0.07,
-        q_scale=None,
-        k_scale=0.5,
         page_size=BLOCK_SIZE,
-        **inputs,
-    )
-    assert verify_topk_gfx950.can_fuse_verify_topk(
-        inputs["q"], inputs["k_cache"], num_draft, TOPK, local_blocks, 128, 128
     )
     out = torch.full(
         (1, len(prefixes) * num_draft, TOPK), -7, dtype=torch.int32, device=DEVICE
@@ -366,20 +450,8 @@ def test_fused_verify_ids_do_not_depend_on_the_split(monkeypatch, nvfp4, split_c
         inputs["k_cache"] = _nvfp4_pool(inputs["k_cache"])
     else:
         inputs["k_cache"] = inputs["k_cache"].to(torch.float8_e4m3fn)
-    kwargs = dict(
-        num_draft=8,
-        block_size=BLOCK_SIZE,
-        topk=TOPK,
-        init_blocks=0,
-        local_blocks=1,
-        sm_scale=None,
-        q_scale=None,
-        k_scale=None,
-        page_size=BLOCK_SIZE,
-        **inputs,
-    )
-    assert verify_topk_gfx950.can_fuse_verify_topk(
-        inputs["q"], inputs["k_cache"], 8, TOPK, 1, 128, 128
+    kwargs = _fused_args(
+        verify_topk_gfx950, inputs, 8, 0, 1, k_scale=None, page_size=BLOCK_SIZE
     )
     monkeypatch.setattr(verify_topk_gfx950, "_split_config", lambda *a: split_config)
     fused = verify_topk_idx(**kwargs)
