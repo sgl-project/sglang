@@ -3,7 +3,7 @@ import json
 import multiprocessing
 import time
 import warnings
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import aiohttp
 import msgspec
@@ -259,51 +259,75 @@ class RuntimeEndpoint(BaseBackend):
         data = {"text": s.text_, "sampling_params": {"max_new_tokens": 0}}
         obj = self._generate_http_request(s, data)
         prompt_len = obj["meta_info"]["prompt_tokens"]
-        logprob_start_len = max(prompt_len - 2, 0)  # For token healing
 
-        # Compute logprob
-        data = {
-            "text": [s.text_ + c for c in choices],
-            "sampling_params": {
-                "max_new_tokens": 0,
-                "temperature": 0,
-            },
-            "return_logprob": True,
-            "return_text_in_logprobs": True,
-            "logprob_start_len": logprob_start_len,
-        }
-        obj = self._generate_http_request(s, data)
+        # Compute logprob. Include the prompt itself so its tokenization can be
+        # compared against each prompt + choice tokenization.
+        window = 2
+        while True:
+            logprob_start_len = max(prompt_len - window, 0)
+            data = {
+                "text": [s.text_] + [s.text_ + c for c in choices],
+                "sampling_params": {
+                    "max_new_tokens": 0,
+                    "temperature": 0,
+                },
+                "return_logprob": True,
+                "return_text_in_logprobs": True,
+                "logprob_start_len": logprob_start_len,
+            }
+            obj = self._generate_http_request(s, data)
 
-        input_token_logprobs = [r["meta_info"]["input_token_logprobs"] for r in obj]
-        output_token_logprobs = [r["meta_info"]["output_token_logprobs"] for r in obj]
-        normalized_prompt_logprobs = [
-            compute_normalized_prompt_logprobs(r["meta_info"]["input_token_logprobs"])
-            for r in obj
+            prompt_logprobs = obj[0]["meta_info"]["input_token_logprobs"]
+            prompt_token_ids = [entry[1] for entry in prompt_logprobs]
+            input_token_logprobs = []
+            retry_with_wider_window = False
+
+            for r in obj[1:]:
+                entries = r["meta_info"]["input_token_logprobs"]
+                aligned_entries = _strip_prompt_token_logprobs(
+                    prompt_token_ids, entries, logprob_start_len
+                )
+                if aligned_entries is None:
+                    retry_with_wider_window = True
+                    break
+                input_token_logprobs.append(aligned_entries)
+
+            if retry_with_wider_window:
+                window *= 2
+                continue
+            break
+
+        output_token_logprobs = [
+            r["meta_info"]["output_token_logprobs"] for r in obj[1:]
         ]
-
-        # Remove extra token if no token healing occurred
-        for i in range(len(input_token_logprobs)):
-            healed_token_str = input_token_logprobs[i][0][-1]
-            if s.text_.endswith(healed_token_str):
-                healed_token_logprob = input_token_logprobs[i][0][0]
-                normalized_prompt_logprobs[i] = (
-                    normalized_prompt_logprobs[i] * len(input_token_logprobs[i])
-                    - healed_token_logprob
-                ) / (len(input_token_logprobs[i]) - 1)
-                input_token_logprobs[i] = input_token_logprobs[i][1:]
+        normalized_prompt_logprobs = [
+            compute_normalized_prompt_logprobs(entries)
+            for entries in input_token_logprobs
+        ]
 
         # Compute unconditional logprobs if required
         if choices_method.requires_unconditional_logprobs:
-            input_ids = [[el[1] for el in subl] for subl in input_token_logprobs]
-            data = {
-                "input_ids": input_ids,
-                "sampling_params": {"max_new_tokens": 0},
-                "return_logprob": True,
-            }
-            obj = self._generate_http_request(s, data)
-            unconditional_token_logprobs = [
-                r["meta_info"]["input_token_logprobs"] for r in obj
+            non_empty_choices = [
+                (i, entries)
+                for i, entries in enumerate(input_token_logprobs)
+                if entries
             ]
+            unconditional_token_logprobs = [[] for _ in choices]
+            if non_empty_choices:
+                input_ids = [
+                    [el[1] for el in entries] for _, entries in non_empty_choices
+                ]
+                data = {
+                    "input_ids": input_ids,
+                    "sampling_params": {"max_new_tokens": 0},
+                    "return_logprob": True,
+                    "logprob_start_len": 0,
+                }
+                obj = self._generate_http_request(s, data)
+                for (i, _), r in zip(non_empty_choices, obj, strict=True):
+                    unconditional_token_logprobs[i] = r["meta_info"][
+                        "input_token_logprobs"
+                    ]
         else:
             unconditional_token_logprobs = None
 
@@ -350,8 +374,29 @@ class RuntimeEndpoint(BaseBackend):
 
 
 def compute_normalized_prompt_logprobs(input_logprobs):
-    values = [x[0] for x in input_logprobs if x[0]]
+    values = [x[0] for x in input_logprobs if x[0] is not None]
+    if not values:
+        return float("-inf")
     return sum(values) / len(values)
+
+
+def _strip_prompt_token_logprobs(
+    prompt_token_ids: List[int],
+    entries: List[List[Any]],
+    logprob_start_len: int,
+) -> Optional[List[List[Any]]]:
+    combined_token_ids = [entry[1] for entry in entries]
+    common_prefix_len = 0
+    for prompt_token_id, combined_token_id in zip(prompt_token_ids, combined_token_ids):
+        if prompt_token_id != combined_token_id:
+            break
+        common_prefix_len += 1
+
+    # A mismatch at the first token in the window may mean token healing
+    # started before the window. Ask the caller to re-score from earlier.
+    if common_prefix_len == 0 and logprob_start_len > 0:
+        return None
+    return entries[common_prefix_len:]
 
 
 class Runtime:
