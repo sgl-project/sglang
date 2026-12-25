@@ -76,6 +76,9 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Indexer,
 )
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+    use_dsv4_q8kv8_sparse_prefill,
+)
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import index_q_and_weights
 from sglang.srt.layers.attention.graph_utils import (
     pad_with_zero_rows,
@@ -179,6 +182,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    get_prefill_graph_min_replay_num_tokens,
 )
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.deepseek_v4_names import (
@@ -1266,9 +1272,35 @@ class MqaAttentionBase(nn.Module):
         # `weight`; other quant methods (GGUF) are decided above.
         return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
 
-    def _kernel_num_heads(self, num_tokens: int, attn_backend) -> int:
+    @staticmethod
+    def _sparse_prefill_num_qo_tokens(num_tokens: int) -> int:
+        """Token count that selects the sparse-prefill route for this forward.
+
+        A breakable prefill graph captures the model once per bucket while its
+        attention runs eagerly on the real token count at replay, so the
+        captured Q layout must follow the smallest count the bucket can replay.
+        """
+        min_replay_num_tokens = get_prefill_graph_min_replay_num_tokens()
+        return num_tokens if min_replay_num_tokens is None else min_replay_num_tokens
+
+    def _kernel_num_heads(
+        self, num_tokens: int, *, forward_batch: ForwardBatch, attn_backend
+    ) -> int:
         if self.attn_tp_size == 1 or (
             self.is_dsv41 and getattr(attn_backend, "supports_unpadded_dsv41_q", False)
+        ):
+            return self.n_local_heads
+
+        prefill_backend = getattr(attn_backend, "dsv4_prefill_backend", None)
+        if (
+            prefill_backend is not None
+            and self.n_local_heads in (8, 16, 32)
+            and use_dsv4_q8kv8_sparse_prefill(prefill_backend)
+            and get_platform().is_sm90
+            and attn_backend._use_sparse_prefill(
+                forward_batch,
+                num_qo_tokens=self._sparse_prefill_num_qo_tokens(num_tokens),
+            )
         ):
             return self.n_local_heads
 
@@ -2943,7 +2975,9 @@ class MQALayer(MqaAttentionBase):
             kernel_num_heads = (
                 self.n_local_heads
                 if _is_hip and not unified and _hip.skip_head_pad(self)
-                else self._kernel_num_heads(query_rows, attn_backend)
+                else self._kernel_num_heads(
+                    query_rows, forward_batch=forward_batch, attn_backend=attn_backend
+                )
             )
             if kernel_num_heads != self.n_local_heads:
                 # Backends without an exact-head specialization retain the existing
@@ -2965,6 +2999,13 @@ class MQALayer(MqaAttentionBase):
                     q_padded = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
+            elif (
+                get_platform().is_sm90
+                and self.attn_tp_size > 1
+                and kernel_num_heads < 64
+            ):
+                # Preserve fused Q/RoPE rounding while removing head padding.
+                q_out = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
         q_rope_freqs = None
