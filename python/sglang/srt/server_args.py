@@ -231,8 +231,9 @@ REMOVED_FLAGS = {
     "--enable-dp-attention": "use --attn-dp-size <N> instead of "
     "--dp-size <N> --enable-dp-attention",
     "--monokernel-backend": "use --enable-amd-monokernel instead of "
-    "--monokernel-backend amd, and --enable-nvidia-megakernel instead of "
+    "--monokernel-backend amd, and --enable-megakernel instead of "
     "--monokernel-backend msa",
+    "--enable-nvidia-megakernel": "use --enable-megakernel",
     "--enable-flashinfer-allreduce-fusion": "use "
     "--flashinfer-allreduce-fusion-backend auto",
     "--disable-fast-image-processor": "use --image-processor-backend pil",

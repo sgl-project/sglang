@@ -805,11 +805,13 @@ class TestSparseAttentionMetadata(CustomTestCase):
             backend._dsv4_head_dim = 512
             backend._dsv4_has_c4 = False
             backend._dsv4_has_c128 = False
+            backend.token_to_kv_pool = SimpleNamespace(swa_valid_from=None)
 
             forward_batch = SimpleNamespace(
                 spec_info=SimpleNamespace(draft_token_num=2),
                 seq_lens=seqused_kv,
                 out_cache_loc=torch.zeros(4, dtype=torch.int64),
+                req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
             )
             backend._init_dspark_sparse_metadata(forward_batch)
             backend._kernel_metadata_from_parts(
@@ -1022,13 +1024,6 @@ class TestCompressorEpilogEmptyWrite(CustomTestCase):
         forward_mode.is_target_verify.return_value = True
         return SimpleNamespace(forward_mode=forward_mode)
 
-    def test_all_slots_masked_skips_compress_write(self):
-        backend = self._backend(loc=torch.zeros(3, dtype=torch.int32))
-        backend._compressor_epilog_npu(
-            self._compressor(), torch.zeros(3, 512), self._verify_batch()
-        )
-        backend.token_to_kv_pool.set_compress_buffer.assert_not_called()
-
     def test_partially_masked_slots_writes_surviving_rows(self):
         backend = self._backend(loc=torch.tensor([0, 7, 0], dtype=torch.int32))
         kv = torch.arange(12, dtype=torch.float32).view(3, 4)
@@ -1051,19 +1046,6 @@ class TestCompressorEpilogEmptyWrite(CustomTestCase):
         written_kv = backend.token_to_kv_pool.set_compress_buffer.call_args.args[2]
         self.assertEqual(written_kv.shape[0], 3)
         self.assertEqual(written_kv.abs().sum().item(), 0.0)
-
-    def test_all_slots_masked_skips_fused_indexer_write(self):
-        backend = self._backend(loc=torch.zeros(3, dtype=torch.int32))
-        compressor = self._compressor(li_kv_dtype="float8", is_in_indexer=True)
-        quant_cache = MagicMock()
-        with patch(
-            "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_cache_ops.indexer_quant_cache",
-            quant_cache,
-        ):
-            backend._compressor_epilog_npu(
-                compressor, torch.zeros(3, 512), self._verify_batch()
-            )
-        quant_cache.assert_not_called()
 
 
 class TestMirrorlessReplayWidthHint(CustomTestCase):

@@ -1,12 +1,20 @@
-"""DeepSeek-V4.1-Flash-1017 W4A8 1P1D on Mooncake: L3 HiCache storage hit rate.
+"""DeepSeek-V4.1-Flash-1017 W4A8 1P1D on Mooncake: L2 host / L3 storage hit rates.
 
 Converted from the ``deepseek_v4.1_flash.sh`` standalone deployment script.
 Each pool is one 16-NPU node (TP16, attention DP8, DeepEP EP16), the prefill
 pool runs the L2 host and L3 Mooncake HiCache store while the decode pool does
-not, and both pools use Mooncake for the PD KV transfer. The shared-prefix
-(GSP) bench sizes its working set above the device + host capacity so that
-evictions are pushed to the store and read back, which is what the L2 host and
-L3 storage hit-rate assertions measure.
+not, and both pools use Mooncake for the PD KV transfer.
+
+The prefill pool is attention-DP8, so each of its 8 DP ranks owns an
+independent radix tree and L2 host pool (64k device tokens + 3x host), while
+the L3 Mooncake store is shared by all ranks. ``--load-balance-method
+round_robin`` hands consecutive requests to consecutive ranks, so a group's
+prompts mostly land on different ranks: prompts that revisit a rank whose
+device pool already evicted the prefix hit that rank's L2 host pool, and
+prompts that land on another rank miss its device/host tiers and read the
+prefix back from the shared L3 store. The GSP bench therefore needs several
+prompts per group (8) so every rank sees enough repeats after device eviction
+for the L2 host hit rate to be non-zero on every run.
 """
 
 import json
@@ -179,10 +187,11 @@ DEEPSEEK_V4_1_FLASH_W4A8_PD_SEP_PREFILL_ARGS = [
     "--hicache-storage-backend",
     "mooncake",
     "--enable-cache-report",
-    # Test-only pool cap: 64k device tokens + 192k host tokens (3x ratio, 256k
-    # together) stay just below the ~272k shared-prefix working set, so reused
-    # prefixes are served from L2 while the remaining overflow still reaches
-    # the L3 store.
+    # Test-only pool cap, per DP rank: 64k device tokens (4 shared prefixes of
+    # ~16k) + 192k host tokens (3x ratio, 12 prefixes). With 8 prompts per
+    # group each rank sees ~10 distinct prefixes, so most prefixes leave its
+    # device pool and are reused from its L2 host pool, while the repeats that
+    # land on another DP rank still read the shared prefix from L3.
     "--max-total-tokens",
     65536,
     *DEEPSEEK_V4_1_FLASH_W4A8_DSPARK_ARGS,
@@ -237,14 +246,16 @@ class TestNPUDeepSeekV4_1Flash1017W4A8PDSepMooncake(
 ):
     """Serve DSV4.1-Flash-1017 W4A8 1P1D; check the L2 host and L3 hit rates."""
 
-    # L2 host and L3 storage traffic must both be non-zero: the bench working
-    # set overflows the device pool, so evictions land in the host tier first
-    # and the overflow beyond device + host is read back from the Mooncake
-    # store.
+    # L2 host and L3 storage traffic must both be non-zero: with 8 prompts per
+    # group, each DP rank revisits prefixes after its device pool evicted them
+    # (host hits) and repeats landing on another rank fall through to the
+    # shared Mooncake store (storage hits).
     min_hit_rate_pcts = {"host": 0, "storage": 0}
-    # 16 groups x 3 prompts; every request must succeed because a dropped one
+    # 16 groups x 8 prompts; every request must succeed because a dropped one
     # would make the hit-rate accounting meaningless.
-    expected_successful_requests = 48
+    gsp_num_groups = 16
+    gsp_prompts_per_group = 8
+    expected_successful_requests = gsp_num_groups * gsp_prompts_per_group
 
     @classmethod
     def setUpClass(cls):
@@ -294,11 +305,13 @@ class TestNPUDeepSeekV4_1Flash1017W4A8PDSepMooncake(
         super().setUpClass()
 
     def test_npu_deepseek_v4_1_flash_1017_w4a8_1p1d_l2_l3_hit_rate(self):
-        """Run a GSP bench above device + host; assert L2 host and L3 reuse."""
-        # 16 groups x ~16k prefix = ~257k unique prefix tokens against the
-        # 64k-token device pool and its 3x host pool (256k tokens together),
-        # so the last groups evict the first ones to the Mooncake store and
-        # their remaining prompts are served back from L3.
+        """Run a GSP bench; assert L2 host and L3 storage reuse."""
+        # 16 groups x 8 prompts = 128 requests over 8 attention-DP ranks: each
+        # rank gets ~16 requests spanning ~10 distinct ~16k prefixes, more than
+        # its 4-prefix device pool, so repeated prompts on the same rank hit
+        # the L2 host pool; repeats that land on a different rank hit the
+        # shared L3 Mooncake store. With only 3 prompts per group each rank
+        # saw ~1 repeat and the host hit rate was 0 on most runs.
         metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
@@ -308,8 +321,8 @@ class TestNPUDeepSeekV4_1Flash1017W4A8PDSepMooncake(
             input_len=16384,
             output_len=32,
             max_concurrency=4,
-            gsp_num_groups=16,
-            gsp_prompts_per_group=3,
+            gsp_num_groups=self.gsp_num_groups,
+            gsp_prompts_per_group=self.gsp_prompts_per_group,
             repeat_rate=0.98,
             seed=11,
             warmup_requests=2,

@@ -1176,6 +1176,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
+        prompt_alignment: int | None = None,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
         ``input_tokens`` can be admitted with in an empty pool; None when even
@@ -1185,7 +1186,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         admission may cut its prompt to (`smallest_admissible_chunk`).
 
         ``token_capacity`` is not read: the bands share one memory, so the
-        sizing's nominal full-band share does not bound one request."""
+        sizing's nominal full-band share does not bound one request.
+        Demand also owns prompt rounding, independent of the fixed pool's
+        `prompt_alignment`."""
         windows = self._ceiling_windows(sliding_window_size)
         state_slots = (
             0 if self.mamba_allocator is None else self.fresh_request_state_slots

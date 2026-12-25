@@ -34,6 +34,7 @@ import msgspec
 import torch
 import zmq
 
+from sglang.srt.mem_cache.unified_cache.linker_config import peer_transport_backend
 from sglang.srt.mem_cache.utils import hash_str_to_int64
 
 # Arbitrary bounds for peer control RPC framing and liveness.
@@ -503,15 +504,18 @@ def create_peer_transport(device: int, config: dict[str, Any]) -> PeerTransport:
     """Construct the configured :class:`PeerTransport`.
 
     ``config["transport"]`` may be:
-    - ``"ipc"`` / ``"nvlink_ipc"`` (default): CUDA IPC via :class:`NVLinkTransport`.
-    - ``"fabric"`` / ``"nvlink_fabric"``: CUDA VMM FABRIC via :class:`NVLinkTransport`.
+    - ``"nvlink_ipc"`` (default, alias ``"ipc"``): CUDA IPC via :class:`NVLinkTransport`.
+    - ``"nvlink_fabric"`` (alias ``"fabric"``): CUDA VMM FABRIC via :class:`NVLinkTransport`.
     - ``"dynamic"`` or a dict ``{"backend": "dynamic", "module_path": ...,
       "class_name": ..., "config": {...}}``: loads a custom :class:`PeerTransport`
       subclass (e.g. AMD HIP/xGMI or RDMA).
     """
-    spec = config.get("transport", "ipc")
+    backend = peer_transport_backend(config)
+    if backend in ("nvlink_ipc", "nvlink_fabric"):
+        return NVLinkTransport(device, fabric=backend == "nvlink_fabric")
+
+    spec = config["transport"]
     if isinstance(spec, str):
-        backend = spec
         extra_cfg: dict[str, Any] = {
             k: config[k]
             for k in (
@@ -521,16 +525,9 @@ def create_peer_transport(device: int, config: dict[str, Any]) -> PeerTransport:
             )
             if k in config
         }
-    elif isinstance(spec, dict):
-        backend = spec.get("backend", "ipc")
-        extra_cfg = dict(spec)
     else:
-        raise ValueError("Peer 'transport' must be a string or JSON object")
+        extra_cfg = dict(spec)
 
-    if backend in ("ipc", "nvlink_ipc"):
-        return NVLinkTransport(device, fabric=False)
-    if backend in ("fabric", "nvlink_fabric"):
-        return NVLinkTransport(device, fabric=True)
     if backend == "dynamic":
         module_path = extra_cfg.get("module_path") or extra_cfg.get(
             "transport_module_path"

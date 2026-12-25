@@ -189,10 +189,16 @@ class Parallel(msgspec.Struct):
         bool,
         "Split DSA (DeepSeek Sparse Attention) GPU KV/indexer cache layers across context-parallel ranks to reduce per-rank KV memory. Currently only supported with the mooncake transfer backend (mooncake / mooncake_tcp); mori/nixl support will be added later by the community.",
     ] = False
-    enable_cp_decode_attn_tp: A[
-        bool,
-        "Enable attention tensor-parallel weight slicing during decode under context parallel (cp_size>1). Slices the replicated attention linears to the local CP partition, eliminating redundant decode GEMMs.",
-    ] = False
+    cp_decode_attn_mode: A[
+        Optional[str],
+        Arg(
+            help="Decode and verify attention under prefill CP. Omit to keep "
+            "the default CP behavior. 'tp' shards attention weights. 'dp' "
+            "shards query rows and replicates KV on SM90 DeepSeek-V4.1. "
+            "DSpark draft attention still uses TP in 'dp' mode.",
+            choices=("tp", "dp"),
+        ),
+    ] = None
     enable_kv_cache_sharding: A[
         bool,
         "Shard at-rest KV cache storage at page granularity across the group "
