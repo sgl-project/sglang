@@ -16,6 +16,7 @@ import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from packaging.version import Version
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
@@ -67,9 +68,20 @@ _SCORE_CFLAGS = [
 ]
 
 
+def _flydsl_fma_head_sum() -> bool:
+    """kFma of the kernels: whether FlyDSL fp8_mqa_logits' head sum is an FMA chain."""
+    try:
+        import flydsl
+    except ImportError:
+        return True
+    # FlyDSL's LLVM decides (AITER builds the kernel fast-math): releases 0.5.0 to 0.5.4
+    # round every product, 0.5.5 and 0.6.0 fuse them. base_version as in AITER's gate.
+    return Version(Version(flydsl.__version__).base_version) >= Version("0.5.5")
+
+
 @cache_once
 def _score_module(rows_per_wave: int) -> Module:
-    args = make_cpp_args(rows_per_wave)
+    args = make_cpp_args(rows_per_wave, _flydsl_fma_head_sum())
     return load_jit(
         "dsa_prefill_filter_topk_score_hip",
         *args,
@@ -84,7 +96,7 @@ def _score_module(rows_per_wave: int) -> Module:
 
 @cache_once
 def _select_module() -> Module:
-    args = make_cpp_args(_THRESHOLD_THREADS, _SELECT_THREADS)
+    args = make_cpp_args(_THRESHOLD_THREADS, _SELECT_THREADS, _flydsl_fma_head_sum())
     return load_jit(
         "dsa_prefill_filter_topk_select_hip",
         *args,

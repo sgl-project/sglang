@@ -75,7 +75,7 @@ const cfg = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "dspark",
       showWhen: (s) => s.hw !== "h200",
       options: [
@@ -90,7 +90,7 @@ const cfg = {
           disableReason: (s) => !BLACKWELL_HW.includes(s.hw)
             ? "M3.1 NVFP4 DFlash2 requires NVIDIA Blackwell (B300 / GB300 / B200 / GB200)."
             : cellMonokernel(s)
-              ? "The MonoKernel runs the DSpark draft and verify steps; DFlash2 is not supported with --enable-nvidia-megakernel."
+              ? "The MonoKernel runs the DSpark draft and verify steps; DFlash2 is not supported with --enable-megakernel."
               : "DFlash2 does not support DP attention, and this recipe runs --attn-dp-size "
                 + cellAttnDp(s) + ". Pick Balanced, or GB300 / GB200 High-Throughput." },
       ],
@@ -242,11 +242,11 @@ const cfg = {
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       router: {
@@ -331,7 +331,7 @@ const cfg = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 8",
         "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
+        "--enable-megakernel",
         "--disable-attn-tp-gather",
         "--max-running-requests 8",
         "--mem-fraction-static 0.8",
@@ -414,7 +414,7 @@ const cfg = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 8",
         "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
+        "--enable-megakernel",
         "--disable-attn-tp-gather",
         "--max-running-requests 8",
         "--mem-fraction-static 0.8",
@@ -503,7 +503,7 @@ const cfg = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 8",
         "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
+        "--enable-megakernel",
         "--disable-attn-tp-gather",
         "--max-running-requests 8",
         "--mem-fraction-static 0.8",
@@ -592,7 +592,7 @@ const cfg = {
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 8",
         "--speculative-dspark-block-size 7",
-        "--enable-nvidia-megakernel",
+        "--enable-megakernel",
         "--disable-attn-tp-gather",
         "--max-running-requests 8",
         "--mem-fraction-static 0.8",
@@ -843,10 +843,10 @@ function cellAttnDp(s) {
   return flag ? parseInt(flag.split(/\s+/)[1], 10) : 1;
 }
 
-// Whether the showing cell runs the MSA-V1 MonoKernel (--enable-nvidia-megakernel).
+// Whether the showing cell runs the MSA-V1 MonoKernel (--enable-megakernel).
 function cellMonokernel(s) {
   const cell = cfg.cells.find((c) => Object.entries(c.match).every(([k, v]) => s[k] === v));
-  return !!cell && cell.flags.some((f) => f === "--enable-nvidia-megakernel");
+  return !!cell && cell.flags.some((f) => f === "--enable-megakernel");
 }
 
 return cfg;

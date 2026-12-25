@@ -32,8 +32,8 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     is_low_hd_paged_decode_tile,
     visible_decode_seqlen_k,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import fa_logging
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import fa_logging
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.utils import AuxData
 
 _LAUNCH_PLAN_CAPACITY = 4096
 _WORKSPACE_CAPACITY = 64
@@ -1513,6 +1513,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
                 None,
                 None,
                 None,
+                Int32(min(actual_max_seqlen_q or q.shape[0], q.shape[0])),
             )
         return out, None
 

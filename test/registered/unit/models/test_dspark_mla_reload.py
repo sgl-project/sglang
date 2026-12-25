@@ -12,12 +12,19 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+class _Draft(nn.Module):
+    """Exercise the real checkpoint loader without constructing a decoder stack."""
+
+    load_weights = MistralDSparkMLADraftModel.load_weights
+
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 4, bias=False)
+        self.layers = nn.ModuleList()
+
+
 def _draft():
-    # load_weights only walks parameters and modules; skip the full constructor.
-    draft = MistralDSparkMLADraftModel.__new__(MistralDSparkMLADraftModel)
-    nn.Module.__init__(draft)
-    draft.fc = nn.Linear(4, 4, bias=False)
-    return draft
+    return _Draft()
 
 
 def _attach_target_modules(draft):

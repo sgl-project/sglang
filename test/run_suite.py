@@ -30,9 +30,8 @@ HW_MAPPING = {
     "mlu": HWBackend.MLU,
 }
 
-# Per-commit test suites. On a PR, NVIDIA and AMD base suites run with `run-ci`;
-# their extra-* suites and every other hardware's suites also need that
-# hardware's `run-ci-<hw>-extra` label (scripts/ci/opt_in_ci_tiers.json).
+# NVIDIA and AMD Base use `run-ci`. Non-NVIDIA Extra suites also use
+# `run-ci-<hw>-extra` (scripts/ci/opt_in_ci_tiers.json).
 PER_COMMIT_SUITES = {
     HWBackend.CPU: [
         "base-a-test-cpu",
@@ -72,6 +71,7 @@ PER_COMMIT_SUITES = {
         "extra-a-test-2-gpu-large-amd",
         # extra-b: 4-GPU tests that CUDA runs in extra-b (4-gpu-h100/b200).
         "extra-b-test-4-gpu-amd",
+        "extra-b-test-large-8-gpu-amd-mi35x",
     ],
     HWBackend.MUSA: [],
     HWBackend.CUDA: [
@@ -99,8 +99,7 @@ PER_COMMIT_SUITES = {
         "base-c-test-2-gpu-gb300",
         "base-c-test-4-gpu-gb300",
         "base-c-test-8-gpu-b300",
-        # extra-a / extra-b: label-gated PR opt-in suites in pr-test-extra.yml
-        # (tests still tagged per-commit but skipped on default PR runs).
+        # NVIDIA Extra runs on schedule or by dispatch. Use /rerun-test on PRs.
         "extra-a-test-1-gpu-small",
         "extra-a-test-1-gpu-large",
         "extra-a-test-2-gpu-large",
@@ -226,6 +225,9 @@ NIGHTLY_SUITES = {
         "nightly-kernel-main-test-2-gpu-xpu",
         "nightly-kernel-main-test-4-gpu-xpu",
         "nightly-kernel-wheel-test-1-gpu-xpu",
+    ],
+    HWBackend.PPU: [
+        "nightly-test-1-gpu-ppu",
     ],
 }
 
@@ -427,6 +429,7 @@ def run_a_suite(args):
         retry_wait_seconds=args.retry_wait_seconds,
         fork_worker_batch_size=args.fork_worker_batch_size,
         fork_worker_preload=args.fork_worker_preload,
+        fork_worker_concurrency=args.fork_worker_concurrency,
         timeout_overrides=dict(args.timeout_override),
     )
 
@@ -568,10 +571,21 @@ def main():
             "the common numpy/torch/triton stack."
         ),
     )
+    parser.add_argument(
+        "--fork-worker-concurrency",
+        type=int,
+        default=1,
+        help=(
+            "Number of preloaded fork workers running files concurrently "
+            "(default: 1, sequential; requires --fork-worker-batch-size > 1)."
+        ),
+    )
     args = parser.parse_args()
 
     if args.fork_worker_batch_size <= 0:
         parser.error("--fork-worker-batch-size must be positive")
+    if args.fork_worker_concurrency <= 0:
+        parser.error("--fork-worker-concurrency must be positive")
 
     # Validate auto-partition arguments
     if (args.auto_partition_id is not None) != (args.auto_partition_size is not None):

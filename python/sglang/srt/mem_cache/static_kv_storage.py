@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import (
     PageInterleavePoolAllocator,
     new_chain_rotation_base,
@@ -738,11 +739,16 @@ class StaticKVStorage:
                 ),
             ]
         else:
+            # Admission also checks the hot pool; occupancy counts logical KV.
+            is_hisparse = isinstance(allocator, HiSparseTokenToKVPoolAllocator)
+            token_allocator = (
+                allocator.logical_attn_allocator if is_hisparse else allocator
+            )
             # A state model's token capacity is what its requests can schedule.
             capacity = (
-                self.requests.schedulable_token_capacity(allocator.size)
+                self.requests.schedulable_token_capacity(token_allocator.size)
                 if shape.has_state
-                else shape.token_capacity
+                else (token_allocator.size if is_hisparse else shape.token_capacity)
             )
             usage = [
                 SubPoolUsage(
@@ -750,7 +756,7 @@ class StaticKVStorage:
                     metrics="full",
                     label="full",
                     capacity=capacity,
-                    available=allocator.available_size(),
+                    available=token_allocator.available_size(),
                 )
             ]
         if shape.has_state:
@@ -1020,6 +1026,7 @@ def _static_state_entries(
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
+        HybridLinearKVPool,
         MHATokenToKVPool,
         MHATokenToKVPoolMXFP8,
         MiniMaxSparseKVPool,
@@ -1225,15 +1232,18 @@ def _static_state_entries(
                     )
                     # The draft's index cache and tail follow the target's in the
                     # same components, as in the plain DSA branch below.
-                    if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                    draft_dsa = draft_token_to_kv_pool
+                    if isinstance(draft_dsa, HybridLinearKVPool):
+                        draft_dsa = draft_dsa.full_kv_pool
+                    if isinstance(draft_dsa, DSATokenToKVPool):
                         draft_ptrs, draft_lens, draft_item_lens = (
-                            draft_token_to_kv_pool.get_state_buf_infos()
+                            draft_dsa.get_state_buf_infos()
                         )
                         dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
                         dsa_lens = list(dsa_lens) + list(draft_lens)
                         dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
                         draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                            draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                            draft_dsa.get_compress_tail_buf_infos()
                         )
                         tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
                         tail_lens = list(tail_lens) + list(draft_tail_lens)
@@ -1330,6 +1340,16 @@ def _static_state_entries(
             add(StateType.DSA, data_ptrs, data_lens, item_lens)
             if tail_ptrs:
                 add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            req_row_ptrs, req_row_lens, req_row_item_lens = (
+                token_to_kv_pool.get_request_row_buf_infos()
+            )
+            if req_row_ptrs:
+                add(
+                    StateType.REQUEST_ROW,
+                    req_row_ptrs,
+                    req_row_lens,
+                    req_row_item_lens,
+                )
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no

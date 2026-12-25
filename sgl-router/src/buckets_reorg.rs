@@ -297,6 +297,11 @@ impl Bucket {
                             | PickError::NoAdmissibleEngine(_)
                             | PickError::AdmissionRejected(_),
                         )) if prefills.iter().any(|p| p.version_group() != group) => {
+                            // The discarded prefill pick's cold reservation must not
+                            // count as occupancy while another group is tried.
+                            if let Some(memo) = request.prefix {
+                                drop(memo.take_cold_reservation());
+                            }
                             prefills.retain(|p| p.version_group() != group);
                         }
                         Err(error) => return Err(error),
