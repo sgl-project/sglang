@@ -31,6 +31,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 from sglang.srt.mem_cache.kv.alloc.forward_steps import forward_steps_of
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -1155,15 +1156,16 @@ class TestMegakernelOwnState(CustomTestCase):
         allocator = SimpleNamespace(state=state)
         batch = SimpleNamespace(
             token_to_kv_pool_allocator=allocator,
-            mamba_track_indices=torch.tensor([7]),
-            mamba_track_mask=torch.tensor([True]),
+            state_track_metadata=StateTrackMetadata(
+                indices=torch.tensor([7]), mask=torch.tensor([True])
+            ),
         )
         mamba = SimpleNamespace(enable_mamba_extra_buffer=True)
         with patch.object(
             spec_utils, "get_exec", return_value=SimpleNamespace(mamba=mamba)
         ):
             spec_utils.prepare_mamba_track_for_verify(batch)
-        self.assertIsNone(batch.mamba_track_indices)
+        self.assertEqual(batch.state_track_metadata, StateTrackMetadata())
         self.assertFalse(backup_kv_cache(MagicMock(), None, None, allocator, "cpu"))
 
 

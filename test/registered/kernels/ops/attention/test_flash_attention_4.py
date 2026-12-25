@@ -21,13 +21,9 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
 from sglang.kernels.ops.attention.flash_attention_v4 import (
     make_image_mask_mod,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import (
-    clear_shear_bias_workspace,
-)
 from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+    TensorwiseScales,
     _flash_attn_fwd,
-    _shear_bias_empty,
-    _shear_bias_workspace,
 )
 from sglang.kernels.ops.attention.flash_attn.cute.testing import (
     construct_chunk_mask,
@@ -48,6 +44,14 @@ skip_condition = torch.cuda.get_device_capability() < (10, 0)
 
 
 def test_shear_bias_workspace_is_stream_local_and_clearable():
+    from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+        clear_shear_bias_workspace,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import (
+        _shear_bias_empty,
+        _shear_bias_workspace,
+    )
+
     clear_shear_bias_workspace()
     stream_a = torch.cuda.Stream()
     stream_b = torch.cuda.Stream()
@@ -1676,7 +1680,7 @@ class TestFlashAttention4SM90(CustomTestCase):
                 inputs = _gemma4_fp8_kv_inputs(
                     lengths, q_len, page_size, seed=q_len, dim=dim
                 )
-                out, _ = _flash_attn_fwd(
+                out, *_ = _flash_attn_fwd(
                     inputs["q"],
                     inputs["k"],
                     inputs["v"],
@@ -1687,8 +1691,9 @@ class TestFlashAttention4SM90(CustomTestCase):
                     softmax_scale=1.0,
                     causal=True,
                     window_size_left=window,
-                    k_descale=inputs["k_descale"],
-                    v_descale=inputs["v_descale"],
+                    scales=TensorwiseScales(
+                        k=inputs["k_descale"], v=inputs["v_descale"]
+                    ),
                     num_splits=splits,
                     intra_wg_overlap=overlap,
                 )
