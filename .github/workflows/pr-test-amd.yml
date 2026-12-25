@@ -1438,14 +1438,13 @@ jobs:
         run: |
           docker exec ci_sglang rocm-smi --showtopotype || true
           docker exec ci_sglang bash -c 'strings $(python3 -c "import mooncake,os;print(os.path.dirname(mooncake.__file__))")/engine*.so | grep -iE "rdma,hip|Unsupported multi-protocol"' || true
-          # With Mooncake v0.3.14-rc1, registering the KV cache through HIP dmabuf
-          # leaves the server's next HIP stream creation failing (out of memory on
-          # rocm10, segfault on rocm720). Register through ibv_reg_mr instead.
-          # UCX >= 1.24 (NIXL backend) registers ROCm memory through dmabuf by default
-          # and fails the same way; UCX_ROCM_COPY_DMABUF=no switches it to ibv_reg_mr.
+          # UCX >= 1.24 (NIXL backend) registers ROCm memory through dmabuf by default,
+          # which leaves the server's next HIP stream creation failing;
+          # UCX_ROCM_COPY_DMABUF=no switches it to ibv_reg_mr. Mooncake keeps HIP dmabuf
+          # on: its PD tests bound the KV pool to fit.
           # On mlx5 (MI325) ibv_reg_mr rejects GPU memory (EINVAL) and dmabuf works.
           # Name the NIC there, or the tests pick the bnxt_re ones.
-          RDMA_ENV=(-e MOONCAKE_DISABLE_HIP_DMABUF=1 -e UCX_ROCM_COPY_DMABUF=no)
+          RDMA_ENV=(-e UCX_ROCM_COPY_DMABUF=no)
           if [[ "$SGLANG_TEST_RDMA_DEVICE" == mlx5_* ]]; then
             RDMA_ENV=(-e SGLANG_CI_RDMA_ALL_DEVICES="$SGLANG_TEST_RDMA_DEVICE")
           fi
