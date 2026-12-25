@@ -1811,37 +1811,44 @@ class RowParallelLinear(LinearBase):
         if defer_bias:
             output_parallel.add_(bias_)
 
-        # skip_all_reduce: explicit call-site override. Also honor the
-        # mlp_reduce_scatter ForwardFlag published by the decoder — callers
-        # should not thread it into modules.
-        if (
-            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
-            and not skip_all_reduce
-            and not should_skip_mlp_all_reduce()
-        ):
-            if self.use_dp_attention_reduce:
-                output = get_parallel().attn_tp_group.all_reduce(output_parallel)
-            else:
-                quantize_communications = (
-                    (
-                        not forward_batch.forward_mode.is_decode_or_idle()
-                        and get_exec().comm.enable_quant_communications
-                    )
-                    if forward_batch is not None
-                    else False
-                )
-                if quantize_communications:
-                    output = tensor_model_parallel_quant_all_reduce(output_parallel)
-                elif self.parallel_group == "tp":
-                    output = get_parallel().tp_group.all_reduce(output_parallel)
-                else:
-                    output = tensor_model_parallel_all_reduce(output_parallel)
-        else:
+        if skip_all_reduce:
             output = output_parallel
+        else:
+            output = self.reduce_partial(output_parallel, forward_batch=forward_batch)
 
         output_bias = self.bias if self.skip_bias_add else None
 
         return output, output_bias
+
+    def reduce_partial(
+        self, output_parallel: torch.Tensor, *, forward_batch=None
+    ) -> torch.Tensor:
+        """The all-reduce ``forward`` runs on its GEMM output, for a caller that ran
+        ``forward(..., skip_all_reduce=True)`` and reduces later; not for the
+        sequence-parallel reduce-scatter, which ``forward`` runs in place of the GEMM."""
+        _, tp_size = get_group_rank_size(self.tp_group)
+        # Also honor the mlp_reduce_scatter ForwardFlag published by the decoder;
+        # callers should not thread it into modules.
+        if not (
+            ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
+            and not should_skip_mlp_all_reduce()
+        ):
+            return output_parallel
+        if self.use_dp_attention_reduce:
+            return get_parallel().attn_tp_group.all_reduce(output_parallel)
+        quantize_communications = (
+            (
+                not forward_batch.forward_mode.is_decode_or_idle()
+                and get_exec().comm.enable_quant_communications
+            )
+            if forward_batch is not None
+            else False
+        )
+        if quantize_communications:
+            return tensor_model_parallel_quant_all_reduce(output_parallel)
+        if self.parallel_group == "tp":
+            return get_parallel().tp_group.all_reduce(output_parallel)
+        return tensor_model_parallel_all_reduce(output_parallel)
 
     def extra_repr(self) -> str:
         s = f"input_features={self.input_size_per_partition}"

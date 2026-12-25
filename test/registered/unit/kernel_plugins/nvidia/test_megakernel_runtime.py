@@ -13,11 +13,13 @@ from msgspec.structs import replace
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.kernel_plugins.nvidia import (
     binding,
+    dflash_binding,
     dspark_runtime_binding,
     kimi_k31_dflash_binding,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
+from sglang.srt.speculative.domino_corrector import TransformerCorrector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -414,7 +416,7 @@ class TestDFlashBinding(CustomTestCase):
             {"bindings": kimi_k31_dflash_binding.CORRECTOR_BINDINGS},
         )
         self.assertIsInstance(self._bind(names, runtime=serves), serves)
-        corrector = kimi_k31_dflash_binding.TransformerCorrector(
+        corrector = TransformerCorrector(
             4,
             {"d_model": 4, "heads": 2, "layers": 1, "context_window": 2},
             1e-5,
@@ -553,9 +555,9 @@ class TestDFlashRound(CustomTestCase):
             return torch.tensor([11, 22])
 
         with (
-            patch.object(kimi_k31_dflash_binding, "SIMULATE_ACC_LEN", 2.0),
+            patch.object(dflash_binding, "SIMULATE_ACC_LEN", 2.0),
             patch.object(
-                kimi_k31_dflash_binding,
+                dflash_binding,
                 "apply_dflash_simulated_acceptance",
                 side_effect=simulate,
             ),

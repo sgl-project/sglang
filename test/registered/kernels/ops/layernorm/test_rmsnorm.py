@@ -212,6 +212,43 @@ def test_rmsnorm_strided_rows() -> None:
     assert torch.equal(out_full[:, 4096:], padding)  # untouched padding
 
 
+def _pdl_chain(x, residual, weight, out, pdl_trigger_at_start: bool) -> None:
+    # Each norm is launched with PDL and reads what the previous one wrote.
+    jit_norm.rmsnorm(x, weight, out, EPS, pdl_trigger_at_start=pdl_trigger_at_start)
+    for _ in range(3):
+        jit_norm.fused_add_rmsnorm(
+            out, residual, weight, EPS, pdl_trigger_at_start=pdl_trigger_at_start
+        )
+    jit_norm.rmsnorm(out, weight, x, EPS, pdl_trigger_at_start=pdl_trigger_at_start)
+
+
+@pytest.mark.skipif(is_hip(), reason="PDL is CUDA-only")
+@pytest.mark.parametrize("batch_size", [1, 64, 4096])
+def test_pdl_trigger_at_start_keeps_dependent_norms_exact(batch_size: int) -> None:
+    """A dependent PDL kernel may start early but must still read finished outputs,
+    eagerly and under CUDA graph replay; the output is bitwise the trigger-at-end one."""
+    x0, w, r0 = _inputs(batch_size, 4096, torch.bfloat16, residual=True)
+    expected = [x0.clone(), r0.clone(), torch.empty_like(x0)]
+    _pdl_chain(*expected[:2], w, expected[2], pdl_trigger_at_start=False)
+
+    eager = [x0.clone(), r0.clone(), torch.empty_like(x0)]
+    _pdl_chain(*eager[:2], w, eager[2], pdl_trigger_at_start=True)
+    for got, ref in zip(eager, expected):
+        assert torch.equal(got, ref)
+
+    x, r, out = x0.clone(), r0.clone(), torch.empty_like(x0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        x.copy_(x0)
+        r.copy_(r0)
+        _pdl_chain(x, r, w, out, pdl_trigger_at_start=True)
+    for _ in range(20):
+        out.zero_()
+        graph.replay()
+        for got, ref in zip((x, r, out), expected):
+            assert torch.equal(got, ref)
+
+
 def test_rmsnorm_empty() -> None:
     x = torch.empty(0, 4096, device=DEVICE, dtype=torch.bfloat16)
     w = torch.ones(4096, device=DEVICE, dtype=torch.bfloat16)

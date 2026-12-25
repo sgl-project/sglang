@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
-from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -73,7 +73,11 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
 from sglang.srt.speculative.dflash_candidate_topk import (
+    CandidateShard,
+    candidate_logits,
+    candidate_shard_topk,
     candidate_topk,
+    merge_shard_candidates,
     muse_gfx95_like,
     unsharded_head_vocab_size,
 )
@@ -396,7 +400,11 @@ class DFlashAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        skip_all_reduce: bool = False,
     ) -> torch.Tensor:
+        """``skip_all_reduce``: o_proj returns this rank's partial sum (see
+        ``DFlashDecoderLayer.defer_boundary_reduce``)."""
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
@@ -473,7 +481,10 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        if skip_all_reduce:
+            output, _ = self.o_proj(attn_output, skip_all_reduce=True)
+        else:
+            output, _ = self.o_proj(attn_output)
         return output
 
     def apply_attention_output(
@@ -836,13 +847,22 @@ class DFlashMLP(nn.Module):
             and tuple(self.gate_up_proj.weight.shape) in _GFX950_HIPBLASLT_WEIGHTS
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def gate_up_act(self, x: torch.Tensor) -> torch.Tensor:
         if self.gate_up_on_hipblaslt and x.shape[0] in _GFX950_HIPBLASLT_ROWS:
             gate_up = F.linear(x, self.gate_up_proj.weight)
         else:
             gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        return self.act_fn(gate_up)
+
+    def forward(
+        self, x: torch.Tensor, *, skip_all_reduce: bool = False
+    ) -> torch.Tensor:
+        """``skip_all_reduce``: down_proj returns this rank's partial sum."""
+        x = self.gate_up_act(x)
+        if skip_all_reduce:
+            x, _ = self.down_proj(x, skip_all_reduce=True)
+        else:
+            x, _ = self.down_proj(x)
         return x
 
 
@@ -863,7 +883,7 @@ def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size
     return out.flatten(-2)
 
 
-def _is_plain_rmsnorm(norm: RMSNorm) -> bool:
+def is_plain_rmsnorm(norm: RMSNorm) -> bool:
     """Whether ``norm`` computes the plain BF16 add-RMSNorm the fused output convolution implements."""
     return (
         type(norm) is RMSNorm
@@ -986,7 +1006,7 @@ class DFlashGroupedConv(nn.Module):
         norm: RMSNorm,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """``norm(finish(hidden_states, coefficients), residual)``, in one kernel on the fused path."""
-        if self._fused_applies(hidden_states) and _is_plain_rmsnorm(norm):
+        if self._fused_applies(hidden_states) and is_plain_rmsnorm(norm):
             return conv_finish_add_rmsnorm(
                 hidden_states,
                 coefficients,
@@ -997,6 +1017,15 @@ class DFlashGroupedConv(nn.Module):
                 block_size=self.block_size,
             )
         return norm(self.finish(hidden_states, coefficients), residual)
+
+
+class PendingBoundary(NamedTuple):
+    """A sublayer output still to finish: its output convolution ``(conv, coefficients)`` and, when its row-parallel
+    projection skipped the all-reduce, that projection (``pending_reduce``)."""
+
+    conv: DFlashGroupedConv
+    coefficients: torch.Tensor
+    pending_reduce: Optional[RowParallelLinear] = None
 
 
 class DFlashDecoderLayer(nn.Module):
@@ -1042,17 +1071,13 @@ class DFlashDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
-        input_conv: Optional[Tuple[DFlashGroupedConv, torch.Tensor]] = None,
+        input_conv: Optional[PendingBoundary] = None,
         **attn_kwargs,
-    ) -> Tuple[
-        torch.Tensor,
-        torch.Tensor,
-        Optional[Tuple[DFlashGroupedConv, torch.Tensor]],
-    ]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[PendingBoundary]]:
         """Returns ``(hidden_states, residual, output_conv)``.
 
-        ``input_conv`` / ``output_conv`` is an output convolution ``(conv, coefficients)`` still to apply to the
-        hidden states it travels with; the consumer runs it inside its residual add + RMSNorm.
+        ``input_conv`` / ``output_conv`` is a sublayer boundary still to finish on the hidden states it travels with;
+        the consumer runs it inside its residual add + RMSNorm (``sublayer_boundary``).
         """
         if hidden_states.numel() == 0:
             # Keep return types consistent for upstream callers.
@@ -1063,14 +1088,28 @@ class DFlashDecoderLayer(nn.Module):
         # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
         if residual is None:
             residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
+            hidden_states = self._norm(self.input_layernorm, hidden_states)
         elif input_conv is not None:
-            conv, coefficients = input_conv
-            hidden_states, residual = conv.finish_add_norm(
-                hidden_states, coefficients, residual, self.input_layernorm
+            hidden_states, residual = self.sublayer_boundary(
+                hidden_states,
+                boundary=input_conv,
+                residual=residual,
+                norm=self.input_layernorm,
             )
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states, residual = self._norm(
+                self.input_layernorm, hidden_states, residual
+            )
+
+        defer_reduce = (
+            self.attention_conv is not None
+            and self.mlp_conv is not None
+            and self.post_self_attn_layernorm is None
+            and self.post_feedforward_layernorm is None
+            and self.defer_boundary_reduce(hidden_states)
+        )
+        if defer_reduce:
+            attn_kwargs = {**attn_kwargs, "skip_all_reduce": True}
 
         attention_kernel = None
         if self.attention_conv is not None:
@@ -1083,29 +1122,85 @@ class DFlashDecoderLayer(nn.Module):
             **attn_kwargs,
         )
         if attention_kernel is not None and self.post_self_attn_layernorm is None:
-            hidden_states, residual = self.attention_conv.finish_add_norm(
-                attn_out, attention_kernel, residual, self.post_attention_layernorm
+            hidden_states, residual = self.sublayer_boundary(
+                attn_out,
+                boundary=PendingBoundary(
+                    self.attention_conv,
+                    attention_kernel,
+                    self.self_attn.o_proj if defer_reduce else None,
+                ),
+                residual=residual,
+                norm=self.post_attention_layernorm,
             )
         else:
             if attention_kernel is not None:
                 attn_out = self.attention_conv.finish(attn_out, attention_kernel)
             if self.post_self_attn_layernorm is not None:
                 attn_out = self.post_self_attn_layernorm(attn_out)
-            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+            hidden_states, residual = self._norm(
+                self.post_attention_layernorm, attn_out, residual
+            )
 
         mlp_kernel = None
         if self.mlp_conv is not None:
             hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        if defer_reduce:
+            hidden_states = self.mlp(hidden_states, skip_all_reduce=True)
+        else:
+            hidden_states = self.mlp(hidden_states)
         if self.post_feedforward_layernorm is not None:
             if mlp_kernel is not None:
                 hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel)
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if self.mlp_conv.fused:
-            return hidden_states, residual, (self.mlp_conv, mlp_kernel)
+        if defer_reduce:
+            return (
+                hidden_states,
+                residual,
+                PendingBoundary(self.mlp_conv, mlp_kernel, self.mlp.down_proj),
+            )
+        if self.defers_output(hidden_states):
+            return hidden_states, residual, PendingBoundary(self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
+
+    def defers_output(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the MLP's output convolution travels to the consumer's residual add + RMSNorm instead of
+        finishing in this layer; asked only of a layer with an MLP convolution and no post-feed-forward norm."""
+        return self.mlp_conv.fused
+
+    def defer_boundary_reduce(self, hidden_states: torch.Tensor) -> bool:
+        """Whether o_proj and down_proj skip their all-reduce, leaving it to ``sublayer_boundary``; asked only of a
+        layer with both convolutions and no sandwich norms. True is valid only outside sequence parallelism."""
+        return False
+
+    def sublayer_boundary(
+        self,
+        partial: torch.Tensor,
+        *,
+        boundary: PendingBoundary,
+        residual: torch.Tensor,
+        norm: nn.Module,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """A sublayer's end: the projection's pending all-reduce (if deferred), the output convolution and the next
+        residual add + RMSNorm (the next sublayer's norm, or the model's final norm)."""
+        if boundary.pending_reduce is not None:
+            partial = boundary.pending_reduce.reduce_partial(partial)
+        return boundary.conv.finish_add_norm(
+            partial, boundary.coefficients, residual, norm
+        )
+
+    def norm_pdl_trigger_at_start(self, norm: nn.Module, x: torch.Tensor) -> bool:
+        """Whether ``norm`` (this layer's input or post-attention norm) lets the kernel launched next with PDL
+        start when the norm starts; for a successor that reads only weights before its wait."""
+        return False
+
+    def _norm(self, norm: nn.Module, x: torch.Tensor, residual=None):
+        if self.norm_pdl_trigger_at_start(norm, x):
+            return norm(x, residual, pdl_trigger_at_start=True)
+        if residual is None:
+            return norm(x)
+        return norm(x, residual)
 
 
 def _hc_draft_config(config):
@@ -1667,7 +1762,7 @@ class DFlashDraftModel(nn.Module):
         if self._fc_is_quantized:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
-            projected = self._gather_fc_columns(self.fc(target_hidden))
+            return self.finish_fc_columns(self.scatter_fc_columns(target_hidden))
         elif (
             self.shards_context_fc
             and muse_gfx95_like
@@ -1679,6 +1774,21 @@ class DFlashDraftModel(nn.Module):
         else:
             projected = self.fc(target_hidden)
         return self.hidden_norm(projected)
+
+    def projection_is_local(self) -> bool:
+        """Whether ``project_target_hidden`` is this class's own projection with no collective inside (no TP-split
+        fc, no sharded gfx95 projection); fixed at construction, alike on every rank."""
+        return (
+            # DFlash2DraftModel's override differs only after project_context_shard,
+            # which needs the sharded gfx95 projection excluded below
+            type(self).project_target_hidden
+            in (
+                DFlashDraftModel.project_target_hidden,
+                DFlash2DraftModel.project_target_hidden,
+            )
+            and self.fc_tp_columns is None
+            and not (self.shards_context_fc and muse_gfx95_like)
+        )
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -1696,6 +1806,17 @@ class DFlashDraftModel(nn.Module):
             return None
         width = hidden_size // parallel.tp_size
         return parallel.tp_rank * width, (parallel.tp_rank + 1) * width
+
+    def scatter_fc_columns(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        """With a TP-split fc (``fc_tp_columns``): this rank's fc columns of
+        ``target_hidden``, [N, hidden_size / tp]; no collective. ``finish_fc_columns``
+        completes the projection."""
+        return self.fc(target_hidden)
+
+    def finish_fc_columns(self, local: torch.Tensor) -> torch.Tensor:
+        """``project_target_hidden`` from every rank's ``scatter_fc_columns``: their
+        gather, then the hidden norm; call it on every TP rank."""
+        return self.hidden_norm(self._gather_fc_columns(local))
 
     def _gather_fc_columns(self, local: torch.Tensor) -> torch.Tensor:
         from sglang.kernels.ops.communication.muse_spark_all_gather import (
@@ -1786,9 +1907,11 @@ class DFlashDraftModel(nn.Module):
             elif residual is None:
                 hidden_states = self.norm(hidden_states)
             elif output_conv is not None:
-                conv, coefficients = output_conv
-                hidden_states, _ = conv.finish_add_norm(
-                    hidden_states, coefficients, residual, self.norm
+                hidden_states, _ = self.layers[-1].sublayer_boundary(
+                    hidden_states,
+                    boundary=output_conv,
+                    residual=residual,
+                    norm=self.norm,
                 )
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
@@ -2262,6 +2385,11 @@ class CandidateSelector(nn.Module):
             self.hidden_projection = nn.Linear(hidden_size, state_rank, bias=False)
             self._quantized_hidden_projection = False
 
+    def early_projection(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+        """``hidden_projection(hidden_states)`` started before the candidates, for ``build_lattice``'s
+        ``projected_hidden``; None projects inside ``build_lattice``."""
+        return None
+
     def build_lattice(
         self,
         *,
@@ -2269,14 +2397,18 @@ class CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
+        projected_hidden: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """score[b,e,p,c] = unary[b,e,c] + <A[pred[b,e,p]] * project(h[b,e]), B[c]>
 
-        pred is cand[b,e-1], and the verified anchor for slot 0.
+        pred is cand[b,e-1], and the verified anchor for slot 0. ``projected_hidden`` is
+        ``hidden_projection(hidden_states)`` when the caller has it already.
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        if self._quantized_hidden_projection:
+        if projected_hidden is not None:
+            hidden = projected_hidden
+        elif self._quantized_hidden_projection:
             # draft_hidden[:, 1:, :] is a non-contiguous slice; FP8 linears view(-1, dim)
             hidden = self.hidden_projection(hidden_states.contiguous())[0]
         else:
@@ -2556,8 +2688,17 @@ class DFlash2DraftModel(DFlashDraftModel):
                 ),
             )
             return ids, vals
-        ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+        shard = candidate_shard_topk(
+            candidate_logits(hidden, self.lm_head), self.candidate_selector.top_k
+        )
+        return self.merge_and_transform(shard)
+
+    def merge_and_transform(
+        self, shard: CandidateShard
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Every rank's shard candidates -> global candidate_ids / unary_logits [N, K]."""
+        ids, vals, _ = merge_shard_candidates(
+            shard, self.lm_head, self.candidate_selector.top_k
         )
         return ids, self._transform_unary_logits(vals)
 

@@ -8,7 +8,7 @@ on that support instead of on the all-gathered full-vocab logits.
 """
 
 import logging
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Protocol, Tuple
 
 import torch
 
@@ -26,6 +26,9 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.utils import is_cuda
 
+if TYPE_CHECKING:
+    from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
 logger = logging.getLogger(__name__)
 
 # Measured at top_k 64. A larger cap widens each row's merge sort to
@@ -33,6 +36,51 @@ logger = logging.getLogger(__name__)
 _SPARSE_VERIFY_MAX_TOP_K = 64
 
 SparseSupport = Tuple[torch.Tensor, torch.Tensor]
+
+
+class DFlashVerifyTail(Protocol):
+    """Accepts a sampled DFLASH round on the target's vocab shard, without the full-vocab gather.
+
+    The worker asks ``eligible`` per batch; when it holds, ``support`` reduces the shard
+    (the return value is opaque to the worker) and ``accept`` returns (accept_len, bonus)
+    with the dense selector accept's semantics and RNG draws.
+    """
+
+    verify_ct: int
+
+    def eligible(
+        self,
+        *,
+        verify: VerifyStep,
+        draft_input: "DFlashDraftInputV2",
+        shard_width: int,
+    ) -> bool: ...
+
+    def support(
+        self, *, tp_group, logits_shard: torch.Tensor, max_top_k: int
+    ) -> Any: ...
+
+    def prewarm(
+        self, *, device: torch.device, block_size: int, selector_top_k: int, tp_group
+    ) -> None: ...
+
+    def accept(
+        self,
+        *,
+        candidates: torch.Tensor,
+        support: Any,
+        candidate_ids: torch.Tensor,
+        q_rows: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        max_top_k: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]: ...
+
+    def target_argmax(self, support: Any) -> Optional[torch.Tensor]:
+        """The [rows] buffer this round's ``accept`` fills with the target argmax, or None
+        for the worker to take the argmax from the shard. The worker asks before calling
+        ``accept``; the simulated acceptance (SGLANG_SIMULATE_ACC_LEN, real-draft-token)
+        reads the buffer after it, in stream order."""
+        ...
 
 
 class DFlashSparseVerify:
@@ -88,10 +136,11 @@ class DFlashSparseVerify:
         self,
         *,
         verify: VerifyStep,
-        max_top_k: int,
+        draft_input: "DFlashDraftInputV2",
         shard_width: int,
     ) -> bool:
         """Whether the top-k support reproduces this sampled batch's dense verify."""
+        max_top_k = draft_input.max_top_k
         # The facts' edits_logits covers grammar, penalties, logit bias, custom
         # logit processors, the watermark and the NaN sanitize.
         sampling_info = verify.batch.sampling_info
@@ -213,3 +262,7 @@ class DFlashSparseVerify:
             uniform_samples=uniform_samples,
             uniform_samples_final=uniform_samples_final,
         )
+
+    def target_argmax(self, support: SparseSupport) -> None:
+        """None: the worker takes the argmax from the shard."""
+        return None
