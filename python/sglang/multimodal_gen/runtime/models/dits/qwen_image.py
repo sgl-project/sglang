@@ -18,6 +18,7 @@ from diffusers.models.normalization import AdaLayerNormContinuous
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     QWEN_IMAGE_ADDED_QKV,
+    QWEN_IMAGE_SM90_TAIL_ATTN,
     BitExactFusionGate,
     can_use_fused_layernorm_modulate,
     can_use_linear_gelu,
@@ -804,9 +805,9 @@ class QwenImageCrossAttention(nn.Module):
         self.inner_kv_dim = self.inner_dim
 
         tp_size = get_tp_world_size()
-        assert self.num_heads % tp_size == 0, (
-            f"num_heads ({self.num_heads}) must be divisible by tp_size ({tp_size})"
-        )
+        assert (
+            self.num_heads % tp_size == 0
+        ), f"num_heads ({self.num_heads}) must be divisible by tp_size ({tp_size})"
         self.local_num_heads = self.num_heads // tp_size
         self._unquantized_added_qkv_is_packed = False
         self.separate_unquantized_qkv_proj = False
@@ -968,6 +969,35 @@ class QwenImageCrossAttention(nn.Module):
             },
         )
 
+    def can_use_sm90_tail_attn(self) -> bool:
+        from sglang.kernels.arch import current_arch
+        from sglang.multimodal_gen.runtime.layers.attention.backends import (
+            flash_attn as _fa_mod,
+        )
+
+        if not (
+            self.use_fused_qkv_epilogue
+            and self.qk_norm
+            and current_platform.is_cuda()
+            and current_arch().is_sm(9, 0)
+            and self.attn.backend == AttentionBackendEnum.FA
+            and isinstance(self.attn.attn_impl, _fa_mod.FlashAttentionImpl)
+            and _fa_mod.fa_ver == 3
+            and self.attn.attn_impl.sinks is None
+            and not self.attn.attn_impl._request_skip_softmax_threshold()[0]
+        ):
+            return False
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            get_forward_context_or_none,
+        )
+
+        ctx = get_forward_context_or_none()
+        return (
+            ctx is None
+            or ctx.attn_metadata is None
+            or isinstance(ctx.attn_metadata, _fa_mod.FlashAttentionMetadata)
+        )
+
     def _get_added_qkv_projections(
         self, encoder_hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1111,6 +1141,69 @@ class QwenImageCrossAttention(nn.Module):
                 raise RuntimeError("image_rotary_emb must be cos_sin_cache tensors")
 
             img_cache, txt_cache = image_rotary_emb
+
+        sm90_tail_cu_seqlens = cross_attention_kwargs.get("sm90_tail_cu_seqlens")
+        if (
+            sm90_tail_cu_seqlens is not None
+            and encoder_hidden_states_mask is not None
+            and img_cache is not None
+            and txt_cache is not None
+            and not sp_text_sharded
+            and sp_txt_pad == 0
+            and joint_qkv_bufs is None
+            and self.can_use_sm90_tail_attn()
+        ):
+            img_first_qkv = try_fused_qwen_qkv_epilogue(
+                img_query,
+                img_key,
+                img_value,
+                txt_query,
+                txt_key,
+                txt_value,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                self.norm_added_q.weight,
+                self.norm_added_k.weight,
+                img_cache,
+                txt_cache,
+                self.norm_q.variance_epsilon,
+                self.norm_added_q.variance_epsilon,
+                img_first=True,
+            )
+            if img_first_qkv is not None:
+                from sglang.kernels.ops.attention.flash_attention import (
+                    flash_attn_varlen_func,
+                )
+
+                jq, jk, jv = img_first_qkv
+                img_seq_len = img_query.shape[1]
+                max_seqlen = img_seq_len + seq_len_txt
+                joint_hidden_states = flash_attn_varlen_func(
+                    jq[0],
+                    jk[0],
+                    jv[0],
+                    cu_seqlens_q=sm90_tail_cu_seqlens,
+                    cu_seqlens_k=sm90_tail_cu_seqlens,
+                    max_seqlen_q=max_seqlen,
+                    max_seqlen_k=max_seqlen,
+                    softmax_scale=self.attn.softmax_scale,
+                    causal=False,
+                    ver=3,
+                ).unsqueeze(0)
+                joint_hidden_states = joint_hidden_states.flatten(2, 3).to(jq.dtype)
+                img_attn_output = joint_hidden_states[:, :img_seq_len]
+                # Mask padded text tail rows to 0 so uninitialized FA3 tail slots
+                # cannot leak NaN/Inf into downstream token-wise layers.
+                txt_attn_output = torch.where(
+                    encoder_hidden_states_mask.unsqueeze(-1),
+                    joint_hidden_states[:, img_seq_len:],
+                    0,
+                )
+                img_attn_output, img_attn_bias = self.to_out[0](img_attn_output)
+                if len(self.to_out) > 1:
+                    (img_attn_output,) = self.to_out[1](img_attn_output)
+                txt_attn_output, txt_attn_bias = self.to_add_out(txt_attn_output)
+                return img_attn_output, txt_attn_output, img_attn_bias, txt_attn_bias
 
         joint_qkv = None
         if (
@@ -1913,13 +2006,17 @@ class QwenImageTransformerBlock(nn.Module):
         joint_attention_kwargs: Optional[Dict[str, Any]] = None,
         modulate_index: Optional[torch.Tensor] = None,
         modulation_cache_key: Optional[_QwenModulationCacheKey] = None,
+        precomputed_mod: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Get modulation parameters for both streams
-        img_mod_params, txt_mod_params = self._get_modulation_params(
-            temb_img_silu,
-            temb_txt_silu,
-            modulation_cache_key,
-        )
+        if precomputed_mod is not None and modulate_index is None:
+            img_mod_params, txt_mod_params = precomputed_mod[0], precomputed_mod[1]
+        else:
+            img_mod_params, txt_mod_params = self._get_modulation_params(
+                temb_img_silu,
+                temb_txt_silu,
+                modulation_cache_key,
+            )
 
         if (
             self.quant_config is not None
@@ -2356,6 +2453,7 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
 
         self.layer_names = ["transformer_blocks"]
+        QWEN_IMAGE_SM90_TAIL_ATTN.mark(self)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
@@ -2399,6 +2497,68 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         modulate_index = torch.stack(modulate_index_list)
         return modulate_index
 
+    @torch.no_grad()
+    def precompute_timestep_modulations(
+        self,
+        timesteps: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> Optional[torch.Tensor]:
+        """Batch all T denoising steps' 120 adaLN modulation projections once.
+
+        Returns ``[T, num_blocks, 2, 1, 6 * dim]`` so each step passes a fixed
+        ``[num_blocks, 2, 1, 6 * dim]`` slice (BCG-compatible, eliminating
+        12,000 M=1 GEMVs and 1.36 TB of HBM weight streaming across 50 steps).
+        """
+        if (
+            self.zero_cond_t
+            or self.time_text_embed.use_additional_t_cond
+            or torch.is_grad_enabled()
+            or self.training
+            or self.layerwise_offload_managers
+            or not isinstance(timesteps, torch.Tensor)
+            or timesteps.dim() != 1
+            or timesteps.numel() < 1
+            or not timesteps.is_cuda
+            or not self.transformer_blocks
+        ):
+            return None
+        first_block = self.transformer_blocks[0]
+        if first_block.quant_config is not None:
+            return None
+        for block in self.transformer_blocks:
+            for mod in (
+                block.img_mod,
+                block.img_mod[1],
+                block.txt_mod,
+                block.txt_mod[1],
+            ):
+                if mod._forward_hooks or mod._forward_pre_hooks:
+                    return None
+
+        t_scaled = (timesteps / 1000).to(dtype=dtype)
+        temb_all = self.time_text_embed(t_scaled, t_scaled)
+        temb_silu_all = F.silu(temb_all)
+        num_steps = int(timesteps.numel())
+        num_blocks = len(self.transformer_blocks)
+        out = None
+        for i, block in enumerate(self.transformer_blocks):
+            img_mod_all, _ = block.img_mod[1](temb_silu_all)
+            txt_mod_all, _ = block.txt_mod[1](temb_silu_all)
+            if block._shard_modulation:
+                img_mod_all, txt_mod_all = _gather_modulation_shards(
+                    img_mod_all, txt_mod_all
+                )
+            if out is None:
+                out = torch.empty(
+                    (num_steps, num_blocks, 2, 1, img_mod_all.shape[-1]),
+                    dtype=img_mod_all.dtype,
+                    device=img_mod_all.device,
+                )
+            out[:, i, 0, 0, :] = img_mod_all
+            out[:, i, 1, 0, :] = txt_mod_all
+        return out
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2413,6 +2573,7 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         guidance: torch.Tensor = None,
         attention_kwargs: Optional[Dict[str, Any]] = None,
         controlnet_block_samples=None,
+        precomputed_modulations: Optional[torch.Tensor] = None,
         return_dict: bool = True,
     ) -> Union[torch.Tensor, Transformer2DModelOutput]:
         """
@@ -2473,49 +2634,86 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         encoder_hidden_states, _ = self.txt_in(encoder_hidden_states)
 
         block_attention_kwargs = attention_kwargs.copy() if attention_kwargs else {}
+        prefix_text_mask = bool(block_attention_kwargs.pop("_prefix_text_mask", False))
         sp_text_sharded = False
         if encoder_hidden_states_mask is not None:
             encoder_hidden_states_mask = encoder_hidden_states_mask.to(
                 device=hidden_states.device, dtype=torch.bool
             )
             batch_size, image_seq_len = hidden_states.shape[:2]
-            image_mask = torch.ones(
-                (batch_size, image_seq_len),
-                dtype=torch.bool,
-                device=hidden_states.device,
-            )
-            joint_mask = torch.cat([encoder_hidden_states_mask, image_mask], dim=1)
-            block_attention_kwargs["attn_mask"] = joint_mask
-            if is_in_breakable_cuda_graph():
-                # Qwen/FireRed BCG buckets text inputs so different prompt
-                # lengths can share a graph. Attention break kwargs are captured
-                # once, so build varlen metadata replay-locally from the current
-                # static mask instead of closing over stale cu_seqlens/indices.
-                block_attention_kwargs["attn_mask_meta"] = DynamicVarlenMaskMeta()
-            elif (
-                txt_seq_lens is not None
-                and len(txt_seq_lens) == batch_size
-                and all(0 <= n <= encoder_hidden_states.shape[1] for n in txt_seq_lens)
-            ):
-                # txt_seq_lens already carries each row's valid text prefix
-                # (the mask is built from it), so the varlen metadata can be
-                # assembled host-side; the mask-based builder costs a GPU
-                # nonzero plus a device sync on every denoising step.
-                # a fresh dict per forward: attention may memoize into it
-                block_attention_kwargs["attn_mask_meta"] = dict(
-                    _text_image_varlen_meta(
-                        tuple(int(n) for n in txt_seq_lens),
-                        encoder_hidden_states.shape[1],
-                        image_seq_len,
-                        hidden_states.device,
+            from sglang.kernels.arch import current_arch
+
+            use_sm90_tail = (
+                QWEN_IMAGE_SM90_TAIL_ATTN.is_enabled(self)
+                and current_platform.is_cuda()
+                and current_arch().is_sm(9, 0)
+                and batch_size == 1
+                and get_sp_world_size() == 1
+                and not torch.compiler.is_compiling()
+                and freqs_cis is not None
+                and block_attention_kwargs.get("attn_mask") is None
+                and block_attention_kwargs.get("attention_mask") is None
+                and (
+                    prefix_text_mask
+                    or (
+                        txt_seq_lens is not None
+                        and len(txt_seq_lens) == 1
+                        and 0 <= txt_seq_lens[0] <= encoder_hidden_states.shape[1]
                     )
                 )
-            else:
-                # Precompute varlen metadata once per request so every block
-                # reuses the same cu_seqlens / indices instead of rebuilding.
-                block_attention_kwargs["attn_mask_meta"] = build_varlen_mask_meta(
-                    joint_mask
+                and all(
+                    block.attn.can_use_sm90_tail_attn()
+                    for block in self.transformer_blocks
                 )
+            )
+            if use_sm90_tail:
+                valid_txt = encoder_hidden_states_mask.sum(dim=1, dtype=torch.int32)
+                cu_seqlens = torch.empty(
+                    2, dtype=torch.int32, device=hidden_states.device
+                )
+                cu_seqlens[0] = 0
+                cu_seqlens[1] = valid_txt[0] + image_seq_len
+                block_attention_kwargs["sm90_tail_cu_seqlens"] = cu_seqlens
+            else:
+                image_mask = torch.ones(
+                    (batch_size, image_seq_len),
+                    dtype=torch.bool,
+                    device=hidden_states.device,
+                )
+                joint_mask = torch.cat([encoder_hidden_states_mask, image_mask], dim=1)
+                block_attention_kwargs["attn_mask"] = joint_mask
+                if is_in_breakable_cuda_graph():
+                    # Qwen/FireRed BCG buckets text inputs so different prompt
+                    # lengths can share a graph. Attention break kwargs are captured
+                    # once, so build varlen metadata replay-locally from the current
+                    # static mask instead of closing over stale cu_seqlens/indices.
+                    block_attention_kwargs["attn_mask_meta"] = DynamicVarlenMaskMeta()
+                elif (
+                    txt_seq_lens is not None
+                    and len(txt_seq_lens) == batch_size
+                    and all(
+                        0 <= n <= encoder_hidden_states.shape[1] for n in txt_seq_lens
+                    )
+                ):
+                    # txt_seq_lens already carries each row's valid text prefix
+                    # (the mask is built from it), so the varlen metadata can be
+                    # assembled host-side; the mask-based builder costs a GPU
+                    # nonzero plus a device sync on every denoising step.
+                    # a fresh dict per forward: attention may memoize into it
+                    block_attention_kwargs["attn_mask_meta"] = dict(
+                        _text_image_varlen_meta(
+                            tuple(int(n) for n in txt_seq_lens),
+                            encoder_hidden_states.shape[1],
+                            image_seq_len,
+                            hidden_states.device,
+                        )
+                    )
+                else:
+                    # Precompute varlen metadata once per request so every block
+                    # reuses the same cu_seqlens / indices instead of rebuilding.
+                    block_attention_kwargs["attn_mask_meta"] = build_varlen_mask_meta(
+                        joint_mask
+                    )
         elif should_shard_text(encoder_hidden_states.shape[1]):
             # Shard the replicated text stream across SP ranks; non-divisible
             # lengths tail-pad the last rank and attention skips the pad via the
@@ -2564,6 +2762,11 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 joint_attention_kwargs=block_attention_kwargs,
                 modulate_index=modulate_index,
                 modulation_cache_key=modulation_cache_key,
+                precomputed_mod=(
+                    precomputed_modulations[index_block]
+                    if precomputed_modulations is not None
+                    else None
+                ),
             )
 
             # controlnet residual
