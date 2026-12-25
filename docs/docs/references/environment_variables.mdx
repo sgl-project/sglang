@@ -248,7 +248,6 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_TCP_STORE_PORT` | Port for the torch.distributed TCPStore. | `29600` |
 | `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP` | Synchronize sampled token ids across tensor-parallel ranks. | `false` |
 | `SGLANG_GATED_TRANSFER_WATCHDOG_MS` | Gated background transfers: force open a transfer gate whose pause has been held this many milliseconds, and log an error. A pause that never resumes means work the resume depends on is stuck behind a parked chunk (a hardware queue shared with it, a lazy module load or a device sync inside a pause); the transfer then overlaps the foreground op instead of hanging it. `0` disables the watchdog. | `1000` |
-| `SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER` | With `--enable-kv-cache-sharding`, allocate the prefix gather scratch of single-node shard groups with PyTorch symmetric memory and run the all-gather on copy engines (zero SMs) through its CUDA multicast mapping, in chunks that a foreground NVLink transfer pause can stop. GPUs without multicast, `--enable-memory-saver`, and `SGLANG_CUSTOM_MEM_POOL` keep the NCCL all-gather. Set to `false` to keep the NCCL all-gather. | `true` |
 | `SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S` | Timeout (in seconds) for the post-weight-load `monitored_barrier` waiting on slower peer ranks (e.g., cold-start vs warm-cache multi-node loading). Must be a positive integer when set. | Not set (`max(480, --dist-timeout)`) |
 
 ## PD Disaggregation — Staging Buffer (Heterogeneous TP)
