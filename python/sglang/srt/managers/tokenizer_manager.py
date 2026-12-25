@@ -287,6 +287,21 @@ from sglang.srt.utils.weight_versions import (
     weight_version_spans_to_json,
 )
 
+
+def get_server_return_hidden_states_mode(*args, **kwargs):
+    from sglang.srt.model_executor.forward_batch_info import (
+        get_server_return_hidden_states_mode as _get_mode,
+    )
+
+    return _get_mode(*args, **kwargs)
+
+
+def wrap_shm_features(*args, **kwargs):
+    from sglang.srt.managers.mm_utils import wrap_shm_features as _wrap_shm_features
+
+    return _wrap_shm_features(*args, **kwargs)
+
+
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
@@ -2329,10 +2344,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             requested_hidden_mode = get_request_return_hidden_states_mode(
                 obj.return_hidden_states
             )
-            from sglang.srt.model_executor.forward_batch_info import (
-                get_server_return_hidden_states_mode,
-            )
-
             server_hidden_mode = get_server_return_hidden_states_mode()
             if requested_hidden_mode > server_hidden_mode:
                 if server_hidden_mode.need_capture():
@@ -3345,8 +3356,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             time_stats.set_api_server_dispatch_time()
             dispatch_span_started = True
             if self.shm_feature_writer is None:
-                from sglang.srt.managers.mm_utils import wrap_shm_features
-
                 wrap_shm_features(
                     tokenized_obj,
                     pending_handles=pending_handles,

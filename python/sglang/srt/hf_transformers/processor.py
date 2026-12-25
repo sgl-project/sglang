@@ -110,7 +110,6 @@ def _apply_image_processor_backend(
     image_processor_kwargs = dict(kwargs)
     image_processor_kwargs.pop("backend", None)
     image_processor_kwargs.pop("use_fast", None)
-    from transformers import AutoImageProcessor
 
     processor.image_processor = AutoImageProcessor.from_pretrained(
         tokenizer_name,

@@ -12,6 +12,12 @@ from sglang.srt.runtime_context import get_platform
 register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
 
 
+def get_tokenizer(*args: Any, **kwargs: Any) -> Any:
+    from sglang.srt.hf_transformers.tokenizer import get_tokenizer as _get_tokenizer
+
+    return _get_tokenizer(*args, **kwargs)
+
+
 def _require_bfloat16(cfg: Any, hf_config: Any) -> None:
     """Raise unless --dtype resolved against the checkpoint is bfloat16 (ROCm)."""
     # lazy: arg_groups stays torch/model_config-free at import time
@@ -58,8 +64,6 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         tkw = {"tokenizer_mode": cfg.tokenizer_mode, "revision": cfg.revision}
         tkw |= {"trust_remote_code": cfg.trust_remote_code}
         tkw |= {"tokenizer_backend": cfg.tokenizer_backend}
-        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
-
         tok = get_tokenizer(cfg.tokenizer_path or cfg.model_path, **tkw)
         has_cp = getattr(tok, "control_protocol", None) is not None
         overrides["enable_strict_thinking"] = has_cp

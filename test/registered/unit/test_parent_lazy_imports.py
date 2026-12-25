@@ -53,11 +53,38 @@ class TestParentLazyImports(unittest.TestCase):
             "hy_v4_vl",
             "qwen3_5_moe",
             "gemma4_unified",
+            "clover_moe",
         ):
             self.assertIn(key, _CONFIG_REGISTRY)
         # Cross-platform quantization methods (avoid platform-gated keys like gptq/mxfp4).
         for key in ("fp8", "modelopt_fp4", "awq", "w8a8_int8"):
             self.assertIn(key, QUANTIZATION_METHODS)
+
+        # Every top-level config exported by all_configs must remain registered lazily.
+        from transformers import PretrainedConfig
+        from sglang.srt.configs import all_configs
+
+        # Nested sub-configs exported by all_configs that are not top-level AutoConfig keys.
+        subconfig_only_model_types = {
+            "hy_v4_vl_vision",
+            "moonvit",
+            "step3_text",
+            "step3_vision_encoder",
+        }
+        for attr_name in dir(all_configs):
+            val = getattr(all_configs, attr_name)
+            if (
+                isinstance(val, type)
+                and issubclass(val, PretrainedConfig)
+                and val is not PretrainedConfig
+                and getattr(val, "model_type", None)
+                and val.model_type not in subconfig_only_model_types
+            ):
+                self.assertTrue(
+                    val.model_type in _CONFIG_REGISTRY
+                    or val.model_type in _AUTOCONFIG_ONLY_SPECS,
+                    f"Missing lazy config registration for {attr_name} (model_type={val.model_type!r})",
+                )
 
         # Every lazy config spec key matches its resolved config class's model_type.
         for key in _LAZY_CONFIG_SPECS:
