@@ -53,6 +53,7 @@ def _manager(manager_class=CommonKVManager):
     """Construct control-plane state without creating an engine or worker threads."""
     manager = manager_class.__new__(manager_class)
     manager.request_status = {}
+    manager.prefill_info_table = {}
     manager.prefill_response_tracker = {}
     manager.required_prefill_response_num_table = {}
     manager.addr_to_rooms_tracker = defaultdict(set)
@@ -296,6 +297,7 @@ class TestReceiverControlMessages(CustomTestCase):
         leaves it in bootstrap until its own timeout, so the decode sends the
         abort while it still holds the endpoints."""
         receiver, sent = self._make_receiver("mooncake")
+        receiver.kv_mgr.prefill_info_table["prefill:8998"] = object()
         receiver.kv_mgr.registration_unsupported_reason = lambda version: "nope"
         receiver.kv_mgr.record_failure = Mock()
         receiver.kv_mgr.update_status = Mock()
@@ -308,6 +310,9 @@ class TestReceiverControlMessages(CustomTestCase):
         # One abort per endpoint, and no registration.
         self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
         self.assertTrue(all(len(frames) <= 4 for _, frames in sent))
+        # The refused version came from the cached /route answer, so the next
+        # request re-fetches it instead of refusing a peer that upgraded.
+        self.assertNotIn("prefill:8998", receiver.kv_mgr.prefill_info_table)
 
     def test_mori_validates_aux_layout_once_per_peer(self):
         sender, _ = self._make_receiver("mori")
