@@ -100,6 +100,7 @@ class DualGemm:
         (SiluAndMul) or "geglu" (GeluAndMul(approximate="tanh"), prefill_only).
         ``gate_up_proj`` is None when the MLP keeps gate and up as separate layers
         (ModelSlim mixed precision); every path is then off."""
+        assert activation in ("swiglu", "geglu"), activation
         assert prefill_only or activation == "swiglu", activation
         self.down_proj = down_proj
         self.max_tokens = 0
