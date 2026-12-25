@@ -595,6 +595,30 @@ class DeepseekV2MLP(nn.Module):
                 M, N = gate_up.shape
                 x = gate_up.new_empty((M, N // 2))
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
+        elif (
+            _is_gfx95_supported
+            and self.down_proj.input_is_parallel
+            and not get_forward().sp_active
+            and isinstance(self.act_fn, SiluAndMul)
+            and gate_up.ndim == 2
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and 1 <= gate_up.shape[0] <= 1024
+            and gate_up.shape[1] % 64 == 0
+            and (gate_up.shape[1] // 2) % 128 == 0
+        ):
+            from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+                is_glm54_fuse_mxfp8_enabled,
+                is_mxfp8_tuple_consumer,
+                silu_and_mul_mxfp8,
+            )
+
+            if is_glm54_fuse_mxfp8_enabled() and is_mxfp8_tuple_consumer(
+                self.down_proj
+            ):
+                x = silu_and_mul_mxfp8(gate_up)
+            else:
+                x = self.act_fn(gate_up)
         else:
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -3067,6 +3091,14 @@ class DeepseekV2AttentionMLA(
                 self.q_b_proj, q_lora, backend=self.fused_a_gemm_backend
             )
         else:
+            if _is_gfx95_supported:
+                from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+                    is_glm54_fuse_mxfp8_enabled,
+                    unwrap_mxfp8_operand,
+                )
+
+                if is_glm54_fuse_mxfp8_enabled():
+                    q_lora = unwrap_mxfp8_operand(q_lora, self.q_b_proj)
             q = self.q_b_proj(q_lora)[0]
         return q.view(-1, self.num_local_heads, self.qk_head_dim)
 

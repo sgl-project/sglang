@@ -269,7 +269,7 @@ class Gfx950FusedIndexer:
             # Node 2 reads k and weights through their row stride, so the GEMM
             # outputs go in as they are.
             ix = self.indexer
-            q_proj, _ = ix.wq_b(q_lora[:rows])
+            q_proj, _ = ix._call_wq_b(q_lora, rows=rows)
             k, _ = ix.wk(x)
             weights = ix._project_head_gates(x)
             k, weights = k[:rows], weights[:rows]

@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 from typing import Optional, Sequence, Tuple
 
 import msgspec
@@ -337,3 +339,248 @@ def dequant_block_fp8_weight_to_bf16(
     scale = weight_scale.float().repeat_interleave(block_n, dim=0)[:n]
     scale = scale.repeat_interleave(block_k, dim=1)[:, :k]
     return (weight.float() * scale).to(torch.bfloat16)
+
+
+# --------------------------------------------------------------------------- #
+# GLM-5.4 AITER-Reuse MXFP8 Producers for gfx950 (pure Python wrappers)
+#   1. fused_qk_rmsnorm_mxfp8            -> aiter.ops.fused_qk_rmsnorm_group_quant
+#   2. silu_and_mul_mxfp8                -> aiter.ops.activation.silu_and_mul_mxfp8
+# --------------------------------------------------------------------------- #
+
+
+def is_glm54_fuse_mxfp8_enabled() -> bool:
+    return os.environ.get("SGLANG_GLM54_FUSE_MXFP8", "0") == "1"
+
+
+def _is_aligned(t: torch.Tensor, nbytes: int) -> bool:
+    return (t.data_ptr() % nbytes) == 0
+
+
+def _check_2d_strided_overlap(a: torch.Tensor, b: torch.Tensor, msg: str) -> None:
+    if a.shape[0] == 0 or b.shape[0] == 0 or a.device != b.device:
+        return
+    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+        return
+    base = a.untyped_storage().data_ptr()
+    es = a.element_size()
+    a_off = a.data_ptr() - base
+    b_off = b.data_ptr() - base
+    a_len = a.shape[1] * es
+    b_len = b.shape[1] * es
+    if a.shape[0] > 1 and b.shape[0] > 1 and a.stride(0) == b.stride(0):
+        row_bytes = a.stride(0) * es
+        delta = (b_off - a_off) % row_bytes
+        if delta < a_len or (row_bytes - delta) < b_len:
+            raise ValueError(msg)
+        return
+    a_end = a_off + ((a.shape[0] - 1) * a.stride(0) + a.shape[1]) * es
+    b_end = b_off + ((b.shape[0] - 1) * b.stride(0) + b.shape[1]) * es
+    if a_off < b_end and b_off < a_end:
+        raise ValueError(msg)
+
+
+def _check_qk_non_overlapping(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: Optional[torch.Tensor] = None,
+    k_weight: Optional[torch.Tensor] = None,
+) -> None:
+    _check_2d_strided_overlap(q, k, "q and k storage ranges must not overlap")
+    for name, w in (("q_weight", q_weight), ("k_weight", k_weight)):
+        if w is not None:
+            w2d = w.view(1, -1)
+            _check_2d_strided_overlap(
+                q, w2d, f"q and {name} storage ranges must not overlap"
+            )
+            _check_2d_strided_overlap(
+                k, w2d, f"k and {name} storage ranges must not overlap"
+            )
+
+
+def fused_qk_rmsnorm_mxfp8(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float = 1e-5,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """In-place fused Q/K RMSNorm (Q=2048, K=512) via AITER.
+
+    Writes BF16 q and k in-place, attaches row-major MXFP8 ``(q_fp8, q_scale)``
+    to ``q._hip_mxfp8_operand`` (leaving ``q.shape`` untouched), and returns ``(q, k)``.
+    """
+    if not (eps > 0.0) or math.isinf(eps):
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}")
+    if (
+        not q.is_cuda
+        or k.device != q.device
+        or q_weight.device != q.device
+        or k_weight.device != q.device
+    ):
+        raise ValueError("q, k, q_weight, k_weight must be on the same CUDA/HIP device")
+    if (
+        q.dtype != torch.bfloat16
+        or k.dtype != torch.bfloat16
+        or q_weight.dtype != torch.bfloat16
+        or k_weight.dtype != torch.bfloat16
+    ):
+        raise ValueError("q, k, q_weight, k_weight must be bfloat16")
+    if (
+        q.ndim != 2
+        or k.ndim != 2
+        or q.shape[1] != 2048
+        or k.shape[1] != 512
+        or q.shape[0] != k.shape[0]
+    ):
+        raise ValueError(
+            f"Expected q=(M, 2048), k=(M, 512); got q={tuple(q.shape)}, k={tuple(k.shape)}"
+        )
+    if q_weight.ndim != 1 or q_weight.shape != (2048,) or not q_weight.is_contiguous():
+        raise ValueError("q_weight must be contiguous 1D shape (2048,)")
+    if k_weight.ndim != 1 or k_weight.shape != (512,) or not k_weight.is_contiguous():
+        raise ValueError("k_weight must be contiguous 1D shape (512,)")
+    if q.stride(-1) != 1 or k.stride(-1) != 1:
+        raise ValueError("q and k must have stride(-1) == 1")
+    if q.stride(0) % 8 != 0 or k.stride(0) % 8 != 0:
+        raise ValueError(
+            f"q.stride(0) and k.stride(0) must be multiples of 8; got {q.stride(0)}, {k.stride(0)}"
+        )
+    if q.stride(0) < 2048 or k.stride(0) < 512:
+        raise ValueError("q and k row strides must be >= row widths")
+    if q.shape[0] > 0 and not all(
+        _is_aligned(t, 16) for t in (q, k, q_weight, k_weight)
+    ):
+        raise ValueError("q, k, q_weight, k_weight data_ptr() must be 16-byte aligned")
+    _check_qk_non_overlapping(q, k, q_weight, k_weight)
+
+    M = q.shape[0]
+    q_fp8 = torch.empty((M, 2048), dtype=MXFP8_VALUE_DTYPE, device=q.device)
+    q_scale = torch.empty((M, 64), dtype=MXFP8_SCALE_DTYPE, device=q.device)
+    if M > 0:
+        from aiter.ops.fused_qk_rmsnorm_group_quant import (
+            fused_qk_rmsnorm_group_quant as _aiter_fused_qk_rmsnorm_group_quant,
+        )
+
+        _aiter_fused_qk_rmsnorm_group_quant(
+            q_out_quantized=q_fp8,
+            q_out_scale=q_scale,
+            q=q,
+            q_weight=q_weight,
+            q_epsilon=float(eps),
+            q_out_unquantized=q,
+            k_out=k,
+            q_res_out=None,
+            k=k,
+            k_weight=k_weight,
+            k_epsilon=float(eps),
+            q_residual=None,
+            group_size=MXFP8_BLOCK_SIZE,
+            transpose_scale=False,
+            gemma_norm=False,
+            floor_1e30=True,
+        )
+    q._hip_mxfp8_operand = (q_fp8, q_scale)
+    return q, k
+
+
+def silu_and_mul_mxfp8(gate_up: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused SiLU-and-mul emitting row-major MXFP8 (fp8_e4m3fn [M, K], uint8 [M, K//32])
+    via AITER with double BF16 rounding and 1e-30 amax floor.
+    """
+    if (
+        not gate_up.is_cuda
+        or gate_up.dtype != torch.bfloat16
+        or gate_up.ndim != 2
+        or not gate_up.is_contiguous()
+    ):
+        raise ValueError("gate_up must be a contiguous 2D CUDA/HIP bfloat16 tensor")
+    M, two_k = gate_up.shape
+    if two_k <= 0 or two_k % 64 != 0:
+        raise ValueError(
+            f"gate_up.shape[1] must be a positive multiple of 64, got {two_k}"
+        )
+    if M > 0 and not _is_aligned(gate_up, 8):
+        raise ValueError("gate_up data_ptr() must be 8-byte aligned")
+    K = two_k // 2
+    y_fp8 = torch.empty((M, K), dtype=MXFP8_VALUE_DTYPE, device=gate_up.device)
+    y_scale = torch.empty(
+        (M, K // MXFP8_BLOCK_SIZE), dtype=MXFP8_SCALE_DTYPE, device=gate_up.device
+    )
+    if M > 0:
+        from aiter.ops.activation import silu_and_mul_mxfp8 as _aiter_silu_and_mul_mxfp8
+
+        _aiter_silu_and_mul_mxfp8(
+            y_fp8,
+            gate_up,
+            y_scale,
+            limit=0.0,
+            double_bf16_round=True,
+            floor_1e30=True,
+        )
+    return y_fp8, y_scale
+
+
+def is_mxfp8_tuple_consumer(linear) -> bool:
+    """Whether ``linear`` accepts a row-major ``(fp8_e4m3fn [M, K], uint8 [M, K//32])``
+    tuple directly without re-quantizing on gfx950."""
+    if linear is None:
+        return False
+    qm = getattr(linear, "quant_method", None)
+    if qm is None or getattr(qm, "use_marlin", False):
+        return False
+    if getattr(qm, "use_mxfp8", False) and not getattr(
+        qm, "convert_mxfp8_to_block", False
+    ):
+        backend = getattr(qm, "mxfp8_dense_backend", None)
+        if backend is not None and (
+            backend.is_deep_gemm()
+            or backend.is_flashinfer_cutlass()
+            or backend.is_flashinfer_cutedsl()
+            or backend.is_flashinfer_trtllm()
+            or backend.is_halops()
+        ):
+            return False
+        return getattr(qm, "w8a8_mxfp8_linear", None) is not None
+    if getattr(qm, "block_fp8_as_mxfp8", False) and getattr(
+        linear, "block_fp8_mxfp8_ready", False
+    ):
+        backend = getattr(qm, "mxfp8_dense_backend", None)
+        return backend is not None and (
+            backend.is_gfx95_mxfp8_native() or backend.is_gfx95_mxfp8_aiter()
+        )
+    return False
+
+
+def unwrap_mxfp8_operand(x, linear):
+    """Return attached ``(fp8, scale)`` tuple iff ``x`` carries a contiguous
+    shape-matching ``_hip_mxfp8_operand`` in its instance ``__dict__`` and
+    ``linear`` accepts it."""
+    if (
+        isinstance(x, torch.Tensor)
+        and x.ndim == 2
+        and x.shape[1] % MXFP8_BLOCK_SIZE == 0
+        and is_mxfp8_tuple_consumer(linear)
+    ):
+        preq = x.__dict__.get("_hip_mxfp8_operand")
+        if (
+            isinstance(preq, tuple)
+            and len(preq) == 2
+            and preq[0].shape == x.shape
+            and preq[1].shape == (x.shape[0], x.shape[1] // MXFP8_BLOCK_SIZE)
+            and preq[0].is_contiguous()
+            and preq[1].is_contiguous()
+        ):
+            return preq
+    return x
+
+
+def unwrap_mxfp8_operand_rows(x, linear, rows: int):
+    """Return contiguous row-sliced ``(fp8[:rows], scale[:rows])`` iff ``x``
+    carries a contiguous shape-matching ``_hip_mxfp8_operand`` tuple,
+    ``0 <= rows <= x.shape[0]``, and ``linear`` accepts MXFP8 tuples; otherwise
+    return ``x[:rows]`` leaving ``x`` unmutated."""
+    if isinstance(x, torch.Tensor) and x.ndim == 2 and 0 <= rows <= x.shape[0]:
+        preq = unwrap_mxfp8_operand(x, linear)
+        if isinstance(preq, tuple):
+            return (preq[0][:rows], preq[1][:rows])
+    return x[:rows]
