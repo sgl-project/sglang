@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn as nn
 
 from sglang.kernels.jit.utils import (
     cache_once,
@@ -82,7 +83,9 @@ def can_use_fused_qknorm_rope_store(
         if (
             not norm.has_weight
             or norm.cast_x_before_out_mul
+            or norm.override_orig_dtype is not None
             or norm.variance_size_override is not None
+            or getattr(norm, "x_pad_to_multiple", 0) > 0
             or norm.weight.dtype != dtype
         ):
             return False
@@ -96,6 +99,42 @@ def can_use_fused_qknorm_rope_store(
     except Exception as e:
         logger.warning(f"Failed to load JIT fused_qknorm_rope_store kernel: {e}")
         return False
+
+
+def fused_qknorm_rope_runtime_allowed(
+    q_norm: nn.Module,
+    k_norm: nn.Module,
+    rotary_emb: nn.Module | None = None,
+) -> bool:
+    """Return False when runtime hooks, custom kernel backends, torch.compile,
+    or deterministic/batch-invariant modes require the modular fallback path."""
+    if (
+        q_norm._forward_hooks
+        or q_norm._forward_pre_hooks
+        or k_norm._forward_hooks
+        or k_norm._forward_pre_hooks
+        or (
+            rotary_emb is not None
+            and (rotary_emb._forward_hooks or rotary_emb._forward_pre_hooks)
+        )
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or getattr(q_norm, "is_torch_compile", False)
+        or getattr(k_norm, "is_torch_compile", False)
+        or getattr(rotary_emb, "is_torch_compile", False)
+    ):
+        return False
+    from sglang.kernels.fused_op import get_fused_op_backend
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    if get_fused_op_backend() is not None or is_batch_invariant_mode_enabled():
+        return False
+    if get_context().is_config_namespace_published("exec"):
+        det = get_exec().deterministic
+        if det.enable_deterministic_inference or det.rl_on_policy_target is not None:
+            return False
+    return True
 
 
 @register_custom_op(mutates_args=["q", "k"])

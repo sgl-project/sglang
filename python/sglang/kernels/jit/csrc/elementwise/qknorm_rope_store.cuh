@@ -489,6 +489,9 @@ template <int64_t kHeadDim, bool kIsNeox, bool kUsePDL, typename DType>
 struct FusedQKNormRopeStoreKernel {
   static_assert(std::is_same_v<DType, fp16_t> || std::is_same_v<DType, bf16_t>);
   static_assert(kHeadDim == 64 || kHeadDim == 128 || kHeadDim == 256);
+  static constexpr uintptr_t kMinInAlign = static_cast<uintptr_t>(kHeadDim / 16);
+  static constexpr uintptr_t kMinFp8Align = static_cast<uintptr_t>(kHeadDim / 32);
+  static constexpr uintptr_t kCosSinAlign = kIsNeox ? 8u : 4u;
 
   static auto get_num_sm(DLDevice device) {
     static const auto kNumSM = host::runtime::get_sm_count(device.device_id);
@@ -567,8 +570,17 @@ struct FusedQKNormRopeStoreKernel {
     const uint32_t num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const uint32_t num_kv_heads = static_cast<uint32_t>(K.unwrap());
     const int64_t head_stride = Dd.unwrap();
+    RuntimeCheck(num_qo_heads > 0 && num_kv_heads > 0, "num_qo_heads and num_kv_heads must be > 0");
     RuntimeCheck(kHeadDim == head_stride, "head_dim ", kHeadDim, " must equal head_stride ", head_stride);
     RuntimeCheck(num_kv_heads * kHeadDim == R.unwrap(), "invalid kvcache row_size");
+    RuntimeCheck(Dq.unwrap() >= 0 && Dk.unwrap() >= 0 && Dv.unwrap() >= 0, "q/k/v strides must be non-negative");
+    RuntimeCheck(
+        num_tokens == 1 || Dq.unwrap() >= static_cast<int64_t>(num_qo_heads) * kHeadDim,
+        "q row stride must not overlap across tokens");
+    RuntimeCheck(
+        !write_k_in_place || num_tokens == 1 || Dk.unwrap() >= static_cast<int64_t>(num_kv_heads) * kHeadDim,
+        "k row stride must not overlap across tokens");
+    RuntimeCheck(Dc.unwrap() >= R.unwrap(), "kvcache stride must be >= row_size");
 
     const int64_t head_stride_bytes = head_stride * sizeof(DType);
     const int64_t k_offset = static_cast<int64_t>(num_qo_heads) * head_stride_bytes;
@@ -605,7 +617,11 @@ struct FusedQKNormRopeStoreKernel {
         reinterpret_cast<uintptr_t>(v_cache.data_ptr()) |
         static_cast<uintptr_t>(
             params.q_stride_bytes | params.k_stride_bytes | params.v_stride_bytes | params.cache_stride_bytes);
-    const bool aligned16 = (addr_bits % 16 == 0);
+    const uintptr_t cos_bits = reinterpret_cast<uintptr_t>(cos_sin_cache.data_ptr());
+    RuntimeCheck(
+        (addr_bits % kMinInAlign) == 0 && (cos_bits % kCosSinAlign) == 0,
+        "inputs and kvcache must satisfy minimum vector alignment");
+    const bool aligned16 = (addr_bits % 16 == 0) && (cos_bits % kCosSinAlign == 0);
 
     if (id_type.is_type<int32_t>()) {
       if (write_k_in_place) {
@@ -655,7 +671,15 @@ struct FusedQKNormRopeStoreKernel {
     const uint32_t num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const uint32_t num_kv_heads = static_cast<uint32_t>(K.unwrap());
     const int64_t head_stride = Dd.unwrap();
+    RuntimeCheck(num_qo_heads > 0 && num_kv_heads > 0, "num_qo_heads and num_kv_heads must be > 0");
     RuntimeCheck(kHeadDim == head_stride, "head_dim ", kHeadDim, " must equal head_stride ", head_stride);
+    RuntimeCheck(Dq.unwrap() >= 0 && Dk.unwrap() >= 0, "q/k strides must be non-negative");
+    RuntimeCheck(
+        num_tokens == 1 || Dq.unwrap() >= static_cast<int64_t>(num_qo_heads) * kHeadDim,
+        "q row stride must not overlap across tokens");
+    RuntimeCheck(
+        num_tokens == 1 || Dk.unwrap() >= static_cast<int64_t>(num_kv_heads) * kHeadDim,
+        "k row stride must not overlap across tokens");
 
     const int64_t head_stride_bytes = head_stride * sizeof(DType);
     const int64_t k_offset = static_cast<int64_t>(num_qo_heads) * head_stride_bytes;
@@ -689,7 +713,11 @@ struct FusedQKNormRopeStoreKernel {
                                 reinterpret_cast<uintptr_t>(q_weight.data_ptr()) |
                                 reinterpret_cast<uintptr_t>(k_weight.data_ptr()) |
                                 static_cast<uintptr_t>(params.q_stride_bytes | params.k_stride_bytes);
-    const bool aligned16 = (addr_bits % 16 == 0);
+    const uintptr_t cos_bits = reinterpret_cast<uintptr_t>(cos_sin_cache.data_ptr());
+    RuntimeCheck(
+        (addr_bits % kMinInAlign) == 0 && (cos_bits % kCosSinAlign) == 0,
+        "inputs must satisfy minimum vector alignment");
+    const bool aligned16 = (addr_bits % 16 == 0) && (cos_bits % kCosSinAlign == 0);
 
     if (id_type.is_type<int32_t>()) {
       launch_impl<false, true, int32_t>(params, aligned16, device.unwrap());
@@ -779,8 +807,14 @@ struct FusedQKNormRopeStoreKernel {
     const uint32_t num_qo_heads = static_cast<uint32_t>(Q.unwrap());
     const uint32_t num_kv_heads = static_cast<uint32_t>(K.unwrap());
     const int64_t head_stride = Dd.unwrap();
+    RuntimeCheck(num_qo_heads > 0 && num_kv_heads > 0, "num_qo_heads and num_kv_heads must be > 0");
     RuntimeCheck(kHeadDim == head_stride, "head_dim ", kHeadDim, " must equal head_stride ", head_stride);
     RuntimeCheck(num_kv_heads * kHeadDim == R.unwrap(), "invalid fp8 kvcache row_size");
+    RuntimeCheck(Dq.unwrap() >= 0 && Dk.unwrap() >= 0 && Dv.unwrap() >= 0, "q/k/v strides must be non-negative");
+    RuntimeCheck(
+        quantize_q || num_tokens == 1 || Dq.unwrap() >= static_cast<int64_t>(num_qo_heads) * kHeadDim,
+        "q row stride must not overlap across tokens");
+    RuntimeCheck(Dc.unwrap() >= R.unwrap(), "fp8 kvcache stride must be >= row_size");
 
     const int64_t head_stride_bytes = head_stride * sizeof(DType);
     const int64_t k_offset = static_cast<int64_t>(num_qo_heads) * head_stride_bytes;
@@ -819,7 +853,11 @@ struct FusedQKNormRopeStoreKernel {
     const uintptr_t fp8_bits =
         reinterpret_cast<uintptr_t>(k_cache.data_ptr()) | reinterpret_cast<uintptr_t>(v_cache.data_ptr()) |
         reinterpret_cast<uintptr_t>(q_fp8_ptr) | static_cast<uintptr_t>(params.cache_stride_bytes);
-    const bool aligned16 = (addr_bits % 16 == 0) && (fp8_bits % 8 == 0);
+    const uintptr_t cos_bits = reinterpret_cast<uintptr_t>(cos_sin_cache.data_ptr());
+    RuntimeCheck(
+        (addr_bits % kMinInAlign) == 0 && (fp8_bits % kMinFp8Align) == 0 && (cos_bits % kCosSinAlign) == 0,
+        "inputs and fp8 kvcache must satisfy minimum vector alignment");
+    const bool aligned16 = (addr_bits % 16 == 0) && (fp8_bits % 8 == 0) && (cos_bits % kCosSinAlign == 0);
 
     if (id_type.is_type<int32_t>()) {
       if (quantize_q) {
