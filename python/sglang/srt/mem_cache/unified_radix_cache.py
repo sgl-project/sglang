@@ -1834,7 +1834,15 @@ class UnifiedRadixCache(BasePrefixCache):
             and lock.receipt.component_lock_uuids.get(self.slot_id(TREE_WINDOW))
             is not None
         ):
-            self.release_swa(lock)
+            if (
+                lock.swa_released
+                or self.slot_id(TREE_WINDOW) in lock.receipt.skipped_lock_components
+            ):
+                return
+            # Decode may have cleared the prefix before the checkpoint's window.
+            floor = self.swa_retain_floor(req, window=self.sliding_window_size)
+            if floor is None or floor >= req.kv.cache_protected_len:
+                self.release_swa(lock)
 
     def inc_host_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
         if self.disable:
