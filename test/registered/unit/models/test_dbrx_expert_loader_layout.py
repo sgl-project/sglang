@@ -1,7 +1,6 @@
 """DBRX expert checkpoint shards follow the constructed TP layout."""
 
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import torch
@@ -12,33 +11,10 @@ from sglang.srt.models.dbrx import DbrxExperts
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.parallel_groups import loading_override
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="weekly", runner_config="1-gpu-large")
-
-
-def loading_scope(changed):
-    if not changed:
-        return nullcontext()
-    return get_parallel().override(
-        tp_size=1,
-        tp_rank=0,
-        tp_group=None,
-        attn_tp_size=1,
-        attn_tp_rank=0,
-        attn_tp_group=None,
-        attn_dp_size=1,
-        attn_dp_rank=0,
-        attn_cp_size=1,
-        attn_cp_rank=0,
-        moe_tp_size=1,
-        moe_tp_rank=0,
-        moe_ep_size=1,
-        moe_ep_rank=0,
-        moe_ep_group=None,
-        moe_dp_size=1,
-        moe_dp_rank=0,
-    )
 
 
 def build_experts(dtype=torch.bfloat16):
@@ -71,7 +47,7 @@ def load_experts(module, *, changed=False, flat=False, offset=0):
     for index, name in enumerate(("w1", "v1", "w2")):
         full = values((4, 128, 32), module.ws.dtype, offset + index * 7)
         param = module.w2s if name == "w2" else module.ws
-        with loading_scope(changed):
+        with loading_override(changed):
             param.weight_loader(param, full.flatten() if flat else full, name)
         loaded[name] = full[:, start:stop, :]
     expected_ws = torch.cat((loaded["w1"], loaded["v1"]), dim=1)

@@ -405,12 +405,10 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             device=self.cos_sin_cache.device, dtype=torch.float32
         )
         with torch.no_grad():
-            cache = self._compute_cos_sin_cache()
-            assert cache.shape == self.cos_sin_cache.shape, (
-                cache.shape,
-                self.cos_sin_cache.shape,
+            # Every row, including those _ensure_cos_sin_cache_length appended.
+            self.cos_sin_cache.copy_(
+                self._compute_cos_sin_cache(num_positions=self.cos_sin_cache.shape[0])
             )
-            self.cos_sin_cache.copy_(cache)
         self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
@@ -473,10 +471,14 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             lerope_alpha=self.lerope_alpha,
         )
 
-    def _compute_cos_sin_cache(self) -> torch.Tensor:
+    def _compute_cos_sin_cache(
+        self, num_positions: Optional[float] = None
+    ) -> torch.Tensor:
+        if num_positions is None:
+            num_positions = self.max_position_embeddings * self.scaling_factor
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
-            self.max_position_embeddings * self.scaling_factor,
+            num_positions,
             device=self.device,
             dtype=torch.float32,
         )

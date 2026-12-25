@@ -150,14 +150,14 @@ sgl-eval run gsm8k \\
   // image; AMD uses ROCm tags. GB200/GB300/B300 may need a `-cu130` (CUDA 13) tag — confirm
   // per release.
   dockerImages: {
-    h100:  "lmsysorg/sglang:dev",
-    h200:  "lmsysorg/sglang:dev",
-    b200:  "lmsysorg/sglang:dev",
-    b300:  "lmsysorg/sglang:dev",
-    gb200: "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
-    mi300x: "lmsysorg/sglang:dev-rocm720-mi30x",
-    mi325x: "lmsysorg/sglang:dev-rocm720-mi30x",
+    h100:  "lmsysorg/sglang-nightly:dev",
+    h200:  "lmsysorg/sglang-nightly:dev",
+    b200:  "lmsysorg/sglang-nightly:dev",
+    b300:  "lmsysorg/sglang-nightly:dev",
+    gb200: "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
+    mi300x: "lmsysorg/sglang-rocm:<ver>-rocm720-mi30x",
+    mi325x: "lmsysorg/sglang-rocm:<ver>-rocm720-mi30x",
     mi350x: "lmsysorg/sglang-rocm:rocm720-mi35x-k3-20260727",
     mi355x: "lmsysorg/sglang-rocm:rocm720-mi35x-k3-20260727",
   },

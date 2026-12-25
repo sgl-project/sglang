@@ -31,7 +31,7 @@ from typing import Any, Dict, Iterable, Optional
 EXTENSION_MODULE = "sglang.srt.rust_extensions._bench"
 
 #: Backends the Rust client implements. The Python client's remaining
-#: backends (``trt``, ``gserver``, ``truss``, and the embedding ones) have no
+#: backends (``trt``, ``truss``, and the embedding ones) have no
 #: Rust counterpart.
 SUPPORTED_BACKENDS = frozenset(
     {
@@ -53,8 +53,7 @@ SUPPORTED_DATASETS = frozenset({"random", "random-ids", "sharegpt"})
 #: needing conversion is handled in :func:`build_config`.
 _DIRECT_FIELDS = (
     "backend",
-    # Rust-only: ``http`` (default) or ``grpc``. `server_traffic.py` has no such
-    # flag, so this arrives only from a programmatic caller.
+    # Rust-only, ``http`` or ``grpc``; set only by programmatic callers.
     "protocol",
     "base_url",
     "host",

@@ -1,10 +1,15 @@
-"""Unit tests for Qwen-VL image preprocessing (GPU chunking) and the pixel transport dtype."""
+"""Unit tests for Qwen-VL image preprocessing (GPU chunking), the pixel transport dtype
+and where the prompt of an image request is tokenized."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
+import asyncio
+import re
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -353,6 +358,231 @@ class TestPixelValuesTransportDtype(CustomTestCase):
         sees only cuda:0, whatever --base-gpu-id says."""
         proc = self._bind(base_gpu_id=1, device_sms=[90])
         self.assertIs(proc._pixel_values_dtype, torch.bfloat16)
+
+
+IMAGE_TOKEN = "<|vision_start|><|image_pad|><|vision_end|>"
+
+
+class TestImagePromptTokenization(CustomTestCase):
+    @staticmethod
+    def _make(encode):
+        processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+        processor.uses_media_artifacts_without_cache = True
+        processor._image_prompt_tokenizer = SimpleNamespace(encode=encode)
+        processor.mm_tokens = SimpleNamespace(
+            image_token=IMAGE_TOKEN,
+            image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
+        )
+        processor.io_executor = ThreadPoolExecutor(max_workers=1)
+        return processor
+
+    @staticmethod
+    def _process(processor):
+        return processor.process_mm_data_async(
+            image_data=["image"],
+            input_text=f"look {IMAGE_TOKEN}",
+            request_obj=SimpleNamespace(
+                video_data=None, audio_data=None, mm_content_hashes=None
+            ),
+        )
+
+    def _encodes_after_request_ends_early(self, prepare, expected_error, cancel):
+        """Run one request whose tokenization is still queued behind other work
+        when the request ends, and return the prompts encoded afterwards."""
+        encoded = []
+        pool_released = threading.Event()
+
+        async def run():
+            processor = self._make(lambda text: encoded.append(text) or [7])
+            processor.io_executor.submit(pool_released.wait, 5)
+            try:
+                with patch.object(
+                    processor, "prepare_media_artifacts_without_cache", prepare
+                ):
+                    request = asyncio.ensure_future(self._process(processor))
+                    if cancel:
+                        await asyncio.sleep(0)
+                        request.cancel()
+                    with self.assertRaises(expected_error):
+                        await request
+            finally:
+                pool_released.set()
+                processor.io_executor.shutdown(wait=True)
+
+        asyncio.run(run())
+        return encoded
+
+    def test_queued_tokenization_is_dropped_when_image_preparation_fails(self):
+        async def prepare(image_data, *, content_hashes=None):
+            raise ValueError("bad image")
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(prepare, ValueError, cancel=False),
+            [],
+        )
+
+    def test_queued_tokenization_is_dropped_when_the_request_is_cancelled(self):
+        async def prepare(image_data, *, content_hashes=None):
+            await asyncio.Event().wait()
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(
+                prepare, asyncio.CancelledError, cancel=True
+            ),
+            [],
+        )
+
+    def test_prompt_is_tokenized_in_a_thread_while_images_are_prepared(self):
+        """A long prompt takes tens of milliseconds to tokenize:
+        on the event loop, after the image work, every request waits that long."""
+        loop_threads = []
+        encode_threads = []
+        encoded_during_image_work = []
+        composed_prompts = []
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            loop_threads.append(threading.current_thread())
+            encode_started = asyncio.Event()
+            image_work_running = threading.Event()
+
+            def encode(text):
+                encode_threads.append(threading.current_thread())
+                loop.call_soon_threadsafe(encode_started.set)
+                encoded_during_image_work.append(image_work_running.wait(timeout=5))
+                return [7, 8, 9]
+
+            async def prepare(image_data, *, content_hashes=None):
+                await asyncio.wait_for(encode_started.wait(), timeout=5)
+                image_work_running.set()
+                return ["artifact"]
+
+            def compose(prompt, artifacts):
+                composed_prompts.append(prompt)
+                return "composed"
+
+            processor = self._make(encode)
+            try:
+                with (
+                    patch.object(
+                        processor, "prepare_media_artifacts_without_cache", prepare
+                    ),
+                    patch.object(processor, "compose_image_artifacts", compose),
+                ):
+                    return await self._process(processor)
+            finally:
+                processor.io_executor.shutdown(wait=False)
+
+        self.assertEqual(asyncio.run(run()), "composed")
+        self.assertEqual(len(encode_threads), 1)
+        self.assertIsNot(encode_threads[0], loop_threads[0])
+        self.assertEqual(encoded_during_image_work, [True])
+        self.assertEqual(composed_prompts, [[7, 8, 9]])
+
+
+class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
+    def test_mixed_hit_and_miss_uses_cpu_for_hit_and_cuda_ipc_for_miss(self):
+        """With cuda_ipc and the preprocess cache on, a cached hit stays on CPU
+        (via cache_value) while a fresh GPU miss is wrapped into a deferred
+        CUDA IPC proxy."""
+        from sglang.srt.multimodal.processors.qwen_vl import (
+            QwenVLImagePreprocessArtifact,
+        )
+        from sglang.srt.multimodal.transport.cuda_ipc import (
+            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+            CudaIpcTensorTransportProxy,
+        )
+        from sglang.srt.multimodal.transport.feature_transport import (
+            MultimodalFeatureTransport,
+        )
+
+        class _FakeCudaFeature(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        class _FakeProxy(CudaIpcTensorTransportProxy):
+            def __init__(self, source):
+                self.source = source
+
+        processor = TestImagePromptTokenization._make(lambda text: [1, 2])
+        processor.model_type = "qwen3_vl"
+        processor.vision_start_token_id = 10
+        processor.vision_end_token_id = 11
+        processor.mm_tokens = SimpleNamespace(
+            image_token_id=99, video_token_id=98, audio_token_id=97
+        )
+        processor._build_image_prompt_template = lambda prompt_ids, grid_key: (
+            [99, 99, 99, 99],
+            [(0, 1), (2, 3)],
+            None,
+            None,
+        )
+        transport = MultimodalFeatureTransport(
+            "cuda_ipc", base_gpu_id=0, skip_mm_pool=True
+        )
+        wrapped_sources = []
+
+        def fake_wrap(tensor, *, use_pool_handle_cache):
+            wrapped_sources.append(tensor)
+            return _FakeProxy(tensor)
+
+        transport.cudaipc_mmfeature_pool = SimpleNamespace(wrap_tensor=fake_wrap)
+        processor._feature_transport = transport
+
+        hit_cpu_feature = torch.ones((4, 8), dtype=torch.bfloat16)
+        hit_artifact = QwenVLImagePreprocessArtifact(
+            content_digest="sha256:" + "1" * 64,
+            artifact_key="k-hit",
+            feature_hash=101,
+            feature=hit_cpu_feature,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+        ).cache_value()
+        miss_gpu_feature = torch.zeros((4, 8), dtype=torch.bfloat16).as_subclass(
+            _FakeCudaFeature
+        )
+        miss_artifact = QwenVLImagePreprocessArtifact(
+            content_digest="sha256:" + "2" * 64,
+            artifact_key="k-miss",
+            feature_hash=202,
+            feature=miss_gpu_feature,
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+            cache_feature=torch.zeros((4, 8), dtype=torch.bfloat16),
+        )
+        try:
+            with (
+                patch(
+                    "sglang.srt.multimodal.processors.qwen_vl.get_mm",
+                    return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+                ),
+                patch(
+                    "sglang.srt.multimodal.processors.qwen_vl.get_parallel",
+                    return_value=SimpleNamespace(tp_size=1),
+                ),
+            ):
+                output = processor.compose_image_artifacts(
+                    [99, 99], [hit_artifact, miss_artifact]
+                )
+
+            self.assertEqual(len(wrapped_sources), 1)
+            self.assertIs(wrapped_sources[0], miss_gpu_feature)
+            # Hit remains a plain CPU tensor; fresh miss becomes a deferred IPC proxy.
+            self.assertIs(output.mm_items[0].feature, hit_cpu_feature)
+            self.assertIsInstance(output.mm_items[1].feature, _FakeProxy)
+            self.assertTrue(
+                output.mm_items[1].model_specific_data[
+                    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY
+                ]
+            )
+            self.assertTrue(
+                output.mm_items[1].can_defer_cuda_ipc_feature_reconstruction()
+            )
+            self.assertFalse(
+                output.mm_items[0].can_defer_cuda_ipc_feature_reconstruction()
+            )
+        finally:
+            processor.io_executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

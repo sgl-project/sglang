@@ -2,7 +2,7 @@
 //!
 //! Every flag that this port implements keeps its Python spelling and default,
 //! so an existing command line runs here unchanged. Flags the Python script
-//! has for surfaces this port does not implement (the TRT / gserver / truss
+//! has for surfaces this port does not implement (the TRT / truss
 //! backends, the image, mooncake, agentic-trace and generated-shared-prefix
 //! datasets, LoRA, profiling by stage) are absent rather than accepted and
 //! ignored: a silently dropped flag would report a benchmark nobody ran.
@@ -230,7 +230,7 @@ impl Default for Args {
 }
 
 impl Backend {
-    /// The Python `_BACKEND_API_PATHS` entry.
+    /// The Python `BACKEND_API_PATHS` entry.
     pub fn api_path(self) -> &'static str {
         match self {
             Self::Sglang | Self::SglangNative => "/generate",
