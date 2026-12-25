@@ -10,6 +10,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.platforms.npu import NPUDeviceMixin
 from sglang.srt.weight_cache import npu_vmm, transport
 from sglang.srt.weight_cache.npu_vmm import (
     NpuVmmDriver,
@@ -119,6 +120,21 @@ class _FakeAclLib:
 
 
 class NpuVmmDriverTest(unittest.TestCase):
+    def test_npu_device_uuid_disambiguates_with_phy_id(self):
+        fake_npu = SimpleNamespace(
+            get_device_properties=mock.MagicMock(
+                return_value=SimpleNamespace(uuid="uuid-0")
+            )
+        )
+        with (
+            mock.patch.object(torch, "npu", fake_npu, create=True),
+            mock.patch(
+                "sglang.srt.platforms.npu._get_npu_phy_id", side_effect=[None, 2]
+            ),
+        ):
+            self.assertEqual(NPUDeviceMixin().get_device_uuid(0), "uuid-0")
+            self.assertEqual(NPUDeviceMixin().get_device_uuid(0), "uuid-0-phy2")
+
     def test_physical_mem_prop_layout(self):
         self.assertEqual(ctypes.sizeof(_AclPhysicalMemProp), 32)
         self.assertEqual([name for name, _ in _AclMemLocation._fields_], ["id", "type"])

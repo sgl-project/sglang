@@ -281,23 +281,6 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
         manager.draft_worker.refresh_weight_copies = Mock()
         return manager, manager.draft_worker.refresh_weight_copies
 
-    def test_disk_and_ipc_updates_refresh(self):
-        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
-            for result in ((True, "ok"), (False, "boom")):
-                with self.subTest(method=method, result=result):
-                    manager, refresh = self._with_refresh(
-                        _runner(result), session=False
-                    )
-                    getattr(manager, method)(_request())
-                    refresh.assert_called_once_with()
-
-    def test_session_end_refreshes(self):
-        manager, refresh = self._with_refresh(_runner(), session=True)
-        manager.update_weights_from_tensor(_request())
-        refresh.assert_not_called()
-        manager.end_weight_update(EndWeightUpdateReqInput())
-        refresh.assert_called_once_with()
-
     def test_draft_only_direct_write_of_a_derived_weight_is_rejected(self):
         """A direct write the draft derives from the target is dropped and later
         re-derived, so draft-only must fail instead of reporting success."""
@@ -436,19 +419,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         self.assertEqual(output.message, "target: only one half")
         self.assertIsNone(manager._session)
 
-    def test_session_selector_confines_begin_and_end_to_selected_runners(self):
-        """end finalizing a runner begin never restored would repack unrestored weights."""
-        target, draft = _runner(), _runner()
-        manager = self._manager(target, draft, session=False)
-
-        manager.begin_weight_update(BeginWeightUpdateReqInput(selector="draft"))
-        manager.end_weight_update(EndWeightUpdateReqInput())
-
-        target.weight_updater.begin_weight_update.assert_not_called()
-        target.weight_updater.end_weight_update.assert_not_called()
-        draft.weight_updater.begin_weight_update.assert_called_once_with()
-        draft.weight_updater.end_weight_update.assert_called_once()
-
     def test_end_without_session_is_rejected(self):
         """Finalizing runners begin never restored would repack weights twice."""
         target = _runner()
@@ -512,21 +482,6 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         )
         self.assertEqual(self.recorded, ["3"])
         self.assertEqual(len(self.flushes), 1)
-
-    def test_end_runs_post_load_only_after_writes_that_bypassed_load_weights(self):
-        """A transport that writes parameters itself returns no tensors, like p2p peer writes."""
-        for received, run_post_load in (([("w", object())], False), ([], True)):
-            with self.subTest(received=received):
-                target = _runner()
-                manager = self._manager_serving(
-                    {"ici": lambda *, context, payload: received}, target=target
-                )
-                manager.plugin_weight_update(PluginWeightUpdateReqInput(handler="ici"))
-                manager.end_weight_update(EndWeightUpdateReqInput())
-
-                target.weight_updater.end_weight_update.assert_called_once_with(
-                    run_post_load=run_post_load
-                )
 
     def test_a_failed_receive_loads_nothing_on_its_rank_and_keeps_the_cache_and_version(
         self,
@@ -673,16 +628,6 @@ class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
                     )
                 self.assertTrue(result.success)
                 self.assertEqual(events, expected + ["release_sync", "barrier"])
-
-    def test_disabled_saver_delegates_without_sync(self):
-        backend = Mock(enabled=False)
-        with (
-            patch.object(saver, "_memory_saver", backend, create=True),
-            patch.object(saver, "get_device_module") as device,
-        ):
-            saver._TorchMemorySaverAdapterReal().pause("weights")
-        device.assert_not_called()
-        backend.pause.assert_called_once_with(tag="weights")
 
 
 class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):

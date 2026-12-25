@@ -28,6 +28,12 @@ for _op, _mod, _caps in (
 del _op, _mod, _caps
 
 register_op(
+    "moe.clover_block_coreset",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    target="sglang.kernels.ops.moe.clover_coreset_triton:clover_block_coreset_triton",
+)
+register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
 
@@ -167,6 +173,7 @@ register_op("moe.moe_align_small_numel", KernelBackend.TRITON, spec.CUDA_ONLY)
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.
 register_op("moe.shuffle_rows_with_scales", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("moe.eplb_copy_rows", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 # EPLB logical->physical expert id remap fused with the per-expert count.
 for _op in ("moe.eplb_map_and_record", "moe.record_physical_counts"):

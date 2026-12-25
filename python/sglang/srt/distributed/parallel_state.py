@@ -93,6 +93,9 @@ _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.collectives import reduce_scatter_as_all_reduce
+
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 # use int value instead of ReduceOp.SUM to support torch compile
@@ -1304,6 +1307,9 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if _is_npu and reduce_scatter_as_all_reduce(self, output, input):
+            return output
+
         # PyTorch assumes contiguous tensors: ProcessGroupNCCL2 fails on non-contiguous
         # ones, ProcessGroupNCCL returns wrong results; pynccl ignores strides too.
         # See https://github.com/pytorch/pytorch/issues/209788
@@ -1470,6 +1476,8 @@ class GroupCoordinator:
         group = self.device_group
         if self.world_size == 1:
             output.copy_(input)
+        elif _is_npu and reduce_scatter_as_all_reduce(self, output, input, sizes):
+            return
         elif sizes is not None:
             input_list = []
             offset = 0
