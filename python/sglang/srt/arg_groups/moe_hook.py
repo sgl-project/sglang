@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import struct
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -98,6 +99,54 @@ def handle_moe_kernel_config(server_args: Any):
             raise ValueError(
                 "--paged-experts-host-memory-gb must be a finite number greater than 0."
             )
+    if cfg.paged_experts_replacement_policy not in ("lru", "decayed_lfu"):
+        raise ValueError(
+            "Invalid --paged-experts-replacement-policy "
+            f"{cfg.paged_experts_replacement_policy!r}; choose from ('lru', 'decayed_lfu')."
+        )
+    if cfg.paged_experts_replacement_policy != "lru" and not cfg.enable_paged_experts:
+        raise ValueError(
+            "The argument paged-experts-replacement-policy requires --enable-paged-experts."
+        )
+    half_life = cfg.paged_experts_decay_half_life
+    if (
+        isinstance(half_life, bool)
+        or not isinstance(half_life, (int, float))
+        or not (0.0 < float(half_life) < float("inf"))
+    ):
+        raise ValueError(
+            "--paged-experts-decay-half-life must be a finite number greater than 0."
+        )
+    try:
+        inv_f32 = struct.unpack("=f", struct.pack("=f", 1.0 / float(half_life)))[0]
+    except OverflowError as exc:
+        raise ValueError(
+            "--paged-experts-decay-half-life reciprocal overflows float32."
+        ) from exc
+    # Keep consistent with PRIORITY_REBASE_LOG2 / kPriorityRebaseLog2 so a single step cannot
+    # immediately rebase or overflow float32(now - base) * inv_half_life.
+    max_inv_half_life_f32 = 512.0
+    if not (2.0**-126 <= inv_f32 < max_inv_half_life_f32):
+        raise ValueError(
+            "--paged-experts-decay-half-life must have a positive normal float32 "
+            f"reciprocal strictly below {max_inv_half_life_f32} "
+            f"(i.e. half-life > 1/{int(max_inv_half_life_f32)})."
+        )
+    if float(half_life) != 16.0 and not cfg.enable_paged_experts:
+        raise ValueError(
+            "The argument paged-experts-decay-half-life requires --enable-paged-experts."
+        )
+    if (
+        cfg.enable_paged_experts
+        and cfg.paged_experts_replacement_policy == "decayed_lfu"
+        and float(half_life) >= 64.0
+    ):
+        logger.warning(
+            "--paged-experts-decay-half-life=%s is >= 64 steps; half-lives >= 64 "
+            "can retain stale experts and regress significantly vs LRU at large K. "
+            "Recommended range is 8-32 steps (default: 16.0).",
+            half_life,
+        )
 
     run_post_process_pass(server_args, _moe_runner_backend_quant_constraints)
 

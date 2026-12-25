@@ -25,7 +25,13 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     format_for,
     supported_formats,
 )
-from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
+from sglang.srt.layers.moe.paged_experts.residency import (
+    DEFAULT_DECAY_HALF_LIFE,
+    DeviceResidency,
+    make_policy,
+    validate_decay_half_life,
+    validate_replacement_policy,
+)
 from sglang.srt.layers.moe.paged_experts.runners import (
     check_runs_its_runner,
     contract_for,
@@ -74,12 +80,16 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         num_resident: int,
         graphs: bool = False,
         auto_size: bool = False,
+        replacement_policy: str = "lru",
+        decay_half_life: float = DEFAULT_DECAY_HALF_LIFE,
     ):
         torch.nn.Module.__init__(self)
         self.base_method = base_method
         self.format = expert_format
         self.num_experts = num_experts
         self.num_resident = num_resident
+        self.replacement_policy = validate_replacement_policy(replacement_policy)
+        self.decay_half_life = validate_decay_half_life(decay_half_life)
         self.host_rows = (
             num_experts  # experts in pinned host rows: fewer on the disk tier
         )
@@ -345,11 +355,17 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
 
     def _build(self, layer):
         """The executors and the device residency, for the final K."""
-        self.policy = LRUPolicy(self.num_resident)
+        self.policy = make_policy(
+            self.num_resident,
+            replacement_policy=self.replacement_policy,
+            decay_half_life=self.decay_half_life,
+        )
         residency = DeviceResidency(
             num_experts=self.num_experts,
             num_slots=self.num_resident,
             device=getattr(layer, next(iter(self.store.host))).device,
+            replacement_policy=self.replacement_policy,
+            decay_half_life=self.decay_half_life,
         )
         try:
             self._fuse_host_copy(layer=layer, residency=residency)
@@ -647,6 +663,7 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
                 "the draft width or disable decode CUDA graphs."
             )
         _cap_decode_capture_batch_sizes(num_resident // entries)
+    moe_cfg = get_exec().moe
     return PagedExpertsMoEMethod(
         base_method=base_method,
         expert_format=expert_format,
@@ -654,6 +671,10 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         num_resident=num_resident,
         graphs=not cuda_graph_fully_disabled(),
         auto_size=requested is None,
+        replacement_policy=getattr(moe_cfg, "paged_experts_replacement_policy", "lru"),
+        decay_half_life=getattr(
+            moe_cfg, "paged_experts_decay_half_life", DEFAULT_DECAY_HALF_LIFE
+        ),
     )
 
 
@@ -775,6 +796,13 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             "fused shared experts are not supported (--disable-shared-experts-fusion)"
         )
+    if getattr(get_exec().moe, "paged_experts_replacement_policy", "lru") != "lru":
+        from sglang.srt.utils.device import is_npu
+
+        if is_npu():
+            problems.append(
+                "--paged-experts-replacement-policy decayed_lfu is not yet supported on NPU"
+            )
     if problems:
         raise RuntimeError("Paged experts: " + "; ".join(problems))
 

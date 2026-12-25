@@ -1254,6 +1254,24 @@ class ExecMoe(msgspec.Struct):
         "--paged-experts-enable-disk, the experts that do not fit what is available at "
         "startup within the container's memory limit go to disk, keeping 10 GiB free.",
     ] = None
+    paged_experts_replacement_policy: A[
+        str,
+        Arg(
+            help="Expert cache replacement policy for --enable-paged-experts: 'lru' (default) "
+            "evicts the least recently used slot; 'decayed_lfu' tracks an exponentially "
+            "decayed usage count per slot (half-life --paged-experts-decay-half-life steps) "
+            "to retain hot experts across bursty multi-request decode batches.",
+            choices=["lru", "decayed_lfu"],
+        ),
+    ] = "lru"
+    paged_experts_decay_half_life: A[
+        float,
+        "Half-life in forward steps for --paged-experts-replacement-policy decayed_lfu "
+        "(default: 16.0). Recommended range: 8-32 steps; half-lives >= 64 steps (and "
+        "plain LFU) can retain stale experts and regress significantly vs LRU at large K. "
+        "Must be finite with a positive normal float32 reciprocal strictly below 512.0 "
+        "(half-life > 1/512).",
+    ] = 16.0
 
     # -------------------------------------------------------------------------
     # Ktransformers/AMX expert parallelism

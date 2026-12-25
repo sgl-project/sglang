@@ -19,11 +19,19 @@ def _backend(device_type: str):
             cuda_files=["moe/paged_experts.cuh"],
             cuda_wrappers=[
                 ("paged_experts_decide", "paged_experts_decide"),
+                (
+                    "paged_experts_decide_decayed_lfu",
+                    "paged_experts_decide_decayed_lfu",
+                ),
                 ("paged_experts_gather", "paged_experts_gather"),
                 ("paged_experts_rows_to_slots", "paged_experts_rows_to_slots"),
                 ("paged_experts_tiered_plan", "paged_experts_tiered_plan"),
                 ("paged_experts_await_rows", "paged_experts_await_rows"),
                 ("paged_experts_precopy_plan", "paged_experts_precopy_plan"),
+                (
+                    "paged_experts_precopy_plan_decayed_lfu",
+                    "paged_experts_precopy_plan_decayed_lfu",
+                ),
                 (
                     "paged_experts_host_device_pointer",
                     "paged_experts_host_device_pointer",
@@ -73,6 +81,57 @@ def paged_experts_decide(
         slot_expert,
         expert_slot,
         slot_lastuse,
+        src,
+        dst,
+        count,
+        run_ids,
+        run_w,
+        int(host_ids),
+    )
+
+
+def paged_experts_decide_decayed_lfu(
+    topk: torch.Tensor,
+    topk_weights: torch.Tensor,
+    step: torch.Tensor,
+    slot_expert: torch.Tensor,
+    expert_slot: torch.Tensor,
+    slot_lastuse: torch.Tensor,
+    slot_priority: torch.Tensor,
+    priority_base: torch.Tensor,
+    half_life: float,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    count: torch.Tensor,
+    run_ids: torch.Tensor,
+    run_w: torch.Tensor,
+    host_ids: bool = False,
+) -> None:
+    """Decayed-LFU variant of :func:`paged_experts_decide`.
+
+    Maintains log2-scaled decayed usage priorities in ``slot_priority`` ``[K]`` float32
+    relative to epoch ``priority_base`` ``[1]`` int32 with decay half-life ``half_life``
+    steps, evicting the lowest-priority slot unused in the current step (lowest slot on ties).
+
+    With ``host_ids`` (fused host copy) the plan is for the MoE kernel, not for a copy before
+    it: an entry whose expert is paged in gets ``K + expert`` in ``run_ids``.
+    """
+    fn = getattr(_backend(topk.device.type), "paged_experts_decide_decayed_lfu", None)
+    if fn is None:
+        raise NotImplementedError(
+            "Decayed-LFU paged-experts device kernels are currently supported on 'cuda' "
+            f"only, got {topk.device.type!r}"
+        )
+    fn(
+        topk,
+        topk_weights,
+        step,
+        slot_expert,
+        expert_slot,
+        slot_lastuse,
+        slot_priority,
+        priority_base,
+        float(half_life),
         src,
         dst,
         count,
@@ -141,6 +200,56 @@ def paged_experts_precopy_plan(
         slot_expert,
         expert_slot,
         slot_lastuse,
+        src,
+        dst,
+        count,
+        last,
+        last_stamp,
+        counts,
+    )
+
+
+def paged_experts_precopy_plan_decayed_lfu(
+    logits: torch.Tensor,
+    top_k: int,
+    margin: float,
+    max_copies: int,
+    step: torch.Tensor,
+    slot_expert: torch.Tensor,
+    expert_slot: torch.Tensor,
+    slot_lastuse: torch.Tensor,
+    slot_priority: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    count: torch.Tensor,
+    last: torch.Tensor,
+    last_stamp: torch.Tensor,
+    counts: torch.Tensor,
+) -> None:
+    """Decayed-LFU variant of :func:`paged_experts_precopy_plan`.
+
+    Selects victim slots by lowest ``slot_priority`` among slots not holding a predicted
+    expert, and inserts speculative pre-copied experts cold so a hit on the subsequent
+    decide promotes them to frequency 1 without double-counting.
+    """
+    fn = getattr(
+        _backend(logits.device.type), "paged_experts_precopy_plan_decayed_lfu", None
+    )
+    if fn is None:
+        raise NotImplementedError(
+            "Decayed-LFU paged-experts precopy kernels are currently supported on 'cuda' "
+            f"only, got {logits.device.type!r}"
+        )
+    fn(
+        logits,
+        int(top_k),
+        float(margin),
+        int(max_copies),
+        step,
+        slot_expert,
+        expert_slot,
+        slot_lastuse,
+        slot_priority,
         src,
         dst,
         count,

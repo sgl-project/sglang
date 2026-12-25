@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <limits>
 
 namespace {
 
@@ -38,30 +39,49 @@ namespace {
 // routed ids, so stage them block-wide rather than one dependent load per 32 scalars on warp 0.
 // Graph replay at E=512/K=400/T=80: 14.88 us at 1 warp, 4.36 at 8; 16 buys nothing.
 constexpr int kDecideThreads = 256;
+// Rebase log2 decayed-LFU priorities once (now - base) / half_life reaches this threshold so
+// float32 keeps >=14 bits of fractional precision (<= 2^-14 ULP) indefinitely.
+constexpr float kPriorityRebaseLog2 = 512.0f;
+// With inv_half_life < kPriorityRebaseLog2, any int32 step delta multiplied by inv_half_life
+// stays bounded by 2^32 * 512 = 2^41 << FLT_MAX and cannot overflow float32.
+static_assert(
+    static_cast<double>(std::numeric_limits<int32_t>::max()) * 2.0 * static_cast<double>(kPriorityRebaseLog2) <
+        static_cast<double>(std::numeric_limits<float>::max()),
+    "kPriorityRebaseLog2 must prevent float32 overflow for any int32 step delta");
+constexpr float kLog2AddCutoff = 25.0f;
+constexpr float kMinPriority = -1e6f;
+// Renormalize int32 step / priority_base counters before approaching INT32_MAX (2^31 - 1)
+// so signed int32 overflow / UB is impossible even in indefinitely running serving engines.
+constexpr int32_t kStepRenormThreshold = 1 << 30;
+constexpr int32_t kLruRenormTargetStep = kStepRenormThreshold >> 2;
 
 // Marks a staged routed id whose expert the step pages in (``host_ids`` below).
 constexpr int kPagedIn = 1 << 30;
 
 // The evictions are serial and committed one at a time by lane 0 of warp 0; each victim search is
 // spread over that warp. The scan over the routed entries is a ballot compaction, and the search
-// reads the staged last-use copy instead of paying a global round trip per page-in.
+// reads the staged last-use / priority copy instead of paying a global round trip per page-in.
+template <bool kDecayedLfu>
 __global__ void paged_experts_decide_kernel(
     const int32_t* topk,   // [T] routed expert ids of the step (negative: padding)
     const float* weights,  // [T] their router weights
     int T,
     int E,
     int K,
-    int32_t* step,          // [1] step counter, advanced on the device so replays age the LRU
-    int32_t* slot_expert,   // [K] expert in each slot (-1: empty)
-    int32_t* expert_slot,   // [E] slot of each expert (-1: not resident)
-    int32_t* slot_lastuse,  // [K] step each slot was last used
-    int32_t* src,           // [K] out: experts to page in
-    int32_t* dst,           // [K] out: their slots
-    int32_t* count,         // [1] out: number of page-ins
-    int32_t* run_ids,       // [T] out: slot of each entry (0 for padding); with ``host_ids``,
-                            //     K + expert for an entry whose expert is paged in
-    float* run_w,           // [T] out: weight of each entry (0 for padding)
-    bool host_ids) {        // fused host copy: the MoE kernel does the page-ins (see run_ids)
+    int32_t* step,           // [1] step counter, advanced on the device so replays age the policy
+    int32_t* slot_expert,    // [K] expert in each slot (-1: empty)
+    int32_t* expert_slot,    // [E] slot of each expert (-1: not resident)
+    int32_t* slot_lastuse,   // [K] step each slot was last used
+    float* slot_priority,    // [K] log2 decayed frequency priority (used only when kDecayedLfu)
+    int32_t* priority_base,  // [1] step origin for slot_priority (used only when kDecayedLfu)
+    float inv_half_life,     // 1 / half_life (used only when kDecayedLfu)
+    int32_t* src,            // [K] out: experts to page in
+    int32_t* dst,            // [K] out: their slots
+    int32_t* count,          // [1] out: number of page-ins
+    int32_t* run_ids,        // [T] out: slot of each entry (0 for padding); with ``host_ids``,
+                             //     K + expert for an entry whose expert is paged in
+    float* run_w,            // [T] out: weight of each entry (0 for padding)
+    bool host_ids) {         // fused host copy: the MoE kernel does the page-ins (see run_ids)
   extern __shared__ int s_state[];
   int32_t* s_expert_slot = s_state;                    // [E]
   int32_t* s_slot_expert = s_state + E;                // [K]
@@ -70,6 +90,9 @@ __global__ void paged_experts_decide_kernel(
   int32_t* s_miss = s_state + E + 2 * K + T;           // [T] entry positions whose expert is not resident
   int32_t* s_now = s_state + E + 2 * K + 2 * T;        // [1] the step, broadcast from thread 0
   int32_t* s_count = s_state + E + 2 * K + 2 * T + 1;  // [1] the plan size, broadcast from warp 0
+  float* s_priority = reinterpret_cast<float*>(s_state + E + 2 * K + 2 * T + 2);  // [K] if kDecayedLfu
+  float* s_u = s_priority + K;                                                    // [1] if kDecayedLfu
+  float* s_rebase_shift = s_priority + K + 1;                                     // [1] if kDecayedLfu
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -77,6 +100,9 @@ __global__ void paged_experts_decide_kernel(
   for (int i = tid; i < K; i += blockDim.x) {
     s_slot_expert[i] = slot_expert[i];
     s_lastuse[i] = slot_lastuse[i];
+    if constexpr (kDecayedLfu) {
+      s_priority[i] = slot_priority[i];
+    }
   }
   for (int i = tid; i < E; i += blockDim.x)
     s_expert_slot[i] = expert_slot[i];
@@ -84,9 +110,74 @@ __global__ void paged_experts_decide_kernel(
     s_topk[i] = topk[i];
   __syncthreads();
 
-  if (tid == 0) *s_now = ++(*step);
+  __shared__ int32_t s_reset_lastuse;
+  __shared__ int64_t s_lastuse_delta;
+  if (tid == 0) {
+    const int64_t next_step = static_cast<int64_t>(*step) + 1;
+    if constexpr (kDecayedLfu) {
+      const int64_t base = static_cast<int64_t>(*priority_base);
+      const float u = static_cast<float>(next_step - base) * inv_half_life;
+      if (next_step >= kStepRenormThreshold) {
+        *step = 1;
+        *s_now = 1;
+        *priority_base = 1;
+        *s_rebase_shift = u > 0.0f ? u : 0.0f;
+        *s_u = 0.0f;
+        s_reset_lastuse = 1;
+      } else {
+        const int32_t now_val = static_cast<int32_t>(next_step);
+        *step = now_val;
+        *s_now = now_val;
+        s_reset_lastuse = 0;
+        if (u >= kPriorityRebaseLog2) {
+          *s_rebase_shift = u;
+          *priority_base = now_val;
+          *s_u = 0.0f;
+        } else {
+          *s_rebase_shift = 0.0f;
+          *s_u = u;
+        }
+      }
+      s_lastuse_delta = 0;
+    } else {
+      if (next_step >= kStepRenormThreshold) {
+        s_lastuse_delta = next_step - static_cast<int64_t>(kLruRenormTargetStep);
+        *step = kLruRenormTargetStep;
+        *s_now = kLruRenormTargetStep;
+        s_reset_lastuse = 1;
+      } else {
+        const int32_t now_val = static_cast<int32_t>(next_step);
+        *step = now_val;
+        *s_now = now_val;
+        s_reset_lastuse = 0;
+        s_lastuse_delta = 0;
+      }
+    }
+  }
   __syncthreads();
   const int now = *s_now;
+  if constexpr (kDecayedLfu) {
+    const float shift = *s_rebase_shift;
+    const bool reset_lastuse = (s_reset_lastuse != 0);
+    if (shift > 0.0f || reset_lastuse) {
+      for (int s = tid; s < K; s += blockDim.x) {
+        if (shift > 0.0f) {
+          s_priority[s] = fmaxf(s_priority[s] - shift, kMinPriority);
+        }
+        if (reset_lastuse) {
+          s_lastuse[s] = 0;
+        }
+      }
+      __syncthreads();
+    }
+  } else if (s_reset_lastuse != 0) {
+    const int64_t delta = s_lastuse_delta;
+    for (int s = tid; s < K; s += blockDim.x) {
+      const int64_t shifted = static_cast<int64_t>(s_lastuse[s]) - delta;
+      s_lastuse[s] = shifted > 0 ? static_cast<int32_t>(shifted) : 0;
+    }
+    __syncthreads();
+  }
   for (int i = tid; i < T; i += blockDim.x) {
     const int e = s_topk[i];
     if (e < 0 || e >= E) continue;
@@ -94,6 +185,20 @@ __global__ void paged_experts_decide_kernel(
     if (s >= 0) s_lastuse[s] = now;
   }
   __syncthreads();
+
+  // Decayed-LFU: update each distinct resident slot hit this step exactly once (race-free).
+  if constexpr (kDecayedLfu) {
+    const float u = *s_u;
+    for (int s = tid; s < K; s += blockDim.x) {
+      if (s_lastuse[s] == now) {
+        const float p = s_priority[s];
+        const float hi = fmaxf(p, u);
+        const float diff = fabsf(p - u);
+        s_priority[s] = hi + (diff < kLog2AddCutoff ? log2f(1.0f + exp2f(-diff)) : 0.0f);
+      }
+    }
+    __syncthreads();
+  }
 
   // Warp 0: the compaction keeps the entry order, and the evictions are serial by definition.
   if (tid < 32) {
@@ -108,25 +213,51 @@ __global__ void paged_experts_decide_kernel(
     }
     __syncwarp();
 
+    float u_insert = 0.0f;
+    if constexpr (kDecayedLfu) {
+      u_insert = *s_u;
+    }
     int n = 0;
     for (int j = 0; j < nmiss; ++j) {
       const int e = s_topk[s_miss[j]];
       if (e < 0 || e >= E || s_expert_slot[e] >= 0) continue;  // the same for every lane
-      // Victim: LRU slot unused this step, lowest slot on ties (one is left while T <= K).
-      int oldest = INT_MAX, victim = K;
-      for (int s = lane; s < K; s += 32) {
-        const int lastuse = s_lastuse[s];
-        if (lastuse != now && lastuse < oldest) {
-          oldest = lastuse;
-          victim = s;
+      // Victim: lowest priority (or LRU) slot unused this step, lowest slot on ties.
+      int victim = K;
+      if constexpr (kDecayedLfu) {
+        float lowest = INFINITY;
+        for (int s = lane; s < K; s += 32) {
+          if (s_lastuse[s] != now) {
+            const float prio = s_priority[s];
+            if (prio < lowest || (prio == lowest && s < victim)) {
+              lowest = prio;
+              victim = s;
+            }
+          }
         }
-      }
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        const int other_oldest = __shfl_down_sync(0xffffffff, oldest, offset);
-        const int other_victim = __shfl_down_sync(0xffffffff, victim, offset);
-        if (other_oldest < oldest || (other_oldest == oldest && other_victim < victim)) {
-          oldest = other_oldest;
-          victim = other_victim;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          const float other_lowest = __shfl_down_sync(0xffffffff, lowest, offset);
+          const int other_victim = __shfl_down_sync(0xffffffff, victim, offset);
+          if (other_lowest < lowest || (other_lowest == lowest && other_victim < victim)) {
+            lowest = other_lowest;
+            victim = other_victim;
+          }
+        }
+      } else {
+        int oldest = INT_MAX;
+        for (int s = lane; s < K; s += 32) {
+          const int lastuse = s_lastuse[s];
+          if (lastuse != now && lastuse < oldest) {
+            oldest = lastuse;
+            victim = s;
+          }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          const int other_oldest = __shfl_down_sync(0xffffffff, oldest, offset);
+          const int other_victim = __shfl_down_sync(0xffffffff, victim, offset);
+          if (other_oldest < oldest || (other_oldest == oldest && other_victim < victim)) {
+            oldest = other_oldest;
+            victim = other_victim;
+          }
         }
       }
       victim = __shfl_sync(0xffffffff, victim, 0);
@@ -137,6 +268,9 @@ __global__ void paged_experts_decide_kernel(
         s_slot_expert[victim] = e;
         s_expert_slot[e] = victim;
         s_lastuse[victim] = now;
+        if constexpr (kDecayedLfu) {
+          s_priority[victim] = u_insert;
+        }
         src[n] = e;
         dst[n] = victim;
       }
@@ -164,16 +298,19 @@ __global__ void paged_experts_decide_kernel(
   }
   __syncthreads();  // every reader of the staged state has finished with it
   // Without a page-in both slot tables are exactly as they were staged: only the last-use stamps
-  // of the resident experts moved. (Writing just the touched slots instead is not cheaper: 80
-  // scattered stores against 400 coalesced ones.)
+  // (and priorities under decayed-LFU) moved.
   if (n > 0) {
     for (int i = tid; i < K; i += blockDim.x)
       slot_expert[i] = s_slot_expert[i];
     for (int i = tid; i < E; i += blockDim.x)
       expert_slot[i] = s_expert_slot[i];
   }
-  for (int i = tid; i < K; i += blockDim.x)
+  for (int i = tid; i < K; i += blockDim.x) {
     slot_lastuse[i] = s_lastuse[i];
+    if constexpr (kDecayedLfu) {
+      slot_priority[i] = s_priority[i];
+    }
+  }
 }
 
 // Pre-copy: one block, one thread per expert (E <= 1024), on a side stream after this layer's
@@ -188,6 +325,7 @@ __global__ void paged_experts_decide_kernel(
 // none) with ``last_stamp`` [1] and
 // ``counts`` [4] (planned, used, wasted, predicted but below the margin or resident: cumulative) tally
 // the previous plan first: a copied expert is used if its slot was stamped after the copy.
+template <bool kDecayedLfu>
 __global__ void paged_experts_precopy_plan_kernel(
     const __nv_bfloat16* logits,
     int top_k,
@@ -199,6 +337,7 @@ __global__ void paged_experts_precopy_plan_kernel(
     int32_t* slot_expert,
     int32_t* expert_slot,
     int32_t* slot_lastuse,
+    float* slot_priority,
     int32_t* src,
     int32_t* dst,
     int32_t* count,
@@ -208,6 +347,7 @@ __global__ void paged_experts_precopy_plan_kernel(
   // The plan runs on a side stream beside compute; every global read is issued once, by all
   // threads in parallel, so the kernel is a few round trips long (a serial loop over K slots
   // measured 45 us per call on Qwen3-Next, K=101).
+  extern __shared__ float s_priority[];  // [K] when kDecayedLfu, 0 bytes otherwise
   __shared__ float warp_val[32];
   __shared__ int warp_idx[32];
   __shared__ float best_val[33];
@@ -225,14 +365,23 @@ __global__ void paged_experts_precopy_plan_kernel(
   for (int t = i; t < K; t += blockDim.x) {
     s_lastuse[t] = slot_lastuse[t];
     s_keep[t] = 0;
+    if constexpr (kDecayedLfu) {
+      s_priority[t] = slot_priority[t];
+    }
   }
   __syncthreads();
   // Tally the previous plan (the next layer's decide ran since: used ones were stamped after it).
+  // When decide() renormalized the step clock across kStepRenormThreshold between then and now,
+  // now < then; post-renormalization accesses were stamped at >= renorm_threshold (1 for
+  // Decayed-LFU where older slots reset to 0, or kLruRenormTargetStep for LRU where older slots
+  // shifted to <= kLruRenormTargetStep - 1).
+  const int renorm_threshold = kDecayedLfu ? 1 : kLruRenormTargetStep;
   for (int t = i; t < K; t += blockDim.x) {
     const int e = last[t];
     if (e < 0) continue;
     const int sl = (e < E) ? expert_slot[e] : -1;
-    atomicAdd(&tally[(sl >= 0 && s_lastuse[sl] > then) ? 0 : 1], 1);
+    const bool was_used = sl >= 0 && (then > now ? s_lastuse[sl] >= renorm_threshold : s_lastuse[sl] > then);
+    atomicAdd(&tally[was_used ? 0 : 1], 1);
     last[t] = -1;
   }
   const float x = i < E ? __bfloat162float(logits[i]) : -INFINITY;
@@ -287,21 +436,43 @@ __global__ void paged_experts_precopy_plan_kernel(
       ++skipped;
       continue;
     }
-    // Victim: the least recently used slot holding no predicted expert and not picked already.
-    int oldest = INT_MAX, victim = K;
-    for (int sl = lane; sl < K; sl += 32) {
-      const int lastuse = s_lastuse[sl];
-      if (!s_keep[sl] && lastuse < oldest) {
-        oldest = lastuse;
-        victim = sl;
+    // Victim: lowest priority (or LRU) slot holding no predicted expert and not picked already.
+    int victim = K;
+    if constexpr (kDecayedLfu) {
+      float lowest = INFINITY;
+      for (int sl = lane; sl < K; sl += 32) {
+        if (!s_keep[sl]) {
+          const float prio = s_priority[sl];
+          if (prio < lowest || (prio == lowest && sl < victim)) {
+            lowest = prio;
+            victim = sl;
+          }
+        }
       }
-    }
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      const int other_oldest = __shfl_down_sync(0xffffffff, oldest, offset);
-      const int other_victim = __shfl_down_sync(0xffffffff, victim, offset);
-      if (other_oldest < oldest || (other_oldest == oldest && other_victim < victim)) {
-        oldest = other_oldest;
-        victim = other_victim;
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other_lowest = __shfl_down_sync(0xffffffff, lowest, offset);
+        const int other_victim = __shfl_down_sync(0xffffffff, victim, offset);
+        if (other_lowest < lowest || (other_lowest == lowest && other_victim < victim)) {
+          lowest = other_lowest;
+          victim = other_victim;
+        }
+      }
+    } else {
+      int oldest = INT_MAX;
+      for (int sl = lane; sl < K; sl += 32) {
+        const int lastuse = s_lastuse[sl];
+        if (!s_keep[sl] && lastuse < oldest) {
+          oldest = lastuse;
+          victim = sl;
+        }
+      }
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const int other_oldest = __shfl_down_sync(0xffffffff, oldest, offset);
+        const int other_victim = __shfl_down_sync(0xffffffff, victim, offset);
+        if (other_oldest < oldest || (other_oldest == oldest && other_victim < victim)) {
+          oldest = other_oldest;
+          victim = other_victim;
+        }
       }
     }
     victim = __shfl_sync(0xffffffff, victim, 0);
@@ -313,6 +484,12 @@ __global__ void paged_experts_precopy_plan_kernel(
       expert_slot[e] = victim;
       slot_lastuse[victim] = now;
       s_lastuse[victim] = now;
+      if constexpr (kDecayedLfu) {
+        // Cold speculative insert: a hit on the next decide promotes it cleanly to exact
+        // frequency 1.0 (no double-count), while a wasted pre-copy is evicted first.
+        slot_priority[victim] = kMinPriority;
+        s_priority[victim] = kMinPriority;
+      }
       last[n] = e;
       s_keep[victim] = 1;
       src[n] = e;
@@ -549,12 +726,12 @@ void paged_experts_decide(
     // Past the default 48 KB reservation: opt in once per device to the device maximum, not the
     // first launch's size, because auto K can give later layers a larger K (the launch bound then
     // enforces the actual size).
-    runtime::set_max_dynamic_smem_per_device<paged_experts_decide_kernel>(
+    runtime::set_max_dynamic_smem_per_device<paged_experts_decide_kernel<false>>(
         device_.unwrap(), runtime::get_max_smem_per_block(device_.unwrap().device_id));
   }
 #endif
   LaunchKernel(1, kDecideThreads, device_.unwrap(), smem_bytes)(
-      paged_experts_decide_kernel,
+      paged_experts_decide_kernel<false>,
       static_cast<const int32_t*>(topk.data_ptr()),
       static_cast<const float*>(weights.data_ptr()),
       static_cast<int>(T.unwrap()),
@@ -564,6 +741,91 @@ void paged_experts_decide(
       static_cast<int32_t*>(slot_expert.data_ptr()),
       static_cast<int32_t*>(expert_slot.data_ptr()),
       static_cast<int32_t*>(slot_lastuse.data_ptr()),
+      static_cast<float*>(nullptr),
+      static_cast<int32_t*>(nullptr),
+      0.0f,
+      static_cast<int32_t*>(src.data_ptr()),
+      static_cast<int32_t*>(dst.data_ptr()),
+      static_cast<int32_t*>(count.data_ptr()),
+      static_cast<int32_t*>(run_ids.data_ptr()),
+      static_cast<float*>(run_w.data_ptr()),
+      host_ids != 0);
+}
+
+void paged_experts_decide_decayed_lfu(
+    tvm::ffi::TensorView topk,
+    tvm::ffi::TensorView weights,
+    tvm::ffi::TensorView step,
+    tvm::ffi::TensorView slot_expert,
+    tvm::ffi::TensorView expert_slot,
+    tvm::ffi::TensorView slot_lastuse,
+    tvm::ffi::TensorView slot_priority,
+    tvm::ffi::TensorView priority_base,
+    double half_life,
+    tvm::ffi::TensorView src,
+    tvm::ffi::TensorView dst,
+    tvm::ffi::TensorView count,
+    tvm::ffi::TensorView run_ids,
+    tvm::ffi::TensorView run_w,
+    int64_t host_ids) {
+  using namespace sglang::host;
+  using sglang::kDLGPU;
+
+  SymbolicSize E = {"num_experts"}, K = {"num_slots"}, T = {"num_entries"}, One = {"one"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+  TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_slot);
+  TensorMatcher({K})
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(slot_expert)
+      .verify(slot_lastuse)
+      .verify(src)
+      .verify(dst);
+  TensorMatcher({K}).with_dtype<float>().with_device<kDLGPU>(device_).verify(slot_priority);
+  TensorMatcher({T}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(topk).verify(run_ids);
+  TensorMatcher({T}).with_dtype<float>().with_device<kDLGPU>(device_).verify(weights).verify(run_w);
+  TensorMatcher({One})
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(step)
+      .verify(priority_base)
+      .verify(count);
+  RuntimeCheck(
+      T.unwrap() <= K.unwrap(), "paged_experts_decide_decayed_lfu needs at most K routed entries, got ", T.unwrap());
+  const float inv_half_life =
+      (half_life > 0.0 && std::isfinite(half_life)) ? static_cast<float>(1.0 / half_life) : 0.0f;
+  RuntimeCheck(
+      half_life > 0.0 && std::isfinite(half_life) && std::isfinite(inv_half_life) &&
+          inv_half_life >= std::numeric_limits<float>::min() && inv_half_life < kPriorityRebaseLog2,
+      "paged_experts_decide_decayed_lfu needs finite half_life > 0 with float32 reciprocal in [FLT_MIN, ",
+      kPriorityRebaseLog2,
+      "), got ",
+      half_life);
+
+  // Stages expert_slot[E], slot_expert[K], slot_lastuse[K], topk[T], miss[T], step[1], count[1],
+  // slot_priority[K], u[1], rebase_shift[1].
+  const int smem_bytes = static_cast<int>((E.unwrap() + 3 * K.unwrap() + 2 * T.unwrap() + 4) * sizeof(int32_t));
+#ifndef USE_ROCM
+  if (smem_bytes > 48 * 1024) {
+    runtime::set_max_dynamic_smem_per_device<paged_experts_decide_kernel<true>>(
+        device_.unwrap(), runtime::get_max_smem_per_block(device_.unwrap().device_id));
+  }
+#endif
+  LaunchKernel(1, kDecideThreads, device_.unwrap(), smem_bytes)(
+      paged_experts_decide_kernel<true>,
+      static_cast<const int32_t*>(topk.data_ptr()),
+      static_cast<const float*>(weights.data_ptr()),
+      static_cast<int>(T.unwrap()),
+      static_cast<int>(E.unwrap()),
+      static_cast<int>(K.unwrap()),
+      static_cast<int32_t*>(step.data_ptr()),
+      static_cast<int32_t*>(slot_expert.data_ptr()),
+      static_cast<int32_t*>(expert_slot.data_ptr()),
+      static_cast<int32_t*>(slot_lastuse.data_ptr()),
+      static_cast<float*>(slot_priority.data_ptr()),
+      static_cast<int32_t*>(priority_base.data_ptr()),
+      inv_half_life,
       static_cast<int32_t*>(src.data_ptr()),
       static_cast<int32_t*>(dst.data_ptr()),
       static_cast<int32_t*>(count.data_ptr()),
@@ -767,7 +1029,7 @@ void paged_experts_precopy_plan(
   RuntimeCheck(k <= 1024, "paged experts pre-copy: at most 1024 slots, got ", k);
   const int threads = static_cast<int>((e + 31) / 32 * 32);
   LaunchKernel(1, threads, device_.unwrap())(
-      paged_experts_precopy_plan_kernel,
+      paged_experts_precopy_plan_kernel<false>,
       static_cast<const __nv_bfloat16*>(logits.data_ptr()),
       static_cast<int>(top_k),
       static_cast<float>(margin),
@@ -778,6 +1040,71 @@ void paged_experts_precopy_plan(
       static_cast<int32_t*>(slot_expert.data_ptr()),
       static_cast<int32_t*>(expert_slot.data_ptr()),
       static_cast<int32_t*>(slot_lastuse.data_ptr()),
+      static_cast<float*>(nullptr),
+      static_cast<int32_t*>(src.data_ptr()),
+      static_cast<int32_t*>(dst.data_ptr()),
+      static_cast<int32_t*>(count.data_ptr()),
+      static_cast<int32_t*>(last.data_ptr()),
+      static_cast<int32_t*>(last_stamp.data_ptr()),
+      static_cast<int32_t*>(counts.data_ptr()));
+}
+
+void paged_experts_precopy_plan_decayed_lfu(
+    tvm::ffi::TensorView logits,
+    int64_t top_k,
+    double margin,
+    int64_t max_copies,
+    tvm::ffi::TensorView step,
+    tvm::ffi::TensorView slot_expert,
+    tvm::ffi::TensorView expert_slot,
+    tvm::ffi::TensorView slot_lastuse,
+    tvm::ffi::TensorView slot_priority,
+    tvm::ffi::TensorView src,
+    tvm::ffi::TensorView dst,
+    tvm::ffi::TensorView count,
+    tvm::ffi::TensorView last,
+    tvm::ffi::TensorView last_stamp,
+    tvm::ffi::TensorView counts) {
+  using namespace sglang::host;
+  using sglang::kDLGPU;
+
+  SymbolicSize E = {"num_experts"}, K = {"num_slots"}, One = {"one"}, Four = {"four"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+  TensorMatcher({E}).with_dtype<sglang::bf16_t>().with_device<kDLGPU>(device_).verify(logits);
+  TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_slot);
+  TensorMatcher({K})
+      .with_dtype<int32_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(slot_expert)
+      .verify(slot_lastuse)
+      .verify(src)
+      .verify(dst)
+      .verify(last);
+  TensorMatcher({K}).with_dtype<float>().with_device<kDLGPU>(device_).verify(slot_priority);
+  TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(step).verify(count).verify(last_stamp);
+  TensorMatcher({Four}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(counts);
+  RuntimeCheck(Four.unwrap() == 4, "paged experts pre-copy: counts holds 4 counters");
+  const int64_t e = E.unwrap(), k = K.unwrap();
+  RuntimeCheck(e >= 1 && e <= 1024, "paged experts pre-copy: at most 1024 experts, got ", e);
+  RuntimeCheck(top_k >= 1 && top_k <= 32 && top_k < e, "paged experts pre-copy: top_k out of range: ", top_k);
+  RuntimeCheck(max_copies >= 0 && max_copies <= k, "paged experts pre-copy: max_copies out of range: ", max_copies);
+  RuntimeCheck(k <= 1024, "paged experts pre-copy: at most 1024 slots, got ", k);
+  const int threads = static_cast<int>((e + 31) / 32 * 32);
+  const int smem_bytes = static_cast<int>(k * sizeof(float));
+  LaunchKernel(1, threads, device_.unwrap(), smem_bytes)(
+      paged_experts_precopy_plan_kernel<true>,
+      static_cast<const __nv_bfloat16*>(logits.data_ptr()),
+      static_cast<int>(top_k),
+      static_cast<float>(margin),
+      static_cast<int>(max_copies),
+      static_cast<int>(e),
+      static_cast<int>(k),
+      static_cast<const int32_t*>(step.data_ptr()),
+      static_cast<int32_t*>(slot_expert.data_ptr()),
+      static_cast<int32_t*>(expert_slot.data_ptr()),
+      static_cast<int32_t*>(slot_lastuse.data_ptr()),
+      static_cast<float*>(slot_priority.data_ptr()),
       static_cast<int32_t*>(src.data_ptr()),
       static_cast<int32_t*>(dst.data_ptr()),
       static_cast<int32_t*>(count.data_ptr()),

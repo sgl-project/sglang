@@ -17,7 +17,7 @@ from sglang.srt.layers.moe.paged_experts import runners
 from sglang.srt.layers.moe.paged_experts.precopy import join, maybe_log
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
-    LRUPolicy,
+    ResidencyPolicy,
     plan_waves,
 )
 from sglang.srt.layers.moe.paged_experts.runners import RunnerContract, run_on_slots
@@ -37,7 +37,7 @@ class EagerExecutor:
         *,
         base_method,
         store: HostExpertStore,
-        policy: LRUPolicy,
+        policy: ResidencyPolicy,
         contract: RunnerContract,
         num_experts: int,
         routed_scaling_factor: float,

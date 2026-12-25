@@ -190,12 +190,34 @@ class HostExpertStore:
         self, residency, topk, weights, run_ids, run_w, host_ids: bool = False
     ):
         """Plan one device wave and load it. Backends may fuse descriptor preparation."""
-        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
-
-        paged_experts_decide(
-            *residency.decide_args(topk, weights, run_ids, run_w),
-            host_ids=host_ids,
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_decide,
+            paged_experts_decide_decayed_lfu,
         )
+
+        if residency.is_decayed_lfu:
+            paged_experts_decide_decayed_lfu(
+                topk,
+                weights,
+                residency.step,
+                residency.slot_expert,
+                residency.expert_slot,
+                residency.slot_lastuse,
+                residency.slot_priority,
+                residency.priority_base,
+                residency.decay_half_life,
+                residency.src,
+                residency.dst,
+                residency.count,
+                run_ids,
+                run_w,
+                host_ids=host_ids,
+            )
+        else:
+            paged_experts_decide(
+                *residency.decide_args(topk, weights, run_ids, run_w),
+                host_ids=host_ids,
+            )
         if not host_ids:
             self.gather(src=residency.src, dst=residency.dst, count=residency.count)
 

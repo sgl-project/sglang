@@ -630,5 +630,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
+    "paged_experts_replacement_policy",
+    "paged_experts_decay_half_life",
 )
 # fmt: on
