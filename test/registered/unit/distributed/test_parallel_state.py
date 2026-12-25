@@ -45,15 +45,23 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, publish_build_topology
+from sglang.test.test_utils import CustomTestCase, fork_ranks, publish_build_topology
 
 register_cpu_ci(est_time=35, suite="base-a-test-cpu")
 
 # Import the actual parallel_state module
 parallel_state = pytest.importorskip("sglang.srt.distributed.parallel_state")
+
+
+@pytest.fixture(autouse=True)
+def isolate_parallel_topology():
+    # publish_build_topology also publishes widths that outlive the groups.
+    from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
+
+    with use_context(RuntimeContext(ParallelContext())):
+        yield
 
 
 @pytest.mark.parametrize("rank", range(4))
@@ -743,11 +751,10 @@ def _run_variable_collectives_gloo(rank, init_method):
 
 def test_variable_collectives_on_gloo(tmp_path):
     """Uneven and empty shards must work without a PyNccl communicator."""
-    mp.spawn(
+    fork_ranks(
         _run_variable_collectives_gloo,
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=2,
-        join=True,
     )
 
 

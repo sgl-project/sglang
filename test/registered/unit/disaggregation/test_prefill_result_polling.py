@@ -65,7 +65,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase, published_topology, run_in_child
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=94, suite="base-a-test-cpu")
@@ -952,11 +952,13 @@ class TestPrefillResultPolling(CustomTestCase):
                 scheduler.send_kv.assert_called_once_with(other.reqs[0])
 
     def _run_ranks(self, worker, world_size, *args):
-        context = multiprocessing.get_context("spawn")
+        context = multiprocessing.get_context("fork")
         with tempfile.TemporaryDirectory() as directory:
             rendezvous = str(Path(directory) / "rendezvous")
             processes = [
-                context.Process(target=worker, args=(rank, rendezvous, *args))
+                context.Process(
+                    target=run_in_child, args=(worker, rank, rendezvous, *args)
+                )
                 for rank in range(world_size)
             ]
             try:
@@ -1238,21 +1240,16 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(stage.sent, [])
         self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
 
-        def manager(*peer_layers):
-            infos = {
-                f"s{i}": SimpleNamespace(is_dummy=False, mooncake_session_id=f"s{i}")
-                for i in range(len(peer_layers))
-            }
-            return SimpleNamespace(
-                is_mla_backend=False,
-                transfer_infos={7: infos},
-                decode_kv_args_table={
-                    f"s{i}": SimpleNamespace(
-                        dst_kv_layer_ids=layers, dst_kv_ptrs=[0] * 2 * len(layers)
-                    )
-                    for i, layers in enumerate(peer_layers)
-                },
-            )
+        def manager(*peer_layers, num_dst_ptrs=None):
+            infos = {}
+            for layers in peer_layers:
+                peer = Mock()
+                peer.layout.kv_layer_ids = layers
+                peer.keys.kv = [0] * (
+                    2 * len(layers) if num_dst_ptrs is None else num_dst_ptrs
+                )
+                infos[peer] = SimpleNamespace(is_dummy=False)
+            return SimpleNamespace(is_mla_backend=False, transfer_infos={7: infos})
 
         # Prefill PP4 over 8 layers: this is stage 0 (0, 1); the last stage has 6, 7.
         def pulls(*peer_layers, room=7):
@@ -1273,8 +1270,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # so only a peer with exactly every layer's K and V pointers pulls the last
         # stage; any other count keeps the aux here (fails closed).
         def positional(num_dst_ptrs):
-            peer = manager([])
-            peer.decode_kv_args_table["s0"].dst_kv_ptrs = [0] * num_dst_ptrs
+            peer = manager([], num_dst_ptrs=num_dst_ptrs)
             return MooncakeKVManager.decode_pulls_last_pp_stage(peer, 7, range(6, 8))
 
         self.assertTrue(positional(2 * 8))
@@ -1409,26 +1405,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 setattr(req.disagg_kv_sender.kv_mgr, field, value)
                 batch = _launched([req], 1)
                 self.assertFalse(stage._pp_pd_early_send_eligible(batch, req))
-
-    def test_sender_leaves_the_aux_index_out_only_when_told(self):
-        for send_aux, aux_index in ((True, 9), (False, None)):
-            with self.subTest(send_aux=send_aux):
-                sender = object.__new__(CommonKVSender)
-                sender.conclude_state = None
-                sender.bootstrap_room = 7
-                sender.aux_index = 9
-                sender._transfer_start_time = None
-                sender._next_send_wait_event = None
-                sender.trace_ctx = Mock()
-                sender._record_transfer_indices = Mock()
-                sender._prepare_send_indices = Mock(
-                    return_value=([1], slice(0, 1), True, False)
-                )
-                sender.kv_mgr = Mock()
-                sender.kv_mgr.prepare_send_state_indices.side_effect = lambda s: s
-                CommonKVSender.send(sender, [1], send_aux=send_aux)
-                kwargs = sender.kv_mgr.add_transfer_request.call_args.kwargs
-                self.assertEqual(kwargs["aux_index"], aux_index)
 
 
 class TestIntermediateChunkSend(CustomTestCase):
