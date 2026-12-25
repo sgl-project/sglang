@@ -478,9 +478,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"{npu_window_generation!r}"
             )
         self._npu_window_generation = npu_window_generation
-        # The shared base sets this only for a draft ring; default it so the
-        # SWA sink selection can tell a ring from a paged pool.
-        self.swa_req_ring_size = None
         super().__init__(*args, **kwargs)
 
     def _is_v41_model(self) -> bool:
@@ -979,37 +976,15 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             local = self._swa_local_layer_id(layer_id)
             if cache.ndim == 3:
                 cache = cache.squeeze(1)
-            if all_valid and loc.numel() != cache.shape[0]:
-                all_valid = False
-            # MLP-sync padding can extend the model's KV rows past the
-            # layout's valid slots; park those rows on the sink.
-            if not all_valid:
-                if loc.numel() < cache.shape[0]:
-                    loc = torch.cat(
-                        [
-                            loc.reshape(-1),
-                            torch.full(
-                                (cache.shape[0] - loc.numel(),),
-                                -1,
-                                dtype=loc.dtype,
-                                device=loc.device,
-                            ),
-                        ]
-                    )
-                elif loc.numel() > cache.shape[0]:
-                    raise ValueError(
-                        "request-window SWA write has more slots than KV rows: "
-                        f"{loc.numel()} > {cache.shape[0]}"
-                    )
             buf = window.buffer(local)
-            # Direct mode parks dead rows on the ring sink; staged mode on workspace tail.
-            window_layout = getattr(window, "layout", None)
-            sink = (
-                window.sink_row
-                if window_layout is not None and window_layout.direct
-                else buf.shape[0] - 1
-            )
             if not all_valid:
+                # Direct mode parks dead rows on the ring sink; staged mode on workspace tail.
+                window_layout = getattr(window, "layout", None)
+                sink = (
+                    window.sink_row
+                    if window_layout is not None and window_layout.direct
+                    else buf.shape[0] - 1
+                )
                 cache, loc = self._dead_rows_to_sink(cache, loc, sink)
             layout = self._window_kv_layout()
             if layout is NPUDSV4KVLayout.V41_SWA_FP8:

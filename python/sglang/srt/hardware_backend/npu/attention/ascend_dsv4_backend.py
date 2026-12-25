@@ -1476,18 +1476,17 @@ class LowRatioCompressAscendBackendMixin:
             )
         if getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is not None:
             self._write_cp_source_kv(layer, x, forward_batch, store_index_k=True)
-            self.tail_source_kv_layer_id = layer.layer_id
-            return
-        query_tokens = self._dsv41_query_row_count(forward_batch)
-        if query_tokens is not None:
-            # Keep the full-extend source pass on the logical TND rows, like
-            # the normal low-ratio source path; the tail may include padding.
-            x = x[:query_tokens]
-            positions = positions[:query_tokens]
-        if x.shape[0] > 0:
-            latent = self._low_ratio_compress(layer, x, positions, forward_batch)
-            if layer.indexer is not None and layer.indexer.owns_k:
-                self._dsv41_index_k_store(layer, latent)
+        else:
+            query_tokens = self._dsv41_query_row_count(forward_batch)
+            if query_tokens is not None:
+                # Keep the full-extend source pass on the logical TND rows, like
+                # the normal low-ratio source path; the tail may include padding.
+                x = x[:query_tokens]
+                positions = positions[:query_tokens]
+            if x.shape[0] > 0:
+                latent = self._low_ratio_compress(layer, x, positions, forward_batch)
+                if layer.indexer is not None and layer.indexer.owns_k:
+                    self._dsv41_index_k_store(layer, latent)
         self.tail_source_kv_layer_id = layer.layer_id
 
     def _low_ratio_compress(self, layer, x, pos, forward_batch):
@@ -2221,7 +2220,7 @@ class LowRatioCompressAscendBackendMixin:
                 "request-window layout must bind its sparse indices and lengths"
             )
             # MLP-sync padding leaves positions longer than the staged rows.
-            t = int(layout.indices.shape[0])
+            t = int(lengths.shape[0])
             live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
             if live_rows is not None:
                 lengths.copy_(
@@ -3408,7 +3407,11 @@ class DeepseekV4AscendAttnBackend(
         )
         self.bounded_prefill_graph = (
             self.use_captured_forward_metadata_for_breakable_cuda_graph
-            and self._bounded_replay_enabled()
+            and self._dsv4_has_low_ratio
+            and (
+                self.enable_encoder_swa_bounded_replay
+                or self.enable_decoder_swa_bounded_replay
+            )
         )
         self.capture_attention_in_breakable_cuda_graph = (
             self.use_captured_forward_metadata_for_breakable_cuda_graph
@@ -3438,12 +3441,6 @@ class DeepseekV4AscendAttnBackend(
                 "DeepSeek-V4.1 NPU prefill graph not enabled: low-ratio sources "
                 "and attention stay at eager breaks."
             )
-
-    def _bounded_replay_enabled(self) -> bool:
-        return getattr(self, "_dsv4_has_low_ratio", False) and (
-            self.enable_encoder_swa_bounded_replay
-            or self.enable_decoder_swa_bounded_replay
-        )
 
     def _supports_dsv4_prefill_graph_capture(self) -> bool:
         if not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
@@ -6118,17 +6115,16 @@ class DeepseekV4AscendAttnBackend(
     def store_cache(self, *, layer_id: int, swa_k: torch.Tensor, forward_batch):
         pool = self.token_to_kv_pool
         swa_loc = self.get_swa_out_cache_loc(forward_batch)
-        fm = self.forward_metadata
-        layout = getattr(fm, "request_window_layout", None)
-        # Layout slots already park padding on scratch; extra MLP rows still
-        # need the setter's padding and sink mapping.
-        all_valid = layout is not None and swa_loc.numel() == swa_k.shape[0]
+        layout = getattr(self.forward_metadata, "request_window_layout", None)
+        if layout is not None and swa_loc.numel() < swa_k.shape[0]:
+            # MLP-sync padding can extend KV rows past the active window slots.
+            swa_k = swa_k[: swa_loc.numel()]
         pool.set_swa_buffer(
             layer_id=layer_id,
             loc=swa_loc,
             cache=swa_k,
             cp_gathered_full=self._cp_gather_covers_live_rows(forward_batch),
-            **({"all_valid": all_valid} if layout is not None else {}),
+            **({"all_valid": True} if layout is not None else {}),
         )
 
     # ---- shared eager seq scalars ---------------------------------------------

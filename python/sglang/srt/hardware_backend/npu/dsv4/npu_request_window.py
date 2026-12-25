@@ -8,7 +8,6 @@ import torch
 from typing_extensions import override
 
 from sglang.kernels.ops.kvcache.dsv4_request_window_copy import commit_packed_rows
-from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     identity_page_table,
     ring_page_table,
@@ -52,26 +51,6 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
         fm.dsv41_win_sparse_indices = self.indices.unsqueeze(1)
         fm.dsv41_win_topk_length = self.lengths.unsqueeze(1)
         fm.swa_page_table = self.page_table
-
-    @override
-    def copy_(self, other: WindowLayout) -> None:
-        if (
-            not isinstance(other, NPUWindowLayout)
-            or self.size != other.size
-            or self.direct != other.direct
-            or self.page_table.shape != other.page_table.shape
-            or self.indices.shape != other.indices.shape
-        ):
-            raise ValueError("request-window graph geometry must stay fixed")
-        if len(self.commit_rows) != len(other.commit_rows) or (
-            self.commit_rows and self.commit_rows[0].shape != other.commit_rows[0].shape
-        ):
-            raise ValueError("request-window commit geometry must stay fixed")
-        super().copy_(other)
-        if self.direct:
-            self.page_table.copy_(other.page_table)
-        for dst, src in zip(self.commit_rows, other.commit_rows):
-            dst.copy_(src)
 
 
 def _zero_pad(t: torch.Tensor, rows: int) -> torch.Tensor:
@@ -126,47 +105,36 @@ class NPURequestWindow(RequestWindow):
                 f"request-window lengths describe {len(counts)} requests "
                 f"for {bs} request slots"
             )
-        slots = slots.clamp(0, self.num_slots - 1)
-        kwargs = dict(
+        if device_counts is None:
+            device_counts = async_h2d(counts, dtype=torch.int64, device=device)
+        row_req = slots.clamp(0, self.num_slots - 1).repeat_interleave(
+            device_counts[:bs], output_size=rows
+        )
+        shared = window_layout(
+            row_req,
+            pos,
             zero_row=self.zero_row,
             window=window,
             capacity=self.capacity,
             floor=floor,
             num_groups=bs,
         )
-        if bs == 1 and host_counts and rows and not pos.is_cpu:
-            # One run spans all rows. Group and first offset are both zero.
-            first = pos.new_zeros(rows)
-            fields = build_window_layout(
-                slots.expand(rows),
-                pos,
-                first,
-                first,
-                torch.full_like(first, rows - 1),
-                padded_rows=None,
-                **kwargs,
-            )
-        else:
-            if device_counts is None:
-                device_counts = async_h2d(counts, dtype=torch.int64, device=device)
-            row_req = slots.repeat_interleave(device_counts[:bs], output_size=rows)
-            fields = msgspec.structs.asdict(window_layout(row_req, pos, **kwargs))
         commit_rows = ()
         # Above 8K rows on Ascend 950, compact writes avoid scanning every query per layer.
         if pos.is_cpu or (host_counts and rows > 8192):
-            keep = fields["commit_mask"]
+            keep = shared.commit_mask
             if not pos.is_cpu:
                 keep = rows_where(keep, sum(min(n, self.capacity) for n in counts))
             commit_pos = pos[keep]
             commit_rows = (
-                fields["write_loc"][keep].long(),
-                self.row_loc(fields["req"][keep], commit_pos),
+                shared.write_loc[keep].long(),
+                self.row_loc(row_req[keep], commit_pos),
                 commit_pos,
             )
         return NPUWindowLayout(
-            **fields,
+            **msgspec.structs.asdict(shared),
             page_table=identity_page_table(
-                bs, ceil_div(fields["size"], self.page_size), device
+                bs, ceil_div(shared.size, self.page_size), device
             ),
             commit_rows=commit_rows,
         )

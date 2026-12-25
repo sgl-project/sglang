@@ -66,23 +66,24 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(cfg.index_head_dim)
         c4_indexer_bytes = k * k_dtype.itemsize + scale * scale_dtype.itemsize
 
-        replay_layout = None
+        window_layout = None
+        draft_row_bytes = None
         if encoder_replay:
             from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
                 packed_window_layout,
             )
 
-            draft_row_bytes = 0
+            window_layout = packed_window_layout(*kv_info[0])
             if kvc.spec_algorithm.is_dspark():
                 # DSpark reads V4 rows even when the target stores a V4.1 window.
                 dim, dtype = v4_layout.kv_info(*head_dims)
                 draft_row_bytes = dim * dtype.itemsize
-            replay_layout = packed_window_layout(*kv_info[0]), draft_row_bytes
 
         super().__init__(
             kvc,
             row_bytes=(self._npu_kv_row_bytes[0], c4_indexer_bytes),
-            replay_layout=replay_layout,
+            window_layout=window_layout,
+            draft_row_bytes=draft_row_bytes,
         )
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:

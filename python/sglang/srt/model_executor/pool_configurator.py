@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -1613,7 +1613,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         kvc: KVCacheConfigurator,
         *,
         row_bytes: tuple[int, int] | None = None,
-        replay_layout: tuple[Any, int] | None = None,
+        window_layout=None,
+        draft_row_bytes: int | None = None,
     ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         cfg = kvc.model_config
@@ -1771,10 +1772,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 self.online_c128_mtp_max_draft_tokens,
                 self.page_size,
             )
-            window_layout, draft_row_bytes = replay_layout or (
-                select_dsv4_kv_layout()[0],
-                self.kv_bytes,
-            )
+            if window_layout is None:
+                window_layout, _ = select_dsv4_kv_layout()
+            if draft_row_bytes is None:
+                draft_row_bytes = self.kv_bytes
             self.request_window_bytes = (
                 (slots * capacity + self.page_size) * layers * (self.kv_bytes + 16)
                 + 4 * scratch * (self.kv_bytes + 16)

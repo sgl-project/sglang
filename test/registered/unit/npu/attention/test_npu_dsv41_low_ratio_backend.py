@@ -881,18 +881,6 @@ class TestWindowIndices(CustomTestCase):
             )
             self.assertTrue(torch.equal(window.tags[0, dst], pos[4:]))
 
-    def test_incompatible_commit_does_not_modify_layout(self):
-        window = self._request_window(torch.float8_e4m3fn)
-        req, pos = torch.tensor([1, 2]), torch.arange(24)
-        layout = window.build_extend_layout(req, pos, counts=[12, 12], window=8)
-        other = window.build_extend_layout(
-            req.flip(0), pos + 1, counts=[20, 4], window=8
-        )
-        before = layout.req.clone()
-        with self.assertRaisesRegex(ValueError, "commit geometry"):
-            layout.copy_(other)
-        self.assertTrue(torch.equal(layout.req, before))
-
     def test_buffers_are_reused_when_the_row_count_matches(self):
         backend = _low_ratio_backend(window=4)
         batch = _batch(
@@ -948,20 +936,22 @@ class TestWindowIndices(CustomTestCase):
             for name in layout.__struct_fields__
             if torch.is_tensor(getattr(layout, name))
         }
-        refreshed = window.build_direct_layout(
-            torch.tensor([2, 3, 0]),
-            torch.cat(
-                (
-                    torch.arange(20, 23),
-                    torch.arange(40, 43),
-                    torch.zeros(3, dtype=torch.int64),
-                )
-            ),
-            tokens_per_req=3,
-            window=8,
-            live=torch.tensor([True] * 6 + [False] * 3),
+        new_req = torch.tensor([2, 3, 0])
+        new_pos = torch.cat(
+            (
+                torch.arange(20, 23),
+                torch.arange(40, 43),
+                torch.zeros(3, dtype=torch.int64),
+            )
         )
-        layout.copy_(refreshed)
+        new_live = torch.tensor([True] * 6 + [False] * 3)
+        refreshed = window.build_direct_layout(
+            new_req, new_pos, tokens_per_req=3, window=8, live=new_live
+        )
+        updated = window.build_direct_layout(
+            new_req, new_pos, tokens_per_req=3, window=8, live=new_live, out=layout
+        )
+        self.assertIs(updated, layout)
         for name, address in pointers.items():
             self.assertEqual(getattr(layout, name).data_ptr(), address)
             self.assertTrue(
@@ -1171,14 +1161,48 @@ class TestWindowIndices(CustomTestCase):
             self.assertEqual(
                 fm.swa_page_table.shape, (3, window.capacity // window.page_size)
             )
-            incompatible = window.build_direct_layout(
-                torch.tensor([1, 2, 3]),
-                fb.positions,
-                tokens_per_req=width,
-                window=7,
-            )
             with self.assertRaisesRegex(ValueError, "geometry"):
-                graph_layout.copy_(incompatible)
+                window.build_direct_layout(
+                    torch.tensor([1, 2, 3]),
+                    fb.positions,
+                    tokens_per_req=width,
+                    window=7,
+                    out=graph_layout,
+                )
+
+    def test_store_cache_slices_padded_rows_for_request_window(self):
+        window = self._request_window(torch.bfloat16)
+        layout = window.build_extend_layout(
+            torch.tensor([1]), torch.arange(3), counts=[3], window=8
+        )
+        backend = _low_ratio_backend(window=8)
+        backend.request_window = window
+        layout.bind(backend.forward_metadata)
+        pool = SimpleNamespace(
+            request_window=window,
+            _swa_local_layer_id=lambda layer_id: layer_id,
+            _window_kv_layout=lambda: NPUDSV4KVLayout.V41_BF16,
+            _dead_rows_to_sink=DSV4NPUTokenToKVPool._dead_rows_to_sink,
+        )
+        pool.set_swa_buffer = lambda *args, **kwargs: (
+            DSV4NPUTokenToKVPool.set_swa_buffer(pool, *args, **kwargs)
+        )
+        backend.token_to_kv_pool = pool
+        window.activate(layout)
+        buf = window.buffer(0)
+        buf.fill_(7)
+        batch = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            out_cache_loc=torch.tensor([128, 129, 130, 0, 0]),
+        )
+        kv = torch.arange(1, 6, dtype=torch.bfloat16)[:, None].expand(5, 4)
+        backend.store_cache(layer_id=0, swa_k=kv, forward_batch=batch)
+        expected = torch.full_like(buf, 7)
+        expected[layout.write_loc.long()] = kv[:3]
+        torch.testing.assert_close(buf, expected)
+        # The memory pool keeps a strict 1-to-1 slot/row contract.
+        with self.assertRaises(RuntimeError):
+            pool.set_swa_buffer(0, layout.write_loc, kv, all_valid=True)
 
 
 class TestCompressedTopkLength(CustomTestCase):
