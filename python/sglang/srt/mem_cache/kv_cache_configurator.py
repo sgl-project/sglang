@@ -318,6 +318,12 @@ def replayssm_ring_memory_charge(
     return 0, per_req_bytes
 
 
+def _draft_kv_outside_unified_arena() -> bool:
+    # A DFLASH draft KV ring is the draft's own pool, indexed by request slot
+    # and charged to the KV budget (`_dflash_draft_kv_ring_bytes`).
+    return get_spec().speculative_dflash_draft_kv_ring
+
+
 def _pd_prefill_skips_mamba_spec_state() -> bool:
     # Prefill never runs TARGET_VERIFY, so the plain hybrid req pool skips the
     # verify-only snapshots; role-switch and unified-memory pools still allocate them.
@@ -933,7 +939,10 @@ class KVCacheConfigurator:
         # pool must be sized by that space.
         draft_virtual_id_space: Optional[int] = None
         if self.is_draft_worker and token_to_kv_pool_allocator is not None:
-            if token_to_kv_pool_allocator.hands_out_virtual_ids:
+            if (
+                token_to_kv_pool_allocator.hands_out_virtual_ids
+                and not _draft_kv_outside_unified_arena()
+            ):
                 alloc = token_to_kv_pool_allocator
                 placement = self._fused_draft_from_target_buffer(alloc)
                 if placement is not None:
@@ -1683,6 +1692,7 @@ class KVCacheConfigurator:
             get_memory().enable_unified_memory
             and host_has_fusable_full_pool
             and not self.is_draft_worker
+            and not _draft_kv_outside_unified_arena()
             and (
                 self.spec_algorithm.is_eagle() or self.spec_algorithm.is_dflash_family()
             )
@@ -4401,6 +4411,7 @@ class KVCacheConfigurator:
                 placement is None
                 and not self.is_draft_worker
                 and self.spec_aux_config.draft_kv_num_layers
+                and not _draft_kv_outside_unified_arena()
             ):
                 raise ValueError(
                     "Unified KV sizing requires the draft payload in the storage "

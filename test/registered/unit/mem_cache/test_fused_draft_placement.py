@@ -681,6 +681,7 @@ class TestFusedDraftDecision(CustomTestCase):
         draft_overrides=None,
         disaggregation_mode="null",
         compress=False,
+        draft_kv_ring=False,
         recurrent=False,
     ):
         """``draft_quant_config`` is the quant config the draft model keeps
@@ -772,6 +773,7 @@ class TestFusedDraftDecision(CustomTestCase):
             speculative_draft_kv_cache_dtype=draft_kv_dtype,
             speculative_draft_attention_backend=draft_backend,
             speculative_draft_window_size=draft_window_size,
+            speculative_dflash_draft_kv_ring=draft_kv_ring,
         )
         if recurrent:
             draft_overrides = dict(
@@ -994,6 +996,21 @@ class TestFusedDraftDecision(CustomTestCase):
                     self.assertEqual(decision.placement.hosts(), ("full",))
                     self.assertIn("rides in the full sub-pool", decision.note)
                     self.assertIn("compressed hybrid-SWA", decision.note)
+
+    def test_a_draft_kv_ring_keeps_the_draft_out_of_the_arena(self):
+        """With the DFLASH draft KV ring, the draft keeps its own fixed pool of
+        window rows per request, so the arena places no draft part."""
+        for mode in ("null", "prefill", "decode"):
+            for name, kwargs in (
+                ("target window", {}),
+                ("compressed target", dict(compress=True, sliding_window=65)),
+            ):
+                with self.subTest(mode=mode, draft=name):
+                    decision = self._all_window_dflash_decision(
+                        draft_kv_ring=True, disaggregation_mode=mode, **kwargs
+                    )
+                    self.assertIsNone(decision.placement)
+                    self.assertIsNone(decision.declined)
 
     def test_a_draft_in_full_or_window_sub_pools_is_placed_in_every_mode(self):
         for mode in ("null", "prefill", "decode"):

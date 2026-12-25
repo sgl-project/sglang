@@ -1451,17 +1451,20 @@ def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
         )
         return
     draft_backend = cfg.speculative_draft_attention_backend or "trtllm_mha"
-    reason = (
-        "the DSpark draft KV ring runs only on SM100 with a trtllm_mha draft"
-        if not get_platform().is_sm100 or draft_backend != "trtllm_mha"
-        else _draft_kv_ring_unsupported_reason(
+    if not get_platform().is_sm100 or draft_backend != "trtllm_mha":
+        reason = "the DSpark draft KV ring runs only on SM100 with a trtllm_mha draft"
+    elif cfg.enable_unified_memory:
+        reason = (
+            "--enable-unified-memory places the DSpark draft KV in the target's pool"
+        )
+    else:
+        reason = _draft_kv_ring_unsupported_reason(
             cfg,
             draft_backend=draft_backend,
             load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
                 _load_draft_hf_config(cfg)
             ),
         )
-    )
     if reason is not None:
         if switch.is_set():
             raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
@@ -1500,7 +1503,6 @@ def _draft_kv_ring_unsupported_reason(
         disaggregation_decode_host_receive_threshold=(
             cfg.disaggregation_decode_host_receive_threshold
         ),
-        enable_unified_memory=cfg.enable_unified_memory,
         dcp_size=cfg.dcp_size,
         attn_cp_size=cfg.attn_cp_size,
         enable_cp_tp_group_sharing=cfg.enable_cp_tp_group_sharing,
