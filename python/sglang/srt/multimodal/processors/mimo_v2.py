@@ -1298,14 +1298,14 @@ class MiMoProcessor:
         2. The total number of pixels is within the range ['min_pixels', 'max_pixels'].
         3. The aspect ratio of the image is maintained as closely as possible.
         """
+        if max(height, width) / min(height, width) > 200:
+            raise ValueError(
+                f"absolute aspect ratio must be smaller than 200, got {max(height, width) / min(height, width)}"
+            )
         if min(height, width) < factor:
             scale = factor / min(height, width)
             height = int(round(height * scale))
             width = int(round(width * scale))
-        elif max(height, width) / min(height, width) > 200:
-            raise ValueError(
-                f"absolute aspect ratio must be smaller than 200, got {max(height, width) / min(height, width)}"
-            )
         h_bar = round(height / factor) * factor
         w_bar = round(width / factor) * factor
         if h_bar * w_bar > max_pixels:
