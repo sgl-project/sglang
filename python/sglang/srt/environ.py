@@ -666,6 +666,13 @@ class Envs:
     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
+    # A sampled verify accepts on each rank's vocab shard of the target logits and skips the
+    # fp32 logits all-gather (HIP, TP vocab shards, sharded sampling accept); batches that need
+    # the whole vocab gather it after the forward, eagerly, into the graph's logits buffer through a
+    # rank-major staging of bounded size (where there is no such buffer, an eager step past the largest
+    # captured batch, into fresh fp32 memory that the KV pool sizing does not count).
+    # Off at startup, with a rank-0 warning, where every step would take that gather.
+    SGLANG_INKLING2_DSPARK_SHARDED_VERIFY = EnvBool(False)
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
