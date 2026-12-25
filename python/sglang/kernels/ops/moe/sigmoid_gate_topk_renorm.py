@@ -21,7 +21,6 @@ from sglang.kernels.ops.moe.gate_topk import (
 from sglang.kernels.ops.moe.inkling_gate_topk_renorm import (
     inkling_gate_topk_renorm_v2,
 )
-from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -89,6 +88,9 @@ def _sigmoid_gate_topk_renorm_kernel(
         ).to(tl.float32)
         sel = tl.sigmoid(raw)
         sel += tl.load(bias_ptr + offs_n).to(tl.float32)[None, :]
+        # same here: a negative NaN would lose to the first tile's -inf padding
+        is_nan = (sel.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+        sel = tl.where(~is_nan, sel, float("-inf"))
         key = fpval_to_key(sel.to(tl.uint32, bitcast=True))
         x = (key.to(tl.uint64) << 16) | indx_to_key(offs_n, N_PAD)[None, :]
         acc = tl.maximum(acc, tl.topk(x, K_POW2, dim=1))
@@ -191,7 +193,6 @@ def sigmoid_gate_topk_renorm(
         and logits.stride(0) % 8 == 0
         and logits.data_ptr() % 32 == 0
         and torch.version.hip is None
-        and envs.SGLANG_OPT_USE_GATE_TOPK_JIT.get()
     ):
         return inkling_gate_topk_renorm_v2(
             logits,

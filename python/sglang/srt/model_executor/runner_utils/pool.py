@@ -20,6 +20,7 @@ Serial capture passes also share one stream to reuse allocator scratch.
 from __future__ import annotations
 
 import logging
+import weakref
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from functools import cache
@@ -29,7 +30,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_resources, get_stream
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_cuda_alike
 from sglang.srt.utils.cuda_vmm_utils import BumpArenaStub
 
 logger = logging.getLogger(__name__)
@@ -159,21 +160,60 @@ def set_graph_pool_borrow_runs(runs: list[tuple[int, int]]) -> None:
     _log_graph_pool_borrow_capacity(state.static_runs)
 
 
-def get_global_graph_memory_pool() -> Optional[Any]:
-    return get_resources().graph_memory_pool
+def get_global_graph_memory_pool(*, for_replay: bool = False) -> Optional[Any]:
+    resources = get_resources()
+    # The replaying backend itself keeps the pool alive.
+    if for_replay:
+        return resources.graph_memory_pool
+    holders = resources.graph_memory_pool_holders
+    # A borrower can be the first reader after the last backend was collected.
+    if holders is not None and not holders:
+        set_global_graph_memory_pool(None)
+    return resources.graph_memory_pool
 
 
 def set_global_graph_memory_pool(val: Any) -> None:
-    get_resources().graph_memory_pool = val
-
-
-def get_or_create_global_graph_memory_pool(device_module: Any) -> Any:
-    """Return the shared graph memory pool, creating it on first use so
-    later backends reuse the same handle."""
     resources = get_resources()
-    if resources.graph_memory_pool is None:
+    if resources.graph_memory_pool == val:
+        return
+    # Dynamic borrows alias the outgoing pool. Static runs have a separate owner.
+    state = resources.graph_pool_borrow
+    if (
+        resources.graph_memory_pool is not None
+        and state is not None
+        and state.static_runs is None
+    ):
+        _teardown_borrow_pool()
+    resources.graph_memory_pool = val
+    resources.graph_memory_pool_holders = None
+    resources.graph_pool_had_bcg_cleanup = False
+
+
+def get_or_create_global_graph_memory_pool(
+    device_module: Any, *, holder: Optional[object] = None
+) -> Any:
+    """Share a pool until all CUDA-like backends release it or are collected."""
+    resources = get_resources()
+    if get_global_graph_memory_pool() is None:
         resources.graph_memory_pool = device_module.graph_pool_handle()
+        resources.graph_memory_pool_holders = weakref.WeakSet()
+    # One untracked user can keep graphs alive for the rest of the process.
+    if holder is None or not is_cuda_alike():
+        resources.graph_memory_pool_holders = None
+    elif resources.graph_memory_pool_holders is not None:
+        resources.graph_memory_pool_holders.add(holder)
     return resources.graph_memory_pool
+
+
+def release_global_graph_memory_pool(pool: Any, *, holder: object) -> None:
+    """A drained pool cannot be recaptured while its allocations still live."""
+    resources = get_resources()
+    holders = resources.graph_memory_pool_holders
+    if holders is None or pool != resources.graph_memory_pool:
+        return
+    holders.discard(holder)
+    if not holders:
+        set_global_graph_memory_pool(None)
 
 
 def get_or_create_global_graph_capture_stream() -> Any:
@@ -222,7 +262,7 @@ class GraphPoolPrecarve:
         logger.info("Graph pool pre-carved: %.2f GB", self.nbytes / 2**30)
 
 
-def graph_pool_borrow_enabled() -> bool:
+def graph_pool_borrow_enabled(*, for_replay: bool = False) -> bool:
     state = _get_graph_pool_borrow_state()
     if (
         state.disabled_reason is not None
@@ -232,7 +272,7 @@ def graph_pool_borrow_enabled() -> bool:
         return False
     if state.static_runs is not None:
         return len(state.static_runs) > 0
-    return get_global_graph_memory_pool() is not None
+    return get_global_graph_memory_pool(for_replay=for_replay) is not None
 
 
 def prewarm_graph_pool_borrow() -> None:
@@ -333,7 +373,7 @@ def sync_graph_pool_reader_events() -> None:
 
 @contextmanager
 def graph_pool_replay_scope() -> Iterator[None]:
-    if not graph_pool_borrow_enabled():
+    if not graph_pool_borrow_enabled(for_replay=True):
         wait_graph_pool_reader_events()
         yield
         return

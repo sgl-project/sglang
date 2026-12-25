@@ -99,6 +99,7 @@ class _Group:
         self.ca_comm = ca
         self.pymscclpp_comm = None if mscclpp is None else _Mscclpp(takes=mscclpp)
         self.pcie_ipc_comm = self.qr_comm = self.torch_symm_mem_comm = None
+        self.tlx_ar_comm = None
         self._fi_workspace_hint = fi_hint
         self.world_size, self.device_group, self.cpu_group = WORLD, None, None
         self.all_reduced = []
