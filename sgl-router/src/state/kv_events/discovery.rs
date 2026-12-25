@@ -19,6 +19,7 @@
 //!   the error and skips subscription, but the worker remains in the
 //!   broader router registry. Future re-discovery may retry.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -27,6 +28,23 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::workers::introspect::{resolve_event_config, KvEventsBlock};
+
+/// Concrete, dialable ZMQ endpoints advertised for a single DP rank.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RankEndpoints {
+    pub endpoint: Option<String>,
+    pub replay_endpoint: Option<String>,
+    pub load_endpoint: Option<String>,
+}
+
+/// Format `tcp://{host}:{port}`, bracketing bare IPv6 literals.
+pub(crate) fn format_tcp_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("tcp://[{host}]:{port}")
+    } else {
+        format!("tcp://{host}:{port}")
+    }
+}
 
 /// Per-worker KV-event publisher configuration, resolved to something the
 /// router can directly use to open ZMQ SUB sockets.
@@ -69,6 +87,75 @@ pub struct EventConfig {
     /// match the worker's stored hashes — otherwise cache-aware routing
     /// silently never matches and degrades to min-load.
     pub is_bigram: bool,
+    /// Authoritative per-rank concrete endpoints for multi-node engines
+    /// (`kv_events.rank_endpoints`). `None` falls back to the scalar
+    /// `host` + `*_port_base + dp_rank` derivation; `Some` (including an
+    /// empty table) is authoritative and never reconstructed from scalars.
+    pub rank_endpoints: Option<BTreeMap<u32, RankEndpoints>>,
+}
+
+impl EventConfig {
+    /// Whether this worker advertises a complete, dialable load stream.
+    /// Gates both the load subscriber and the load-rank bookkeeping, so a
+    /// worker can never be expected to report load on a stream nothing
+    /// opened.
+    pub fn has_load_stream(&self) -> bool {
+        self.load_topic.is_some()
+            && match &self.rank_endpoints {
+                Some(ranks) => ranks
+                    .iter()
+                    .any(|(&r, ep)| r < self.dp_size && ep.load_endpoint.is_some()),
+                None => self.load_port_base.is_some(),
+            }
+    }
+
+    fn resolve_endpoint(
+        &self,
+        dp_rank: u32,
+        port_base: Option<u16>,
+        pick: impl FnOnce(&RankEndpoints) -> &Option<String>,
+    ) -> Option<String> {
+        if dp_rank >= self.dp_size {
+            return None;
+        }
+        match &self.rank_endpoints {
+            Some(ranks) => ranks.get(&dp_rank).and_then(|r| pick(r).clone()),
+            None => {
+                let port = u16::try_from(u32::from(port_base?).saturating_add(dp_rank)).ok()?;
+                Some(format_tcp_endpoint(&self.host, port))
+            }
+        }
+    }
+
+    /// Concrete ZMQ KV-event SUB endpoint for `dp_rank`, if dialable.
+    pub fn kv_endpoint(&self, dp_rank: u32) -> Option<String> {
+        self.resolve_endpoint(dp_rank, Some(self.port_base), |r| &r.endpoint)
+    }
+
+    /// Concrete ZMQ load-snapshot SUB endpoint for `dp_rank`, if dialable.
+    pub fn load_endpoint(&self, dp_rank: u32) -> Option<String> {
+        self.load_topic.as_ref()?;
+        self.resolve_endpoint(dp_rank, self.load_port_base, |r| &r.load_endpoint)
+    }
+
+    /// Concrete ZMQ replay ROUTER endpoint for `dp_rank`, if advertised.
+    pub fn replay_endpoint(&self, dp_rank: u32) -> Option<String> {
+        self.resolve_endpoint(dp_rank, self.replay_port_base, |r| &r.replay_endpoint)
+    }
+
+    /// Dialable KV ranks in ascending order.
+    pub(crate) fn kv_ranks(&self) -> Vec<u32> {
+        (0..self.dp_size)
+            .filter(|&r| self.kv_endpoint(r).is_some())
+            .collect()
+    }
+
+    /// Dialable load ranks in ascending order.
+    pub(crate) fn load_ranks(&self) -> Vec<u32> {
+        (0..self.dp_size)
+            .filter(|&r| self.load_endpoint(r).is_some())
+            .collect()
+    }
 }
 
 /// Default timeout for the `/server_info` introspection request. The
@@ -331,6 +418,7 @@ mod tests {
                 block_size: 64,
                 dp_size: 2,
                 is_bigram: false,
+                rank_endpoints: None,
             })
         );
     }

@@ -1,11 +1,15 @@
 import io
+import mimetypes
 import os
+import tempfile
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import openai
 import pybase64
 import requests
+import requests.utils
 from PIL import Image
 
 from sglang.test.test_utils import (
@@ -26,6 +30,64 @@ VIDEO_JOBS_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/r
 # audio
 AUDIO_TRUMP_SPEECH_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/audios/Trump_WEF_2018_10s.mp3"
 AUDIO_BIRD_SONG_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/audios/bird_song.mp3"
+
+
+def media_url_is_proxied(url: str) -> bool:
+    """Return True when the environment routes ``url`` through an HTTP(S) proxy."""
+    if not url.startswith(("http://", "https://")):
+        return False
+    proxies = requests.utils.get_environ_proxies(url)
+    return bool(requests.utils.select_proxy(url, proxies))
+
+
+def get_or_download_file(url: str) -> str:
+    cache_dir = os.path.expanduser("~/.cache")
+    if url is None:
+        raise ValueError("url must not be None")
+    file_name = os.path.basename(urllib.parse.urlsplit(url).path)
+    if not file_name:
+        raise ValueError(f"Could not derive file name from URL: {url!r}")
+    file_path = os.path.join(cache_dir, file_name)
+    os.makedirs(cache_dir, exist_ok=True)
+
+    if not os.path.exists(file_path):
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=cache_dir, prefix=f".{file_name}.", delete=False
+            ) as tmp:
+                tmp.write(response.content)
+                tmp_path = tmp.name
+            os.replace(tmp_path, file_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+    return file_path
+
+
+def resolve_media_url(url: str) -> str:
+    """Return ``url`` as-is on direct-route hosts, or inline a data URI when proxied.
+
+    ``sglang.srt.multimodal.media_io`` enforces direct-route SSRF protection and
+    refuses proxied remote fetches. On proxied CI runners (e.g. ``HTTPS_PROXY``
+    without ``NO_PROXY`` for the media origin), download the file in the test
+    process via ``requests`` and pass a ``data:`` URI; on direct-route hosts keep
+    the remote URL so server-side URL fetching stays exercised end-to-end.
+    """
+    if not media_url_is_proxied(url):
+        return url
+    file_path = get_or_download_file(url)
+    mime_type = (
+        mimetypes.guess_type(urllib.parse.urlsplit(url).path)[0]
+        or "application/octet-stream"
+    )
+    with open(file_path, "rb") as f:
+        encoded = pybase64.b64encode(f.read()).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
 
 
 class TestOpenAIMLLMServerBase(CustomTestCase):
@@ -71,20 +133,10 @@ class TestOpenAIMLLMServerBase(CustomTestCase):
         return {}
 
     def get_or_download_file(self, url: str) -> str:
-        cache_dir = os.path.expanduser("~/.cache")
-        if url is None:
-            raise ValueError()
-        file_name = url.split("/")[-1]
-        file_path = os.path.join(cache_dir, file_name)
-        os.makedirs(cache_dir, exist_ok=True)
+        return get_or_download_file(url)
 
-        if not os.path.exists(file_path):
-            response = requests.get(url, timeout=30)
-            response.raise_for_status()
-
-            with open(file_path, "wb") as f:
-                f.write(response.content)
-        return file_path
+    def resolve_media_url(self, url: str) -> str:
+        return resolve_media_url(url)
 
 
 class AudioOpenAITestMixin(TestOpenAIMLLMServerBase):
@@ -179,14 +231,14 @@ class ImageOpenAITestMixin(TestOpenAIMLLMServerBase):
             content.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                    "image_url": {"url": self.resolve_media_url(IMAGE_MAN_IRONING_URL)},
                 }
             )
         elif image_id == 1:
             content.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": IMAGE_SGL_LOGO_URL},
+                    "image_url": {"url": self.resolve_media_url(IMAGE_SGL_LOGO_URL)},
                 }
             )
         else:
@@ -237,7 +289,10 @@ class ImageOpenAITestMixin(TestOpenAIMLLMServerBase):
                     {
                         "role": "user",
                         "content": [
-                            {"type": "image_url", "image_url": {"url": url}},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": self.resolve_media_url(url)},
+                            },
                             {
                                 "type": "text",
                                 "text": "Describe this image in one sentence.",
@@ -318,7 +373,9 @@ class ImageOpenAITestMixin(TestOpenAIMLLMServerBase):
                     "content": [
                         {
                             "type": "image_url",
-                            "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                            "image_url": {
+                                "url": self.resolve_media_url(IMAGE_MAN_IRONING_URL)
+                            },
                         },
                         {
                             "type": "text",
@@ -348,7 +405,9 @@ class ImageOpenAITestMixin(TestOpenAIMLLMServerBase):
                     "content": [
                         {
                             "type": "image_url",
-                            "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                            "image_url": {
+                                "url": self.resolve_media_url(IMAGE_MAN_IRONING_URL)
+                            },
                         },
                         {
                             "type": "text",
@@ -399,12 +458,16 @@ class ImageOpenAITestMixin(TestOpenAIMLLMServerBase):
                     "content": [
                         {
                             "type": "image_url",
-                            "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                            "image_url": {
+                                "url": self.resolve_media_url(IMAGE_MAN_IRONING_URL)
+                            },
                             "modalities": "multi-images",
                         },
                         {
                             "type": "image_url",
-                            "image_url": {"url": IMAGE_SGL_LOGO_URL},
+                            "image_url": {
+                                "url": self.resolve_media_url(IMAGE_SGL_LOGO_URL)
+                            },
                             "modalities": "multi-images",
                         },
                         {
@@ -625,11 +688,15 @@ class OmniOpenAITestMixin(
                 "content": [
                     {
                         "type": "image_url",
-                        "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                        "image_url": {
+                            "url": self.resolve_media_url(IMAGE_MAN_IRONING_URL)
+                        },
                     },
                     {
                         "type": "audio_url",
-                        "audio_url": {"url": AUDIO_TRUMP_SPEECH_URL},
+                        "audio_url": {
+                            "url": self.resolve_media_url(AUDIO_TRUMP_SPEECH_URL)
+                        },
                     },
                     {
                         "type": "text",
