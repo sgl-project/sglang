@@ -518,9 +518,9 @@ class RotaryEmbedding(BaseFusedOp):
                 tokens = key.shape[0]
                 query = query.view(tokens, -1, qk_head_dim)
 
-                q_out = query
+                fused_q_out = query
                 if q_out_dtype is not None:
-                    q_out = torch.empty(
+                    fused_q_out = torch.empty(
                         query.shape, dtype=q_out_dtype, device=query.device
                     )
 
@@ -532,7 +532,7 @@ class RotaryEmbedding(BaseFusedOp):
                     is_neox=self.is_neox_style,
                     flash_layout=not is_shuffle_5d,
                     offs=None,
-                    q_out=q_out,
+                    q_out=fused_q_out,
                     k_out=key,
                     output_zeros=False,
                     **extra_args,
