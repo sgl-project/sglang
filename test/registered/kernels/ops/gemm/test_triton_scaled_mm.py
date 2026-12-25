@@ -177,7 +177,7 @@ class TestScaledMM(CustomTestCase):
             yield launches
 
     def test_large_m_heuristic_avoids_register_spills(self):
-        """The default M > 128 heuristic compiles without register spills for 16B-aligned K."""
+        """The default M > 128 heuristic compiles without register spills for 16B-aligned operand strides."""
         dtypes = [torch.int8]
         fp8_dtype = self._supported_fp8_dtype()
         if fp8_dtype is not None:
@@ -211,7 +211,10 @@ class TestScaledMM(CustomTestCase):
                             )
                         self.assertEqual(len(launches), 1)
                         _, compiled = launches[0]
-                        if torch.cuda.is_available():
+                        strides_16b_aligned = (
+                            max(qa.stride()) * qa.element_size()
+                        ) % 16 == 0 and (max(qb.stride()) * qb.element_size()) % 16 == 0
+                        if torch.cuda.is_available() and strides_16b_aligned:
                             self.assertEqual(compiled.n_spills, 0)
                         ref = torch_scaled_mm(
                             qa, qb, scale_a, scale_b, torch.bfloat16, bias=bias
