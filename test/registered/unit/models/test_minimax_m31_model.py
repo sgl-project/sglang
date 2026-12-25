@@ -3,7 +3,7 @@
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -142,6 +142,118 @@ def gfx950():
 
 
 class TestMiniMaxM31Rocm(CustomTestCase):
+    def test_declined_mxfp8_projection_uses_original_block_method(self):
+        # A local layout miss must leave checkpoint data available to the
+        # configured block-FP8 backend, including AITER on gfx950.
+        method = Mock(use_mxfp8=True, convert_mxfp8_to_block=True)
+        weight = torch.zeros(256, 128, dtype=torch.float8_e4m3fn)
+        scales = torch.ones(256, 4, dtype=torch.uint8)
+        with (
+            patch.object(minimax_m3, "_is_gfx95_supported", True),
+            patch.object(minimax_m3, "tp4_enabled", return_value=True, create=True),
+            patch.object(
+                minimax_m3, "get_parallel", return_value=SimpleNamespace(attn_tp_size=4)
+            ),
+        ):
+            proj = minimax_m3._FusedQKVIndexProj(
+                method, weight, scales, 128, [128, 128], torch.bfloat16
+            )
+        self.assertFalse(proj._m31_akr_mxfp8)
+        method.process_weights_after_loading_block_quant.assert_called_once_with(proj)
+        self.assertEqual(proj.weight.data_ptr(), weight.data_ptr())
+        self.assertEqual(proj.weight_scale_inv.data_ptr(), scales.data_ptr())
+        x = torch.zeros(1, 128, dtype=torch.bfloat16)
+        self.assertIs(proj(x), method.apply.return_value)
+        method.apply.assert_called_once_with(proj, x, None)
+
+    def test_quark_pool_size_matches_storage(self):
+        """Budget all three packed streams, including index K, on each TP4 rank."""
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+        from sglang.srt.runtime_context import get_context
+
+        hf = SimpleNamespace(
+            architectures=ARCH,
+            quantization_config=QUARK_M31.quantization_config,
+            sparse_attention_config={
+                "sparse_attention_freq": [1, 1],
+                "sparse_disable_index_value": [1, 1],
+                "sparse_index_dim": 128,
+            },
+        )
+        config = SimpleNamespace(
+            quantization="quark",
+            hf_config=hf,
+            head_dim=128,
+            get_num_kv_heads=lambda tp, dcp=1: 4 // tp,
+        )
+        kvc = SimpleNamespace(
+            device="cpu",
+            model_config=config,
+            layer_info=SimpleNamespace(start_layer=0, end_layer=2),
+            server_args=rocm_server_args(
+                enable_hisparse=False,
+                attention_backend="triton",
+                kv_cache_dtype="fp8_e4m3",
+            ),
+            modelslim_cache_layout=None,
+            use_mla_backend=False,
+            is_draft_worker=False,
+            pool_page_size=128,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            model_dtype=torch.bfloat16,
+        )
+        with (
+            gfx950(),
+            get_context().override_server_args(
+                speculative_algorithm="DSPARK",
+                enable_hisparse=False,
+                enable_memory_saver=False,
+                enable_dsa_cache_layer_split=False,
+                enable_unified_cache_external_linker=False,
+                disaggregation_mode="null",
+            ),
+            get_parallel().override(
+                tp_size=4, moe_tp_size=4, attn_tp_size=4, attn_dcp_size=1
+            ),
+            envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.override("auto"),
+            patch(
+                "sglang.srt.kernel_plugins.amd.minimax_m31.tp4_enabled",
+                return_value=True,
+            ) as enabled,
+        ):
+            cell = DefaultPoolConfigurator._compute_cell_size(None, kvc, num_layers=2)
+            pool = KVCacheConfigurator._build_minimax_sparse_kv_pool(
+                kvc, max_total_num_tokens=256
+            )
+            self.assertIsInstance(pool, MiniMaxM3Nvfp4KVPool)
+            # One reserved page follows the two usable pages in each slab.
+            actual = pool.main_pool.slab.nbytes + pool.index_k_pool.slab.nbytes
+            # Without an eligible published runtime both consumers must keep
+            # the original Quark layout, even on the same device and checkpoint.
+            enabled.return_value = False
+            standard = DefaultPoolConfigurator._compute_cell_size(
+                None, kvc, num_layers=2
+            )
+            standard_pool = KVCacheConfigurator._build_minimax_sparse_kv_pool(
+                kvc, max_total_num_tokens=256
+            )
+            self.assertNotIsInstance(standard_pool, MiniMaxM3Nvfp4KVPool)
+            enabled.return_value = True
+            self.assertEqual(cell * (256 + 128), actual)
+            with envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.override("fp8"):
+                fallback = DefaultPoolConfigurator._compute_cell_size(
+                    None, kvc, num_layers=2
+                )
+                fallback_pool = KVCacheConfigurator._build_minimax_sparse_kv_pool(
+                    kvc, max_total_num_tokens=256
+                )
+            self.assertNotIsInstance(fallback_pool, MiniMaxM3Nvfp4KVPool)
+            self.assertEqual(fallback, standard)
+            self.assertGreater(fallback, cell)
+
     def test_loader_requires_every_checkpoint_weight_except_runtime_scales(self):
         model = object.__new__(DSparkMiniMaxDraftModel)
         nn.Module.__init__(model)

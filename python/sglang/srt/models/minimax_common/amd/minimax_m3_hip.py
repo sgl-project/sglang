@@ -11,6 +11,8 @@ import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import swiglu_oai_fp8
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
+from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NormReadout,
@@ -21,6 +23,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.fp8_utils import fp8_input_quant_format
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+from sglang.srt.model_executor.forward_context import get_forward_context
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
@@ -34,6 +37,43 @@ _FP8_KV_DTYPES = (
     torch.float8_e5m2,
     torch.float8_e4m3fnuz,
 )
+
+
+def prepare_lm_head(lm_head) -> None:
+    """Keep one tiled copy for decode on the module shared with DSpark.
+
+    Leave the registered parameter row-major for prefill, logprobs and weight
+    export. Refresh the buffer in place on reload so captured addresses survive.
+    """
+    weight = getattr(lm_head, "weight", None)
+    if (
+        weight is None
+        or not weight.is_cuda
+        or weight.shape != (50016, 6144)
+        or weight.dtype != torch.bfloat16
+        or not weight.is_contiguous()
+        or getattr(lm_head, "bias", None) is not None
+    ):
+        return
+    shuffle_weight = mono.gemm().lm_head.shuffle_weight
+
+    packed = shuffle_weight(weight.detach())
+    prev = getattr(lm_head, "_minimax_gfx950_weight", None)
+    if prev is None:
+        lm_head.register_buffer("_minimax_gfx950_weight", packed, persistent=False)
+    else:
+        prev.copy_(packed)
+
+    projection = mono.gemm().draft_head
+    wq, ws = projection.pack_mxfp8_weight(weight.detach())
+    prev_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
+    if prev_q is None:
+        lm_head.register_buffer("_minimax_gfx950_mxfp8_q", wq, persistent=False)
+        lm_head.register_buffer("_minimax_gfx950_mxfp8_s", ws, persistent=False)
+        projection.preallocate_workspace(1024, weight.device)
+    else:
+        prev_q.copy_(wq)
+        lm_head._minimax_gfx950_mxfp8_s.copy_(ws)
 
 
 def init_attention(attn) -> None:
@@ -80,7 +120,11 @@ def sparse_qk_index_norm_rope_cache(
     )
 
     layer_id = attn.attn.layer_id
+    idx_q_fp8 = False
     if nvfp4_pool:
+        if attn.num_idx_heads == 1:
+            backend = get_forward_context().attn_backend.sparse
+            idx_q_fp8 = backend.uses_fp8_index_query(forward_batch)
         k_cache, v_cache, idx_k_cache = nvfp4_layer_caches(kv_pool, layer_id)
     else:
         k_cache, v_cache = kv_pool.get_kv_buffer(layer_id)
@@ -107,6 +151,8 @@ def sparse_qk_index_norm_rope_cache(
         attn.rotary_emb.is_neox_style,
         k_scale=attn.attn.k_scale_float,
         v_scale=attn.attn.v_scale_float,
+        idx_q_fp8=idx_q_fp8,
+        fp32_norm_rope=tp4_enabled(),
     )
     attn._mark_sparse_kv_cached_by_fusion(forward_batch, layer_id)
     return q, k, idx_q, idx_k
@@ -198,7 +244,9 @@ class Gfx950NormQuant:
 
     def attn_quant_format(self, num_tokens: int) -> str:
         proj = self.layer.self_attn._fused_qkv_index
-        return "" if proj is None else fp8_input_quant_format(proj.weight, num_tokens)
+        if proj is None or getattr(proj, "_m31_akr_mxfp8", False):
+            return ""
+        return fp8_input_quant_format(proj.weight, num_tokens)
 
     def _ffn_gate_up(self):
         layer = self.layer
@@ -206,6 +254,8 @@ class Gfx950NormQuant:
             return layer.mlp.gate_up_proj
         if (
             layer.mlp.shared_experts is None
+            # amd-kernels quantizes the shared and routed inputs together.
+            or getattr(layer.mlp, "_mxfp4_moe", None) is not None
             or self.moe_a2a_backend.is_megamoe()
             or self.moe_a2a_backend.is_deepep()
         ):
@@ -295,4 +345,11 @@ def o_proj_input_quant_format(o_proj, forward_batch, num_tokens: int) -> str:
     ):
         # attention re-pads only a bf16 output to the MLP-sync padded rows
         return ""
+    if (
+        getattr(o_proj, "_m31_mxfp8_decode", False)
+        # Small tile merges cost more than a separate MXFP8 quantizer on gfx950.
+        and num_tokens >= 32
+        and (mode.is_decode() or mode.is_target_verify())
+    ):
+        return "mxfp8_o"
     return fp8_input_quant_format(o_proj.weight, num_tokens)

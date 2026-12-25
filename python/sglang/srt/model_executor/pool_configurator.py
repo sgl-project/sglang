@@ -690,6 +690,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             if uses_minimax_m3_packed_nvfp4_kv(
                 model_config.quantization,
                 speculative_algorithm=get_spec().speculative_algorithm,
+                hf_config=model_config.hf_config,
             ):
                 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import (
                     MSA_V1_PAGE_SIZE,

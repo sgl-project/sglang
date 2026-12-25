@@ -519,6 +519,61 @@ def test_sparse_cache_kernel_compiles_once_across_batch_shapes():
     assert len(kernel_cache) == variants
 
 
+@pytest.mark.skipif(not is_gfx95_supported(), reason="NVFP4 fusion needs gfx950")
+@pytest.mark.parametrize("count", [4, 8, 16, 384])
+@pytest.mark.parametrize("fp32_norm_rope", [False, True])
+def test_nvfp4_direct_index_query_bytes(count, fp32_norm_rope):
+    """Writing E4M3 directly must preserve the BF16 rounding point and all KV bytes."""
+    from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+
+    gen = torch.Generator(device="cuda").manual_seed(392)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen, dtype=torch.bfloat16)
+
+    def page(index=False):
+        shape = (4, 128) if index else (4, 1, 128)
+        return Nvfp4Cache(
+            torch.zeros(*shape, 64, dtype=torch.uint8, device="cuda"),
+            torch.zeros(*shape, 8, dtype=torch.uint8, device="cuda"),
+        )
+
+    packed = rand(count, 2560)
+    loc = torch.arange(128, 128 + count, device="cuda")
+    factors = [rand(128).float() for _ in range(4)]
+    trig = rand(512, 64).float()
+
+    def run(direct):
+        caches = (page(), page(), page(index=True))
+        out = sparse_qk_index_gemma_rmsnorm_rope_cache(
+            *packed.split([2048, 128, 128, 128, 128], dim=1),
+            *caches,
+            loc,
+            *factors,
+            loc,
+            trig,
+            EPS,
+            128,
+            64,
+            True,
+            idx_q_fp8=direct,
+            fp32_norm_rope=fp32_norm_rope,
+        )
+        return out, caches
+
+    ref, ref_caches = run(False)
+    got, got_caches = run(True)
+    assert got[2].dtype == torch.float8_e4m3fn
+    assert torch.equal(
+        got[2].view(torch.uint8), ref[2].to(torch.float8_e4m3fn).view(torch.uint8)
+    )
+    for i in (0, 1, 3):
+        assert torch.equal(got[i], ref[i])
+    for a, b in zip(ref_caches, got_caches):
+        assert torch.equal(a.payload, b.payload)
+        assert torch.equal(a.scales, b.scales)
+
+
 if __name__ == "__main__":
     import sys
 

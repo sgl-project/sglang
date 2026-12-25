@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from functools import wraps
 from types import SimpleNamespace
 
 import torch
@@ -101,10 +102,15 @@ class DSparkMiniMaxLayer(nn.Module):
 
 class MiniMaxDraftBackbone(DFlashDraftModel):
     supports_fused_context_kv = False
+    _m31_tp4 = False
 
     def __init__(self, config, quant_config=None, prefix=""):
         nn.Module.__init__(self)
         self.config = config
+        if torch.version.hip:
+            from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+
+            self._m31_tp4 = tp4_enabled()
         self.is_nemotron_35_draft = False
         self.embed_tokens = None
         self.candidate_selector = None
@@ -154,6 +160,16 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
     ) -> LogitsProcessorOutput:
         # DFlashDraftModel.forward threads (hidden, residual) through its layers;
         # the target's decoder layers keep that pair on the forward batch's stream.
+        if self._m31_tp4:
+            from sglang.srt.models.minimax_common.amd import m31_akr_draft
+
+            fused = m31_akr_draft.forward_fused(
+                self, input_ids, positions, forward_batch, input_embeds
+            )
+            if fused is not None:
+                return LogitsProcessorOutput(
+                    next_token_logits=None, hidden_states=fused
+                )
         hidden_states = (
             self.forward_embed(input_ids) if input_embeds is None else input_embeds
         )
@@ -171,7 +187,55 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
     def target_hidden_width(self) -> int:
         return int(self.fc.input_size)
 
+    def project_sp_local_taps(self, taps):
+        """Project sequence-parallel taps before gathering the narrower result."""
+        weight = getattr(self, "_m31_fc_full_w", None)
+        if weight is None or len(taps) != self.num_context_features:
+            return None
+        blocks = weight.t().chunk(self.num_context_features)
+        projected = torch.mm(taps[0], blocks[0])
+        for tap, block in zip(taps[1:], blocks[1:], strict=True):
+            projected.addmm_(tap, block)
+        return self.hidden_norm(projected)
+
+    def _project_packed_taps(self, taps, packed):
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
+
+        op = mono.gemm().concat
+        rows = taps[0].shape[0]
+        comm = getattr(self, "_m31_fc_comm", None)
+        # Captured batches use the graph-safe gather already owned by the model.
+        if torch.cuda.is_current_stream_capturing():
+            comm = None
+        result = packed.new_empty((rows, 6144 if comm is not None else 1536))
+        for start in range(0, rows, op.MAX_ROWS):
+            part = slice(start, start + op.MAX_ROWS)
+            block = [tap[part] for tap in taps]
+            if comm is not None:
+                comm(block, result[part])
+            else:
+                op.bf16_concat_linear(block, packed, out=result[part])
+        return self.hidden_norm(
+            result if comm is not None else self._fc_gatherer(result)
+        )
+
     def project_target_hidden(self, target_hidden):
+        packed = getattr(self, "_m31_fc_packed", None)
+        separated = isinstance(target_hidden, (list, tuple))
+        if packed is not None:
+            taps = target_hidden if separated else target_hidden.split(6144, dim=-1)
+            if len(taps) == 5 and all(
+                t.ndim == 2
+                and t.shape == (taps[0].shape[0], 6144)
+                and t.dtype == torch.bfloat16
+                and t.stride(1) == 1
+                and t.stride(0) % 8 == 0
+                and t.device == packed.device
+                for t in taps
+            ):
+                return self._project_packed_taps(taps, packed)
+        if separated:
+            target_hidden = torch.cat(target_hidden, dim=-1)
         if target_hidden.shape[-1] != self.target_hidden_width:
             raise ValueError(
                 "DSpark target hidden features do not match checkpoint projection"
@@ -181,6 +245,67 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
 
 class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
     supports_vocab_parallel_draft_logits = True
+
+    def _precompile_tp4(self) -> None:
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
+        from sglang.srt.distributed.communication_op import (
+            tensor_model_parallel_all_gather,
+        )
+        from sglang.srt.models.minimax_common.amd import (
+            m31_akr_draft,
+            m31_akr_post_norm,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        m31_akr_draft.install_fused_runtime(self)
+        weight = getattr(self.fc, "weight", None)
+        if (
+            weight is None
+            or not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or weight.shape != (1536, 30720)
+        ):
+            return
+        op = mono.gemm().concat
+        weight = weight.detach().contiguous()
+        packed = op.pack_weight(weight)
+        full = tensor_model_parallel_all_gather(weight, dim=0).contiguous()
+        if hasattr(self, "_m31_fc_packed"):
+            # The eager communicator and captured projections retain these pointers.
+            self._m31_fc_packed.copy_(packed)
+            self._m31_fc_full_w.copy_(full)
+            return
+        self._m31_fc_packed = packed
+        self._m31_fc_full_w = full
+        dummy = weight.new_empty((op.MAX_ROWS, 30720))
+        op.warmup_concat_linear(
+            list(dummy.split(6144, dim=-1)), self._m31_fc_packed, max_rows=op.MAX_ROWS
+        )
+        parallel = get_parallel()
+        if m31_akr_post_norm._supported(parallel):
+            tp = parallel.tp_group
+            comm = mono.comm(tp.world_size).concat_comm
+            self._m31_fc_comm = comm.ConcatLinearComm(
+                self._m31_fc_packed,
+                tp.rank_in_group,
+                tp.cpu_group,
+                max_rows=op.MAX_ROWS,
+            )
+            tp.on_destroy(self._m31_fc_comm.close)
+            self._m31_fc_comm.warm_up()
+
+    def attach_shared_modules(self, *, embed_tokens, lm_head) -> None:
+        super().attach_shared_modules(embed_tokens=embed_tokens, lm_head=lm_head)
+        if self._m31_tp4:
+            from sglang.srt.models.minimax_common.amd import m31_akr_draft
+
+            m31_akr_draft.warmup_vocab_gather_norm(self)
+
+    @wraps(DSparkDraftMixin.write_target_hidden_kv)
+    def _write_tp4_kv(self, **kwargs):
+        from sglang.srt.models import m31_context_live
+
+        return m31_context_live.commit(self, super().write_target_hidden_kv, kwargs)
 
     def prune_to_ctx_kv_injection(self) -> None:
         self.markov_head = None
@@ -276,6 +401,7 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
 
     def load_weights(self, weights):
         self._mxfp8_ctx_kv_cache = False
+        self._m31_prefix_write = None
         # The fused write bundle snapshots stacked weights and k-norm multipliers.
         self._fused_kv_write_cache = None
         params = dict(self.named_parameters())
@@ -327,6 +453,14 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
         }
         if missing:
             raise ValueError(f"Missing DSpark checkpoint tensors: {sorted(missing)}")
+        if self._m31_tp4:
+            from sglang.srt.models.minimax_common.amd import m31_akr_draft
+
+            m31_akr_draft.prepare(self)
+            # Simply exposing a precompile hook synchronizes the GPU before
+            # and after it. Keep both hooks local to selected draft instances.
+            self.precompile_kernels_after_loading = self._precompile_tp4
+            self.write_target_hidden_kv = self._write_tp4_kv
         return loaded
 
 

@@ -354,6 +354,8 @@ class Envs:
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
+    # MiniMax-M3.1 Quark TP4 and DSpark on MI35x.
+    SGLANG_ENABLE_AMD_MONO_RUNTIME_M31_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
     # Model configuration, discovery, and weight loading

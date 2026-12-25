@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.minimax_sparse.decode.topk_sparse import (
     flash_decode_with_gqa_share_sparse,
 )
 from sglang.srt.utils import is_gfx95_supported
+from sglang.test.amd.minimax_m31 import has_minimax_tp4_ops
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.quant_ref_utils import nvfp4_kv_quantize
 
@@ -131,6 +132,52 @@ def test_gluon_decode_hands_o_proj_the_separate_quant_bytes(bs, out_quant):
     assert torch.equal(q8.view(torch.uint8), ref_q.view(torch.uint8))
     assert scale.shape == ref_s.shape and scale.stride() == ref_s.stride()
     assert torch.equal(scale, ref_s)
+
+
+@pytest.mark.skipif(
+    not is_gfx95_supported() or not has_minimax_tp4_ops(),
+    reason="requires gfx950 and the MiniMax TP4 operators in sgl-amd-mono",
+)
+@pytest.mark.parametrize("rows", [8, 160, 264])
+def test_tp4_decode_uses_updated_page_on_replay(rows):
+    """Both the fused merge and single-chunk kernels must follow the new page map."""
+    from sglang.kernels.ops.attention.minimax_sparse.decode.m31_sparse_adapter import (
+        SparseDecode,
+    )
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()
+    # Two NVFP4 pages with K zero and V +1/-1 (E2M1 2/A with E4M3 scale 1).
+    raw = torch.zeros((2, 18432), dtype=torch.uint8, device="cuda")
+    raw[:, 8192:9216] = 0x38
+    raw[0, 9216:17408] = 0x22
+    raw[1, 9216:17408] = 0xAA
+    raw[:, 17408:] = 0x38
+    k = Nvfp4Cache(
+        raw[:, :8192].view(2, 1, 128, 64), raw[:, 8192:9216].view(2, 1, 128, 8)
+    )
+    v = Nvfp4Cache(
+        raw[:, 9216:17408].view(2, 1, 128, 64), raw[:, 17408:].view(2, 1, 128, 8)
+    )
+    q = torch.ones((rows, 16, 128), device="cuda", dtype=torch.bfloat16)
+    slots = torch.zeros(rows, device="cuda", dtype=torch.int64)
+    lengths = torch.full_like(slots, 128)
+    table = torch.arange(128, device="cuda", dtype=torch.int32)[None]
+    top = torch.full((1, rows, 16), -1, device="cuda", dtype=torch.int32)
+    top[:, :, 0] = 0
+
+    def run():
+        step = SparseDecode(table, lengths, slots)
+        return step.try_launch(q, k, v, top, "", None, None, None)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = run()
+    for expected in (1.0, -1.0):
+        graph.replay()
+        torch.testing.assert_close(result, torch.full_like(q, expected), rtol=0, atol=0)
+        table.add_(128)
 
 
 if __name__ == "__main__":

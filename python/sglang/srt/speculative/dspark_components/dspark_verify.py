@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import msgspec
 import torch
@@ -1191,6 +1191,7 @@ def build_block_accept(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    select_target_rows: Optional[Callable] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
@@ -1209,6 +1210,7 @@ def build_block_accept(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+                select_target_rows=select_target_rows,
             )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
@@ -1268,14 +1270,21 @@ def sample_simulated_bonus(
     bs: int,
     verify_num_draft_tokens: int,
     seed: int,
+    select_target_rows: Optional[Callable] = None,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
     distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
     if sampling_info.facts.truncates:
+        rows = _simulated_rows(correct_len, verify_num_draft_tokens)
+        # Sharded verification must recover the selected rows in global batch
+        # order before applying the batch's sampling parameters and RNG.
+        selected = (
+            target_logits.index_select(0, rows)
+            if select_target_rows is None
+            else select_target_rows(target_logits, rows)
+        )
         probs = build_speculative_verify_target_probs(
-            next_token_logits=target_logits.index_select(
-                0, _simulated_rows(correct_len, verify_num_draft_tokens)
-            ),
+            next_token_logits=selected,
             sampling_info=sampling_info,
             draft_token_num=1,
             bs=bs,

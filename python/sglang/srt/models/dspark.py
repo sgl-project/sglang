@@ -19,7 +19,10 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.logits_processor import (
+    minimax_gfx950_lm_head,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.layers.quantization.unquant import (
     sm12x_bf16_lm_head,
     sm12x_bf16_lm_head_applies,
@@ -187,6 +190,22 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
     dtype = get_spec().speculative_dspark_lm_head_dtype
+    if (
+        torch.version.hip
+        and dtype in (None, "mxfp8")
+        and getattr(lm_head, "_minimax_gfx950_mxfp8_q", None) is not None
+        and getattr(lm_head, "_minimax_gfx950_mxfp8_s", None) is not None
+        and hidden.ndim == 2
+        and hidden.shape[0] > 0
+        and hidden.shape[1] == 6144
+    ):
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
+
+        op = mono.gemm().draft_head
+        return op.mxfp8_gemm_n50016_k6144(
+            hidden.to(torch.bfloat16).contiguous(),
+            (lm_head._minimax_gfx950_mxfp8_q, lm_head._minimax_gfx950_mxfp8_s),
+        )
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
             return _fp8_lm_head_matmul(hidden, lm_head)
@@ -198,6 +217,10 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
     hidden = hidden.to(weight.dtype)
+    if torch.version.hip is not None:
+        packed_logits = minimax_gfx950_lm_head(hidden, lm_head)
+        if packed_logits is not None:
+            return packed_logits
     if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
         return sm12x_bf16_lm_head(x=hidden, weight=weight)
     return torch.matmul(hidden, weight.T)

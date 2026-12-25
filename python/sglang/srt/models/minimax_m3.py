@@ -153,6 +153,7 @@ if _is_gfx95_supported:
         router_gemv,
         router_gemv_supported,
     )
+    from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
 else:
     router_gemv = router_gemv_supported = None
 
@@ -277,11 +278,23 @@ class _FusedQKVIndexProj(nn.Module):
         self.logical_widths = logical_widths
         self.orig_dtype = orig_dtype
         self.input_scale = None
+        self._m31_akr_mxfp8 = False
         if weight_scale_inv is not None:
             self.register_parameter(
                 "weight_scale_inv", nn.Parameter(weight_scale_inv, requires_grad=False)
             )
             self.weight_scale_inv.format_ue8m0 = True
+            if (
+                _is_gfx95_supported
+                and tp4_enabled()
+                and getattr(quant_method, "use_mxfp8", False)
+                and get_parallel().attn_tp_size == 4
+            ):
+                from sglang.srt.models.minimax_common.amd import m31_akr_qkv
+
+                self._m31_akr_mxfp8 = m31_akr_qkv.prepare(self)
+                if self._m31_akr_mxfp8:
+                    return
             # The loader skips this module (see ``_qm``), so run the weight
             # post-process here instead of process_weights_after_loading.
             if getattr(quant_method, "convert_mxfp8_to_block", False):
@@ -296,13 +309,40 @@ class _FusedQKVIndexProj(nn.Module):
                 quant_method._process_mxfp8_linear_weight_scale(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._m31_akr_mxfp8:
+            from sglang.srt.models.minimax_common.amd import m31_akr_qkv
+
+            return m31_akr_qkv.project(self, x)
         return self._qm.apply(self, x, None)
 
 
-def build_minimax_fused_qkv_index(model: nn.Module) -> None:
+def prepare_minimax_m3_weights(model: nn.Module) -> None:
+    """Prepare eligible TP4 kernels before the loader transforms checkpoint weights."""
+    tp4 = _is_gfx95_supported and tp4_enabled()
+    if tp4:
+        from sglang.srt.models.minimax_common.amd import (
+            m31_akr_projection,
+            minimax_m3_sp,
+        )
+
+        _hip.prepare_lm_head(model.lm_head)
+        # Gather the full O matrix before packing each rank's local projection.
+        minimax_m3_sp.pack_before_quant(model.model)
     for module in model.modules():
         if isinstance(module, MiniMaxM3Attention):
             module.maybe_build_fused_qkv_index()
+            if tp4:
+                m31_akr_projection.install_o(module)
+        elif (
+            tp4
+            and isinstance(module, MiniMaxM3DecoderLayer)
+            and not module.is_layer_sparse
+        ):
+            m31_akr_projection.install_dense(module.mlp)
+        elif tp4 and isinstance(module, _hip.moe_cls()):
+            module.prepare_mxfp4_moe()
+    if tp4:
+        model.model._m31_sp = minimax_m3_sp.Prefill(model.model, paired=True)
 
 
 class MiniMaxM3MLP(nn.Module):
@@ -1797,10 +1837,27 @@ class MiniMaxM3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        sp_qkv: Optional[torch.Tensor] = None,
     ):
+        if (
+            _is_gfx95_supported
+            and sp_qkv is None
+            and getattr(self._fused_qkv_index, "_m31_akr_mxfp8", False)
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.srt.models.minimax_common.amd import m31_live_adapter
+
+            prepared = m31_live_adapter.try_prepare(
+                self, hidden_states, positions, forward_batch
+            )
+            if prepared is not None:
+                return None, forward_batch, (*prepared, None, forward_batch)
         fused_out = None
         if self._fused_qkv_index is not None:
-            fused_out = self.fused_qkv_index_proj(hidden_states)
+            fused_out = (
+                self.fused_qkv_index_proj(hidden_states) if sp_qkv is None else sp_qkv
+            )
             qkv = fused_out[:, : self._fused_main_size]
 
             aiter_prepared = self._aiter_sparse_qknorm_cache(
@@ -1864,21 +1921,40 @@ class MiniMaxM3Attention(nn.Module):
             qkv, _ = self.qkv_proj(hidden_states)
 
         if self._use_fused_qknorm_rope:
-            from sglang.kernels.ops.attention.minimax_qknorm_rope import (
-                minimax_qknorm_rope,
-            )
+            _fly_qknr = getattr(self, "_m31_fly_qknr_fn", None)
+            if (
+                _fly_qknr is not None
+                and qkv.dtype == torch.bfloat16
+                and qkv.stride(1) == 1
+                and positions.dtype == torch.int64
+                and positions.is_contiguous()
+            ):
+                _fly_qknr(
+                    qkv,
+                    positions,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self._m31_fly_qknr_cs,
+                    self.q_norm.variance_epsilon,
+                    self.num_heads,
+                    self.num_kv_heads,
+                )
+            else:
+                from sglang.kernels.ops.attention.minimax_qknorm_rope import (
+                    minimax_qknorm_rope,
+                )
 
-            minimax_qknorm_rope(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rotary_emb.cos_sin_cache,
-                positions,
-                self.num_heads,
-                self.num_kv_heads,
-                self.num_kv_heads,
-                self.q_norm.variance_epsilon,
-            )
+                minimax_qknorm_rope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.rotary_emb.cos_sin_cache,
+                    positions,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.num_kv_heads,
+                    self.q_norm.variance_epsilon,
+                )
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             main_qk_already_normed = True
         else:
@@ -1930,7 +2006,7 @@ class MiniMaxM3Attention(nn.Module):
             inner_state = (q, k, v, forward_batch)
         return None, forward_batch, inner_state
 
-    def forward_core(self, intermediate_state):
+    def forward_core(self, intermediate_state, *, sp_output: bool = False):
         _, _, inner_state = intermediate_state
 
         if self.is_sparse_attention_layer:
@@ -1943,9 +2019,14 @@ class MiniMaxM3Attention(nn.Module):
             if idx_v is not None:
                 idx_v = idx_v.reshape(idx_v.shape[0], 1, self.idx_head_dim)
             extra = _hip.sparse_attn_kwargs(self, forward_batch, q) if _is_hip else {}
+            if sp_output:
+                # The sequence-parallel handoff packs BF16. Preserve save_kv_cache.
+                extra.pop("out_quant", None)
             idx_o, attn_output = self.attn(
                 q, k, v, forward_batch, idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, **extra
             )
+            if sp_output:
+                return attn_output
             output, _ = self.o_proj(attn_output)
             if self.disable_index_value:
                 return output
@@ -2092,7 +2173,24 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         attn, ffn = self.stage_facts(config, layer_id)
         if self._norm_quant is not None:
-            ffn = dataclasses.replace(ffn, read=self._norm_quant.ffn_read())
+            if type(self) is MiniMaxM3DecoderLayer and tp4_enabled():
+                from sglang.srt.models.minimax_common.amd.m31_akr_qkv import (
+                    AkrQkvReadout,
+                )
+
+                attn = dataclasses.replace(
+                    attn, read=AkrQkvReadout(attention=self.self_attn)
+                )
+                from sglang.srt.models.minimax_common.amd.m31_akr_post_norm import (
+                    PostNormReadout,
+                )
+
+                ffn_read = PostNormReadout(
+                    quant_format_for=self._norm_quant.ffn_quant_format
+                )
+            else:
+                ffn_read = self._norm_quant.ffn_read()
+            ffn = dataclasses.replace(ffn, read=ffn_read)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (attn, self.input_layernorm, options),
             (ffn, self.post_attention_layernorm, options),
@@ -2228,6 +2326,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
+        ffn_norm = getattr(self, "_m31_ffn_norm", None)
+        if ffn_norm is not None:
+            result = ffn_norm(
+                self,
+                hidden_states,
+                forward_batch,
+                owned_residual=allow_mega_moe_epilogue_fusion,
+            )
+            if result is not None:
+                out, residual_out = result
+                forward_batch.residual_stream.write(residual_out)
+                return out, True
+
         if allow_mega_moe_epilogue_fusion and self._can_fuse_mega_moe_epilogue():
             residual = forward_batch.residual_stream.residual
             out, residual_out = self.mlp.forward_mega_moe(
@@ -2331,13 +2442,38 @@ class MiniMaxM3Model(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors, Tuple[torch.Tensor, list[torch.Tensor]]]:
+        fused_next_input = None
         if self.pp_group.is_first_rank:
-            if input_embeds is None:
-                embeds = self.get_input_embeddings()
-                hidden_states = embeds(input_ids)
+            sp = getattr(self, "_m31_sp", None)
+            gathered = None
+            if sp is not None and input_embeds is None:
+                from sglang.srt.models.minimax_common.amd.m31_akr_qkv import (
+                    gather_input,
+                )
+
+                gathered = gather_input(self, input_ids, forward_batch)
+
+            if gathered is not None:
+                fused_next_input, residual = gathered
+                hidden_states = fused_next_input
+                residual_batch.start(forward_batch)
+                forward_batch.residual_stream.write(residual)
             else:
-                hidden_states = input_embeds
-            residual_batch.start(forward_batch)
+                if input_embeds is None:
+                    embeds = self.get_input_embeddings()
+                    hidden_states = embeds(input_ids)
+                else:
+                    hidden_states = input_embeds
+                residual_batch.start(forward_batch)
+                if sp is not None:
+                    cuts = sp.lanes(forward_batch, hidden_states)
+                    if cuts:
+                        try:
+                            return sp.run(
+                                self, hidden_states, positions, forward_batch, cuts
+                            )
+                        finally:
+                            residual_batch.clear(forward_batch)
         else:
             assert pp_proxy_tensors is not None
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
@@ -2345,7 +2481,6 @@ class MiniMaxM3Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        fused_next_input = None
         if forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
@@ -2389,6 +2524,13 @@ class MiniMaxM3Model(nn.Module):
                     if isinstance(layer_out, tuple):
                         hidden_states, _ = layer_out
                         fused_next_input = hidden_states
+                        if next_captures_aux:
+                            # The fused path bypasses the next read or final norm;
+                            # _ffn_and_read allocated a fresh res_out that later layers never mutate in-place.
+                            aux_hidden_states.capture(
+                                forward_batch.residual_stream.residual,
+                                owned=True,
+                            )
                     else:
                         hidden_states = layer_out
                         fused_next_input = None
@@ -2450,7 +2592,69 @@ def minimax_m3_expert_quantization_disable_reason(text_config, quant_config):
     return None
 
 
-class MiniMaxM3SparseForCausalLM(nn.Module):
+class MiniMaxDSparkProjection:
+    """Project all five target taps once before a sequence-parallel gather."""
+
+    _dspark_target_hidden_projector = None
+    _dspark_num_context_features = 0
+
+    def set_dspark_target_hidden_projector(
+        self, projector, *, num_context_features: int
+    ) -> bool:
+        if getattr(self.model, "_m31_sp", None) is None or num_context_features != 5:
+            return False
+        self._dspark_target_hidden_projector = projector
+        self._dspark_num_context_features = num_context_features
+        self.model._m31_dspark_projector = projector
+        self.model._m31_dspark_num_features = num_context_features
+        return True
+
+    def should_project_dspark_target_hidden(
+        self, *, forward_mode, capture_hidden_mode
+    ) -> bool:
+        return (
+            self._dspark_target_hidden_projector is not None
+            and capture_hidden_mode.is_full()
+            and forward_mode.is_extend()
+            and not forward_mode.is_target_verify()
+        )
+
+    def _project_dspark_taps(self, aux, batch):
+        if aux is None or not self.should_project_dspark_target_hidden(
+            forward_mode=batch.forward_mode,
+            capture_hidden_mode=batch.capture_hidden_mode,
+        ):
+            return aux
+
+        requested = self._dspark_num_context_features
+        if isinstance(aux, list):
+            if len(aux) != requested:
+                raise ValueError(
+                    f"DSpark expected {requested} MiniMax taps, got {len(aux)}"
+                )
+            aux = self._dspark_target_hidden_projector(aux)
+        elif (
+            not isinstance(aux, torch.Tensor)
+            or len(self.model.layers_to_capture) != requested
+        ):
+            raise ValueError(
+                "Expected a projected MiniMax tensor from all requested layers"
+            )
+
+        # The logits processor normally infers the count from concatenated
+        # features. The five inputs have already been reduced to one tensor.
+        if self.pp_group.is_last_rank:
+            processor = self.logits_processor
+            expected = processor.expected_aux_hidden_states
+            if expected is not None and expected != requested:
+                raise ValueError(
+                    f"DSpark requested {requested} taps but logits expected {expected}"
+                )
+            processor._aux_hidden_states_checked = True
+        return aux
+
+
+class MiniMaxM3SparseForCausalLM(MiniMaxDSparkProjection, nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
     )
@@ -2551,6 +2755,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         return self.model.embed_tokens.weight, self.lm_head.weight
 
     def precompile_kernels_after_loading(self) -> None:
+        if getattr(self.model, "_m31_sp", None) is not None:
+            from sglang.srt.models.minimax_common.amd import m31_akr_post_norm
+
+            m31_akr_post_norm.install(self)
         if _uses_push_plane_fusion():
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
@@ -2575,6 +2783,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
+            if self._dspark_target_hidden_projector is not None:
+                aux_hidden_states = self._project_dspark_taps(
+                    aux_hidden_states, forward_batch
+                )
 
         if self.pp_group.is_last_rank:
             return self.logits_processor(
@@ -2714,7 +2926,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
         # Run before the loader's process pass: the raw fp8 weight + uint8 scale are
         # final here (mxfp8 post-process only derives the packed scale, not these).
-        build_minimax_fused_qkv_index(self)
+        prepare_minimax_m3_weights(self)
         return loaded_params
 
     @classmethod

@@ -1,6 +1,7 @@
 """CPU contracts of the monokernel registry, checks, routing, coverage and copies."""
 
 import inspect
+import sys
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
+from sglang.kernels.plugin_kernels.amd import minimax_m31
 from sglang.kernels.plugin_kernels.amd import spec as registry
 from sglang.kernels.plugin_kernels.amd.spec import (
     DeviceLimits,
@@ -176,6 +178,58 @@ def switched(mode="decode", tokens=1, spec=SPEC):
     served = binding._served_keys(mode=mode, widths=WIDTHS, tokens=tokens)
     binding._install_forward(model=lm, built=built, served=served, spec=spec)
     return lm, built
+
+
+class TestMiniMaxOperators(CustomTestCase):
+    def setUp(self):
+        minimax_m31._check_api.cache_clear()
+        self.addCleanup(minimax_m31._check_api.cache_clear)
+
+    def test_local_compute_does_not_require_collectives(self):
+        """A packed-weight backend must never be reused for an incompatible ISA."""
+        package = "sgl_amd_mono.minimax_m31.ops"
+        fake = SimpleNamespace(API_VERSION=2)
+        gemm = SimpleNamespace(api=object())
+        device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
+        with (
+            patch.object(minimax_m31, "current_arch", return_value=device),
+            patch.dict(
+                sys.modules,
+                {package: fake, package + ".gemm": gemm, package + ".comm": None},
+            ),
+        ):
+            self.assertIs(minimax_m31.gemm(), gemm.api)
+            with self.assertRaises(ImportError):
+                minimax_m31.comm(4)
+            self.assertIsNone(minimax_m31.draft_prefix())
+            device.hip.gcn_arch = "gfx942"
+            with self.assertRaisesRegex(ImportError, "gfx942"):
+                minimax_m31.gemm()
+            device.hip = None
+            self.assertIsNone(minimax_m31.draft_prefix())
+
+    def test_optional_reader_is_resolved_on_attention(self):
+        reader = object()
+        family = SimpleNamespace()
+        with patch.object(minimax_m31, "attention", return_value=family):
+            self.assertIsNone(minimax_m31.draft_prefix())
+            family.try_verify = reader
+            self.assertIs(minimax_m31.draft_prefix(), reader)
+        with patch.object(minimax_m31, "attention", side_effect=OSError):
+            self.assertIsNone(minimax_m31.draft_prefix())
+
+    def test_incompatible_package_keeps_the_original_layout(self):
+        package = "sgl_amd_mono.minimax_m31.ops"
+        device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
+        with patch.object(minimax_m31, "current_arch", return_value=device):
+            for module in (None, SimpleNamespace(), SimpleNamespace(API_VERSION=1)):
+                with (
+                    self.subTest(module=module),
+                    patch.dict(sys.modules, {package: module}),
+                ):
+                    with self.assertRaises(ImportError):
+                        minimax_m31.gemm()
+                    self.assertIsNone(minimax_m31.draft_prefix())
 
 
 class TestMonokernelFramework(CustomTestCase):

@@ -93,6 +93,7 @@ def _verify_mla_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SLIDING_WINDOW_SIZE: tl.constexpr,
+    BF16_DOT: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     head_block = tl.program_id(1)
@@ -146,7 +147,9 @@ def _verify_mla_prefix_stage1(
             Q + q_row[:, None] + offs_dn[None, :],
             mask=row_mask[:, None] & (offs_dn[None, :] < NOPE_DIM),
             other=0.0,
-        ).to(K_Buffer.dtype.element_ty)
+        ).to(tl.bfloat16 if BF16_DOT else K_Buffer.dtype.element_ty)
+        if BF16_DOT:
+            tl.static_assert(PE_DIM == 0)
         if PE_DIM > 0:
             q_pe = tl.load(
                 Q + q_row[:, None] + (NOPE_DIM + offs_dp)[None, :],
@@ -177,6 +180,8 @@ def _verify_mla_prefix_stage1(
                 mask=(offs_dn[:, None] < NOPE_DIM) & n_mask[None, :],
                 other=0.0,
             )
+            if BF16_DOT:
+                k_nope = k_nope.to(tl.bfloat16)
             qk = tl.dot(q_nope, k_nope)
             if PE_DIM > 0:
                 k_pe = tl.load(
@@ -212,6 +217,8 @@ def _verify_mla_prefix_stage1(
                 re_scale = tl.exp(e_max - n_e_max)
                 p = tl.exp(qk - n_e_max[:, None])
             acc *= re_scale[:, None]
+            if BF16_DOT:
+                v = v.to(tl.bfloat16)
             acc += tl.dot(p.to(v.dtype), v)
             e_sum = e_sum * re_scale + tl.sum(p, 1)
             e_max = n_e_max
@@ -401,6 +408,7 @@ def _verify_mla_combine_stage2(
 class VerifyMLA:
     block_config = staticmethod(block_config)
     prefix_num_stages = 1
+    fp8_draft = False
 
     def __init__(
         self,
@@ -515,6 +523,7 @@ class VerifyMLA:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             SLIDING_WINDOW_SIZE=sliding_window_size,
+            BF16_DOT=self.fp8_draft,
             num_warps=self.num_warps,
             num_stages=self.prefix_num_stages,
             **_AMD_LAUNCH_KWARGS,
@@ -796,6 +805,7 @@ def verify_shared_kv_fwd(
     xai_temperature_len=-1,
     max_bs=None,
     allow_sliding_window=False,
+    fp8_draft=False,
 ):
     """
     Grouped-head drop-in for extend_attention_fwd on a topk==1 target-verify
@@ -852,9 +862,25 @@ def verify_shared_kv_fwd(
     windowed = sliding_window_size is not None and sliding_window_size > 0
     if windowed:
         # verify_mla_window subclasses VerifyMLA, so it imports this module
-        from sglang.kernels.ops.attention.verify_mla_window import WindowedVerifyMLA
+        from sglang.kernels.ops.attention.verify_mla_window import (
+            FP8DraftWindowedVerifyMLA,
+            WindowedVerifyMLA,
+        )
 
         vmla_cls = WindowedVerifyMLA
+        if (
+            fp8_draft
+            and sliding_window_size == 4095
+            and h_q == kv_group_num == 16
+            and head_dim == v_head_dim == 128
+            and l_ext in (3, 7)
+            and q_extend.dtype == k_extend.dtype == v_extend.dtype == torch.bfloat16
+            and o_extend is not None
+            and o_extend.dtype == torch.bfloat16
+            and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+            and k_scale == v_scale == 1.0
+        ):
+            vmla_cls = FP8DraftWindowedVerifyMLA
     else:
         vmla_cls = VerifyMLA
     vk = _get_vmla(

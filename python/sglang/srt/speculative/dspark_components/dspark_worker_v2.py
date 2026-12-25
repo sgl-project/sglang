@@ -182,6 +182,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
+    _m31_owner = None
     _sim_step_raw = None
     _sim_seed_buf = None
     _prepare_inputs_once = False
@@ -831,6 +832,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if is_hip():
+            from sglang.srt.speculative.dspark_components.m31_owner_logits import (
+                maybe_create_owner,
+            )
+
+            self._m31_owner = maybe_create_owner(self, get_parallel())
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -865,9 +872,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
+            if self._m31_owner is not None and capture_decode_cuda_graph:
+                self._m31_owner.init_draft(self._draft_sampler)
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+        if self._m31_owner is not None and capture_decode_cuda_graph:
+            self._m31_owner.finish_capture()
 
     def set_draft_sampler_buffers(self, buffers) -> None:
         self._draft_sampler_buffers = buffers
@@ -1212,6 +1223,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        if self._m31_owner is not None:
+            self._m31_owner.begin_step()
 
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
@@ -1381,6 +1394,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
+        owner_layout = None
+        if self._m31_owner is not None:
+            owner_layout = self._m31_owner.prepare(
+                logits_output,
+                batch=batch,
+                ids=verify_ids_2d,
+                draft=draft_block,
+                info=sampling_info,
+                eligible=not folded_accept
+                and not run_compact
+                and layout is None
+                and host_tree is None,
+            )
         target_logits, info = verify.adjust(
             logits_output,
             host_tree=host_tree,
@@ -1393,19 +1419,31 @@ class DSparkWorkerV2(BaseSpecWorker):
         if folded_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
             assert not facts.edits_logits
-        accept = self._verify_executor.accept_and_finalize(
-            folded_accept=folded_accept,
-            bs=bs,
-            verify_ids_2d=verify_ids_2d,
-            target_logits=target_logits,
-            draft_block=draft_block,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            layout=layout,
-            prefix_lens=prefix_lens,
-            draft_tokens=draft_tokens,
-            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-        )
+        if owner_layout is not None:
+            accept = self._m31_owner.finalize(
+                owner_layout,
+                self._verify_executor,
+                ids=verify_ids_2d,
+                draft=draft_block,
+                info=sampling_info,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
+        else:
+            accept = self._verify_executor.accept_and_finalize(
+                folded_accept=folded_accept,
+                bs=bs,
+                verify_ids_2d=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                layout=layout,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(

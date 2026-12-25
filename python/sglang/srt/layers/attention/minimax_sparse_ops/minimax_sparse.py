@@ -168,6 +168,7 @@ def minimax_sparse_prefill(
     sm90_prefill_scratch: Optional[UnionTileFp8Scratch] = None,
     # The caller already ran sm90_prefill_admits for this layer.
     sm90_prefill_admitted: bool = False,
+    tp4_workspace=None,
 ):
     """Run MiniMax-M3 sparse prefill.
 
@@ -327,6 +328,7 @@ def minimax_sparse_prefill(
                     v_scale=v_scale,
                     out_quant=out_quant,
                     q_lens_cpu=seqlens_cpu,
+                    tp4_workspace=tp4_workspace,
                 )
             except GluonPrefillUnavailableError as err:
                 if isinstance(k_cache, Nvfp4Cache):

@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     """CUDA BF16 / FP8 sparse attention backend (Triton + optional fmha_sm100 MSA)."""
 
+    _prefill_indexer = None
+    _verify_indexer = None
+    _tp4_workspace = None
+
     def __init__(self, runner: ModelRunner):
         super().__init__(runner)
         self._native_sparse_ok = False
@@ -327,6 +331,13 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             prefix_lens = torch.zeros_like(seq_lens)
         return cu_seqlens, seq_lens, prefix_lens
 
+    def _get_prefill_meta(self, forward_batch: ForwardBatch) -> tuple:
+        cached = self._prefill_seqblock_meta
+        if cached is None or cached[0] is not forward_batch:
+            cached = self._build_prefill_meta(forward_batch)
+            self._prefill_seqblock_meta = cached
+        return cached
+
     def _build_prefill_meta(self, forward_batch: ForwardBatch) -> tuple:
         """What every sparse layer of one prefill shares: the unpadded token count,
         the SM90 kernels' plan, and (only without a plan) the generic block layout."""
@@ -445,10 +456,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             layer.layer_id, disable_value
         )
 
-        cached = self._prefill_seqblock_meta
-        if cached is None or cached[0] is not forward_batch:
-            cached = self._build_prefill_meta(forward_batch)
-            self._prefill_seqblock_meta = cached
+        cached = self._get_prefill_meta(forward_batch)
         (
             _,
             cu_seqlens,
@@ -479,6 +487,16 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         cached_topk_idx, want_topk, group = self._prepare_prefill_topk_reuse(
             forward_batch, layer.layer_id, disable_value
         )
+        if (
+            self._prefill_indexer is not None
+            and disable_value
+            and idx_q.shape == (self._prefill_indexer.num_valid_pages.numel(), 1, 128)
+        ):
+            cached_topk_idx = self._prefill_indexer(
+                idx_q, idx_k_cache, self.init_blocks, self.local_blocks
+            )
+        elif self._tp4_workspace is not None and idx_q.dtype == torch.float8_e4m3fn:
+            idx_q = idx_q.to(torch.bfloat16)
         if sm90_plan is not None and not sm90_prefill_admits(
             q=q,
             idx_q=idx_q,
@@ -547,6 +565,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             page_size=self.page_size,
             cached_topk_idx=cached_topk_idx,
             return_topk_idx=want_topk,
+            tp4_workspace=self._tp4_workspace,
             loc_mapping=self._loc_mapping,
             # A quantized O cannot take the DP padding rows appended below.
             out_quant=(out_quant if actual_num_tokens == original_num_tokens else ""),
@@ -708,6 +727,32 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             disable_value,
             attn_fn is not None,
         )
+
+        if (
+            self._verify_indexer is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and disable_value
+            and idx_q.shape[1:] == (1, 128)
+        ):
+            _cached_topk, out = self._verify_indexer.decode(
+                q,
+                k_cache,
+                v_cache,
+                idx_q,
+                idx_k_cache,
+                self.req_to_token,
+                forward_batch.req_pool_indices,
+                self.init_blocks,
+                self.local_blocks,
+                out_quant,
+                layer.q_scale_float,
+                layer.k_scale_float,
+                layer.v_scale_float,
+            )
+            if out is not None:
+                return None, out if isinstance(out, tuple) else out.reshape(
+                    q.shape[0], -1
+                )
 
         hisparse_swap_in_fn = None
         if self.hisparse_coordinator is not None:
