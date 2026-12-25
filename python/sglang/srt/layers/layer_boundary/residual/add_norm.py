@@ -21,6 +21,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import (
     is_flashinfer_allreduce_unavailable,
@@ -40,7 +41,6 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
     is_cuda,
@@ -60,7 +60,9 @@ _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 # The GPT-OSS FP8 dense path (hidden 2880) needs the HIP per-token norm-quant on gfx1250: the Triton
 # group quant pads the row to a power of two and needs group_size to divide it.
-_hip_per_token_norm_quant = not _is_gfx1250_supported or envs.SGLANG_GFX1250_GPT_OSS_DENSE_FP8.get()
+_hip_per_token_norm_quant = (
+    not _is_gfx1250_supported or envs.SGLANG_GFX1250_GPT_OSS_DENSE_FP8.get()
+)
 
 
 if _use_aiter:

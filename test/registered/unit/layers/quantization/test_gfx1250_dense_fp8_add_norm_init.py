@@ -20,9 +20,11 @@ _MOD = "sglang.srt.layers.layer_boundary.residual.add_norm"
 
 def _import_add_norm(gfx1250: bool, flag: str):
     sys.modules.pop(_MOD, None)
-    with mock.patch.dict(os.environ, {"SGLANG_GFX1250_GPT_OSS_DENSE_FP8": flag}), mock.patch.object(
-        srt_utils, "is_gfx1250_supported", return_value=gfx1250
-    ), mock.patch.object(srt_aiter, "use_aiter", return_value=False):
+    with (
+        mock.patch.dict(os.environ, {"SGLANG_GFX1250_GPT_OSS_DENSE_FP8": flag}),
+        mock.patch.object(srt_utils, "is_gfx1250_supported", return_value=gfx1250),
+        mock.patch.object(srt_aiter, "use_aiter", return_value=False),
+    ):
         return importlib.import_module(_MOD)
 
 
