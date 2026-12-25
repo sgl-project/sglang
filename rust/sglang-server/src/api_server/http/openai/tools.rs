@@ -37,6 +37,31 @@ pub(super) fn apply_tool_constraint(
 ) -> Result<(), String> {
     let constraint = tool_constraint(parser, tool_choice, tools, parallel_tool_calls)
         .map_err(|error| error.to_string())?;
+    // Python's `to_sampling_params`: the request's own output constraint wins
+    // over an automatic tool-call constraint, and cannot be combined with a
+    // forced one.
+    let constrained = [
+        &sampling.json_schema,
+        &sampling.regex,
+        &sampling.ebnf,
+        &sampling.structural_tag,
+    ]
+    .iter()
+    .any(|grammar| grammar.as_deref().is_some_and(|g| !g.is_empty()));
+    if constraint.is_some() && constrained {
+        if matches!(
+            tool_choice,
+            DynamoToolChoice::Required | DynamoToolChoice::Named(_)
+        ) {
+            return Err(
+                "tool_choice 'required' or a named tool cannot be combined with \
+                 response_format, regex, or ebnf: the tool-call constraint and the \
+                 output constraint cannot both be honored."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
     match constraint {
         Some(ToolConstraint::StructuralTag(tag)) => sampling.structural_tag = Some(tag),
         Some(ToolConstraint::JsonSchema(schema)) => sampling.json_schema = Some(schema),
