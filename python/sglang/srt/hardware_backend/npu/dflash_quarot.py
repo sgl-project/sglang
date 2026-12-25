@@ -99,7 +99,9 @@ def validate_dflash_quarot_draft_loader(
         )
 
 
-def _resolve_local_model_dir(model_config) -> Optional[Path]:
+def _resolve_local_model_dir(
+    model_config, *, download_dir: Optional[str] = None
+) -> Optional[Path]:
     model_path_str = getattr(model_config, "model_path", None)
     if not isinstance(model_path_str, str) or not model_path_str:
         return None
@@ -108,17 +110,22 @@ def _resolve_local_model_dir(model_config) -> Optional[Path]:
         return raw_path.resolve(strict=True)
     try:
         from huggingface_hub import snapshot_download
-
-        resolved_snapshot = snapshot_download(
-            model_path_str,
-            revision=getattr(model_config, "revision", None),
-            local_files_only=True,
-        )
-        resolved_path = Path(resolved_snapshot)
-        if resolved_path.is_dir():
-            return resolved_path.resolve(strict=True)
     except Exception:
         return None
+
+    revision = getattr(model_config, "revision", None)
+    cache_candidates = (download_dir, None) if download_dir else (None,)
+    for cache_dir in cache_candidates:
+        kwargs = {"revision": revision, "local_files_only": True}
+        if cache_dir is not None:
+            kwargs["cache_dir"] = cache_dir
+        try:
+            resolved_snapshot = snapshot_download(model_path_str, **kwargs)
+            resolved_path = Path(resolved_snapshot)
+            if resolved_path.is_dir():
+                return resolved_path.resolve(strict=True)
+        except Exception:
+            continue
     return None
 
 
@@ -151,6 +158,7 @@ def _inspect_draft_quarot_state(
     *,
     target_rotation_path: Path,
     hidden_size: int,
+    download_dir: Optional[str] = None,
 ) -> str:
     """Classify draft QuaRot alignment against the target's global rotation.
 
@@ -160,7 +168,9 @@ def _inspect_draft_quarot_state(
     """
     if draft_model_config is None:
         return "unrotated"
-    draft_path = _resolve_local_model_dir(draft_model_config)
+    draft_path = _resolve_local_model_dir(
+        draft_model_config, download_dir=download_dir
+    )
     if draft_path is None:
         return "unrotated"
 
@@ -241,6 +251,7 @@ def build_dflash_quarot_config(
     target_model_config,
     target_model,
     draft_model_config=None,
+    download_dir: Optional[str] = None,
 ) -> Optional[DFlashQuaRotConfig]:
     """Build DFlash QuaRot config for an unrotated draft paired with a ModelSlim QuaRot target."""
     parsed_mode = parse_dflash_quarot_mode(mode)
@@ -271,7 +282,9 @@ def build_dflash_quarot_config(
     if type(width) is not int or width <= 0:
         raise ValueError("DFlash QuaRot target hidden_size must be a positive integer")
 
-    target_path = _resolve_local_model_dir(target_model_config)
+    target_path = _resolve_local_model_dir(
+        target_model_config, download_dir=download_dir
+    )
     if target_path is None:
         if parsed_mode == "on":
             raise FileNotFoundError(
@@ -317,6 +330,7 @@ def build_dflash_quarot_config(
         draft_model_config,
         target_rotation_path=rotation_path,
         hidden_size=width,
+        download_dir=download_dir,
     )
     if draft_state == "mismatched":
         raise ValueError(

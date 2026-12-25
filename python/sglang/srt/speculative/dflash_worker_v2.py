@@ -774,12 +774,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                 validate_dflash_quarot_draft_loader,
             )
 
+            target_load_config = getattr(
+                target_worker.model_runner, "load_config", None
+            )
+            download_dir = getattr(target_load_config, "download_dir", None)
+            if download_dir is None:
+                download_dir = getattr(server_args, "download_dir", None)
             quarot_config = build_dflash_quarot_config(
                 device=self.device,
                 mode=quarot_mode,
                 target_model_config=target_worker.model_runner.model_config,
                 target_model=target_worker.model_runner.model,
                 draft_model_config=target_worker.model_runner.spec_aux_config.draft_model_config,
+                download_dir=download_dir,
             )
             if quarot_config is not None:
                 validate_dflash_quarot_draft_loader(
@@ -2665,8 +2672,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         if hidden_states.numel() == 0:
             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
 
+        draft_config = getattr(self.draft_model, "draft_config", None)
         if (
-            lm_head is self._sampling_lm_head
+            not getattr(draft_config, "has_own_lm_head", False)
+            and lm_head is self._sampling_lm_head
             and hasattr(self.draft_model, "rotate_hidden_for_target_lm_head")
         ):
             hidden_states = self.draft_model.rotate_hidden_for_target_lm_head(
@@ -4200,35 +4209,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
-        draft_ids = block_ids[:, :draft_block_size]
-        draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
-        if draft_mask_embedding is not None:
-            anchor_ids = block_ids[:, :1]
-            if self._full_embed_gpu is not None:
-                anchor_embed = torch.nn.functional.embedding(
-                    anchor_ids, self._full_embed_gpu
-                )
-            else:
-                anchor_embed = embed_module(anchor_ids)
-            if self._noise_embed_scale != 1.0:
-                anchor_embed = anchor_embed * self._noise_embed_scale
-            mask_embeds = (
-                draft_mask_embedding.to(anchor_embed.dtype)
-                .view(1, 1, -1)
-                .expand(bs, draft_block_size - 1, -1)
-            )
-            noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
-        else:
-            if self._full_embed_gpu is not None:
-                # A borrowed embedding may use target-wide collectives, while
-                # other DP replicas are idle or looking up different token IDs.
-                noise_embedding = torch.nn.functional.embedding(
-                    draft_ids, self._full_embed_gpu
-                )
-            else:
-                noise_embedding = embed_module(draft_ids)
-            if self._noise_embed_scale != 1.0:
-                noise_embedding = noise_embedding * self._noise_embed_scale
+        noise_embedding = self._build_draft_noise_embedding(
+            block_ids=block_ids,
+            draft_block_size=draft_block_size,
+            embed_module=embed_module,
+        )
         input_embeds = self._condition_draft_embeds(
             noise_embedding.view(-1, noise_embedding.shape[-1])
         )
@@ -4847,6 +4832,51 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _split_target_hidden(self, hidden):
         return hidden, None
+
+    def _build_draft_noise_embedding(
+        self,
+        *,
+        block_ids: torch.Tensor,
+        draft_block_size: int,
+        embed_module,
+    ) -> torch.Tensor:
+        bs = int(block_ids.shape[0])
+        draft_ids = block_ids[:, :draft_block_size]
+        draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
+        if draft_mask_embedding is not None:
+            anchor_ids = block_ids[:, :1]
+            if self._full_embed_gpu is not None:
+                anchor_embed = torch.nn.functional.embedding(
+                    anchor_ids, self._full_embed_gpu
+                )
+            else:
+                anchor_embed = embed_module(anchor_ids)
+            if self._noise_embed_scale != 1.0:
+                anchor_embed = anchor_embed * self._noise_embed_scale
+            mask_vec = draft_mask_embedding.to(anchor_embed.dtype)
+            if (
+                getattr(self.draft_model, "embed_tokens", None) is None
+                and hasattr(self.draft_model, "rotate_hidden_for_target_lm_head")
+            ):
+                mask_vec = self.draft_model.rotate_hidden_for_target_lm_head(
+                    mask_vec.unsqueeze(0)
+                )
+            mask_embeds = mask_vec.view(1, 1, -1).expand(
+                bs, draft_block_size - 1, -1
+            )
+            return torch.cat((anchor_embed, mask_embeds), dim=1)
+
+        if self._full_embed_gpu is not None:
+            # A borrowed embedding may use target-wide collectives, while
+            # other DP replicas are idle or looking up different token IDs.
+            noise_embedding = torch.nn.functional.embedding(
+                draft_ids, self._full_embed_gpu
+            )
+        else:
+            noise_embedding = embed_module(draft_ids)
+        if self._noise_embed_scale != 1.0:
+            noise_embedding = noise_embedding * self._noise_embed_scale
+        return noise_embedding
 
     def _fill_draft_block(self, batch: ScheduleBatch, block_ids: torch.Tensor) -> None:
         pass

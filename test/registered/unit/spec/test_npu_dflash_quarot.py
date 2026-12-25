@@ -356,6 +356,158 @@ class TestNpuDFlashQuaRot(CustomTestCase):
             expected_rot = torch.matmul(draft_h, q_bf16)
             self.assertTrue(torch.allclose(captured["hidden"], expected_rot))
 
+    def test_build_config_honors_download_dir_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_snapshot = Path(tmp) / "custom_cache" / "target_snap"
+            (custom_snapshot / "optional").mkdir(parents=True)
+            default_snapshot = Path(tmp) / "default_cache" / "target_snap"
+            default_snapshot.mkdir(parents=True)
+
+            q = _random_orthogonal(16, seed=13)
+            q_path = custom_snapshot / "optional" / "quarot.safetensors"
+            save_file({"global_rotation": q}, str(q_path))
+
+            desc = {
+                "is_rot_used": True,
+                "optional": {
+                    "quarot": {
+                        "rotation_map": {
+                            "global_rotation": "optional/quarot.safetensors"
+                        }
+                    }
+                },
+            }
+            target_cfg = SimpleNamespace(
+                model_path="org/quarot-target-hub-id",
+                revision="rev1",
+                hf_text_config=SimpleNamespace(hidden_size=16),
+            )
+            target_model = SimpleNamespace(
+                quant_config=SimpleNamespace(
+                    get_name=lambda: "modelslim",
+                    quant_description=desc,
+                )
+            )
+            custom_cache_dir = str(Path(tmp) / "custom_cache")
+
+            def fake_snapshot_download(repo_id, **kwargs):
+                if kwargs.get("cache_dir") == custom_cache_dir:
+                    return str(custom_snapshot)
+                return str(default_snapshot)
+
+            with patch(
+                "huggingface_hub.snapshot_download",
+                side_effect=fake_snapshot_download,
+            ) as mock_snap:
+                cfg = build_dflash_quarot_config(
+                    device="npu:0",
+                    mode="auto",
+                    target_model_config=target_cfg,
+                    target_model=target_model,
+                    download_dir=custom_cache_dir,
+                )
+
+            self.assertIsNotNone(cfg)
+            self.assertEqual(Path(cfg.rotation_path), q_path.resolve())
+            mock_snap.assert_called_once_with(
+                "org/quarot-target-hub-id",
+                revision="rev1",
+                local_files_only=True,
+                cache_dir=custom_cache_dir,
+            )
+
+    def test_eager_greedy_sample_skips_quarot_rotation_for_own_lm_head(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        h, vocab = 8, 6
+        q = _random_orthogonal(h, seed=21)
+        weight = torch.randn((vocab, h), dtype=torch.float32)
+        hidden = torch.randn((3, h), dtype=torch.float32)
+
+        def _make_worker(*, has_own_lm_head: bool):
+            draft_model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+            nn.Module.__init__(draft_model)
+            draft_model.register_buffer("_quarot_q", q, persistent=False)
+            draft_model.draft_config = SimpleNamespace(has_own_lm_head=has_own_lm_head)
+            lm_head = SimpleNamespace(weight=weight)
+            worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+            worker.draft_model = draft_model
+            worker._sampling_lm_head = lm_head
+            return worker, lm_head
+
+        # Borrowed target head: hidden states must be rotated by Q before matmul.
+        borrowed_worker, borrowed_head = _make_worker(has_own_lm_head=False)
+        got_borrowed = borrowed_worker._greedy_sample_from_vocab_parallel_head(
+            hidden_states=hidden, lm_head=borrowed_head
+        )
+        expected_borrowed = torch.argmax(torch.matmul(hidden @ q, weight.T), dim=-1)
+        self.assertTrue(torch.equal(got_borrowed, expected_borrowed))
+
+        # Draft-owned head: hidden states must stay in unrotated draft basis.
+        own_worker, own_head = _make_worker(has_own_lm_head=True)
+        got_own = own_worker._greedy_sample_from_vocab_parallel_head(
+            hidden_states=hidden, lm_head=own_head
+        )
+        expected_own = torch.argmax(torch.matmul(hidden, weight.T), dim=-1)
+        self.assertTrue(torch.equal(got_own, expected_own))
+
+    def test_standalone_mask_embedding_preserves_draft_basis_under_quarot(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        h = 16
+        q = _random_orthogonal(h, seed=31)
+        anchor_unrot = torch.randn((2, h), dtype=torch.float32)
+        target_table = anchor_unrot @ q  # rotated target embedding table
+        learned_mask = torch.randn((h,), dtype=torch.float32)
+
+        draft_model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+        nn.Module.__init__(draft_model)
+        draft_model.register_buffer("_quarot_q", q, persistent=False)
+        draft_model.embed_tokens = None
+        draft_model.mask_embedding = nn.Parameter(
+            learned_mask.clone(), requires_grad=False
+        )
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker.draft_model = draft_model
+        worker._full_embed_gpu = target_table
+        worker._noise_embed_scale = 1.0
+
+        block_ids = torch.tensor([[0, 99, 99], [1, 99, 99]], dtype=torch.long)
+        noise_embedding = worker._build_draft_noise_embedding(
+            block_ids=block_ids,
+            draft_block_size=3,
+            embed_module=None,
+        )
+        # DFlashDraftModel.forward() unrotates the full input_embeds tensor when
+        # borrowing target embeddings (embed_tokens is None).
+        recovered = draft_model.unrotate_target_embeds(
+            noise_embedding.view(-1, h)
+        ).view(2, 3, h)
+        torch.testing.assert_close(recovered[:, 0, :], anchor_unrot, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            recovered[:, 1:, :],
+            learned_mask.view(1, 1, h).expand(2, 2, h),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+        # When the draft owns embed_tokens, forward() does not unrotate, so
+        # standalone mask_embedding must remain unrotated as well.
+        draft_model.embed_tokens = nn.Embedding(4, h)
+        worker._full_embed_gpu = anchor_unrot
+        own_noise = worker._build_draft_noise_embedding(
+            block_ids=block_ids,
+            draft_block_size=3,
+            embed_module=None,
+        )
+        torch.testing.assert_close(
+            own_noise[:, 1:, :],
+            learned_mask.view(1, 1, h).expand(2, 2, h),
+            atol=1e-6,
+            rtol=1e-6,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
