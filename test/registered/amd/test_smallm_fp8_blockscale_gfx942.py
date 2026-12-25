@@ -108,6 +108,18 @@ class TestSmallMFp8PrebuiltGfx942(CustomTestCase):
                     if out is not None:
                         self.assertTrue(torch.equal(out, ref), tag)
 
+    def test_quantized_input_on_template_shapes(self):
+        # the shapes of B.SHAPES are served from a bf16 input only
+        for n, k in B.SHAPES:
+            wq, ws = _w(n, k)
+            for m in (1, 4, 16):
+                q, s = P._per1x128_quant()(_x(m, k, "range"))
+                xs = torch.as_strided(s.t().flatten(), s.shape, (1, m))
+                tag = f"{n=} {k=} {m=}"
+                self.assertIsNone(B.try_smallm_fp8_bs_linear(q, wq, ws, xs), tag)
+                ref = _default(q, wq, ws, xs)
+                self.assertTrue(torch.equal(_linear(q, wq, ws, xs), ref), tag)
+
     def test_graph_replay(self):
         for n, k in ((4096, 4096), (7168, 2048), (2560, 4096)):
             wq, ws = _w(n, k)
