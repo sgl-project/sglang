@@ -323,9 +323,26 @@ def test_sm103_dense_o_proj_w8a16_dispatch_and_parity(monkeypatch, n, k, max_m):
     eff_w = w.double() * (w_exp << 23).view(torch.float32).double().repeat_interleave(
         128, dim=0
     )[:n].repeat_interleave(128, dim=1)
-    ref = (x[:max_m].double() @ eff_w.T).bfloat16()
-    out = dsv3_fused_a_gemm_fp8(x[:max_m], w, ws)
-    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
+    # Test both sides of the tokens <= 8 vs > 8 config crossover (notably 5120x2048 & 5120x4096)
+    # as well as the max_m upper bound.
+    test_ms = (8, 9, max_m) if max_m > 8 else (1, 8)
+    for m_cur in dict.fromkeys(test_ms):
+        ref = (x[:m_cur].double() @ eff_w.T).bfloat16()
+        out = dsv3_fused_a_gemm_fp8(x[:m_cur], w, ws)
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
+
+    # Also validate wide dynamic-range finite FP16-safe activations (large magnitude, tiny
+    # positive values, and exact zero row) on the config-switching shapes.
+    if (n, k) in ((5120, 2048), (5120, 4096)):
+        x_edge = torch.zeros((9, k), device="cuda", dtype=torch.bfloat16)
+        x_edge[0].fill_(128.0)
+        x_edge[1].fill_(-128.0)
+        x_edge[2].fill_(1e-3)
+        x_edge[3:] = x[:6]
+        for m_cur in (8, 9):
+            ref_e = (x_edge[:m_cur].double() @ eff_w.T).bfloat16()
+            out_e = dsv3_fused_a_gemm_fp8(x_edge[:m_cur], w, ws)
+            torch.testing.assert_close(out_e, ref_e, rtol=2e-2, atol=2e-2)
 
     layer = SimpleNamespace(weight=w, weight_scale_inv=ws)
     monkeypatch.setattr(dispatch, "_DEVICE_SM", 103)

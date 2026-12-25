@@ -89,13 +89,22 @@ def blackwell_fp8_block_gemv(
 ) -> torch.Tensor:
     """Compute ``dequant(xq[M,K], xs) @ dequant(wq[N,K], ws).T`` in BF16 on SM10x.
 
+    Immutable weights and weight scales are prefetched before ``PDLWaitPrimary``
+    to overlap HBM latency with the tail of the upstream producer kernel; all
+    loads of upstream-produced activations (``xq``) and activation scales
+    (``xs``) are strictly ordered after ``PDLWaitPrimary``.
+
     Args:
         xq: Contiguous float8_e4m3fn activation tensor ``[M, K]``, ``1 <= M <= 16``,
-            ``K`` divisible by 128, 16-byte aligned (32-byte aligned uses 256-bit loads).
+            ``K`` divisible by 128, 16-byte aligned (32-byte aligned uses 256-bit
+            loads on CUDA 12.9+ / paired 128-bit loads on earlier toolkits).
         xs: Packed UE8M0 int32 activation scales ``[M, ceil(K/512)]`` with positive strides
             (e.g. DeepGEMM TMA-aligned column-major layout ``stride=(1, ceil_align(M, 4))``).
         wq: Contiguous float8_e4m3fn weight tensor ``[N, K]``, ``N`` divisible by 16.
         ws: Packed UE8M0 int32 weight scales ``[N, ceil(K/512)]`` with positive strides.
+            Every aligned 16-row tile along ``N`` must share the same scale (as in
+            standard 128-row block-replicated DeepGEMM weight scales; arbitrary
+            ``N``-offset slices crossing a 128-row block boundary are unsupported).
         out: Optional contiguous BF16 output tensor ``[M, N]`` (must not alias inputs).
     """
     if out is None:
