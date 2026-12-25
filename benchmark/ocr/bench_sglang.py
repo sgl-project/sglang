@@ -351,13 +351,12 @@ async def run_ocr_request(
             json=payload,
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as resp:
-            latency = time.perf_counter() - t0
             if resp.status != 200:
                 body = await resp.text()
                 return f"ERROR: HTTP {resp.status} – {body[:200]}", -1.0
             data = await resp.json()
             text = data["choices"][0]["message"].get("content") or ""
-            return text, latency
+            return text, time.perf_counter() - t0
     except asyncio.TimeoutError:
         return "ERROR: request timed out", -1.0
     except Exception:
