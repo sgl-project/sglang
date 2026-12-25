@@ -657,6 +657,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
+    _aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
     _aux_pending: bool = False
     _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
@@ -667,6 +668,12 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+
+    def cuda_graph_runners(self) -> list:
+        runners = super().cuda_graph_runners()
+        if self._aux_graph_runner is not None:
+            runners.append(self._aux_graph_runner)
+        return runners
 
     def __init__(
         self,
