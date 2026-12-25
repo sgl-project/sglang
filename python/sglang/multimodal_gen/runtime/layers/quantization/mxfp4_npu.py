@@ -46,8 +46,13 @@ _FRACTAL_NZ = 29
 
 
 def _to_nz(weight: torch.Tensor) -> torch.Tensor:
+    packed = weight.view(torch.int8)
+    # Layerwise prefetch can return a contiguous slice with a nonzero offset.
+    # npu_format_cast carries that offset into its smaller output storage.
+    if packed.storage_offset() != 0:
+        packed = packed.clone()
     return npu_data_move_ops.format_cast(
-        weight.view(torch.int8), _FRACTAL_NZ, customize_dtype=torch.int8
+        packed, _FRACTAL_NZ, customize_dtype=torch.int8
     )
 
 

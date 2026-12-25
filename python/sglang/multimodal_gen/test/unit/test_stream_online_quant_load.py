@@ -285,6 +285,10 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
         def cast(tensor, fmt, *, customize_dtype):
             self.assertEqual(fmt, 29)
             self.assertEqual(customize_dtype, torch.int8)
+            self.assertEqual(tensor.storage_offset(), 0)
+            torch.testing.assert_close(tensor, weight)
+            if weight.storage_offset() == 0:
+                self.assertEqual(tensor.data_ptr(), weight.data_ptr())
             packed = tensor.clone()
             nz_storage.add(packed.data_ptr())
             return packed
@@ -310,9 +314,14 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
             ops.dual_level_quant_matmul.side_effect = matmul
             method.apply(layer, x)
             move.format_cast.assert_not_called()
-            for transfers in (1, 2):
-                # Prefetch rebinds the existing parameter to a new ND buffer.
-                weight.data = torch.ones_like(weight)
+            # Layerwise prefetch binds contiguous views of a shared flat buffer.
+            slab = torch.arange(2 * weight.numel(), dtype=torch.int8)
+            for transfers, chunk in enumerate(slab.chunk(2), start=1):
+                weight.data = chunk.view_as(weight)
+                self.assertTrue(weight.is_contiguous())
+                self.assertEqual(
+                    weight.storage_offset(), (transfers - 1) * weight.numel()
+                )
                 nz_storage.clear()
                 method.apply(layer, x)
                 method.apply(layer, x)
