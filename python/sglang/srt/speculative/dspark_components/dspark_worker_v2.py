@@ -202,6 +202,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         from sglang.srt.models.dspark import _refresh_mxfp8_weight_cache
         from sglang.srt.models.dspark_mla import MLADSparkModel
 
+        if (commit := getattr(self.draft_model, "fused_commit_kv", None)) is not None:
+            commit.refresh_weights()
         if isinstance(self.draft_model, MLADSparkModel):
             head = self.draft_model.lm_head
             if head is not None:
