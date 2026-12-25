@@ -11,7 +11,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
 )
 from sglang.srt.runtime_context import get_context, get_exec
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_gfx942_supported, is_hip
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -19,6 +19,11 @@ _is_hip = is_hip()
 BLOCK_SIZE_K = 64
 INDEX_HEAD_DIM = 128
 KPOOL_SCORE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _clear_fp8_neg_zero() -> bool:
+    """gfx942 reads the index cache as FNUZ e4m3, where the OCP -0 byte 0x80 is NaN."""
+    return is_gfx942_supported()
 
 
 def _preshuffle_tile() -> int:
@@ -1124,6 +1129,7 @@ def kpool_softmax_rotate_write_cache(
         HEAD_DIM=slot_k.shape[2],
         S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
+        CLEAR_NEG_ZERO=_clear_fp8_neg_zero(),
         HAS_WRITE_MASK=has_write_mask,
         RETURN_COMPRESSED=return_compressed,
         WRITE_CACHE=write_cache,
@@ -1220,9 +1226,21 @@ def kpool_decode_update_and_maybe_write_cache(
         BLOCK_TABLE_COLS=block_tables.shape[1],
         S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
+        CLEAR_NEG_ZERO=_clear_fp8_neg_zero(),
         BLOCK_D=triton.next_power_of_2(tail_k.shape[2]),
         INDEX_PAGE_SIZE=pool.index_page_size,
     )
+
+
+@triton.jit
+def _clear_neg_zero_fp8(x, CLEAR_NEG_ZERO: tl.constexpr):
+    """With CLEAR_NEG_ZERO, map every fp32 value that the OCP e4m3 cast rounds to a
+    zero byte to +0, so the store never writes -0 (0x80, NaN as FNUZ); otherwise
+    return x unchanged. The fp8 store still does the one cast."""
+    if CLEAR_NEG_ZERO:
+        # Round-to-nearest-even sends |x| <= 2**-10 (half the smallest subnormal) to 0.
+        x = tl.where(tl.abs(x) <= 0.0009765625, 0.0, x)
+    return x
 
 
 @triton.jit
@@ -1270,6 +1288,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEG_ZERO: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
     RETURN_COMPRESSED: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
@@ -1339,6 +1358,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
 
     quantized = x / scale
     quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
+    quantized = _clear_neg_zero_fp8(quantized, CLEAR_NEG_ZERO)
 
     if WRITE_CACHE:
         loc = tl.load(loc_ptr + row, mask=do_write, other=0)
@@ -1402,6 +1422,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEG_ZERO: tl.constexpr,
     BLOCK_D: tl.constexpr,
     INDEX_PAGE_SIZE: tl.constexpr,
 ):
@@ -1501,6 +1522,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
 
         quantized = x / scale
         quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
+        quantized = _clear_neg_zero_fp8(quantized, CLEAR_NEG_ZERO)
 
         pool_id = safe_pos // POOL_SIZE
         pool_page_group = pool_id // INDEX_PAGE_SIZE
@@ -1540,7 +1562,9 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
 
 
 @triton.jit
-def _hadamard_quantize_fp8(acc, denom, ROUND_SCALE: tl.constexpr):
+def _hadamard_quantize_fp8(
+    acc, denom, ROUND_SCALE: tl.constexpr, CLEAR_NEG_ZERO: tl.constexpr
+):
     x = (acc / denom).to(tl.bfloat16).to(tl.float32)
     x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
@@ -1552,7 +1576,7 @@ def _hadamard_quantize_fp8(acc, denom, ROUND_SCALE: tl.constexpr):
         scale = absmax * fp8_max_inv
 
     quantized = tl.minimum(tl.maximum(x / scale, -448.0), 448.0)
-    return quantized, scale
+    return _clear_neg_zero_fp8(quantized, CLEAR_NEG_ZERO), scale
 
 
 @triton.jit
@@ -1581,6 +1605,7 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEG_ZERO: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     INDEX_PAGE_SIZE: tl.constexpr,
@@ -1622,7 +1647,7 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
         acc = acc * rescale + k * prob
         m = new_m
 
-    quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+    quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE, CLEAR_NEG_ZERO)
 
     loc = tl.load(loc_ptr + row)
     loc_page_index = loc // INDEX_PAGE_SIZE
@@ -1706,6 +1731,7 @@ def kpool_assemble_softmax_rotate_write_cache(
         HEAD_DIM=INDEX_HEAD_DIM,
         S_OFFSET_NBYTES_IN_PAGE=index_page_size * INDEX_HEAD_DIM,
         ROUND_SCALE=round_scale,
+        CLEAR_NEG_ZERO=_clear_fp8_neg_zero(),
         HAS_WRITE_MASK=has_write_mask,
         BLOCK_D=triton.next_power_of_2(INDEX_HEAD_DIM),
         INDEX_PAGE_SIZE=index_page_size,
@@ -1807,11 +1833,12 @@ def _rotate_quant_query_head(
     Q_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEG_ZERO: tl.constexpr,
 ):
     # act_quant(rotate_activation(q)) and the head-gate scaling of query head i
     # (token row i // Q_HEADS).
     x = tl.load(q_ptr + i * HEAD_DIM + offs).to(tl.float32)
-    quantized, scale = _hadamard_quantize_fp8(x, 1.0, ROUND_SCALE)
+    quantized, scale = _hadamard_quantize_fp8(x, 1.0, ROUND_SCALE, CLEAR_NEG_ZERO)
     tl.store(q_fp8_ptr + i * HEAD_DIM + offs, quantized)
     tl.store(q_scale_ptr + i, scale)
     w = tl.load(head_w_ptr + (i // Q_HEADS) * head_w_stride_0 + i % Q_HEADS)
@@ -1861,6 +1888,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEG_ZERO: tl.constexpr,
     HAS_EFFECTIVE_N: tl.constexpr,
     MAX_CLOSED_POOLS: tl.constexpr,
     KEY_LN: tl.constexpr,
@@ -1887,6 +1915,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                 Q_HEADS,
                 HEAD_DIM,
                 ROUND_SCALE,
+                CLEAR_NEG_ZERO,
             )
             return
 
@@ -1956,7 +1985,9 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                 acc = acc * rescale + k_ld * prob
                 m = new_m
 
-            quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+            quantized, scale = _hadamard_quantize_fp8(
+                acc, denom, ROUND_SCALE, CLEAR_NEG_ZERO
+            )
             loc = tl.load(write_loc_ptr + b * write_loc_stride_0 + p)
             loc_page_index = loc // INDEX_PAGE_SIZE
             loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
@@ -2104,6 +2135,7 @@ def kpool_write_tail_and_maybe_compress(
         PRESHUFFLE_TILE=_preshuffle_tile(),
         S_OFFSET_NBYTES_IN_PAGE=index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
+        CLEAR_NEG_ZERO=_clear_fp8_neg_zero(),
         HAS_EFFECTIVE_N=effective_n_per_batch is not None,
         MAX_CLOSED_POOLS=max_closed_pools,
         KEY_LN=key_norm is not None,
