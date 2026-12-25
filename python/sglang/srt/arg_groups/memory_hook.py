@@ -115,6 +115,7 @@ def handle_gpu_memory_settings(server_args: Any):
       The coefficient 1.5 is a heuristic value, in the future, we can do better estimation by looking at the model types, hidden sizes or even do a dummy run.
     """
     from sglang.srt.arg_groups.cuda_graph_hook import (
+        apply_deepep_adjustments,
         generate_cpu_graph_batch_sizes,
         generate_decode_cuda_graph_batch_sizes,
         generate_prefill_cuda_graph_batch_sizes,
@@ -251,6 +252,8 @@ def handle_gpu_memory_settings(server_args: Any):
             "_handle_gpu_memory_settings",
             cuda_graph_config=cuda_graph_config,
         )
+
+    apply_deepep_adjustments(server_args)
 
     # ------------------------------------------------------------------
     # Symmetric-memory preallocation
