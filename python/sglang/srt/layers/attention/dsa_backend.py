@@ -601,6 +601,7 @@ _DSA_NOPE_PT_FUSED = os.environ.get("SGLANG_OPT_DSA_NOPE_PT_FUSED", "0").strip()
 
 
 _H26_PT_LOGGED = [False]
+_H26_FMHA_ONE_ROW_SMS = int(os.environ.get("SGLANG_OPT_H26_FMHA_ONE_ROW_SMS", "0") or 0)
 
 
 def _padded_sparse_top_k(top_k: int) -> int:
@@ -5267,12 +5268,30 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
-        out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
-            query=q,
-            block_tables=block_tables,
-            seq_lens=seq_lens,
-            **attention_kwargs,
-        )
+        if _H26_FMHA_ONE_ROW_SMS > 0 and batch_size == 1:
+            # SGLANG_OPT_H26_FMHA_ONE_ROW_SMS: a one-row sparse decode (the draft's decode steps at B=1) is
+            # launched as if the GPU had this many SMs; at 16 heads 120 runs 1.4 us faster than 152 with a
+            # bit-identical output (kb-h26 bench_fmha); the launcher reads the count at call time.
+            import flashinfer.mla._core as _fi_mla_core
+
+            _orig_sms = _fi_mla_core.get_device_sm_count
+            _fi_mla_core.get_device_sm_count = lambda _d: _H26_FMHA_ONE_ROW_SMS
+            try:
+                out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                    query=q,
+                    block_tables=block_tables,
+                    seq_lens=seq_lens,
+                    **attention_kwargs,
+                )
+            finally:
+                _fi_mla_core.get_device_sm_count = _orig_sms
+        else:
+            out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+                query=q,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                **attention_kwargs,
+            )
         if kernel_heads != layer.tp_q_head_num:
             out = out[..., : layer.tp_q_head_num, :].contiguous()
         return _restore_live_rows(out, row_plan)
