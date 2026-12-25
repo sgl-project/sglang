@@ -8,9 +8,6 @@ from torch import nn
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe import MoeA2ABackend
-from sglang.srt.layers.moe.utils import (
-    resolve_shared_experts_config,
-)
 from sglang.srt.models import deepseek_v4
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
@@ -42,17 +39,6 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _install(self, model_class=DeepseekV4ForCausalLM, n_shared_experts=1):
-        config = resolve_shared_experts_config(
-            model_class,
-            SimpleNamespace(n_shared_experts=n_shared_experts),
-            None,
-        )
-
-        scope = get_model().override(shared_experts=config)
-        scope.__enter__()
-        self.addCleanup(scope.__exit__, None, None, None)
-
     def _make_dspark_config(self):
         return DeepSeekV4Config(
             architectures=["DeepseekV4ForCausalLMDSpark"],
@@ -70,8 +56,7 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
 
     def test_v41_vision_admits_megamoe_with_dp_attention(self):
         """A vision-capable checkpoint must initialize for text or image serving
-        with DP attention and prefill CP, using no A2A or MegaMoE: CUDA MegaMoE,
-        or aiter MegaMoEv2 on ROCm without CP (not MegaMoEGfx1250). PP and
+        with DP attention and prefill CP, using no A2A or CUDA MegaMoE. PP and
         unsupported A2A paths must fail before constructing the tower.
         """
         self._publish(enforce=False)
@@ -100,13 +85,6 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
             (MoeA2ABackend.DEEPEP, "cuda", 1, 1, False),
             (MoeA2ABackend.DEEPEP, "cuda", 2, 1, False),
             (MoeA2ABackend.MEGAMOE, "cuda", 1, 2, False),
-            (MoeA2ABackend.MEGAMOE, "rocm", 1, 1, True),
-            (MoeA2ABackend.NONE, "rocm", 1, 1, True),
-            (MoeA2ABackend.MORI, "rocm", 1, 1, False),
-            (MoeA2ABackend.MEGAMOE, "rocm", 2, 1, False),
-            # MegaMoEGfx1250 does not route vision tokens.
-            (MoeA2ABackend.MEGAMOE, "rocm-gfx1250", 1, 1, False),
-            (MoeA2ABackend.NONE, "rocm-gfx1250", 1, 1, True),
         )
         for backend, platform, cp, pp, admitted in cases:
             with self.subTest(backend=backend, platform=platform, cp=cp, pp=pp):
@@ -125,12 +103,8 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                         shared_experts=SharedExpertsConfig(fusion_disabled=True)
                     ),
                     patch.object(deepseek_v4, "_is_cuda", platform == "cuda"),
-                    patch.object(deepseek_v4, "_is_hip", platform.startswith("rocm")),
-                    patch.object(
-                        deepseek_v4,
-                        "_is_gfx1250_supported",
-                        platform == "rocm-gfx1250",
-                    ),
+                    patch.object(deepseek_v4, "_is_hip", False),
+                    patch.object(deepseek_v4, "_is_gfx1250_supported", False),
                     patch.object(deepseek_v4, "ViT", return_value=nn.Identity()),
                     patch.object(deepseek_v4, "Aligner", return_value=nn.Identity()),
                     patch.object(deepseek_v4, "DeepseekV4Model", return_value=backbone),

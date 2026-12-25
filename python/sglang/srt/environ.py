@@ -1461,6 +1461,9 @@ class Envs:
     # Its fp8 Q scale: 1 casts Q unscaled (as the gfx950 asm path does),
     # 0 takes a dynamic per-tensor scale at the cost of a reduction per layer.
     SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q = EnvBool(True)
+    # Under DCP with --dcp-replicate-q-proj, run its RoPE, fp8 Q row and owned
+    # KV write as one AITER kernel instead of the pool path's separate launches.
+    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE = EnvBool(False)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
