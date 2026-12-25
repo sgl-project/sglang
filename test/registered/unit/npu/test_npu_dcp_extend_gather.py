@@ -1,8 +1,9 @@
 """Unit tests for sglang.srt.hardware_backend.npu.dcp_extend_gather."""
 
+import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -88,6 +89,77 @@ class TestGatherBuffer(CustomTestCase):
         bigger = g.dcp_extend_gather_buffer("x", ref, 5)
         self.assertEqual(bigger.shape, (5, 4))
         self.assertNotEqual(bigger.data_ptr(), buf.data_ptr())
+
+    def test_aligned_capacity_reuses_across_one_row_growth(self):
+        ref = torch.empty(1, 4)
+        buf = g.dcp_extend_gather_buffer("aligned", ref, 5, capacity_alignment=8)
+        self.assertEqual(buf.shape, (5, 4))
+        for rows in (6, 7, 8):
+            view = g.dcp_extend_gather_buffer(
+                "aligned", ref, rows, capacity_alignment=8
+            )
+            self.assertEqual(view.shape[0], rows)
+            self.assertEqual(view.data_ptr(), buf.data_ptr())
+        bigger = g.dcp_extend_gather_buffer("aligned", ref, 9, capacity_alignment=8)
+        self.assertNotEqual(bigger.data_ptr(), buf.data_ptr())
+        self.assertEqual(next(iter(g._dcp_extend_gather_buffers.values())).shape[0], 16)
+
+
+class TestPackedSendReuse(TestGatherBuffer):
+    def test_reuse_and_padding(self):
+        plan = g.plan_dcp_packed_read(13, 3, 4, 2)
+        source = torch.arange(60, dtype=torch.float32).view(10, 6)
+        for rank, rows in enumerate(plan.local_lens):
+            indices = torch.arange(rows - 1, -1, -1, dtype=torch.int64)
+            send = g.dcp_packed_send_into(source, indices, plan, rank, "send")
+            self.assertTrue(torch.equal(send[:rows, 0], source[indices]))
+            self.assertEqual(send[rows:].count_nonzero().item(), 0)
+            if rank == 0:
+                ptr = send.data_ptr()
+            else:
+                self.assertEqual(send.data_ptr(), ptr)
+
+
+class TestPackedPrefetchSchedule(CustomTestCase):
+    def test_single_slot_prefetch_after_attention(self):
+        from sglang.srt.hardware_backend.npu.modules import (
+            deepseek_v2_attention_mla_npu as mla,
+        )
+
+        pool = SimpleNamespace(k_buffer=[None, None], layer_num=2, start_layer=0)
+        m = SimpleNamespace(layer_id=0)
+        metadata = SimpleNamespace(packed_pending=None, packed_started=False)
+        plan = object()
+        self.enterContext(patch.object(mla.torch, "npu", create=True))
+        with (
+            patch.object(mla, "is_tbo_enabled", return_value=False),
+            patch.dict(os.environ, TORCH_HCCL_BLOCKING_WAIT="0"),
+            mla.envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.override(True),
+            mla.envs.SGLANG_NPU_DCP_GATHER_PREFETCH.override(True),
+        ):
+            prefetcher = mla._DcpGatherPrefetcher()
+        prefetcher._supports_direct_send = Mock(return_value=True)
+        prefetcher._gather_prefix = Mock(
+            side_effect=lambda m, metadata, plan, layer: (layer, Mock(), Mock(), Mock())
+        )
+        with (
+            patch.object(mla, "get_token_to_kv_pool", return_value=pool),
+            patch.object(mla.torch.npu, "current_stream", return_value=Mock()),
+            patch.object(mla, "_write_packed_extend_tail"),
+        ):
+            prefetcher.prime(m, metadata, plan)
+            prefetcher.take(m, metadata, plan, None, None)
+            self.assertEqual(prefetcher._gather_prefix.call_count, 1)
+            self.assertIsNone(metadata.packed_pending)
+            prefetcher.finish(m, metadata, plan)
+            self.assertEqual(prefetcher._gather_prefix.call_count, 2)
+            self.assertEqual(metadata.packed_pending[0], 1)
+            m.layer_id = 1
+            prefetcher.prime(m, metadata, plan)
+            prefetcher.take(m, metadata, plan, None, None)
+            prefetcher.finish(m, metadata, plan)
+            self.assertEqual(prefetcher._gather_prefix.call_count, 2)
+            self.assertIsNone(metadata.packed_pending)
 
 
 class TestPlan(CustomTestCase):

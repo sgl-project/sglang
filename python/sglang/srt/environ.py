@@ -1513,6 +1513,15 @@ class Envs:
     # DCP extend on NPU: rows per prefix-gather collective, capping the scratch.
     # <= 0 gathers the whole prefix in one.
     SGLANG_NPU_DCP_EXTEND_GATHER_PIECE_ROWS = EnvInt(1 << 18)
+    # Packed DCP gather (#52616): 1 = monolithic; 8 is the upstream default.
+    SGLANG_NPU_DCP_GATHER_CHUNKS = EnvInt(8)
+    SGLANG_NPU_DCP_GATHER_PREFETCH = EnvBool(True)
+    # Opt-in A5 attention collective and eager DSA length-cache optimizations.
+    SGLANG_NPU_DSA_OPTIMIZE_REDUCE_SCATTER = EnvBool(False)
+    SGLANG_NPU_DSA_CACHE_QUERY_LENS = EnvBool(False)
+    SGLANG_NPU_DCP_REUSE_GATHER_SEND = EnvBool(False)
+    # Reuse a single packed output slot after sparse attention completes.
+    SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER = EnvBool(False)
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
@@ -1530,6 +1539,11 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    SGLANG_NPU_A5_MEGAMOE_SHARED_EXPERT_OPT = EnvBool(False)
+    # Zero runs the optimized shared expert in one full-batch call.
+    SGLANG_NPU_A5_SHARED_EXPERT_TILE_ROWS = EnvInt(0)
+    # Opt-in overlap with routing only; join before native MegaMoE.
+    SGLANG_NPU_A5_SHARED_EXPERT_OVERLAP = EnvBool(False)
 
     # ===================================================================
     # Quantization

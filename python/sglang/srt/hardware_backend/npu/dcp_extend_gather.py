@@ -84,6 +84,8 @@ class NPUDecodeContextParallelMetadata(DecodeContextParallelMetadata):
     # The next packed prefix and the event that makes it readable.
     packed_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor, torch.Event]] = None
     packed_started: bool = False
+    # Converted once per packed forward, consumed on the gather stream.
+    packed_prefix_indices: Optional[torch.Tensor] = None
     # Keep logical positions for index sharing and reuse their packed mapping.
     packed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
     # Cached rank-major kv lens for the packed read; see dcp_packed_kv_lens.
@@ -152,7 +154,18 @@ def dcp_extend_gathers_kv(
 _dcp_extend_gather_buffers: Dict[Tuple, torch.Tensor] = {}
 
 
-def dcp_extend_gather_buffer(name: str, ref: torch.Tensor, rows: int) -> torch.Tensor:
+# Align packed capacity to one typical prefill chunk. Local sends are smaller.
+PACKED_GATHER_CAPACITY_ROWS = 32768
+PACKED_SEND_CAPACITY_ROWS = 4096
+
+
+def _round_capacity(rows: int, alignment: int) -> int:
+    return ((rows + alignment - 1) // alignment) * alignment
+
+
+def dcp_extend_gather_buffer(
+    name: str, ref: torch.Tensor, rows: int, *, capacity_alignment: int = 1
+) -> torch.Tensor:
     """A reusable ``rows``-row buffer shaped and typed like ``ref``. Grow-only.
 
     Allocated per layer, the peak moved with whatever the allocator held when a
@@ -165,15 +178,43 @@ def dcp_extend_gather_buffer(name: str, ref: torch.Tensor, rows: int) -> torch.T
         # Drop every reference first, or the peak is briefly both buffers.
         _dcp_extend_gather_buffers.pop(key, None)
         buf = None
-        buf = torch.empty((rows, *ref.shape[1:]), dtype=ref.dtype, device=ref.device)
+        capacity = _round_capacity(rows, capacity_alignment)
+        buf = torch.empty(
+            (capacity, *ref.shape[1:]), dtype=ref.dtype, device=ref.device
+        )
         _dcp_extend_gather_buffers[key] = buf
         logger.info(
             "DCP extend gather buffer %r reserved: %d rows, %.3f GiB",
             name,
-            rows,
+            capacity,
             buf.numel() * buf.element_size() / (1 << 30),
         )
     return buf[:rows]
+
+
+def dcp_packed_send_into(
+    source: torch.Tensor,
+    indices: torch.Tensor,
+    plan: DcpPackedReadPlan,
+    rank: int,
+    name: str,
+) -> torch.Tensor:
+    """Read directly into reusable, padded rank-local send storage.
+
+    The caller owns one ordered gather stream and must wait for all collective
+    work on that stream before reusing this buffer. Only the padding is zeroed.
+    """
+    local_rows = plan.local_lens[rank]
+    if indices.numel() != local_rows:
+        raise ValueError("DCP packed prefix indices do not match the read plan")
+    send = dcp_extend_gather_buffer(
+        name, source, plan.send_rows, capacity_alignment=PACKED_SEND_CAPACITY_ROWS
+    )
+    if local_rows:
+        torch.index_select(source, 0, indices, out=send[:local_rows])
+    if local_rows < plan.send_rows:
+        send[local_rows:].zero_()
+    return send.unsqueeze(1)
 
 
 _piece_rows = envs.SGLANG_NPU_DCP_EXTEND_GATHER_PIECE_ROWS.get()
@@ -398,7 +439,7 @@ def dcp_issue_gather_chunks(
     monolithic gather was one 9-16 ms AIV kernel (93% MTE2) that starved the
     compute stream's own AIV work for its whole flight; N sub-collectives of
     roughly 1-2 ms leave the inter-collective windows in which that work runs.
-    See _DCP_GATHER_CHUNKS in layers/dcp/layout.py for the measurement.
+    See the packed gather plan in layers/dcp/layout.py for the measurement.
 
     Wait for each chunk on the calling stream before it records the ready
     event. HCCL's default wait enqueues a completion dependency on that stream.
@@ -459,6 +500,15 @@ def runtime_gather_reserve_bytes(
     cycle = page_size * dcp_size
     padded_context = context_tokens + page_size * (dcp_size - 1)
     local_rows = ((context_tokens + cycle - 1) // cycle) * page_size
+    # Keep the two-slot budget even for single-buffer mode: the saved HBM
+    # stays available for runtime workspaces rather than enlarging the KV pool.
+    # Also cover alignment when either experimental path is enabled.
+    if (
+        envs.SGLANG_NPU_DCP_REUSE_GATHER_SEND.get()
+        or envs.SGLANG_NPU_DCP_SINGLE_GATHER_BUFFER.get()
+    ):
+        padded_context = _round_capacity(padded_context, PACKED_GATHER_CAPACITY_ROWS)
+        local_rows = _round_capacity(local_rows, PACKED_SEND_CAPACITY_ROWS)
     prefix_bytes = 2 * padded_context * prefix_row_bytes
     local_sends = 4 * local_rows * prefix_row_bytes
     # Native EP kernels also need non-Torch memory.

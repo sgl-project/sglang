@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import dcp_extend_gather
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     DcpExtendGatherPlan,
@@ -31,7 +32,6 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     dcp_issue_gather_chunks,
     dcp_packed_kv_lens,
 )
-from sglang.srt.layers.dcp import layout
 from sglang.srt.layers.dcp.layout import (
     DcpPackedReadPlan,
     plan_dcp_packed_read,
@@ -145,14 +145,19 @@ class TestRemapTopkToPacked(unittest.TestCase):
 
 
 class TestChunkCountSeam(unittest.TestCase):
-    def test_chunk_constant_reaches_the_plan(self):
-        # layout.py holds the chunk count in a module constant so tests can
-        # probe other layouts; if the plan stopped reading it, every layout
-        # probe above would silently exercise the shipped constant only. The
-        # per-position layout itself is pinned by TestPackedRowOf.
-        with patch.object(layout, "_DCP_GATHER_CHUNKS", 1):
-            plan = plan_dcp_packed_read(64, 16, 4)
-        self.assertEqual(plan.chunks, 1)
+    def test_configured_chunks_reach_plan_and_remap(self):
+        positions = torch.arange(80, dtype=torch.int32).unsqueeze(0)
+        for chunks in (0, 1, 2, 4, 8, 16, 32):
+            with (
+                self.subTest(chunks=chunks),
+                envs.SGLANG_NPU_DCP_GATHER_CHUNKS.override(chunks),
+            ):
+                plan = plan_dcp_packed_read(64, 16, 4)
+                self.assertEqual(plan.chunks, max(1, min(chunks, 16)))
+                self.assertEqual(
+                    remap_topk_to_packed(positions, plan).flatten().tolist(),
+                    [packed_row_of(p, plan) for p in range(80)],
+                )
 
 
 class TestPlanSizes(unittest.TestCase):

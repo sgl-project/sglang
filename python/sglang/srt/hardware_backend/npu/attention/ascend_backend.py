@@ -64,6 +64,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_query_lens,
     dsa_token_shard_key_lens,
     get_dsa_token_shard_plan,
+    npu_dsa_extend_query_lens,
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import DsaTokenShardPlan
 from sglang.srt.layers.attention.dsa.utils import (
@@ -2653,7 +2654,7 @@ class AscendAttnBackend(AttentionBackend):
             elif self.forward_metadata.actual_seq_lengths_q is not None:
                 actual_seq_qlen = self.forward_metadata.actual_seq_lengths_q
             else:
-                actual_seq_qlen = torch.cumsum(forward_batch.extend_seq_lens, dim=0)
+                actual_seq_qlen = npu_dsa_extend_query_lens(forward_batch)
         else:
             if self.forward_metadata.actual_seq_lengths_q is None:
                 if (

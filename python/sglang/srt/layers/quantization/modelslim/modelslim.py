@@ -274,6 +274,53 @@ class ModelSlimConfig(QuantizationConfig):
 
         self.quant_description = quant_config
 
+    def can_fuse_shared_expert(self) -> bool:
+        """Require compatible shared/routed recipes before remapping weights.
+
+        ModelSlim describes each weight separately. Compare corresponding
+        projections within each MoE block, including mapped names and every
+        described routed expert. Missing descriptions are not evidence that
+        a quantized routed weight and a shared weight are compatible.
+        """
+        pattern = re.compile(
+            r"^(?P<block>.*?)(?:^|\.)(?P<kind>shared_experts|experts)"
+            r"(?:\.\d+)?\.(?P<proj>gate_proj|up_proj|down_proj|"
+            r"gate_up_proj|w1|w2|w3|w13)\.weight$"
+        )
+        projections = {
+            "gate_proj": ("gate",),
+            "up_proj": ("up",),
+            "down_proj": ("down",),
+            "w1": ("gate",),
+            "w3": ("up",),
+            "w2": ("down",),
+            "gate_up_proj": ("gate", "up"),
+            "w13": ("gate", "up"),
+        }
+        blocks = {}
+        for name, scheme in self.quant_description.items():
+            if not isinstance(name, str) or not isinstance(scheme, str):
+                continue
+            match = pattern.fullmatch(name)
+            if match is None:
+                continue
+            block, kind, proj = match.group("block", "kind", "proj")
+            recipes = blocks.setdefault(block, {}).setdefault(kind, {})
+            for part in projections[proj]:
+                recipes.setdefault(part, set()).add(scheme)
+        for block in blocks.values():
+            shared = block.get("shared_experts", {})
+            routed = block.get("experts", {})
+            for part in ("gate", "up", "down"):
+                # A missing linear declaration means FLOAT in ModelSlim.
+                # For quantized routed weights, fail closed on missing or
+                # conflicting metadata on either side of the fused slot.
+                shared_schemes = shared.get(part, {"FLOAT"})
+                routed_schemes = routed.get(part, {"FLOAT"})
+                if len(shared_schemes) != 1 or shared_schemes != routed_schemes:
+                    return False
+        return True
+
     def configure_kv_cache_quantization(self, dtype):
         """Set this model's requested KV cache dtype."""
         self.requested_kv_cache_dtype = dtype
