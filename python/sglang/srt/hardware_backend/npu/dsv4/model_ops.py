@@ -2,12 +2,13 @@
 
 import torch
 
+from sglang.srt.hardware_backend.npu.dsv4 import dspark_commit
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_mhc as mhc
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope as rope
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
 __all__ = [
-    "make_dspark_commit_kv",
+    "dspark_commit",
     "mhc",
     "rope",
     "uses_stage_local_draft_weights",
@@ -17,16 +18,6 @@ __all__ = [
     "supports_engram_host_uva",
     "make_engram_offload_backend",
 ]
-
-
-def make_dspark_commit_kv(model):
-    from sglang.srt.environ import envs
-
-    if not envs.SGLANG_NPU_DSV4_FUSED_COMMIT_KV.get():
-        return None
-    from sglang.srt.hardware_backend.npu.dsv4.dspark_commit import build_commit
-
-    return build_commit(model)
 
 
 def uses_stage_local_draft_weights() -> bool:
