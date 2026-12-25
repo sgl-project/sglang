@@ -528,7 +528,7 @@ MPS and does not read them.
 | `SGLANG_FORCE_MM_KV_NAMESPACE` | Name every media identity of a request in its KV namespace, so requests share KV only with identical media lists. | `false` |
 | `SGLANG_MM_AVOID_RETOKENIZE` | For pre-tokenized (list[int]) multimodal prompts, preserve the user's original tokens to avoid retokenization drift. | `true` |
 | `SGLANG_VIT_ENABLE_CUDA_GRAPH` | Capture the vision encoder (ViT) in a CUDA graph. | `false` |
-| `SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY` | Maximum number of ViT CUDA graphs (one per attention layout) to capture; later layouts run the same code without a graph. | `32` |
+| `SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY` | Maximum number of graphs (one per attention layout) the ViT graph runner of the Qwen2.5-VL and Qwen3-VL families captures; later layouts run the same code without a graph. | `32` |
 | `SGLANG_USE_IPC_POOL_HANDLE_CACHE` | When CUDA IPC multimodal feature transport is selected, reuse mappings to its existing bounded pool. This does not enable CUDA IPC transport or reserve another pool. | `true` |
 | `SGLANG_MM_FEATURE_CACHE_MB` | Size (MB) of the multimodal feature cache. | `1024` |
 | `SGLANG_MM_ITEM_MEM_POOL_RECYCLE_INTERVAL_SEC` | Interval (seconds) for recycling the multimodal-item memory pool. | `0.05` |
