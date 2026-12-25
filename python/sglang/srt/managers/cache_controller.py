@@ -852,6 +852,7 @@ class HiCacheController:
                     "npu_memcache",
                     "eic",
                     "nixl",
+                    "nixl_segment",
                     "simm",
                     "mori",
                     "tensorcast",
