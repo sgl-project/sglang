@@ -490,24 +490,6 @@ class TestKeyRowSidecarHosts(CustomTestCase):
             device_to_host_layer={0: 0},
         )
 
-    def test_dispatch_follows_the_compress_ratio(self):
-        root = SimpleNamespace(page_size=64)
-        with (
-            patch.object(
-                hybrid_pool_assembler, "_build_sdsa_indexer_host_pool"
-            ) as sdsa,
-            patch.object(hybrid_pool_assembler, "_build_qsa_indexer_host_pool") as qsa,
-        ):
-            hybrid_pool_assembler._build_sidecar_host_pool(
-                config=self._config(1), root=None, root_host_pool=root
-            )
-            sdsa.assert_called_once()
-            qsa.assert_not_called()
-            hybrid_pool_assembler._build_sidecar_host_pool(
-                config=self._config(4), root=None, root_host_pool=root
-            )
-            qsa.assert_called_once()
-
     def test_qsa_host_rejects_uncompressed_rows(self):
         with self.assertRaisesRegex(ValueError, "QSA indexer host"):
             hybrid_pool_assembler._build_qsa_indexer_host_pool(

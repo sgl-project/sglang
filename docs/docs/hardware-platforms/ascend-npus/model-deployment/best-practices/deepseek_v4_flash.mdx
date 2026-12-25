@@ -94,7 +94,7 @@ export SGLANG_RAGGED_VERIFY_MODE=static
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --page-size 128 \
@@ -245,7 +245,7 @@ do
         export SGLANG_ENABLE_WAR_BARRIER=1
         export SGLANG_FORCE_COARSE_WAR_BARRIER=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -307,7 +307,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -485,7 +485,7 @@ do
         export SGLANG_ENABLE_WAR_BARRIER=1
         export SGLANG_FORCE_COARSE_WAR_BARRIER=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -545,7 +545,7 @@ do
         export HCCL_SOCKET_IFNAME=<network-interface>
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
