@@ -166,6 +166,14 @@ class CompressedTensorsConfig(QuantizationConfig):
             return "FP8"
         return None
 
+    @property
+    def quant_description(self) -> list:
+        names = []
+        for targets in self.target_scheme_map:
+            names.extend(targets if isinstance(targets, (list, tuple)) else [targets])
+        names.extend(self.ignore)
+        return names
+
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.float16, torch.bfloat16]
 

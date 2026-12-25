@@ -63,11 +63,22 @@ These patterns do not qualify, even when the code they touch is hard to reach:
   `__file__` / `.py` source paths in `test/registered/`; genuine repo-wide
   structural checks belong in `scripts/lint/` as pre-commit hooks.
 - **Single-model or niche-hardware cases in `base-a-test-cpu`.** Model-specific
-  or accelerator-specific behavior belongs in the matching E2E, nightly, or
-  weekly tier; `base-a-test-cpu` is only for CPU-only component contracts.
+  or accelerator-specific behavior (AMD/ROCm/HIP/AITER/Gluon/Quark, Ascend NPU,
+  Intel XPU, MLU, MUSA, SAIL, MPS) belongs in its own hardware suite or in the
+  matching E2E, nightly, or weekly tier -- regardless of which directory under
+  `test/registered/unit/` the file lives in. `base-a-test-cpu` is only for
+  CPU-only, hardware-agnostic component contracts; never dual-register a file
+  on both `base-a-test-cpu` and a hardware suite.
   `scripts/lint/check_test_anti_patterns.py` rejects new `base-a-test-cpu`
   registrations under `test/registered/unit/npu/` and
   `test/registered/unit/hardware_backend/{musa,mlu,mlx}/`.
+- **Fake `sys.modules` package injection to simulate GPU or vendor code on CPU.**
+  Do not inject fake GPU/vendor packages (such as `deep_gemm`, `aiter`,
+  `torch_npu`, or `flashinfer`) via `monkeypatch.setitem(sys.modules, ...)` or
+  `patch.dict("sys.modules", ...)` just to exercise hardware paths on CPU CI.
+  Use `maybe_stub_sgl_kernel()` only for transitive `sgl_kernel` imports on
+  genuine CPU-agnostic contracts; test hardware paths on their real hardware
+  suite or E2E.
 - **`mp.spawn` / `get_context("spawn")` in `register_cpu_ci` tests.** Spawning
   fresh Python interpreters re-imports `torch` and `sglang` in every rank and
   dominates CPU CI runtime. Use `fork_ranks` or `get_context("fork")` with
@@ -151,6 +162,14 @@ every file pays a separate interpreter-import cost in the CPU gate.
 Suite cadence is part of admission: if a failing run cannot be attributed to a
 single PR's diff, the test belongs in a nightly or weekly suite rather than a
 per-commit lane.
+
+## Good examples
+
+When a new CPU unit test is genuinely admitted, follow short, real-constructor,
+zero-mock examples such as:
+
+- `test/registered/unit/elastic_ep/test_fan_out_straggler.py` (protocol/concurrency invariant)
+- `test/registered/unit/constrained/test_llguidance_accept_token.py` (state-machine bug regression)
 
 Test mechanics (placement, CI registration, fixtures) live in
 [`write-sglang-test`](../../.agents/skills/write-sglang-test/SKILL.md).
