@@ -223,7 +223,9 @@ class MoriKVManager(CommonKVManager):
         # Set by teardown() to make worker threads exit (PoC: P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
-        self._send_aux_rdma = envs.SGLANG_MORI_SEND_AUX_RDMA.get()
+        self._send_aux_rdma = (
+            envs.SGLANG_MORI_SEND_AUX_RDMA.get() and self.transport.backend == "rdma"
+        )
         self._register_local_buffers()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._num_shards = max(1, envs.SGLANG_MORI_TRANSFER_SHARDS.get())
