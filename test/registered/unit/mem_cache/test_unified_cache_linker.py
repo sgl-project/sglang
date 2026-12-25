@@ -2797,6 +2797,57 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
         assert prefetch_req.cache_request_handle not in wrapper.prefetches
 
 
+def test_check_prefetch_progress_does_not_promote_unrelated_async_lookups():
+    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+        _ExternalCachePrefetch,
+    )
+
+    cache = _cache_for_wrapper(
+        prefetch_stop_policy="best_effort",
+        _all_reduce_attn_groups=lambda _t, _op: None,
+        dec_lock_ref=lambda *_args, **_kwargs: None,
+    )
+    backend = _FakeLinker()
+    backend.prefetch_async_lookup = True
+    wrapper = UnifiedCacheLinkerWrapper(cache=cache, cache_linker=backend)
+    req_a = CacheRequestHandle(rid="a", attempt_id=0)
+    req_b = CacheRequestHandle(rid="b", attempt_id=0)
+    load_fut = Future()
+    lookup_fut = Future()
+    lookup_fut.set_result([1])
+    wrapper.prefetches[req_a] = _ExternalCachePrefetch(
+        req=SimpleNamespace(rid="a", bidir_prefix_len=-1),
+        key=RadixKey(array("q", [1, 2])),
+        device_hit_len=0,
+        anchor_node_id=0,
+        anchor_lock=None,
+        hashes=["h0"],
+        lookup_future=None,
+        load_future=load_fut,
+        component_transfers=[],
+    )
+    wrapper.prefetches[req_b] = _ExternalCachePrefetch(
+        req=SimpleNamespace(rid="b", bidir_prefix_len=-1),
+        key=RadixKey(array("q", [3, 4])),
+        device_hit_len=0,
+        anchor_node_id=0,
+        anchor_lock=None,
+        hashes=["h1"],
+        lookup_future=lookup_fut,
+        load_future=None,
+        component_transfers=[],
+    )
+    promoted = []
+    wrapper._finish_prefetch_lookup = lambda req: promoted.append(req)
+
+    assert wrapper.check_prefetch_progress(req_a) is True
+    assert promoted == []
+    assert wrapper.prefetches[req_b].lookup_future is lookup_fut
+
+    wrapper.check_prefetch_events()
+    assert promoted == [req_b]
+
+
 def test_prefetch_pre_evict_consensus_covers_mamba_state_slots():
     from sglang.srt.mem_cache.unified_cache.components import MambaComponent
 
