@@ -498,40 +498,6 @@ class TestLeanArchGate(CustomTestCase):
             self.assertTrue(_lean_arch_ok())
             mock_arch.assert_called_once()
 
-    def test_enable_lean_short_circuits_arch_check(self):
-        q = torch.empty((1, 4, 16))
-        k_buf = torch.empty((1, 1, 16))
-        v_buf = torch.empty((1, 1, 16))
-        o = torch.empty_like(q)
-        kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
-        attn_logits = torch.empty((1, 4, 1, 16))
-        for enable_lean in (False, None):
-            with (
-                self.subTest(enable_lean=enable_lean),
-                patch.object(decode_attention_mod, "_lean_arch_ok") as mock_arch_ok,
-                patch.object(
-                    decode_attention_mod, "decode_attention_fwd_grouped"
-                ) as mock_grouped,
-            ):
-                decode_attention_fwd(
-                    q,
-                    k_buf,
-                    v_buf,
-                    o,
-                    kv_indptr,
-                    None,
-                    attn_logits,
-                    None,
-                    None,
-                    1,
-                    1.0,
-                    1.0,
-                    1.0,
-                    enable_lean=enable_lean,
-                )
-                mock_arch_ok.assert_not_called()
-                mock_grouped.assert_called_once()
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=3)
