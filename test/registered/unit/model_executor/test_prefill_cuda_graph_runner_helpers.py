@@ -335,6 +335,36 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
 
         self.assertIs(output, live_embeds)
 
+    def test_phi_and_persimmon_bodies_accept_capture_argument_order(self):
+        """Prefill capture passes (input_ids, positions, forward_batch) positionally."""
+        from sglang.srt.models.persimmon import PersimmonModel
+        from sglang.srt.models.phi import PhiModel
+
+        positions = torch.arange(2)
+        embeds = torch.ones(2, 4)
+        batch = SimpleNamespace()
+
+        def layer(position_ids, forward_batch, hidden_states):
+            self.assertIs(position_ids, positions)
+            self.assertIs(forward_batch, batch)
+            return hidden_states + 1
+
+        body = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=True),
+            start_layer=0,
+            end_layer=1,
+            layers=[layer],
+            final_layernorm=torch.nn.Identity(),
+        )
+        keyword_args = dict(input_ids=None, positions=positions, forward_batch=batch)
+        for model_cls in (PhiModel, PersimmonModel):
+            for args, kwargs in (((None, positions, batch), {}), ((), keyword_args)):
+                with self.subTest(model=model_cls.__name__, positional=bool(args)):
+                    output = model_cls.forward(
+                        body, *args, inputs_embeds=embeds, **kwargs
+                    )
+                    torch.testing.assert_close(output, embeds + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

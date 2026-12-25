@@ -231,8 +231,8 @@ class PersimmonModel(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        forward_batch: ForwardBatch,
         positions: torch.Tensor,
+        forward_batch: ForwardBatch,
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.pp_group.is_first_rank:
@@ -285,8 +285,8 @@ class PersimmonForCausalLM(nn.Module):
     ) -> LogitsProcessorOutput:
         hidden_states = self.model(
             input_ids=input_ids,
-            forward_batch=forward_batch,
             positions=positions,
+            forward_batch=forward_batch,
             inputs_embeds=inputs_embeds,
         )
 

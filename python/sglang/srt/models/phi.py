@@ -201,8 +201,8 @@ class PhiModel(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        forward_batch: ForwardBatch,
         positions: torch.Tensor,
+        forward_batch: ForwardBatch,
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if inputs_embeds is not None:
@@ -266,8 +266,8 @@ class PhiForCausalLM(nn.Module):
 
         hidden_states = self.model(
             input_ids=input_ids,
-            forward_batch=forward_batch,
             positions=positions,
+            forward_batch=forward_batch,
             inputs_embeds=inputs_embeds,
         )
 
