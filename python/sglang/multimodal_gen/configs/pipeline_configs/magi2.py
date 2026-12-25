@@ -17,7 +17,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger

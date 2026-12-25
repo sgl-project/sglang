@@ -48,6 +48,7 @@ from sglang.srt.utils.gauge_histogram import GaugeHistogram
 if TYPE_CHECKING:
     from prometheus_client import Gauge
 
+    from sglang.srt.disaggregation.kv_events import KVSnapshotStats
     from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
@@ -348,6 +349,10 @@ class SchedulerMetricsCollectorContext:
 
 
 class SchedulerMetricsCollector(_StatLoggerDIMixin):
+    # The KV snapshot series exist once a publisher with a snapshot endpoint
+    # reports (observe_kv_snapshot_stats).
+    _kv_snapshot_metrics_initialized = False
+
     def __init__(
         self,
         labels: Dict[str, str],
@@ -1597,6 +1602,78 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 num_write_bytes_per_gpu
             )
 
+    def observe_kv_snapshot_stats(self, stats: KVSnapshotStats) -> None:
+        """Record what the KV event publisher's snapshot endpoint reported
+        since its previous report."""
+        if not self._kv_snapshot_metrics_initialized:
+            self._init_kv_snapshot_metrics()
+        self._log_gauge(
+            gauge=self.kv_events_snapshot_shadow_blocks, data=stats.shadow_blocks
+        )
+        self._log_gauge(
+            gauge=self.kv_events_snapshot_waiting_requests, data=stats.waiting_requests
+        )
+        for duration in stats.export_durations:
+            self._log_histogram(
+                histogram=self.kv_events_snapshot_export_duration_seconds,
+                data=duration,
+            )
+        for status, count in stats.requests.items():
+            if count:
+                self.kv_events_snapshot_requests.labels(
+                    **self.labels, status=status
+                ).inc(count)
+
+    def _init_kv_snapshot_metrics(self) -> None:
+        from prometheus_client import Counter as _PromCounter
+        from prometheus_client import Gauge as _PromGauge
+        from prometheus_client import Histogram as _PromHistogram
+
+        from sglang.srt.disaggregation.kv_events import SNAPSHOT_REQUEST_STATUSES
+
+        Counter = self._counter_cls or _PromCounter
+        Gauge = self._gauge_cls or _PromGauge
+        Histogram = self._histogram_cls or _PromHistogram
+        labelnames = list(self.labels.keys())
+
+        # One publisher per DP rank reports these.
+        self.kv_events_snapshot_shadow_blocks = Gauge(
+            name="sglang:kv_events_snapshot_shadow_blocks",
+            documentation="Blocks the KV event publisher's snapshot state "
+            "holds, counted as snapshot_max_blocks counts them (a block in two "
+            "media counts twice); 0 once the state is dropped.",
+            labelnames=labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self.kv_events_snapshot_waiting_requests = Gauge(
+            name="sglang:kv_events_snapshot_waiting_requests",
+            documentation="KV snapshot requests waiting for an export: for a "
+            "free reply slot or for snapshot_min_interval to pass.",
+            labelnames=labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self.kv_events_snapshot_export_duration_seconds = Histogram(
+            name="sglang:kv_events_snapshot_export_duration_seconds",
+            documentation="Time to export the KV snapshot state on the "
+            "publisher thread; requests at one cursor share an export.",
+            labelnames=labelnames,
+            # Keep the boundaries to a coarse, widely supported set: downstream
+            # metrics gateways with a fixed bucket preset drop the series when a
+            # boundary is not in it.
+            buckets=[0.001, 0.005, 0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0],
+        )
+        self.kv_events_snapshot_requests = Counter(
+            name="sglang:kv_events_snapshot_requests_total",
+            documentation="KV snapshot requests by status: ok, busy (too many "
+            "waiting), failed (the state was dropped on an error), too_large "
+            "(it outgrew snapshot_max_blocks) or expired (unanswered past the "
+            "idle timeout). Cursor requests are not counted.",
+            labelnames=labelnames + ["status"],
+        )
+        for status in SNAPSHOT_REQUEST_STATUSES:
+            self.kv_events_snapshot_requests.labels(**self.labels, status=status)
+        self._kv_snapshot_metrics_initialized = True
+
     def log_stats(self, stats: SchedulerStats) -> None:
         # Basics
         self._log_gauge_queue_count(self.num_running_reqs, stats.num_running_reqs)
@@ -2152,6 +2229,24 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             if adjusted_interval <= bound:
                 his._buckets[i].inc(num_new_tokens)
                 break
+
+    def observe_inter_token_latency_batch(
+        self,
+        labels: Dict[str, str],
+        total_interval: float,
+        bucket_counts: Dict[int, int],
+        histogram=None,
+    ):
+        """Batched Prometheus ITL update: 1 label lookup + 1 sum update + K bucket updates."""
+        his = (
+            histogram
+            if histogram is not None
+            else self.histogram_inter_token_latency.labels(**labels)
+        )
+        his._sum.inc(total_interval)
+        buckets = his._buckets
+        for bucket_idx, count in bucket_counts.items():
+            buckets[bucket_idx].inc(count)
 
     def observe_one_aborted_request(self, labels: Dict[str, str]):
         self.num_aborted_requests_total.labels(**labels).inc(1)

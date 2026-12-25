@@ -222,17 +222,22 @@ rank, the tuple contains just the local batch. The root
 broadcasts the duration to every worker in the enclosing TP group. The step
 waits for the latest input transfer and preceding forward across those workers.
 Grouped ML bundles use global MoE work and per-rank attention features. Replay and
-legacy ML bundles use the largest local estimate. AISimulate passes one scheduled-request
+rank-local ML bundles use the largest local estimate. AISimulate passes one scheduled-request
 descriptor per rank to the SDK's `estimate_forward_pass_time_ms`, including
 empty ranks and each request's extend and past-KV lengths. For attention DP,
 omit `predictor.workload_distribution` to use the SDK's native distribution.
-CPU simulation uses one worker per TP rank and Gloo for coordination. On hosts with fewer NUMA nodes than workers, set
+CPU simulation normally uses one scheduler per attention replica per PP stage
+in each DP instance. The simulator uses deployment ranks for model and KV
+sizing. If folded workers cannot be split evenly across hosts, the launcher
+keeps the original TP width. Gloo coordinates the
+workers. On hosts with fewer NUMA nodes than workers, set
 `SGLANG_CPU_OMP_THREADS_BIND` to one CPU core range per worker, separated by
 `|`, and pass `--max-total-tokens`.
 
 For Attention DP across two NTP-synchronized hosts, start the simulator on both
 with `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING` and the same model and simulator
-configuration. For two TP ranks per host and two attention replicas, pass
+configuration. For two deployed TP ranks per host and two attention replicas
+(one simulator worker per host after folding), pass
 `--tp-size 4 --attn-dp-size 2 --nnodes 2 --dist-init-addr <node-0-ip>:50000`
 on both hosts. Add `--node-rank 0` on the first and `--node-rank 1` on the second.
 Use `--host 0.0.0.0 --port 30000` to make the HTTP endpoint accessible and point
@@ -247,7 +252,10 @@ Pipeline parallelism (`--pp-size > 1`) is supported in both `BLOCKING` and
 while budgeting weights and KV cache against the full TP/EP topology) and
 multi-node PP when `pp_size % nnodes == 0`. Non-last stages exchange
 lightweight causal timing metadata through native `PPProxyTensors` with zero
-activation tensor payloads.
+activation tensor payloads. With Attention DP, a step uses the decode-specific
+hop cost only when every active replica is decoding. A step with any prefill
+work uses the prefill hop cost. Within that phase the simulator passes the
+batch with the most new tokens to the communication predictor.
 
 End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simulate on CPU):
 
@@ -366,8 +374,13 @@ A minimal simulator configuration looks like this:
   Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
   The simulator rejects parallel sizes in this JSON section, including the old
   `cp_size`. It supports single-node TP/EP and, in BLOCKING mode, DP including attention DP.
-  Multi-node execution requires Attention DP. Enabling PP, MoE DP, DWDP, or
-  context parallelism raises an error at startup.
+  Multi-node execution requires attention DP or a PP width divisible by the
+  node count. MoE DP and DWDP remain unsupported. Use native `--attn-cp-size`
+  and `--dcp-size` for context parallelism. Folded workers use the deployment
+  DCP width when building model weights and sizing KV rows. Request limits
+  are computed from physical rows. Only the CPU allocator receives the
+  logical token capacity. Hybrid SWA pools keep their native limits. The
+  simulator does not execute DCP collectives.
   The ML regressor uses batch features. Select a bundle trained for the
   deployment topology when changing these widths.
 
@@ -477,6 +490,8 @@ and synchronized batch steps from a real SGLang server. Then use
 [train_ml_time_predictor](src/sglang_simulator/tools/train_ml_time_predictor/README.md) to train a
 batch or grouped-step latency model. Installing the package provides `sglang-simulator-collect`
 and `sglang-simulator-train`, including a small collected training example.
+For [attention DP](src/sglang_simulator/tools/train_ml_time_predictor/README.md#attention-dp),
+collect both balanced and uneven rank loads. The trainer writes `latency_model_dp.pkl`.
 
 ## Prefill-decode disaggregation
 
@@ -663,6 +678,12 @@ Requirements:
   managers, senders and receivers inside the simulation process only and never
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
+- In BLOCKING mode the attention TP leader on PP stage zero owns the room
+  handshake. When transfer timing is enabled, Prefill stages compare local
+  KV bytes per page once during manager initialization. The link model uses
+  the largest stage payload for each wave, assuming equal page counts,
+  simultaneous readiness and independent links of equal bandwidth. Staggered
+  release times and shared bandwidth across PP stages are outside this model.
 - Only the default `disaggregation_decode_allocation_policy="early"` is
   supported; deferred allocation and bootstrap notification of
   `prefill_complete` are not modelled and raise an error.

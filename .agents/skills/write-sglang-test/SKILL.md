@@ -15,7 +15,7 @@ This skill covers how to write and register a test. Related pages, each the home
 
 ## Steps
 
-1. Name the future diff that would turn each case red ([unit-test-admission](../../../.claude/rules/unit-test-admission.md)). Prefer adding cases to an existing file or launch.
+1. Decide whether the case is admissible ([unit-test-admission](../../../.claude/rules/unit-test-admission.md)); default to no new unit test when the change is straightforward or already covered by integration or E2E tests. Prefer adding cases to an existing file or launch.
 2. Place the file ([Test Placement](#test-placement)).
 3. Pick the model ([Model Selection](#model-selection)), the tier ([Choosing a Tier](#choosing-a-tier)), and the runner ([Choosing a Runner](#choosing-a-runner)).
 4. Write it from a template ([Templates](#templates)), following the [Core Rules](#core-rules).
@@ -29,7 +29,7 @@ This skill covers how to write and register a test. Related pages, each the home
 1. **For unittest, use `CustomTestCase` directly or through a fixture base.** It runs `tearDownClass` even when `setUpClass` fails, and retries a failed test method once in CI.
 2. **`tearDownClass` shuts the server down gracefully**: `terminate_and_kill_process_tree(cls.process)`, never a bare `kill_process_tree`. SIGKILL alone skips the server's userspace cleanup and leaves its GPU memory charged to the dead process; the next class then OOMs while loading weights. Guard with `hasattr`/null checks for resources `setUpClass` may not have allocated.
 3. **Reuse server fixtures**: inherit from `DefaultServerBase`, or write `setUpClass`/`tearDownClass` around `popen_launch_server`.
-4. **Mock boundaries, not SGLang behavior**: mock a slow or external dependency only when the assertion still checks an observable result, state transition, or error. A test whose only evidence is `assert_called*` mirrors its mock. Launch a real server only when inference results or lifecycle behavior are the contract under test.
+4. **Mock boundaries, not SGLang behavior**: mock a slow or external dependency only when the assertion still checks an observable result, state transition, or error. A test whose only evidence is `assert_called*`, `call_args*`, `call_count`, `called`, `mock_calls`, or echoing a mock's own return value mirrors its mock and is rejected (see [Counterexamples](../../../.claude/rules/unit-test-admission.md#counterexamples)). Launch a real server only when inference results or lifecycle behavior are the contract under test.
 5. **Register only on the backends the test needs.** A common E2E test needs any GPU: `register_cuda_ci` only. Add `register_amd_ci` / `register_npu_ci` only when the test exercises that backend's code paths.
 
 > **Existing files are not the reference.** Most E2E files still call the bare
@@ -105,7 +105,7 @@ cat scripts/ci/runner_configs.yml         # runner_config -> physical runner lab
 
 ## Templates
 
-**Unit test** (no server or engine): use the template in [test/registered/unit/README.md](../../../test/registered/unit/README.md), which also covers stubbing GPU-only imports. Assert the resulting value, state, protocol output, or error, not merely that a mock was called. Test real logic (validation boundaries, state transitions, error paths); skip cases that only check Python itself (an abstract method raises `NotImplementedError`, a dataclass stores its field). Consolidate repetitive cases into parameterized ones. No production code changes in test PRs.
+**Unit test** (no server or engine): use the template in [test/registered/unit/README.md](../../../test/registered/unit/README.md), which also covers stubbing GPU-only imports. Before adding a case, check it against [unit-test-admission](../../../.claude/rules/unit-test-admission.md) (including its Counterexamples and falsification check): default to **no new unit test** when the change is straightforward or already covered by integration or E2E tests. Name the concrete production change that turns the test red in the docstring (no boilerplate `"""Unit tests for foo.py."""`); skip cases that only assert mock calls/return echoes or check Python itself (`nn.Identity()`, `hasattr`, `NotImplementedError`, dataclass fields). Consolidate repetitive cases into parameterized ones. No production code changes in test PRs.
 
 **E2E test** (server needed):
 
@@ -255,7 +255,8 @@ register_cuda_ci(est_time=60, stage="base-b-diffusion-unit", runner_config="1-gp
 
 ## Checklist
 
-- [ ] Every case answers "what future diff turns this red?" ([unit-test-admission](../../../.claude/rules/unit-test-admission.md))
+- [ ] Every case meets [unit-test-admission](../../../.claude/rules/unit-test-admission.md) (including its Counterexamples and falsification check): name the concrete production change that turns the test red, and default to no new unit test when the change is straightforward or already covered by integration or E2E tests
+- [ ] No `__new__` constructor bypasses, echoed constants/defaults, mock-call/wiring assertions (`assert_called*`, `call_args*`, `call_count`, or echoed mock return values), AST/source-string code-shape scans (including `.read_text()` on `.py` / `__file__`), or single-model / niche-hardware cases in `base-a-test-cpu`
 - [ ] Unittest classes inherit `CustomTestCase`. Enabled files invoke `unittest.main()` or propagate the exit status of `pytest.main([__file__])` under the main guard.
 - [ ] `register_*_ci(...)` at module level, on only the backends the test needs, with the smallest model that covers it
 - [ ] Placed as in [Test Placement](#test-placement); logic that needs no server is a unit test
