@@ -47,6 +47,7 @@
   "/metrics": "normal",
   "/metrics/": "normal",
   "/metrics/{path:path}": "normal",
+  "/migrate_requests": "admin_force",
   "/model_info": "normal",
   "/models": "normal",
   "/open_session": "normal",

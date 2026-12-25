@@ -30,6 +30,7 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.header import (
+    HEADER_SIZE,
     MsgType,
     TransportId,
     WireCodec,
@@ -37,6 +38,7 @@ from sglang.srt.disaggregation.common.header import (
 )
 from sglang.srt.disaggregation.common.messages import (
     AbortNotification,
+    AbortNotificationV2,
     KvStatus,
     StagingReq,
     StagingRsp,
@@ -4839,6 +4841,7 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
     """Mori's (hv1, tv1) frames parse to what its frozen legacy frames do."""
 
     HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
+    HV1_TV2 = WireVersion(header_ver=1, transport_ver=2)
 
     @classmethod
     def setUpClass(cls):
@@ -5217,8 +5220,9 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         """Mori's Transport Ver 1 (tv1) is on the wire: it speaks the shared tv1
         bodies and AUX_DATA, whose schema the Mooncake test pins, plus its own
         export. Change either with a new Transport Ver."""
+        bodies = self.mori_conn.MoriKVManager.wire_bodies
         self.assertEqual(
-            self.mori_conn.MoriKVManager.wire_bodies,
+            {key: body for key, body in bodies.items() if key[1] == 1},
             {**common_v1.shared_bodies(1), (MsgType.AUX_DATA, 1): WireAuxData},
         )
         self.assertEqual(
@@ -5228,6 +5232,140 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
                 "mem_descs: List[Optional[bytes]]",
             ],
         )
+
+    def test_tv2_is_tv1_with_an_abort_that_can_keep_the_request(self):
+        manager = self._manager()
+        bodies = self.mori_conn.MoriKVManager.wire_bodies
+        self.assertEqual(
+            {msg_type: body for (msg_type, tv), body in bodies.items() if tv == 2},
+            {
+                **{t: body for (t, tv), body in bodies.items() if tv == 1},
+                MsgType.ABORT: AbortNotificationV2,
+            },
+        )
+        abort = dict(room=2, decode_ip="10.0.0.2", decode_port=7000, generation=3)
+        # tv1's ABORT is the four elements it was
+        (frame,) = manager.wire_codec.encode(
+            AbortNotification(**abort), version=self.HV1_TV1
+        )
+        self.assertEqual(
+            msgspec.msgpack.decode(frame[HEADER_SIZE:]), [2, "10.0.0.2", 7000, 3]
+        )
+        self.assertEqual(
+            manager._parse_prefill_inbound([frame]), AbortNotification(**abort)
+        )
+        # a fifth one is refused by a rank that speaks tv1 only, hence tv2
+        keep = AbortNotificationV2(**abort, keep=True)
+        (frame,) = manager.wire_codec.encode(keep, version=self.HV1_TV2)
+        with self.assertRaises(msgspec.ValidationError):
+            msgspec.msgpack.decode(frame[HEADER_SIZE:], type=AbortNotification)
+        with self.assertRaises(ValueError):
+            manager.wire_codec.encode(keep, version=self.HV1_TV1)
+        self.assertEqual(manager._parse_prefill_inbound([frame]), keep)
+        self.assertEqual(manager.peer_wire_version("10.0.0.2", 7000), self.HV1_TV2)
+        # the rest of tv2 parses as tv1 does
+        manager._add_remote_peer = Mock()
+        for version in (self.HV1_TV1, self.HV1_TV2):
+            info = manager._parse_prefill_inbound(
+                manager.build_registration_frames(version=version)
+            )
+            self.assertIsInstance(info, self.mori_conn.KVArgsRegisterInfo)
+            manager._on_prefill_inbound(info)
+            transfer = manager._parse_prefill_inbound(
+                manager.build_transfer_frames(
+                    version=version,
+                    bootstrap_room=5,
+                    required_dst_info_num=1,
+                    kv_indices=np.array([1], dtype=np.int32),
+                    aux_index=0,
+                    state_indices=None,
+                    decode_prefix_len=None,
+                    is_dummy=False,
+                )
+            )
+            self.assertEqual((transfer.room, transfer.engine_key), (5, "decode-engine"))
+
+    def test_a_receiver_keeps_the_request_only_where_the_abort_can_say_so(self):
+        """release_claim() and keep_on_abort take tv2's ABORT, and a prefill
+        engine with one rank per request that acknowledges; every other ABORT
+        is the one it was, and end_room()'s asks for no ACK."""
+        manager = self._manager()
+        manager.enable_deferred_decode_kv_release = True
+        manager._deferred_abort_ack_tracker = {}
+        manager._deferred_abort_generation = 0
+        sent = []
+        receiver = object.__new__(CommonKVReceiver)
+        receiver.kv_mgr, receiver.bootstrap_room = manager, 5
+        receiver.bootstrap_infos = [{"rank_ip": "10.0.0.1", "rank_port": 6000}]
+        receiver.init_time, receiver._abort_generation = 1.0, None
+        receiver.abort_notified = False
+        receiver._connect_to_bootstrap_server = lambda info: (
+            SimpleNamespace(send_multipart=sent.append),
+            threading.Lock(),
+        )
+
+        def negotiated(version, attn_tp_size=1):
+            receiver.prefill_info = SimpleNamespace(
+                header_ver=version.header_ver or None,
+                transport_ver=version.transport_ver,
+                pp_size=1,
+                attn_cp_size=1,
+                attn_tp_size=attn_tp_size,
+            )
+
+        def abort(generation, **keep):
+            return dict(
+                room=5,
+                decode_ip="10.0.0.2",
+                decode_port=7000,
+                generation=generation,
+                **keep,
+            )
+
+        negotiated(self.HV1_TV2)
+        self.assertTrue(receiver.can_release_claim)
+        receiver._send_abort_notification()
+        receiver.release_claim()
+        self.assertTrue(receiver.abort_notified)
+        receiver.keep_on_abort = True
+        receiver._send_abort_notification()
+        self.assertEqual(
+            [manager._parse_prefill_inbound(frames) for frames in sent],
+            [
+                AbortNotificationV2(**abort(1)),
+                AbortNotificationV2(**abort(2, keep=True)),
+                AbortNotificationV2(**abort(3, keep=True)),
+            ],
+        )
+        del sent[:]
+        receiver.end_room()  # ends the request, keep_on_abort or not; no ACK
+        self.assertEqual(
+            [manager._parse_prefill_inbound(frames) for frames in sent],
+            [AbortNotificationV2(**abort(None))],
+        )
+        self.assertEqual(
+            (receiver._abort_generation, manager._deferred_abort_generation), (3, 3)
+        )
+        negotiated(self.HV1_TV2, attn_tp_size=2)
+        self.assertFalse(receiver.can_release_claim)
+        negotiated(self.HV1_TV2)
+        manager.enable_deferred_decode_kv_release = False
+        self.assertFalse(receiver.can_release_claim)
+        manager.enable_deferred_decode_kv_release = True
+        for version, encode in (
+            (
+                self.HV1_TV1,
+                lambda body: manager.wire_codec.encode(body, version=version),
+            ),
+            (LEGACY_WIRE, legacy.encode),
+        ):
+            with self.subTest(version=version):
+                negotiated(version)
+                self.assertFalse(receiver.can_release_claim)
+                del sent[:]
+                receiver._send_abort_notification()
+                generation = manager._deferred_abort_generation
+                self.assertEqual(sent, [encode(AbortNotification(**abort(generation)))])
 
 
 class TestEagleDsaSeedTransfer(CustomTestCase):

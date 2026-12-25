@@ -35,6 +35,9 @@ class TransferKVChunk:
     wait_event: Optional[object] = None
     # Must complete before reading asynchronously copied host indices.
     indices_event: Optional[object] = None
+    # Mori: how often the room's receiver had given it up when this chunk was
+    # queued; one queued for an earlier receiver is dropped.
+    retarget_epoch: int = 0
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None

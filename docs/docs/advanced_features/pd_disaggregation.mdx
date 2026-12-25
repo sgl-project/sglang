@@ -90,6 +90,37 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+## Request Migration between Decode Engines
+
+Off by default; on with `SGLANG_PD_REQUEST_MIGRATION=1` on the engine that gives requests away and on the ones that take them (see [PD Request Migration](../references/environment_variables#pd-request-migration)). `POST /migrate_requests` hands a decode engine's running requests to other decode engines, so that it is idle without waiting for its streams to end. The clients' connections stay on the first engine, which relays the output. The target asks a prefill engine to recompute the KV of the prompt and the tokens generated so far. With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1` the requests that still wait for their KV are handed over as well: such a request keeps its place at the prefill engine, which sends the KV to the engine that took it.
+
+**Request.** `/migrate_requests` is an admin endpoint: the engine must be launched with `--admin-api-key` (without one the call is refused with 403) and the call must carry that key. The body:
+
+- `targets`: the decode engines that take the requests, each as `http://host:port` and nothing more, used in turn. Required.
+- `prefill`: `[{"host": ..., "port": ...}]`, the bootstrap addresses of prefill engines for a request whose own prefill engine is gone. Optional.
+- `rids`: the requests to hand over. Optional; without it, every running request that can be.
+
+Every address in `targets` and `prefill` must be allowed with `SGLANG_PD_REQUEST_MIGRATION_TARGETS`; a command that names another one is refused.
+
+**Reply.** `{"success": ..., "message": ..., "migrated": [<rids>], "skipped": {<rid>: <why it stays>}}`, with HTTP 400 when `success` is false. With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1` it also has `pending_migrated`: the rids in `migrated` that had waited for their KV. A command that hands over waiting requests is answered once their targets have answered and the prefill engine has acknowledged the hand-over; the engine's streams go on meanwhile.
+
+**Between the engines.** The first engine calls the target's `/generate` with the request's prompt, its sampling parameters and, in `pd_migrate_resume_ids`, the tokens generated so far; the call carries the first engine's own API key, so engines that hand requests to each other are launched with the same keys. On the target the request runs under the rid `m1-<rid>` (`m2-<rid>` when it is handed on again), which is the name it has in the target's logs and metrics.
+
+A request that waits for its KV has no token yet. It is sent with `pd_migrate_adopt: true` and its own bootstrap room in place of `pd_migrate_resume_ids`: the target becomes the receiver of the request the prefill engine already has, computed or still queued, so the prompt is computed once and the router's call to the prefill engine goes on. The first engine gives the room up at the prefill engine (an ABORT that keeps the request, Mori transport version 2) and leaves when that engine has acknowledged it. A waiting request the first engine is itself resuming after an earlier hand-over goes like a running one, with the tokens it has.
+
+**A target that does not take a request.** A target that fails before it has given a token back (it refuses the request, cannot be reached, or dies) is passed over: the request goes to the next target and, when none takes it, back to the first engine, which has its KV recomputed and goes on with it. A target that fails after it has given tokens back ends the request with an error (status 502 in its finish reason). A waiting request leaves the first engine only once its target's front end has accepted it: one whose target refuses it or does not answer stays as it was, and `skipped` names the target and the reason. When the target that took it with its room fails before a token, the next one asks the prefill engine anew.
+
+**The first engine stays up.** It counts as idle and may change role while it relays, but it must run until the streams it relays have ended: stopping it cuts them. The load it reports does not count relayed streams.
+
+**Limitations.**
+
+- Python front end only: the Rust front end (`SGLANG_RUST_SERVER=1`) has no `/migrate_requests` route and drops the output ids a handed-over request comes with.
+- These requests are not migrated and finish on the engine they run on: logprobs, `n > 1`, beam search, diffusion decoding, constrained output (strict thinking included), `session_params`, a LoRA adapter, multimodal or embedding input, a block-bidirectional prefix, a custom logit processor, a watermark, `stop_regex`, stop strings together with `ignore_stop_in_reasoning`, and per-token outputs other than the token ids (hidden states, routed experts, indexer top-k, sampling mask).
+- Not with pipeline parallelism.
+- The prefill engines must run without an API key: the target's call that asks one to recompute the KV carries none, so a prefill engine launched with `--api-key` refuses it and the request fails.
+- With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1`, a waiting request is handed over only if it streams, and not at all on an engine with attention TP or CP ranks or with `--disaggregation-decode-allocation-policy prefill_complete`. It goes only with its room at the prefill engine, which takes: the Mori transfer backend at transport version 2 on the decode and the prefill engine (an engine without this feature speaks version 1), a prefill engine without TP, CP or PP ranks, `SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE` left on, a target other than the engine itself, and the request's rows already given to its own prefill engine. Otherwise the request stays, `skipped` says why, and a later command can take it. The reply to a command that hands over waiting requests comes after the slowest target's answer plus 0.05 s (at most 5.05 s) and the prefill engine's acknowledgement (at most 2 s more); a command with no waiting request to hand over is answered at once.
+- Both engines report the usage of a migrated request, and the target's count includes the tokens it resumed from: summed over a fleet, such a request counts twice.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.

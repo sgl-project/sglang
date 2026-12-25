@@ -1094,6 +1094,7 @@ class PrefillBootstrapQueue:
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
             elif poll == KVPoll.Bootstrapping:
+                self.scheduler.rearm_detached(req)
                 if not req.is_retracted and self.can_prefill_before_bootstrap(req):
                     if not self.ensure_metadata_buffer(req):
                         continue  # no more metadata buffer
@@ -1280,6 +1281,8 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll in zip(candidates, polls):
             if poll == KVPoll.Failed:
                 self.handle_bootstrap_failure(req)
+            elif poll == KVPoll.Bootstrapping:
+                self.rearm_detached(req)
             elif (
                 poll == KVPoll.WaitingForInput
                 and req.pending_bootstrap
@@ -1289,6 +1292,20 @@ class SchedulerDisaggregationPrefillMixin:
                 # finalize cannot fail here; if it ever does, the request stays
                 # pending and the post-forward check resolves it.
                 self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+
+    def rearm_detached(self: Scheduler, req: Req) -> None:
+        """On a Bootstrapping poll. A room's receiver can give it up with the
+        request kept (a hand-over between decode engines): the request then
+        waits for the next receiver as one that prefills ahead of its bootstrap
+        does, and sends all its KV to that one. One still computing gets here
+        once it is in the transfer queue; its sends until then are dropped."""
+        if not req.disagg_kv_sender.rearm():
+            return
+        req.pending_bootstrap = True
+        req.start_send_idx = 0
+        req.end_send_idx = -1
+        req.disagg_decode_prefix_len = 0
+        req.early_send_prefix_end = None
 
     def has_bootstrapped_parked_chunk(self: Scheduler) -> bool:
         """A bootstrapped request between two chunks that got no chunk in the
@@ -2093,6 +2110,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
+            if poll == KVPoll.Bootstrapping:
+                self.rearm_detached(req)
             if (
                 req.pending_bootstrap
                 and req.kv_sent_on_transfer_info

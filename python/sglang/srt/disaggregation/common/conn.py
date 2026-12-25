@@ -55,6 +55,7 @@ from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AbortNotificationV2,
     AckTarget,
     Bootstrap,
     ChunkReady,
@@ -3613,6 +3614,9 @@ class CommonKVReceiver(BaseKVReceiver):
     _socket_cache = {}
     _socket_locks = {}
     _global_lock = threading.Lock()
+    # Set on a receiver that takes its room over from another decode engine
+    # (migrate): its ABORT carries ``keep`` too.
+    keep_on_abort = False
 
     def __init__(
         self,
@@ -4010,6 +4014,42 @@ class CommonKVReceiver(BaseKVReceiver):
     def encode_to_prefill(self, body) -> List[bytes]:
         return self.kv_mgr.encode_shared(body, version=self.wire_version)
 
+    @property
+    def _abort_type(self) -> type:
+        """The ABORT body of the version negotiated with this receiver's prefill."""
+        version = self.wire_version
+        if version.header_ver == 0:
+            return AbortNotification
+        return self.kv_mgr.wire_bodies[(MsgType.ABORT, version.transport_ver)]
+
+    @property
+    def can_release_claim(self) -> bool:
+        """Whether the prefill engine takes release_claim() and acknowledges it.
+        Only one with a single rank per request: several would have to give
+        the room up at the same poll, which their status reduce does not tell
+        them."""
+        info = self.prefill_info
+        return (
+            issubclass(self._abort_type, AbortNotificationV2)
+            and self.kv_mgr.enable_deferred_decode_kv_release
+            and info.pp_size == info.attn_cp_size == info.attn_tp_size == 1
+        )
+
+    def release_claim(self) -> None:
+        """Give the room up with the request kept at the prefill engine, for
+        the room's next receiver (a hand-over between decode engines). As after
+        an abort, the rows are this receiver's until the prefill rank's ACK."""
+        self._send_abort_notification(keep=True)
+        self.abort_notified = True
+
+    def end_room(self) -> None:
+        """For a room this receiver gave up to another decode engine
+        (release_claim()), once no engine comes for it any more: the prefill
+        engine ends the request it keeps for the room, whoever holds it. Best
+        effort, from any thread, and without an ACK: no row of this receiver is
+        the room's."""
+        self._send_abort_notification(end=True)
+
     @classmethod
     def _connect_to_bootstrap_server(cls, bootstrap_info: dict):
         ip_address = bootstrap_info["rank_ip"]
@@ -4206,7 +4246,9 @@ class CommonKVReceiver(BaseKVReceiver):
             self._send_abort_notification(force_arm=force_arm)
             self.abort_notified = True
 
-    def _send_abort_notification(self, *, force_arm: bool = False):
+    def _send_abort_notification(
+        self, *, force_arm: bool = False, keep: bool = False, end: bool = False
+    ):
         # Both abort() and the waiting timeout reach here. Once metadata is
         # published (init_time set) prefill may be writing, so arm the ACK
         # tracker before the ABORT goes out and an immediate ACK can land.
@@ -4215,12 +4257,23 @@ class CommonKVReceiver(BaseKVReceiver):
         # unarmed -- except on a partial publish, where init_time is still None
         # but earlier ranks already hold destinations; those callers defer and
         # pass force_arm.
-        if self.kv_mgr.enable_deferred_decode_kv_release and (
-            force_arm or self.init_time is not None
+        # ``end`` (end_room): the plain ABORT, with nothing armed for an ACK.
+        if (
+            not end
+            and self.kv_mgr.enable_deferred_decode_kv_release
+            and (force_arm or self.init_time is not None)
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room
             )
+        abort_type = self._abort_type
+        # keep_on_abort: an abort here must not end the request for the engine
+        # the room was taken over from, which may still hold it.
+        keep = (
+            not end
+            and (keep or self.keep_on_abort)
+            and issubclass(abort_type, AbortNotificationV2)
+        )
         for bootstrap_info in self.bootstrap_infos:
             # Best-effort notification to prefill side that this request was aborted.
             try:
@@ -4228,11 +4281,12 @@ class CommonKVReceiver(BaseKVReceiver):
                 with lock:
                     sock.send_multipart(
                         self.encode_to_prefill(
-                            AbortNotification(
+                            abort_type(
                                 room=self.bootstrap_room,
                                 decode_ip=self.kv_mgr.local_ip,
                                 decode_port=self.kv_mgr.rank_port,
-                                generation=self._abort_generation,
+                                generation=None if end else self._abort_generation,
+                                **({"keep": True} if keep else {}),
                             )
                         )
                     )

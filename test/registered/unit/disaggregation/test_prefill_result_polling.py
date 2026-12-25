@@ -875,7 +875,7 @@ class TestPrefillResultPolling(CustomTestCase):
                 req.kv.req_pool_idx = 1
                 req.kv.kv_allocated_len = 8
                 req.disagg_kv_sender = SimpleNamespace(
-                    poll=lambda: KVPoll.Bootstrapping
+                    poll=lambda: KVPoll.Bootstrapping, rearm=lambda: False
                 )
                 chunk_count = 1 if yield_before_pause else depth
                 chunks = [_batch(end, [req]) for end in (4, 8)[:chunk_count]]

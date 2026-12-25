@@ -285,6 +285,12 @@ class BaseKVSender(ABC):
         """The request's rows may have changed since prefetch_send_indices:
         the send copies its indices again."""
 
+    def rearm(self) -> bool:
+        """On a Bootstrapping poll: whether the room's receiver gave it up with
+        the request kept (a hand-over between decode engines), in which case
+        the sender now waits for the next receiver as a new one does."""
+        return False
+
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
         """Return backend-specific transfer metrics for this sender."""

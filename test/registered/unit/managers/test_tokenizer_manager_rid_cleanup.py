@@ -958,6 +958,75 @@ class TestStoredRequestStats(CustomTestCase):
         self.assertNotIn("queue_time", state.out_list[-1]["meta_info"])
 
 
+class TestHandedOverRequestStreamsDeltas(CustomTestCase):
+    """A request another decode engine handed over (disaggregation/migrate.py) is read by that engine's relay: its
+    chunks carry only what is new, although this server streams the whole output so far to everybody else."""
+
+    def test_only_a_handed_over_request_gets_deltas(self):
+        for name, marks, ids, texts, queued, abort in (
+            (
+                "resumed",
+                dict(pd_migrate_resume_ids=[5, 6]),
+                [[1], [2]],
+                ["hello"] * 2,
+                [1, 2],
+                [],
+            ),
+            ("ordinary", {}, [[1], [1, 2]], [None, "hellohello"], [2], [1, 2]),
+        ):
+            with self.subTest(name):
+                tm = _make_tokenizer_manager(self)
+                tm.request_logger = Mock()
+                tm.request_metrics_exporter_manager = Mock()
+                tm.request_metrics_exporter_manager.exporter_enabled.return_value = (
+                    False
+                )
+
+                def state_of(rid):
+                    state = tm.rid_to_state[rid] = _make_req_state(rid)
+                    state.obj.stream, state.obj.background = True, False
+                    state.obj.pd_migrate_resume_ids = marks.get("pd_migrate_resume_ids")
+                    return state
+
+                # the chunks of two decode steps
+                state, got = state_of(f"{name}_steps"), []
+                for token, finished_reason in ((1, _NOT_FINISHED), (2, None)):
+                    batch_output = _make_batch_str_output(
+                        state.obj.rid, finished_reason
+                    )
+                    batch_output.output_ids_flat = array("q", [token])
+                    batch_output.output_ids_offsets = [0, 1]
+                    asyncio.run(tm._handle_batch_output(batch_output))
+                    out = state.out_list[-1]
+                    got.append((list(out["output_ids"]), out["text"]))
+                self.assertEqual(got, list(zip(ids, texts)))
+
+                # two chunks the reader had not taken yet: deltas are joined, of whole outputs the last one counts
+                state = state_of(f"{name}_queued")
+                state.out_list.extend(
+                    {"output_ids": [token], "meta_info": {"finish_reason": None}}
+                    for token in (1, 2)
+                )
+                state.event.set()
+
+                async def first():
+                    return await anext(tm._wait_one_response(state.obj))
+
+                self.assertEqual(asyncio.run(first())["output_ids"], queued)
+
+                # the chunk of an abort
+                state = state_of(f"{name}_abort")
+                state.output_ids = [1, 2]
+                state.last_output_offset = 2  # both went out in chunks before
+                tm._handle_abort_req(_make_abort_req(state.obj.rid))
+                self.assertEqual(state.out_list[0]["output_ids"], abort)
+                # counted as the scheduler counts in the other chunks: with the tokens that came with the request
+                self.assertEqual(
+                    state.out_list[0]["meta_info"]["completion_tokens"],
+                    2 + len(marks.get("pd_migrate_resume_ids") or ()),
+                )
+
+
 class TestRequestTpotGating(CustomTestCase):
     """Request TPOT is observed once, only for requests with a real decode
     interval that ran to completion on a non-prefill worker."""

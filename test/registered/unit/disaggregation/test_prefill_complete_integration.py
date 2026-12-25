@@ -705,6 +705,59 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertFalse(req.pending_bootstrap)
 
+    def test_sent_prefill_parks_again_when_its_receiver_gives_the_room_up(self):
+        """The sender says so at a Bootstrapping poll (rearm): the request then
+        waits for the room's next receiver as a parked one does and sends all
+        its KV to it. Without that, Bootstrapping is no state of a sent one."""
+        polls = [KVPoll.Bootstrapping, KVPoll.Bootstrapping, KVPoll.WaitingForInput]
+        sender = SimpleNamespace(
+            poll=lambda: polls.pop(0), rearm=Mock(side_effect=[True, False, False])
+        )
+        req = FakeReq(
+            rid="kept",
+            disagg_kv_sender=sender,
+            pending_bootstrap=False,
+            start_send_idx=96,
+            end_send_idx=96,
+            disagg_decode_prefix_len=32,
+            early_send_prefix_end=32,
+            prefill_attempt_count=1,
+            skip_radix_cache_insert=False,
+            kv=SimpleNamespace(),
+        )
+        scheduler = self.inflight_scheduler([req])
+        scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 1)
+        scheduler.prefill_admission_no_token = False
+
+        def finalize(r):
+            r.pending_bootstrap = False
+            return True
+
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            finalize_bootstrap=Mock(side_effect=finalize)
+        )
+        for _ in range(2):
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+            self.assertEqual(
+                (
+                    req.pending_bootstrap,
+                    req.start_send_idx,
+                    req.end_send_idx,
+                    req.disagg_decode_prefix_len,
+                    req.early_send_prefix_end,
+                ),
+                (True, 0, -1, 0, None),
+            )
+        scheduler.send_kv.assert_not_called()
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        scheduler.send_kv.assert_called_once_with(req)
+        self.assertFalse(req.pending_bootstrap)
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+
+        polls.append(KVPoll.Bootstrapping)
+        with self.assertRaisesRegex(RuntimeError, "Unexpected poll state"):
+            scheduler.process_disagg_prefill_transfer_queue()
+
     def receive_on_bootstrap_thread(self, mgr, msg):
         """Run ``mgr``'s bootstrap thread over one message, then stop it."""
 

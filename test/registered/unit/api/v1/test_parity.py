@@ -165,6 +165,22 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "Encoder-dispatch state the tokenizer sets; --language-only is refused "
         "at startup.",
     ),
+    "pd_migrate_adopt": (
+        RustServer.KNOWN_GAP,
+        "Set on a request a decode engine hands to another one with its "
+        "bootstrap room, while it waits for its KV "
+        "(SGLANG_PD_REQUEST_MIGRATION_PENDING=1). Dropped by Rust, so a "
+        "Rust-server engine that aborts its copy would end the request for the "
+        "engine it came from too: request migration needs the Python server on "
+        "the target.",
+    ),
+    "pd_migrate_resume_ids": (
+        RustServer.KNOWN_GAP,
+        "The output ids a request comes with when a decode engine hands it to "
+        "another one (SGLANG_PD_REQUEST_MIGRATION=1). Dropped by Rust, so a "
+        "Rust-server engine would generate the request again from its first "
+        "token: request migration needs the Python server on the target.",
+    ),
     "positional_embed_overrides": (
         RustServer.IGNORED_BY_DESIGN,
         "Engine-API tensors, which JSON cannot carry; Python fails on a JSON value.",
