@@ -44,7 +44,9 @@ def layout(algorithm, *, num_draft_entries=6, num_draft_tokens=5, block_size_fla
 def decode_manager(spec_kv_layout):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
-    manager.kv_args = SimpleNamespace(page_size=PAGE, engine_rank=0)
+    manager.kv_args = SimpleNamespace(
+        page_size=PAGE, engine_rank=0, watermark_policy=None
+    )
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = None
     manager.dsv41_spec_layout = None
@@ -146,6 +148,19 @@ class TestSpecKVLayout(CustomTestCase):
                             manager.try_ensure_parallel_info("prefill:8998")
                         )
                     self.assertNotIn("spec_kv_layout", get.call_args.args[0])
+
+    def test_decode_discovers_only_compatible_watermark_peers(self):
+        for local, remote in (("x", "x"), ("x", None), (None, "x"), ("x", "y")):
+            manager = decode_manager({})
+            manager.kv_args.watermark_policy = local
+            with patch(
+                "sglang.srt.disaggregation.common.conn.requests.get",
+                return_value=prefill_info(None, watermark_policy=remote),
+            ):
+                self.assertEqual(
+                    manager.try_ensure_parallel_info("peer"), local == remote
+                )
+                self.assertEqual("peer" in manager.prefill_info_table, local == remote)
 
     def test_decode_ignores_fields_it_does_not_know(self):
         manager = decode_manager({})

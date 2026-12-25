@@ -205,6 +205,30 @@ class TestNoPEPrologueHip(CustomTestCase):
         loc = loc[:num_tokens]
         self._check_same(indexer, ForwardMode.TARGET_VERIFY, x, q_lora, loc, dcp_size)
 
+    def _check_same(self, indexer, mode, x, q_lora, loc, dcp_size):
+        rank = dcp_size - 1
+        with patch.object(dcp_layout, "_dsa_shards_index_k", dcp_size > 1):
+            with published_topology(tp_size=dcp_size, dcp_size=dcp_size):
+                with get_parallel().override(attn_dcp_rank=rank, dcp_rank=rank):
+                    generic_pool, prologue_pool = _make_pool(), _make_pool()
+                    generic = self._forward(
+                        indexer, generic_pool, mode, x, q_lora, loc, False
+                    )
+                    prologue = self._forward(
+                        indexer, prologue_pool, mode, x, q_lora, loc, True
+                    )
+        q8, generic_q8 = prologue["q_fp8"], generic["q_fp8"]
+        self.assertTrue(torch.equal(q8.view(torch.uint8), generic_q8.view(torch.uint8)))
+        weights, generic_weights = prologue["weights"], generic["weights"]
+        self.assertTrue(
+            torch.equal(weights.view(torch.int32), generic_weights.view(torch.int32))
+        )
+        generic_k = generic_pool.get_index_k_with_scale_buffer(0)
+        prologue_k = prologue_pool.get_index_k_with_scale_buffer(0)
+        self.assertTrue(generic_k.any(), "no index-K row was stored")
+        self.assertTrue(torch.equal(prologue_k, generic_k), "stored index-K differs")
+        return weights
+
     def test_fused_front_matches_generic_path(self):
         """The monokernel's one-launch index-K norm + store and q quant / head gate
         (indexer_front; this rank's rows under a DCP8-sharded index-K) returns and
@@ -231,33 +255,11 @@ class TestNoPEPrologueHip(CustomTestCase):
                     wraps=dsa_indexer_hip.store_index_k_prenorm_and_q_gate,
                 )
                 with front as fused_front:
-                    self._check_same(
+                    weights = self._check_same(
                         indexer, ForwardMode.TARGET_VERIFY, x, q_lora, loc, dcp_size
                     )
+                self.assertTrue(torch.isfinite(weights).all().item())
                 self.assertTrue(fused_front.called, "indexer_front did not run")
-
-    def _check_same(self, indexer, mode, x, q_lora, loc, dcp_size):
-        rank = dcp_size - 1
-        with patch.object(dcp_layout, "_dsa_shards_index_k", dcp_size > 1):
-            with published_topology(tp_size=dcp_size, dcp_size=dcp_size):
-                with get_parallel().override(attn_dcp_rank=rank, dcp_rank=rank):
-                    generic_pool, prologue_pool = _make_pool(), _make_pool()
-                    generic = self._forward(
-                        indexer, generic_pool, mode, x, q_lora, loc, False
-                    )
-                    prologue = self._forward(
-                        indexer, prologue_pool, mode, x, q_lora, loc, True
-                    )
-        q8, generic_q8 = prologue["q_fp8"], generic["q_fp8"]
-        self.assertTrue(torch.equal(q8.view(torch.uint8), generic_q8.view(torch.uint8)))
-        weights, generic_weights = prologue["weights"], generic["weights"]
-        self.assertTrue(
-            torch.equal(weights.view(torch.int32), generic_weights.view(torch.int32))
-        )
-        generic_k = generic_pool.get_index_k_with_scale_buffer(0)
-        prologue_k = prologue_pool.get_index_k_with_scale_buffer(0)
-        self.assertTrue(generic_k.any(), "no index-K row was stored")
-        self.assertTrue(torch.equal(prologue_k, generic_k), "stored index-K differs")
 
 
 _E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
@@ -374,6 +376,111 @@ class TestFp4IndexKHip(CustomTestCase):
             tol = dict(rtol=1e-5, atol=1e-5 * float(ref.abs().max()))
             torch.testing.assert_close(logits[r, :end], ref, **tol)
             torch.testing.assert_close(prefill[r, start : start + end], ref, **tol)
+
+    def test_fp4_topk_paged_dcp1_fused_transform_returns_physical_slots(self):
+        """On ROCm, fused PAGED top-k through fp4_topk_paged must return physical page_table_1 slots."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa import dsa_indexer, dsa_indexer_hip
+        from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+            DSAIndexerMetadata,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            DSATopKBackend,
+            TopkTransformMethod,
+        )
+        from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.runtime_context import get_parallel
+
+        device = torch.device("cuda")
+        q = fp4_index_hip.Fp4IndexQuery(
+            payload=torch.zeros(4, 32, 64, dtype=torch.uint8, device=device),
+            scale=torch.zeros(4, 4, 64, dtype=torch.uint8, device=device),
+        )
+        weights = torch.ones(4, 32, 1, dtype=torch.float32, device=device)
+        topk, seq_len, n_pages = 2048, 3000, 48
+        max_len = n_pages * 64
+        block_tables = torch.arange(
+            1, 4 * n_pages + 1, dtype=torch.int32, device=device
+        ).view(4, n_pages)
+        seqlens_exp = torch.full((4,), seq_len, dtype=torch.int32, device=device)
+        seqlens_req = torch.full((4,), seq_len, dtype=torch.int32, device=device)
+        page_table_1 = (
+            torch.arange(10000, 10000 + max_len, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(4, -1)
+            .contiguous()
+        )
+        dsa_meta = DSAMetadata(
+            page_size=64,
+            cache_seqlens_int32=seqlens_req,
+            max_seq_len_q=1,
+            max_seq_len_k=max_len,
+            cu_seqlens_q=torch.arange(5, dtype=torch.int32, device=device),
+            cu_seqlens_k=torch.zeros(1, dtype=torch.int32, device=device),
+            page_table_1=page_table_1,
+            real_page_table=block_tables,
+            dsa_cache_seqlens_int32=seqlens_exp.clamp(max=topk),
+            dsa_cu_seqlens_q=torch.arange(5, dtype=torch.int32, device=device),
+            dsa_cu_seqlens_k=torch.zeros(5, dtype=torch.int32, device=device),
+            dsa_extend_seq_lens_list=[1, 1, 1, 1],
+            dsa_seqlens_expanded=seqlens_exp,
+            topk_indices_offset=None,
+        )
+        meta = DSAIndexerMetadata(
+            attn_metadata=dsa_meta,
+            topk_transform_method=TopkTransformMethod.PAGED,
+            topk_backend=DSATopKBackend.SGL_KERNEL,
+            force_unfused_topk=False,
+        )
+        pool = SimpleNamespace(
+            index_page_size=64,
+            get_index_k_fp4_buffers=lambda lid: (
+                torch.zeros(1, device=device),
+                torch.zeros(1, device=device),
+            ),
+        )
+        indexer = SimpleNamespace(
+            index_topk=topk,
+            _mask_init_and_local_tokens=lambda logits, lengths: (
+                dsa_indexer.Indexer._mask_init_and_local_tokens(
+                    SimpleNamespace(num_init_tokens=1, num_local_tokens=0),
+                    logits,
+                    lengths,
+                )
+            ),
+        )
+        fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+
+        def fake_logits(q_in, w_in, pay, sc, tables, starts, row_ends, max_len):
+            return torch.arange(max_len, dtype=torch.float32, device=device).repeat(
+                q_in.shape[0], 1
+            )
+
+        with (
+            forward_context(
+                ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
+            ),
+            get_parallel().override(attn_dcp_size=1),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+            patch.object(
+                fp4_index_hip, "fp4_paged_mqa_logits", side_effect=fake_logits
+            ),
+        ):
+            out = dsa_indexer_hip.fp4_topk_paged(indexer, fb, 0, q, weights, meta)
+        expected_set = {10000} | set(
+            range(10000 + seq_len - (topk - 1), 10000 + seq_len)
+        )
+        for row in out.cpu().tolist():
+            self.assertEqual(set(row), expected_set)
 
 
 if __name__ == "__main__":

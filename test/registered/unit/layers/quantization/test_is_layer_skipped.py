@@ -55,6 +55,67 @@ class TestIsLayerSkipped(CustomTestCase):
         )
 
 
+def _fp8_ignored_layers(modules_to_not_convert: list) -> list:
+    # Same normalization as Fp8Config.from_config.
+    ignored = []
+    for layer in modules_to_not_convert:
+        base = layer.removeprefix("model.")
+        ignored += [base, f"model.{base}"]
+    return ignored
+
+
+# Step-3.5-Flash-FP8 lists its BF16 dense layers under SGLang's fused names.
+# Step3p5ForCausalLM has no packed_modules_mapping, so Fp8Config's is {}.
+STEP3P5_FP8_IGNORED = _fp8_ignored_layers(
+    [
+        "model.layers.4.self_attn.qkv_proj",
+        "model.layers.4.share_expert.gate_up_proj",
+        "model.layers.4.moe.gate",
+    ]
+)
+
+
+class TestIsLayerSkippedFusedNames(CustomTestCase):
+    def test_listed_fused_name_skips_the_fused_layer(self):
+        for name in ("self_attn.qkv_proj", "share_expert.gate_up_proj"):
+            with self.subTest(name=name):
+                self.assertTrue(
+                    is_layer_skipped(f"model.layers.4.{name}", STEP3P5_FP8_IGNORED)
+                )
+
+    def test_listed_fused_name_does_not_reach_other_layers(self):
+        self.assertFalse(
+            is_layer_skipped("model.layers.44.self_attn.qkv_proj", STEP3P5_FP8_IGNORED)
+        )
+        self.assertFalse(
+            is_layer_skipped("model.layers.4.moe.experts", STEP3P5_FP8_IGNORED)
+        )
+
+    def test_listed_shard_names_skip_the_fused_layer(self):
+        ignored = _fp8_ignored_layers(
+            [
+                "model.layers.4.self_attn.q_proj",
+                "model.layers.4.self_attn.k_proj",
+                "model.layers.4.self_attn.v_proj",
+                "model.layers.4.share_expert.gate_proj",
+                "model.layers.4.share_expert.up_proj",
+            ]
+        )
+        for mapping in ({}, QWEN3_NEXT_FUSED_MAPPING):
+            for name in ("self_attn.qkv_proj", "share_expert.gate_up_proj"):
+                with self.subTest(name=name, declared_mapping=bool(mapping)):
+                    self.assertTrue(
+                        is_layer_skipped(f"model.layers.4.{name}", ignored, mapping)
+                    )
+
+    def test_partially_listed_shards_still_raise(self):
+        # "v_proj" names a shard, not the fused qkv_proj, so the check still
+        # sees q/k quantized and v unquantized.
+        ignored = _fp8_ignored_layers(["model.layers.4.self_attn.v_proj"])
+        with self.assertRaisesRegex(ValueError, "same precision"):
+            is_layer_skipped("model.layers.4.self_attn.qkv_proj", ignored)
+
+
 # modules_to_not_convert from QuantTrio/Qwen3.6-27B-AWQ (and Qwen3.5-27B-AWQ),
 # which stores the listed q/k/v shards as dense fp16.
 QWEN3_6_AWQ_NOT_CONVERT = [
