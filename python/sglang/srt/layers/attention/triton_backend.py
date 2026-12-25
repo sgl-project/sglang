@@ -751,9 +751,16 @@ class TritonAttnBackend(AttentionBackend):
         with_offsets: bool,
         graph: bool = False,
         aligned: bool = False,
+        lens_include_query: bool = False,
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
-        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
+        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail.
+
+        ``window`` is a left extent (models return HF ``sliding_window - 1``), so a
+        query attends ``window + 1`` keys including itself. Decode passes
+        ``seq_lens``, which already count the query: set ``lens_include_query`` so
+        the rail keeps ``window + 1`` keys, matching prefill and the FlashInfer
+        backend. Extend and draft-extend pass prefix lengths and keep ``window``."""
         ring_rails = (
             _draft_hip.ring_window_rails(
                 self,
@@ -776,7 +783,7 @@ class TritonAttnBackend(AttentionBackend):
                 self.runner_ids,
                 plan,
                 req_pool_indices,
-                window,
+                window + 1 if lens_include_query else window,
                 lens,
                 bs,
                 self.device,
@@ -876,7 +883,13 @@ class TritonAttnBackend(AttentionBackend):
             )
             num_kv_splits_lens = seq_lens
         self._window_rails(
-            plan, bs, seq_lens, req_pool_indices, with_offsets=False, graph=True
+            plan,
+            bs,
+            seq_lens,
+            req_pool_indices,
+            with_offsets=False,
+            graph=True,
+            lens_include_query=True,
         )
         return kv_indptr, num_kv_splits_lens
 
@@ -1247,6 +1260,7 @@ class TritonAttnBackend(AttentionBackend):
                     forward_batch.seq_lens,
                     forward_batch.req_pool_indices,
                     with_offsets=False,
+                    lens_include_query=True,
                 )
             else:
                 kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
@@ -1530,7 +1544,10 @@ class TritonAttnBackend(AttentionBackend):
         self.cuda_graph_window_kv_indices = {
             name: (
                 torch.zeros(
-                    (max_num_tokens * window,), dtype=torch.int64, device=self.device
+                    # +1: decode rails keep window + 1 keys (see _window_rails)
+                    (max_num_tokens * (window + 1),),
+                    dtype=torch.int64,
+                    device=self.device,
                 )
                 if kv_indices_buf is None
                 else torch.zeros_like(kv_indices_buf)
