@@ -783,7 +783,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 // Publish the outcome before letting the scheduler exit.
                 listeners_closed.store(true, Ordering::SeqCst);
                 if core_for_close.is_draining() {
-                    let _ = waker.send(());
+                    waker.wake();
                 }
                 drop(rt);
             })
