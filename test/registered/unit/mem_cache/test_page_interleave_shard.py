@@ -114,7 +114,6 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveKVPoolMixin,
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
-    _multicast_gather_supported,
     _symmetric_scratch_layout,
 )
 from sglang.srt.mem_cache.pool_host import PoolEntry
@@ -234,36 +233,6 @@ class TestPageShardScratchSizing(CustomTestCase):
 
 
 class TestZeroSmScratchLayout(CustomTestCase):
-    @contextmanager
-    def _support(self, *, multicast, same_node):
-        with (
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.is_cuda",
-                return_value=True,
-            ),
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.has_multicast_support",
-                return_value=multicast,
-            ) as has_multicast,
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.in_the_same_node_as",
-                return_value=same_node,
-            ) as in_same_node,
-        ):
-            yield has_multicast, in_same_node
-
-    @staticmethod
-    def _supported(cpu_group=None, **kwargs):
-        return _multicast_gather_supported(
-            **{
-                "memory_saver_enabled": False,
-                "custom_mem_pool": None,
-                "shard_group": SimpleNamespace(cpu_group=cpu_group),
-                "device": torch.device("cuda", 3),
-                **kwargs,
-            }
-        )
-
     def test_slot_tensors_are_window_aligned_and_disjoint(self):
         """Both slots share one symmetric buffer: every tensor must start on
         a 4 KiB boundary and no two tensors may overlap."""

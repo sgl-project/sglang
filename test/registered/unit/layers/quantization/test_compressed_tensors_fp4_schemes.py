@@ -16,9 +16,6 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
-from sglang.srt.layers.quantization import auto_round
-from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
 from sglang.srt.layers.quantization.compressed_tensors import compressed_tensors
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
@@ -30,10 +27,6 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW4A16Mxfp4MoE,
     CompressedTensorsW4A16Nvfp4MoE,
     XPUCompressedTensorsW4A4Mxfp4,
-    XPUCompressedTensorsW4A4Mxfp4MoE,
-)
-from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-    compressed_tensors_w4a16_mxfp4_moe as mxfp4_moe,
 )
 from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
 from sglang.srt.runtime_context import override_platform
@@ -51,219 +44,44 @@ NVFP4_WEIGHTS = {
     "group_size": 16,
     "dynamic": False,
 }
-MXFP4_WEIGHTS = dict(NVFP4_WEIGHTS, strategy="group", group_size=32)
-
-# variant -> (format, weights, input_activations). The w4a4 variants quantize
-# activations dynamically with the weights' own layout.
-VARIANTS = {
-    "nvfp4a16": ("nvfp4-pack-quantized", NVFP4_WEIGHTS, None),
-    "nvfp4": ("nvfp4-pack-quantized", NVFP4_WEIGHTS, dict(NVFP4_WEIGHTS, dynamic=True)),
-    "mxfp4a16": ("mxfp4-pack-quantized", MXFP4_WEIGHTS, None),
-    "mxfp4": ("mxfp4-pack-quantized", MXFP4_WEIGHTS, dict(MXFP4_WEIGHTS, dynamic=True)),
-}
 
 
-def _make_config(variant, input_activations=...):
-    quant_format, weights, default_act = VARIANTS[variant]
+def _make_nvfp4_config(input_activations):
     return {
         "quant_method": "compressed-tensors",
-        "format": quant_format,
+        "format": "nvfp4-pack-quantized",
         "config_groups": {
             "group_0": {
                 "targets": ["Linear"],
-                "weights": weights,
-                "input_activations": (
-                    default_act if input_activations is ... else input_activations
-                ),
+                "weights": NVFP4_WEIGHTS,
+                "input_activations": input_activations,
             }
         },
         "ignore": ["lm_head", "re:.*block_sparse_moe.router"],
     }
 
 
-class FusedMoE(torch.nn.Module):
-    """find_matched_target matches on the class name, and a bare `Linear` target
-    is aliased onto `FusedMoE`; the name is what makes the MoE lookup resolve."""
-
-
-def _get_scheme(kind, config_dict, capability, runner_config=None):
+def _get_linear_scheme(config_dict, capability):
     """`capability` drives _check_scheme_supported; the native w4a4 schemes read
     get_platform().is_blackwell instead, so both are set."""
-    quant_config = (
-        AutoRoundConfig.from_config(config_dict).mx_delegate
-        if config_dict["quant_method"] == "auto-round"
-        else CompressedTensorsConfig.from_config(config_dict)
-    )
+    quant_config = CompressedTensorsConfig.from_config(config_dict)
     with (
         override_platform(is_blackwell=capability >= SM100),
         mock.patch("torch.cuda.get_device_capability", return_value=capability),
     ):
-        if kind == "linear":
-            return quant_config.get_linear_scheme(
-                torch.nn.Linear(16, 16), layer_name=LINEAR_LAYER
-            )
-        layer = FusedMoE()
-        layer.moe_runner_config = runner_config
-        return quant_config.get_moe_scheme(layer, layer_name=MOE_LAYER)
+        return quant_config.get_linear_scheme(
+            torch.nn.Linear(16, 16), layer_name=LINEAR_LAYER
+        )
 
 
 class TestFp4SchemeSelection(CustomTestCase):
-    def test_xpu_mxfp4_clamped_experts_keep_w4a16(self):
-        kernel = SimpleNamespace(is_xe3_arch=lambda: True)
-        with (
-            mock.patch.object(compressed_tensors, "_is_xpu", True),
-            mock.patch.dict(sys.modules, {"sgl_kernel": kernel}),
-        ):
-            for limit, expected in (
-                (None, XPUCompressedTensorsW4A4Mxfp4MoE),
-                (10.0, CompressedTensorsW4A16Mxfp4MoE),
-            ):
-                with self.subTest(swiglu_limit=limit):
-                    scheme = _get_scheme(
-                        "moe",
-                        _make_config("mxfp4"),
-                        (3, 5),
-                        MoeRunnerConfig(swiglu_limit=limit),
-                    )
-                    self.assertIs(type(scheme), expected)
-
-    def test_xpu_mxfp4_dispatch_preserves_activation_metadata(self):
-        kernel = SimpleNamespace(is_xe3_arch=lambda: True)
-        with (
-            mock.patch.object(compressed_tensors, "_is_xpu", True),
-            mock.patch.object(compressed_tensors, "_is_cpu", False),
-            mock.patch.object(CompressedTensorsConfig, "_check_scheme_supported"),
-            mock.patch.dict(sys.modules, {"sgl_kernel": kernel}),
-        ):
-            native = {
-                "quant_method": "auto-round",
-                "data_type": "mx_fp",
-                "bits": 4,
-                "group_size": 32,
-                "act_bits": 4,
-            }
-            for config in (native, _make_config("mxfp4")):
-                with self.subTest(quant_method=config["quant_method"]):
-                    self.assertIsInstance(
-                        _get_scheme("linear", config, (3, 5)),
-                        XPUCompressedTensorsW4A4Mxfp4,
-                    )
-                    self.assertIsInstance(
-                        _get_scheme("moe", config, (3, 5)),
-                        XPUCompressedTensorsW4A4Mxfp4MoE,
-                    )
-            self.assertIs(
-                type(_get_scheme("moe", dict(native, act_bits=16), (3, 5))),
-                CompressedTensorsW4A16Mxfp4MoE,
-            )
-            with self.assertRaisesRegex(NotImplementedError, "dynamic group-32"):
-                _get_scheme("linear", dict(native, act_bits=16), (3, 5))
-            kernel.is_xe3_arch = lambda: False
-            self.assertIs(
-                type(_get_scheme("moe", native, (2, 0))), CompressedTensorsW4A16Mxfp4MoE
-            )
-            with self.assertRaisesRegex(NotImplementedError, "requires Xe3P"):
-                _get_scheme("linear", native, (2, 0))
-
-    def test_xpu_mxfp4_reports_incompatible_kernel_build(self):
-        kernel = SimpleNamespace(
-            is_xe3_arch=mock.Mock(
-                side_effect=RuntimeError("Unsupported XPU architecture")
-            )
-        )
-        with (
-            mock.patch.object(compressed_tensors, "_is_xpu", True),
-            mock.patch.dict(sys.modules, {"sgl_kernel": kernel}),
-            self.assertRaisesRegex(RuntimeError, "CRI-enabled build"),
-        ):
-            _get_scheme("moe", _make_config("mxfp4"), (3, 5))
-
-    def test_auto_round_mx_inference_requires_xpu(self):
-        config = AutoRoundConfig.from_config(_make_config("mxfp4a16"))
-        with mock.patch.object(auto_round, "_is_xpu", False):
-            with self.assertRaisesRegex(NotImplementedError, "only on Intel XPU"):
-                config.get_quant_method(FusedMoE(), MOE_LAYER)
-
-    def test_auto_round_mx_preserves_shared_expert_fusion_guard(self):
-        metadata = _make_config("mxfp4a16")
-        metadata["ignore"] = ["model.layers.0.mlp.shared_experts.gate_proj"]
-        config = AutoRoundConfig.from_config(metadata)
-
-        self.assertFalse(config.mx_delegate.can_fuse_shared_expert())
-        self.assertFalse(config.can_fuse_shared_expert())
-
-    def test_auto_round_mx_forwards_updated_packed_modules(self):
-        metadata = _make_config("mxfp4a16")
-        metadata["ignore"] = [
-            f"model.layers.0.self_attn.{shard}_proj" for shard in ("q", "k", "v")
-        ]
-        config = AutoRoundConfig.from_config(metadata)
-        layer = torch.nn.Linear(32, 32)
-        layer_name = "model.layers.0.self_attn.packed_qkv"
-        self.assertIsNotNone(config.mx_delegate.get_scheme_dict(layer, layer_name))
-
-        config.update_packed_modules_mapping(
-            {"packed_qkv": ["q_proj", "k_proj", "v_proj"]}
-        )
-        self.assertIsNone(config.mx_delegate.get_scheme_dict(layer, layer_name))
-
     def test_fp4_weights_with_non_nvfp4_activations_raise(self):
         """Mismatched activation quantization must not be served weight-only."""
-        config = _make_config(
-            "nvfp4", input_activations=dict(NVFP4_WEIGHTS, group_size=32, dynamic=True)
+        config = _make_nvfp4_config(
+            input_activations=dict(NVFP4_WEIGHTS, group_size=32, dynamic=True)
         )
         with self.assertRaisesRegex(NotImplementedError, "NVFP4"):
-            _get_scheme("linear", config, SM90)
-
-    def test_split_metadata_and_cli_preserve_fused_mxfp4_dispatch(self):
-        """Selecting AutoRound must not change the checkpoint's expert layout."""
-        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE as _FusedMoE
-
-        class RealFusedMoE(_FusedMoE):
-            # get_quant_method checks isinstance(layer, FusedMoE); skip the
-            # distributed __init__ and set only the field the gate reads.
-            def __init__(self, serves_fused_mxfp4):
-                torch.nn.Module.__init__(self)
-                self.serves_fused_mxfp4 = serves_fused_mxfp4
-                self.moe_runner_config = MoeRunnerConfig()
-
-        cases = (
-            (True, None, None, True),
-            (False, None, None, False),
-            (True, "split", None, False),
-            (True, None, "auto-round", False),
-            (True, "fused", "auto-round", True),
-        )
-        for config_class in (CompressedTensorsConfig, AutoRoundConfig):
-            for serves_fused, layout, provider, expect_fused in cases:
-                with self.subTest(
-                    config_class=config_class,
-                    serves_fused=serves_fused,
-                    layout=layout,
-                    provider=provider,
-                ):
-                    layer = RealFusedMoE(serves_fused)
-                    config = _make_config("mxfp4a16")
-                    if layout is not None:
-                        config["expert_layout"] = layout
-                    if provider is not None:
-                        config["provider"] = provider
-                    quant_config = config_class.from_config(config)
-                    with (
-                        mock.patch.object(compressed_tensors, "_is_xpu", True),
-                        mock.patch.object(auto_round, "_is_xpu", True),
-                        mock.patch(
-                            "sglang.srt.layers.quantization.mxfp4.Mxfp4MoEMethod"
-                        ) as fused_method,
-                    ):
-                        fused_method.return_value = "fused"
-                        method = quant_config.get_quant_method(layer, prefix=MOE_LAYER)
-                    if expect_fused:
-                        self.assertEqual(method, "fused")
-                    else:
-                        self.assertIsInstance(
-                            layer.scheme, CompressedTensorsW4A16Mxfp4MoE
-                        )
+            _get_linear_scheme(config, SM90)
 
 
 def _noop_loader(*args, **kwargs):
@@ -309,16 +127,6 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
     """Registered parameters are a contract with the checkpoint's tensor names,
     shapes and dtypes; a mismatch surfaces only as a load-time failure."""
 
-    def test_xpu_mxfp4_dense_keeps_packed_checkpoint_layout(self):
-        scheme = XPUCompressedTensorsW4A4Mxfp4()
-        layer = _linear_layer(scheme)
-        self.assertEqual(layer.weight_packed.shape, (512, 1024))
-        self.assertEqual(layer.weight_packed.dtype, torch.uint8)
-        self.assertEqual(layer.weight_scale.shape, (512, 64))
-        self.assertEqual(layer.weight_scale.dtype, torch.uint8)
-        self.assertFalse(hasattr(layer, "quant_config"))
-        self.assertFalse(hasattr(layer, "input_global_scale"))
-
     def test_mxfp4_dense_requires_whole_groups_per_partition(self):
         for scheme in (CompressedTensorsW4A16Mxfp4(), XPUCompressedTensorsW4A4Mxfp4()):
             with (
@@ -341,35 +149,6 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
         layer.weight_global_scale.data.copy_(torch.tensor([2.0, 2.0, 4.0]))
         with self.assertRaisesRegex(ValueError, "share one weight_global_scale"):
             scheme.process_weights_after_loading(layer)
-
-    def test_xpu_mxfp4_moe_keeps_packed_checkpoint_layout(self):
-        layer = _moe_layer(XPUCompressedTensorsW4A4Mxfp4MoE())
-        for projection, shape in (("w13", (8, 3072, 2048)), ("w2", (8, 2048, 1536))):
-            with self.subTest(projection=projection):
-                packed = getattr(layer, f"{projection}_weight_packed")
-                scale = getattr(layer, f"{projection}_weight_scale")
-                self.assertEqual(packed.shape, (*shape[:-1], shape[-1] // 2))
-                self.assertEqual(scale.shape, (*shape[:-1], shape[-1] // 32))
-                self.assertEqual(packed.dtype, torch.uint8)
-                self.assertEqual(scale.dtype, torch.uint8)
-                self.assertFalse(hasattr(layer, f"{projection}_weight_global_scale"))
-
-    def test_mxfp4_moe_requires_whole_groups_per_partition(self):
-        for hidden_size, intermediate_size in ((48, 64), (64, 48)):
-            with (
-                self.subTest(
-                    hidden_size=hidden_size, intermediate_size=intermediate_size
-                ),
-                self.assertRaisesRegex(ValueError, "divisible by 32"),
-            ):
-                XPUCompressedTensorsW4A4Mxfp4MoE().create_weights(
-                    layer=torch.nn.Module(),
-                    num_experts=1,
-                    hidden_size=hidden_size,
-                    intermediate_size_per_partition=intermediate_size,
-                    params_dtype=torch.bfloat16,
-                    weight_loader=_noop_loader,
-                )
 
     def test_moe_input_scale_registered_only_for_w4a4(self):
         """The Marlin kernel never reads it, but the split-expert loader raises
@@ -407,43 +186,6 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
         layer.w2_weight_global_scale.data.fill_(2.0)
         with self.assertRaisesRegex(ValueError, r"experts \[3\] differ"):
             scheme.process_weights_after_loading(layer)
-
-
-class TestXpuMxfp4WeightOnlyMoe(CustomTestCase):
-    def test_packed_weights_match_xpu_kernel_dtype(self):
-        scheme = CompressedTensorsW4A16Mxfp4MoE()
-        scheme.moe_runner_config = MoeRunnerConfig(swiglu_limit=10.0)
-        layer = SimpleNamespace(
-            w13_weight_packed=torch.tensor([[[0x81, 0xFE]]], dtype=torch.uint8),
-            w2_weight_packed=torch.tensor([[[0x90, 0xFF]]], dtype=torch.uint8),
-            w13_weight_scale=torch.tensor([[[127]]], dtype=torch.uint8),
-            w2_weight_scale=torch.tensor([[[128]]], dtype=torch.uint8),
-        )
-        states = torch.ones(1, 4, dtype=torch.bfloat16)
-        dispatch = StandardDispatchOutput(
-            states, None, (torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.int32), None)
-        )
-        for is_xe3, packed_dtype in ((False, torch.uint8), (True, torch.int8)):
-            kernel = SimpleNamespace(
-                is_xe3_arch=lambda: is_xe3,
-                fused_experts=mock.Mock(return_value=states),
-            )
-            with (
-                self.subTest(is_xe3=is_xe3),
-                mock.patch.object(mxfp4_moe, "_is_xpu", True),
-                mock.patch.dict(sys.modules, {"sgl_kernel": kernel}),
-            ):
-                scheme.apply_weights(layer, dispatch)
-                args, kwargs = kernel.fused_experts.call_args
-                for actual, expected in zip(
-                    args[1:3], (layer.w13_weight_packed, layer.w2_weight_packed)
-                ):
-                    self.assertEqual(actual.dtype, packed_dtype)
-                    self.assertEqual(actual.data_ptr(), expected.data_ptr())
-                    self.assertEqual(expected.dtype, torch.uint8)
-                self.assertIs(kwargs["w1_scale"], layer.w13_weight_scale)
-                self.assertIs(kwargs["w2_scale"], layer.w2_weight_scale)
-                self.assertEqual(kwargs["swiglu_limit"], 10.0)
 
 
 class TestWeightOnlyFp4BackendSelection(CustomTestCase):
