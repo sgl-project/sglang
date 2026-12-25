@@ -28,6 +28,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
+    IRIS_FUSED_OPS,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
     LTX2_QKNORM_SPLIT_ROPE,
@@ -226,6 +227,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", HELIOS_GATED_RESIDUAL),
     ("lossless", MINIMAX_H3_NORM_MODULATE),
     ("lossless", VIDU_S3_FUSED_OPS),
+    ("lossless", IRIS_FUSED_OPS),
     # the first attention GEMM takes BF16 inputs where the reference
     # promotes them to FP32
     ("high", SANA_VIDEO_LINEAR_ATTENTION),
