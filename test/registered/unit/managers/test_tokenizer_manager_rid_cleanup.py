@@ -517,15 +517,37 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(loop.time() - start, 0.19)
         self.assertFalse(self.state.event.is_set())
 
-    async def test_cancelled_output_wait_drops_its_timer(self):
-        waiter = _OutputWaiter(self.state, 60)
-        task = asyncio.create_task(waiter.wait())
-        await asyncio.sleep(0)
-        timer = waiter._timer
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        self.assertTrue(timer.cancelled())
+    async def test_abandoned_stream_drops_its_timer(self):
+        """A stream that ends early must not keep its request state in a timer."""
+        request = Mock()
+        request.is_disconnected = AsyncMock(return_value=False)
+        for closed_at_yield in (True, False):
+            with self.subTest(closed_at_yield=closed_at_yield):
+                state = _make_req_state("abandoned")
+                state.obj.stream = True
+                state.obj.background = False
+                waiter = _OutputWaiter(state, 60)
+                with patch(
+                    "sglang.srt.managers.tokenizer_manager._OutputWaiter",
+                    return_value=waiter,
+                ):
+                    stream = self.tm._wait_one_response(state.obj, request, state=state)
+                    pending = asyncio.create_task(anext(stream))
+                    await asyncio.sleep(0)
+                    timer = waiter._timer
+                    self.assertFalse(timer.cancelled())
+                    if closed_at_yield:
+                        state.out_list.append(
+                            {"output_ids": [1], "meta_info": {"finish_reason": None}}
+                        )
+                        state.event.set()
+                        await pending
+                        await stream.aclose()
+                    else:
+                        pending.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await pending
+                self.assertTrue(timer.cancelled())
 
     async def test_cumulative_stream_backlog_preserves_customized_info(self):
         """Cumulative streaming returns only the last queued output.

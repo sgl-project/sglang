@@ -533,13 +533,8 @@ class _OutputWaiter:
                 self._timer = self._loop.call_at(self._deadline, self._on_timer)
             try:
                 await state.event.wait()
-            except BaseException:
-                self._cancel()
-                raise
             finally:
                 self._deadline = None
-        if state.finished:
-            self._cancel()
         if state.out_list:
             return True
         # Woken by the timer.
@@ -555,7 +550,8 @@ class _OutputWaiter:
         else:
             self._state.event.set()
 
-    def _cancel(self) -> None:
+    def cancel(self) -> None:
+        """Drop the timer, which otherwise keeps the request state until it fires."""
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -3883,121 +3879,128 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # 0.0 polls on the first output, catching a client lost while queued.
         next_disconnect_poll = 0.0
         waiter = _OutputWaiter(state, _REQUEST_STATE_WAIT_TIMEOUT)
-        while True:
-            if request is None:
-                # Engine requests have no HTTP client to poll for disconnects.
-                await state.event.wait()
-            elif not await waiter.wait():
-                if not obj.background and await request.is_disconnected():
-                    # Abort the request for disconnected requests (non-streaming, waiting queue)
-                    self.abort_request(obj.rid, exact_match=True)
-                    # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
-                        f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
+        try:
+            while True:
+                if request is None:
+                    # Engine requests have no HTTP client to poll for disconnects.
+                    await state.event.wait()
+                elif not await waiter.wait():
+                    if not obj.background and await request.is_disconnected():
+                        # Abort the request for disconnected requests (non-streaming, waiting queue)
+                        self.abort_request(obj.rid, exact_match=True)
+                        # Use exception to kill the whole call stack and asyncio task
+                        raise ValueError(
+                            f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
+                        )
+                    continue
+
+                # Drain all pending outputs atomically.
+                out_list = state.out_list
+                state.out_list = []
+                finished = state.finished
+                state.event.clear()
+
+                # With incremental streaming, each chunk is a delta — coalesce
+                # multiple queued chunks to avoid dropping token ids.
+                incremental_stream = is_stream and self.incremental_streaming_output
+                if incremental_stream and len(out_list) > 1:
+                    out = self._coalesce_streaming_chunks(
+                        out_list,
+                        obj.rid,
+                        state.customized_info_accumulated.keys(),
                     )
-                continue
+                else:
+                    out = out_list[-1]
+                    if (
+                        is_stream
+                        and not incremental_stream
+                        and state.customized_info_reported_keys
+                    ):
+                        meta_info = out.get("meta_info")
+                        if meta_info is not None:
+                            for (
+                                key,
+                                values,
+                            ) in state.customized_info_accumulated.items():
+                                if key in state.customized_info_reported_keys:
+                                    meta_info.setdefault(key, list(values))
 
-            # Drain all pending outputs atomically.
-            out_list = state.out_list
-            state.out_list = []
-            finished = state.finished
-            state.event.clear()
-
-            # With incremental streaming, each chunk is a delta — coalesce
-            # multiple queued chunks to avoid dropping token ids.
-            incremental_stream = is_stream and self.incremental_streaming_output
-            if incremental_stream and len(out_list) > 1:
-                out = self._coalesce_streaming_chunks(
-                    out_list,
-                    obj.rid,
-                    state.customized_info_accumulated.keys(),
-                )
-            else:
-                out = out_list[-1]
+                # Resolve deferred text for non-incremental streaming.
+                # _handle_batch_output sets "text": None on intermediate chunks
+                # to avoid O(n) string rebuild per step (O(n^2) total).
                 if (
                     is_stream
                     and not incremental_stream
-                    and state.customized_info_reported_keys
+                    and "text" in out
+                    and out["text"] is None
                 ):
-                    meta_info = out.get("meta_info")
-                    if meta_info is not None:
-                        for key, values in state.customized_info_accumulated.items():
-                            if key in state.customized_info_reported_keys:
-                                meta_info.setdefault(key, list(values))
+                    out["text"] = state.get_text()
 
-            # Resolve deferred text for non-incremental streaming.
-            # _handle_batch_output sets "text": None on intermediate chunks
-            # to avoid O(n) string rebuild per step (O(n^2) total).
-            if (
-                is_stream
-                and not incremental_stream
-                and "text" in out
-                and out["text"] is None
-            ):
-                out["text"] = state.get_text()
+                # Flattened so the downstream finished/logging/metrics logic is shared.
+                if out.get("beam_results"):
+                    if not finished:
+                        # Intermediate beam output; skip until finished.
+                        continue
+                    out = build_beam_search_out(out)
 
-            # Flattened so the downstream finished/logging/metrics logic is shared.
-            if out.get("beam_results"):
-                if not finished:
-                    # Intermediate beam output; skip until finished.
-                    continue
-                out = build_beam_search_out(out)
-
-            if finished:
-                # Record response sent time right before we log finished results and metrics.
-                if not state.time_stats.response_sent_to_client_time:
-                    state.time_stats.set_response_sent_to_client_time()
-                    out["meta_info"]["response_sent_to_client_ts"] = (
-                        state.time_stats.get_response_sent_to_client_realtime()
-                    )
-                self.request_logger.log_finished_request(
-                    obj,
-                    out,
-                    request=request,
-                )
-
-                if self.request_metrics_exporter_manager.exporter_enabled():
-                    asyncio.create_task(
-                        self.request_metrics_exporter_manager.write_record(obj, out)
+                if finished:
+                    # Record response sent time right before we log finished results and metrics.
+                    if not state.time_stats.response_sent_to_client_time:
+                        state.time_stats.set_response_sent_to_client_time()
+                        out["meta_info"]["response_sent_to_client_ts"] = (
+                            state.time_stats.get_response_sent_to_client_realtime()
+                        )
+                    self.request_logger.log_finished_request(
+                        obj,
+                        out,
+                        request=request,
                     )
 
-                # Check if this was an abort/error created by scheduler
-                if isinstance(out["meta_info"].get("finish_reason"), dict):
-                    abort_out = await self._handle_abort_finish_reason(
-                        out, state, is_stream
-                    )
-                    if abort_out is not None:
-                        yield abort_out
-                        break
+                    if self.request_metrics_exporter_manager.exporter_enabled():
+                        asyncio.create_task(
+                            self.request_metrics_exporter_manager.write_record(obj, out)
+                        )
 
-                yield out
-                break
+                    # Check if this was an abort/error created by scheduler
+                    if isinstance(out["meta_info"].get("finish_reason"), dict):
+                        abort_out = await self._handle_abort_finish_reason(
+                            out, state, is_stream
+                        )
+                        if abort_out is not None:
+                            yield abort_out
+                            break
 
-            # is_disconnected() costs an event-loop pass, so poll at most once per wait
-            # timeout; StreamingResponse cancels a disconnected stream without polling.
-            now = time.monotonic()
-            if (
-                request is not None
-                and not obj.background
-                and now >= next_disconnect_poll
-            ):
-                next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
-                if await request.is_disconnected():
-                    # Abort the request for disconnected requests (running)
-                    self.abort_request(obj.rid, exact_match=True)
-                    # Use exception to kill the whole call stack and asyncio task
-                    raise ValueError(
-                        f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
-                    )
+                    yield out
+                    break
 
-            if is_stream:
-                # Record response sent time right before we send response.
-                if not state.time_stats.response_sent_to_client_time:
-                    state.time_stats.set_response_sent_to_client_time()
-                    out["meta_info"]["response_sent_to_client_ts"] = (
-                        state.time_stats.get_response_sent_to_client_realtime()
-                    )
-                yield out
+                # is_disconnected() costs an event-loop pass, so poll at most once per wait
+                # timeout; StreamingResponse cancels a disconnected stream without polling.
+                now = time.monotonic()
+                if (
+                    request is not None
+                    and not obj.background
+                    and now >= next_disconnect_poll
+                ):
+                    next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
+                    if await request.is_disconnected():
+                        # Abort the request for disconnected requests (running)
+                        self.abort_request(obj.rid, exact_match=True)
+                        # Use exception to kill the whole call stack and asyncio task
+                        raise ValueError(
+                            f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
+                        )
+
+                if is_stream:
+                    # Record response sent time right before we send response.
+                    if not state.time_stats.response_sent_to_client_time:
+                        state.time_stats.set_response_sent_to_client_time()
+                        out["meta_info"]["response_sent_to_client_ts"] = (
+                            state.time_stats.get_response_sent_to_client_realtime()
+                        )
+                    yield out
+        finally:
+            # Also reached when the consumer closes this generator at a yield.
+            waiter.cancel()
 
     async def _send_and_wait_one_response(
         self,
