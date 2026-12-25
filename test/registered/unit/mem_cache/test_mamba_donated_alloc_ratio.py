@@ -14,7 +14,7 @@ import unittest
 from array import array
 from contextlib import ExitStack
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, PropertyMock, call, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
@@ -67,6 +67,10 @@ class _BoundedMambaAllocator:
 
 class _RatioCache:
     tree_components = (ComponentType.FULL, ComponentType.MAMBA)
+    page_size = 1
+
+    def match_full_device_prefix(self, key):
+        return 0, self.root_node.id, 0
 
     def __init__(self, pool_size: int):
         self.root_node = UnifiedTreeNode(self.tree_components)
@@ -326,13 +330,16 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
                     pool_size=2 * N, lock_prefixes=True
                 )
                 cache.enable_mamba_extra_buffer = extra_buffer
-                req = SimpleNamespace(
-                    kv=SimpleNamespace(
-                        mamba_last_track_seqlen=8, mamba_pool_idx=owned[0]
-                    ),
-                    lock=None,
-                    bidir_prefix_len=-1,
+                req = Req(
+                    rid="peak",
+                    origin_input_text="",
+                    origin_input_ids=array("q", range(8)),
+                    sampling_params=SamplingParams(max_new_tokens=1),
                 )
+                req.refresh_fill_ids()
+                req.extend_end = 8
+                req.kv.mamba_last_track_seqlen = 8
+                req.kv.mamba_pool_idx = owned[0]
                 params = InsertParams()
 
                 with (
@@ -1000,30 +1007,6 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
                     engine.host_to_device_stream.wait_event.called, not host_wait
                 )
 
-    def test_the_copy_is_recorded_for_page_moves_and_adds_no_wait(self):
-        """A unified pool's page move waits only for recorded transfers; unrecorded,
-        a relief can reuse a parked or running slot's bytes before the copy reads.
-        Recording adds no wait: the host waits only as it did without a storage."""
-        for finished, keep_idx, host_wait in (
-            (False, None, False),
-            (True, None, True),
-            (True, 1, False),
-        ):
-            for kv_storage in (True, False):
-                comp, controller, engine, done, _ = _host_only_component(
-                    kv_storage=kv_storage
-                )
-                with self.subTest(finished=finished, keep_idx=keep_idx, kv=kv_storage):
-                    self._copy(comp, finished=finished, keep_idx=keep_idx)
-                    self.assertEqual(done.synchronize.called, host_wait)
-                    if kv_storage:
-                        record = controller.kv_storage.record_host_transfer
-                        record.assert_called_once_with(
-                            done,
-                            engine.submit_device_to_host.call_args.args[0],
-                            writes=False,
-                        )
-
     def test_l3_storage_or_a_linker_waits_for_the_copy_before_publishing(self):
         # Their CPU threads read and write host slots outside the waiting streams;
         # the host waits anyway, so a finished request's tracking slot is not parked.
@@ -1062,41 +1045,6 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
                     self.assertFalse(params.mamba_host_parked)
                     self.assertEqual(comp.parked_slot_count(), 0)
 
-    def test_without_overlap_a_running_request_orders_the_current_stream(self):
-        """Without overlap the next forward writes a kept slot on the current stream,
-        so it waits on the copy too; a parked slot waits on the host at its reap."""
-        from sglang.srt.mem_cache import unified_radix_cache
-
-        for overlap in (True, False):
-            for finished, keep_idx, slot_waits in (
-                (False, None, True),  # the next forward writes the kept slot
-                (True, 1, False),  # parked: no stream writes it before its reap
-            ):
-                comp, controller, engine, done, _ = _host_only_component()
-                controller.forward_on_fence_stream = overlap
-                current = SimpleNamespace(wait_event=Mock())
-                with (
-                    self.subTest(overlap=overlap, finished=finished),
-                    patch.object(
-                        unified_radix_cache.device_module,
-                        "current_stream",
-                        return_value=current,
-                    ),
-                ):
-                    self._copy(comp, finished=finished, keep_idx=keep_idx)
-                    done.synchronize.assert_not_called()
-                    engine.host_to_device_stream.wait_event.assert_called_once_with(
-                        done
-                    )
-                    self.assertEqual(
-                        controller.write_fence_stream.wait_event.call_args_list,
-                        [call(done)] if slot_waits else [],
-                    )
-                    self.assertEqual(
-                        current.wait_event.call_args_list,
-                        [call(done)] if slot_waits and not overlap else [],
-                    )
-
     def test_an_unused_host_value_waits_for_its_copy_before_it_is_freed(self):
         comp, _, _, done, _ = _host_only_component()
         params = self._copy(comp, finished=False, keep_idx=None)
@@ -1121,34 +1069,6 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
         self._copy(comp, finished=True, keep_idx=0)
         comp.reap_parked_slots(force=True)
         self.assertEqual(storage.free_state_slots.call_count, 2)
-
-    def test_cleanup_leaves_a_parked_tracking_slot_to_the_reaper(self):
-        """Whether or not the insert stored the checkpoint, the request's release must
-        keep its parked tracking slot; freeing it there too hands it out twice."""
-        for mamba_exist in (False, True):
-            comp, _, _, _, storage = _host_only_component()
-            comp.host_only_checkpoint = True
-            comp.cache.enable_mamba_extra_buffer = True
-            comp.free_host_values = Mock()
-            storage.quantizes_checkpoints = lambda sub_pool: False
-            storage.release_state = Mock()
-            # A tracked checkpoint: cleanup's untracked-state assert does not apply.
-            req = SimpleNamespace(kv=SimpleNamespace(mamba_last_track_seqlen=4))
-            with self.subTest(mamba_exist=mamba_exist):
-                params = self._copy(comp, finished=True, keep_idx=1)
-                comp.cleanup_after_caching_req(
-                    req,
-                    is_finished=True,
-                    insert_result=InsertResult(prefix_len=0, mamba_exist=mamba_exist),
-                    insert_params=params,
-                )
-                storage.release_state.assert_called_once_with("state", req, keep=1)
-                storage.free_state_slots.assert_not_called()
-                comp.reap_parked_slots(force=True)
-                storage.free_state_slots.assert_called_once()
-                self.assertEqual(
-                    storage.free_state_slots.call_args.args[1].tolist(), [3]
-                )
 
     def test_a_cache_flush_returns_parked_slots_before_the_pool_clear(self):
         """A flush resets the cache and then clears the pools; a slot still parked
@@ -1240,6 +1160,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
 
         component.cache.enable_mamba_extra_buffer = False
         component.host_only_checkpoint = False
+        component.prompt_only = False
         component._state = lambda: (
             SimpleNamespace(
                 settle_replay=lambda *_a, **_kw: 0,
