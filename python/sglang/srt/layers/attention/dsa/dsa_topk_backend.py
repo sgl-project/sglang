@@ -124,12 +124,21 @@ class DSATopKBackend(Enum):
             and batch_idx_list is None
             and 0 < topk <= 2048
             and lengths is attn_metadata.dsa_seqlens_expanded
-            and lengths.shape[0] == logits.shape[0]
+            # Beyond the small-batch cluster path, ragged v2 is faster at 100k on B200.
+            and lengths.shape[0] == logits.shape[0] <= 32
             and attn_metadata.topk_v2_plan is not None
             and attn_metadata.topk_v2_plan.shape[0] == logits.shape[0] + 1
             and logits.dtype == torch.float32
             and logits.stride(1) == 1
             and logits.stride(0) % 4 == 0
+            # Deterministic paged v2 packs column indices into 20-bit tie keys.
+            and (
+                logits.shape[1] <= (1 << 20)
+                or not (
+                    is_batch_invariant_mode_enabled()
+                    or envs.SGLANG_TOPK_V2_MODE.get() == 2
+                )
+            )
         ):
             return _topk_transform_v2_paged(
                 logits, lengths, topk, attn_metadata, raw_indices=True
