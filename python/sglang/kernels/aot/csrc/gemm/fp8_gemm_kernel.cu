@@ -672,7 +672,7 @@ void sm100_fp8_dispatch_bias(
     const torch::Tensor& scales_a,
     const torch::Tensor& scales_b,
     const c10::optional<torch::Tensor>& bias) {
-  using CTAShapeDefault = Shape<_256, _128, _64>;
+  using CTAShapeDefault = Shape<_256, _128, _128>;
   using ClusterShapeDefault = Shape<_2, _2, _1>;
 
   using CTAShape256 = Shape<_128, _128, _128>;
