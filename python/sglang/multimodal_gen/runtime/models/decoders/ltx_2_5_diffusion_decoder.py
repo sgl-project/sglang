@@ -19,7 +19,10 @@ from torch import nn
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_use_ltx25_decoder_qknorm_rope,
+    fused_ltx25_decoder_qknorm_rope,
     fused_ltx25_decoder_rope,
+    fused_silu_mul_bitexact,
     tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.decoders.ltx_2_5_diffusion_decoder import (
@@ -165,6 +168,33 @@ _BLOCK_MASK_CACHE_MAX = 16
 _ROPE_TABLE_CACHE: dict[tuple, tuple[tuple[torch.Tensor, torch.Tensor], ...]] = {}
 _ROPE_TABLE_CACHE_MAX = 16
 _LTX25_DECODER_ROPE = BitExactFusionGate("LTX-2.5 decoder fused RoPE")
+_LTX25_DECODER_QKNORM_ROPE = BitExactFusionGate(
+    "LTX-2.5 decoder fused QK-norm + RoPE", per_signature=True
+)
+_LTX25_DECODER_SWIGLU = BitExactFusionGate(
+    "LTX-2.5 decoder fused SiLU-mul", per_signature=True
+)
+
+
+def _ltx25_swiglu_silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """``silu(gate) * up`` in one kernel, bit-exact vs the eager pair."""
+    if (
+        _is_cuda
+        and gate.is_cuda
+        and gate.dtype is torch.bfloat16
+        and up.dtype is torch.bfloat16
+        and gate.shape == up.shape
+        and gate.is_contiguous()
+        and up.is_contiguous()
+    ):
+        return _LTX25_DECODER_SWIGLU.run(
+            lambda: fused_silu_mul_bitexact(gate, up),
+            lambda: F.silu(gate) * up,
+            sig=tuple(gate.shape),
+            equal=tensors_equal,
+            logger=logger,
+        )
+    return F.silu(gate) * up
 
 
 def _neighborhood_block_mask(
@@ -387,12 +417,58 @@ class LTX2VideoVaeNeighborhoodAttention(nn.Module):
         key = self.to_k(hidden_states).view(shape)
         value = self.to_v(hidden_states).view(shape)
 
+        query, key = self._norm_scale_rope(query, key)
+
+        return query.to(value.dtype), key.to(value.dtype), value
+
+    def _norm_scale_rope(
+        self, query: torch.Tensor, key: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``norm_q -> *scale -> rope`` for Q and ``norm_k -> rope`` for K.
+
+        The three pointwise passes over Q and K collapse into one bit-exact
+        kernel when the layout qualifies; the first call per shape checks
+        `torch.equal` against the eager chain and falls back permanently on a
+        mismatch.
+        """
+        if (
+            _is_cuda
+            and isinstance(self.norm_q, nn.RMSNorm)
+            and isinstance(self.norm_k, nn.RMSNorm)
+            and float(self.norm_q.eps) == float(self.norm_k.eps)
+        ):
+            tables = self.rope._tables(query)
+            dim_t, dim_h, _ = self.rope.rope_dim_split
+            args = (
+                query,
+                key,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                *tables[0],
+                *tables[1],
+                *tables[2],
+                dim_t,
+                dim_h,
+            )
+            if can_use_ltx25_decoder_qknorm_rope(*args):
+                eps = float(self.norm_q.eps)
+                scale = float(self.scale)
+                return _LTX25_DECODER_QKNORM_ROPE.run(
+                    lambda: fused_ltx25_decoder_qknorm_rope(*args, eps, scale),
+                    lambda: self._eager_norm_scale_rope(query, key),
+                    sig=(tuple(query.shape), tuple(key.shape)),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+        return self._eager_norm_scale_rope(query, key)
+
+    def _eager_norm_scale_rope(
+        self, query: torch.Tensor, key: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         query = self.norm_q(query)
         key = self.norm_k(key)
         query = query * self.scale
-        query, key = self.rope.forward_pair(query, key)
-
-        return query.to(value.dtype), key.to(value.dtype), value
+        return self.rope.forward_pair(query, key)
 
     def build_block_mask(self, hidden_states: torch.Tensor):
         """The window mask for this grid, or `None` when NATTEN handles it.
@@ -469,7 +545,9 @@ class LTX2VideoVaeSwiGLU(nn.Module):
         num_tokens = math.prod(token_dims)
         if num_tokens <= _SWIGLU_TILE_SIZE:
             return self.w_down(
-                F.silu(self.w_gate(hidden_states)) * self.w_up(hidden_states)
+                _ltx25_swiglu_silu_mul(
+                    self.w_gate(hidden_states), self.w_up(hidden_states)
+                )
             )
 
         flat = hidden_states.reshape(batch_size, num_tokens, channels)
@@ -477,7 +555,7 @@ class LTX2VideoVaeSwiGLU(nn.Module):
         for start in range(0, num_tokens, _SWIGLU_TILE_SIZE):
             tile = flat[:, start : start + _SWIGLU_TILE_SIZE]
             out[:, start : start + _SWIGLU_TILE_SIZE] = self.w_down(
-                F.silu(self.w_gate(tile)) * self.w_up(tile)
+                _ltx25_swiglu_silu_mul(self.w_gate(tile), self.w_up(tile))
             )
         return out.reshape(hidden_states.shape)
 
