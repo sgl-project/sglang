@@ -25,7 +25,6 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DEBUG_COSMOS3_MULTIVIEW_SP_CHECK: bool
     SGLANG_DIFFUSION_COSMOS3_LIDAR_USE_NATTEN: bool
     SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV: bool
-    SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION: bool
     SGLANG_DIFFUSION_TORCH_PROFILER_DIR: str | None
     SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING: bool
     SGLANG_DIFFUSION_CACHE_ROOT: str
@@ -171,7 +170,6 @@ if TYPE_CHECKING:
     SGLANG_ENABLE_FUSED_QKNORM_ROPE: bool
     MINIMAX_H3_VAE_DECODER_VIT_FP32_NORM: bool
     MINIMAX_H3_VAE_DECODER_STREAM_TEMPORAL_CAT: bool
-    SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE: int
     SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE: bool
     SGLANG_DIFFUSION_ENABLE_COSMOS3_STEP_MIXED_PRECISION: bool
     SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_FIRST_STEPS: int
@@ -265,16 +263,6 @@ _register_bool("SGLANG_DIFFUSION_COSMOS3_LIDAR_USE_NATTEN")
 # Store the Wan-Animate-2 reference-video K/V cache in FP8 e4m3 with per-(token, head)
 # scales, dequantized one block at a time into the attention buffer.
 _register_bool("SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV")
-# MXFP8 Attention quantization
-# Applies to both online ``MXFP8Config`` and offline ``ModelSlimConfig`` (W8A8_MXFP8)
-# Q/K/V are getting offline rotating in case of rotation matrices in quant_config
-# Otherwise rotation matrix are generating online
-_register_bool("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION")
-# Number of attention heads processed by each MXFP8 FA call.
-# Smaller chunks can improve performance for large head counts
-# The default value set to 4 is better for video generation
-# For image generation task depends on image quality and the model config
-_register_number("SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE", int, 4)
 # Breakable CUDA graph limits per runner; 0 lifts the limit. Past the entry
 # limit the oldest captured graph is evicted.
 _register_number("SGLANG_DIFFUSION_BCG_MAX_ENTRIES", int, 32)
