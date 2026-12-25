@@ -118,8 +118,8 @@ class GuidanceGrammar(BaseGrammarObject):
     def accept_token(self, token: int):
         if self.finished:
             return
-        self.current_token = token
         if self.ll_matcher.is_stopped() and token in self.eos_tokens:
+            self.current_token = token
             self.finished = True
             self._eos_in_matcher = False
             return
@@ -129,6 +129,7 @@ class GuidanceGrammar(BaseGrammarObject):
             raise ValueError(f"Tokens not accepted: {token}")
         self.ll_matcher.consume_token(token)
         self._check_err()
+        self.current_token = token
         if token in self.eos_tokens and self.ll_matcher.is_stopped():
             # The grammar consumed this EOS id itself (e.g. a lark `<[id]>`
             # literal that is also a model EOS), which ends it like an EOS
