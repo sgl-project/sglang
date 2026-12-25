@@ -37,6 +37,7 @@ from sglang.srt.function_call.muse_glimmer_format import (
 )
 from sglang.srt.parser.answer_frame import (
     AnswerFrame,
+    GptOssAnswerFrame,
     InklingAnswerFrame,
     MuseAnswerFrame,
 )
@@ -1320,6 +1321,10 @@ class GptOssDetector(BaseReasoningFormatDetector):
             force_nonempty_content=force_nonempty_content,
         )
         self.parser = HarmonyParser()
+
+    def get_answer_frame(self) -> Optional[AnswerFrame]:
+        # Constrained output starts after the final-channel header, not at <|end|>.
+        return GptOssAnswerFrame()
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         events = self.parser.parse(text)
