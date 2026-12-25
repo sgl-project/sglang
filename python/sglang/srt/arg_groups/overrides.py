@@ -1796,12 +1796,14 @@ def _backend_snapped_page_size(
     page_size = view.page_size
     if (
         view.attention_backend == "flashmla"
+        or view.prefill_attention_backend == "flashmla"
         or view.decode_attention_backend == "flashmla"
     ):
         warn("FlashMLA only supports a page_size of 64, change page_size to 64.")
         page_size = 64
     if (
         view.attention_backend == "trtllm_mla"
+        or view.prefill_attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"
     ):
         if page_size not in [32, 64]:
@@ -1866,6 +1868,7 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
     """Validate resolved KV-cache dtype for the TRTLLM MLA backend."""
     if (
         view.attention_backend == "trtllm_mla"
+        or view.prefill_attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"
     ):
         if not get_platform().is_blackwell:
