@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         ModelRunner,
         SamplingPrewarmResult,
     )
+    from sglang.srt.model_executor.runner import BaseRunner
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,9 @@ class EagleDraftWorkerBase(ABC):
     # topk=1 chain constants for draft_forward's fast path; None when topk > 1.
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    # Set by _capture_cuda_graphs(); None while nothing is captured.
+    cuda_graph_runner: Optional[BaseRunner] = None
+    cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
 
     def __init__(self) -> None:
         self._specialized_graph_memory_usage: dict[str, float] = {}
@@ -196,6 +200,14 @@ class EagleDraftWorkerBase(ABC):
         self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
         self._capture_cuda_graphs()
 
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            *self.draft_worker.cuda_graph_runners(),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
+
     def _rebuild_topk1_chain_buffers(self) -> None:
         # For topk=1 the draft tree degenerates to a chain, so parent_list and
         # top_scores_index are runtime-invariant. Must be rebuilt after any
@@ -233,6 +245,7 @@ class EagleDraftWorkerBase(ABC):
 class BaseSpecWorker(ABC):
     _hicache_draft_plan = HiCacheDraftPlan()
     draft_parallel_layout: DraftParallelLayout | None = None
+    draft_weight_update_error: Optional[str] = None
 
     def __init__(self) -> None:
         self._additional_graph_memory_usage: dict[str, float] = {}
@@ -247,6 +260,10 @@ class BaseSpecWorker(ABC):
         """Reader reaches from committed length, keyed by actual storage band."""
         return {}
 
+    def refresh_weight_copies(self) -> None:
+        """Re-derive weights the draft copied from the target, after an online update."""
+        return
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         # NGRAM and UNO have no draft model
@@ -254,13 +271,14 @@ class BaseSpecWorker(ABC):
             return []
         return [("draft", runner) for runner in self.draft_worker.draft_runners]
 
-    def _draft_model_runners(self) -> tuple[ModelRunner, ...]:
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         spec_algorithm = self.target_worker.model_runner.spec_algorithm
         draft_worker = self.draft_worker
         if (
             draft_worker is None
             or spec_algorithm.is_ngram()
             or spec_algorithm.is_frozen_kv_mtp()
+            or spec_algorithm.is_dfly()
         ):
             return ()
         if spec_algorithm.is_dflash_family():
@@ -269,7 +287,7 @@ class BaseSpecWorker(ABC):
 
     @property
     def primary_draft_kv_pool(self) -> Optional[object]:
-        draft_runners = self._draft_model_runners()
+        draft_runners = self.draft_model_runners()
         if not draft_runners:
             return None
         # A fused draft's KV lives in the target's pool: it has none of its own.
@@ -356,7 +374,7 @@ class BaseSpecWorker(ABC):
         ):
             return HiCacheDraftPlan()
 
-        draft_runners = self._draft_model_runners()
+        draft_runners = self.draft_model_runners()
         if not draft_runners:
             return HiCacheDraftPlan()
         draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
@@ -464,7 +482,7 @@ class BaseSpecWorker(ABC):
         ):
             # Multi-layer EAGLE needs every runner.
             draft_pools = tuple(
-                runner.token_to_kv_pool for runner in self._draft_model_runners()
+                runner.token_to_kv_pool for runner in self.draft_model_runners()
             )
             if draft_pools:
                 token_to_kv_pool_allocator.register_cpu_retraction_draft_pools(
@@ -478,6 +496,14 @@ class BaseSpecWorker(ABC):
     def init_cuda_graphs(self):
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown.
+        The target's are the scheduler's to release; a worker that captures more
+        in init_cuda_graphs() adds those runners here."""
+        if self.draft_worker is None:
+            return []
+        return self.draft_worker.cuda_graph_runners()
 
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0

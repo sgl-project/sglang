@@ -1,8 +1,10 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     FlashInferGDNKernel,
 )
@@ -139,6 +141,88 @@ class TestLinearStatePoolPadding(CustomTestCase):
                 torch.testing.assert_close(
                     captured["indices"], torch.tensor([1, 0, 0], dtype=torch.int32)
                 )
+
+    def test_cutedsl_gdn_extend_returns_intermediate_states_for_extra_buffer_tracking(
+        self,
+    ):
+        """CuteDSL GDN extend returns per-chunk h when needs_track_state is set."""
+        from sglang.srt.layers.attention.linear.kernels.gdn_cutedsl import (
+            CuteDSLGDNKernel,
+        )
+
+        kernel = CuteDSLGDNKernel()
+        kernel._l2norm_fn = lambda t: t
+        kernel._prepare_meta_fn = lambda cu_seqlens, total_len, chunk_size=64: (
+            torch.zeros((5, 2), dtype=torch.int32),
+            torch.tensor([0, 2, 5], dtype=torch.int32),
+        )
+
+        # 5 chunks across 2 varlen sequences (seq0: 2 chunks, seq1: 3 chunks)
+        fake_h = (
+            torch.arange(5 * 1 * 4 * 4, dtype=torch.bfloat16)
+            .reshape(1, 5, 1, 4, 4)
+            .contiguous()
+        )
+        seen_kwargs = []
+
+        def fake_extend(**kw):
+            seen_kwargs.append(kw)
+            out = torch.zeros((1, 10, 1, 4), dtype=torch.bfloat16)
+            if kw.get("return_intermediate_states"):
+                return out, kw["initial_state"], fake_h
+            return out, kw["initial_state"]
+
+        kernel._extend_fn = fake_extend
+        ssm_states = torch.zeros((8, 1, 4, 4), dtype=torch.float32)
+        qkv = torch.ones((1, 10, 1, 4), dtype=torch.bfloat16)
+        gate = torch.zeros((1, 10, 1), dtype=torch.float32)
+        cache_indices = torch.tensor([1, 2], dtype=torch.int32)
+        query_start_loc = torch.tensor([0, 4, 10], dtype=torch.int32)
+
+        # default path (no tracking): return_intermediate_states omitted, h is None
+        _, _, h_none = kernel.extend(
+            qkv,
+            qkv,
+            qkv,
+            gate,
+            gate,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            needs_track_state=False,
+        )
+        self.assertIsNone(h_none)
+        self.assertNotIn("return_intermediate_states", seen_kwargs[-1])
+
+        # extra_buffer tracking path: returns h and feeds _track_mamba_state_extend cleanly
+        _, _, h = kernel.extend(
+            qkv,
+            qkv,
+            qkv,
+            gate,
+            gate,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            needs_track_state=True,
+        )
+        self.assertTrue(seen_kwargs[-1].get("return_intermediate_states"))
+        self.assertIs(h, fake_h)
+
+        # track seq0 chunk 1 (offset 0+1=1 -> dst slot 4) and seq1 chunk 2 (offset 2+2=4 -> dst slot 5)
+        metadata = SimpleNamespace(
+            has_mamba_track_mask=True,
+            track_ssm_h_src=torch.tensor([1, 4], dtype=torch.int64),
+            track_ssm_h_dst=torch.tensor([4, 5], dtype=torch.int64),
+            track_ssm_recompute_dst=None,
+            track_ssm_final_src=torch.tensor([], dtype=torch.int64),
+            track_ssm_final_dst=torch.tensor([], dtype=torch.int64),
+        )
+        MambaAttnBackendBase._track_mamba_state_extend(
+            None, None, h, ssm_states, metadata
+        )
+        torch.testing.assert_close(ssm_states[4], fake_h[0, 1].float())
+        torch.testing.assert_close(ssm_states[5], fake_h[0, 4].float())
 
 
 if __name__ == "__main__":

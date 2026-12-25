@@ -19,7 +19,7 @@ export const config = {
       id: "vr",
       label: "Vera Rubin",
       vram: "288GB",
-      vendor: "blackwell",
+      vendor: "rubin",
     },
     {
       id: "dgx-station",

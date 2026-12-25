@@ -222,7 +222,7 @@ The function works with any sorted list of comparable elements (integers, string
 Qwen3-Coder supports tool calling capabilities. Enable the tool call parser during deployment. The following example uses 30B-A3B model:
 
 ```shell Command
-SGLANG_USE_AITER=0 python -m sglang.launch_server \
+SGLANG_USE_AITER=0 sglang serve \
   --model Qwen/Qwen3-Coder-30B-A3B-Instruct \
   --tp 1 \
   --context-length 8192 \
@@ -307,7 +307,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation wit
 - Model Deployment Command:
 
 ```shell Command
-SGLANG_USE_AITER=0 python -m sglang.launch_server \
+SGLANG_USE_AITER=0 sglang serve \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --tp 8 \
   --ep 2 \
@@ -493,6 +493,7 @@ The following runs use the same random dataset benchmark client commands as the 
 
 ```bash
 sglang serve --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 --tp 8 --ep 8 --context-length 8192 --page-size 32 --trust-remote-code
+```
 
 ##### 5.1.2.1 FP8 Model
 

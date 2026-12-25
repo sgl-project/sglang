@@ -30,14 +30,14 @@ from safetensors.torch import load_file as safetensors_load_file
 from torch import nn
 from torch.nn.utils import parametrize
 
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    filter_duplicate_precision_variant_safetensors,
+    is_metadata_only_component,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.weights.source import (
-    filter_duplicate_precision_variant_safetensors,
-    is_metadata_only_component,
-)
 from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
@@ -701,7 +701,7 @@ def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     stepped components loses. On a host with room, the copy is the faster
     choice -- its pages are resident, where a mapping's first use pays a fault.
     """
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         host_copies_are_redundant,
         host_copies_would_not_fit,
         host_memory_available_bytes,
@@ -805,7 +805,7 @@ def _load_safetensors_file(path: str) -> dict[str, torch.Tensor]:
     touches into anonymous memory (the driver pins with write intent). A
     read-only mapping copies at full speed and stays page cache.
     """
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         host_copies_are_redundant,
     )
 
