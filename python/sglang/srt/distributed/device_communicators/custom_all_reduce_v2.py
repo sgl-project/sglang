@@ -71,7 +71,7 @@ from .custom_all_reduce_utils import (
     is_weak_contiguous,
 )
 from .dpx_hier_all_reduce import DpxHierAllReduce
-from .gfx1250_fabric import probe_spx
+from .gfx1250_fabric import probe_dpx_pairs, probe_spx
 from .ring_simple_all_reduce import (
     HIER_RING_SIMPLE_BUFFER_SIZE,
     RING_SIMPLE_BUFFER_SIZE,
@@ -133,18 +133,52 @@ _INBOX_BUFFERS = 3
 # (gfx1250 SPX TP2/TP4); RCCL is faster above it. Each rank's inbox is 3 x
 # world_size x this, plus a quarter for escape masks.
 _GATHER_MAX = 8 << 20
+# The same for partition pairs over 2-4 accelerators (TP4 / TP6 / TP8)
+_PAIRS_GATHER_MAX = {4: 3 << 20, 6: 3 << 20, 8: 3 << 19}
+# Partition pairs, world size: (inbox one-shot up to, inbox two-shot up to) bytes.
+# Graph-mode crossovers against 1shot_push / 2shot_push_pairs, back to back and
+# with a late rank and a GEMM before the all-reduce alike, and with either
+# HIP_FORCE_DEV_KERNARG. Re-tune with the kernels.
+_PAIRS_INBOX_RANGES = {
+    4: (768 << 10, 3 << 19),
+    6: (384 << 10, 2 << 20),
+    8: (384 << 10, 3 << 20),
+}
+# Partition pairs across nodes (TP12 / TP16), world size: (inbox two-shot above,
+# up to) bytes. Graph-mode crossovers against the table's picks, back to back
+# and with a late rank alike: at TP16 the two-shot is 19-25% faster than
+# 2shot_push_pairs at 320-512 KB; at TP12 8-32% faster from 896 KB to 4 MB
+# (sizes that do not split into whole warp hunks per rank cost the push kernels
+# most), but 1.5 MB (+6%) and 3 MB (level). The one-shot never wins here, and
+# the gather inbox loses to RCCL outside a narrow band.
+_FABRIC_PAIRS_INBOX_RANGES = {12: (768 << 10, 4 << 20), 16: (256 << 10, 512 << 10)}
 # kGatherEmpty in push_inbox.cuh, as an int32
 _GATHER_EMPTY = 0x80000001 - (1 << 32)
 
 
+def _is_partition_pair_group(group: ProcessGroup, device: torch.device) -> bool:
+    """Whether ranks 2g, 2g + 1 of ``group`` are the two partitions of gfx1250
+    accelerator g, over 2-4 accelerators (TP4 / TP6 / TP8, one node) or 6-8
+    (TP12 / TP16, across nodes). Collective."""
+    world_size = dist.get_world_size(group=group)
+    return world_size in (4, 6, 8, 12, 16) and probe_dpx_pairs(group, device) == [
+        [r, r + 1] for r in range(0, world_size, 2)
+    ]
+
+
 def default_on_gfx1250(group: ProcessGroup, device: torch.device) -> bool:
-    """Whether carv2 is the default for this gfx1250 group: the measured layout,
-    a single node of SPX accelerators with 2 or 4 ranks. Collective."""
-    if dist.get_world_size(group=group) not in _INBOX_RANGES:
+    """Whether carv2 is the default for this gfx1250 group: the measured
+    layouts, SPX accelerators with 2 or 4 ranks on a single node, and partition
+    pairs over 2-4 accelerators of a single node or 6-8 accelerators across
+    nodes (the dispatch then admits only a single fabric clique). Collective."""
+    world_size = dist.get_world_size(group=group)
+    if world_size not in (2, 4, 6, 8, 12, 16):
         return False
     if not all(in_the_same_node_as(group, source_rank=0)):
-        return False
-    return probe_spx(group, device)
+        return world_size in (12, 16) and _is_partition_pair_group(group, device)
+    if world_size in _INBOX_RANGES and probe_spx(group, device):
+        return True
+    return world_size <= 8 and _is_partition_pair_group(group, device)
 
 
 class _Gfx1250Inbox:
@@ -154,8 +188,10 @@ class _Gfx1250Inbox:
     A rank's all-reduce inbox holds three rotating buffers of one slot per rank,
     then, with a two-shot range, one all-gather slot per rank. The gather inbox
     holds three rotating buffers of one slot per rank, armed with the empty
-    marker, then their escape masks; it is not allocated when the custom
-    all-gather is off (SGLANG_USE_AITER_AG=0). Rounds are counted per wave of 32
+    marker, then their escape masks; it is not allocated without a gather range
+    or with the custom all-gather off (SGLANG_USE_AITER_AG=0). The two-shot takes
+    the sizes above ``two_shot_min``, up to ``two_shot_max``, that the one-shot
+    does not. Rounds are counted per wave of 32
     packs on this rank, so calls must run in order on one stream. Decisions depend
     on the size only, so every rank takes the same kernel.
     """
@@ -168,10 +204,13 @@ class _Gfx1250Inbox:
         world_size: int,
         one_shot_max: int,
         two_shot_max: int,
+        gather_max: int = _GATHER_MAX,
+        two_shot_min: int = 0,
     ) -> None:
         self.rank = rank
         self.world_size = world_size
         self.one_shot_max = one_shot_max
+        self.two_shot_min = two_shot_min
         self.two_shot_max = two_shot_max
         slot_bytes = max(one_shot_max, -(-two_shot_max // world_size))
         self.slot = _ceil_align(slot_bytes // _INBOX_PACK, _INBOX_WAVE)
@@ -181,7 +220,8 @@ class _Gfx1250Inbox:
         )
         self.inbox = [slab.data_ptr() for slab in self._buffer.slabs]
         self._gather_buffer: Optional[SymmetricBuffer] = None
-        self.has_gather = envs.SGLANG_USE_AITER_AG.get()
+        self.gather_max = gather_max
+        self.has_gather = gather_max > 0 and envs.SGLANG_USE_AITER_AG.get()
         if self.has_gather:
             self._init_gather(group, device, rank, world_size)
         self.rounds = torch.zeros(
@@ -191,7 +231,7 @@ class _Gfx1250Inbox:
     def _init_gather(
         self, group: ProcessGroup, device: torch.device, rank: int, world_size: int
     ) -> None:
-        self.gather_slot = _ceil_align(_GATHER_MAX // _INBOX_PACK, _INBOX_WAVE)
+        self.gather_slot = _ceil_align(self.gather_max // _INBOX_PACK, _INBOX_WAVE)
         # packs, then a 4-byte escape word a pack
         gather_slots = _INBOX_BUFFERS * world_size * self.gather_slot
         self._gather_buffer = SymmetricBuffer(
@@ -213,7 +253,7 @@ class _Gfx1250Inbox:
             return None
         if nbytes <= self.one_shot_max:
             return False
-        if nbytes <= self.two_shot_max:
+        if self.two_shot_min < nbytes <= self.two_shot_max:
             return True
         return None
 
@@ -355,6 +395,11 @@ class CustomAllReduceV2:
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
         spx = _is_hip and _is_gfx1250(device) and probe_spx(group, device)
+        # partition pairs over 2-4 accelerators take 2shot_push_pairs, which
+        # derives each rank's accelerator from its rank
+        self._partition_pairs = (
+            _is_hip and _is_gfx1250(device) and _is_partition_pair_group(group, device)
+        )
         base_config = get_all_reduce_config(self.world_size, spx=spx)
         if max_size is None:
             max_size = _DEFAULT_MAX_SIZE
@@ -518,6 +563,37 @@ class CustomAllReduceV2:
                 self.world_size,
                 *_INBOX_RANGES[self.world_size],
             )
+        elif (
+            self._partition_pairs
+            and not is_multinode
+            and self.world_size in _PAIRS_INBOX_RANGES
+        ):
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                *_PAIRS_INBOX_RANGES[self.world_size],
+                _PAIRS_GATHER_MAX[self.world_size],
+            )
+        elif (
+            self._partition_pairs
+            and is_multinode
+            and self.world_size in _FABRIC_PAIRS_INBOX_RANGES
+        ):
+            # all-reduce two-shot only: the gather inbox loses to RCCL here
+            # outside a narrow band of sizes
+            two_shot_min, two_shot_max = _FABRIC_PAIRS_INBOX_RANGES[self.world_size]
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                0,
+                two_shot_max,
+                gather_max=0,
+                two_shot_min=two_shot_min,
+            )
         # only graph-input registration opens IPC handles
         self._ipc_manager: Optional[IPCManager] = (
             IPCManager() if self._supports_graph_inputs else None
@@ -635,9 +711,12 @@ class CustomAllReduceV2:
                 # runs over its own ring plane
                 self._eager_plan_cache[key] = (None, "ring_simple", False)
             else:
+                algo_name = choice.algo.algo_name
+                if self._partition_pairs and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH:
+                    algo_name = "2shot_push_pairs"
                 self._eager_plan_cache[key] = (
                     get_all_reduce_module(dtype, self.world_size),
-                    choice.algo.algo_name,
+                    algo_name,
                     choice.use_multicast,
                 )
         return self._eager_plan_cache[key]
@@ -664,8 +743,8 @@ class CustomAllReduceV2:
         return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
     # ------------------------------------------------------------------
-    # All-gather (gfx1250 SPX): the hooks GroupCoordinator._all_gather_into_tensor
-    # calls on a communicator that has them
+    # All-gather (gfx1250 SPX and partition pairs): the hooks
+    # GroupCoordinator._all_gather_into_tensor calls on a communicator that has them
     # ------------------------------------------------------------------
 
     def should_custom_ag(self, inp: torch.Tensor) -> bool:
@@ -680,7 +759,7 @@ class CustomAllReduceV2:
             return False
         nbytes = inp.numel() * inp.element_size()
         return (
-            0 < nbytes <= _GATHER_MAX
+            0 < nbytes <= self._inbox.gather_max
             and nbytes % _INBOX_PACK == 0
             and inp.is_contiguous()
         )

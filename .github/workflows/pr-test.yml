@@ -270,11 +270,21 @@ jobs:
       git_ref: ${{ inputs.git_ref || '' }}
     secrets: inherit
 
+  # Only the base GPU stages (base-b / base-c) consume the aarch64 Rust
+  # extensions and sgl-router binaries; VLM-only, diffusion-only, and CPU-only
+  # PRs do not need them. Non-PR runs still seed the caches.
   # gb300 is Grace, and PyO3 modules are portable across neither arch nor
   # interpreter, so it can use nothing the job above builds.
   rust-ext-build-aarch64:
     needs: [check-changes, call-gate]
-    if: *build-gate
+    if: &base-build-gate |
+      !cancelled() &&
+      needs.check-changes.result == 'success' &&
+      (github.event_name != 'pull_request_target' ||
+       needs.check-changes.outputs.main_package == 'true' ||
+       needs.check-changes.outputs.sgl_kernel == 'true') &&
+      (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped')
+      && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/_pr-test-rust-ext-build.yml
     with:
       runs_on: ubuntu-22.04-arm
@@ -286,7 +296,7 @@ jobs:
 
   sgl-router-build:
     needs: [check-changes, call-gate]
-    if: *build-gate
+    if: *base-build-gate
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
       runs_on: ubuntu-22.04
@@ -295,7 +305,7 @@ jobs:
 
   sgl-router-build-aarch64:
     needs: [check-changes, call-gate]
-    if: *build-gate
+    if: *base-build-gate
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
       runs_on: ubuntu-22.04-arm
@@ -425,7 +435,6 @@ jobs:
       needs.call-gate.outputs.opted-in != 'false' &&
       needs.check-changes.outputs.processor != 'true' &&
       needs.check-changes.outputs.server_args_docs != 'true' &&
-      needs.check-changes.outputs.vlm != 'true' &&
       (github.event_name == 'schedule' || inputs.test_parallel_dispatch == true || (!failure() && !cancelled()))
     uses: ./.github/workflows/_pr-test-stage-cpu.yml
     with:
@@ -433,6 +442,28 @@ jobs:
       gate: multimodal_gen
       suites: base-a-test-cpu
       test_group: diffusion
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: '15'
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+
+  # Run the vlm group of base-a-test-cpu on VLM-only PRs, not the whole CPU suite.
+  # With main_package (or processor / server_args_docs), base-a-test-cpu runs those files.
+  vlm-test-cpu:
+    needs: [check-changes, call-gate, rust-ext-build]
+    if: |
+      always() && needs.check-changes.result == 'success' &&
+      needs.call-gate.outputs.opted-in != 'false' &&
+      needs.check-changes.outputs.processor != 'true' &&
+      needs.check-changes.outputs.server_args_docs != 'true' &&
+      (github.event_name == 'schedule' || inputs.test_parallel_dispatch == true || (!failure() && !cancelled()))
+    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    with:
+      self_name: vlm-test-cpu
+      gate: vlm
+      suites: base-a-test-cpu
+      test_group: vlm
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
       caller_inputs: ${{ toJson(inputs) }}
       partitions: ${{ needs.check-changes.outputs.partitions }}
@@ -467,7 +498,7 @@ jobs:
     secrets: inherit
 
   # The VLM tests of the 1-gpu suites, for a PR touching VLM code (the vlm filter). A PR
-  # that leaves main_package alone runs these and the CPU stage, not the base stages;
+  # that leaves main_package alone runs these and vlm-test-cpu, not the base stages;
   # otherwise base-b already runs the base-b files, and this runs the extra-a ones.
   vlm-test:
     name: vlm-test-${{ matrix.runner_config }}
@@ -511,7 +542,7 @@ jobs:
       runs_on_map: ${{ needs.check-changes.outputs.runs_on_map }}
       multimodal_gen: ${{ needs.check-changes.outputs.multimodal_gen }}
       multimodal_gen_server: ${{ needs.check-changes.outputs.multimodal_gen_server }}
-      diffusion_metrics_only: ${{ needs.check-changes.outputs.diffusion_metrics_only == 'true' && !inputs.test_parallel_dispatch && !inputs.run_all_tests }}
+      diffusion_srt_smoke: ${{ (!inputs.test_parallel_dispatch && !inputs.run_all_tests) && needs.check-changes.outputs.diffusion_srt_smoke || '' }}
       diffusion_sm103: ${{ needs.check-changes.outputs.diffusion_sm103 }}
       sgl_kernel: ${{ needs.check-changes.outputs.sgl_kernel }}
       continue_on_error: ${{ needs.check-changes.outputs.continue_on_error }}
@@ -722,6 +753,7 @@ jobs:
         base-a-test-cpu,
         cli-test-cpu,
         diffusion-test-cpu,
+        vlm-test-cpu,
         base-b-test,
         base-c-test,
         base-c-test-aarch64,

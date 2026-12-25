@@ -13,7 +13,12 @@ import torch
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
+from sglang.srt.model_loader.loader import (
+    DefaultModelLoader,
+    LayeredModelLoader,
+    ModelOptModelLoader,
+    PreshardedModelLoader,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -46,7 +51,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             )
         )
 
-    def test_ordinary_load_does_not_read_unused_shards(self):
+    def _assert_only_draft_weight_loaded(self):
         with patch.object(
             loader_mod,
             "get_model",
@@ -60,6 +65,9 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             loaded = dict(self.loader._get_all_weights(self.config, self.model))
         self.assertEqual(set(loaded), {"draft.weight"})
         torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+
+    def test_ordinary_load_does_not_read_unused_shards(self):
+        self._assert_only_draft_weight_loaded()
 
     def test_resolution_filters_before_startup_prefetch(self):
         resolved = self.loader.resolve_model_weights(self.config, self.model)
@@ -81,19 +89,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
                 self.model.safetensors_index_file = index_file
                 resolved = self.loader.resolve_model_weights(self.config, self.model)
                 self.assertEqual(resolved[0].weight_files, (self.files[1],))
-                with patch.object(
-                    loader_mod,
-                    "get_model",
-                    return_value=SimpleNamespace(
-                        weight_loader_disable_mmap=False,
-                        weight_loader_prefetch_checkpoints=False,
-                        weight_loader_prefetch_num_threads=1,
-                        weight_loader_drop_cache_after_load=False,
-                    ),
-                ):
-                    loaded = dict(self.loader._get_all_weights(self.config, self.model))
-                self.assertEqual(set(loaded), {"draft.weight"})
-                torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+                self._assert_only_draft_weight_loaded()
 
     def test_unadapted_model_keeps_all_files(self):
         resolved = self.loader.resolve_model_weights(self.config, SimpleNamespace())
@@ -230,6 +226,37 @@ class TestDefaultModelLoader(CustomTestCase):
                         )
                         self.assertEqual(sorted(weight_files), expected)
 
+    def test_prepare_weights_raises_on_glob_vs_isfile_mismatch(self):
+        """DefaultModelLoader._prepare_weights must fail if glob omits a shard that passes os.path.isfile."""
+        with tempfile.TemporaryDirectory() as model_path:
+            shard1 = os.path.join(model_path, "model-00001-of-00002.safetensors")
+            shard2 = os.path.join(model_path, "model-00002-of-00002.safetensors")
+            for path in (shard1, shard2):
+                open(path, "w").close()
+            with open(
+                os.path.join(model_path, "model.safetensors.index.json"), "w"
+            ) as f:
+                json.dump(
+                    {
+                        "weight_map": {
+                            "w1": os.path.basename(shard1),
+                            "w2": os.path.basename(shard2),
+                        }
+                    },
+                    f,
+                )
+
+            loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
+            with (
+                patch.object(loader_mod, "get_server_args", return_value=None),
+                patch.object(loader_mod.glob, "glob", return_value=[shard1]),
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    r"directory listing.*model-00002-of-00002\.safetensors",
+                ),
+            ):
+                loader._prepare_weights(model_path, None, fall_back_to_pt=False)
+
     def test_boot_paths_preserve_load_order_and_custom_override(self):
         class CustomModelLoader(DefaultModelLoader):
             def load_weights_and_postprocess(self, model, weights, target_device):
@@ -305,6 +332,13 @@ class TestDefaultModelLoader(CustomTestCase):
                 )
 
 
+def _shard_loaders():
+    return (
+        (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
+        (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
+    )
+
+
 class TestModelOptLoaderSelection(CustomTestCase):
     def test_explicit_shard_formats_override_modelopt_loader_selection(self):
         """ModelOpt auto-selection must not intercept processed-shard formats."""
@@ -314,10 +348,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
             "modelopt_fp4",
             "modelopt_mixed",
         ):
-            for load_format, expected_loader in (
-                (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-            ):
+            for load_format, expected_loader in _shard_loaders():
                 with self.subTest(quantization=quantization, load_format=load_format):
                     model_config = SimpleNamespace(
                         quantization=quantization, _is_already_quantized=lambda: True
@@ -346,10 +377,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     "modelopt_checkpoint_restore_path",
                     "modelopt_checkpoint_save_path",
                 ),
-                (
-                    (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                    (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-                ),
+                _shard_loaders(),
             ):
                 with self.subTest(
                     serialized=serialized, workflow=workflow, format=load_format
@@ -394,10 +422,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
             )
             quant_config = get_quant_config(config, LoadConfig(), {})
             self.assertTrue(quant_config.is_checkpoint_fp8_serialized)
-            for load_format, expected in (
-                (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-            ):
+            for load_format, expected in _shard_loaders():
                 with self.subTest(load_format=load_format):
                     loader = loader_mod.get_model_loader(
                         LoadConfig(load_format=load_format), config
@@ -437,10 +462,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                 config.revision = revision
                 parsed = config._parse_quant_hf_config()
                 self.assertEqual(parsed is not None, serialized)
-                for load_format, shard_loader in (
-                    (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                    (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-                ):
+                for load_format, shard_loader in _shard_loaders():
                     with self.subTest(revision=revision, load_format=load_format):
                         loader = loader_mod.get_model_loader(
                             LoadConfig(load_format=load_format), config
@@ -776,6 +798,135 @@ class TestGGUFConfigIsolation(CustomTestCase):
                 names[f"blk.5.attn_{projection}.weight"],
                 f"model.layers.5.self_attn.{projection}_proj.weight",
             )
+
+
+class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
+    def test_draft_auto_drops_enable_gds_from_fastsafetensors_target(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="fastsafetensors",
+            download_dir=None,
+            model_loader_extra_config='{"enable_gds": false, "num_threads": 4}',
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            draft_cfg = load_model_utils.build_model_selection_load_config("auto")
+            target_cfg = load_model_utils.build_model_selection_load_config(None)
+
+        self.assertEqual(draft_cfg.load_format, "auto")
+        self.assertEqual(draft_cfg.model_loader_extra_config, {"num_threads": 4})
+        # Draft config passes DefaultModelLoader validation cleanly.
+        DefaultModelLoader(draft_cfg)
+        self.assertEqual(target_cfg.load_format, "fastsafetensors")
+        self.assertEqual(
+            target_cfg.model_loader_extra_config,
+            {"enable_gds": False, "num_threads": 4},
+        )
+        DefaultModelLoader(target_cfg)
+
+    def test_draft_fastsafetensors_drops_max_inflight_bytes_from_auto_target(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="auto",
+            download_dir=None,
+            model_loader_extra_config={"max_inflight_bytes": 1024, "num_threads": 2},
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            draft_cfg = load_model_utils.build_model_selection_load_config(
+                "fastsafetensors"
+            )
+        self.assertEqual(draft_cfg.model_loader_extra_config, {"num_threads": 2})
+        DefaultModelLoader(draft_cfg)
+
+    def test_draft_presharded_and_layered_keep_max_inflight_bytes_from_auto_target(
+        self,
+    ):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="auto",
+            download_dir=None,
+            model_loader_extra_config={"max_inflight_bytes": 1024, "num_threads": 2},
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            presharded_cfg = load_model_utils.build_model_selection_load_config(
+                "presharded"
+            )
+            layered_cfg = load_model_utils.build_model_selection_load_config("layered")
+
+        expected = {"max_inflight_bytes": 1024, "num_threads": 2}
+        self.assertEqual(presharded_cfg.model_loader_extra_config, expected)
+        self.assertEqual(layered_cfg.model_loader_extra_config, expected)
+        PreshardedModelLoader(presharded_cfg)
+        LayeredModelLoader(layered_cfg)
+
+    def test_unknown_keys_still_rejected_on_draft_and_target(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="fastsafetensors",
+            download_dir=None,
+            model_loader_extra_config='{"enable_gds": false, "bogus_key": 1}',
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            draft_cfg = load_model_utils.build_model_selection_load_config("auto")
+        self.assertEqual(draft_cfg.model_loader_extra_config, {"bogus_key": 1})
+        with self.assertRaisesRegex(ValueError, "Unexpected extra config keys"):
+            DefaultModelLoader(draft_cfg)
+
+    def test_same_format_keeps_strict_validation_for_mismatched_key(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="auto",
+            download_dir=None,
+            model_loader_extra_config='{"enable_gds": false}',
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            target_cfg = load_model_utils.build_model_selection_load_config(None)
+        with self.assertRaisesRegex(ValueError, "Unexpected extra config keys"):
+            DefaultModelLoader(target_cfg)
 
 
 if __name__ == "__main__":

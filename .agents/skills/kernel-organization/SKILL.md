@@ -45,7 +45,7 @@ logical grouping and remove the old `_jit_` filename prefix.
   logical group with a `KernelSpec` whose target points into them, and do not
   reorganize those directories.
 - External kernel libraries that load as SGLang plugins and replace a model's
-  step (sgl-nvidia-mega behind `--enable-nvidia-megakernel`, sgl-amd-mono behind
+  step (sgl-nvidia-mega behind `--enable-megakernel`, sgl-amd-mono behind
   `--enable-amd-monokernel`) are split at the kernel/runtime boundary. Their
   contracts (spec, registration, capability declarations, thin kernel wrappers)
   live in `kernels/plugin_kernels/<hardware>/<model>/` (`KernelBackend.PLUGIN`)

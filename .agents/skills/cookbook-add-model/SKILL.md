@@ -206,15 +206,7 @@ least one real deployment or capability boundary. Put orthogonal runtime feature
   vendor dir for existing NEW and strip it from siblings; verify ≤1:
   `grep -rn 'tag: NEW' docs/cookbook/<category>/<Vendor>/` → at most one result. (Scan
   files; don't assume the first `docs.json` entry holds NEW.)
-- **Diffusion overview** — generated from the same model index as Browse. Do not add
-  a manual card. Keep checkpoint IDs and limitations in the recipe.
-- **Autoregressive homepage card** — `docs/cookbook/autoregressive/intro.mdx`: if the org already has a
-  `<Card>`, update only its `href` (keep `img`). If the org is **new**, add a `<Card>`
-  (title = nav-group name; keep card order aligned with `docs.json`) **and create its logo**:
-  ask the user for the brand logo, then generate the conforming **icon-only 940×525 RGBA
-  transparent** PNG → `docs/cards/logos/<org-slug>.png` per
-  [references/vendor-logo.md](references/vendor-logo.md) (track with `git add -f` — `*.png`
-  is gitignored repo-wide). Never invent or copy a logo.
+- **Category overviews** (`docs/cookbook/autoregressive/intro.mdx`, `docs/cookbook/diffusion/intro.mdx`) — both render `<ModelDirectory>` from the generated model index. Do not add a manual `<Card>` to either overview. If the vendor is **new**, add its transparent mark under `docs/cards/providers/` and register it in `docs/src/snippets/cookbook/provider-marks.jsx` per [references/vendor-logo.md](references/vendor-logo.md) (track PNGs with `git add -f`, since `*.png` is gitignored repo-wide). Never invent or copy a logo.
 
 ## Phase 3 — Validate
 
@@ -237,7 +229,7 @@ hints + `--nnodes N`; cURL resolves the model name; the NEW badge shows on the n
 and is gone from same-vendor siblings; the homepage card points to the new model.
 
 **Day-0:** if the model PR is not on `main` yet, add the model to `BRANCH_ONLY_CLI_MODES` in
-`test/registered/unit/cli/test_serve_backends.py`; the model PR removes it.
+`test/registered/unit/cli/test_guide.py`; the model PR removes it.
 
 ## Phase 4 — Interactive testing
 

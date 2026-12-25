@@ -170,6 +170,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
+from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     PrefillAttentionBreaks,
     captured_mha_companion_layers,
@@ -190,6 +191,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
+from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
 from sglang.srt.utils import (
     get_available_gpu_memory,
@@ -203,6 +205,7 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +225,32 @@ def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int
     collectives when a dense FFN runs with moe_dense_tp_size=1.
     """
     return sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
+
+
+def prefill_capture_hidden_mode(
+    *,
+    spec_algorithm: SpeculativeAlgorithm,
+    is_draft_worker: bool,
+    is_breakable: bool,
+    architectures: Sequence[str],
+    server_mode: CaptureHiddenMode,
+) -> CaptureHiddenMode:
+    """The hidden-state mode a prefill graph captures; a forward needing more
+    runs eagerly. Breakable EAGLE drafts need LAST, EAGLE targets and DFlash
+    FULL, and an HY4 DFly target LAST to seed each request's first draft."""
+    is_eagle = spec_algorithm.is_eagle()
+    if is_breakable and is_eagle and is_draft_worker:
+        return CaptureHiddenMode.LAST
+    if (is_eagle and not is_draft_worker) or spec_algorithm.is_dflash_family():
+        return CaptureHiddenMode.FULL
+    # Hy4-Flash prefill is not graph-validated; its DFly prefill stays eager.
+    if (
+        spec_algorithm.is_dfly()
+        and not is_draft_worker
+        and not dfly_targets_hy4_flash(architectures)
+    ):
+        return max(CaptureHiddenMode.LAST, server_mode)
+    return server_mode
 
 
 def _chunked_prefix_variant(num_chunks: int) -> str:
@@ -401,6 +430,24 @@ _PREFILL_STATIC_FIELDS = (
 )
 
 
+def _stage_engram_history(
+    static: torch.Tensor,
+    sequence_start: torch.Tensor,
+    history: Optional[torch.Tensor],
+    bs: int,
+    req_slots: int,
+) -> None:
+    """Copy a replay's engram history rows (the ids before each request's
+    chunk) into the rows a full graph captured; the padded request slots read a
+    sequence start."""
+    if history is None:
+        raise RuntimeError(
+            "A full prefill graph replay needs the extend batch's engram_history"
+        )
+    static[:bs].copy_(history)
+    static[bs:req_slots].copy_(sequence_start.expand(req_slots - bs, -1))
+
+
 class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     """Prefill-phase CUDA graph runner.
 
@@ -424,6 +471,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # the state each break saw at capture. A graph absent here replays directly.
     _attention_breaks: Mapping[ShapeKey, PrefillAttentionBreaks] = MappingProxyType({})
     _captured_mha_companion = False
+    # Full graphs of a model with an engram hasher: its staged history rows.
+    _engram_history: Optional[torch.Tensor] = None
     dllm_attention = None
 
     @property
@@ -476,6 +525,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         qwen_bcg = self.prefill_backend_name == Backend.BREAKABLE and is_qwen4_exp(
             model_runner.model_config.hf_config
         )
+        # Keep mixed vision batches eager in both the DP vote and local replay.
+        mistral5_bcg = (
+            self._is_breakable_backend
+            and model_runner.model_config.hf_config.model_type == "mistral_large_5"
+        )
+        self._text_only_bcg = qwen_bcg or mistral5_bcg
         self._qwen_bcg_hc_sidechannel = qwen_bcg and not model_runner.is_draft_worker
         self._qwen_bcg_mtp_draft = qwen_bcg and model_runner.is_draft_worker
         self.prefer_eager_mixed_prefill = (
@@ -523,15 +578,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         # --- capture modes --------------------------------------------
         self.capture_forward_mode = ForwardMode.EXTEND
-        # Hidden-state capture mode cases:
-        # - Breakable EAGLE draft: LAST.
-        # - EAGLE target: FULL.
-        # - Return-hidden-states or DFLASH: FULL.
-        # - Otherwise: NULL.
-        is_eagle = model_runner.spec_algorithm.is_eagle()
         is_breakable_eagle_draft = (
             self.prefill_backend_name == Backend.BREAKABLE
-            and is_eagle
+            and model_runner.spec_algorithm.is_eagle()
             and model_runner.is_draft_worker
         )
         # A multimodal target prepares the EAGLE3 draft inputs as a merged
@@ -542,14 +591,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._use_draft_input_embeds = (
             is_breakable_eagle_draft and model_runner.spec_algorithm.is_eagle3()
         )
-        if is_breakable_eagle_draft:
-            self.capture_hidden_mode = CaptureHiddenMode.LAST
-        elif (is_eagle and not model_runner.is_draft_worker) or (
-            model_runner.spec_algorithm.is_dflash_family()
-        ):
-            self.capture_hidden_mode = CaptureHiddenMode.FULL
-        else:
-            self.capture_hidden_mode = self.return_hidden_states_mode
+        self.capture_hidden_mode = prefill_capture_hidden_mode(
+            spec_algorithm=model_runner.spec_algorithm,
+            is_draft_worker=model_runner.is_draft_worker,
+            is_breakable=self.prefill_backend_name == Backend.BREAKABLE,
+            architectures=model_runner.model_config.hf_config.architectures,
+            server_mode=self.return_hidden_states_mode,
+        )
 
         self.mamba_track_enabled = self._is_mamba_track_enabled()
 
@@ -751,6 +799,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     name: torch.zeros((self.max_bs,), dtype=torch.int64)
                     for name in _PREFILL_STATIC_FIELDS
                 }
+        engram_hasher = model_runner.ngram_embedding_manager.engram_hasher
+        if self._is_full_backend and engram_hasher is not None:
+            # A full graph reads each request's engram history from these rows,
+            # not from the per-batch tensor the scheduler stages.
+            self._engram_sequence_start = torch.tensor(
+                engram_hasher.history_row([]), dtype=torch.int32, device=self.device
+            )
+            self._engram_history = self._engram_sequence_start.repeat(self.max_bs, 1)
 
         server_args = model_runner.server_args
         self.enable_cp_bcg_capture = (
@@ -863,6 +919,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._rank_barrier_shapes: frozenset[int] = frozenset()
         # Replays need the unscattered scope only when eager extends scatter.
         self._input_scattered_configured = input_scattered_configured()
+        if (
+            mistral5_bcg
+            and is_cuda()
+            and not model_runner.is_draft_worker
+            and hasattr(torch, "_foreach_copy_")
+        ):
+            # Large replay batches bypass the small-field copy path. Load the
+            # CUDA foreach module before serving, even if warmup used one row.
+            src, dst = torch.zeros((2, 8), dtype=torch.int64, device=self.device)
+            torch._foreach_copy_([dst], [src])
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
         self.capture()
@@ -1601,9 +1667,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
             return False
-        if contains_mm_inputs and (
-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
-        ):
+        if contains_mm_inputs and self._text_only_bcg:
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
         # Keep FA4 multimodal prefill eager until its full-graph path is
@@ -1686,6 +1750,39 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return route_matches is None or all(
             route_matches(None, count, bucket_tokens) for count in logical_counts
         )
+
+    def served_replay_batch(self, num_tokens: int, *, replay_graph: bool):
+        """The capture batch at ``num_tokens`` as a served text extend batch.
+
+        A served batch carries token ids only (the capture batch points
+        input_embeds at the runner's static slot, which marks it as not
+        replayable). Under MLP sync it also carries the scheduler's DP verdict:
+        ``replay_graph`` is the min-reduced prefill graph vote, so False gives
+        the step every rank runs eagerly when one rank cannot replay."""
+        forward_batch, _ = self.capture_prepare(num_tokens)
+        forward_batch.input_embeds = None
+        # A served extend batch carries each request's final-chunk flag; the
+        # capture batch has none. Every request ends its prefill here, the
+        # largest served form of the shape.
+        forward_batch.extend_is_final_cpu = [True] * forward_batch.batch_size
+        if forward_batch.global_num_tokens_cpu is not None:
+            num_ranks = len(forward_batch.global_num_tokens_cpu)
+            forward_batch.original_global_num_tokens_cpu = list(
+                forward_batch.global_num_tokens_cpu
+            )
+            # Without logprobs a request contributes its last token only.
+            forward_batch.global_num_tokens_for_logprob_cpu = [
+                forward_batch.batch_size
+            ] * num_ranks
+            forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
+                forward_batch.global_num_tokens_for_logprob_cpu,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            forward_batch.is_extend_in_batch = True
+            forward_batch.global_forward_mode = ForwardMode.EXTEND
+            forward_batch.can_run_dp_prefill_cuda_graph = replay_graph
+        return forward_batch
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
         # DP check: group verdict from the schedule-time all-gather
@@ -1958,6 +2055,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     column_starts=0,
                     req_lens=shape_inputs["extend_seq_lens"],
                 )
+            if self._engram_history is not None:
+                forward_batch.engram_history = self._engram_history[:bs]
             forward_batch = self.model_runner.prepare_dummy_forward_batch(forward_batch)
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
         return forward_batch, self.model_runner.attn_backend
@@ -1988,8 +2087,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._attention_breaks = {}
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
+        pool = getattr(self.model_runner, "token_to_kv_pool", None)
+        kv_view_ctx = (
+            pool.backed_prefix_view(pool.page_size)
+            if pool is not None and getattr(pool, "post_capture_active", False)
+            else nullcontext()
+        )
         try:
-            with freeze_gc(get_exec().graph.enable_cudagraph_gc):
+            with kv_view_ctx, freeze_gc(get_exec().graph.enable_cudagraph_gc):
                 with graph_capture(
                     stream=get_or_create_global_graph_capture_stream()
                 ) as graph_capture_context:
@@ -2385,7 +2490,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         static_forward_batch = ForwardBatch(
             forward_mode=pcg_forward_mode,
+            # Eager breaks need the logical mode before DP's dummy EXTEND relabel.
+            _original_forward_mode=forward_batch._original_forward_mode,
             batch_size=bs,
+            retained_recurrent_state=getattr(
+                forward_batch, "retained_recurrent_state", None
+            ),
             input_ids=input_ids,
             input_embeds=input_embeds,
             req_pool_indices=forward_batch.req_pool_indices,
@@ -2512,6 +2622,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 for name in ("mamba_track_mask", "mamba_track_indices"):
                     if registry.has_slot(name):
                         registry.get_slot(name).buffer[bs:r].zero_()
+            if self._engram_history is not None:
+                _stage_engram_history(
+                    self._engram_history,
+                    self._engram_sequence_start,
+                    forward_batch.engram_history,
+                    bs,
+                    self._capture_req_slots,
+                )
 
         # Refresh the static buffer the captured graph reads from.
         if (
@@ -2680,12 +2798,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 num_tokens=static_num_tokens,
                 raw_num_tokens=raw_num_tokens,
             ):
-                return self.model_runner.model.forward(
+                output = self.model_runner.model.forward(
                     tail_batch.input_ids,
                     tail_batch.positions,
                     tail_batch,
                     **model_kwargs,
                 )
+                return pack_mm_input_embeds(output=output, batch=tail_batch)
         finally:
             self.layer_model.forward = original_layer_forward
 
@@ -2741,6 +2860,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             input_top_logprobs_val=output.input_top_logprobs_val,
             input_top_logprobs_idx=output.input_top_logprobs_idx,
             input_top_logprobs_weights=output.input_top_logprobs_weights,
+            input_logprob_columns=output.input_logprob_columns,
             input_token_ids_logprobs_val=output.input_token_ids_logprobs_val,
             input_token_ids_logprobs_idx=output.input_token_ids_logprobs_idx,
             input_logprobs_copy_done=output.input_logprobs_copy_done,
@@ -2832,6 +2952,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     shape_key,
                     **kwargs,
                 )
+                return self._finalize_execute_output(output)
             else:
                 output = self._execute_tc_piecewise(
                     static_forward_batch,
@@ -2839,4 +2960,5 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
+            output = pack_mm_input_embeds(output=output, batch=static_forward_batch)
             return self._finalize_execute_output(output)
