@@ -12,11 +12,11 @@ around the ring (proxies forward, outputs back from the last stage to the first)
                          copy the slot from the sender's staging into fresh tensors
                          write the sender's empty = n
 
-Copies run on copy engines (cuMemcpyDtoDAsync) and the waits and writes are stream
-memory operations, so a receive posted early holds no SM while the forward runs,
-unlike an NCCL receive kernel. The sender's next forward only has to wait for its own
-staging copy, never for the receiver. The metadata of every message (keys, shapes,
-dtypes, slot offsets) travels on the PP group's CPU channel, in send order.
+Copies run on copy engines (cuMemcpyDtoDAsync), a flag write is a one-word memset and
+a wait is a stream memory operation, so a receive posted early holds no SM while the
+forward runs, unlike an NCCL receive kernel. The sender's next forward only has to wait
+for its own staging copy, never for the receiver. The metadata of every message (keys,
+shapes, dtypes, slot offsets) travels on the PP group's CPU channel, in send order.
 """
 
 from __future__ import annotations
@@ -75,12 +75,13 @@ class _Driver:
 
     def write(self, stream: torch.cuda.Stream, address: int, value: int) -> None:
         cuda = self._cuda
-        # Default flags fence the stream's earlier writes (the staging copy) first.
-        (status,) = cuda.cuStreamWriteValue32(
-            cuda.CUstream(stream.cuda_stream),
+        # cuStreamWriteValue32 rejects memory mapped from another node. The memset runs
+        # after the stream's earlier copies, so the flag still follows the data.
+        (status,) = cuda.cuMemsetD32Async(
             cuda.CUdeviceptr(address),
             value & 0xFFFFFFFF,
-            0,
+            1,
+            cuda.CUstream(stream.cuda_stream),
         )
         self._check(status, "flag write")
 

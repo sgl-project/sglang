@@ -164,9 +164,9 @@ class TestCopyEngineProtocol(CustomTestCase):
         receiver.recv(first, device="cpu")
 
     def test_publish_follows_the_copies_and_the_receive_never_waits_for_a_forward(self):
-        """The full flag is written on the staging stream after every copy, so the
-        flag write's default fence orders it behind the data; the pull waits only on
-        its own flag, never on an event (a forward), so it can be posted early."""
+        """The full flag is written on the staging stream after every copy, so stream
+        order puts it behind the data; the pull waits only on its own flag, never on
+        an event (a forward), so it can be posted early."""
         sender, receiver = _ring(2)
         forward_done = _Event()
         descriptor, staged = sender.send(_message(0), ready_event=forward_done)
@@ -177,14 +177,17 @@ class TestCopyEngineProtocol(CustomTestCase):
         kinds = [op[0] for op in receiver._recv_stream.ops]
         self.assertEqual(kinds, ["wait", "copy", "copy", "write", "record"])
 
-    def test_driver_writes_with_the_fencing_default_and_waits_geq(self):
+    def test_driver_writes_flags_a_peer_node_can_receive_and_waits_geq(self):
+        """Bug regression: cuStreamWriteValue32 rejects memory mapped from another
+        node (CUDA_ERROR_INVALID_VALUE), so a pipeline over two nodes died on its
+        first message; a one-word memset on the same stream reaches both."""
         calls = []
         fake = SimpleNamespace(
             CUresult=SimpleNamespace(CUDA_SUCCESS=0),
             CUstream=lambda s: s,
             CUdeviceptr=lambda p: p,
             CUstreamWaitValue_flags=SimpleNamespace(CU_STREAM_WAIT_VALUE_GEQ=0x0),
-            cuStreamWriteValue32=lambda *a: calls.append(("write", a)) or (0,),
+            cuMemsetD32Async=lambda *a: calls.append(("write", a)) or (0,),
             cuStreamWaitValue32=lambda *a: calls.append(("wait", a)) or (0,),
         )
         bindings = SimpleNamespace(driver=fake)
@@ -198,9 +201,7 @@ class TestCopyEngineProtocol(CustomTestCase):
         stream = SimpleNamespace(cuda_stream=7)
         driver.write(stream, 0x1000, 3)
         driver.wait(stream, 0x1004, 2)
-        # Flags 0 = CU_STREAM_WRITE_VALUE_DEFAULT: a memory fence before the write,
-        # which is what orders the staging copy ahead of the flag the peer reads.
-        self.assertEqual(calls[0], ("write", (7, 0x1000, 3, 0)))
+        self.assertEqual(calls[0], ("write", (0x1000, 3, 1, 7)))
         self.assertEqual(calls[1], ("wait", (7, 0x1004, 2, 0x0)))
 
     def test_layout_refuses_messages_larger_than_a_slot(self):
