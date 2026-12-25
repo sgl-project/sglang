@@ -27,6 +27,7 @@ import random
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
+from enum import IntEnum
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -97,6 +98,7 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
+from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import (
     DecodePressure,
@@ -195,7 +197,6 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.scheduler_components.request_retirer import (
@@ -2475,6 +2476,13 @@ def _generate_fake_prefill_handoff_output_id(req: Req) -> int:
     return int.from_bytes(digest, byteorder="little") % req.vocab_size
 
 
+class _DeferredReleaseState(IntEnum):
+    # MIN across the attention TP ranks chooses the least certain outcome.
+    PENDING = 0
+    TIMED_OUT = 1
+    DRAINED = 2
+
+
 class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
     Store the requests that is polling kv
@@ -2544,9 +2552,19 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             ListKind.PD_RELEASING: self._deferred_releases,
         }
 
-    def _abort_receiving(self, recv_req: AbortReq) -> None:
+    def abort_receiving(self, target: Req) -> None:
+        self._abort_receiving(AbortReq(rid=target.rid), target=target)
+
+    def _abort_receiving(
+        self, recv_req: AbortReq, *, target: Optional[Req] = None
+    ) -> None:
         for decode_req in self.queue.items():
-            if recv_req.matches(decode_req.req.rid):
+            matches = (
+                decode_req.req is target
+                if target is not None
+                else recv_req.matches(decode_req.req.rid)
+            )
+            if matches:
                 logger.debug(f"Abort transfer queue request. {decode_req.req.rid=}")
                 if decode_req.host_staged:
                     # Keep the host destination alive until prefill stops writing.
@@ -3125,14 +3143,31 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if decode_req.receive_failed_at is None:
                 decode_req.receive_failed_at = time.monotonic()
             deadline = decode_req.receive_failed_at + self.deferred_kv_release_timeout
-        # Once the deadline passes the answer stays true, so ranks that saw
-        # the failure at different times still agree in the waiter's reduction.
         return (
-            receiver.kv_mgr.is_abort_release_safe(
-                decode_req.req.bootstrap_room, required_acks
+            self._device_release_state(
+                decode_req, required_acks, deadline, time.monotonic()
             )
-            or time.monotonic() >= deadline
+            != _DeferredReleaseState.PENDING
         )
+
+    def _device_release_state(self, decode_req, required_acks, deadline, now):
+        receiver = decode_req.kv_receiver
+        strict = getattr(decode_req.req, "decode_retirement_requested", False)
+        generation = None
+        if strict:
+            if decode_req.awaiting_publish or decode_req.pending_metadata is not None:
+                # This rank never published its destination pages.
+                return _DeferredReleaseState.DRAINED
+            generation = receiver.abort_generation
+            if generation is None or not required_acks:
+                return _DeferredReleaseState.PENDING
+        if receiver.kv_mgr.is_abort_release_safe(
+            decode_req.req.bootstrap_room, required_acks, generation=generation
+        ):
+            return _DeferredReleaseState.DRAINED
+        if not strict and now >= deadline:
+            return _DeferredReleaseState.TIMED_OUT
+        return _DeferredReleaseState.PENDING
 
     def _unregister_staging_room(self, room: int) -> None:
         if self.enable_staging and self.staging_handler.is_staging_room(room):
@@ -3167,50 +3202,47 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def resolve_deferred_releases(self) -> None:
         """Release drained transfers; device destinations may also time out."""
-        # FIXME: a device destination released at its deadline has no proof
-        # that the remote writer stopped. Its pages can then be handed out
-        # again while a late write still lands in them.
         if not self._deferred_releases:
             return
         now = time.monotonic()
-        drained = []
-        ready = []
+        states: List[int] = []
         releases = list(self._deferred_releases.items())
         for decode_req, _, deadline, _, required_acks in releases:
             if self._is_host_destination(decode_req):
-                # A timeout cannot prove that a remote write has stopped.
-                is_drained = decode_req.kv_receiver.is_abort_release_safe()
-                is_ready = is_drained
-            else:
-                is_drained = decode_req.kv_receiver.kv_mgr.is_abort_release_safe(
-                    decode_req.req.bootstrap_room, required_acks
+                state = (
+                    _DeferredReleaseState.DRAINED
+                    if decode_req.kv_receiver.is_abort_release_safe()
+                    else _DeferredReleaseState.PENDING
                 )
-                is_ready = is_drained or now >= deadline
-            drained.append(is_drained)
-            ready.append(is_ready)
-        # Acks and deadlines are rank-local. Releasing only on some ranks would
-        # diverge admission and the sizes of subsequent polling collectives.
-        # Entries are appended from agreed holds, so every rank reduces the same
-        # list in the same order.
-        ready = all_reduce_flags(
-            flags=ready, group=self.gloo_group, op=torch.distributed.ReduceOp.MIN
+            else:
+                state = self._device_release_state(
+                    decode_req, required_acks, deadline, now
+                )
+            states.append(state)
+        # Entries are appended from agreed holds, so every rank reduces the
+        # same list in the same order. A timed-out peer can allow local release
+        # without supplying proof that all remote writers drained.
+        states = all_reduce_flags(
+            flags=states, group=self.gloo_group, op=torch.distributed.ReduceOp.MIN
         )
         to_release = []
-        for entry, is_ready, is_drained in zip(releases, ready, drained):
-            decode_req, start_time, _, idx, _ = entry
-            if is_ready:
+        for entry, state in zip(releases, states):
+            decode_req, start_time, _, idx, required_acks = entry
+            if state != _DeferredReleaseState.PENDING:
                 to_release.append(
                     (
                         decode_req,
                         start_time,
                         idx,
                         decode_req.req.bootstrap_room,
-                        is_drained,
+                        state == _DeferredReleaseState.DRAINED,
+                        required_acks,
                     )
                 )
         # Each release takes its entry out; a failed one is abandoned, not retried,
         # so the ranks' lists stay the same.
-        for decode_req, start_time, idx, room, drained in to_release:
+        local_confirmed = []
+        for decode_req, start_time, idx, room, drained, required_acks in to_release:
             if not drained:
                 logger.warning(
                     f"Deferred KV release for room {room} timed out after "
@@ -3218,16 +3250,52 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     f"ack from prefill; releasing anyway."
                 )
             outcome = "drained" if drained else "timeout"
+            # Snapshot the evidence before release clears the room's tracker.
+            # Require the original receiver's generation and a nonempty ACK set.
+            receiver = decode_req.kv_receiver
+            generation = getattr(receiver, "abort_generation", None)
+            unpublished = (
+                decode_req.awaiting_publish or decode_req.pending_metadata is not None
+            )
+            drain_confirmed = drained and (
+                unpublished
+                or (
+                    required_acks > 0
+                    and generation is not None
+                    and receiver.kv_mgr.is_abort_release_safe(
+                        room, required_acks, generation=generation
+                    )
+                )
+            )
             try:
                 self._do_release(decode_req, idx)
             except Exception as error:
                 # Isolate a failed release so the rest still run.
                 self.request_retirer.abandon(decode_req.req, error)
                 outcome = "error"
+            local_confirmed.append(int(outcome == "drained" and drain_confirmed))
             self._observe_deferred_kv_release(
                 duration_seconds=max(0.0, now - start_time),
                 outcome=outcome,
             )
+
+        # Only publish a positive receipt once every Decode rank has both
+        # verified its own generation's ACKs and completed its local release.
+        # The release list was agreed above, so the rank ordering is identical.
+        if (
+            local_confirmed
+            and envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get()
+            and get_parallel().dcp_size > 1
+        ):
+            local_confirmed = all_reduce_flags(
+                flags=local_confirmed,
+                group=self.gloo_group,
+                op=torch.distributed.ReduceOp.MIN,
+            )
+        for (decode_req, *_), confirmed in zip(
+            to_release, local_confirmed, strict=True
+        ):
+            decode_req.req.decode_retirement_drained = bool(confirmed)
 
 
 _NO_SPAN = contextlib.nullcontext()

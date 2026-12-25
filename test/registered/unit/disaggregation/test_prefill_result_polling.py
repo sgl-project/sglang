@@ -150,6 +150,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     increment_scheduler_iterations = Scheduler.increment_scheduler_iterations
     _on_step_processed = Scheduler._on_step_processed
     _release_mm_inputs = Scheduler._release_mm_inputs
+    enable_cancel_retirement_receipts = False
 
     def __init__(
         self,
