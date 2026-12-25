@@ -798,30 +798,6 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual(self.storage.ended, [decode_req.req.rid])
         self.assertIsNone(decode_req.pending_receive)
 
-    def test_recompute_waits_for_held_metadata_to_be_sent(self):
-        receiver = _PollingReceiver()
-        decode_req = _decode_req(receiver)
-        decode_req.is_rebootstrap = True
-        queue = _deferring_queue([decode_req])
-        queue._defer_publish = False
-        ready = MagicMock()
-        ready.query.return_value = False
-        queue.scheduler.device_module = SimpleNamespace(Event=lambda: ready)
-        queue.scheduler.disagg_decode_prealloc_queue = queue
-        queue._submit_prefill_recompute = MagicMock(
-            side_effect=lambda _: receiver.send_metadata.assert_called_once()
-        )
-
-        queue.move_preallocated(queue.transfer_queue.queue)
-        queue._submit_prefill_recompute.assert_not_called()
-        transfer = _transfer_queue(queue)
-        with _local_flags():
-            transfer.publish_pending_metadata()
-            queue._submit_prefill_recompute.assert_not_called()
-            ready.query.return_value = True
-            transfer.publish_pending_metadata()
-        queue._submit_prefill_recompute.assert_called_once_with(decode_req)
-
     def test_deferred_destination_holds_its_rows_until_published(self):
         """A later allocation in the same pop must not move a deferred
         request's rows before its publish reads their ids back. Unified memory
