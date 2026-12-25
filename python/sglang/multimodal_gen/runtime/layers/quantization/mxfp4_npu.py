@@ -42,6 +42,13 @@ if _is_npu:
     from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 logger = init_logger(__name__)
+_FRACTAL_NZ = 29
+
+
+def _to_nz(weight: torch.Tensor) -> torch.Tensor:
+    return npu_data_move_ops.format_cast(
+        weight.view(torch.int8), _FRACTAL_NZ, customize_dtype=torch.int8
+    )
 
 
 class NPUMXFP4Config(QuantizationConfig):
@@ -145,9 +152,7 @@ class NPUMXFP4DiffusionLinearMethod(LinearMethodBase):
         )
 
         # npu_dual_level_quant_matmul requires x2 (weight) in FRACTAL_NZ format.
-        qw = npu_data_move_ops.format_cast(
-            qw.view(torch.int8), 29, customize_dtype=torch.int8
-        )
+        qw = _to_nz(qw)
 
         # x2Level0Scale must be [in/level0_block_size, out] — transpose from
         # the [out, in/level0_block_size] shape returned by the quant op.
@@ -182,6 +187,12 @@ class NPUMXFP4DiffusionLinearMethod(LinearMethodBase):
         qx, act_l0_scale, act_l1_scale = npu_quant_ops.dynamic_dual_level_mx_quant(
             x_2d, smooth_scale=None
         )
+
+        # CPU offload preserves the packed bytes but loses FRACTAL_NZ.
+        # Keep the Parameter tracked by the offloader and reuse the converted
+        # storage until the next prefetch replaces it with an ND buffer.
+        if torch_npu.get_npu_format(layer.weight) != _FRACTAL_NZ:
+            layer.weight.data = _to_nz(layer.weight.data)
 
         # Dual-level MXFP4 matmul
         # Arg order: act_quant, weight_quant, act_l0_scale, weight_dual_scale,

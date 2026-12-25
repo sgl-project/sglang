@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization import mxfp4_npu
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -267,6 +268,55 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
         if not model_parallel_is_initialized():
             ensure_distributed_env_defaults()
             maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
+
+    def test_mxfp4_restores_nz_once_per_device_transfer(self):
+        method = mxfp4_npu.NPUMXFP4DiffusionLinearMethod(NPUMXFP4Config())
+        layer = nn.Module()
+        layer.prefix = "proj"
+        layer.weight = nn.Parameter(
+            torch.ones(4, 2, dtype=torch.int8), requires_grad=False
+        )
+        layer.weight_scale = torch.ones(4, 1)
+        layer.weight_dual_scale = torch.ones(1, 4)
+        weight = layer.weight
+        x = torch.ones(2, 4, dtype=torch.bfloat16)
+        nz_storage = {weight.data_ptr()}
+
+        def cast(tensor, fmt, *, customize_dtype):
+            self.assertEqual(fmt, 29)
+            self.assertEqual(customize_dtype, torch.int8)
+            packed = tensor.clone()
+            nz_storage.add(packed.data_ptr())
+            return packed
+
+        def matmul(qx, qw, a0, w0, a1, w1, **kwargs):
+            self.assertIs(qw, weight)
+            self.assertIn(qw.data_ptr(), nz_storage)
+            self.assertIs(w0, layer.weight_dual_scale)
+            self.assertIs(w1, layer.weight_scale)
+            return x
+
+        with (
+            patch.object(mxfp4_npu, "torch_npu", create=True) as npu,
+            patch.object(mxfp4_npu, "npu_data_move_ops", create=True) as move,
+            patch.object(mxfp4_npu, "npu_quant_ops", create=True) as quant,
+            patch.object(mxfp4_npu, "npu_matmul_ops", create=True) as ops,
+        ):
+            npu.get_npu_format.side_effect = lambda t: (
+                29 if t.data_ptr() in nz_storage else 2
+            )
+            move.format_cast.side_effect = cast
+            quant.dynamic_dual_level_mx_quant.return_value = (x, None, None)
+            ops.dual_level_quant_matmul.side_effect = matmul
+            method.apply(layer, x)
+            move.format_cast.assert_not_called()
+            for transfers in (1, 2):
+                # Prefetch rebinds the existing parameter to a new ND buffer.
+                weight.data = torch.ones_like(weight)
+                nz_storage.clear()
+                method.apply(layer, x)
+                method.apply(layer, x)
+                self.assertEqual(move.format_cast.call_count, transfers)
 
     def test_internal_format_configured_once_on_supported_npus(self):
         configure = quantization.configure_quantization_device
