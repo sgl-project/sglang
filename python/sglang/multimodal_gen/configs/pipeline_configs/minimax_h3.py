@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+import argparse
+import json
 import os
 from dataclasses import dataclass, field
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTConfig
 from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
@@ -19,7 +22,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.platforms import (
@@ -30,15 +33,32 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+# Per-rank default pinned-host tier budget across all loaded H3 DiTs (GB).
+# Dual-DiT deployments (fl2va+ref2va) divide this equally so total host pin
+# remains <= 8.0 GB/rank even before dynamic host-memory reserve clamping.
+DEFAULT_ONLINE_ADALN_HOST_CACHE_GB: float = 8.0
+# Resident adaln_proj is ~24.2 GiB / tp_size while the online GPU slab is
+# ~2.30 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
+DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
+
 
 @dataclass
 class MiniMaxH3PipelineConfig(PipelineConfig):
     """MiniMax H3 native audio-video pipeline configuration."""
 
+    light_decoder_arch: str | None = "taeh3"
+
     # Canonical H3 materials are prepared by the model-specific stages. The
     # generic TI2V image resize would both duplicate that work and overwrite
     # the already-resolved target canvas.
     skip_input_image_preprocess: bool = True
+    # How fl2va keyframes reach the target canvas: "stretch" resizes the first
+    # keyframe directly (followers cover-crop); "source_crop" center-crops
+    # every keyframe to the canvas aspect at source resolution, then resizes.
+    keyframe_fit: str = "stretch"
+    # Cut the decoded soundtrack to the video's duration. The audio latents
+    # cover whole hops, so the raw waveform runs a few hundred samples long.
+    trim_audio_to_video: bool = False
     native_only_components: tuple[str, ...] = (
         "text_encoder",
         "transformer",
@@ -78,6 +98,33 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
     def supports_disaggregation(self) -> bool:
         return False
 
+    @staticmethod
+    def add_pipeline_cli_args(parser: argparse.ArgumentParser) -> None:
+        """Register the H3 request fields for ``sglang generate``.
+
+        They take the same values as the fields of the HTTP video request.
+        """
+        group = parser.add_argument_group("MiniMax H3 request")
+        group.add_argument(
+            "--task",
+            type=str,
+            default=None,
+            help="t2va, fl2va or ref2va.",
+        )
+        group.add_argument(
+            "--target",
+            type=json.loads,
+            default=None,
+            help='JSON object, for example \'{"short_edge": 768, '
+            '"aspect_ratio": "16:9", "duration_seconds": 5}\'.',
+        )
+        group.add_argument(
+            "--conditions",
+            type=json.loads,
+            default=None,
+            help="JSON list of image or audio conditions; empty for t2va.",
+        )
+
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
             speed_mode_enable_torch_compile_by_default=False,
@@ -89,9 +136,45 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             dit_layerwise_offload_modes=("auto", "memory"),
             keep_resident_min_available_gb=120,
             keep_resident_components=("dit", "text_encoder", "vae"),
+            # --model-variant fl2va+ref2va loads a second DiT of the same size
+            dit_weight_gb=61.73,
             auto_enable_cfg_parallel=False,
             supports_cfg_parallel=False,
         )
+
+    def checkpoint_subfolder(self, server_args) -> str | None:
+        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
+            MiniMaxH3Pipeline,
+        )
+
+        if server_args.model_variant:
+            try:
+                return MiniMaxH3Pipeline.model_subfolder_for_variant(
+                    server_args.model_variant
+                )
+            except ValueError:
+                return server_args.model_subfolder
+        # as the pipeline resolves it: FL2VA unless a subfolder is given or the
+        # path is a directory with its own model_index.json
+        if server_args.model_subfolder is not None or os.path.isfile(
+            os.path.join(server_args.model_path, "model_index.json")
+        ):
+            return server_args.model_subfolder
+        return MiniMaxH3Pipeline.default_model_subfolder
+
+    def extra_dit_components(self, server_args) -> tuple[str, ...]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
+            MINIMAX_H3_DUAL_VARIANT,
+        )
+
+        variant = str(server_args.model_variant or "").strip().lower()
+        # the Ref2VA DiT of a fl2va+ref2va server
+        return ("transformer_2",) if variant == MINIMAX_H3_DUAL_VARIANT else ()
+
+    def zero_shot_tasks(self, server_args) -> tuple[str, ...]:
+        """Tasks the loaded partition's transformer also serves beyond the
+        ones its release declares, without a separate checkpoint."""
+        return ()
 
     @staticmethod
     def _server_arg_value(value):
@@ -119,6 +202,18 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             return attention_backend
         attention_backend = self._server_arg_value(attention_backend)
         return AttentionBackendEnum[str(attention_backend).strip().upper()]
+
+    def ulysses_exchange_over_cuda_ipc(self, server_args) -> bool:
+        # dense attention pipelines its exchange over the copy-engine transport;
+        # a sparse backend's plain exchange picks its transport per call
+        from sglang.multimodal_gen.runtime.layers.attention.layer import (
+            PIPELINED_ATTENTION_BACKENDS,
+        )
+
+        return envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS not in (0, 1) and (
+            self.resolve_transformer_attention_backend(server_args)
+            in (None, *PIPELINED_ATTENTION_BACKENDS)
+        )
 
     def uses_subblock_attention(self, server_args) -> bool:
         """Return whether H3 must build SubBlock-only request metadata."""
@@ -222,6 +317,73 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 f"the strict 4xH200 fl2va deployment; mismatches: {mismatches}"
             )
 
+    def _supports_auto_online_adaln(self, server_args) -> bool:
+        """Whether this pipeline variant can safely auto-enable online AdaLN."""
+        del server_args
+        return True
+
+    def _configure_online_adaln(self, server_args) -> None:
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            names_gguf_checkpoint,
+        )
+
+        if server_args.minimax_h3_adaln_online is None:
+            dit_components = ("transformer", *self.extra_dit_components(server_args))
+            weights_override = server_args.transformer_weights_path
+            is_gguf_override = bool(
+                weights_override
+                and names_gguf_checkpoint(os.path.expanduser(weights_override))
+            )
+            component_quant_ok = all(
+                server_args.component_quantizations.get(comp) is None
+                for comp in dit_components
+            )
+            residency_ok = all(
+                server_args.residency_mode(comp) != LAYERWISE_OFFLOAD
+                for comp in dit_components
+            )
+            if (
+                self._supports_auto_online_adaln(server_args)
+                and current_platform.is_cuda_alike()
+                and server_args.performance_mode != "manual"
+                and server_args.minimax_h3_adaln_cache_path is None
+                and server_args.admin_api_key is None
+                and server_args.lora_path is None
+                and not server_args.lora_paths
+                and not server_args.allow_request_lora_paths
+                and not server_args.comfyui_mode
+                and not server_args.use_fsdp_inference
+                and (server_args.tp_size or 1) <= DEFAULT_ONLINE_ADALN_MAX_TP_SIZE
+                and residency_ok
+                and server_args.quantization is None
+                and not server_args.quantization_overrides
+                and component_quant_ok
+                and not is_gguf_override
+            ):
+                server_args.minimax_h3_adaln_online = True
+                server_args.minimax_h3_adaln_online_auto = True
+                logger.info(
+                    "Auto-enabled MiniMax H3 online AdaLN rebuild to avoid keeping "
+                    "24.2 GiB of constant adaln_proj weights resident; pass "
+                    "--minimax-h3-adaln-online false to keep them resident."
+                )
+        if server_args.minimax_h3_adaln_online is None:
+            server_args.minimax_h3_adaln_online = False
+        if (
+            server_args.minimax_h3_adaln_online
+            and server_args.minimax_h3_adaln_host_cache_gb is None
+        ):
+            num_dits = 1 + len(self.extra_dit_components(server_args))
+            server_args.minimax_h3_adaln_host_cache_gb = (
+                DEFAULT_ONLINE_ADALN_HOST_CACHE_GB / num_dits
+            )
+
+    def _maybe_configure_online_adaln(self, server_args) -> None:
+        from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs
+
+        if isinstance(server_args, ServerArgs):
+            self._configure_online_adaln(server_args)
+
     def validate_server_args(self, server_args) -> None:
         # Reject known-inexact VAE modes before any large component download.
         self.vae_config.resolved_parallel_decode_mode()
@@ -263,6 +425,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 "aiter backend for the transformer"
             )
         if selected_backend is None:
+            self._maybe_configure_online_adaln(server_args)
             return
         if selected_backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
             attention_config = server_args.attention_backend_config or {}
@@ -325,6 +488,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             selected_attention_backend=selected_backend,
             attention_requirements=AttentionRequirements(packed_varlen=True),
         )
+        self._maybe_configure_online_adaln(server_args)
 
     def select_vae_weight_files(
         self,
@@ -378,6 +542,10 @@ class FastH3PipelineConfig(MiniMaxH3PipelineConfig):
             "4xH200 deployment; FastH3 has no audited high-quality deployment. "
             'Use quality="exact", or the default "lossless".'
         )
+
+    def extra_dit_components(self, server_args) -> tuple[str, ...]:
+        # one partition; validate_server_args rejects --model-variant
+        return ()
 
     def validate_server_args(self, server_args) -> None:
         if server_args.model_variant is not None:
@@ -445,6 +613,16 @@ class FastH3OmniPipelineConfig(FastH3PipelineConfig):
 class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
     """Pika H3 Flex: base MiniMax-H3 with Pika's six-step LoRA adapters."""
 
+    # Pika's reference pipeline center-crops keyframes before resizing.
+    keyframe_fit: str = "source_crop"
+    # Pika's reference audio decode step trims to the video's duration.
+    trim_audio_to_video: bool = True
+
+    def _supports_auto_online_adaln(self, server_args) -> bool:
+        # Pika H3 Flex bundles a release LoRA adapter loaded in _load_config.
+        del server_args
+        return False
+
     def validate_server_args(self, server_args) -> None:
         # A BF16 merge rounds away about a third of the adapters' update (by
         # norm, under auto's 50% cutoff), so keep them unmerged like the
@@ -461,10 +639,28 @@ class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
         )
 
 
+@dataclass
+class PiH3PipelineConfig(MiniMaxH3PipelineConfig):
+    """pi-H3: pi-Flow adapters of the AdaLN-pruned MiniMax-H3."""
+
+    def _supports_auto_online_adaln(self, server_args) -> bool:
+        # pi-H3 uses a pruned AdaLN curve table rather than native adaln_proj.
+        del server_args
+        return False
+
+    def validate_quality_deployment(self, server_args) -> None:
+        raise ValueError(
+            'quality="high" is audited only for the base MiniMax-H3 50-step '
+            "4xH200 deployment; pi-H3 has no audited high-quality deployment. "
+            'Use quality="exact", or the default "lossless".'
+        )
+
+
 __all__ = [
     "FastH3OmniPipelineConfig",
     "FastH3PipelineConfig",
     "MiniMaxH3PipelineConfig",
+    "PiH3PipelineConfig",
     "PikaH3FlexPipelineConfig",
 ]
 
@@ -474,6 +670,7 @@ def register():
         FastH3OmniSamplingParams,
         FastH3SamplingParams,
         MiniMaxH3SamplingParams,
+        PiH3SamplingParams,
         PikaH3FlexSamplingParams,
     )
     from sglang.multimodal_gen.registry import register_configs
@@ -528,6 +725,18 @@ def register():
         model_detectors=[
             lambda model_id: (
                 "pikah3flex" in model_id.lower().replace("-", "").replace("_", "")
+            )
+        ],
+    )
+    register_configs(
+        sampling_param_cls=PiH3SamplingParams,
+        pipeline_config_cls=PiH3PipelineConfig,
+        hf_model_paths=[
+            "Lakonik/pi-H3",
+        ],
+        model_detectors=[
+            lambda model_id: (
+                "pih3" in model_id.lower().replace("-", "").replace("_", "")
             )
         ],
     )

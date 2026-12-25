@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib
 import os
 import unittest
 from types import SimpleNamespace
@@ -8,10 +9,121 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.multimodal_gen.runtime import platforms
+from sglang.multimodal_gen.runtime.platforms.xpu import XpuPlatform
 
 
 class NVMLUnavailableError(Exception):
     pass
+
+
+class TestXpuMemory(unittest.TestCase):
+    def test_device_query_clamp_fallback_and_cache(self):
+        total = 16 << 30
+        props = SimpleNamespace(total_memory=total)
+        cases = (
+            ("cross_process", 1 << 30, (3 << 30, total), None, 3.0),
+            ("clamp_214_overreport", 10 << 30, (total, total), None, 6.0),
+            (
+                "sysman_runtime_error_fallback",
+                4 << 30,
+                None,
+                RuntimeError("Sysman unavailable"),
+                12.0,
+            ),
+        )
+        for name, allocated, mem_info, side_effect, expected_gib in cases:
+            for empty_cache in (True, False):
+                with (
+                    self.subTest(case=name, empty_cache=empty_cache),
+                    patch.object(torch.xpu, "is_available", return_value=True),
+                    patch.object(torch.xpu, "device_count", return_value=2),
+                    patch.object(torch.xpu, "current_device", return_value=1),
+                    patch.object(
+                        torch.xpu, "get_device_properties", return_value=props
+                    ),
+                    patch.object(torch.xpu, "memory_allocated", return_value=allocated),
+                    patch.object(
+                        torch.xpu,
+                        "mem_get_info",
+                        return_value=mem_info,
+                        side_effect=side_effect,
+                    ) as mem_get_info,
+                    patch.object(torch.xpu, "empty_cache") as clear_cache,
+                ):
+                    self.assertEqual(
+                        XpuPlatform.get_available_gpu_memory(
+                            1, empty_cache=empty_cache
+                        ),
+                        expected_gib,
+                    )
+                    mem_get_info.assert_called_once_with(1)
+                    if empty_cache:
+                        clear_cache.assert_called_once_with()
+                    else:
+                        clear_cache.assert_not_called()
+
+
+class TestNvmlFreeMemory(unittest.TestCase):
+    def test_reads_nvml_by_uuid_or_falls_back_to_the_cuda_query(self):
+        cuda = importlib.import_module("sglang.multimodal_gen.runtime.platforms.cuda")
+        pynvml = cuda.pynvml
+        mig_off = (0, 0)
+        mig_on = (pynvml.NVML_DEVICE_MIG_ENABLE, pynvml.NVML_DEVICE_MIG_ENABLE)
+        not_supported = pynvml.NVMLError(pynvml.NVML_ERROR_NOT_SUPPORTED)
+        unknown = pynvml.NVMLError(pynvml.NVML_ERROR_UNKNOWN)
+        cases = (
+            # name, integrated, mig mode, memory info error, expected GiB
+            ("nvml", False, mig_off, None, 30.0),
+            ("mig_query_not_supported", False, not_supported, None, 30.0),
+            ("mig_enabled", False, mig_on, None, 12.0),
+            ("nvml_error", False, mig_off, unknown, 12.0),
+            ("integrated", True, mig_off, None, 12.0),
+        )
+        for name, integrated, mig_mode, memory_error, expected_gib in cases:
+            with (
+                self.subTest(case=name),
+                patch.object(cuda, "_device_is_integrated", return_value=integrated),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(uuid="abc"),
+                ),
+                patch.object(pynvml, "nvmlInit"),
+                patch.object(pynvml, "nvmlShutdown"),
+                patch.object(
+                    pynvml, "nvmlDeviceGetHandleByUUID", return_value="handle"
+                ) as by_uuid,
+                patch.object(
+                    pynvml,
+                    "nvmlDeviceGetMigMode",
+                    **(
+                        {"side_effect": mig_mode}
+                        if isinstance(mig_mode, Exception)
+                        else {"return_value": mig_mode}
+                    ),
+                ),
+                patch.object(
+                    pynvml,
+                    "nvmlDeviceGetMemoryInfo",
+                    return_value=SimpleNamespace(free=30 << 30),
+                    side_effect=memory_error,
+                ),
+                patch.object(
+                    cuda.NvmlCudaPlatform, "get_available_gpu_memory", return_value=12.0
+                ) as cuda_query,
+            ):
+                platform = cuda.NvmlCudaPlatform()
+                self.assertEqual(
+                    platform.get_available_gpu_memory_without_context(1), expected_gib
+                )
+                if integrated:
+                    by_uuid.assert_not_called()
+                else:
+                    by_uuid.assert_called_once_with("GPU-abc")
+                if expected_gib == 30.0:
+                    cuda_query.assert_not_called()
+                else:
+                    cuda_query.assert_called_once_with(device_id=1, empty_cache=False)
 
 
 def _entry_point(name: str, result: str | None, dist: str | None = None):
@@ -329,6 +441,24 @@ class TestDiffusionPlatformPlugins(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "vendor runtime is broken"):
             platforms.resolve_current_platform_cls_qualname()
+
+
+def test_use_aiter_accepts_every_declared_boolean_spelling(monkeypatch):
+    """SGLANG_USE_AITER is a declared boolean: a spelling that turns AITER on in
+    the LLM layers ("yes") must turn it on in the diffusion layers too."""
+    import sglang.srt.utils as srt_utils
+    from sglang.multimodal_gen.runtime.platforms import aiter
+
+    with monkeypatch.context() as patched:
+        patched.setenv("SGLANG_USE_AITER", "yes")
+        patched.setattr(srt_utils, "is_hip", lambda: True)
+        patched.setattr(srt_utils, "is_gfx95_supported", lambda: True)
+        patched.setattr(srt_utils, "is_gfx1250_supported", lambda: False)
+        try:
+            assert importlib.reload(aiter).USE_AITER is True
+        finally:
+            patched.undo()
+            importlib.reload(aiter)
 
 
 if __name__ == "__main__":

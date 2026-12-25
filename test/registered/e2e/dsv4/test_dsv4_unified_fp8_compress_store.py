@@ -17,8 +17,9 @@ import unittest
 import torch
 
 from sglang.kernels.ops.attention.dsv4 import (
-    CompressorDecodePlan,
     CompressorPrefillPlan,
+    compress_forward,
+    compress_fused_norm_rope_store,
     compress_norm_rope_store,
 )
 from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
@@ -26,8 +27,13 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DSV4_FP8_NOPE_ROW_BYTES,
     DSV4_FP8_QUANT_TILE,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.kernels.deepseek_v4.common import (
+    make_legacy_context,
+    make_paged_context,
+    make_state_pool,
+)
 from sglang.test.test_utils import CustomTestCase
 
 # the kernel takes E4M3FN vs E4M3FNUZ from the arch and the two-pool layout is only
@@ -59,11 +65,7 @@ def _inputs(compress_ratio, seq_lens=None):
             torch.arange(1, NUM_TOKENS + 1, device=DEVICE, dtype=torch.int64)
             * compress_ratio
         )
-    plan = CompressorDecodePlan.generate_legacy(
-        compress_ratio,
-        torch.arange(NUM_TOKENS, device=DEVICE, dtype=torch.int64),
-        seq_lens,
-    )
+    plan = make_legacy_context(NUM_TOKENS, compress_ratio).make_decode_plan(seq_lens)
     # every other row, so a row that gets written always has an untouched neighbour
     out_loc = torch.arange(1, 2 * NUM_TOKENS + 1, 2, device=DEVICE, dtype=torch.int64)
     freqs_cis = precompute_freqs_cis(
@@ -77,13 +79,9 @@ def _extend_inputs(compress_ratio):
     torch.manual_seed(compress_ratio + 1)
     total = compress_ratio * NUM_TOKENS
     seq_lens = torch.tensor([total], dtype=torch.int64)
-    plan = CompressorPrefillPlan.generate_legacy(
-        compress_ratio,
-        torch.zeros(1, dtype=torch.int64, device=DEVICE),
-        seq_lens,
-        seq_lens.clone(),  # the whole sequence is the extend
-        total,
-        DEVICE,
+    # The whole sequence is the extend.
+    plan = make_legacy_context(1, compress_ratio).make_prefill_plan(
+        seq_lens, seq_lens.clone(), total
     )
     # the kernel binds its token count off the input and then requires the plan to
     # have that many rows, so the fixture has to follow whatever the planner emitted
@@ -124,6 +122,80 @@ def _tile_scale_bytes(nope):
     bits = scale_raw.contiguous().view(torch.int32)
     exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
     return exp.to(torch.uint8)
+
+
+@unittest.skipUnless(is_gfx1250_supported(), "requires the gfx1250 fused compressor")
+class TestFusedCompressStore(CustomTestCase):
+    def test_fused_matches_two_launches(self):
+        # Decode and padded extend each store rows 0 and 2 only. The extend
+        # spans a boundary followed by a non-boundary token and a second request.
+        for ratio in RATIOS:
+            for decode in (True, False):
+                with self.subTest(ratio=ratio, decode=decode):
+                    self._compare(ratio, decode)
+
+    def _compare(self, ratio, decode):
+        torch.manual_seed(ratio)
+        context = make_paged_context(bs=4 if decode else 2, compress_ratio=ratio)
+        if decode:
+            plan = context.make_decode_plan(
+                torch.tensor(
+                    [ratio, ratio + 1, 2 * ratio, 2 * ratio + 1],
+                    device=DEVICE,
+                    dtype=torch.int64,
+                )
+            )
+        else:
+            plan = CompressorPrefillPlan.generate(
+                compress_ratio=ratio,
+                req_pool_indices=context.req_pool_indices,
+                seq_lens=torch.tensor(
+                    [ratio + 1, 2 * ratio], device=DEVICE, dtype=torch.int64
+                ),
+                extend_lens=torch.tensor([2, 1], device=DEVICE, dtype=torch.int64),
+                req_to_token=context.req_to_token,
+                full_to_state=context.full_to_swa,
+                swa_page_size=context.swa_page_size,
+                ring_size=context.ring_size,
+                num_q_tokens=4,
+                use_cuda_graph=True,
+            )
+            self.assertEqual(plan.plan_c.shape[0], 4)
+
+        ref_state = make_state_pool(context.num_pages, ratio, HEAD_DIM).normal_()
+        fused_state = ref_state.clone()
+        ape = torch.randn(8 if ratio == 4 else 128, HEAD_DIM, device=DEVICE)
+        kwargs = dict(
+            norm_weight=torch.randn(HEAD_DIM, device=DEVICE),
+            norm_eps=EPS,
+            freq_cis=precompute_freqs_cis(
+                ROPE_DIM, 2 * ratio + 2, 0, 10000, 1, 32, 1
+            ).to(DEVICE),
+            out_loc=torch.tensor([1, 3, 5, 7], device=DEVICE, dtype=torch.int64),
+            page_size=1,
+            bf16_store=True,
+        )
+        # Reuse the stream and plan with fresh data to exercise C128 arrivals.
+        for _ in range(2):
+            x = torch.randn(4, ref_state.shape[-1], device=DEVICE, dtype=torch.bfloat16)
+            expected = torch.full(
+                (8, HEAD_DIM), -42, device=DEVICE, dtype=torch.bfloat16
+            )
+            actual = expected.clone()
+            kv = compress_forward(
+                ref_state, x.float(), ape, plan, head_dim=HEAD_DIM, compress_ratio=ratio
+            )
+            compress_norm_rope_store(
+                kv, plan, kvcache=expected.view(torch.uint8), **kwargs
+            )
+            compress_fused_norm_rope_store(
+                fused_state, x, ape, plan, kvcache=actual.view(torch.uint8), **kwargs
+            )
+            self.assertEqual(
+                (actual != -42).any(dim=1).nonzero().flatten().tolist(), [1, 5]
+            )
+            torch.testing.assert_close(actual, expected, rtol=0.016, atol=0.016)
+            torch.testing.assert_close(fused_state, ref_state, rtol=0, atol=0)
 
 
 @unittest.skipUnless(is_gfx95_supported(), "needs an AMD gfx95 GPU for e4m3fn")

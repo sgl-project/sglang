@@ -3,10 +3,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
+import numpy as np
 import torch
 from huggingface_hub import snapshot_download
 
@@ -21,14 +21,13 @@ from sglang.kernels.ops.speculative.cache_locs import (
 from sglang.kernels.ops.speculative.eagle import (
     fill_accept_out_cache_loc_func,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     RecurrentCommitIO,
     SupportsRecurrentCommit,
 )
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import mambaish_config
-from sglang.srt.constrained.base_grammar_backend import GrammarMask
 from sglang.srt.distributed.parallel_state import (
     get_self_pp_group,
     patch_pipeline_parallel_group,
@@ -36,42 +35,42 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
-from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+from sglang.srt.layers.attention.linear.utils import (
+    kda_replayssm_verify_commits_in_place,
+    verify_scratch_source_rows,
+)
 from sglang.srt.layers.cp.base import disable_cp_strategy
-from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
+from sglang.srt.mem_cache.decode_tracking import (
+    resolve_verify_track_indices,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
+from sglang.srt.mem_cache.kv.track_slots import EMPTY_TRACKING, StateTrackMetadata
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_spec,
     mamba_track_grid,
-    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils import (
     is_cuda,
-    is_hip,
     is_npu,
     is_xpu,
     next_power_of_2,
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.common import fast_topk
-from sglang.srt.utils.device import async_d2h as _async_d2h
-from sglang.srt.utils.nvtx_utils import profile_range
+from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 if TYPE_CHECKING:
-    from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 
 if _is_cuda:
@@ -123,13 +122,13 @@ def fast_sample(
     probs: torch.Tensor,
     num_samples: int = 1,
     *,
-    sampling_seed: Optional[torch.Tensor] = None,
+    sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
 ):
     """Draw from ``probs`` with the exponential-race form of Gumbel-max.
 
-    When ``sampling_seed`` is provided, derive one exponential variate per
+    When ``sampling_seeds`` is provided, derive one exponential variate per
     request, position, draft step, and vocabulary entry with ``murmur_hash32``.
     This makes draft proposals reproducible under batch reordering and CUDA
     graph replay. The midpoint uint32 mapping stays strictly inside ``(0, 1)``,
@@ -139,18 +138,18 @@ def fast_sample(
     Set ``SGLANG_OPT_USE_GUMBEL_SAMPLE=0`` to make that path fall back to
     ``torch.multinomial``.
     """
-    if sampling_seed is not None:
+    if sampling_seeds is not None:
         if positions is None:
             raise ValueError("positions are required for deterministic fast_sample")
-        if sampling_seed.shape != positions.shape:
+        if sampling_seeds.shape != positions.shape:
             raise ValueError(
-                "sampling_seed and positions must have matching shapes, got "
-                f"{sampling_seed.shape} and {positions.shape}"
+                "sampling_seeds and positions must have matching shapes, got "
+                f"{sampling_seeds.shape} and {positions.shape}"
             )
-        if sampling_seed.numel() != probs.shape[0]:
+        if sampling_seeds.numel() != probs.shape[0]:
             raise ValueError(
-                "sampling_seed must have one value per probability row, got "
-                f"{sampling_seed.numel()} seeds for {probs.shape[0]} rows"
+                "sampling_seeds must have one value per probability row, got "
+                f"{sampling_seeds.numel()} seeds for {probs.shape[0]} rows"
             )
 
         from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
@@ -167,7 +166,7 @@ def fast_sample(
 
         # Encode (draft_step, token_id) in the uint32 column block instead of
         # altering the request seed; step zero retains its established stream.
-        salted_seed = sampling_seed + _DRAFT_GUMBEL_SEED_SALT
+        salted_seed = sampling_seeds + _DRAFT_GUMBEL_SEED_SALT
         col_indices = torch.arange(
             col_offset,
             col_offset + vocab_size,
@@ -235,6 +234,30 @@ def renorm_draft_probs(
     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
 
 
+# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
+# below it torch.argmax's GPU time is within the JIT call's extra host time.
+_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
+
+def draft_top1_proposal(
+    next_token_logits: torch.Tensor, *, in_cuda_graph: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """EAGLE topk-1 draft proposal: ``(topk_p, topk_index)``, both ``[rows, 1]``, each
+    row's argmax with probability 1. Shared by the eager draft extend and its CUDA
+    graph. In a graph the split-row argmax applies at every size: the size bound only
+    weighs the JIT call's extra host time, which a replay does not pay."""
+    if _is_cuda and (
+        in_cuda_graph
+        or next_token_logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
+    ):
+        # Same token as torch.argmax for finite logits (ties: lowest index);
+        # a row with NaN differs (torch.argmax returns the NaN).
+        topk_index = sampling_argmax(next_token_logits).unsqueeze(-1)
+    else:
+        topk_index = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+    return torch.ones_like(topk_index, dtype=torch.float32), topk_index
+
+
 def use_fused_draft_sample(vocab_size: int) -> bool:
     """Whether `sample_draft_proposal(..., fused=True)` applies: opted in
     (SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE), not deterministic inference (seeded draws),
@@ -252,7 +275,7 @@ def sample_draft_proposal(
     temperatures: torch.Tensor,
     top_ks: Optional[torch.Tensor] = None,
     *,
-    sampling_seed: Optional[torch.Tensor] = None,
+    sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
     fused: bool = False,
@@ -284,7 +307,7 @@ def sample_draft_proposal(
     topk_p, topk_index = fast_sample(
         probs,
         num_samples=1,
-        sampling_seed=sampling_seed,
+        sampling_seeds=sampling_seeds,
         positions=positions,
         draft_step=draft_step,
     )
@@ -354,21 +377,16 @@ def check_simulate_acc_token_mode() -> None:
         )
 
 
-TREE_TRAVERSE_TIME_THRESHOLD = 1  # TODO: set this properly
-
-
-def draft_kv_indices_buffer_width(
-    num_seqs: int, topk: int, max_context_len: int
-) -> int:
+def draft_kv_indices_buffer_width(num_seqs: int, topk: int, max_kv_len: int) -> int:
     """Per-step row width of the EAGLE draft-decode kv_indices buffer.
 
-    num_seqs * topk branches each attend up to max_context_len KV slots; the topk
+    num_seqs * topk branches each attend up to max_kv_len KV slots; the topk
     factor is mandatory -- dropping it under-allocates and overflows the row (#27338, #27460).
     """
-    assert num_seqs * topk * max_context_len < 2**31, (
+    assert num_seqs * topk * max_kv_len < 2**31, (
         "kv_indices flat offset would overflow int32; reduce batch/topk/context"
     )
-    return num_seqs * topk * max_context_len
+    return num_seqs * topk * max_kv_len
 
 
 def draft_kv_indices_used_len(
@@ -643,6 +661,44 @@ def sample_simulated_acc_len(
     return int(simulate_acc_len)
 
 
+class SimulatedAccLenDraw:
+    """The draws of sample_simulated_acc_len with fewer host allocations."""
+
+    def __init__(self, simulate_acc_len: float, method: str, max_len: int):
+        self._fallback = method != "match-expected"
+        self._method = method
+        self._acc_len = simulate_acc_len
+        self._max_len = max_len
+        acc_len = max(1.0, min(max_len, simulate_acc_len))
+        self._lower = int(acc_len // 1)
+        self._upper = self._lower + 1 if self._lower < max_len else self._lower
+        weight_upper = acc_len - self._lower
+        self._p0 = np.float32(1.0 - weight_upper)
+        self._p1 = np.float32(weight_upper)
+        self._q = torch.empty(2, dtype=torch.float32)
+        self._q_np = self._q.numpy()
+
+    def acc_len(self, generator: Optional[torch.Generator]) -> int:
+        if self._fallback or self._lower == self._upper:
+            return sample_simulated_acc_len(
+                self._acc_len, self._method, self._max_len, generator=generator
+            )
+        self._q.exponential_(1, generator=generator)
+        if self._p1 == 0.0:
+            return self._lower
+        if self._p0 == 0.0:
+            return self._upper
+        q0 = self._q_np[0]
+        q1 = self._q_np[1]
+        if q0 == 0.0:
+            return self._lower
+        if q1 == 0.0:
+            return self._upper
+        if (self._p1 / q1) > (self._p0 / q0):
+            return self._upper
+        return self._lower
+
+
 def generate_simulated_accept_index(
     accept_index,
     predict,
@@ -742,227 +798,6 @@ def generate_simulated_accept_index_device(
     return sim_accept_index
 
 
-def traverse_tree(
-    retrieve_next_token: torch.Tensor,
-    retrieve_next_sibling: torch.Tensor,
-    draft_tokens: torch.Tensor,
-    grammar: BaseGrammarObject,
-    allocate_token_bitmask: torch.Tensor,
-    vocab_size: Optional[int] = None,
-):
-    """
-    Traverse the tree constructed by the draft model to generate the logits mask.
-    """
-    assert (
-        retrieve_next_token.shape == retrieve_next_sibling.shape == draft_tokens.shape
-    )
-
-    def dfs(
-        curr: int,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        parent_pos: int,
-    ):
-        if curr == 0:
-            # the first token generated by the target model, and thus it is always
-            # accepted from the previous iteration
-            is_accepted = True
-        else:
-            parent_bitmask = allocate_token_bitmask[parent_pos]
-            current_token = draft_tokens[curr]
-            if vocab_size and current_token >= vocab_size:
-                is_accepted = False
-            else:
-                # 32 boolean bitmask values are packed into 32-bit integers
-                is_accepted = (
-                    parent_bitmask[current_token // 32] & (1 << (current_token % 32))
-                ) != 0
-
-        if is_accepted:
-            if curr != 0:
-                # Accept the current token
-                try:
-                    grammar.accept_token(int(draft_tokens[curr]))
-                except ValueError:
-                    # The matcher can reject a draft token that passed the parent
-                    # mask row (mask/matcher desync, e.g. a disagg retracted-request
-                    # double-accept). Clear it in the parent row so verify won't
-                    # accept it, and prune this branch rather than raising to -- and
-                    # killing -- the scheduler. The accept failed, so the grammar is
-                    # still at the parent state; no rollback is owed for this node.
-                    parent_bitmask[int(current_token) // 32] &= ~(
-                        1 << (int(current_token) % 32)
-                    )
-                    is_accepted = False
-            if is_accepted:
-                if not grammar.is_terminated():
-                    # Generate the bitmask for the current token
-                    grammar.fill_vocab_mask(allocate_token_bitmask, curr)
-                    if retrieve_next_token[curr] != -1:
-                        # Visit the child node
-                        dfs(
-                            int(retrieve_next_token[curr]),
-                            retrieve_next_token,
-                            retrieve_next_sibling,
-                            curr,
-                        )
-
-                if curr != 0:
-                    # Rollback the current token
-                    grammar.rollback(1)
-
-        if retrieve_next_sibling[curr] != -1:
-            # Visit the sibling node
-            dfs(
-                int(retrieve_next_sibling[curr]),
-                retrieve_next_token,
-                retrieve_next_sibling,
-                parent_pos,
-            )
-
-    dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
-
-
-def generate_token_bitmask(
-    reqs: List[Req],
-    retrieve_next_token_cpu: torch.Tensor,
-    retrieve_next_sibling_cpu: torch.Tensor,
-    draft_tokens_cpu: torch.Tensor,
-    vocab_size: int,
-) -> Tuple[Optional[torch.Tensor], Optional[BaseGrammarObject]]:
-    """
-    Generate the logit mask for structured output.
-    Draft model's token can be either valid or invalid with respect to the grammar.
-    We need to perform DFS to
-    1. figure out which tokens are accepted by the grammar.
-    2. if so, what is the corresponding logit mask.
-    """
-
-    num_draft_tokens = draft_tokens_cpu.shape[-1]
-
-    allocate_token_bitmask = None
-    assert len(reqs) == retrieve_next_token_cpu.shape[0]
-    grammar = None
-    for i, req in enumerate(reqs):
-        if req.grammar is not None:
-            if allocate_token_bitmask is None:
-                allocate_token_bitmask = req.grammar.allocate_vocab_mask(
-                    vocab_size=vocab_size,
-                    batch_size=draft_tokens_cpu.numel(),
-                    device="cpu",
-                )
-            grammar = req.grammar
-            s = time.perf_counter()
-            traverse_tree(
-                retrieve_next_token_cpu[i],
-                retrieve_next_sibling_cpu[i],
-                draft_tokens_cpu[i],
-                req.grammar,
-                allocate_token_bitmask[
-                    i * num_draft_tokens : (i + 1) * num_draft_tokens
-                ],
-                vocab_size=vocab_size,
-            )
-            tree_traverse_time = time.perf_counter() - s
-            if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
-                logger.warning(
-                    f"Bit mask generation took {tree_traverse_time} seconds with "
-                    f"grammar: {req.grammar}"
-                )
-
-    return allocate_token_bitmask, grammar
-
-
-class GrammarTree:
-    """The verify tree the grammar bitmask is built over, on the host.
-
-    ``from_device`` starts an async copy, so build it before the target verify
-    launch; ``from_host`` is for algorithms that build the tree there (NGRAM).
-    """
-
-    def __init__(self, host: Tuple[torch.Tensor, ...], done_event):
-        self._host = host
-        self._done = done_event
-
-    @classmethod
-    def from_device(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> GrammarTree:
-        tensors = (retrieve_next_token, retrieve_next_sibling, draft_token)
-        host = tuple(_async_d2h(t) for t in tensors)
-        # Sources may be mixed -- an algorithm can synthesize part of the tree on
-        # the host -- so the event has to key off whichever one is on device.
-        device = next((t.device for t in tensors if t.device.type != "cpu"), None)
-        if device is None:
-            return cls(host, None)
-        done = torch.get_device_module(device).Event()
-        done.record()
-        return cls(host, done)
-
-    @classmethod
-    def from_host(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> GrammarTree:
-        return cls((retrieve_next_token, retrieve_next_sibling, draft_token), None)
-
-    @classmethod
-    def from_linear_chain(cls, verify_ids_2d: torch.Tensor) -> GrammarTree:
-        """Degenerate tree for chain-verify algorithms: node i's only child is i + 1.
-
-        ``verify_ids_2d`` is (bs, chain_len) with column 0 the already-committed
-        token, so mask rows line up with the target's logits rows one-for-one.
-        Only the ids need a copy; the links are fixed by the shape.
-        """
-        bs, chain_len = verify_ids_2d.shape
-        next_token = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        next_token[:, :-1] = torch.arange(1, chain_len, dtype=torch.int64)
-        next_sibling = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        return cls.from_device(next_token, next_sibling, verify_ids_2d)
-
-    def resolve(self) -> Tuple[torch.Tensor, ...]:
-        if self._done is not None:
-            self._done.synchronize()
-        return self._host
-
-
-def build_grammar_vocab_mask(
-    *,
-    reqs: List[Req],
-    tree: GrammarTree,
-    sampling_info: SamplingBatchInfo,
-    device,
-    barrier: Optional[Callable[[], None]],
-) -> Optional[GrammarMask]:
-    """Build the constrained-decoding bitmask over a verify tree and stage it on device.
-
-    Call it after the target verify launch -- every step here is host work, so it all
-    overlaps that forward. ``barrier`` advances the previous batch's FSM over its
-    committed tokens, which the traversal then reads, so it has to run first.
-    """
-    if barrier is not None:
-        barrier()
-    vocab_mask, grammar = generate_token_bitmask(
-        reqs,
-        *tree.resolve(),
-        sampling_info.vocab_size,
-    )
-    if vocab_mask is None:
-        return None
-
-    # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
-    # order keeps the copy ahead of the sampler's apply_vocab_mask.
-    vocab_mask = vocab_mask.to(device, non_blocking=True)
-    # Otherwise the extend stage's leftover mask is applied instead.
-    sampling_info.grammar_mask = None
-    return GrammarMask(grammar, vocab_mask)
-
-
 def load_token_map(token_map_path: str) -> List[int]:
     if not os.path.exists(token_map_path):
         repo_id = os.path.dirname(token_map_path)
@@ -990,7 +825,53 @@ def load_token_map(token_map_path: str) -> List[int]:
 
         token_map_path = os.path.join(cache_dir, file_name)
     hot_token_id = torch.load(token_map_path, weights_only=True)
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+    return token_ids_from_map(hot_token_id, token_map_path)
+
+
+def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
+    """Token ids of a loaded --speculative-token-map, checked before the int64 cast.
+
+    A cast alone would truncate fractional values (0.9 -> 0) into valid-looking ids.
+    Lists are checked element by element in their own Python types, so a float
+    such as 65535.999 cannot round to a whole number first and a bool cannot pass
+    as 0/1; tensors are checked in their stored dtype. Whole-number floats load.
+    """
+
+    def reject(detail: str):
+        raise ValueError(
+            f"--speculative-token-map {source}: token ids must be integers; {detail}"
+        )
+
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            reject(f"got a {value.dtype} tensor")
+        if value.is_floating_point() and not bool(
+            (torch.isfinite(value) & (value == value.trunc())).all()
+        ):
+            reject(f"the {value.dtype} tensor holds values that are not whole numbers")
+        if value.is_floating_point():
+            _warn_float_token_map(source, str(value.dtype))
+        return value.to(torch.int64)
+    if not isinstance(value, (list, tuple)):
+        reject(f"expected a list or tensor of ids, got {type(value).__name__}")
+    for item in value:
+        whole = (isinstance(item, int) and not isinstance(item, bool)) or (
+            isinstance(item, float) and item.is_integer()
+        )
+        if not whole:
+            reject(f"got {item!r}")
+    if any(isinstance(item, float) for item in value):
+        _warn_float_token_map(source, "float")
+    return torch.tensor([int(item) for item in value], dtype=torch.int64)
+
+
+def _warn_float_token_map(source: str, dtype: str) -> None:
+    logger.warning(
+        "--speculative-token-map %s stores token ids as %s; loading them as "
+        "integers. Check that the file holds token ids, not counts or scores.",
+        source,
+        dtype,
+    )
 
 
 @contextmanager
@@ -1024,10 +905,11 @@ def _draft_without_cp(tp_context):
 
 
 def spec_stage_span(name: str):
-    """Profiler span for a coarse speculative-decoding stage (``draft`` /
-    ``draft_extend`` / ``verify``).
+    """Profiler span for a coarse speculative-decoding draft stage (``draft`` /
+    ``draft_extend``). The target verify forward is covered by the ``step[VERIFY ...]``
+    span in ``ModelRunner.forward``.
     """
-    return profile_range(name)
+    return forward_nvtx_range(name)
 
 
 def move_accept_tokens_to_target_kvcache(
@@ -1093,8 +975,8 @@ class VerifyTrackIndices:
         self._req_pool_indices = self._mapping = self._indices = None
         self._positions = self._versions = None
 
-    def set_from_reqs(self, batch: ScheduleBatch) -> None:
-        """set_mamba_track_indices_from_reqs, without its gathers and host-to-device
+    def resolve(self, batch: ScheduleBatch) -> torch.Tensor:
+        """resolve_verify_track_indices, without its gathers and host-to-device
         copy when the request slots and the ping-pong mapping are the same tensors at
         the same versions, no track position moved and the last indices are unwritten.
         """
@@ -1102,7 +984,12 @@ class VerifyTrackIndices:
         mapping = (
             batch.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping
         )
-        positions = tuple(req.kv.mamba_next_track_idx for req in batch.reqs)
+        positions = tuple(
+            pos if req.kv.mamba_next_track_idx is not None else -1
+            for pos, req in zip(
+                batch.decode_tracking.positions, batch.reqs, strict=True
+            )
+        )
         if (
             req_pool_indices is self._req_pool_indices
             and mapping is self._mapping
@@ -1110,15 +997,12 @@ class VerifyTrackIndices:
             and self._versions is not None
             and _versions(req_pool_indices, mapping, self._indices) == self._versions
         ):
-            batch.mamba_track_buffer_indices = [
-                0 if p is None else p for p in positions
-            ]
-            batch.mamba_track_indices = self._indices
-            return
-        set_mamba_track_indices_from_reqs(batch)
+            return self._indices
+        indices = resolve_verify_track_indices(batch, positions)
         self._req_pool_indices, self._mapping = req_pool_indices, mapping
-        self._indices, self._positions = batch.mamba_track_indices, positions
-        self._versions = _versions(req_pool_indices, mapping, self._indices)
+        self._indices, self._positions = indices, positions
+        self._versions = _versions(req_pool_indices, mapping, indices)
+        return indices
 
 
 def _versions(*tensors: torch.Tensor) -> Optional[tuple[int, ...]]:
@@ -1138,39 +1022,30 @@ _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
 
 
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
-    """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
+    """Resolve the scheduled positions on the device just before TARGET_VERIFY.
 
-    Spec batches skip the refresh in prepare_for_decode, and filter/merge
-    null these fields, so they must be rebuilt right before verify. Clearing
-    the mask also keeps a stale extend-time mask from triggering in-forward
-    tracking during TARGET_VERIFY; tracking is done in
-    commit_mamba_states_after_verify instead.
-
-    Lazy: gather the positions planned by mamba_lazy_spec_prepare. Runs
-    inside forward isolation, so it must not mutate req/pool state.
+    Clear the extend mask so only the post-verify commit writes a checkpoint.
     """
-    if not get_exec().mamba.enable_mamba_extra_buffer:
+    mamba = get_exec().mamba
+    if not mamba.enable_mamba_extra_buffer:
         return
-    if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
-        batch.mamba_track_indices = batch.mamba_track_mask = None
+    # An idle DP rank can run verify with only padding rows and no plan.
+    if (
+        not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+        or not batch.reqs
+        or not mamba.enable_mamba_decode_tracking
+    ):
+        batch.state_track_metadata = EMPTY_TRACKING
         return
-    track_positions = None
-    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-        track_positions = batch.mamba_lazy_spec_track_positions_cpu
-        assert track_positions is not None and len(track_positions) == len(
-            batch.reqs
-        ), (
-            "lazy spec verify without a track plan: mamba_lazy_spec_prepare "
-            "must run in prepare_for_decode for every spec decode iteration"
-        )
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
-        _VERIFY_TRACK_INDICES.set_from_reqs(batch)
+    plan = batch.decode_tracking
+    assert plan is not None and len(plan.positions) == len(batch.reqs), (
+        "verify requires a tracking plan for the launched rows"
+    )
+    if _VERIFY_TRACK_INDICES is not None and not mamba.enable_mamba_extra_buffer_lazy:
+        indices = _VERIFY_TRACK_INDICES.resolve(batch)
     else:
-        set_mamba_track_indices_from_reqs(batch, track_positions)
-    batch.mamba_track_mask = None
-    batch.mamba_track_seqlens = None
-    batch.mamba_prefill_track_mask_cpu = None
-    batch.mamba_track_seqlens_cpu = None
+        indices = resolve_verify_track_indices(batch, plan.positions)
+    batch.state_track_metadata = StateTrackMetadata(indices=indices)
 
 
 def _verify_commit_step_indices(
@@ -1266,8 +1141,27 @@ def commit_mamba_states_after_verify(
 
     mamba_pool = model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
     bs = accept_lens.shape[0]
-    src_indices_raw = (
-        batch.req_pool_indices[:bs] if pp_spec_stable_rows_enabled() else None
+    by_request_unit = (
+        mamba_pool is not None and mamba_pool.verify_scratch_by_request_unit
+    )
+    if state_slots is None and by_request_unit:
+        state_slots = model_runner.attn_backend.forward_state_slots(
+            bs, batch.mamba_track_indices
+        )
+    src_indices_raw = verify_scratch_source_rows(
+        by_request_unit=by_request_unit,
+        state_slots=state_slots,
+        request_rows=batch.req_pool_indices,
+        num_requests=bs,
+        request_ids=model_runner.runner_ids.request_ids() if by_request_unit else None,
+    )
+    # PLE side states keep their own static scratch (refused under unified
+    # memory).
+    ple_src_indices_raw = verify_scratch_source_rows(
+        by_request_unit=False,
+        state_slots=state_slots,
+        request_rows=batch.req_pool_indices,
+        num_requests=bs,
     )
     # `accept_lens` already includes the bonus token (drafts + 1 per req).
     if prepared_step_indices is None:
@@ -1309,7 +1203,7 @@ def commit_mamba_states_after_verify(
                 last_correct_step_indices,
                 track,
                 mamba_steps_to_track,
-                src_indices_raw,
+                ple_src_indices_raw,
             )
             return
 
@@ -1318,11 +1212,16 @@ def commit_mamba_states_after_verify(
         mamba_pool.replayssm_spec_fold or mamba_pool.replayssm_cache_base is not None
     ):
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
             commit_ple_states_after_verify,
         )
 
+        linear_backend = model_runner.attn_backend
+        if isinstance(linear_backend, HybridLinearAttnBackend):
+            linear_backend = linear_backend.linear_attn_backend
+
         # Persistent destinations are state slots; a request-scoped ring is
-        # indexed by the rows the forward resolved (`ForwardStateSlots.ring`).
+        # indexed by the request units the forward resolved.
         if state_slots is None:
             state_slots = model_runner.attn_backend.forward_state_slots(
                 bs, batch.mamba_track_indices
@@ -1330,6 +1229,33 @@ def commit_mamba_states_after_verify(
         replay_state_indices = state_slots.working[:bs]
         if batch.mamba_track_indices is not None:
             replay_track_indices = state_slots.track[:bs]
+
+    if mamba_pool is not None and mamba_pool.replayssm_is_mamba2:
+        from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+            commit_mamba2_replayssm_after_verify,
+        )
+        from sglang.srt.layers.attention.mamba.mamba import mamba2_A_by_layer
+
+        assert src_indices_raw is None
+        commit_mamba2_replayssm_after_verify(
+            spec_state=mamba_pool.get_speculative_mamba2_params_all_layers(),
+            A_by_layer=mamba2_A_by_layer(
+                model_runner.model, mamba_pool.mamba_layer_ids
+            ),
+            state_batch_indices=replay_state_indices,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=replay_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+        )
+        commit_ple_states_after_verify(
+            model_runner.token_to_kv_pool.layer_router,
+            replay_state_indices,
+            last_correct_step_indices,
+            replay_track_indices,
+            mamba_steps_to_track,
+            ple_src_indices_raw,
+        )
+        return
 
     # Fold-every-commit: replay the accepted prefix from the ring into
     # `temporal`; the same fold stores the interval-crossing state to the
@@ -1360,7 +1286,7 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices,
             replay_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
         return
 
@@ -1370,16 +1296,14 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_cache_base is not None
         and not mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-            commit_gdn_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
-        assert state_slots.ring is not None, "the GDN ring is indexed per request"
-        replay_indices = state_slots.ring[:bs]
+        assert state_slots.request_units is not None, (
+            "the GDN ring is indexed per request"
+        )
+        replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
-        commit_gdn_replayssm_after_verify(
+        linear_backend.replayssm_dispatcher.commit_after_verify(
             spec_state=spec_state,
             write_pos=mamba_pool.replayssm_spec_write_pos,
             cache_base=mamba_pool.replayssm_cache_base,
@@ -1401,7 +1325,7 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices,
             replay_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
         return
 
@@ -1416,17 +1340,15 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_spec_fold
         and mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            commit_kda_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
             # The ring rows the forward resolved, never the live request table.
-            assert state_slots.ring is not None, "request-scoped ring without rows"
-            ring_indices = state_slots.ring[: replay_state_indices.shape[0]]
-        commit_kda_replayssm_after_verify(
+            assert state_slots.request_units is not None, (
+                "request-scoped ring without rows"
+            )
+            ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
+        linear_backend.commit_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
             accept_lens=accept_lens,  # incl. bonus token
@@ -1436,6 +1358,9 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            ssm_committed_in_verify=kda_replayssm_verify_commits_in_place(
+                draft_token_num
+            ),
         )
         return
 
@@ -1454,8 +1379,9 @@ def commit_mamba_states_after_verify(
 def relayed_commit_state_slots(
     target_worker: TpModelWorker, batch: ScheduleBatch
 ) -> Optional[ForwardStateSlots]:
-    """The slots a PP stage's relayed verify commit writes, resolved when it runs:
-    the rows still belong to the batch, but a compaction may have moved the slots."""
+    """The slots and request units a PP stage's relayed verify commit uses, resolved
+    when it runs: the rows still belong to the batch, but a compaction may have moved
+    the slots and units."""
     from sglang.srt.layers.attention.mamba.mamba2_metadata import (
         ForwardStateSlots,
     )
@@ -1469,7 +1395,7 @@ def relayed_commit_state_slots(
     return ForwardStateSlots(
         state_ids.ids(req_pool.get_mamba_indices(batch.req_pool_indices)),
         None if track is None else state_ids.ids(track),
-        model_runner.runner_ids.request_ids().ids(batch.req_pool_indices),
+        request_units=model_runner.runner_ids.request_ids().ids(batch.req_pool_indices),
     )
 
 
@@ -1477,16 +1403,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     """eagle/ngram share a stateless free function; dflash keeps stateful
     prep on its draft input -- the dispatcher routes.
     """
-    if (
-        get_exec().mamba.enable_mamba_extra_buffer_lazy
-        and batch.token_to_kv_pool_allocator.state.tracks_decode_state
-    ):
-        # Scheduler phase (outside forward isolation).
-        batch.mamba_lazy_spec_prepare(
-            mamba_track_grid(batch.tree_cache.page_size),
-            max_speculative_num_draft_tokens(),
-        )
-    if batch.spec_algorithm.is_dflash_family():
+    if batch.spec_algorithm.uses_block_verify() or batch.spec_algorithm.is_clover():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():
         from sglang.srt.speculative.uno_info import UnoDraftInput

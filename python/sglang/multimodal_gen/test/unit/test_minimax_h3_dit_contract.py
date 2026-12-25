@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
     SDPAImpl,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all_packed_qkv,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
 )
@@ -33,7 +36,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
-from sglang.multimodal_gen.runtime.layers.usp import _usp_input_all_to_all_packed_qkv
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _needs_device_weight_postprocess,
 )
@@ -47,6 +49,7 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _apply_qk_norm,
     _copy_grouped_qkv_tp_shard,
     _diffusers_h3_checkpoint,
+    _minimax_h3_attention_core_bcg,
     _minimax_h3_group_attend,
     _modulate_gate,
     _norm,
@@ -132,6 +135,328 @@ def test_embedding_pool_outputs_match_eager_across_replays():
                 torch.testing.assert_close(result, reference, rtol=0, atol=0)
     finally:
         runner.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
+@torch.no_grad()
+def test_attention_replay_uses_current_h3_branch_boundaries():
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+        H3PackedPrompt,
+        live_packed_prompt,
+    )
+
+    impl = SDPAImpl(num_heads=2, head_size=32, causal=False, softmax_scale=32**-0.5)
+    attn = SimpleNamespace(
+        _attention_impl=impl, _attention_backend_enum=AttentionBackendEnum.TORCH_SDPA
+    )
+
+    class Attention(torch.nn.Module):
+        def forward(self, qkv, cu):
+            q, k, v = qkv.unbind(0)
+            return (
+                _minimax_h3_attention_core_bcg(
+                    attn,
+                    q,
+                    k,
+                    v,
+                    cu_seqlens=cu,
+                    cu_seqlens_host=(),
+                    max_seqlen=64,
+                    ulysses_active=False,
+                )
+                + 1
+            )
+
+    device = torch.device("cuda")
+    qkv = torch.randn(3, 64, 2, 32, device=device, dtype=torch.bfloat16)
+    runner = BaseBreakableCudaGraphRunner(Attention(), device)
+    try:
+        for i, used in enumerate((25, 53, 25)):
+            bounds = (0, used, 64)
+            cu = torch.tensor(bounds, device=device, dtype=torch.int32)
+            token = live_packed_prompt.set(H3PackedPrompt(bounds, used))
+            try:
+                if i == 0:
+                    assert runner.capture(qkv=qkv, cu=cu)
+                ref = (
+                    impl.forward_varlen(
+                        *qkv.unbind(0),
+                        cu_seqlens=cu,
+                        cu_seqlens_host=bounds,
+                        max_seqlen=used,
+                    )
+                    + 1
+                )
+                with patch.object(runner, "replay", wraps=runner.replay) as replay:
+                    got = runner(qkv=qkv, cu=cu)
+                    replay.assert_called_once()
+                torch.testing.assert_close(got, ref, rtol=0, atol=0)
+            finally:
+                live_packed_prompt.reset(token)
+    finally:
+        runner.reset()
+
+
+def test_bcg_live_bounds_keep_ring_and_ulysses_lengths_separate(monkeypatch):
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+        H3PackedPrompt,
+        live_packed_prompt,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    q = torch.zeros(64, 2, 32)
+    packed = torch.tensor([0, 9, 64], dtype=torch.int32)
+    attn = SimpleNamespace(
+        _attention_impl=Mock(),
+        _attention_backend_enum=AttentionBackendEnum.FA,
+        head_dim=32,
+        q_norm=Mock(),
+        k_norm=Mock(),
+    )
+    token = live_packed_prompt.set(H3PackedPrompt((0, 9, 64), 9))
+    try:
+        args = dict(cu_seqlens=packed, cu_seqlens_host=(), max_seqlen=64)
+        h3._minimax_h3_attention_core_impl(attn, q, q, q, **args, ulysses_active=False)
+        assert attn._attention_impl.forward_varlen.call_args.kwargs["max_seqlen"] == 55
+        ring = Mock(return_value=q)
+        monkeypatch.setattr(h3, "get_ring_ctx", lambda: (2, 0))
+        monkeypatch.setattr(h3, "_ring_attention_varlen", ring)
+        h3._minimax_h3_attention_core_impl(
+            attn, q, q, q, **args, ulysses_active=False, ring_active=True
+        )
+        assert ring.call_args.kwargs["real_seq_len"] == 9
+        pipeline = Mock(return_value=q)
+        monkeypatch.setattr(h3, "_minimax_h3_pipelined_attention", pipeline)
+        monkeypatch.setenv("SGLANG_DIFFUSION_FLASHINFER_ULYSSES", "false")
+        monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "2")
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        assert (
+            h3._minimax_h3_qknorm_rope_pipelined_attention(
+                attn, q, q, q, (q, q), **args
+            )
+            is q
+        )
+        assert pipeline.call_args.kwargs["cu_seqlens_host"] == (0, 9, 64)
+        assert pipeline.call_args.kwargs["max_seqlen"] == 55
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        assert (
+            h3._minimax_h3_qknorm_rope_pipelined_attention(
+                attn, q, q, q, (q, q), **args
+            )
+            is None
+        )
+        pipeline.assert_called_once()
+    finally:
+        live_packed_prompt.reset(token)
+
+
+@torch.no_grad()
+def test_request_refiner_uses_host_length_without_scalar_read():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class NoScalarRead(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func != torch.ops.aten._local_scalar_dense.default
+            return func(*args, **(kwargs or {}))
+
+    device = current_platform.device_type
+    x = torch.randn(7, 4, device=device, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 5, 5], device=device, dtype=torch.int32)
+    refiner = Mock(side_effect=lambda data, **kw: data)
+    state = SimpleNamespace(
+        materialize_mps_non_layer_weights=lambda *a: None,
+        release_mps_non_layer_weights=lambda *a: None,
+        condition_proj=lambda data: (data, None),
+        token_refiner=refiner,
+    )
+    with NoScalarRead():
+        result = MiniMaxH3DiTModel.refine_prompt_embeds(
+            state, x, cu, device=device, text_len=5
+        )
+    assert result.shape == (5, 4)
+    assert refiner.call_args.kwargs["cu_seqlens"] is cu
+    assert refiner.call_args.kwargs["cu_seqlens_host"] == (0, 5, 5)
+
+
+def test_device_varlen_capability_preserves_host_plans(monkeypatch):
+    from sglang.multimodal_gen.runtime.layers.attention.backends import (
+        flash_attn,
+        skip_softmax,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_fa2 import (
+        FlashInferFA2Impl,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
+        _supports_device_varlen_graph,
+    )
+
+    impl = flash_attn.FlashAttentionImpl(
+        2, 128, False, 128**-0.5, packed_trailing_padding=True
+    )
+    monkeypatch.setattr(skip_softmax, "get_request_skip_softmax_params", lambda: None)
+    monkeypatch.setattr(flash_attn, "fa_ver", 4)
+    assert _supports_device_varlen_graph(impl)
+    monkeypatch.setattr(flash_attn, "fa_ver", 3)
+    assert not _supports_device_varlen_graph(impl)
+    impl.packed_trailing_padding = False
+    assert _supports_device_varlen_graph(impl)
+    monkeypatch.setattr(
+        skip_softmax, "get_request_skip_softmax_params", lambda: object()
+    )
+    assert not _supports_device_varlen_graph(impl)
+    assert not _supports_device_varlen_graph(
+        FlashInferFA2Impl.__new__(FlashInferFA2Impl)
+    )
+
+
+def test_supports_graph_device_varlen_resolves_backend_override(monkeypatch):
+    from sglang.multimodal_gen.runtime.layers.attention.backends import (
+        flash_attn,
+        skip_softmax,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3Attention
+
+    monkeypatch.setattr(skip_softmax, "get_request_skip_softmax_params", lambda: None)
+    monkeypatch.setattr(flash_attn, "fa_ver", 4)
+
+    attn = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
+    attn.to_gate_compress = None
+    attn._attention_impl = None
+
+    resolved = []
+
+    def resolve_override():
+        resolved.append(True)
+        attn._attention_impl = SDPAImpl(
+            num_heads=2, head_size=128, causal=False, softmax_scale=128**-0.5
+        )
+
+    model = SimpleNamespace(
+        blocks=[SimpleNamespace(attn=attn)],
+        _resolve_attention_backend_once=resolve_override,
+    )
+    assert not MiniMaxH3DiTModel.supports_graph_device_varlen(model)
+    assert resolved == [True]
+
+    attn._attention_impl = None
+
+    def resolve_fa4():
+        attn._attention_impl = flash_attn.FlashAttentionImpl(
+            2, 128, False, 128**-0.5, packed_trailing_padding=True
+        )
+
+    model._resolve_attention_backend_once = resolve_fa4
+    assert MiniMaxH3DiTModel.supports_graph_device_varlen(model)
+
+
+def test_unbucketed_varlen_attention_keeps_bcg_break(monkeypatch):
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+        H3PackedPrompt,
+        live_packed_prompt,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
+
+    x = torch.zeros(16, 64, dtype=torch.bfloat16)
+    q = torch.zeros(16, 2, 32, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 9, 16], dtype=torch.int32)
+    bcg_out = torch.ones_like(q)
+    direct_out = torch.full_like(q, 2.0)
+
+    attn = h3.MiniMaxH3Attention.__new__(h3.MiniMaxH3Attention)
+    attn.num_heads = 2
+    attn.head_dim = 32
+    attn.q_norm = None
+    attn.k_norm = None
+    attn.bcg_breakpoint = True
+    attn._attention_backend_enum = AttentionBackendEnum.FA
+    attn.to_gate_compress = None
+    attn._attention_impl = SimpleNamespace(forward_varlen=Mock(return_value=direct_out))
+
+    bcg_core = Mock(return_value=bcg_out)
+    monkeypatch.setattr(h3, "_apply_qk_norm", lambda q, k, *a, **kw: (q, k))
+    monkeypatch.setattr(h3, "is_in_breakable_cuda_graph", lambda: True)
+    monkeypatch.setattr(h3, "_minimax_h3_attention_core_bcg", bcg_core)
+
+    token = live_packed_prompt.set(H3PackedPrompt((0, 9, 16), 9, capture_varlen=True))
+    try:
+        unbucketed = attn._attend(
+            x,
+            q,
+            q,
+            q,
+            rope_cache=None,
+            cu_seqlens=cu,
+            cu_seqlens_host=(0, 9, 16),
+            max_seqlen=9,
+            subblock_sparse_query_block_mask=None,
+            ulysses_active=False,
+            ring_active=False,
+        )
+        assert bcg_core.call_count == 1
+        assert attn._attention_impl.forward_varlen.call_count == 0
+        torch.testing.assert_close(unbucketed, bcg_out.reshape(16, 64))
+
+        bucketed = attn._attend(
+            x,
+            q,
+            q,
+            q,
+            rope_cache=None,
+            cu_seqlens=cu,
+            cu_seqlens_host=(),
+            max_seqlen=16,
+            subblock_sparse_query_block_mask=None,
+            ulysses_active=False,
+            ring_active=False,
+        )
+        assert bcg_core.call_count == 1
+        assert attn._attention_impl.forward_varlen.call_count == 1
+        torch.testing.assert_close(bucketed, direct_out.reshape(16, 64))
+    finally:
+        live_packed_prompt.reset(token)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
+@torch.no_grad()
+def test_capture_reads_updated_device_boundaries(monkeypatch):
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("This parity test exercises the Blackwell CuTe FA4 build")
+    monkeypatch.setattr(flash_attn, "fa_ver", 4)
+    attn = flash_attn.FlashAttentionImpl(
+        2, 128, False, 128**-0.5, packed_trailing_padding=True
+    )
+    total = 512
+    q, k, v = torch.randn(
+        (3, total, 2, 128), device="cuda", dtype=torch.bfloat16
+    ).unbind(0)
+    cu = torch.tensor([0, total, total], dtype=torch.int32, device="cuda")
+
+    def device_fwd():
+        return attn.forward_varlen(q, k, v, cu_seqlens=cu, max_seqlen=total)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        device_fwd()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = device_fwd()
+    for used in (total, total - 1, total // 2 - 1, 1):
+        bounds = (0, used, total)
+        cu.copy_(torch.tensor(bounds, dtype=torch.int32, device="cuda"))
+        graph.replay()
+        expected = attn.forward_varlen(
+            q,
+            k,
+            v,
+            cu_seqlens=cu,
+            max_seqlen=max(used, total - used),
+            cu_seqlens_host=bounds,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_pruned_adaln_lora_projection_preserves_affine_term():
@@ -687,19 +1012,20 @@ def test_ascend_fa_scopes_quantization_to_dit_blocks(prefix, precision, expected
 
 
 def test_npu_falls_back_from_pipelined_attention(monkeypatch):
-    from sglang.multimodal_gen import envs
     from sglang.multimodal_gen.runtime import platforms
     from sglang.multimodal_gen.runtime.distributed import parallel_state
     from sglang.multimodal_gen.runtime.distributed.device_communicators import (
         ipc_a2a_multi,
     )
     from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
-        _minimax_h3_pipelined_dense_attention,
+        _minimax_h3_pipelined_attention,
     )
     from sglang.multimodal_gen.runtime.platforms.npu import NPUPlatformBase
 
-    monkeypatch.setattr(envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 2)
-    monkeypatch.setattr(platforms, "current_platform", NPUPlatformBase())
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "2")
+    # The public name is resolved by module __getattr__. Patching it would
+    # leave a concrete attribute behind when monkeypatch restores its value.
+    monkeypatch.setattr(platforms, "_current_platform", NPUPlatformBase())
     monkeypatch.setattr(
         parallel_state, "get_sp_group", lambda: SimpleNamespace(ulysses_group=object())
     )
@@ -717,7 +1043,7 @@ def test_npu_falls_back_from_pipelined_attention(monkeypatch):
         side_effect=AssertionError("NPU queried CUDA"),
     ):
         assert (
-            _minimax_h3_pipelined_dense_attention(
+            _minimax_h3_pipelined_attention(
                 attention,
                 q,
                 q,
@@ -1024,7 +1350,7 @@ def test_sdpa_varlen_fallback_matches_naive_packed_reference():
 
 
 @patch(
-    "sglang.multimodal_gen.runtime.layers.usp.get_ulysses_parallel_world_size",
+    "sglang.multimodal_gen.runtime.layers.attention.parallel.usp.get_ulysses_parallel_world_size",
     return_value=2,
 )
 def test_packed_qkv_exchange_preserves_rank_and_head_order(_):
@@ -1057,7 +1383,7 @@ def test_packed_qkv_exchange_preserves_rank_and_head_order(_):
         )
 
     with patch(
-        "sglang.multimodal_gen.runtime.layers.usp._usp_all_to_all_single",
+        "sglang.multimodal_gen.runtime.layers.attention.parallel.usp._usp_all_to_all_single",
         side_effect=fake_all_to_all,
     ):
         actual = _usp_input_all_to_all_packed_qkv(q_ranks[0], k_ranks[0], v_ranks[0])
@@ -1225,3 +1551,166 @@ def test_adaln_graph_replay_uses_live_plan_slot(num_timesteps):
                 )
     finally:
         runner.reset()
+
+
+def test_mindiesd_modulation_dispatch_and_runtime_fallback(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_npu
+
+    fake_dev = SimpleNamespace(type="npu")
+    cuda_dev = SimpleNamespace(type="cuda")
+
+    def _fake_tensor(shape, dtype=torch.bfloat16, device=fake_dev):
+        return SimpleNamespace(
+            device=device,
+            ndim=len(shape),
+            shape=shape,
+            dtype=dtype,
+            stride=lambda dim: 1,
+        )
+
+    res = _fake_tensor((8, 64))
+    branch = _fake_tensor((8, 64))
+    gate = _fake_tensor((3, 64))
+    weight = _fake_tensor((64,))
+    shift = _fake_tensor((3, 64))
+    scale = _fake_tensor((3, 64))
+    indices = _fake_tensor((8,), dtype=torch.int64)
+
+    # 0. Non-NPU tensors must short-circuit before importing mindiesd.
+    import_called = False
+
+    def _fail_import(*args, **kwargs):
+        nonlocal import_called
+        import_called = True
+        raise AssertionError("mindiesd must not be imported on CUDA")
+
+    with monkeypatch.context() as m:
+        m.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+        m.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
+        m.setattr(minimax_h3_npu, "get_mindiesd_modulate_op", _fail_import)
+        cuda_res = _fake_tensor((8, 64), device=cuda_dev)
+        assert not minimax_h3_npu.can_use_mindiesd_rms_norm_indexed_scale_shift(
+            cuda_res, weight, shift, scale, indices
+        )
+        assert not minimax_h3_npu.can_use_mindiesd_indexed_gate_rms_norm_scale_shift(
+            cuda_res, gate, branch, weight, shift, scale, indices
+        )
+    assert not import_called
+
+    # 1. Older MindIE-SD lacking modulation ops returns None cleanly.
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
+    monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
+    assert (
+        minimax_h3_npu.try_mindiesd_rms_norm_indexed_scale_shift(
+            res, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+    assert (
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+            res, gate, branch, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+
+    # 2. Verify exact MindIE-SD argument order (gate 2nd, branch 3rd) and
+    #    one-shot RuntimeError fallback (e.g. EZ1009 on unpatched A3).
+    captured: dict[str, tuple] = {}
+    calls = {"gate": 0}
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        minimax_h3_npu.logger, "warning_once", lambda *a, **kw: warnings.append(a)
+    )
+
+    def _fake_rms_norm(*args):
+        captured["rms"] = args
+        return "rms_out"
+
+    def _fake_indexed_gate(*args):
+        calls["gate"] += 1
+        captured["gate"] = args
+        if calls["gate"] == 1:
+            return ("res_out", "mod_out")
+        raise RuntimeError("EZ1009: unsupported soc")
+
+    fake_mindiesd = ModuleType("mindiesd")
+    fake_mindiesd.rms_norm_indexed_scale_shift = _fake_rms_norm
+    fake_mindiesd.indexed_gate_rms_norm_scale_shift = _fake_indexed_gate
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_OPS", {})
+    monkeypatch.setattr(minimax_h3_npu, "_MINDIESD_MODULATE_DISABLED", set())
+    monkeypatch.setitem(sys.modules, "mindiesd", fake_mindiesd)
+
+    assert (
+        minimax_h3_npu.try_mindiesd_rms_norm_indexed_scale_shift(
+            res, weight, shift, scale, indices, 1e-5
+        )
+        == "rms_out"
+    )
+    assert captured["rms"] == (res, weight, shift, scale, indices, 1e-5)
+
+    assert minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+        res, gate, branch, weight, shift, scale, indices, 1e-5
+    ) == ("res_out", "mod_out")
+    assert captured["gate"] == (res, gate, branch, weight, shift, scale, indices, 1e-5)
+
+    # RuntimeError disables the op cleanly and avoids retrying on subsequent calls.
+    assert (
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+            res, gate, branch, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+    assert len(warnings) == 1
+    assert (
+        minimax_h3_npu.try_mindiesd_indexed_gate_rms_norm_scale_shift(
+            res, gate, branch, weight, shift, scale, indices, 1e-5
+        )
+        is None
+    )
+    assert calls["gate"] == 2
+
+
+def test_npu_triton_vectorcore_query_does_not_cache_failure_and_warns(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3_npu
+
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        minimax_h3_npu.logger,
+        "warning_once",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    monkeypatch.setattr(minimax_h3_npu, "_VECTORCORE_CACHE", {})
+
+    # Missing Triton on an available NPU warns instead of silently falling back.
+    monkeypatch.setattr(minimax_h3_npu, "_HAS_TRITON", False)
+    fake_npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    assert not minimax_h3_npu.can_use_npu_triton(SimpleNamespace(type="npu", index=0))
+    assert len(warnings) == 1
+
+    # A transient driver failure must not cache 0 permanently.
+    calls = {"n": 0}
+
+    def flaky_props(idx: int):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("driver not ready")
+        return {"num_vectorcore": 48}
+
+    fake_driver = SimpleNamespace(
+        active=SimpleNamespace(utils=SimpleNamespace(get_device_properties=flaky_props))
+    )
+    monkeypatch.setattr(minimax_h3_npu, "_HAS_TRITON", True)
+    monkeypatch.setattr(minimax_h3_npu, "_triton_driver", fake_driver)
+    assert minimax_h3_npu._get_num_vectorcores(0) == 0
+    assert 0 not in minimax_h3_npu._VECTORCORE_CACHE
+    assert len(warnings) == 2
+    assert minimax_h3_npu._get_num_vectorcores(0) == 48
+    assert minimax_h3_npu._VECTORCORE_CACHE[0] == 48
+    # Subsequent queries hit the cache without re-invoking the driver.
+    assert minimax_h3_npu._get_num_vectorcores(0) == 48
+    assert calls["n"] == 2

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch, sentinel
 
 import zmq
 
@@ -25,7 +25,7 @@ class TestKvMetricsBackpressure(unittest.TestCase):
                 kv_events_config=None,
                 tree_cache=None,
                 send_metrics_from_scheduler=self.sender,
-                max_running_requests=16,
+                get_max_running_requests=lambda: 16,
                 max_total_num_tokens=1024,
                 get_stats=lambda: SimpleNamespace(
                     num_running_reqs=SimpleNamespace(total=2),
@@ -88,14 +88,20 @@ class TestKvMetricsBackpressure(unittest.TestCase):
         self.assertEqual(metrics.kv_active_blocks, 256)
         self.assertEqual(metrics.data_parallel_rank, 2)
 
-    def test_closed_socket_is_ignored(self):
-        self.sender.close()
+    def test_snapshot_stats_go_to_the_metrics_collector(self):
+        receiver = self.receiver()
+        self.publisher.kv_event_publisher = Mock()
+        self.publisher.kv_event_publisher.snapshot_stats.return_value = sentinel.stats
+        self.publisher.metrics_collector = Mock()
         self.publisher.emit_kv_metrics()
-
-    def test_other_socket_errors_are_not_hidden(self):
-        with patch.object(module, "sock_send", side_effect=zmq.ZMQError(zmq.EINVAL)):
-            with self.assertRaises(zmq.ZMQError):
-                self.publisher.emit_kv_metrics()
+        observe = self.publisher.metrics_collector.observe_kv_snapshot_stats
+        observe.assert_called_once_with(sentinel.stats)
+        # The KV metrics still go out.
+        self.assertIsInstance(sock_recv(receiver), module.KvMetrics)
+        # A publisher without a snapshot endpoint has nothing to record.
+        self.publisher.kv_event_publisher.snapshot_stats.return_value = None
+        self.publisher.emit_kv_metrics()
+        observe.assert_called_once()
 
 
 if __name__ == "__main__":

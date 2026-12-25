@@ -6,8 +6,11 @@ from typing import Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.speculative.dflash_mla_ctx import stacked_latent_rmsnorm
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.kernels.ops.speculative.dflash_mla_ctx import (
+    stacked_latent_rmsnorm,
+    write_ctx_kv_fp8,
+)
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MLATokenToKVPool
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 logger = logging.getLogger(__name__)
@@ -62,21 +65,12 @@ class MlaContextKV:
         """The writer of a DFLASH worker's draft layers under --enable-amd-monokernel,
         or None. Build it on first use: it stacks the draft's kv_a rows, which load
         after the worker's init."""
-        from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-
         if not get_exec().kernel.enable_amd_monokernel:
             return None
         draft = worker.draft_model
         attns = [layer.self_attn for layer in draft.layers]
         # one GEMM serves every layer only when each reads the same projected row
-        if (
-            type(draft).prepare_context_hidden_for_kv
-            is not DFlashDraftModel.prepare_context_hidden_for_kv
-            or not all(
-                isinstance(a, DFlashMLAAttention) and a.q_lora_rank is not None
-                for a in attns
-            )
-        ):
+        if not draft.supports_stacked_mla_context_kv():
             blocker = "not low-rank-q MLA layers reading one projected context row"
         else:
             blocker = cls.blocker(attns)
@@ -114,17 +108,37 @@ class MlaContextKV:
                 return f"layer {i}'s RoPE differs from layer 0's"
         return None
 
+    def _project(self, positions, hidden):
+        n, L = hidden.shape[0], len(self.attns)
+        lat = F.linear(hidden, self.kv_a_weight).view(n, L, self.R + self.P)
+        pe = lat[..., self.R :].contiguous()
+        _, pe = self.rotary_emb(positions, torch.empty_like(pe), pe)
+        return lat, pe.view(n, L, self.P)
+
     def project_all(
         self, positions: torch.Tensor, hidden: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(k_nope [L, n, 1, R] normalized, k_pe [L, n, 1, P] rotated); one RoPE head a layer."""
-        n, L, R, P = hidden.shape[0], len(self.attns), self.R, self.P
-        lat = F.linear(hidden, self.kv_a_weight).view(n, L, R + P)
-        k_nope = stacked_latent_rmsnorm(lat, self.norm_weight, self.eps)
-        k_pe = lat[..., R:].contiguous()
-        _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
-        k_pe = k_pe.view(n, L, P).transpose(0, 1).contiguous()
-        return k_nope.unsqueeze(2), k_pe.unsqueeze(2)
+        """Return normalized latents and rotated keys in layer-major order."""
+        lat, pe = self._project(positions, hidden)
+        nope = stacked_latent_rmsnorm(lat, self.norm_weight, self.eps)
+        return nope.unsqueeze(2), pe.transpose(0, 1).contiguous().unsqueeze(2)
+
+    def _fused_write_ok(self, pool, loc, lens):
+        # Only the plain MLA pool owns one dense buffer per layer in model order.
+        return (
+            type(pool) is MLATokenToKVPool
+            and pool.rocm_fp8_cast_on_write
+            and pool.dtype == torch.float8_e4m3fn
+            and self.kv_a_weight.dtype == torch.bfloat16
+            and (self.R, self.P) == (512, 64)
+            and pool.kv_cache_dim == self.R + self.P
+            and pool._write_loc_dcp_span == 1
+            and not pool.layer_shard_enabled
+            and pool.model_layer_ids == tuple(a.attn_mqa.layer_id for a in self.attns)
+            and loc.is_contiguous()
+            and lens.is_contiguous()
+            and lens.shape == (loc.shape[0],)
+        )
 
     def write(
         self,
@@ -136,6 +150,18 @@ class MlaContextKV:
     ) -> None:
         """Every layer's context-KV rows into the committed prefix of each
         cache_loc_2d row; set_mla_kv_buffer_prefix_valid's masking, built once."""
+        if self._fused_write_ok(pool, cache_loc_2d, commit_lens):
+            lat, pe = self._project(positions, hidden)
+            write_ctx_kv_fp8(
+                pool.data_ptrs,
+                lat,
+                self.norm_weight,
+                self.eps,
+                pe.contiguous(),
+                cache_loc_2d,
+                commit_lens,
+            )
+            return
         k_nope, k_pe = self.project_all(positions, hidden)
         offsets = torch.arange(cache_loc_2d.shape[1], device=cache_loc_2d.device)
         loc = KVWriteLoc(

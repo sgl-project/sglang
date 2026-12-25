@@ -19,6 +19,10 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+        MSCCLPPExpertMajorLatencyCombineInput,
+        MSCCLPPExpertMajorLatencyDispatchOutput,
+    )
     from sglang.srt.layers.moe.token_dispatcher.standard import (
         StandardCombineInput,
         StandardDispatchOutput,
@@ -176,6 +180,7 @@ class TritonRunnerCore(MoeRunnerCore):
             swiglu_limit=self.config.swiglu_limit,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
+            paged_expert_info=self.config.paged_expert_info,
         )
 
         return TritonRunnerOutput(hidden_states=out)
@@ -185,6 +190,72 @@ class TritonRunnerCore(MoeRunnerCore):
         return MoeRunnerBackend.TRITON
 
 
+def _try_routed_bf16_sm120(
+    dispatch_output: StandardDispatchOutput,
+    quant_info: TritonMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> Optional[torch.Tensor]:
+    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+
+    hidden_states = dispatch_output.hidden_states
+    # One request's rows on SM120 Qwen (0 otherwise), at most the kernel's 16.
+    if not (
+        is_cuda()
+        and hidden_states.ndim == 2
+        and 0 < hidden_states.shape[0] <= min(16, sm120_qwen_request_rows())
+        and dispatch_output.hidden_states_pre_quant is None
+        and not quant_info.use_mxfp8
+        and not quant_info.use_fp8_w8a8
+        and not quant_info.use_int8_w8a8
+        and not quant_info.use_int8_w8a16
+        and not quant_info.use_int4_w4a16
+        and quant_info.b13 is None
+        and quant_info.b2 is None
+        and not quant_info.fuse_swiglu_interleaved
+        and runner_config.activation == "silu"
+        and runner_config.is_gated
+        and not runner_config.no_combine
+        and not runner_config.apply_router_weight_on_input
+        and runner_config.routed_scaling_factor in (None, 1.0)
+        and runner_config.gemm1_alpha is None
+        and runner_config.gemm1_clamp_limit is None
+        and runner_config.swiglu_limit is None
+        and not _topk_ids_may_be_nonlocal(runner_config)
+    ):
+        return None
+
+    from sglang.kernels.ops.moe.routed_bf16_sm120 import (
+        can_use_routed_bf16_sm120,
+        routed_bf16_sm120,
+    )
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+    if is_batch_invariant_mode_enabled() or not TopKOutputChecker.format_is_standard(
+        dispatch_output.topk_output
+    ):
+        return None
+
+    topk_weights, topk_ids, _ = dispatch_output.topk_output
+    if not can_use_routed_bf16_sm120(
+        hidden_states,
+        quant_info.w13_weight,
+        quant_info.w2_weight,
+        topk_weights,
+        topk_ids,
+    ):
+        return None
+
+    return routed_bf16_sm120(
+        hidden_states,
+        quant_info.w13_weight,
+        quant_info.w2_weight,
+        topk_weights,
+        topk_ids,
+        inplace=runner_config.inplace,
+    )
+
+
 @register_fused_func("none", "triton")
 def fused_experts_none_to_triton(
     dispatch_output: StandardDispatchOutput,
@@ -192,6 +263,10 @@ def fused_experts_none_to_triton(
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+
+    sm120_output = _try_routed_bf16_sm120(dispatch_output, quant_info, runner_config)
+    if sm120_output is not None:
+        return StandardCombineInput(hidden_states=sm120_output)
 
     if quant_info.use_mxfp8 and is_hip() and is_gfx95_supported():
         from sglang.kernels.ops.moe.mxfp8_moe_amd_gfx95 import (
@@ -263,6 +338,7 @@ def fused_experts_none_to_triton(
             a1_q=a1_q,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
+            paged_expert_info=runner_config.paged_expert_info,
         )
 
     return StandardCombineInput(
@@ -312,6 +388,7 @@ def pre_permute_standard_to_triton(
         per_channel_quant=quant_info.per_channel_quant,
         block_shape=quant_info.block_shape,
         w2_block_shape=quant_info.w2_block_shape,
+        paged_expert_info=runner_config.paged_expert_info,
     )
 
     running_state["config"] = config
@@ -343,4 +420,114 @@ def post_permute_triton_to_standard(
 
     return StandardCombineInput(
         hidden_states=runner_output.hidden_states,
+    )
+
+
+@register_pre_permute("mscclpp_latency_expert_major", "triton")
+def pre_permute_mscclpp_latency_expert_major_to_triton(
+    dispatch_output: MSCCLPPExpertMajorLatencyDispatchOutput,
+    quant_info: TritonMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    running_state: dict,
+) -> TritonRunnerInput:
+    """Use unit routing weights in GEMM; MSCCL++ combine applies the real weights."""
+    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+        _prepare_fused_moe_run,
+    )
+
+    hidden_states = dispatch_output.hidden_states
+    hidden_states_scale = dispatch_output.hidden_states_scale
+    masked_m = dispatch_output.masked_m
+
+    if hidden_states_scale is not None:
+        raise NotImplementedError(
+            "MSCCL++ latency fp8 dispatch (pre-quantized activations) is not yet "
+            "supported by the Triton runner; use BF16 latency dispatch."
+        )
+
+    num_local_experts, slots_per_expert, hidden_dim = hidden_states.shape
+    device = hidden_states.device
+
+    hidden_flat = hidden_states.reshape(
+        num_local_experts * slots_per_expert, hidden_dim
+    )
+
+    # Each dispatched slot already belongs to one expert.
+    # Alignment and activation kernels require int32 expert IDs.
+    slot_arange = torch.arange(slots_per_expert, device=device).unsqueeze(0)
+    valid = slot_arange < masked_m.to(torch.long).unsqueeze(1)
+    expert_col = torch.arange(
+        num_local_experts, device=device, dtype=torch.int32
+    ).unsqueeze(1)
+    # Build padding IDs on-device to avoid host copies during CUDA graph capture.
+    pad_id = expert_col.new_full((), -1)
+    triton_topk_ids = torch.where(valid, expert_col, pad_id).reshape(-1, 1)
+    triton_topk_weights = torch.ones(
+        (num_local_experts * slots_per_expert, 1),
+        dtype=torch.float32,
+        device=device,
+    )
+
+    (
+        config,
+        down_config,
+        down_moe_use_tma,
+        up_moe_use_tma,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+    ) = _prepare_fused_moe_run(
+        hidden_flat,
+        quant_info.w13_weight,
+        quant_info.w2_weight,
+        triton_topk_ids,
+        use_fp8_w8a8=quant_info.use_fp8_w8a8,
+        use_int8_w8a8=quant_info.use_int8_w8a8,
+        use_int8_w8a16=quant_info.use_int8_w8a16,
+        use_int4_w4a16=quant_info.use_int4_w4a16,
+        per_channel_quant=quant_info.per_channel_quant,
+        block_shape=quant_info.block_shape,
+    )
+
+    running_state["config"] = config
+    running_state["down_config"] = down_config
+    running_state["down_moe_use_tma"] = down_moe_use_tma
+    running_state["up_moe_use_tma"] = up_moe_use_tma
+    running_state["mscclpp_latency_shape"] = (
+        num_local_experts,
+        slots_per_expert,
+        hidden_dim,
+    )
+
+    return TritonRunnerInput(
+        hidden_states=hidden_flat,
+        topk_weights=triton_topk_weights,
+        topk_ids=triton_topk_ids,
+        sorted_token_ids=sorted_token_ids,
+        expert_ids=expert_ids,
+        num_tokens_post_padded=num_tokens_post_padded,
+    )
+
+
+@register_post_permute("triton", "mscclpp_latency_expert_major")
+def post_permute_triton_to_mscclpp_latency_expert_major(
+    runner_output: TritonRunnerOutput,
+    quant_info: TritonMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    running_state: dict,
+) -> MSCCLPPExpertMajorLatencyCombineInput:
+    """Leave routing weights to MSCCL++ combine; routed scaling is already applied."""
+    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+        MSCCLPPExpertMajorLatencyCombineInput,
+    )
+
+    num_local_experts, slots_per_expert, hidden_dim = running_state[
+        "mscclpp_latency_shape"
+    ]
+    masked_output = runner_output.hidden_states.reshape(
+        num_local_experts, slots_per_expert, hidden_dim
+    )
+
+    return MSCCLPPExpertMajorLatencyCombineInput(
+        hidden_states=masked_output,
     )
