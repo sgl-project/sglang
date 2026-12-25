@@ -59,6 +59,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    clip_decoder_tail_enabled,
     enter_late_layer_dp,
     exit_late_layer_dp,
 )
@@ -173,7 +174,10 @@ class DecoderReplayTail:
         self._layer_ids = layer_ids
         self._layers = None
         self.runner = RowBucketGraphRunner(
-            row_step=row_step, max_rows=max_rows, label="Decoder tail graph"
+            row_step=row_step,
+            max_rows=max_rows,
+            label="Decoder tail graph",
+            single_row=clip_decoder_tail_enabled(),
         )
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
         # Older, smaller sets stay alive for the graphs that write and read them.
@@ -395,6 +399,15 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
+        bucket_from = None if dp_rows is None else max(dp_rows)
+        if (
+            self.runner.single_row
+            and bucket_from is None
+            and positions.shape[0] == 1
+            and not forward_batch.extend_remaining_cpu
+        ):
+            # Keep the usual padded graph for a genuine one-token final extend.
+            bucket_from = self.runner.row_step
         outputs = self.runner.run(
             key=(capture_dspark, has_pre, layout, gather_ids),
             live=live,
@@ -402,7 +415,7 @@ class DecoderReplayTail:
             body=body,
             context=self._break_context,
             batch_scope=dp_layout,
-            bucket_from=None if dp_rows is None else max(dp_rows),
+            bucket_from=bucket_from,
             out_rows=out_rows,
             # mHC tail inputs contain the whole attention-DP sequence before
             # any MoE transport, including when attention TP shards its inputs.

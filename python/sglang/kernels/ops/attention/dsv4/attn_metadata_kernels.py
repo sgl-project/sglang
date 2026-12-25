@@ -467,13 +467,31 @@ def late_layer_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: Optional[list[bool]] = None,
+    remaining: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
     """Tail rows of each prefill extend: its last min(tail_len, extend_len) tokens,
     or its whole extend where whole_extend is set.
     Returns (token indices into the extend, per-request tail lengths, per-row
     absolute window floor). The floor is seq_len - tail_len, so a tail shorter
     than tail_len reads rows the request wrote before this extend. A whole
-    extend keeps every row's plain window."""
+    extend keeps every row's plain window. With remaining prompt lengths,
+    discard rows before the guarded prompt tail but always retain the last row."""
+    if remaining is not None:
+        assert len(remaining) == len(extend_lens_cpu)
+        # Keep two guard windows before the final SWA window for chunk boundaries.
+        spans = [max(1, min(tail_len, 3 * tail_len - left)) for left in remaining]
+        if len(spans) == 1:
+            if not whole_extend or not whole_extend[0]:
+                tail_len = spans[0]
+        elif any(span < tail_len for span in spans):
+            return _whole_extend_tail_layout(
+                extend_lens_cpu=extend_lens_cpu,
+                seq_lens_cpu=seq_lens_cpu,
+                tail_len=tail_len,
+                device=device,
+                whole_extend=whole_extend or [False] * len(spans),
+                spans=spans,
+            )
     if whole_extend is not None and any(whole_extend):
         return _whole_extend_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
@@ -512,16 +530,22 @@ def _whole_extend_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: list[bool],
+    spans: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
-    tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len, whole_extend)
+    if spans is None:
+        spans = [tail_len] * len(extend_lens_cpu)
+    tail_lens_cpu = [
+        n if whole else min(n, span)
+        for n, whole, span in zip(extend_lens_cpu, whole_extend, spans)
+    ]
     token_indices, floor, start = [], [], 0
-    for n, t, s, whole in zip(
-        extend_lens_cpu, tail_lens_cpu, seq_lens_cpu, whole_extend
+    for n, t, s, whole, span in zip(
+        extend_lens_cpu, tail_lens_cpu, seq_lens_cpu, whole_extend, spans
     ):
         token_indices.append(torch.arange(start + n - t, start + n))
         # A whole extend's rows sit at s - t or later, so its floor never cuts
         # their plain window.
-        row_floor = max(0, s - t - tail_len) if whole else max(0, s - tail_len)
+        row_floor = max(0, s - t - tail_len) if whole else max(0, s - span)
         floor.append(torch.full((t,), row_floor, dtype=torch.int32))
         start += n
     return (
