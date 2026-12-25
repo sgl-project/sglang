@@ -329,9 +329,7 @@ def _transfer_info(room, agent, *, port=5555, kv_index=2, required=1):
     )
 
 
-def _worker_peer(
-    name="agent", *, aux=(0,), with_state=False, staging=0, **layout
-):
+def _worker_peer(name="agent", *, aux=(0,), with_state=False, staging=0, **layout):
     if with_state:
         layout.update(
             state_item_lens=[[4]], state_dim_per_tensor=[[1]], state_layer_ids=[[0]]
