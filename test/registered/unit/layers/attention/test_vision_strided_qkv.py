@@ -241,6 +241,8 @@ def test_eager_rotary_bypasses_fused_triton_while_cuda_graph_fuses(
 ):
     calls: list[str] = []
     monkeypatch.setattr(vision, "_is_cuda", True)
+    # ROCm keeps the compiled rotary under the graph; this is the CUDA behaviour
+    monkeypatch.setattr(vision, "_is_hip", False)
     monkeypatch.setattr(
         vision,
         "can_use_fused_qk_neox_rope",

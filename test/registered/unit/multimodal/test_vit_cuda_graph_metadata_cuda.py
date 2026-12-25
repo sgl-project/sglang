@@ -1,17 +1,21 @@
 import itertools
 import sys
 from types import MethodType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from torch import nn
 
+from sglang.srt.environ import envs
+from sglang.srt.layers import linear
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import embed_mm_inputs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_mm, get_parallel
+from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
@@ -323,6 +327,8 @@ def _qwen3_vl_vision_stub():
     )
     for name in (
         "_prepare_graph_inputs",
+        "_use_vectorized_pos_embed",
+        "fast_pos_embed_interpolate_from_list",
         "fast_pos_embed_interpolate",
         "_get_interpolation_indices",
         "_calculate_indices_and_weights",
@@ -352,6 +358,87 @@ def test_qwen3_vl_graph_inputs_do_not_wait_for_queued_work():
     vision.forward_with_cuda_graph(inputs[1], grid)
     assert not queued.query()
     torch.cuda.synchronize()
+
+
+def _tiny_qwen3_vl_vision():
+    """A two-block Qwen3-VL tower with random weights and the aiter_attn backend."""
+    from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
+    from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
+
+    config = Qwen3VLVisionConfig(
+        depth=2,
+        hidden_size=144,  # head size 72, as in Qwen3-VL
+        intermediate_size=288,
+        num_heads=2,
+        out_hidden_size=144,
+        patch_size=16,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        num_position_embeddings=256,
+        deepstack_visual_indexes=[0],
+    )
+    dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        vision = Qwen3VLMoeVisionModel(config, use_data_parallel=True)
+    finally:
+        torch.set_default_dtype(dtype)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for param in vision.parameters():
+            param.normal_(0.0, 0.02)
+    return vision.to("cuda").eval()
+
+
+@pytest.mark.skipif(not is_hip(), reason="ViT graph with aiter_attn is ROCm only")
+def test_rocm_vit_graph_image_embeddings_equal_eager():
+    """Turning the ViT graph on must not change image embeddings on ROCm, for
+    captured, replayed and over-capacity layouts."""
+    group = SimpleNamespace(
+        world_size=1, rank_in_group=0, is_first_rank=True, is_last_rank=True
+    )
+    with (
+        get_context().override_server_args(model_path="dummy", tp_size=1),
+        get_parallel().override(
+            tp_size=1,
+            tp_rank=0,
+            tp_group=group,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_tp_group=group,
+            pp_size=1,
+            pp_rank=0,
+            pp_group=group,
+        ),
+        get_mm().override(mm_attention_backend="aiter_attn"),
+        patch.object(linear, "_resolve_linear_group", return_value=group),
+        envs.SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY.override(2),
+    ):
+        vision = _tiny_qwen3_vl_vision()
+        generator = torch.Generator("cuda").manual_seed(0)
+        # (t, h, w) away from the native 16x16 grid, so interpolation matters:
+        # two captures, a replay with new pixels and one layout past capacity
+        for grid in (
+            [[1, 8, 12]],
+            [[1, 16, 16], [1, 6, 8]],
+            [[1, 8, 12]],
+            [[1, 12, 10]],
+        ):
+            grid = torch.tensor(grid)
+            pixels = torch.randn(
+                int(grid.prod(dim=1).sum()),
+                3 * 2 * 16 * 16,
+                dtype=torch.bfloat16,
+                device="cuda",
+                generator=generator,
+            )
+            with torch.no_grad():
+                with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False):
+                    eager = vision(pixels, grid)
+                with envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True):
+                    graph = vision(pixels, grid)
+            torch.testing.assert_close(graph, eager, rtol=0, atol=0)
+        assert len(vision.graph_runners.block_graphs) == 2
 
 
 if __name__ == "__main__":

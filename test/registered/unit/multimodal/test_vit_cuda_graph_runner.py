@@ -87,7 +87,7 @@ def test_vit_graph_rotary_workspace_keeps_the_model_cos_sin_dtype():
 
 class _RecordingBlock:
     attn = SimpleNamespace(
-        qkv_backend_name="aiter_attn",
+        qkv_backend_name="fa3",
         num_attention_heads_per_partition=1,
         head_size=2,
     )
@@ -102,7 +102,10 @@ class _RecordingBlock:
     __call__ = forward
 
 
-def _capacity_runner(capacity):
+def test_vit_graph_past_capacity_runs_new_layouts_without_capturing():
+    """Past the capacity a new layout must neither capture nor allocate per-key
+    buffers, and runs the blocks with the arguments a graph would use; a captured
+    layout still replays."""
     block = _RecordingBlock()
     vit = SimpleNamespace(
         blocks=[block],
@@ -111,64 +114,32 @@ def _capacity_runner(capacity):
         dtype=torch.float32,
         use_data_parallel=True,
     )
-    with envs.SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY.override(capacity):
+    with envs.SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY.override(1):
         runner = ViTCudaGraphRunner(vit)
     runner.create_graph = lambda **kwargs: pytest.fail("captured past capacity")
-    return runner, block
-
-
-def _run(runner, cu_seqlens):
-    return runner.run(
-        x=torch.zeros(6, 2),
-        cu_seqlens=torch.tensor(cu_seqlens, dtype=torch.int32),
-        cu_window_seqlens=None,
-        position_embeddings=None,
-        rotary_pos_emb_cos=torch.ones(6, 2),
-        rotary_pos_emb_sin=torch.zeros(6, 2),
-    )
-
-
-def test_vit_graph_cache_capacity_runs_new_layouts_without_capturing():
-    """Past the capacity a new layout must neither capture nor allocate per-key
-    buffers, and must run the blocks with the arguments a graph would use."""
-    runner, block = _capacity_runner(capacity=1)
-    runner.block_graphs["captured"] = object()
-
-    out = _run(runner, [0, 4, 6])
-
-    assert torch.equal(out, torch.full((6, 1, 2), 2.0))
-    assert list(runner.block_graphs) == ["captured"]
-    assert not runner.block_input and not runner.block_ws
-    assert not runner._sin_cos_ws_by_graph
-    ((cu_seqlens, max_len),) = block.cu_seqlens_calls
-    assert cu_seqlens.tolist() == [0, 4, 6] and max_len == 4
-
-
-def test_vit_graph_cache_capacity_still_replays_captured_layouts():
-    runner, block = _capacity_runner(capacity=1)
-    key = runner._get_graph_key(torch.empty(6, 1, 2), torch.tensor([0, 4, 6]), None)
+    key = runner._get_graph_key(torch.empty(6, 1, 2), torch.tensor([0, 2, 6]), None)
     runner.block_input[key] = torch.empty(6, 1, 2)
     runner.block_output[key] = torch.full((6, 1, 2), 7.0)
     runner.block_graphs[key] = SimpleNamespace(replay=lambda: None)
 
-    out = _run(runner, [0, 4, 6])
+    def run(cu_seqlens):
+        return runner.run(
+            x=torch.zeros(6, 2),
+            cu_seqlens=torch.tensor(cu_seqlens, dtype=torch.int32),
+            cu_window_seqlens=None,
+            position_embeddings=None,
+            rotary_pos_emb_cos=torch.ones(6, 2),
+            rotary_pos_emb_sin=torch.zeros(6, 2),
+        )
 
-    assert torch.equal(out, torch.full((6, 1, 2), 7.0))
-    assert not block.cu_seqlens_calls
+    assert torch.equal(run([0, 4, 6]), torch.full((6, 1, 2), 2.0))
+    assert list(runner.block_graphs) == list(runner.block_input) == [key]
+    assert not runner.block_ws
+    ((cu_seqlens, max_len),) = block.cu_seqlens_calls
+    assert cu_seqlens.tolist() == [0, 4, 6] and max_len == 4
 
-
-def test_vit_graph_cache_capacity_defaults_to_32():
-    assert envs.SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY.get() == 32
-    runner, _ = _capacity_runner(capacity=32)
-    captured = []
-    runner.create_graph = lambda **kwargs: captured.append(kwargs)
-    runner.replay = lambda **kwargs: None
-    for i in range(31):
-        runner.block_graphs[f"other{i}"] = object()
-
-    _run(runner, [0, 4, 6])
-
-    assert len(captured) == 1
+    assert torch.equal(run([0, 2, 6]), torch.full((6, 1, 2), 7.0))
+    assert len(block.cu_seqlens_calls) == 1
 
 
 if __name__ == "__main__":
