@@ -127,6 +127,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     PhaseConfig,
 )
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.runtime_context import (
     describe_kv_events_publisher,
     get_context,
@@ -399,6 +400,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 json.dumps({"quantization": quant})
             )
 
+    @patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
         """Omitted flags must reach later validators for both ModelOpt formats."""
         for platform in ("blackwell", "hopper"):
@@ -3725,6 +3727,7 @@ class TestHiCacheArgs(CustomTestCase):
         handle_cache_compatibility(args)
 
 
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestNgramExternalSamArgs(CustomTestCase):
     def _make_dummy_ngram_args(self, **overrides):
         args = ServerArgs(model_path="dummy")
@@ -3805,6 +3808,7 @@ class TestDecoupledSpecArgs(CustomTestCase):
             )
 
 
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestAdaptiveSpecArgs(CustomTestCase):
     def test_adaptive_defaults_to_config_step_when_spec_params_omitted(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
