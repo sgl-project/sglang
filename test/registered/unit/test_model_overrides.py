@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import patch
 
+import torch
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import model_override_base as base_module
@@ -2333,6 +2334,7 @@ def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None
         swa_v_head_dim=swa_head_dim,
         has_asymmetric_kv=head_dim != v_head_dim,
         has_attention_sinks=False,
+        dtype=torch.bfloat16,
     )
 
 
@@ -2391,6 +2393,15 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+    def test_float32_model_uses_triton(self):
+        # trtllm-gen ("Unsupported Q data type: FP32"), fa4 and FlashInfer take only
+        # fp16/bf16 activations.
+        config = _sm100_head_dim_model_config(128)
+        config.dtype = torch.float32
+        self.assertEqual(self._default(config), "triton")
+        config.dtype = torch.float16
+        self.assertEqual(self._default(config), "trtllm_mha")
 
 
 class TestStep5Overrides(CustomTestCase):
