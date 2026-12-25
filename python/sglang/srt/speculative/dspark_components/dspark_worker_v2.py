@@ -13,6 +13,7 @@ from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -56,6 +57,9 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
 )
+from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
+    block_accept_estimate_enabled,
+)
 from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
     draft_uses_compressed_kv_attention,
@@ -87,7 +91,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
+    ShardVerify,
     TargetVerifyExecutor,
+    _shard_row_align,
     draft_folds_static_commit,
     target_model_type,
 )
@@ -190,7 +196,6 @@ class DSparkWorkerV2(BaseSpecWorker):
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
-    _draft_weight_update_error = None
     _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
@@ -627,6 +632,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
             split_accept_group=self._split_accept_group,
+            # Before the target's graph capture, which follows this worker's init.
+            shard_verify=self._build_shard_verify(),
         )
 
         self._need_mamba_verify_commit = False
@@ -660,7 +667,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         error = pp.broadcast_object(error, src=pp.world_size - 1)
-        self._draft_weight_update_error = error
+        self.draft_weight_update_error = error
         if error is not None:
             self.model_runner.model._derived_weight_cache_error = error
 
@@ -1377,6 +1384,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        target_on_shard = self._verify_executor.target_logits_on_shard(
+            batch=batch, draft_block=draft_block, logits_output=logits_output
+        )
         if not run_compact and self._target_is_ergo:
             with self._draft_context():
                 self._verify_executor.begin_commit_projection(
@@ -1417,8 +1427,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            target_on_shard=target_on_shard,
         )
         accept = verify.commit(accept, logits_output=logits_output)
+        if target_on_shard:
+            # Nothing after the accept reads the shard (TargetVerifyExecutor.target_logits_on_shard).
+            logits_output.replace_next_token_logits(None)
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
                 batch, accept.accept_lens
@@ -1561,6 +1575,102 @@ class DSparkWorkerV2(BaseSpecWorker):
         # Both truncations added back: the cutoff's cap_trim_lens, and the
         # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
         return accept.num_correct_drafts + 1 + accept.cap_trim_lens
+
+    def _build_shard_verify(self) -> Optional[ShardVerify]:
+        """SGLANG_INKLING2_DSPARK_SHARDED_VERIFY=1: a target verify keeps its logits on the TP vocab shards
+        when the step's accept is the sharded sampling accept, which reads only this rank's columns, instead of
+        all-gathering the whole fp32 vocab inside the target forward. Sets the target LogitsProcessor's deferred
+        gather; a step that needs the whole vocab gathers it after the forward (TargetVerifyExecutor.target_logits_on_shard). Off unless
+        every rank can, and unless some step could use the shard (a configuration where every step would gather
+        after the forward is slower than the knob off): the sharded accept, no verify epilogue (it reads the logits
+        inside the verify graph), no compact verify (it gathers after every forward), no block verification or
+        simulated acceptance (they read the whole vocab), no attention DP or PP, no observer that reads the
+        whole-vocab logits, fp32 LM-head logits (the sharded accept reads fp32), a plain deferrable gather, the
+        draft's vocab shard being the target LM head's, and a row alignment for the shard that gives the accept the
+        Triton specialization it has on the gathered logits on every rank (bitwise the same accept)."""
+        if not envs.SGLANG_INKLING2_DSPARK_SHARDED_VERIFY.get():
+            return None
+        processors = [
+            module
+            for module in self.target_worker.model_runner.model.modules()
+            if isinstance(module, LogitsProcessor)
+        ]
+        processor = processors[0] if len(processors) == 1 else None
+        markov_head = self.draft_model.markov_head
+        shard = None if markov_head is None else markov_head.vocab_shard
+        parallel = get_parallel()
+        tp_size = parallel.tp_size
+        aligns = []
+        reason = None
+        if not self._sharded_accept:
+            reason = "the sampling accept does not run on the vocab shards"
+        elif self._verify_epilogue is not None:
+            reason = "the verify epilogue reads the logits inside the verify graph"
+        elif self._verify_planner.is_compact_mode:
+            reason = "compact verify gathers the logits after every forward"
+        elif get_spec().speculative_use_block_verification:
+            reason = "block verification accepts on the whole vocab"
+        elif self._simulated_num_correct_drafts is not None:
+            reason = "simulated acceptance reads the whole-vocab logits"
+        elif parallel.attn_dp_enabled:
+            reason = "attention DP"
+        elif parallel.pp_size != 1 or not self._hosts_draft:
+            reason = "pipeline parallel"
+        elif (
+            envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+            or envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+            or block_accept_estimate_enabled()
+        ):
+            reason = "an observer reads the whole-vocab target logits"
+        elif processor is None:
+            reason = f"{len(processors)} target LogitsProcessors"
+        elif processor.final_logit_softcapping:
+            reason = "the logits softcap follows the gather"
+        elif not (processor.use_fp32_lm_head or processor.use_fp32_lm_head_output):
+            reason = "the LM head does not output fp32 logits"
+        elif (
+            not processor.do_tensor_parallel_all_gather
+            or processor.use_attn_tp_group
+            or processor.do_tensor_parallel_all_gather_dp_attn
+        ):
+            reason = "no plain TP logits gather"
+        elif (
+            shard is None
+            or tp_size <= 1
+            or shard.start != parallel.tp_rank * shard.width
+            or shard.width * tp_size != processor.vocab_size
+        ):
+            reason = "the draft's vocab shard is not the target's"
+        else:
+            aligns = [
+                _shard_row_align(
+                    start=r * shard.width,
+                    width=shard.width,
+                    vocab=processor.vocab_size,
+                )
+                for r in range(tp_size)
+            ]
+            if any(align is None for align in aligns):
+                reason = (
+                    "no shard row alignment matches the gathered logits' on every rank"
+                )
+        if reason is not None:
+            if self._target_tp_rank == 0:
+                logger.warning(
+                    "SGLANG_INKLING2_DSPARK_SHARDED_VERIFY is set but off: %s.", reason
+                )
+            return None
+        processor.defer_verify_gather = True
+        processor.defer_plain_gather = True
+        if self._target_tp_rank == 0:
+            logger.info(
+                "SGLANG_INKLING2_DSPARK_SHARDED_VERIFY: sampled verify steps accept on the %d-column vocab shards "
+                "without the %d-column logits gather (row alignment per rank %s).",
+                shard.width,
+                processor.vocab_size,
+                aligns,
+            )
+        return ShardVerify(processor=processor, row_align=aligns[parallel.tp_rank])
 
     def _commit_target_mamba_states_after_verify(
         self,

@@ -48,7 +48,7 @@ import gc
 import math
 import unittest
 import unittest.mock
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import torch
@@ -458,11 +458,20 @@ def _run_qsa(rank, world, port):
         print("PASS: QSA hybrid pool over a page-interleave full pool")
 
 
+@contextmanager
+def _sync_debug_error():
+    torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        yield
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
 class TestPageInterleaveNoHostSync(CustomTestCase):
     def test_extend_and_write_without_host_sync(self):
-        from test_page_interleave_shard import _sync_debug_error
-
         # Run rank 0 locally; keep communication out of the sync checks.
         group = SimpleNamespace(
             world_size=_GATHER_WORLD, rank_in_group=0, cpu_group=None, device="cuda"
@@ -504,7 +513,7 @@ class TestPageInterleaveNoHostSync(CustomTestCase):
         )
         kv = ((loc[:, None] + features) % 251).to(_GATHER_DTYPE).unsqueeze(1)
         layer = SimpleNamespace(layer_id=0)
-        with _sync_debug_error("cuda"):
+        with _sync_debug_error():
             pool.begin_shard_extend(table, indices[:1], [0], [span])
             pool.set_kv_buffer(layer, loc, kv, None)
 
@@ -522,7 +531,7 @@ class TestPageInterleaveNoHostSync(CustomTestCase):
         seq_lens = torch.tensor([span + 1, 2 * span], device="cpu")
         with (
             unittest.mock.patch.object(pool, "_prefetch_layer"),
-            _sync_debug_error("cuda"),
+            _sync_debug_error(),
         ):
             pool.begin_shard_extend(table, indices, [span] * 2, seq_lens)
         self.assertEqual(pool._send_pages.tolist(), [1, 0])
