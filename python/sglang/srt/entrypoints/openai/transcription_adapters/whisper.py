@@ -261,7 +261,7 @@ class WhisperAdapter(TranscriptionAdapter):
         usage: TranscriptionUsage,
     ) -> TranscriptionVerboseResponse:
         output_ids = ret.get("output_ids", [])
-        parsed_text, segments = self._parse_segments(output_ids, tokenizer)
+        _, segments = self._parse_segments(output_ids, tokenizer)
         return TranscriptionVerboseResponse(
             # Pass None through when fused auto-detect failed to parse a
             # language — the client should see detection-failed, not a silent
@@ -269,7 +269,9 @@ class WhisperAdapter(TranscriptionAdapter):
             # is already set by the caller.
             language=request.language,
             duration=round(request.audio_duration_s, 2),
-            text=parsed_text or text,
+            # Use the model's own text, as json does. Joining segments with
+            # an ASCII space corrupts spaceless scripts such as ja/zh/th.
+            text=text.strip(),
             segments=segments,
             usage=usage,
         )

@@ -171,6 +171,50 @@ class _FakeTokenizer:
         return " " + " ".join(f"tok{i}" for i in ids)
 
 
+class _SpacelessTokenizer:
+    """Decodes ids to Japanese sentences that carry no separating space."""
+
+    eos_token_id = 50257
+    PIECES = {
+        1: "\u4eca\u65e5\u306f\u6674\u308c\u3002",
+        2: "\u6563\u6b69\u3057\u307e\u3059\u3002",
+    }
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(self.PIECES.get(i, "") for i in ids)
+
+
+class TestWhisperVerboseResponseText(CustomTestCase):
+    """build_verbose_response for audio of 30 s or less."""
+
+    TS = WhisperAdapter.TIMESTAMP_BASE_TOKEN_ID  # <|0.00|>
+
+    def test_multi_segment_text_matches_model_text(self):
+        """verbose_json text must equal the model transcript json returns.
+
+        It used to join segments with an ASCII space, inserting spaces the
+        model never produced into spaceless scripts like Japanese.
+        """
+        from sglang.srt.entrypoints.openai.protocol import TranscriptionUsage
+
+        request = TranscriptionRequest(
+            model="whisper", language="ja", audio_duration_s=4.0
+        )
+        tok = _SpacelessTokenizer()
+        output_ids = [1, self.TS + 100, self.TS + 100, 2, self.TS + 200]
+        model_text = tok.decode(output_ids)
+        resp = WhisperAdapter().build_verbose_response(
+            request,
+            model_text,
+            {"output_ids": output_ids},
+            tok,
+            TranscriptionUsage(seconds=4),
+        )
+
+        self.assertEqual(resp.text, model_text)
+        self.assertEqual(len(resp.segments), 2)
+
+
 class TestWhisperChunkedVerboseResponse(CustomTestCase):
     """build_verbose_response_chunked for audio split into >30 s chunks.
 
