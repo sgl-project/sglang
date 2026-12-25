@@ -1,0 +1,54 @@
+name: PR Test (AMD Monokernel Contract)
+
+# sgl-amd-mono, the plugin behind --enable-amd-monokernel, reads SGLang by name.
+# python/pyproject_other.toml pins the commit of it that the ROCm images ship. Its
+# contract test compares the two sources without importing them. This fails when a PR
+# removes a name the pinned plugin reads, or pins a plugin that reads a missing one.
+
+on:
+  pull_request:
+    paths:
+      - "python/sglang/**"
+      - "python/pyproject_other.toml"
+      - ".github/workflows/pr-test-amd-mono-contract.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-test-amd-mono-contract-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # the PR merged into its base branch, so HEAD^1 is the base
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - run: pip install -q pytest
+
+      - name: Missing names that the base does not miss
+        run: |
+          check() { # an SGLang checkout: the names its pinned plugin misses, in <checkout>.txt
+            pin="$(grep -oP 'sgl-amd-mono\.git@\K[0-9a-f]{40}' "$1/python/pyproject_other.toml")"
+            git clone -q https://github.com/sgl-project/sgl-amd-mono "$1.mono"
+            git -C "$1.mono" checkout -q "$pin"
+            cd "$1.mono"
+            PYTHONPATH="$1/python:$1.mono" python -m pytest -q test/unit/test_contract.py > "$1.log" || [[ $? == 1 ]]
+            grep -oE '^E +(\S+\.py: \S+|.*no file matches.*)$' "$1.log" | sort -u > "$1.txt" || true
+          }
+          git worktree add -q "$RUNNER_TEMP/base" HEAD^1
+          git worktree add -q "$RUNNER_TEMP/pr" HEAD
+          (check "$RUNNER_TEMP/base" || touch "$RUNNER_TEMP/base.txt") & # a pin that cannot be tested
+          (check "$RUNNER_TEMP/pr")
+          wait
+          new="$(comm -13 "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/pr.txt")"
+          [[ -z "$new" ]] && exit 0
+          echo "$new"
+          echo "::error::The sgl-amd-mono this PR ships reads names that its SGLang does not have. Keep the name, or fix sgl-amd-mono first and pin that commit in python/pyproject_other.toml."
+          exit 1
