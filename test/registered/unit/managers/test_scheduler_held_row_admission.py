@@ -1,6 +1,7 @@
 """Prefill admission groups requests by input format and multi-item scoring mode."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.req import RetractionAction
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -219,6 +221,118 @@ class TestHeldRowAdmission(CustomTestCase):
                 )
         self.assertEqual(built.exception.args[0], ["first", "third"])
         self.assertEqual(list(s.waiting_queue), [second])
+
+
+class TestPriorityPrefetchAdmission(CustomTestCase):
+    def setUp(self):
+        self.victim = _Req(True, "running", 3)
+        self.first = _Req(False, "first", 3)
+        self.second = _Req(False, "second", 3)
+        for req, priority in ((self.victim, 0), (self.first, 2), (self.second, 1)):
+            req.priority = priority
+            req.cache_request_handle = req.rid
+            req.finished = lambda: False
+            req.reprefill_action = lambda: RetractionAction.KEEP_OUTPUT
+            req.sampling_params = SimpleNamespace(max_new_tokens=8, ignore_eos=True)
+            req.time_stats = Mock(wait_queue_entry_time=0.0)
+
+        self.scheduler = Scheduler.__new__(Scheduler)
+        self.scheduler.enable_hicache_storage = True
+        self.scheduler.enable_lmcache = False
+        self.scheduler.enable_unified_cache_external_linker = False
+        self.scheduler.enable_priority_preemption = True
+        self.scheduler.schedule_planner = SimpleNamespace(bounded_lpm_active=False)
+        self.scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        self.scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        move([self.first, self.second], self.scheduler.waiting_queue)
+        self.scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 4)
+        self.scheduler.beam_coordinator = Mock(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        self.scheduler.truncation_align_size = None
+        self.scheduler.max_running_requests = NUM_ROWS
+        self.scheduler._prepare_matched_prefetch = lambda req: True
+        self.scheduler.request_retirer = Mock()
+        self.scheduler.request_retirer.retract.return_value = True
+
+        self.ready = set()
+        self.spans = {}
+        self.scheduler.tree_cache = SimpleNamespace(
+            check_prefetch_progress=Mock(side_effect=self.ready.__contains__),
+            pop_prefetch_loaded_span=Mock(side_effect=self.spans.pop),
+        )
+        self.running = ScheduleBatch(reqs=[self.victim])
+        self.scheduler.running_batch = self.running
+        self.adder = _Adder()
+        self.adder.running_batch = self.running
+        self.adder.priority_scheduling_preemption_threshold = 0
+        self.adder.memory_budget.remaining_total = 5
+        self.adder.memory_budget.total_offset = 8
+        self.adder.memory_budget.request_slot_reserve = lambda req: 0
+        self.scan = SimpleNamespace(match=lambda req: nullcontext(Mock()))
+
+    def _scan(self):
+        with get_context().override_server_args(
+            pp_max_micro_batch_size=1, schedule_low_priority_values_first=False
+        ):
+            self.scheduler._scan_waiting_queue(
+                self.adder, self.running, self.scan, 0, None
+            )
+
+    def _assert_kept_running(self):
+        self.assertEqual(self.running.reqs, [self.victim])
+        self.assertEqual(list(self.scheduler.waiting_queue), [self.first, self.second])
+        self.assertEqual(self.adder.can_run_list, [])
+        self.assertEqual(self.adder.preempt_list, [])
+        self.assertEqual(self.adder.memory_budget.total_offset, 8)
+        self.scheduler.request_retirer.retract.assert_not_called()
+        self.scheduler.tree_cache.pop_prefetch_loaded_span.assert_not_called()
+
+    def test_pending_prefetch_keeps_decode_running_until_a_candidate_is_ready(self):
+        self._scan()
+        self._assert_kept_running()
+
+        self.ready.add(self.second.rid)
+        self.spans[self.second.rid] = (2, 1)
+        self._scan()
+        self.assertEqual(self.adder.can_run_list, [self.second])
+        self.assertEqual(self.adder.preempt_list, [self.victim])
+        self.assertEqual(self.running.reqs, [])
+
+    def test_prefetch_completion_rechecks_budget_before_releasing_or_consuming(self):
+        def complete(rid):
+            self.assertEqual(rid, self.first.rid)
+            self.adder.memory_budget.remaining_total = 2
+            self.ready.add(rid)
+            self.spans[rid] = (2, 1)
+            self.scheduler.tree_cache.check_prefetch_progress.side_effect = (
+                self.ready.__contains__
+            )
+            return True
+
+        self.scheduler.tree_cache.check_prefetch_progress.side_effect = complete
+        self._scan()
+        self._assert_kept_running()
+        self.assertEqual(self.spans, {self.first.rid: (2, 1)})
+
+        self.adder.memory_budget.remaining_total = 5
+        self._scan()
+        self.assertEqual(self.adder.can_run_list, [self.first])
+        self.assertEqual(self.adder.preempt_list, [self.victim])
+        self.assertEqual(self.spans, {})
+        self.assertEqual(
+            (self.first.storage_hit_length, self.first.storage_hit_start), (2, 1)
+        )
+        self.scheduler.tree_cache.pop_prefetch_loaded_span.assert_called_once_with(
+            self.first.rid
+        )
+
+    def test_priority_preemption_without_storage_prefetch(self):
+        self.scheduler.enable_hicache_storage = False
+        self._scan()
+        self.assertEqual(self.adder.can_run_list, [self.first])
+        self.assertEqual(self.adder.preempt_list, [self.victim])
+        self.scheduler.tree_cache.check_prefetch_progress.assert_not_called()
 
 
 if __name__ == "__main__":

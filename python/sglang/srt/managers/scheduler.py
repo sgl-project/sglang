@@ -5877,6 +5877,13 @@ class Scheduler(
             else self.waiting_queue
         )
         enable_mis = get_exec().features.enable_mis
+        check_prefetch = (
+            self.enable_hicache_storage
+            or self.enable_lmcache
+            or self.enable_unified_cache_external_linker
+        )
+        # LMCache observes its device prefix after preemption's eviction.
+        defer_preemption = self.enable_hicache_storage and not self.enable_lmcache
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5903,20 +5910,28 @@ class Scheduler(
                     continue
                 running_batch.batch_is_full = True
 
+            preemption_deferred = running_batch.batch_is_full and defer_preemption
             if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
+                if not self.enable_priority_preemption:
+                    break
+                if preemption_deferred:
+                    if not adder.select_preemption_victims(req):
+                        break
+                elif not adder.preempt_to_schedule(req, self.request_retirer):
+                    break
+
+            if check_prefetch:
+                if not self._prefetch_ready(req):
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
+                # Completion can pin evictable KV. Leave the loaded span queued
+                # until the current budget allows preemption.
+                if preemption_deferred and not adder.preempt_to_schedule(
                     req, self.request_retirer
                 ):
                     break
-
-            if (
-                self.enable_hicache_storage
-                or self.enable_lmcache
-                or self.enable_unified_cache_external_linker
-            ) and not self._prefetch_ready(req):
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
+                self._consume_prefetch_span(req)
 
             with scan.match(req) as scope:
                 if streaming_sessions_enabled:
@@ -6038,8 +6053,9 @@ class Scheduler(
             req.cache_request_handle
         )
         req.time_stats.observe_storage_prefetch_ready(prefetch_done)
-        if not prefetch_done:
-            return False
+        return prefetch_done
+
+    def _consume_prefetch_span(self, req: Req) -> None:
         # Pop the L3-loaded span. Unified cache exposes its absolute
         # start so cache-mode L2/L3 attribution survives L3-tail eviction.
         loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
@@ -6051,7 +6067,6 @@ class Scheduler(
             # Cache-mode host memory is a resident L2 tier. Buffer mode
             # marks the staged span when the buffered hit is surfaced.
             req.host_hit_is_storage = False
-        return True
 
     def _finish_prefill_batch(
         self,

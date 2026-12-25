@@ -1356,10 +1356,18 @@ class PrefillAdder:
 
     def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
         """Commit preemption only if eligible requests can free enough space."""
+        victims = self.select_preemption_victims(req)
+        if not victims:
+            return False
+        self._commit_preemption(victims, request_retirer)
+        return True
+
+    def select_preemption_victims(self, req: Req) -> List[Req]:
+        """Choose eligible victims against the current budget without releasing them."""
         if self.chunked_req_waits:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
-            return False
+            return []
         # Iterate running requests to find preemptible requests
         priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
 
@@ -1402,12 +1410,14 @@ class PrefillAdder:
             else:
                 break
 
-        # Check max token count limit can be met
-        if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
-            return False
+        if min_tokens_to_remove > 0:
+            return []
+        return preemptible_reqs
 
-        # Preempt running requests. Release allocated resources for immediate usage.
-        preemptible_reqs = set(preemptible_reqs)
+    def _commit_preemption(
+        self, victims: List[Req], request_retirer: RequestRetirer
+    ) -> None:
+        preemptible_reqs = set(victims)
         keep_indices = []
         refused = []
         release_counter = 0
@@ -1431,4 +1441,3 @@ class PrefillAdder:
         self._running_decode_tokens = None
         for victim in refused:
             request_retirer.abort_retracted(victim, reason=victim.to_finish)
-        return True
