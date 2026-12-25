@@ -53,6 +53,29 @@ def _make_decode_capture_batch(*, num_tokens: int):
     )
 
 
+class TestPostForwardDropsTboSplit(CustomTestCase):
+    def test_post_forward_clears_tbo_children(self):
+        """A re-prepared batch (the rank-fault retry runs the eager forward again)
+        must not carry the previous pass's TBO split into ``TboForwardBatchPreparer``,
+        whose unbuilt-split assert would trip."""
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            spec_info=None,
+            batch_size=2,
+            _original_forward_mode=None,
+            _original_batch_size=None,
+            _original_num_tokens=None,
+            tbo_children=[object(), object()],
+        )
+        logits = SimpleNamespace(
+            next_token_logits=torch.zeros(2, 4),
+            hidden_states=None,
+            last_hidden_states=None,
+        )
+        ForwardBatch.post_forward_mlp_sync_batch(batch, logits)
+        self.assertIsNone(batch.tbo_children)
+
+
 class TestTboChildrenDummyTokenMask(CustomTestCase):
     def _children_counts(self, batch):
         with get_context().override_server_args():

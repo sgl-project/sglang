@@ -31,11 +31,31 @@ def use_vae_decode_quality(vae: nn.Module, quality: str):
 class VaeFastPathGate:
     """Mutable flag shared by the wrappers installed on one VAE."""
 
-    __slots__ = ("enabled", "high")
+    __slots__ = ("enabled", "high", "_gn_stats")
 
     def __init__(self) -> None:
         self.enabled = False
         self.high = False
+        self._gn_stats = None
+
+    def set_gn_stats(self, tensor, stats) -> None:
+        version = None if tensor.is_inference() else tensor._version
+        self._gn_stats = (tensor, version, stats)
+
+    def pop_gn_stats(self, tensor):
+        entry = self._gn_stats
+        self._gn_stats = None
+        if entry is None or entry[0] is not tensor:
+            return None
+        saved_version = entry[1]
+        if saved_version is not None and (
+            tensor.is_inference() or tensor._version != saved_version
+        ):
+            return None
+        return entry[2]
+
+    def clear_gn_stats(self) -> None:
+        self._gn_stats = None
 
 
 _VAE_FAST_PATH_GATES: WeakKeyDictionary[nn.Module, VaeFastPathGate] = (
@@ -47,6 +67,14 @@ def register_vae_fast_path_gate(vae: nn.Module, gate: VaeFastPathGate) -> None:
     _VAE_FAST_PATH_GATES[vae] = gate
 
 
+def vae_fast_path_state(vae: nn.Module) -> tuple[bool, bool]:
+    """Return the active ``(enabled, high)`` fast-path state for ``vae``."""
+    gate = _VAE_FAST_PATH_GATES.get(vae)
+    if gate is None:
+        return (False, False)
+    return (gate.enabled, gate.high)
+
+
 @contextmanager
 def use_vae_fast_path(vae: nn.Module, enabled: bool, *, high: bool = False):
     """Enable an installed VAE fast path for one decode and always reset it."""
@@ -56,8 +84,10 @@ def use_vae_fast_path(vae: nn.Module, enabled: bool, *, high: bool = False):
         return
 
     previous_enabled, previous_high = gate.enabled, gate.high
+    gate.clear_gn_stats()
     gate.enabled, gate.high = enabled, enabled and high
     try:
         yield
     finally:
+        gate.clear_gn_stats()
         gate.enabled, gate.high = previous_enabled, previous_high

@@ -15,15 +15,33 @@
 import logging
 from abc import ABC
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
+import msgspec
 import numpy as np
 import torch
 
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
+
 logger = logging.getLogger(__name__)
+
+
+class SnapshotGrid(msgspec.Struct, frozen=True):
+    """Prefix-relative state boundaries supplied by the model's prefill kernel."""
+
+    chunk_size: int
+
+    @classmethod
+    def for_model(cls, model_config: "ModelConfig") -> "SnapshotGrid":
+        # Models without a chunk override use the kernel's 64-token default.
+        return cls(getattr(model_config.hf_text_config, "mamba_chunk_size", 64))
+
+    def is_last_complete(self, depth: int, *, prefix: int, end: int) -> bool:
+        return depth == prefix + (end - prefix) // self.chunk_size * self.chunk_size
 
 
 def extra_groups_for_head_shards(ngroups: int, tp_size: int):
@@ -257,6 +275,26 @@ class Mamba2StateShape:
             conv_kernel=conv_kernel,
             num_k_heads_per_tp=num_k_heads_per_tp,
             conv_shard_groups=conv_shard_groups,
+        )
+
+    @staticmethod
+    def create_short_conv(hidden_size: int, conv_kernel: int) -> "Mamba2StateShape":
+        """LFM2 short convolutions have no temporal SSM state."""
+        from sglang.srt.runtime_context import get_parallel
+
+        try:
+            tp_size = get_parallel().attn_tp_size
+        except (AssertionError, RuntimeError):
+            tp_size = 1
+
+        return Mamba2StateShape.create(
+            tp_world_size=tp_size,
+            intermediate_size=hidden_size,
+            n_groups=1,
+            num_heads=tp_size,  # One head per rank keeps the empty state divisible.
+            head_dim=hidden_size,
+            state_size=0,
+            conv_kernel=conv_kernel,
         )
 
     @staticmethod

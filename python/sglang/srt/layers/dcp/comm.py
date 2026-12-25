@@ -560,7 +560,7 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
     # gfx950 keeps the a2a reduce: the push plane's HIP VMM IPC stalls DCP8 startup
     if get_platform().is_gfx95:
         return
-    if not envs.SGLANG_ENABLE_DCP_PUSH_COMBINE.get() or num_heads % cp_group.world_size:
+    if num_heads % cp_group.world_size:
         return
     from sglang.kernels.ops.attention import dcp_push_combine as pc
     from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
@@ -592,6 +592,11 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
         world_size=lease.world_size,
     )
     _PUSH_COMBINE_COMM = lease
+    logger.info(
+        "DCP push-combine: %.1f MB push slots on the %d-rank DCP group",
+        slot_bytes / 2**20,
+        lease.world_size,
+    )
 
 
 def dcp_push_combine_fits(rows: int) -> bool:
