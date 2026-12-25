@@ -1667,8 +1667,10 @@ class DeepseekV2MoE(nn.Module):
                     input_ids_global,
                     use_vision_topk,
                 )
-                if self._striped_shared_slots:
-                    topk_output = _hip_moe.stripe_shared_slots(self, topk_output)
+            # The front writes striped shared slots itself; every other top-k path
+            # (smallm router or the stock gate + top-k) writes the plain shared id.
+            if self._striped_shared_slots and not front_armed:
+                topk_output = _hip_moe.stripe_shared_slots(self, topk_output)
         else:
             pre_quant_input = None
             shared_output = None
@@ -1714,19 +1716,22 @@ class DeepseekV2MoE(nn.Module):
             capturing = torch.cuda.is_current_stream_capturing()
             self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
 
-        if pre_quant_input is not None:
-            final_hidden_states = self.experts(
-                hidden_states,
-                topk_output,
-                pre_quant_input=pre_quant_input,
-            )
-        else:
-            final_hidden_states = self.experts(
-                hidden_states,
-                topk_output,
-            )
-        if front_armed:
-            _hip_moe.glm_moe_front_disarm()
+        try:
+            if pre_quant_input is not None:
+                final_hidden_states = self.experts(
+                    hidden_states,
+                    topk_output,
+                    pre_quant_input=pre_quant_input,
+                )
+            else:
+                final_hidden_states = self.experts(
+                    hidden_states,
+                    topk_output,
+                )
+        finally:
+            # never leak the front's hand-off into the next MoE call
+            if front_armed:
+                _hip_moe.glm_moe_front_disarm()
         if (
             not _is_cuda
             and not _is_musa
