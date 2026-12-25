@@ -48,7 +48,7 @@ CASES = {
         lambda rs: {"_draft_worker": _eagle_draft(rs)},
         [("draft", 0)],
     ),
-    # reuses the target KV but owns its weights, unlike _draft_model_runners()
+    # reuses the target KV but owns its weights, unlike draft_model_runners()
     "frozen_kv_mtp": (
         FrozenKVMTPWorkerV2,
         lambda rs: {

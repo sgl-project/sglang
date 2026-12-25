@@ -29,9 +29,6 @@ MAX_CONTEXT = 512
 OUT_LOC_BASE = NUM_REQ_SLOTS * MAX_CONTEXT + 1
 NUM_FULL_SLOTS = OUT_LOC_BASE + 4096
 _HIP_RADIX = "sglang.srt.layers.attention.deepseek_v4_backend_hip_radix"
-# Module flag picking how the DSpark draft bucket is prepared out of graph: raw
-# inputs materialized in init_forward_metadata_in_graph, or eager DSV4Metadata.
-_RAW_DSPARK_FLAG = f"{_HIP_RADIX}._DSPARK_DRAFT_RAW_METADATA"
 
 
 def _make_backend(*, block_size, device, is_dspark_draft=True, low_ratios=()):
@@ -652,7 +649,7 @@ class TestDsparkDraftBlockWindowHip(CustomTestCase):
             for cpu_mirror in (True, False):
                 with (
                     self.subTest(raw=raw, cpu_mirror=cpu_mirror),
-                    mock.patch(_RAW_DSPARK_FLAG, raw),
+                    mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", raw),
                 ):
                     self._check_block_window_replay(cpu_mirror=cpu_mirror, raw=raw)
 
@@ -740,7 +737,7 @@ class TestAiterSparseLengthFoldPerStep(CustomTestCase):
     def setUp(self):
         # Only an eager-built bucket keeps its core across steps; the raw path
         # materializes a fresh one inside the graph every forward.
-        patcher = mock.patch(_RAW_DSPARK_FLAG, False)
+        patcher = mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", False)
         patcher.start()
         self.addCleanup(patcher.stop)
 
