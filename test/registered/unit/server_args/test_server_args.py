@@ -2440,6 +2440,171 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
         validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
 
     @override_platform(is_hip=False, is_xpu=False)
+    def test_sm120_fp8_ds_mla_resolves_to_flashinfer_sparse_mla(self):
+        """SM120/SM121 656B fp8_ds_mla DSA models (GLM DSA, DeepSeek-V3.2,
+        Kimi-K3.1) must resolve to flashinfer_sparse_mla instead of SM100-only
+        trtllm or SM90/SM100 flashmla_kv, while preserving Hopper/SM100 defaults."""
+        from sglang.kernels.ops.attention.flash_mla_sm120 import (
+            _sm120_sparse_mla_prefill_heads,
+            _validate_flashinfer_sparse_mla_backend,
+            flashinfer_sparse_mla_forward,
+        )
+
+        fi_pair = dict(
+            dsa_prefill_backend="flashinfer_sparse_mla",
+            dsa_decode_backend="flashinfer_sparse_mla",
+        )
+        for arch in (
+            "GlmMoeDsaForCausalLM",
+            "DeepseekV32ForCausalLM",
+            "KimiK31ForConditionalGeneration",
+        ):
+            cfg = SimpleNamespace(architectures=[arch], index_topk=2048)
+            for cap in ((12, 0), (12, 1)):
+                for hisparse in (False, True):
+                    with self.subTest(arch=arch, capability=cap, hisparse=hisparse):
+                        resolved = self._resolve(
+                            "fp8_e4m3",
+                            hf_config=cfg,
+                            capability=cap,
+                            enable_hisparse=hisparse,
+                        )
+                        self.assertEqual(resolved, fi_pair)
+                        self.assertTrue(
+                            _validate_flashinfer_sparse_mla_backend(
+                                model_arch=arch,
+                                device_sm_major=cap[0],
+                                kv_cache_dtype=torch.float8_e4m3fn,
+                                prefill_impl=resolved["dsa_prefill_backend"],
+                                decode_impl=resolved["dsa_decode_backend"],
+                            )
+                        )
+            # Explicit triton_sparse_mla prefill pairs cleanly with flashinfer_sparse_mla decode.
+            resolved_triton = self._resolve(
+                "fp8_e4m3",
+                hf_config=cfg,
+                capability=(12, 1),
+                enable_hisparse=False,
+                dsa_prefill_backend="triton_sparse_mla",
+            )
+            self.assertEqual(
+                resolved_triton,
+                dict(
+                    dsa_prefill_backend="triton_sparse_mla",
+                    dsa_decode_backend="flashinfer_sparse_mla",
+                ),
+            )
+            self.assertTrue(
+                _validate_flashinfer_sparse_mla_backend(
+                    model_arch=arch,
+                    device_sm_major=12,
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    prefill_impl=resolved_triton["dsa_prefill_backend"],
+                    decode_impl=resolved_triton["dsa_decode_backend"],
+                )
+            )
+            # Non-SM12x and non-656B geometries must be rejected by _validate_flashinfer_sparse_mla_backend.
+            with self.assertRaisesRegex(ValueError, "SM120/SM121"):
+                _validate_flashinfer_sparse_mla_backend(
+                    model_arch=arch,
+                    device_sm_major=9,
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    prefill_impl="flashinfer_sparse_mla",
+                    decode_impl="flashinfer_sparse_mla",
+                )
+            with self.assertRaisesRegex(ValueError, "qk_rope_head_dim"):
+                _validate_flashinfer_sparse_mla_backend(
+                    model_arch=arch,
+                    device_sm_major=12,
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    prefill_impl="flashinfer_sparse_mla",
+                    decode_impl="flashinfer_sparse_mla",
+                    qk_rope_head_dim=0,
+                )
+
+        # Verify SM120 CUTLASS prefill head zero-padding (e.g. Kimi-K3.1 H=6 -> 8,
+        # H=48 -> 64) vs Split-K decode (num_tokens <= 64, unpadded).
+        self.assertEqual(_sm120_sparse_mla_prefill_heads(4), 8)
+        self.assertEqual(_sm120_sparse_mla_prefill_heads(6), 8)
+        self.assertEqual(_sm120_sparse_mla_prefill_heads(8), 8)
+        self.assertEqual(_sm120_sparse_mla_prefill_heads(12), 16)
+        self.assertEqual(_sm120_sparse_mla_prefill_heads(48), 64)
+
+        seen_heads = []
+
+        def _fake_trtllm_mla(*, query, kv_lora_rank, **kwargs):
+            # query is [num_tokens, 1, run_heads, head_dim]
+            t, one, h, _ = query.shape
+            self.assertEqual(one, 1)
+            if t > 64:
+                self.assertTrue(h >= 8 and (h & (h - 1)) == 0)
+            seen_heads.append((t, h, float(query[:, :, 6:, :].abs().sum().item())))
+            return query[:, :, :, :kv_lora_rank].clone()
+
+        kv = torch.zeros((2, 64, 656), dtype=torch.uint8)
+        ws = torch.zeros((1024,), dtype=torch.uint8)
+        with patch(
+            "sglang.kernels.ops.attention.flash_mla_sm120._get_trtllm_batch_decode_with_kv_cache_mla",
+            return_value=_fake_trtllm_mla,
+        ):
+            empty_out = flashinfer_sparse_mla_forward(
+                q=torch.ones((0, 6, 576), dtype=torch.bfloat16),
+                kv_cache=kv,
+                indices=torch.zeros((0, 16), dtype=torch.int32),
+                seq_lens=torch.zeros((0,), dtype=torch.int32),
+                workspace_buffer=ws,
+                page_size=64,
+                kv_cache_dim=656,
+                qk_nope_head_dim=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                sm_scale=0.125,
+                skip_softmax_threshold_scale_factor=None,
+            )
+            self.assertEqual(tuple(empty_out.shape), (0, 6, 512))
+
+            q_dec = (
+                torch.arange(8 * 6 * 576, dtype=torch.float32)
+                .view(8, 6, 576)
+                .bfloat16()
+            )
+            dec_out = flashinfer_sparse_mla_forward(
+                q=q_dec,
+                kv_cache=kv,
+                indices=torch.zeros((8, 16), dtype=torch.int32),
+                seq_lens=torch.ones((8,), dtype=torch.int32),
+                workspace_buffer=ws,
+                page_size=64,
+                kv_cache_dim=656,
+                qk_nope_head_dim=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                sm_scale=0.125,
+                skip_softmax_threshold_scale_factor=None,
+            )
+            self.assertTrue(torch.equal(dec_out, q_dec[:, :, :512]))
+
+            q_pre = torch.ones((65, 6, 576), dtype=torch.bfloat16)
+            pre_out = flashinfer_sparse_mla_forward(
+                q=q_pre,
+                kv_cache=kv,
+                indices=torch.zeros((65, 16), dtype=torch.int32),
+                seq_lens=torch.ones((65,), dtype=torch.int32),
+                workspace_buffer=ws,
+                page_size=64,
+                kv_cache_dim=656,
+                qk_nope_head_dim=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                sm_scale=0.125,
+                skip_softmax_threshold_scale_factor=None,
+            )
+            self.assertEqual(tuple(pre_out.shape), (65, 6, 512))
+            self.assertTrue(torch.equal(pre_out, q_pre[:, :, :512]))
+
+        self.assertEqual(seen_heads, [(8, 6, 0.0), (65, 8, 0.0)])
+
+    @override_platform(is_hip=False, is_xpu=False)
     def test_hisparse_rejects_rocm_backend_on_cuda(self):
         server_args = ServerArgs(
             model_path="dummy",

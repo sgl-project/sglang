@@ -1338,6 +1338,8 @@ class DeepseekSparseAttnBackend(
             prefill_impl=self.dsa_prefill_impl,
             decode_impl=self.dsa_decode_impl,
             index_kpool=self.dsa_index_kpool,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
         )
 
         if uses_flashinfer_sparse_mla:
