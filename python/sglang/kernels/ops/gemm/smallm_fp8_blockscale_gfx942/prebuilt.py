@@ -654,6 +654,12 @@ def _tiled(x, WQ, w_scale, x_scale, out, M, N, K, tile, stream):
     return out
 
 
+MAX_M = {nk: rows[-1][0] for nk, rows in SHAPES.items()}
+for _rows in (SHAPES_TWO_STEP, SHAPES_TILED, SHAPES_TILED_QUANTIZED):
+    for _nk, _r in _rows.items():
+        MAX_M[_nk] = max(MAX_M.get(_nk, 0), max(r[1] for r in _r))
+
+
 def try_prebuilt(x, WQ, w_scale, x_scale=None):
     """Return None for fallback; ``x_scale`` marks an ``x`` quantized per 1x128. gfx942
     only, weight and scale as in ``try_smallm_fp8_bs_linear``. Bit-identical for finite
@@ -661,6 +667,8 @@ def try_prebuilt(x, WQ, w_scale, x_scale=None):
     if not (x.dim() == 2 and WQ.dim() == 2 and x.is_cuda):
         return None
     (M, K), N = x.shape, WQ.shape[0]
+    if M > MAX_M.get((N, K), 0):
+        return None
     quantized = x_scale is not None
     tile = _find(
         (SHAPES_TILED_QUANTIZED if quantized else SHAPES_TILED).get((N, K), ()), M
