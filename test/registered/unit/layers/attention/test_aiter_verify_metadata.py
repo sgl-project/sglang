@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
@@ -45,7 +46,6 @@ def _dcp_verify_backend(asm_cprr):
     backend._use_unified_verify = False
     backend.use_sliding_window_kv_pool = False
     backend.use_muse_attention_paths = False
-    backend.muse_reuse_verify_lengths = False
     backend.decode_uses_page_table = False
     backend.skip_prefill = True
     backend.page_size = 1
@@ -73,6 +73,97 @@ def _dcp_verify_backend(asm_cprr):
         max_bs=_BATCH_SIZE, max_num_tokens=_BATCH_SIZE * _DRAFT_TOKENS
     )
     return backend
+
+
+class TestUnifiedAttentionPaths(CustomTestCase):
+    def _backend(
+        self, *, arch="gfx950", model="muse_spark_text", draft_topk=1, **attrs
+    ):
+        backend = SimpleNamespace(
+            use_mla=False,
+            use_triton_unified_attention=True,
+            use_sliding_window_kv_pool=True,
+            kv_cache_is_vectorized_5d=False,
+            topk=1,
+            head_dim=64,
+            num_head=16,
+            num_kv_head=2,
+            page_size=16,
+            needs_cpu_seq_lens=True,
+        )
+        vars(backend).update(attrs)
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model))
+        )
+        with (
+            patch.object(
+                aiter_backend,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_eagle_topk=draft_topk),
+            ),
+            patch.object(
+                aiter_backend, "is_gfx95_supported", return_value=arch == "gfx950"
+            ),
+            patch.object(
+                aiter_backend, "is_gfx1250_supported", return_value=arch == "gfx1250"
+            ),
+        ):
+            aiter_backend.AiterAttnBackend._init_unified_attention_paths(
+                backend, runner
+            )
+        return backend
+
+    def test_verify_and_draft_use_configured_topk(self):
+        for topk in (None, 1, 2):
+            backend = self._backend(draft_topk=topk, page_size=1)
+            self.assertEqual(backend._use_unified_draft_extend, topk != 2)
+            self.assertEqual(backend._use_unified_verify, topk != 2)
+            self.assertEqual(backend.use_muse_verify, topk != 2)
+            self.assertEqual(backend.needs_cpu_seq_lens, topk == 2)
+        self.assertFalse(self._backend(topk=2)._use_unified_verify)
+        self.assertFalse(self._backend(use_mla=True)._use_unified_draft_extend)
+        self.assertFalse(
+            self._backend(kv_cache_is_vectorized_5d=True)._use_unified_draft_extend
+        )
+
+    def test_muse_tlx_requires_gfx950(self):
+        with (
+            envs.SGLANG_ROCM_MUSE_VERIFY_TLX.override(True),
+            envs.SGLANG_ROCM_MUSE_EXTEND_TLX.override(True),
+            envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.override(True),
+            patch.object(aiter_backend, "muse_extend_attention", object()),
+            patch.object(aiter_backend, "muse_extend_tlx", object()),
+        ):
+            for arch in ("gfx950", "gfx1250"):
+                backend = self._backend(arch=arch)
+                self.assertEqual(backend.muse_verify_tlx, arch == "gfx950")
+                self.assertEqual(backend.muse_extend_tlx, arch == "gfx950")
+            self.assertFalse(self._backend(topk=2).muse_verify_tlx)
+            with patch.object(aiter_backend, "muse_extend_tlx", None):
+                self.assertFalse(self._backend().muse_extend_tlx)
+
+    def test_muse_metadata(self):
+        for arch in ("gfx950", "gfx1250"):
+            backend = self._backend(arch=arch)
+            self.assertTrue(backend._muse_ck_block_prefill)
+            self.assertTrue(backend.use_muse_verify)
+            self.assertFalse(backend.needs_cpu_seq_lens)
+        self.assertFalse(self._backend(page_size=1)._muse_ck_block_prefill)
+        for kwargs in (
+            dict(arch="gfx942"),
+            dict(model="gpt_oss"),
+            dict(topk=2),
+            dict(use_mla=True),
+            dict(kv_cache_is_vectorized_5d=True),
+            dict(head_dim=128),
+            dict(num_head=8),
+            dict(use_sliding_window_kv_pool=False),
+            dict(use_triton_unified_attention=False),
+        ):
+            with self.subTest(**kwargs):
+                backend = self._backend(**kwargs)
+                self.assertFalse(backend.use_muse_verify)
+                self.assertTrue(backend.needs_cpu_seq_lens)
 
 
 class TestAiterDcpVerifyGraphReplay(CustomTestCase):
