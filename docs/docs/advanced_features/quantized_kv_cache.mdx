@@ -35,6 +35,21 @@ FP4 quantization is currently experimental.
 - **`nvfp4`**: NVIDIA FP4 with 16-value blocks, E4M3 block scales, and a per-tensor global scale.
 - **`fp4_mx_block16`**: An E2M1 block-size-16 compatibility recipe. It is distinct from the standard OCP MXFP4 block-size-32 format.
 
+### DSA indexer keys on Ascend
+
+`--kv-cache-dtype` controls the attention cache. `--indexer-kv-cache-dtype` controls the keys used to select positions for sparse attention. For GLM-5.2 with BF16 main KV, omit the second flag for BF16 keys or choose a recipe below.
+
+| Indexer setting | Key representation | Scale |
+| --- | --- | --- |
+| `int8` | INT8 on a non-FP8 main cache | FP16 per token |
+| `fp8_e4m3` | Token-wise FP8 on A5 | FP32 per token |
+| `mxfp8` | MXFP8 on A5 | E8M0 per 32 elements |
+| `fp4_e2m1` | Packed MXFP4 on A5 | E8M0 per 32 elements |
+
+The three A5 recipes also work with FP8 main KV. At head dimension 128, MXFP4 uses 64 bytes of keys plus 4 scale bytes per token per indexer layer, compared with 132 bytes for MXFP8 including scales. Compressed indexer pools (`pool_key_indexer`) cannot use either MX recipe.
+
+For eight Ascend 950 NPUs, see the [1M context cookbook with a 990k shared prefix](/cookbook/autoregressive/GLM/GLM-5.2-Ascend-1M).
+
 ### INT8 Format (Ascend NPU)
 
 `int8` is an Ascend recipe for DSA (sparse MLA) models such as GLM-5.2 on
@@ -42,9 +57,7 @@ NPUs without an FP8 KV cache, such as Ascend 910B (A2). Each
 token's MLA KV is stored as one packed record (INT8 latent, BF16 rope,
 per-128-element FP32 scales; 656 bytes per layer for a 512-rank latent instead
 of 1152 in BF16), which the NPU sparse attention kernel reads back directly.
-The DSA indexer K cache stays BF16 by default; add
-`--indexer-kv-cache-dtype int8` to store it as INT8 as well, under that
-recipe's own restrictions (no HiCache). The record is the one `fp8_e4m3`
+The INT8 main cache also selects INT8 indexer keys by default. The record is the one `fp8_e4m3`
 stores on arch35, so `int8` supports what that path supports, including a
 speculative draft model, prefill context parallelism and HiCache.
 With `SGLANG_NPU_USE_MLAPO`, MLAProlog writes the record during decode; this

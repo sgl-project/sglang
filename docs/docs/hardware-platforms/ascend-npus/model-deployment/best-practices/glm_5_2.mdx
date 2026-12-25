@@ -10,6 +10,8 @@ This page focuses on optimal configuration and benchmark results for GLM-5.2 on 
 On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count for that instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
+For eight Ascend 950 NPUs, see the [1M context cookbook with a 990k shared prefix](/cookbook/autoregressive/GLM/GLM-5.2-Ascend-1M).
+
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
