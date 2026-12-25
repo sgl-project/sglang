@@ -1582,6 +1582,9 @@ class TestGraphBuffers(CustomTestCase):
                     patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
                     patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=a3_ops),
                 ):
+                    backend._a3_attention_ops = backend._resolve_dsv41_a3_attention_ops(
+                        NPUDSV4KVLayout.V41_BF16
+                    )
                     meta_bs1 = SimpleNamespace(
                         block_tables=torch.zeros((1, 2), dtype=torch.int32),
                         actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
@@ -1837,7 +1840,6 @@ class TestLowRatioAttentionBody(CustomTestCase):
 
     def test_a3_int8_verify_reuses_schedule_storage_and_reads_both_sides(self):
         backend = _low_ratio_backend()
-        backend._dsv41_c8 = True
         backend._dsv4_index_topk = 4
         fm = backend.forward_metadata
         fm.actual_seq_lengths_q_pa = torch.tensor([0, 2], dtype=torch.int32)
@@ -1895,12 +1897,13 @@ class TestLowRatioAttentionBody(CustomTestCase):
             mixed_quant_sparse_flash_mla=read,
             mixed_quant_sparse_flash_mla_metadata=schedule,
         )
-        dsv4_backend._dsv41_a3_int8_ops.cache_clear()
-        self.addCleanup(dsv4_backend._dsv41_a3_int8_ops.cache_clear)
         with (
             patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
             patch.object(dsv4_backend, "npu_attention_ops", ops),
         ):
+            backend._a3_attention_ops = backend._resolve_dsv41_a3_attention_ops(
+                NPUDSV4KVLayout.V41_C8
+            )
             fm.kernel_metadata = backend._dsv41_attention_kernel_metadata(batch)
             captured = fm.kernel_metadata.copy()
             fm.actual_seq_lengths_kv.fill_(9)

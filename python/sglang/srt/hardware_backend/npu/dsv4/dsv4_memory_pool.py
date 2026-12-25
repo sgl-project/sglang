@@ -81,8 +81,7 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
 
     @property
     def _uses_pa_nd(self) -> bool:
-        # V4 retains the shared packed fallback. V4.1 always owns PA_ND pages.
-        return self.layout.is_v41 or self.store_dtype == torch.bfloat16
+        return self.store_dtype == torch.bfloat16
 
     def paged_buffer_info(self) -> DSV4PagedBufferInfo:
         if not self._uses_pa_nd:
@@ -159,6 +158,10 @@ class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
         super().__init__(
             *args, layout=layout, kernel_page_size=kernel_page_size, **kwargs
         )
+
+    @property
+    def _uses_pa_nd(self) -> bool:
+        return True
 
     def get_bytes_per_token(self) -> int:
         return self.layout.page_bytes(1, self.qk_nope_head_dim, self.qk_rope_head_dim)

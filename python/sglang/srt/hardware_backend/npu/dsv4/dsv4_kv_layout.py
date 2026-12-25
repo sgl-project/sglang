@@ -11,6 +11,8 @@ import enum
 
 import torch
 
+from sglang.srt.utils.common import ceil_div, round_up
+
 A3_INT8_IMPL = "cann_ops_transformer_a3_int8"
 
 
@@ -129,8 +131,13 @@ class NPUDSV4KVLayout(str, enum.Enum):
                 raise ValueError(
                     f"A3 INT8 KV requires 448 NoPE + 64 RoPE, got {nope_dim} + {rope_dim}"
                 )
-            # 128 B RoPE + 448 B NoPE + 14 B scales, padded to a 32-byte boundary.
-            return 608, torch.int8
+            # Only NoPE is quantized; RoPE and the per-group scales stay BF16.
+            scale_count = ceil_div(nope_dim, self.quant_group)
+            row_bytes = (
+                nope_dim * torch.int8.itemsize
+                + (rope_dim + scale_count) * torch.bfloat16.itemsize
+            )
+            return round_up(row_bytes, self.row_alignment), torch.int8
         if self is NPUDSV4KVLayout.V4_FP8:
             from sgl_kernel_npu.operators.mem_cache import get_npu_kv_quant_path
 

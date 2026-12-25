@@ -223,26 +223,6 @@ def _dsv41_a3_ops():
 
 
 @functools.cache
-def _dsv41_a3_int8_ops():
-    # The A3 signed record and the A5 FP8 record are both 608 B but not interchangeable.
-    return SimpleNamespace(
-        attention=functools.partial(
-            npu_attention_ops.mixed_quant_sparse_flash_mla,
-            quant_mode=1,
-            rope_head_dim=64,
-            topk_value_mode=1,
-            impl=A3_INT8_IMPL,
-        ),
-        metadata=functools.partial(
-            npu_attention_ops.mixed_quant_sparse_flash_mla_metadata,
-            quant_mode=1,
-            rope_head_dim=64,
-            impl=A3_INT8_IMPL,
-        ),
-    )
-
-
-@functools.cache
 def _dsv41_a3_compressor_kernel():
     from sgl_kernel_npu.operators.attention import compressor_v2
 
@@ -1400,7 +1380,7 @@ class LowRatioCompressAscendBackendMixin:
 
     forward_metadata: ForwardMetadata
     page_size: int
-    _dsv41_c8 = False
+    _a3_attention_ops: SimpleNamespace
     _int8_indexer: A3Int8Indexer | None = None
 
     # Instance value when the V4.1 prefill-graph contract is active; this class
@@ -2508,11 +2488,29 @@ class LowRatioCompressAscendBackendMixin:
             return fm.actual_seq_lengths_kv.to(torch.int32)
         return forward_batch.seq_lens.to(torch.int32)
 
-    def _dsv41_a3_attention_ops(self):
-        return _dsv41_a3_int8_ops() if self._dsv41_c8 else _dsv41_a3_ops()
+    def _resolve_dsv41_a3_attention_ops(self, layout: NPUDSV4KVLayout):
+        if layout is not NPUDSV4KVLayout.V41_C8:
+            return _dsv41_a3_ops()
+
+        # The schedule and reader must agree on the signed A3 KV encoding.
+        encoding = dict(quant_mode=1, rope_head_dim=64, impl=A3_INT8_IMPL)
+
+        def attention(q, *, sinks, **kwargs):
+            if sinks is None:
+                sinks = self._dsv41_attention_sinks(None, q.device, q.shape[1])
+            return npu_attention_ops.mixed_quant_sparse_flash_mla(
+                q, sinks=sinks, topk_value_mode=1, **encoding, **kwargs
+            )
+
+        return SimpleNamespace(
+            attention=attention,
+            metadata=functools.partial(
+                npu_attention_ops.mixed_quant_sparse_flash_mla_metadata, **encoding
+            ),
+        )
 
     def _dsv41_smla_schedule(self, forward_batch, ratio, batch_size, metadata):
-        return self._dsv41_a3_attention_ops().metadata(
+        return self._a3_attention_ops.metadata(
             num_heads_q=self._dsv4_q_head_num,
             num_heads_kv=1,
             head_dim=self._dsv4_head_dim,
@@ -2586,11 +2584,7 @@ class LowRatioCompressAscendBackendMixin:
                         torch.int32
                     ),
                 )
-            if self._dsv41_c8:
-                attn_sink = self._dsv41_attention_sinks(
-                    attn_sink, attention_q.device, attention_q.shape[1]
-                )
-            attn_out, _ = self._dsv41_a3_attention_ops().attention(
+            attn_out, _ = self._a3_attention_ops.attention(
                 attention_q,
                 ori_kv=pool.get_swa_buffer(layer.layer_id),
                 ori_block_table=fm.swa_page_table.to(torch.int32),
@@ -3383,7 +3377,6 @@ class DeepseekV4AscendAttnBackend(
                 )
             else:
                 pool = self.token_to_kv_pool
-                self._dsv41_c8 = pool.swa_kv_pool.layout is NPUDSV4KVLayout.V41_C8
                 if pool.v41_indexer_layout is NPUDSV4IndexerLayout.INT8:
                     self._int8_indexer = A3Int8Indexer(
                         pool=pool,
@@ -3392,7 +3385,9 @@ class DeepseekV4AscendAttnBackend(
                         topk=self._dsv4_index_topk,
                     )
                 try:
-                    _dsv41_a3_ops()
+                    self._a3_attention_ops = self._resolve_dsv41_a3_attention_ops(
+                        pool.swa_kv_pool.layout
+                    )
                     _dsv41_a3_compressor_kernel()
                 except ImportError as exc:
                     raise ImportError(
