@@ -3435,6 +3435,91 @@ class TestEntrypointThdCpZigzag:
         assert all(c.diff is not None and c.diff.passed for c in hidden_comparisons)
 
 
+class TestEntrypointThdCpInterleave:
+    """E2E entrypoint tests for THD CP interleave format."""
+
+    @pytest.mark.parametrize("physical_pad", [False, True])
+    def test_sglang_single_rank_vs_attn_cp_interleave(
+        self, tmp_path: Path, capsys, physical_pad: bool
+    ) -> None:
+        """SGLang single-rank THD baseline vs SGLang attn_cp=4 interleave target."""
+        torch.manual_seed(42)
+        hidden_dim: int = 8
+        cp_size: int = 4
+
+        # Non-divisible multi-seq batch: 7 + 3 = 10 tokens
+        seq_a_ids: list[int] = [10, 20, 30, 40, 50, 60, 70]
+        seq_b_ids: list[int] = [100, 200, 300]
+        all_ids: list[int] = seq_a_ids + seq_b_ids
+        total_tokens: int = len(all_ids)
+        seq_lens: list[int] = [len(seq_a_ids), len(seq_b_ids)]
+        positions: list[int] = list(range(seq_lens[0])) + list(range(seq_lens[1]))
+        hidden_states: torch.Tensor = torch.randn(total_tokens, hidden_dim)
+
+        # --- SGLang baseline: single rank ---
+        baseline_dir: Path = tmp_path / "baseline"
+        baseline_dir.mkdir()
+        baseline_dumper = _Dumper(
+            config=DumperConfig(
+                enable=True,
+                dir=str(baseline_dir),
+                exp_name=_FIXED_EXP_NAME,
+            )
+        )
+        baseline_dumper.dump("input_ids", torch.tensor(all_ids))
+        baseline_dumper.dump("positions", torch.tensor(positions))
+        baseline_dumper.dump("seq_lens", torch.tensor(seq_lens))
+        baseline_dumper.dump("rids", ["A", "B"])
+        baseline_dumper.dump("hidden_states", hidden_states)
+        baseline_dumper.step()
+
+        # --- SGLang target: attn_cp=4 interleave ---
+        target_dir: Path = tmp_path / "target"
+        target_dir.mkdir()
+        physical_rank_len: int = 4  # ceil(max(l_r=3) / 4) * 4
+
+        for cp_rank in range(cp_size):
+            indices = torch.arange(cp_rank, total_tokens, cp_size)
+            local_hidden = hidden_states.index_select(0, indices)
+            if physical_pad:
+                padded = torch.zeros(
+                    physical_rank_len, hidden_dim, dtype=hidden_states.dtype
+                )
+                padded[: local_hidden.shape[0]] = local_hidden
+                local_hidden = padded
+            _create_rank_dump(
+                target_dir,
+                rank=cp_rank,
+                name="hidden_states",
+                tensor=local_hidden,
+                dims="t[attn_cp:interleave] h",
+                parallel_info={"attn_cp_rank": cp_rank, "attn_cp_size": cp_size},
+                framework="sglang",
+                extra_dumps=[
+                    ("input_ids", torch.tensor(all_ids)),
+                    ("positions", torch.tensor(positions)),
+                    ("seq_lens", torch.tensor(seq_lens)),
+                    ("rids", ["A", "B"]),
+                ],
+            )
+
+        argv: list[str] = _experiment_argv(
+            baseline_dir,
+            target_dir,
+            grouping_skip_keys=["rank", "step"],
+            token_aligner="smart",
+            diff_threshold=0.001,
+        )
+        records, _ = _run_and_parse(argv, capsys)
+
+        comparisons: list[ComparisonTensorRecord] = _get_comparisons(records)
+        hidden_comparisons: list[ComparisonTensorRecord] = [
+            c for c in comparisons if c.name == "hidden_states"
+        ]
+        assert len(hidden_comparisons) >= 1
+        assert all(c.diff is not None and c.diff.passed for c in hidden_comparisons)
+
+
 class TestEntrypointDpFilter:
     """E2E tests for DP (data parallel) filtering.
 

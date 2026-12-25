@@ -27,6 +27,7 @@ class ParallelAxis(Enum):
     EDP = "edp"
     ATTN_TP = "attn_tp"
     ATTN_DP = "attn_dp"
+    ATTN_CP = "attn_cp"
     MOE_EP = "moe_ep"
     MOE_TP = "moe_tp"
     MOE_DP = "moe_dp"
@@ -35,6 +36,7 @@ class ParallelAxis(Enum):
 
 class Ordering(Enum):
     ZIGZAG = "zigzag"
+    INTERLEAVE = "interleave"
     NATURAL = "natural"
 
 

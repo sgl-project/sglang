@@ -17,6 +17,7 @@ from sglang.srt.debug_utils.comparator.aligner.entrypoint.types import (
     AlignerPlan,
 )
 from sglang.srt.debug_utils.comparator.aligner.reorderer.types import (
+    InterleaveToNaturalParams,
     ReordererPlan,
     ZigzagToNaturalParams,
 )
@@ -611,6 +612,28 @@ class TestFormatAlignerPlan:
             "Aligner Plan:\n"
             "  baseline: (no steps)\n"
             "  target: [step=0: reorderer(zigzag_to_natural)]"
+        )
+
+    def test_reorderer_interleave(self) -> None:
+        reorderer: ReordererPlan = ReordererPlan(
+            params=InterleaveToNaturalParams(dim_name="t", cp_size=4),
+        )
+        plan: AlignerPlan = AlignerPlan(
+            per_step_plans=Pair(
+                x=[],
+                y=[
+                    AlignerPerStepPlan(
+                        step=0, input_object_indices=[0], sub_plans=[reorderer]
+                    )
+                ],
+            ),
+        )
+        result: str = _format_aligner_plan(_wrap_plan(plan))
+
+        assert result == (
+            "Aligner Plan:\n"
+            "  baseline: (no steps)\n"
+            "  target: [step=0: reorderer(interleave_to_natural)]"
         )
 
     def test_multi_step(self) -> None:

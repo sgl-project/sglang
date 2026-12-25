@@ -13,9 +13,12 @@ from sglang.srt.debug_utils.comparator.aligner.unsharder.types import (
 from sglang.srt.debug_utils.comparator.dims_spec import (
     TOKEN_DIM_NAME,
     DimSpec,
+    Ordering,
     ParallelAxis,
     ParallelModifier,
 )
+
+_CP_AXES: frozenset[ParallelAxis] = frozenset({ParallelAxis.CP, ParallelAxis.ATTN_CP})
 
 # _CoordsList[tensor_index][axis] =
 #     the axis_rank (shard position) of the tensor_index-th tensor along `axis`
@@ -357,7 +360,8 @@ def _resolve_unshard_params(
 
     if (
         dim_name == TOKEN_DIM_NAME
-        and modifier.axis == ParallelAxis.CP
+        and modifier.axis in _CP_AXES
+        and modifier.ordering != Ordering.INTERLEAVE
         and thd_global_seq_lens is not None
     ):
         axis_size: int = parallel_infos[0][modifier.axis].axis_size
