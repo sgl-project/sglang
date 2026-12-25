@@ -59,7 +59,7 @@ uv pip install -e "python[all_mps]"
 Launch the server with:
 
 ```bash
-SGLANG_USE_MLX=1 python -m sglang.launch_server \
+SGLANG_USE_MLX=1 sglang serve \
   --model <MODEL_ID_OR_PATH> \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph \
   --host 0.0.0.0
@@ -80,13 +80,13 @@ The MLX backend supports two quantization paths on Apple Silicon:
 
 1. **Pre-quantized HF repos.** Any `mlx-community/<model>-4bit` (or `-8bit`) repo loads directly through `mlx_lm.load(...)` — no extra flag needed.
    ```bash
-   SGLANG_USE_MLX=1 python -m sglang.launch_server \
+   SGLANG_USE_MLX=1 sglang serve \
      --model-path mlx-community/Qwen3-0.6B-4bit \
      --disable-decode-cuda-graph --disable-prefill-cuda-graph
    ```
 2. **On-the-fly quantization.** For any fp16 model, pass `--quantization mlx_q4` or `--quantization mlx_q8` to have sglang quantize the weights at load time via `mlx_lm.utils.quantize_model` (group size 64, the mlx-community default). The quantized weights stay in process memory; the on-disk model is untouched.
    ```bash
-   SGLANG_USE_MLX=1 python -m sglang.launch_server \
+   SGLANG_USE_MLX=1 sglang serve \
      --model-path Qwen/Qwen3-0.6B \
      --quantization mlx_q4 \
      --disable-decode-cuda-graph --disable-prefill-cuda-graph
@@ -141,7 +141,7 @@ SGLANG_USE_MLX=1 python -m sglang.benchmark.model_batch \
 
 Synchronous offline throughput:
 ```bash
-SGLANG_USE_MLX=1 python -m sglang.launch_server \
+SGLANG_USE_MLX=1 sglang serve \
   --model-path <MODEL_ID_OR_PATH> \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph \
   --disable-overlap-schedule
@@ -152,7 +152,7 @@ python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 1 --req
 
 Asynchronous offline throughput:
 ```bash
-SGLANG_USE_MLX=1 python -m sglang.launch_server \
+SGLANG_USE_MLX=1 sglang serve \
   --model-path <MODEL_ID_OR_PATH> \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph
 
