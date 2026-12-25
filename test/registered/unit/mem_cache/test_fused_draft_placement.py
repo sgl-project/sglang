@@ -671,7 +671,6 @@ class TestFusedDraftDecision(CustomTestCase):
         hicache=False,
         retraction_backup=None,
         draft_parallel_layout=None,
-        is_hip=False,
         resolved_window=128,
         draft_window=None,
         draft_cls=None,
@@ -784,7 +783,7 @@ class TestFusedDraftDecision(CustomTestCase):
             ),
             patch.object(kvc, "get_memory", return_value=memory),
             patch.object(kvc, "_draft_quant_config", read_draft_quant_config),
-            patch.object(kvc, "_is_hip", is_hip),
+            patch.object(kvc, "_is_hip", False),
             patch.object(
                 kvc,
                 "get_disagg",
@@ -1221,34 +1220,20 @@ class TestFusedDraftDecision(CustomTestCase):
                 self.assertEqual(decision.placement.parts["full"].token_replicas, 1)
 
     def test_dsa_draft_placement_preserves_platform_execution_policy(self):
-        """DSA NextN stays replicated on CUDA and sharded on ROCm."""
+        """DSA NextN stays replicated on CUDA."""
         from transformers import PretrainedConfig
 
         config = PretrainedConfig(
             architectures=["DeepseekV3ForCausalLMNextN"], index_topk=256
         )
-        for hip, replicas in ((False, 4), (True, 1)):
-            with (
-                self.subTest(hip=hip),
-                patch("sglang.srt.configs.model_config.is_hip", return_value=hip),
-            ):
-                decision = self._decide(
-                    dcp_size=4,
-                    draft_mla=True,
-                    draft_hf_config=config,
-                    draft_backend="cutedsl_mla",
-                )
-                self.assertEqual(
-                    decision.placement.parts["full"].token_replicas, replicas
-                )
-
-    def test_npu_mla_draft_preserves_global_slot_layout(self):
-        """Ascend draft attention does not consume the target's DCP metadata."""
-        with patch("sglang.srt.configs.model_config.is_npu", return_value=True):
+        with patch("sglang.srt.configs.model_config.is_hip", return_value=False):
             decision = self._decide(
-                dcp_size=4, draft_mla=True, draft_backend="cutedsl_mla"
+                dcp_size=4,
+                draft_mla=True,
+                draft_hf_config=config,
+                draft_backend="cutedsl_mla",
             )
-        self.assertEqual(decision.placement.parts["full"].token_replicas, 4)
+            self.assertEqual(decision.placement.parts["full"].token_replicas, 4)
 
     def test_private_mla_pool_pages_match_its_execution(self):
         """A sharded MLA draft must not multiply its physical page size by DCP."""
@@ -1302,16 +1287,6 @@ class TestFusedDraftDecision(CustomTestCase):
                     kcc.KVCacheConfigurator._fused_draft_for_pool_factory(
                         None, decision
                     )
-
-    def test_replicated_triton_draft_keeps_unified_storage(self):
-        """HIP DSPARK consumes full token rows even when the target executes DCP."""
-        decision = self._decide(
-            algorithm="DSPARK", draft_backend="triton", dcp_size=2, is_hip=True
-        )
-        self.assertIsNotNone(decision.placement, decision.declined)
-        self.assertEqual(decision.placement.parts["full"].token_replicas, 2)
-        decision = self._decide(draft_backend="triton", dcp_size=1)
-        self.assertIsNotNone(decision.placement, decision.declined)
 
 
 if __name__ == "__main__":

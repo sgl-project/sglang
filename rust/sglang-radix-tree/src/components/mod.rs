@@ -193,7 +193,6 @@ pub trait TreeComponent<K: ChildKeyType> {
     }
 
     /// Called per-node when an insert's key overlaps an existing node.
-    /// `preserve_full_ids` keeps canonical FULL IDs during auxiliary recovery.
     /// Returns the index within `value_slice` from which this component
     /// consumed (took ownership of) the underlying KV pool slots.
     /// Returns `prefix_len` if nothing was consumed (default).
@@ -207,7 +206,6 @@ pub trait TreeComponent<K: ChildKeyType> {
         total_prefix_len: usize,
         value_slice: Tensor,
         params: &InsertParams<'_, K>,
-        preserve_full_ids: bool,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) -> usize {

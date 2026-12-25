@@ -81,16 +81,22 @@ def test_sm120_mxfp8_dispatch_preserves_activation_scale_recipe(monkeypatch):
     ) == ((1, 128), (1, 32))
 
 
-@pytest.mark.parametrize("num_tokens", [1, 7, 64, 256])
-@pytest.mark.parametrize("topk", [4, 5, 8])
-@pytest.mark.parametrize("hidden,group", [(6144, 32), (2048, 32), (4096, 128)])
-def test_quant_scatter_matches_quant_plus_fill(num_tokens, topk, hidden, group):
+def _require_ue8m0_fusion():
     arch_major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
     if arch_major <= 9:
         pytest.skip("UE8M0 fusion is Blackwell-only")
 
+
+@pytest.mark.parametrize("num_tokens", [1, 7, 64, 256])
+@pytest.mark.parametrize("topk", [4, 5, 8])
+@pytest.mark.parametrize(
+    "hidden,group", [(6144, 32), (2048, 32), (4096, 128), (768, 128), (896, 128)]
+)
+def test_quant_scatter_matches_quant_plus_fill(num_tokens, topk, hidden, group):
+    _require_ue8m0_fusion()
+
     E = 129  # 128 routed + 1 fused shared
-    G4 = (hidden // group) // 4
+    G4 = (hidden // group + 3) // 4
     m_max = (num_tokens // 256 + 1) * 256
     torch.manual_seed(num_tokens * 91 + topk + hidden)
     random.seed(num_tokens)
@@ -130,7 +136,9 @@ def test_quant_scatter_matches_quant_plus_fill(num_tokens, topk, hidden, group):
     )
 
     gi_new = torch.zeros(E, m_max, hidden, device=dev, dtype=torch.float8_e4m3fn)
-    gs_new = torch.zeros(E, G4, m_max, device=dev, dtype=torch.int32)
+    # Seed nonzero sentinel bytes so partially filled trailing UE8M0 padding
+    # lanes (when (hidden // group) % 4 != 0) must be explicitly zeroed.
+    gs_new = torch.full((E, G4, m_max), 0x5A5A5A5A, device=dev, dtype=torch.int32)
     per_token_quant_fp8_ue8m0_scatter(x, gi_new, gs_new, s2d, tids, topk, m_max, group)
 
     for t in range(num_tokens):
@@ -146,9 +154,7 @@ def test_quant_scatter_matches_quant_plus_fill(num_tokens, topk, hidden, group):
 
 
 def test_standard_deepgemm_preprocess_quantizes_with_ue8m0_scale():
-    arch_major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
-    if arch_major <= 9:
-        pytest.skip("UE8M0 fusion is Blackwell-only")
+    _require_ue8m0_fusion()
 
     num_tokens, topk, hidden, group, num_experts = 7, 4, 2048, 128, 8
     torch.manual_seed(1234)
@@ -352,26 +358,15 @@ def test_standard_masked_runner_matches_compact_end_to_end(
     )
 
     weight_std = hidden**-0.5
-    w13_bf16 = (
-        torch.randn(
-            num_local_experts,
-            2 * intermediate,
-            hidden,
-            device=dev,
-            dtype=torch.bfloat16,
+
+    def make_weight(rows, cols):
+        return (
+            torch.randn(num_local_experts, rows, cols, device=dev, dtype=torch.bfloat16)
+            * weight_std
         )
-        * weight_std
-    )
-    w2_bf16 = (
-        torch.randn(
-            num_local_experts,
-            hidden,
-            intermediate,
-            device=dev,
-            dtype=torch.bfloat16,
-        )
-        * weight_std
-    )
+
+    w13_bf16 = make_weight(2 * intermediate, hidden)
+    w2_bf16 = make_weight(hidden, intermediate)
     if weight_dtype == "fp8":
         w13, w13_scale = quant_weight_ue8m0(w13_bf16, [128, 128])
         w2, w2_scale = quant_weight_ue8m0(w2_bf16, [128, 128])

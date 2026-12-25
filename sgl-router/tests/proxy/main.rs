@@ -10,6 +10,7 @@
 
 mod common;
 
+mod api_only_startup;
 mod bucket_routing;
 mod cache_aware_input_ids;
 mod chat_routing;
@@ -24,6 +25,7 @@ mod h2c_forward;
 mod header_forwarding;
 mod inbound_h2c;
 mod messages_api;
+mod mm_prefetch;
 mod openai_generate;
 mod pd_bootstrap_injection;
 mod pd_pool_isolation;

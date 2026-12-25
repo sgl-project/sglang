@@ -150,6 +150,36 @@ class TestSmallCopy(CustomTestCase):
         self.assertTrue(bool((backing[13:16] == -1).all()))
         self.assertTrue(bool((mrope[:, 4:] == -1).all()))
 
+    def test_batch_size_compiles_one_kernel(self):
+        """The same fields at every batch size compile one kernel, not one each for
+        bs == 1, the first other bs and bs % 16 == 0."""
+        kernel_cache = _small_copy_kernel.device_caches[torch.cuda.current_device()][0]
+        saved = dict(kernel_cache)
+        # CI retries a failed method in the same process: start each attempt from an
+        # empty cache, or the variants a failed attempt compiled make the retry pass.
+        kernel_cache.clear()
+        try:
+            cuda = dict(device="cuda")
+            ids = torch.full((64,), -1, dtype=torch.int64, **cuda)
+            seq_lens = torch.full((64,), -1, dtype=torch.int32, **cuda)
+            mrope = torch.full((3, 64), -1, dtype=torch.int64, **cuda)
+            counts = []
+            for bs in (1, 2, 3, 16, 17, 32, 64):
+                srcs = [
+                    torch.arange(bs, **cuda) + 5,
+                    torch.arange(bs, **cuda) + 7,
+                    torch.arange(3 * bs, **cuda).view(3, bs),
+                ]
+                dsts = [ids[:bs], seq_lens[:bs], mrope[:, :bs]]
+                self.assertTrue(try_small_copy(dsts, srcs))
+                for dst, src in zip(dsts, srcs):
+                    self.assertTrue(torch.equal(dst, src.to(dst.dtype)))
+                counts.append(len(kernel_cache))
+            self.assertEqual(counts, [1] * len(counts))
+        finally:
+            kernel_cache.clear()
+            kernel_cache.update(saved)
+
     def test_dynamic_metadata_has_bounded_specializations(self):
         kernel_cache = _small_copy_kernel.device_caches[torch.cuda.current_device()][0]
         initial_count = len(kernel_cache)
@@ -190,6 +220,13 @@ def _raw_bits(tensor):
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestSmallFieldCopy(CustomTestCase):
     """SmallFieldCopyPlan must match try_small_copy: same bytes, same refusals."""
+
+    def test_plan_with_cuda_default_device(self):
+        with torch.device("cuda"):
+            src = torch.arange(8)
+            dst = torch.zeros_like(src)
+            self.assertTrue(SmallFieldCopyPlan()([dst], [src]))
+            self.assertTrue(torch.equal(dst, src))
 
     def test_bits_match_reference_copy(self):
         for n, strided in itertools.product((0, 1, 8, 128, 4096), (False, True)):

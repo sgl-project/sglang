@@ -2605,6 +2605,41 @@ fn evict_excess_path_states_preserves_forks_locked_nodes_and_the_tail() {
 }
 
 #[test]
+fn evict_excess_path_states_preserves_nearest_checkpoint_above_unaligned_fork() {
+    // h0 -> h1 -> stateless fork -> mid -> tail
+    let mut tc = mamba_core_with_cap(1);
+    let [h0, h1, fork, mid, tail] = chain::<5>(&mut tc);
+    set_mamba_device(&mut tc, h0, 7);
+    set_mamba_device(&mut tc, h1, 8);
+    tc.arena
+        .alloc_child(
+            fork,
+            /* key = */ vec![99],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    set_mamba_device(&mut tc, mid, 9);
+    set_mamba_device(&mut tc, tail, 10);
+
+    let mut result = tc
+        .evict_excess_path_states(tc.arena.node(tail).id)
+        .expect("live test node");
+    let freed = result
+        .device_frees
+        .remove(&MAMBA)
+        .expect("h0 and mid should be evicted");
+    assert_eq!(freed.len(), 2);
+    assert!(freed[0].equal(&Tensor::from_slice(&[7i64])));
+    assert!(freed[1].equal(&Tensor::from_slice(&[9i64])));
+    assert!(result.host_frees.is_empty());
+    assert!(tc.arena.node(h0).try_device_value(MAMBA).is_none());
+    assert!(tc.arena.node(h1).try_device_value(MAMBA).is_some());
+    assert!(tc.arena.node(mid).try_device_value(MAMBA).is_none());
+    assert!(tc.arena.node(tail).try_device_value(MAMBA).is_some());
+}
+
+#[test]
 fn evict_excess_path_states_without_a_cap_is_a_no_op() {
     let mut tc = mamba_core(/* page_size = */ 1);
     let [a, b] = chain::<2>(&mut tc);
