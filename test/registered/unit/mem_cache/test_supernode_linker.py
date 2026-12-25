@@ -4,6 +4,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import base64
 import os
 import tempfile
 import time
@@ -23,9 +24,10 @@ from sglang.srt.mem_cache.storage.supernode.linker import (
     SupernodeLinker,
     _join_transfers,
 )
-from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
+from sglang.srt.mem_cache.storage.supernode.peer import PeerTier, SlotGuard
 from sglang.srt.mem_cache.storage.supernode.transport import (
     ControlService,
+    NVLinkTransport,
     _row_runs,
     create_peer_transport,
     rpc,
@@ -128,8 +130,8 @@ class TestSlotGuard(CustomTestCase):
             ]
         )
 
-        expires = time.time() + 10
-        rows = guard.pin("lease-1", expires, {PoolName.MAMBA: ["k1"]})
+        ttl = 10.0
+        rows = guard.pin("lease-1", ttl, {PoolName.MAMBA: ["k1"]})
         self.assertEqual(rows, {PoolName.MAMBA: [10]})
         self.assertEqual(guard.pinned_slots_by_pool[PoolName.MAMBA], 1)
         self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.MAMBA], 1)
@@ -143,7 +145,7 @@ class TestSlotGuard(CustomTestCase):
         self.assertIn((PoolName.MAMBA, 10), guard.deferred)
 
         # Unpinning releases the lease; next allocator drain returns slot 10.
-        guard.unpin("lease-1", expires)
+        guard.unpin("lease-1", ttl)
         self.assertEqual(guard.pinned_slots_by_pool[PoolName.MAMBA], 0)
         self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.MAMBA], 0)
         allocator.available_size()
@@ -153,23 +155,23 @@ class TestSlotGuard(CustomTestCase):
     def test_unpin_fences_late_or_duplicate_pin_and_clear_rejects_active_pin(self):
         guard = SlotGuard(lambda _: None)
         guard.publish([(PoolName.KV, "k1", 0, (PoolName.KV, 0))])
-        expires = time.time() + 10
+        ttl = 10.0
 
         # Pre-cancelling a lease via unpin must fence a late-arriving pin.
-        guard.unpin("late-lease", expires)
+        guard.unpin("late-lease", ttl)
         with self.assertRaisesRegex(ValueError, "cancelled"):
-            guard.pin("late-lease", expires, {PoolName.KV: ["k1"]})
+            guard.pin("late-lease", ttl, {PoolName.KV: ["k1"]})
 
         # Active lease rejects duplicate pin and refuses pool/full clear.
-        guard.pin("active", expires, {PoolName.KV: ["k1"]})
+        guard.pin("active", ttl, {PoolName.KV: ["k1"]})
         with self.assertRaisesRegex(ValueError, "Duplicate"):
-            guard.pin("active", expires, {PoolName.KV: ["k1"]})
+            guard.pin("active", ttl, {PoolName.KV: ["k1"]})
         with self.assertRaisesRegex(RuntimeError, "active remote readers"):
             guard.clear(PoolName.KV)
         with self.assertRaisesRegex(RuntimeError, "active remote readers"):
             guard.clear()
 
-        guard.unpin("active", expires)
+        guard.unpin("active", ttl)
         guard.clear(PoolName.KV)
         self.assertFalse(guard.catalog)
 
@@ -401,6 +403,804 @@ class TestMooncakeCoverageAndPackedNamespace(CustomTestCase):
         coverage = linker.lookup_coverage([], ["h1", "h2", "h3", "h4"])
         self.assertEqual(coverage.available_pages, [2, 3, 4])
         self.assertEqual(coverage.valid_end_pages, [3, 4])
+
+
+def _resolved(value: bool) -> Future[bool]:
+    future: Future[bool] = Future()
+    future.set_running_or_notify_cancel()
+    future.set_result(value)
+    return future
+
+
+def _kv_transfers(keys: list[str]) -> list[PoolTransfer]:
+    indices = torch.arange(len(keys), dtype=torch.int64)
+    return [PoolTransfer(name=PoolName.KV, keys=list(keys), device_indices=indices)]
+
+
+class _DirectFallbackLinker(_FakeFallbackLinker):
+    def __init__(self, succeed: bool = True, coverage: LookupCoverage | None = None):
+        super().__init__(coverage=coverage)
+        self.pools = {PoolName.KV: SimpleNamespace(page_size=1)}
+        self.succeed = succeed
+        self.prefetch_keys: list[list[str]] = []
+        self.prefetch_direct_keys: list[list[str]] = []
+
+    def prefetch(self, transfers):
+        keys = next(t.keys for t in transfers if t.name == PoolName.KV)
+        self.prefetch_keys.append(list(keys))
+        return _resolved(self.succeed)
+
+    def prefetch_direct(self, transfers):
+        keys = next(t.keys for t in transfers if t.name == PoolName.KV)
+        self.prefetch_direct_keys.append(list(keys))
+        return _resolved(self.succeed)
+
+
+class TestFabricImport(CustomTestCase):
+    @staticmethod
+    def _fabric_transport() -> NVLinkTransport:
+        with patch("sglang.srt.mem_cache.storage.supernode.transport.C.CDLL"):
+            return NVLinkTransport(device=0, fabric=True)
+
+    def test_open_passes_the_raw_64_byte_handle_to_the_driver(self):
+        handle = base64.b64encode(bytes(range(64))).decode()
+        seen = {}
+
+        class _FakeDriver:
+            class CUmemAllocationHandleType:
+                CU_MEM_HANDLE_TYPE_FABRIC = 8
+
+            def cuMemImportFromShareableHandle(self, data, handle_type):
+                seen["data"] = data
+                seen["type"] = handle_type
+                raise RuntimeError("stop here: the import argument is what matters")
+
+        transport = self._fabric_transport()
+        with (
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils._get_cuda_driver",
+                return_value=_FakeDriver(),
+            ),
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils.check_drv",
+                side_effect=lambda value, msg: value,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                transport._open(handle, size=4096)
+        # Raw decoded 64 bytes go to cuMemImportFromShareableHandle, not a wrapped struct.
+        self.assertEqual(seen["data"], bytes(range(64)))
+        self.assertEqual(len(seen["data"]), 64)
+
+    def test_open_falls_back_to_fabric_handle_struct_on_type_error(self):
+        handle = base64.b64encode(bytes(range(64))).decode()
+        calls = []
+
+        class _FakeStruct:
+            def __init__(self):
+                self.data = None
+
+        class _FakeDriver:
+            class CUmemAllocationHandleType:
+                CU_MEM_HANDLE_TYPE_FABRIC = 8
+
+            CUmemFabricHandle = _FakeStruct
+
+            def cuMemImportFromShareableHandle(self, arg, handle_type):
+                calls.append(arg)
+                if isinstance(arg, (bytes, bytearray)):
+                    raise TypeError("older cuda-bindings expects CUmemFabricHandle")
+                raise RuntimeError("stop after verifying struct fallback")
+
+        transport = self._fabric_transport()
+        with (
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils._get_cuda_driver",
+                return_value=_FakeDriver(),
+            ),
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils.check_drv",
+                side_effect=lambda value, msg: value,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                transport._open(handle, size=4096)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], bytes(range(64)))
+        self.assertIsInstance(calls[1], _FakeStruct)
+        self.assertEqual(calls[1].data, bytes(range(64)))
+
+    def test_open_rejects_a_handle_of_the_wrong_size(self):
+        transport = self._fabric_transport()
+        with self.assertRaises(ValueError):
+            transport._open(base64.b64encode(b"short").decode(), size=4096)
+
+
+class TestCascadingFallback(CustomTestCase):
+    """A failed peer transfer cascades to the backup fallback tier."""
+
+    def _make_cascade_linker(self, peer_succeed: bool = False, fallback=None):
+        peer_tier = MagicMock()
+        peer_tier.domain = "dom0"
+        peer_tier.sources = ("peer0",)
+        peer_tier.pools = {PoolName.KV: SimpleNamespace(page_size=1)}
+        peer_tier.layer_done_counter = object()
+        peer_tier.pinned_slots.return_value = 0
+        peer_calls: list[tuple[list[str], int]] = []
+
+        def peer_prefetch(transfers, source_index):
+            keys = next(t.keys for t in transfers if t.name == PoolName.KV)
+            peer_calls.append((list(keys), source_index))
+            return _resolved(peer_succeed)
+
+        peer_tier.prefetch.side_effect = peer_prefetch
+        fallback = fallback or _DirectFallbackLinker()
+        params = SimpleNamespace(page_size=1)
+        with (
+            patch(
+                "sglang.srt.mem_cache.storage.supernode.linker.create_peer_tier",
+                return_value=peer_tier,
+            ),
+            patch(
+                "sglang.srt.mem_cache.storage.supernode.linker._create_fallback_linkers",
+                return_value=((fallback,), fallback),
+            ),
+        ):
+            linker = SupernodeLinker(
+                server_args=None,
+                params=params,
+                components=set(),
+                extra_config={"max_prefetch_tokens": 32},
+            )
+        self.addCleanup(linker.close)
+        return linker, peer_tier, peer_calls, fallback
+
+    def test_pure_peer_failure_cascades_full_prefix_to_backup(self):
+        linker, _, peer_calls, fallback = self._make_cascade_linker(peer_succeed=False)
+        transfers = _kv_transfers(["p0", "p1", "p2", "p3"])
+        joined = linker._prefetch(
+            transfers, peer=0, split=4, fallback=None, backup_fallback=0
+        )
+        self.assertTrue(joined.result(timeout=1))
+        self.assertEqual(peer_calls, [(["p0", "p1", "p2", "p3"], 0)])
+        self.assertEqual(fallback.prefetch_keys, [])
+        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1", "p2", "p3"]])
+
+    def test_pure_peer_exception_in_future_also_cascades(self):
+        linker, peer_tier, _, fallback = self._make_cascade_linker(peer_succeed=False)
+
+        def boom(transfers, peer_index):
+            future: Future[bool] = Future()
+            future.set_running_or_notify_cancel()
+            future.set_exception(RuntimeError("peer died"))
+            return future
+
+        peer_tier.prefetch.side_effect = boom
+        transfers = _kv_transfers(["p0", "p1"])
+        joined = linker._prefetch(
+            transfers, peer=0, split=2, fallback=None, backup_fallback=0
+        )
+        self.assertTrue(joined.result(timeout=1))
+        self.assertEqual(fallback.prefetch_keys, [])
+        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1"]])
+
+    def test_pure_peer_success_never_touches_backup(self):
+        linker, _, _, fallback = self._make_cascade_linker(peer_succeed=True)
+        transfers = _kv_transfers(["p0", "p1"])
+        joined = linker._prefetch(
+            transfers, peer=0, split=2, fallback=None, backup_fallback=0
+        )
+        self.assertTrue(joined.result(timeout=1))
+        self.assertEqual(fallback.prefetch_keys, [])
+        self.assertEqual(fallback.prefetch_direct_keys, [])
+
+    def test_spliced_peer_failure_cascades_only_the_peer_span(self):
+        linker, _, _, fallback = self._make_cascade_linker(peer_succeed=False)
+        transfers = _kv_transfers(["p0", "p1", "p2", "p3"])
+        joined = linker._prefetch(
+            transfers, peer=0, split=2, fallback=0, backup_fallback=0
+        )
+        self.assertTrue(joined.result(timeout=1))
+        self.assertEqual(fallback.prefetch_keys, [["p2", "p3"]])
+        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1"]])
+
+    def test_no_backup_returns_false_cleanly(self):
+        linker, _, _, fallback = self._make_cascade_linker(peer_succeed=False)
+        transfers = _kv_transfers(["p0", "p1"])
+        joined = linker._prefetch(
+            transfers, peer=0, split=2, fallback=None, backup_fallback=None
+        )
+        self.assertFalse(joined.result(timeout=1))
+        self.assertEqual(fallback.prefetch_keys, [])
+        self.assertEqual(fallback.prefetch_direct_keys, [])
+
+    def test_select_prefetch_path_wires_backup_for_pure_peer(self):
+        fallback = _DirectFallbackLinker(
+            coverage=LookupCoverage([1, 2, 3, 4], [1, 2, 3, 4])
+        )
+        linker, _, _, fallback = self._make_cascade_linker(
+            peer_succeed=False, fallback=fallback
+        )
+        # Both tiers cover the whole 4-page prefix: pure-peer plan with backup.
+        result = ([1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4])
+        best_pages, submit = linker.select_prefetch_path(
+            result, num_pages=4, prefetch_size=lambda name: 0, reduce=lambda m, op: None
+        )
+        self.assertEqual(best_pages, 4)
+        joined = submit(_kv_transfers(["p0", "p1", "p2", "p3"]))
+        self.assertTrue(joined.result(timeout=1))
+        self.assertEqual(fallback.prefetch_keys, [])
+        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1", "p2", "p3"]])
+
+
+class TestSlotGuardTTL(CustomTestCase):
+    """Relative TTL pin/unpin is immune to wall-clock skew."""
+
+    def _guard(self):
+        guard = SlotGuard(on_change=lambda changes: None)
+        guard.publish([(PoolName.KV, "k1", 0, (PoolName.KV, 0))])
+        return guard
+
+    def test_pin_accepts_valid_ttl_regardless_of_wall_clock(self):
+        transfers = {PoolName.KV: ["k1"]}
+        # Simulate the caller's wall clock being 30 s ahead or behind: the
+        # server uses only the relative ttl, so both pins behave identically.
+        for skew in (+30.0, -30.0):
+            guard = self._guard()
+            with patch(
+                "sglang.srt.mem_cache.storage.supernode.peer.time.time",
+                return_value=1_700_000_000.0 + skew,
+            ):
+                rows = guard.pin("lease-a", 15.0, transfers)
+            self.assertIn(PoolName.KV, rows)
+            self.assertEqual(guard.refs[(PoolName.KV, 0)], 1)
+
+    def test_invalid_ttl_is_refused(self):
+        guard = self._guard()
+        for bad in (0.0, -1.0, 15.0 + 0.1, 100.0):
+            with self.assertRaises(ValueError):
+                guard.pin("lease-b", bad, {PoolName.KV: ["k1"]})
+
+    def test_unpin_fences_the_lease_against_duplicate_pin(self):
+        guard = self._guard()
+        guard.pin("lease-c", 15.0, {PoolName.KV: ["k1"]})
+        guard.unpin("lease-c", 15.0)
+        self.assertEqual(guard.refs[(PoolName.KV, 0)], 0)
+        with self.assertRaises(ValueError):
+            guard.pin("lease-c", 15.0, {PoolName.KV: ["k1"]})
+
+    def _dispatch_peer(self):
+        return SimpleNamespace(
+            domain="dom0",
+            layout_id=1,
+            guard=self._guard(),
+            full_pools={PoolName.KV},
+            terminal_pools={PoolName.KV},
+            identity="id",
+            buffers={},
+            _resolve_ttl_and_deadline=PeerTier._resolve_ttl_and_deadline,
+        )
+
+    def test_dispatch_uses_ttl_and_rejects_missing_ttl(self):
+        tier = self._dispatch_peer()
+        message = {
+            "domain": "dom0",
+            "layout": 1,
+            "action": "pin",
+            "lease": "lease-d",
+            "ttl": 15.0,
+            "expires": 0.0,  # Skewed legacy timestamp is ignored when ttl is present.
+            "transfers": {PoolName.KV: ["k1"]},
+        }
+        response = PeerTier._dispatch(tier, dict(message))
+        self.assertIn("rows", response)
+        PeerTier._dispatch(tier, {**message, "action": "unpin"})
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+        del message["ttl"]
+        del message["expires"]
+        with self.assertRaises(KeyError):
+            PeerTier._dispatch(tier, dict(message))
+
+    def test_dispatch_accepts_legacy_expires_for_mixed_version_peers(self):
+        tier = self._dispatch_peer()
+        now = 1_700_000_000.0
+        legacy_msg = {
+            "domain": "dom0",
+            "layout": 1,
+            "action": "pin",
+            "lease": "lease-legacy",
+            "expires": now + 10.0,
+            "transfers": {PoolName.KV: ["k1"]},
+        }
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.time",
+            return_value=now,
+        ):
+            response = PeerTier._dispatch(tier, dict(legacy_msg))
+            self.assertIn("rows", response)
+            self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 1)
+            PeerTier._dispatch(tier, {**legacy_msg, "action": "unpin"})
+            self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+
+    def test_dispatch_server_monotonic_deadline_rejects_delayed_pin(self):
+        tier = self._dispatch_peer()
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=1000.0,
+        ):
+            lookup = PeerTier._dispatch(
+                tier,
+                {"domain": "dom0", "layout": 1, "action": "lookup", "keys": ["k1"]},
+            )
+        self.assertEqual(lookup["identity"], tier.identity)
+        self.assertEqual(lookup["server_mono"], 1000.0)
+        delayed_pin = {
+            "domain": "dom0",
+            "layout": 1,
+            "action": "pin",
+            "lease": "lease-delayed",
+            "ttl": 15.0,
+            "deadline_identity": lookup["identity"],
+            "deadline": lookup["server_mono"] + 15.0,
+            "transfers": {PoolName.KV: ["k1"]},
+        }
+        # Server clock moved 20s forward while the RPC sat delayed: refused!
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=1020.0,
+        ):
+            with self.assertRaises(ValueError):
+                PeerTier._dispatch(tier, dict(delayed_pin))
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+
+    def test_unpin_fence_outlives_pin_valid_seconds_and_reply_fail_rolls_back(self):
+        tier = self._dispatch_peer()
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=100.0,
+        ):
+            tier.guard.unpin("early-unpin", 15.0)
+        # 25s later (> PIN_VALID_SECONDS=15s) the delayed Pin is still fenced.
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=125.0,
+        ):
+            with self.assertRaises(ValueError):
+                tier.guard.pin("early-unpin", 15.0, {PoolName.KV: ["k1"]})
+        # Reply failure rolls back the granted pin and fences its lease.
+        tier.guard.pin("reply-fail", 15.0, {PoolName.KV: ["k1"]})
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 1)
+        PeerTier._on_control_reply_failed(
+            tier, {"action": "pin", "lease": "reply-fail"}
+        )
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+        with self.assertRaises(ValueError):
+            tier.guard.pin("reply-fail", 15.0, {PoolName.KV: ["k1"]})
+
+
+class TestZeroSyncRelease(CustomTestCase):
+    """Eviction inside unpublishing_keys never copies batches to host."""
+
+    def _guard(self, num_slots: int = 4, pool: PoolName = PoolName.KV):
+        guard = SlotGuard(on_change=lambda changes: None)
+        for i in range(num_slots):
+            guard.publish([(pool, f"k{i}", 0, (pool, i))])
+        self.released = []
+        guard.releasers[pool] = lambda *batches, **kw: self.released.extend(batches)
+        return guard
+
+    def _assert_slot_guard_invariants(self, guard: SlotGuard, pool: PoolName) -> None:
+        expected_tracked = sum(1 for slot in guard.by_slot if slot[0] == pool)
+        expected_pinned = sum(
+            1 for slot, cnt in guard.refs.items() if slot[0] == pool and cnt > 0
+        )
+        expected_resident_pinned = sum(
+            1 for slot in guard.by_slot if slot[0] == pool and guard.refs[slot] > 0
+        )
+        self.assertEqual(guard.tracked_by_pool[pool], expected_tracked)
+        self.assertEqual(guard.pinned_slots_by_pool[pool], expected_pinned)
+        self.assertEqual(
+            guard.resident_pinned_slots_by_pool[pool], expected_resident_pinned
+        )
+
+    def test_unpinned_release_skips_cpu_and_releases_everything(self):
+        guard = self._guard()
+        batch = torch.arange(4, dtype=torch.int64)
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0", "k1", "k2", "k3"]),
+        ):
+            guard.release(PoolName.KV, [batch], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(len(self.released), 1)
+        self.assertTrue(torch.equal(self.released[0], batch))
+        self.assertFalse(guard.catalog)
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_pinned_slot_is_filtered_on_device_and_deferred(self):
+        guard = self._guard()
+        guard.pin("lease-e", 15.0, {PoolName.KV: ["k2"]})
+        batch = torch.arange(4, dtype=torch.int64)
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0", "k1", "k2", "k3"]),
+        ):
+            guard.release(PoolName.KV, [batch], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(len(self.released), 1)
+        self.assertTrue(torch.equal(self.released[0], torch.tensor([0, 1, 3])))
+        self.assertIn((PoolName.KV, 2), guard.deferred)
+        self.assertEqual(guard.pinned_slots_by_pool[PoolName.KV], 1)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.KV], 0)
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+        guard.unpin("lease-e", 15.0)
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+        guard.drain()
+        self.assertEqual(len(self.released), 2)
+        self.assertTrue(torch.equal(self.released[1], torch.tensor([2])))
+        self.assertFalse(guard.deferred)
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_unpin_before_release_frees_inline_without_leak(self):
+        guard = self._guard()
+        guard.pin("lease-f", 15.0, {PoolName.KV: ["k2"]})
+        batch = torch.arange(4, dtype=torch.int64)
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0", "k1", "k2", "k3"]),
+        ):
+            self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.KV], 0)
+            self._assert_slot_guard_invariants(guard, PoolName.KV)
+            guard.unpin("lease-f", 15.0)
+            self._assert_slot_guard_invariants(guard, PoolName.KV)
+            guard.release(PoolName.KV, [batch], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(len(self.released), 1)
+        self.assertTrue(torch.equal(self.released[0], batch))
+        self.assertFalse(guard.deferred)
+        guard.drain()
+        self.assertEqual(len(self.released), 1)
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_outside_eviction_context_falls_back_to_host_scan(self):
+        guard = self._guard()
+        batch = torch.arange(4, dtype=torch.int64)
+        with patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy:
+            guard.release(PoolName.KV, [batch], {})
+        self.assertGreater(cpu_spy.call_count, 0)
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_multi_release_in_unpublishing_keys_never_double_frees_pinned_slot(self):
+        guard = self._guard()
+        guard.pin("lease-multi", 15.0, {PoolName.KV: ["k2"]})
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0", "k1", "k2", "k3"]),
+        ):
+            guard.release(PoolName.KV, [torch.tensor([0, 1])], {})
+            guard.release(PoolName.KV, [torch.tensor([2, 3])], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(len(self.released), 2)
+        self.assertTrue(torch.equal(self.released[0], torch.tensor([0, 1])))
+        self.assertTrue(torch.equal(self.released[1], torch.tensor([3])))
+        self.assertIn((PoolName.KV, 2), guard.deferred)
+        guard.unpin("lease-multi", 15.0)
+        guard.drain()
+        self.assertEqual(len(self.released), 3)
+        self.assertTrue(torch.equal(self.released[2], torch.tensor([2])))
+        freed = sorted(int(v) for batch in self.released for v in batch.tolist())
+        self.assertEqual(freed, [0, 1, 2, 3])
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_multi_release_unpin_between_releases_never_double_frees(self):
+        guard = self._guard()
+        guard.pin("lease-between", 15.0, {PoolName.KV: ["k2"]})
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0", "k1", "k2", "k3"]),
+        ):
+            guard.release(PoolName.KV, [torch.tensor([0, 1])], {})
+            self.assertNotIn((PoolName.KV, 2), guard.deferred)
+            guard.unpin("lease-between", 15.0)
+            guard.release(PoolName.KV, [torch.tensor([2, 3])], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(len(self.released), 2)
+        self.assertTrue(torch.equal(self.released[0], torch.tensor([0, 1])))
+        self.assertTrue(torch.equal(self.released[1], torch.tensor([2, 3])))
+        self.assertFalse(guard.deferred)
+        guard.drain()
+        self.assertEqual(len(self.released), 2)
+        freed = sorted(int(v) for batch in self.released for v in batch.tolist())
+        self.assertEqual(freed, [0, 1, 2, 3])
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_partial_release_does_not_defer_unreleased_pinned_slot(self):
+        guard = self._guard()
+        guard.pin("lease-partial", 15.0, {PoolName.KV: ["k2"]})
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0", "k1", "k2", "k3"]),
+        ):
+            # Only slots [0, 1] are actually freed; slot 2 must not enter deferred.
+            guard.release(PoolName.KV, [torch.tensor([0, 1])], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertNotIn((PoolName.KV, 2), guard.deferred)
+        guard.unpin("lease-partial", 15.0)
+        guard.drain()
+        freed = sorted(int(v) for batch in self.released for v in batch.tolist())
+        self.assertEqual(freed, [0, 1])
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_partial_release_protects_slot_across_evictions(self):
+        guard = self._guard()
+        pool = PoolName.KV
+        for lease in ("first", "second"):
+            guard.pin(lease, 15.0, {pool: ["k2"]})
+
+        with guard.unpublishing_keys(["k0", "k1", "k2"]):
+            guard.release(pool, [torch.tensor([0, 1])], {})
+        self.assertNotIn((pool, 2), guard.deferred)
+        guard.unpin("first", 15.0)
+        guard.drain()
+
+        # k2 has left the catalog, but its slot still has a reader.
+        with guard.unpublishing_keys(["k2", "k3"]):
+            guard.release(pool, [torch.tensor([2, 3])], {})
+        self.assertEqual([batch.tolist() for batch in self.released], [[0, 1], [3]])
+        self.assertIn((pool, 2), guard.deferred)
+        self.assertFalse(guard._pending_release_by_pool[pool])
+        guard.unpin("second", 15.0)
+        guard.drain()
+        guard.drain()
+        self.assertEqual(
+            [batch.tolist() for batch in self.released], [[0, 1], [3], [2]]
+        )
+        self.assertFalse(guard.deferred)
+        self._assert_slot_guard_invariants(guard, pool)
+
+    def test_unpin_between_evictions_releases_inline(self):
+        pool = PoolName.MAMBA
+        guard = self._guard(pool=pool)
+        guard.pin("lease", 15.0, {pool: ["k2"]})
+        with guard.unpublishing_keys(["k2"]):
+            pass
+        guard.unpin("lease", 15.0)
+        self.assertFalse(guard._pending_release_by_pool[pool])
+        guard.drain()
+        self.assertFalse(self.released)
+        with guard.unpublishing_keys(["k2"]):
+            guard.release(pool, [torch.tensor([2])], {})
+        guard.drain()
+        self.assertEqual([batch.tolist() for batch in self.released], [[2]])
+        self._assert_slot_guard_invariants(guard, pool)
+
+    def test_empty_batch_release_preserves_pinned_ids(self):
+        guard = self._guard()
+        guard.pin("lease-empty", 15.0, {PoolName.KV: ["k2"]})
+        empty = torch.empty(0, dtype=torch.int64)
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0", "k1", "k2", "k3"]),
+        ):
+            guard.release(PoolName.KV, [empty], {})
+            self.assertEqual(self.released, [])
+            guard.release(PoolName.KV, [torch.tensor([2, 3])], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(len(self.released), 1)
+        self.assertTrue(torch.equal(self.released[0], torch.tensor([3])))
+        self.assertIn((PoolName.KV, 2), guard.deferred)
+        guard.unpin("lease-empty", 15.0)
+        guard.drain()
+        self.assertEqual(len(self.released), 2)
+        self.assertTrue(torch.equal(self.released[1], torch.tensor([2])))
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_stale_max_gen_unpublish_preserves_republished_key_and_protects_orphaned_pin(
+        self,
+    ):
+        guard = self._guard(num_slots=1)
+        gen1 = guard.current_gen()
+        guard.pin("lease-stale", 15.0, {PoolName.KV: ["k0"]})
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+        guard.publish([(PoolName.KV, "k0", 0, (PoolName.KV, 10))])
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k0"], max_gen=gen1),
+        ):
+            self.assertIn(0, guard._pending_release_by_pool[PoolName.KV])
+            guard.release(PoolName.KV, [torch.tensor([0])], {})
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(guard.catalog["k0"][PoolName.KV][1], (PoolName.KV, 10))
+        self.assertEqual(self.released, [])
+        self.assertIn((PoolName.KV, 0), guard.deferred)
+        guard.unpin("lease-stale", 15.0)
+        guard.drain()
+        self.assertEqual(len(self.released), 1)
+        self.assertTrue(torch.equal(self.released[0], torch.tensor([0])))
+        self.assertNotIn("k0", guard._orphaned_by_key)
+        self.assertNotIn((PoolName.KV, 0), guard._orphan_keys_by_slot)
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_unrelated_eviction_does_not_defer_or_double_free_orphaned_pin(self):
+        guard = self._guard(num_slots=1)
+        gen1 = guard.current_gen()
+        guard.pin("lease-stale", 15.0, {PoolName.KV: ["k0"]})
+        guard.publish([(PoolName.KV, "k0", 0, (PoolName.KV, 10))])
+        guard.publish([(PoolName.KV, "k99", 0, (PoolName.KV, 55))])
+
+        with (
+            patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
+            guard.unpublishing_keys(["k99"], max_gen=guard.current_gen()),
+        ):
+            guard.release(PoolName.KV, [torch.tensor([55])], {})
+
+        self.assertEqual(cpu_spy.call_count, 0)
+        self.assertEqual(len(self.released), 1)
+        self.assertTrue(torch.equal(self.released[0], torch.tensor([55])))
+        self.assertNotIn((PoolName.KV, 0), guard.deferred)
+
+        guard.unpin("lease-stale", 15.0)
+        guard.drain()
+        self.assertEqual(len(self.released), 1)
+
+        with guard.unpublishing_keys(["k0"], max_gen=gen1):
+            guard.release(PoolName.KV, [torch.tensor([0])], {})
+
+        self.assertEqual(len(self.released), 2)
+        self.assertTrue(torch.equal(self.released[1], torch.tensor([0])))
+        self.assertEqual(guard.catalog["k0"][PoolName.KV][1], (PoolName.KV, 10))
+        freed = sorted(int(v) for batch in self.released for v in batch.tolist())
+        self.assertEqual(freed, [0, 55])
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_resident_pinned_slots_invariant_across_unpublishing_orphan_and_unpin(self):
+        """resident_pinned_slots_by_pool tracks slots that are both pinned and
+        still resident in by_slot across unpublishing_keys(), re-publish
+        orphaning, deferred release, and unpin()."""
+        pool = PoolName.MAMBA
+        guard = self._guard(num_slots=3, pool=pool)
+        gen_before_republish = guard.current_gen()
+
+        guard.pin("lease-evict", 15.0, {pool: ["k0"]})
+        guard.pin("lease-orphan", 15.0, {pool: ["k1"]})
+        self.assertEqual(guard.pinned_slots_by_pool[pool], 2)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 2)
+        self._assert_slot_guard_invariants(guard, pool)
+
+        # Evicting k0 via unpublishing_keys drops resident_pinned immediately
+        # while keeping pinned_slots_by_pool at 2 until lease-evict unpins.
+        with guard.unpublishing_keys(["k0"]):
+            self.assertEqual(guard.pinned_slots_by_pool[pool], 2)
+            self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 1)
+            self._assert_slot_guard_invariants(guard, pool)
+            guard.release(pool, [torch.tensor([0], dtype=torch.int64)], {})
+            self._assert_slot_guard_invariants(guard, pool)
+
+        # Re-publishing k1 onto a new slot orphans slot 1: resident_pinned drops
+        # to 0 while both old leases remain counted in pinned_slots_by_pool.
+        guard.publish([(pool, "k1", 21, (pool, 21))])
+        self.assertEqual(guard.pinned_slots_by_pool[pool], 2)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 0)
+        self._assert_slot_guard_invariants(guard, pool)
+
+        # Pinning the newly resident slot 21 increments both counters.
+        guard.pin("lease-new", 15.0, {pool: ["k1"]})
+        self.assertEqual(guard.pinned_slots_by_pool[pool], 3)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 1)
+        self._assert_slot_guard_invariants(guard, pool)
+
+        # Stale-gen unpublish defers orphaned slot 1 without touching resident slot 21.
+        with guard.unpublishing_keys(["k1"], max_gen=gen_before_republish):
+            guard.release(pool, [torch.tensor([1], dtype=torch.int64)], {})
+        self.assertEqual(guard.pinned_slots_by_pool[pool], 3)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 1)
+        self._assert_slot_guard_invariants(guard, pool)
+
+        # Unpinning evicted and orphaned slots must not underflow resident_pinned.
+        guard.unpin("lease-evict", 15.0)
+        self.assertEqual(guard.pinned_slots_by_pool[pool], 2)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 1)
+        self._assert_slot_guard_invariants(guard, pool)
+
+        guard.unpin("lease-orphan", 15.0)
+        self.assertEqual(guard.pinned_slots_by_pool[pool], 1)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 1)
+        self._assert_slot_guard_invariants(guard, pool)
+
+        # Unpinning the resident slot drops both counters to 0.
+        guard.unpin("lease-new", 15.0)
+        self.assertEqual(guard.pinned_slots_by_pool[pool], 0)
+        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 0)
+        self._assert_slot_guard_invariants(guard, pool)
+
+        guard.drain()
+        freed = sorted(int(v) for batch in self.released for v in batch.tolist())
+        self.assertEqual(freed, [0, 1])
+        self.assertFalse(guard.deferred)
+
+    def test_unpublishing_hook_chain_reaches_the_slot_guard(self):
+        peer_tier = MagicMock()
+        peer_tier.domain = "dom0"
+        peer_tier.sources = ("peer0",)
+        peer_tier.pools = {PoolName.KV: SimpleNamespace(page_size=1)}
+        peer_tier.layer_done_counter = object()
+        peer_tier.guard = self._guard()
+        fallback = _FakeFallbackLinker()
+        with (
+            patch(
+                "sglang.srt.mem_cache.storage.supernode.linker.create_peer_tier",
+                return_value=peer_tier,
+            ),
+            patch(
+                "sglang.srt.mem_cache.storage.supernode.linker._create_fallback_linkers",
+                return_value=((fallback,), fallback),
+            ),
+        ):
+            linker = SupernodeLinker(
+                server_args=None,
+                params=SimpleNamespace(page_size=1),
+                components=set(),
+                extra_config={"max_prefetch_tokens": 32},
+            )
+        self.addCleanup(linker.close)
+        self.assertEqual(linker.publish_generation(), peer_tier.guard.current_gen())
+        with linker.unpublishing_evicted_keys(["k0"]):
+            self.assertIsNotNone(peer_tier.guard._evict_deferred_by_pool)
+        self.assertIsNone(peer_tier.guard._evict_deferred_by_pool)
+
+    def test_pin_rejects_mismatched_deadline_identity_and_expired_deadline(self):
+        guard = self._guard()
+        pool = PoolName.KV
+        guard.publish([(pool, "k0", 0, (pool, 0))])
+        peer = SimpleNamespace(
+            domain="dom0",
+            layout_id="lay0",
+            identity="inst-2",
+            guard=guard,
+            full_pools={pool},
+            terminal_pools={pool},
+            buffers={},
+            _resolve_ttl_and_deadline=PeerTier._resolve_ttl_and_deadline,
+        )
+        with self.assertRaisesRegex(ValueError, "identity mismatch"):
+            PeerTier._dispatch(
+                peer,
+                {
+                    "domain": "dom0",
+                    "layout": "lay0",
+                    "action": "pin",
+                    "lease": "l-old",
+                    "ttl": 10.0,
+                    "deadline_identity": "inst-1",
+                    "deadline": time.monotonic() + 10.0,
+                    "transfers": {pool: ["k0"]},
+                },
+            )
+        # Unpin targeting an older restarted peer instance is a safe no-op.
+        self.assertEqual(
+            PeerTier._dispatch(
+                peer,
+                {
+                    "domain": "dom0",
+                    "layout": "lay0",
+                    "action": "unpin",
+                    "lease": "l-old",
+                    "ttl": 10.0,
+                    "deadline_identity": "inst-1",
+                    "deadline": time.monotonic() + 10.0,
+                },
+            ),
+            {},
+        )
+        with self.assertRaisesRegex(ValueError, "Expired or invalid Pin"):
+            guard.pin(
+                "l-expired",
+                10.0,
+                {pool: ["k0"]},
+                deadline=time.monotonic() - 0.1,
+            )
 
 
 if __name__ == "__main__":

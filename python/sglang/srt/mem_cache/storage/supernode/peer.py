@@ -19,6 +19,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import wraps
 from heapq import heappop, heappush
 from typing import Any
@@ -54,6 +55,8 @@ logger = logging.getLogger(__name__)
 
 # Arbitrary lease TTL bounding how long a Pin can remain valid on the source.
 PIN_VALID_SECONDS = 15
+# Fence cancelled leases well past PIN_VALID_SECONDS to reject delayed Pins.
+UNPIN_FENCE_SECONDS = PIN_VALID_SECONDS * 4
 
 
 # ---- Slot Guard ----
@@ -79,11 +82,28 @@ class SlotGuard:
         self.deadlines: list[tuple[float, str]] = []
         self.deferred: dict[tuple, tuple[torch.Tensor, dict]] = {}
         self.releasers: dict[PoolName, object] = {}
+        # Unpublishing a key and freeing its physical slots can span several
+        # evictions. Keep unmatched pins until release or the last unpin.
+        self._pending_release_by_pool: dict[PoolName, set[int]] = defaultdict(set)
+        # Only suppress repeated frees within the current eviction scope.
+        self._evict_deferred_by_pool: dict[PoolName, set[int]] | None = None
+        self._publish_gen: int = 0
+        self._key_gen: dict[str, int] = {}
+        self._orphaned_by_key: dict[object, list[tuple[int, tuple]]] = defaultdict(list)
+        self._orphan_keys_by_slot: dict[tuple, set[object]] = defaultdict(set)
+
+    def current_gen(self) -> int:
+        with self.lock:
+            return self._publish_gen
 
     def publish(self, entries) -> None:
         changed = set()
         with self.lock:
+            self._publish_gen += 1
+            gen = self._publish_gen
+            prev_gens: dict[str, int] = {}
             for pool, key, row, slot in entries:
+                prev_gen = prev_gens.setdefault(key, self._key_gen.get(key, 0))
                 previous = self.catalog[key].get(pool)
                 if previous is not None:
                     old_slot = previous[1]
@@ -92,12 +112,16 @@ class SlotGuard:
                     if not owners:
                         del self.by_slot[old_slot]
                         self.tracked_by_pool[old_slot[0]] -= 1
-                        if self.refs[old_slot]:
+                        if self.refs[old_slot] > 0:
                             self.resident_pinned_slots_by_pool[old_slot[0]] -= 1
+                            if old_slot != slot:
+                                self._orphaned_by_key[key].append((prev_gen, old_slot))
+                                self._orphan_keys_by_slot[old_slot].add(key)
                 self.catalog[key][pool] = (row, slot)
+                self._key_gen[key] = gen
                 if slot not in self.by_slot:
                     self.tracked_by_pool[slot[0]] += 1
-                    if self.refs[slot]:
+                    if self.refs[slot] > 0:
                         self.resident_pinned_slots_by_pool[slot[0]] += 1
                 self.by_slot[slot].add((key, pool))
                 changed.add(key)
@@ -116,13 +140,22 @@ class SlotGuard:
                     lengths.append(i)
             return full_pages, lengths
 
-    def pin(self, lease: str, expires: float, transfers: dict) -> dict:
+    def pin(
+        self,
+        lease: str,
+        ttl: float,
+        transfers: dict,
+        *,
+        deadline: float | None = None,
+    ) -> dict:
         with self.lock:
-            now = time.time()
+            now = time.monotonic()
+            if deadline is not None:
+                ttl = deadline - now
             while self.deadlines and self.deadlines[0][0] <= now:
                 _, cancelled = heappop(self.deadlines)
                 self.cancelled.discard(cancelled)
-            if not now < expires <= now + PIN_VALID_SECONDS:
+            if not 0 < ttl <= PIN_VALID_SECONDS:
                 raise ValueError("Expired or invalid Pin request")
             if lease in self.pins or lease in self.cancelled:
                 raise ValueError("Duplicate or cancelled Pin request")
@@ -142,23 +175,162 @@ class SlotGuard:
             self.pins[lease] = slots
             return rows
 
-    def unpin(self, lease: str, expires: float) -> None:
+    def unpin(
+        self,
+        lease: str,
+        ttl: float,
+        *,
+        deadline: float | None = None,
+    ) -> None:
         with self.lock:
             # Fence a Pin whose response timed out before the server handled it.
-            now = time.time()
-            if now < expires <= now + PIN_VALID_SECONDS and lease not in self.cancelled:
+            now = time.monotonic()
+            if deadline is not None:
+                ttl = deadline - now
+            if 0 < ttl <= PIN_VALID_SECONDS and lease not in self.cancelled:
                 self.cancelled.add(lease)
-                heappush(self.deadlines, (expires, lease))
+                heappush(self.deadlines, (now + max(ttl, UNPIN_FENCE_SECONDS), lease))
             for slot in self.pins.pop(lease, ()):
                 self.refs[slot] -= 1
                 if self.refs[slot] == 0:
                     del self.refs[slot]
+                    self._pending_release_by_pool[slot[0]].discard(slot[1])
                     self.pinned_slots_by_pool[slot[0]] -= 1
                     if slot in self.by_slot:
                         self.resident_pinned_slots_by_pool[slot[0]] -= 1
+                    orphan_keys = self._orphan_keys_by_slot.pop(slot, None)
+                    if orphan_keys is not None:
+                        for orphan_key in orphan_keys:
+                            entries = self._orphaned_by_key.get(orphan_key)
+                            if entries is None:
+                                continue
+                            entries[:] = [
+                                (gen, orphan_slot)
+                                for gen, orphan_slot in entries
+                                if orphan_slot != slot
+                            ]
+                            if not entries:
+                                self._orphaned_by_key.pop(orphan_key, None)
+
+    @contextmanager
+    def unpublishing_keys(self, keys, max_gen: int | None = None):
+        """Unpublish evicted keys up front so their free needs no slot scan.
+
+        Slots still pinned by remote readers are remembered per pool, letting
+        release() filter them on-device instead of copying batches to host.
+        """
+        with self.lock:
+            changes = set()
+            for key in keys:
+                orphans = self._orphaned_by_key.get(key)
+                if orphans:
+                    keep = []
+                    for old_gen, old_slot in orphans:
+                        if max_gen is not None and old_gen > max_gen:
+                            keep.append((old_gen, old_slot))
+                            continue
+                        orphan_keys = self._orphan_keys_by_slot.get(old_slot)
+                        if orphan_keys is not None:
+                            orphan_keys.discard(key)
+                            if not orphan_keys:
+                                self._orphan_keys_by_slot.pop(old_slot, None)
+                        if self.refs[old_slot] > 0:
+                            self._pending_release_by_pool[old_slot[0]].add(old_slot[1])
+                    if keep:
+                        self._orphaned_by_key[key] = keep
+                    else:
+                        self._orphaned_by_key.pop(key, None)
+                if max_gen is not None and self._key_gen.get(key, 0) > max_gen:
+                    continue
+                records = self.catalog.pop(key, None)
+                self._key_gen.pop(key, None)
+                if records is None:
+                    continue
+                for name, (_row, slot) in records.items():
+                    owners = self.by_slot.get(slot)
+                    if owners is not None:
+                        owners.discard((key, name))
+                        if not owners:
+                            del self.by_slot[slot]
+                            self.tracked_by_pool[slot[0]] -= 1
+                            if self.refs[slot] > 0:
+                                self.resident_pinned_slots_by_pool[slot[0]] -= 1
+                    changes.add(key)
+                    if self.refs[slot] > 0:
+                        self._pending_release_by_pool[slot[0]].add(slot[1])
+            if changes:
+                self.on_change(changes)
+        prev_deferred = self._evict_deferred_by_pool
+        self._evict_deferred_by_pool = defaultdict(set)
+        try:
+            yield
+        finally:
+            self._evict_deferred_by_pool = prev_deferred
 
     def release(self, pool: PoolName, batches, kwargs) -> None:
         release = self.releasers[pool]
+        if self._evict_deferred_by_pool is not None:
+            # Only the scheduler adds IDs. The control thread can remove them
+            # on unpin, so snapshot a nonempty set under the lock.
+            deferred_here = self._evict_deferred_by_pool[pool]
+            pinned_ids = self._pending_release_by_pool[pool]
+            if not pinned_ids and not deferred_here:
+                release(*batches, **kwargs)
+                return
+            sample = next((b for b in batches if b.numel()), None)
+            if sample is None:
+                return
+            with self.lock:
+                active_candidates = sorted(pinned_ids)
+            matched_candidates: list[int] = []
+            if active_candidates:
+                cand_t = torch.tensor(
+                    active_candidates, dtype=sample.dtype, device=sample.device
+                )
+                present = torch.zeros(
+                    len(active_candidates), dtype=torch.bool, device=sample.device
+                )
+                for batch in batches:
+                    if batch.numel():
+                        present |= torch.isin(cand_t, batch)
+                matched_candidates = [
+                    pid
+                    for pid, hit in zip(
+                        active_candidates, present.tolist(), strict=True
+                    )
+                    if hit
+                ]
+            # Decide pin state and defer under the lock: an unpin racing the
+            # presence check must either keep the slot deferred (drain frees it)
+            # or release it inline here, never lose or prematurely defer it.
+            with self.lock:
+                for pid in matched_candidates:
+                    pinned_ids.discard(pid)
+                    if self.refs[(pool, pid)] > 0:
+                        deferred_here.add(pid)
+                        slot = (pool, pid)
+                        if slot not in self.deferred:
+                            self.deferred[slot] = (
+                                torch.tensor(
+                                    [pid], dtype=sample.dtype, device=sample.device
+                                ),
+                                kwargs,
+                            )
+                to_filter = sorted(deferred_here)
+            if not to_filter:
+                release(*batches, **kwargs)
+                return
+            pinned_t = torch.tensor(to_filter, dtype=sample.dtype, device=sample.device)
+            ready = []
+            for batch in batches:
+                if not batch.numel():
+                    continue
+                filtered = batch[~torch.isin(batch, pinned_t)]
+                if filtered.numel():
+                    ready.append(filtered)
+            if ready:
+                release(*ready, **kwargs)
+            return
         if not self.tracked_by_pool[pool] and not self.pinned_slots_by_pool[pool]:
             release(*batches, **kwargs)
             return
@@ -174,15 +346,21 @@ class SlotGuard:
                     owners = self.by_slot.pop(slot, None)
                     if owners is not None:
                         self.tracked_by_pool[pool] -= 1
-                        if self.refs[slot]:
+                        if self.refs[slot] > 0:
                             self.resident_pinned_slots_by_pool[pool] -= 1
                         for key, name in owners:
                             del self.catalog[key][name]
                             if not self.catalog[key]:
                                 del self.catalog[key]
+                                self._key_gen.pop(key, None)
                             changes.add(key)
                     if self.refs[slot]:
-                        self.deferred[slot] = (batch[position : position + 1], kwargs)
+                        self._pending_release_by_pool[pool].discard(value)
+                        if slot not in self.deferred:
+                            self.deferred[slot] = (
+                                batch[position : position + 1],
+                                kwargs,
+                            )
                     else:
                         reusable.append(position)
                 if reusable:
@@ -213,6 +391,9 @@ class SlotGuard:
                 self.by_slot.clear()
                 self.tracked_by_pool.clear()
                 self.resident_pinned_slots_by_pool.clear()
+                self._key_gen.clear()
+                self._orphaned_by_key.clear()
+                self._orphan_keys_by_slot.clear()
                 self.on_change(old_keys)
                 return
             if self.pinned_slots_by_pool[pool]:
@@ -227,8 +408,25 @@ class SlotGuard:
                     self.catalog[key].pop(name, None)
                     if not self.catalog[key]:
                         del self.catalog[key]
+                        self._key_gen.pop(key, None)
                     changed.add(key)
             self.resident_pinned_slots_by_pool[pool] = 0
+            for orphan_key in list(self._orphaned_by_key):
+                entries = self._orphaned_by_key[orphan_key]
+                keep = []
+                for gen, orphan_slot in entries:
+                    if orphan_slot[0] != pool:
+                        keep.append((gen, orphan_slot))
+                        continue
+                    orphan_keys = self._orphan_keys_by_slot.get(orphan_slot)
+                    if orphan_keys is not None:
+                        orphan_keys.discard(orphan_key)
+                        if not orphan_keys:
+                            self._orphan_keys_by_slot.pop(orphan_slot, None)
+                if keep:
+                    self._orphaned_by_key[orphan_key] = keep
+                else:
+                    self._orphaned_by_key.pop(orphan_key, None)
             self.deferred = {
                 slot: value for slot, value in self.deferred.items() if slot[0] != pool
             }
@@ -362,7 +560,13 @@ class PeerTier:
         self.publish_worker = ThreadPoolExecutor(1, thread_name_prefix="peer-publish")
         self.unpin_worker = ThreadPoolExecutor(1, thread_name_prefix="peer-unpin")
         self.imported_descriptors: dict[str, tuple[str, dict]] = {}
-        self.control = ControlService(endpoint, self._dispatch, config.get("tls"))
+        self._peer_clock: dict[str, tuple[str, float, float]] = {}
+        self.control = ControlService(
+            endpoint,
+            self._dispatch,
+            config.get("tls"),
+            on_reply_failed=self._on_control_reply_failed,
+        )
 
     def _index_pools(self, params):
         pools_by_source: dict[PoolName, set[PoolName]] = {}
@@ -446,6 +650,24 @@ class PeerTier:
             self.control.client_tls,
         )
 
+    @staticmethod
+    def _resolve_ttl_and_deadline(
+        message: dict, identity: str | None = None
+    ) -> tuple[float, float | None]:
+        if "deadline_identity" in message:
+            if identity is None or message["deadline_identity"] != identity:
+                raise ValueError("Peer instance identity mismatch")
+            if "deadline" not in message:
+                raise ValueError("Missing Pin deadline")
+            return 0.0, float(message["deadline"])
+        if "ttl" in message:
+            return float(message["ttl"]), None
+        return float(message["expires"]) - time.time(), None
+
+    def _on_control_reply_failed(self, message: dict) -> None:
+        if message.get("action") == "pin" and isinstance(message.get("lease"), str):
+            self.guard.unpin(message["lease"], PIN_VALID_SECONDS)
+
     def _dispatch(self, message: dict) -> dict:
         if message["domain"] != self.domain or message["layout"] != self.layout_id:
             raise ValueError("Peer domain or layout mismatch")
@@ -454,13 +676,28 @@ class PeerTier:
             full_pages, pages = self.guard.restorable(
                 message["keys"], self.full_pools, self.terminal_pools
             )
-            return {"full_pages": full_pages, "pages": pages}
+            return {
+                "full_pages": full_pages,
+                "pages": pages,
+                "identity": self.identity,
+                "server_mono": time.monotonic(),
+            }
         if action == "unpin":
-            self.guard.unpin(message["lease"], message["expires"])
+            if (
+                "deadline_identity" in message
+                and message["deadline_identity"] != self.identity
+            ):
+                return {}
+            ttl, deadline = self._resolve_ttl_and_deadline(message, self.identity)
+            self.guard.unpin(message["lease"], ttl, deadline=deadline)
             return {}
         if action == "pin":
+            ttl, deadline = self._resolve_ttl_and_deadline(message, self.identity)
             rows = self.guard.pin(
-                message["lease"], message["expires"], message["transfers"]
+                message["lease"],
+                ttl,
+                message["transfers"],
+                deadline=deadline,
             )
             response = {"rows": rows, "identity": self.identity}
             if message.get("known_identity") != self.identity:
@@ -473,10 +710,17 @@ class PeerTier:
     ) -> list[LookupCoverage]:
         def probe_worker(worker: str) -> LookupCoverage:
             available, valid_ends = [], []
+            endpoint = self.peers[worker]
             try:
-                response = self._call(self.peers[worker], "lookup", keys=hashes)
+                response = self._call(endpoint, "lookup", keys=hashes)
                 available = list(range(1, response["full_pages"] + 1))
                 valid_ends = response["pages"]
+                if "identity" in response and "server_mono" in response:
+                    self._peer_clock[endpoint] = (
+                        response["identity"],
+                        float(response["server_mono"]),
+                        time.monotonic(),
+                    )
             except (OSError, ValueError):
                 logger.debug("Supernode lookup failed for %s", worker, exc_info=True)
             return LookupCoverage(available, valid_ends)
@@ -505,7 +749,6 @@ class PeerTier:
     def _restore(self, transfers, endpoint: str, ready: TransferReady) -> bool:
         self.device_module.set_device(self.device)
         lease = uuid4().hex
-        expires = time.time() + PIN_VALID_SECONDS - 2
         identity, buffers = self.imported_descriptors.get(endpoint, (None, None))
         stream = self.device_module.Stream()
         # Prepare local rows outside the source pin window.
@@ -515,14 +758,21 @@ class PeerTier:
             for t in transfers
         }
         try:
-            grant = self._call(
-                endpoint,
-                "pin",
-                expires=expires,
-                lease=lease,
-                known_identity=identity,
-                transfers={t.name: t.keys for t in transfers},
-            )
+            pin_fields: dict[str, Any] = {
+                "ttl": PIN_VALID_SECONDS,
+                "expires": time.time() + PIN_VALID_SECONDS,
+                "lease": lease,
+                "known_identity": identity,
+                "transfers": {t.name: t.keys for t in transfers},
+            }
+            peer_clock = self._peer_clock.get(endpoint)
+            if peer_clock is not None:
+                clock_id, server_mono, local_mono = peer_clock
+                pin_fields["deadline_identity"] = clock_id
+                pin_fields["deadline"] = (
+                    server_mono + (time.monotonic() - local_mono) + PIN_VALID_SECONDS
+                )
+            grant = self._call(endpoint, "pin", **pin_fields)
             if grant["identity"] != identity:
                 if identity is not None:
                     # Only the copy worker uses these mappings, after the last
@@ -553,14 +803,20 @@ class PeerTier:
                 # A failed fence cannot return destination slots to inference.
                 logger.exception("Peer transfer stream failed to quiesce")
                 os._exit(1)
-            self.unpin_worker.submit(self._release, endpoint, lease, expires)
+            self.unpin_worker.submit(self._release, endpoint, lease)
 
-    def _release(self, endpoint: str, lease: str, expires: float) -> None:
+    def _release(self, endpoint: str, lease: str) -> None:
         for delay in (0, 0.02, 0.1, 0.5):
             if delay:
                 time.sleep(delay)
             try:
-                self._call(endpoint, "unpin", lease=lease, expires=expires)
+                self._call(
+                    endpoint,
+                    "unpin",
+                    lease=lease,
+                    ttl=PIN_VALID_SECONDS,
+                    expires=time.time() + PIN_VALID_SECONDS,
+                )
                 return
             except (OSError, ValueError):
                 continue

@@ -41,9 +41,10 @@ def create_unified_cache_linker(
     components: set[ComponentType],
     forward_stream: torch.cuda.Stream | None = None,
 ) -> UnifiedCacheLinker:
-    load_mode, prefetch_policy, prefetch_async_lookup, backend_config = (
-        parse_linker_load_options(config)
-    )
+    options, backend_config = parse_linker_load_options(config)
+    load_mode = options.load_mode
+    prefetch_policy = options.prefetch_policy
+    prefetch_async_lookup = options.prefetch_async_lookup
     extra_config = backend_config
     if backend == "dynamic":
         config = UnifiedCacheLinkerConfig.from_dict(
@@ -115,4 +116,5 @@ def create_unified_cache_linker(
     linker.prefetch_policy = prefetch_policy
     if prefetch_async_lookup is not None or not isinstance(linker_cls, type):
         linker.prefetch_async_lookup = effective_async_lookup
+    linker.prefetch_lookahead = options.prefetch_lookahead
     return linker

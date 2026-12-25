@@ -614,6 +614,13 @@ class Req(ReqDllmMixin):
         # Buffer-mode host memory is transport staging, not an L2 cache tier.
         self.host_hit_is_storage = False
         self.storage_prefetch_retry_attempts = 0
+        # True when prefetch-on-arrival was deferred because the admission
+        # queue was backed up; the prefetch fires once the request enters the
+        # lookahead window instead.
+        self.external_prefetch_pending = False
+        # HBM tokens the last prefetch attempt could not fit; the lookahead
+        # gate waits for this much room before firing the re-armed prefetch.
+        self.external_prefetch_min_hbm_tokens = 0
         self.staged_prefetch_plan: Optional[StagedPrefetchPlan] = None
         # The tree lock this request holds; None while it runs on a session
         # slot's record or holds no lock.
