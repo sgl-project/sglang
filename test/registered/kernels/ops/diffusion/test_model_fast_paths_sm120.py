@@ -201,5 +201,72 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# SANA-WM -- spatial depthwise GLU and dense temporal K on SM120
+# -------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_sana_wm_spatial_glu_runs_on_sm120(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits.sana_blocks import layers as wm
+
+    torch.manual_seed(606)
+    module = wm.GLUMBConvTemp(2240, 6720, t_kernel_size=3).cuda().bfloat16()
+    for parameter in module.parameters():
+        parameter.normal_(std=0.05)
+    x = torch.randn(2, 2240, 22, 40, device="cuda", dtype=torch.bfloat16)
+    conv_post = BitExactFusionGate("test SANA-WM conv post", per_signature=True)
+    spatial = BitExactFusionGate("test SANA-WM spatial glu", per_signature=True)
+    monkeypatch.setattr(wm, "_SANA_WM_CONV_POST", conv_post)
+    monkeypatch.setattr(wm, "_SANA_WM_SPATIAL_GLU", spatial)
+    expected = module._spatial_glu_reference(x)
+    with patch.object(
+        wm.diffusion_ops,
+        "sana_wm_spatial_glu",
+        wraps=wm.diffusion_ops.sana_wm_spatial_glu,
+    ) as fused:
+        actual = module._spatial_glu(x)
+    assert fused.call_count == 1
+    assert conv_post.verified and not conv_post.disabled
+    assert spatial.verified and not spatial.disabled
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@torch.no_grad()
+def test_sana_wm_dense_temporal_k_runs_on_sm120(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits.sana_blocks import attention as wm
+
+    torch.manual_seed(77)
+    model = wm.BidirectionalGDNUCPESinglePathLiteLA.__new__(
+        wm.BidirectionalGDNUCPESinglePathLiteLA
+    )
+    nn.Module.__init__(model)
+    conv = wm._ShortConvolution(2240, 4).cuda().bfloat16()
+    conv.weight.normal_(std=0.1)
+    frames, height, width = 4, 22, 40
+    storage = torch.empty(
+        1,
+        frames * height * width,
+        3,
+        2240,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    x = storage[:, :, 1, :]
+    x.normal_()
+    gate = BitExactFusionGate("test SANA-WM temporal K", per_signature=True)
+    monkeypatch.setattr(wm, "_SANA_WM_TEMPORAL_K", gate)
+    expected = model._temporal_short_conv(x, conv, (frames, height, width))
+    with patch.object(
+        wm.diffusion_ops,
+        "sana_wm_bidirectional_short_conv",
+        wraps=wm.diffusion_ops.sana_wm_bidirectional_short_conv,
+    ) as fused:
+        actual = model._dense_temporal_k(x, conv, (frames, height, width))
+    assert fused.call_count == 1
+    assert gate.verified and not gate.disabled
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

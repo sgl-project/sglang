@@ -573,7 +573,7 @@ _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
 _register("fused_silu_mul_bitexact", KernelBackend.TRITON, op="silu_mul")
 _register("fused_silu_temporal_pad", KernelBackend.KDA, op="silu_temporal_pad")
-_register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM10X)
+_register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM100_PLUS)
 _register(
     "fused_situ_softcap_mul_bitexact", KernelBackend.TRITON, op="situ_softcap_mul"
 )

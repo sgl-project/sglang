@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.embeddings import get_1d_rotary_pos_embed
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -389,7 +390,7 @@ class GLUMBConvTemp(nn.Module):
             or type(layer.conv) is not nn.Conv2d
             or layer.act is not None
             or torch.version.hip is not None
-            or torch.cuda.get_device_capability(hidden.device) != (10, 0)
+            or not current_arch().is_sm_at_least(10)
         ):
             return reference()
         conv = layer.conv
