@@ -339,6 +339,7 @@ mod tests {
             args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
             messages: None,
             tools: None,
+            messages_json: None,
         };
         assert_eq!(
             formatter.render_prompt(&request).unwrap().as_str(),
