@@ -471,7 +471,6 @@ class IndexerKPool(MultiPlatformOp):
         self,
         key,
         gate_score,
-        positions,
         forward_batch,
         layer_id,
         metadata,
@@ -708,7 +707,6 @@ class IndexerKPool(MultiPlatformOp):
             return self._compress_write_extend(
                 key=key,
                 gate_score=gate_score,
-                positions=positions,
                 forward_batch=forward_batch,
                 layer_id=layer_id,
                 metadata=metadata,
@@ -817,16 +815,9 @@ class IndexerKPool(MultiPlatformOp):
         return key
 
     def _full_topk_for_short_sequence(
-        self, metadata: BaseIndexerMetadata, device: torch.device
+        self, metadata: BaseIndexerMetadata
     ) -> torch.Tensor:
-        seq_lens_expanded = metadata.get_seqlens_expanded()
-        dummy_logits = torch.zeros(
-            seq_lens_expanded.shape[0],
-            self.index_topk,
-            dtype=torch.float32,
-            device=device,
-        )
-        topk_full = metadata.topk_transform(dummy_logits, self.index_topk)
+        topk_full = metadata.trivial_topk(self.index_topk)
         if self.index_kpool == 1:
             return topk_full
         padding = torch.full(
@@ -1243,8 +1234,9 @@ class IndexerKPool(MultiPlatformOp):
         for rows in row_chunks:
             if kv_fp8 is None:
                 # No pooled keys yet: every row scores an empty key set.
+                # Width 4 keeps stride(0) % 4 == 0 for top-k v2's 16B loads.
                 logits = torch.empty(
-                    (rows.stop - rows.start, 0),
+                    (rows.stop - rows.start, 4),
                     dtype=torch.float32,
                     device=q_fp8.device,
                 )
@@ -1660,7 +1652,7 @@ class IndexerKPool(MultiPlatformOp):
         if not return_indices:
             return None
 
-        return self._full_topk_for_short_sequence(metadata, x.device)
+        return self._full_topk_for_short_sequence(metadata)
 
     def forward_k_only(
         self,

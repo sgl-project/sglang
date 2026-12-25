@@ -135,18 +135,34 @@ def can_use_linear_gelu_static(linear: Any) -> bool:
 _VERDICTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
+# On SM12.x, cublasLt's GELU epilogue picks a slower tile schedule than
+# GEMM + native GELU for small token counts whose intermediate fits inside L2
+# (e.g. FLUX text stream M=512, N=12288). Once M >= 2048 and the BF16/FP16
+# intermediate reaches >= 50 MB (M * N >= 25_000_000), eliminating the GDDR7
+# round-trip makes the fused epilogue consistently faster across production
+# image and video DiT up-projections.
+_SM120_MIN_M = 2048
+_SM120_MIN_OUTPUT_ELEMENTS = 25_000_000
+
+
 def _vendor_gelu_epilogue_is_slow() -> bool:
-    """Archs whose vendor BLAS picks a GELU epilogue slower than GEMM + GELU."""
+    """Archs whose vendor BLAS GELU epilogue is slower than GEMM + GELU at every M."""
     arch = current_arch()
-    # Measured: cublasLt on SM120 loses to GEMM + the native GELU kernel for the
-    # FLUX production shape (1, 512, 3072 -> 12288); SM90 dispatch is unchanged.
-    if arch.is_sm_at_least(12):
-        return True
     # Measured on gfx1250: hipBLASLt runs the epilogue as a Tensile MT32x16x32
     # kernel ~13x slower than GEMM + GELU at every M (249 ms vs 19 ms at M=90000).
-    # `is_sm_at_least` answers for NVIDIA only, so HIP needs its own branch.
     hip = arch.hip
     return hip is not None and hip.gcn_arch.startswith("gfx12")
+
+
+def _shape_benefits_from_gelu_epilogue(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether cublasLt's GELU epilogue beats GEMM + GELU for ``(x, weight)`` on this arch."""
+    if not current_arch().is_sm_at_least(12):
+        return True
+    if x.ndim < 2 or x.shape[-1] <= 0 or weight.ndim != 2:
+        return False
+    m = x.numel() // x.shape[-1]
+    n = weight.shape[0]
+    return m >= _SM120_MIN_M and m * n >= _SM120_MIN_OUTPUT_ELEMENTS
 
 
 def _input_independent_ok(linear: Any) -> bool:
@@ -164,7 +180,10 @@ def can_use_linear_gelu(linear: Any, x: torch.Tensor) -> bool:
     # the epilogue reads the base weight only; an active adapter needs the forward
     if isinstance(linear, BaseLayerWithLoRA) and linear.lora_active:
         return False
-    if getattr(linear, "weight", None) is None or x.dtype != linear.weight.dtype:
+    weight = getattr(linear, "weight", None)
+    if weight is None or x.dtype != weight.dtype:
+        return False
+    if not _shape_benefits_from_gelu_epilogue(x, weight):
         return False
     if torch.compiler.is_compiling():
         # dynamo guards on the cache's size, so reading it recompiles per linear

@@ -50,6 +50,18 @@ def _swa_per_token(mr):
     return mc.get_swa_num_kv_heads(1) * (mc.swa_head_dim + mc.swa_v_head_dim) * KV_SIZE
 
 
+def _eagle_swa_pool_sizes(mr, available):
+    mr.spec_algorithm.is_eagle.return_value = True
+    mr.spec_algorithm.is_none.return_value = False
+    mr.spec_aux_config.eagle_draft_num_layers = 1
+    mr.spec_aux_config.eagle_draft_swa_num_layers = 1
+
+    with mock_cpu_env():
+        cfg = _make_configurator(mr)
+        config = cfg.calculate_pool_sizes(available, page_size=1)
+    return config
+
+
 def _actual_memory_used(mr, config):
     """Compute actual memory consumed by the pool sizes in config."""
     mc = mr.model_config
@@ -362,9 +374,8 @@ class TestHybridSWAConfigurator(CustomTestCase):
             int(config.full_max_total_num_tokens * 0.5),
         )
 
-    def test_swa_request_cap_accounts_for_spec_topk_page_rounding(self):
-        available = 1_000_000
-        mr = _make_model_runner(
+    def _spec_swa_runner(self, *, page_size, disable_overlap_schedule):
+        return _make_model_runner(
             self,
             is_hybrid_swa=True,
             full_attention_layer_ids=[0],
@@ -374,14 +385,18 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disable_radix_cache=True,
             chunked_prefill_size=4,
             sliding_window_size=8,
-            page_size=4,
+            page_size=page_size,
             max_running_requests=2,
             speculative_algorithm="EAGLE",
             speculative_num_steps=3,
             speculative_eagle_topk=2,
             speculative_num_draft_tokens=5,
-            disable_overlap_schedule=True,
+            disable_overlap_schedule=disable_overlap_schedule,
         )
+
+    def test_swa_request_cap_accounts_for_spec_topk_page_rounding(self):
+        available = 1_000_000
+        mr = self._spec_swa_runner(page_size=4, disable_overlap_schedule=True)
         with mock_cpu_env():
             cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=4)
@@ -396,24 +411,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         # decode_alloc = reach = 2 * max(6, 5) = 12 (page 1); per req = trailing
         # 29 + 12 = 41; cap = 41 * 2 + 2 chunks * 4 + page 1 = 91.
         available = 1_000_000
-        mr = _make_model_runner(
-            self,
-            is_hybrid_swa=True,
-            full_attention_layer_ids=[0],
-            swa_attention_layer_ids=[1],
-            swa_num_kv_heads=4,
-            swa_full_tokens_ratio=0.5,
-            disable_radix_cache=True,
-            chunked_prefill_size=4,
-            sliding_window_size=8,
-            page_size=1,
-            max_running_requests=2,
-            speculative_algorithm="EAGLE",
-            speculative_num_steps=3,
-            speculative_eagle_topk=2,
-            speculative_num_draft_tokens=5,
-            disable_overlap_schedule=False,
-        )
+        mr = self._spec_swa_runner(page_size=1, disable_overlap_schedule=False)
         with mock_cpu_env():
             cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
@@ -436,14 +434,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             page_size=1,
             max_running_requests=2,
         )
-        mr.spec_algorithm.is_eagle.return_value = True
-        mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
-        mr.spec_aux_config.eagle_draft_swa_num_layers = 1
-
-        with mock_cpu_env():
-            cfg = _make_configurator(mr)
-            config = cfg.calculate_pool_sizes(available, page_size=1)
+        config = _eagle_swa_pool_sizes(mr, available)
 
         full_tokens = config.full_max_total_num_tokens
         swa_tokens = config.swa_max_total_num_tokens
@@ -958,14 +949,7 @@ class TestEagleConfigurator(CustomTestCase):
             swa_v_head_dim=32,
             swa_full_tokens_ratio=ratio,
         )
-        mr.spec_algorithm.is_eagle.return_value = True
-        mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
-        mr.spec_aux_config.eagle_draft_swa_num_layers = 1
-
-        with mock_cpu_env():
-            cfg = _make_configurator(mr)
-            config = cfg.calculate_pool_sizes(available, page_size=1)
+        config = _eagle_swa_pool_sizes(mr, available)
 
         full_tokens = config.full_max_total_num_tokens
         swa_tokens = config.swa_max_total_num_tokens
@@ -1176,6 +1160,20 @@ class TestDflashDraftKvBudget(CustomTestCase):
             charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
         )
 
+    def test_draft_kv_ring_is_charged_only_on_the_stage_with_the_draft(self):
+        """Only the last PP stage builds the draft, so only it pays for the ring."""
+        with mock_cpu_env(tp_size=4):
+            config = self._ring_target_configurator(
+                page_size=64, mha=True, max_running_requests=32
+            )
+            with get_spec().override(speculative_dflash_draft_kv_ring=True):
+                charged = config._dflash_draft_kv_ring_bytes()
+                config.pp_size = 2
+                for is_last_rank, expected in ((True, charged), (False, 0)):
+                    config.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
+                    self.assertEqual(config._dflash_draft_kv_ring_bytes(), expected)
+        self.assertGreater(charged, 0)
+
     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
         """The HybridSWA budget must charge the DFLASH draft pool."""
         available = 10_000_000
@@ -1381,6 +1379,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         *,
         npu=False,
         draft_stages=0,
+        encoder_replay=False,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -1396,7 +1395,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         _publish_config(
             self,
             dsv4_attn_backend="flashmla",
-            enable_encoder_swa_bounded_replay=False,
+            enable_encoder_swa_bounded_replay=encoder_replay,
             page_size=page_size,
             max_running_requests=2,
             speculative_algorithm="DSPARK" if draft_stages else None,
@@ -1404,7 +1403,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             speculative_dspark_block_size=5 if draft_stages else None,
             disaggregation_mode="null",
             disaggregation_decode_extra_slots=0,
-            chunked_prefill_size=None,
+            chunked_prefill_size=256 if encoder_replay else None,
             enable_hisparse=False,
         )
         mr.server_args = get_server_args()
@@ -1436,8 +1435,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             planner = pool_configurator.create_memory_pool_configurator(mr)
             # Isolate global KV and its request-scoped pair state. SWA's existing
             # ratio/cap/replay tests above cover its separate budget contract.
-            planner.swa_cap_tokens = 0
-            planner.request_window_bytes = 0
+            if not encoder_replay:
+                planner.swa_cap_tokens = 0
+                planner.request_window_bytes = 0
             planner.bytes_per_full_token = planner._get_bytes_per_full_token()
             yield planner
 
@@ -1584,6 +1584,48 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             # A5 also rounds the three banks plus both guards to full rings.
             planner.ring_sizes[2] = 8
             self.assertEqual(planner._get_c2_state_fixed_bytes(2), 40 * 2 * 512 * 4)
+
+    def test_npu_replay_budget_covers_workspace(self):
+        """Captured workspace must fit the A5 request-window budget."""
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
+        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+            NPURequestWindowMemory,
+        )
+        from sglang.srt.mem_cache.dsv41_request_window import RequestWindowSpec
+
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.mem_cache.dsv41_request_window.request_window_workspace_rows",
+                return_value=16384,
+            ),
+            self._planner(
+                "v41",
+                None,
+                128,
+                128,
+                [1, 2, 2],
+                [0, 1],
+                npu=True,
+                encoder_replay=True,
+            ) as planner,
+        ):
+            layout = NPUDSV4KVLayout.V41_SWA_FP8
+            dim, dtype = layout.kv_info(448, 64)
+            spec = RequestWindowSpec.create(
+                num_slots=3,
+                layers=3,
+                page_size=128,
+                capacity=128,
+                workspace_rows=16384,
+                kv_layout=layout,
+                flat_row_bytes=dim * dtype.itemsize,
+            )
+            memory = NPURequestWindowMemory(spec, dtype=dtype, device="cpu")
+            self.assertGreaterEqual(planner.request_window_bytes, memory.nbytes)
 
     def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"

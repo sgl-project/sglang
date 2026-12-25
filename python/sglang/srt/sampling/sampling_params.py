@@ -204,6 +204,12 @@ def validate_custom_params(custom_params: Any) -> None:
     # msgpack IPC, and custom logit processors read it as a dict.
     try:
         msgspec.convert(custom_params, Dict[str, CustomParamValue])
+        # convert accepts arbitrary Python ints, but scheduler IPC cannot.
+        msgspec.msgpack.encode(custom_params)
+    except OverflowError:
+        raise ValueError(
+            "custom_params integers must be in the MessagePack range [-2**63, 2**64 - 1]"
+        ) from None
     except msgspec.ValidationError as e:
         raise ValueError(
             "custom_params must be an object whose values are scalars, "
@@ -263,6 +269,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     sampling_seed: Optional[int] = None
     custom_params: Optional[Dict[str, CustomParamValue]] = None
     watermark: Optional[WatermarkRequestConfig] = None
+    stop_token_ids_only: bool = False
 
     # --- Internal fields (populated by __post_init__ or normalize(), not API-facing) ---
     stop_strs: Optional[Union[str, List[str]]] = None  # from stop
@@ -306,6 +313,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.n = self.n if self.n is not None else 1
         self.ignore_eos = self.ignore_eos if self.ignore_eos is not None else False
+        self.stop_token_ids_only = (
+            self.stop_token_ids_only if self.stop_token_ids_only is not None else False
+        )
+        if self.stop_token_ids_only and (self.ignore_eos or not self.stop_token_ids):
+            raise ValueError(
+                "stop_token_ids_only requires explicit stop_token_ids and ignore_eos=False."
+            )
         self.skip_special_tokens = (
             self.skip_special_tokens if self.skip_special_tokens is not None else True
         )

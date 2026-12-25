@@ -61,6 +61,7 @@ class TestRoutedExpertsStartLenMultimodal(CustomTestCase):
             return_sampling_mask=False,
             is_prefill_only=False,
             return_logprob=False,
+            eviction_request=None,
         )
         scheduler._create_generation_req.return_value = req
         with (

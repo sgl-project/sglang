@@ -43,7 +43,7 @@ def _worker() -> int:
     from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
         IPC_A2A,
     )
-    from sglang.multimodal_gen.runtime.layers.usp import (
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
         _usp_input_all_to_all,
         _usp_output_all_to_all,
     )

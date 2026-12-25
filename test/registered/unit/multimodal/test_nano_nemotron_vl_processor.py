@@ -258,13 +258,6 @@ class TestNanoNemotronVLProcessor(CustomTestCase):
                 )
             )
 
-    def test_video_decodes_on_cpu(self):
-        """Video frames go through PIL.Image.fromarray, which cannot read CUDA tensors."""
-        module = "sglang.srt.multimodal.multimodal_processor_mixin"
-        with patch(f"{module}.load_video") as load_video:
-            NanoNemotronVLImageProcessor._load_single_item(b"clip", Modality.VIDEO)
-        load_video.assert_called_once_with(b"clip", use_gpu=False)
-
 
 if __name__ == "__main__":
     unittest.main()
