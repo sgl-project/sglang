@@ -38,25 +38,31 @@ class TestHy4FlashIndexPoolDecodeTopK(CustomTestCase):
         tokens as a top-k over the -inf-padded full width, including rows with
         fewer groups than the budget and rows whose position runs past the
         scored width."""
-        for rows in (8, 64):
-            with self.subTest(rows=rows):
-                self._check_length_aware_selection(rows)
+        for rows, num_pages, group_width in (
+            (8, 48, 1),
+            (64, 48, 1),
+            (64, 1024, 8),
+        ):
+            with self.subTest(rows=rows, num_pages=num_pages, group_width=group_width):
+                self._check_length_aware_selection(rows, num_pages, group_width)
 
-    def _check_length_aware_selection(self, rows):
+    def _check_length_aware_selection(self, rows, num_pages=48, group_width=1):
         from flashinfer import top_k
         from flashinfer.topk import top_k_ragged_transform
 
         device = "cuda"
-        num_pages = 48
         num_groups = num_pages * PAGE // 4
-        pages = torch.randperm(rows * num_pages, device=device).view(rows, num_pages)
-        pages = (pages % 96).int()
+        bs = rows // group_width
+        req_pages = torch.randint(
+            0, 96, (bs, num_pages), device=device, dtype=torch.int32
+        )
+        pages = req_pages.repeat_interleave(group_width, dim=0).contiguous()
         buf = _index_cache(96, device)
         positions = torch.randint(0, num_pages * PAGE, (rows,), device=device)
         positions[0] = 1000  # 250 groups: fewer than the budget
         positions[1] = num_pages * PAGE + 4096  # past the scored width
         positions[2] = -1  # padded row with no tokens
-        row_to_batch = torch.arange(rows, device=device)
+        row_to_batch = (torch.arange(rows, device=device) // group_width) * group_width
         q = (torch.randn(rows, HEADS, 128, device=device) * 20).clamp(-448, 448)
         q = q.to(torch.float8_e4m3fn)
         w = torch.rand(rows, HEADS, device=device)

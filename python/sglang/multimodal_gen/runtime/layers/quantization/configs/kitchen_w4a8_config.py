@@ -11,16 +11,16 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.int8 import (
     ComfyInt8EmbeddingMethod,
     is_comfy_int8_embedding,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a8 import (
+    KitchenW4A8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a8 import (
-    KitchenW4A8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,

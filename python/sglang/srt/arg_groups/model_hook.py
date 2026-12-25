@@ -215,14 +215,33 @@ def handle_model_specific_adjustments(server_args: Any):
                 "compressed-KV family is only implemented on NPU."
             )
 
-    if cfg.enable_cp_decode_attn_tp:
+    if cfg.cp_decode_attn_mode is not None:
+        if not cfg.enable_prefill_cp:
+            raise ValueError("--cp-decode-attn-mode requires --enable-prefill-cp")
+        if cfg.cp_decode_attn_mode == "dp":
+            if not (
+                hf_config.model_type == "deepseek_v41"
+                and get_platform().is_sm90
+                and cfg.cp_strategy in (None, "interleave")
+                and cfg.tp_size > 1
+                and cfg.nnodes == 1
+                and cfg.dp_size == cfg.attn_dp_size == 1
+                and cfg.cp_kv_layout is None
+                and not cfg.enable_dsa_cache_layer_split
+                and not cfg.enable_kv_cache_sharding
+            ):
+                raise ValueError(
+                    "CP decode attention DP requires single-node SM90 DeepSeek-V4.1 "
+                    "with interleave CP, tp_size>1, dp_size=attn_dp_size=1, "
+                    "and replicated KV/index-K caches"
+                )
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
         )
 
         if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
             raise ValueError(
-                "--enable-cp-decode-attn-tp is only supported for models "
+                "--cp-decode-attn-mode is only supported for models "
                 "whose attention linears are replicated across CP ranks "
                 f"(attn_tp_size=1). Got {model_arch}; supported: "
                 f"{sorted(CP_DECODE_ATTN_TP_SUPPORTED_ARCHS)}."
@@ -364,7 +383,9 @@ def handle_model_specific_adjustments(server_args: Any):
             _validate_dsa_tbo_index_sharing(server_args, hf_config)
 
             if (
-                not get_platform().is_npu and not get_platform().is_xpu
+                not get_platform().is_npu
+                and not get_platform().is_xpu
+                and not get_platform().is_mlu
             ):  # CUDA or ROCm GPU
                 if cfg.enable_prefill_cp:
                     from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -539,33 +560,21 @@ def handle_model_specific_adjustments(server_args: Any):
         if get_platform().is_sm120:
             # FP8 wo_a stays opt-in on SM120: only recent DeepGEMM builds ship
             # the SM120 kernels, and deep_gemm_wrapper.configurer validates them.
-            if not envs.SGLANG_OPT_FP8_WO_A_GEMM.is_set():
-                envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
-            # The default top-k v2 path still requires unsupported resources.
-            if not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-                envs.SGLANG_OPT_USE_TOPK_V2.set(False)
-            if not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set(False)
-            if not envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.is_set():
-                envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set(False)
+            envs.SGLANG_OPT_FP8_WO_A_GEMM.set_if_unset(False)
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set_if_unset(False)
+            envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.set_if_unset(False)
             # Out of the box the indexer runs the TileLang kernel (works on
             # stock DeepGEMM); both knobs stay env-overridable so a DeepGEMM
             # build with SM120 attention support can opt into
             # fp8_paged_mqa_logits by setting them to 0.
-            if not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.is_set():
-                envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
-            if not envs.SGLANG_OPT_USE_TILELANG_INDEXER.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_INDEXER.set(True)
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set_if_unset(True)
+            envs.SGLANG_OPT_USE_TILELANG_INDEXER.set_if_unset(True)
         elif get_platform().is_hip:
             _configure_rocm_fp8_wo_a_gemm(model_config, cfg.download_dir)
-            if not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set(False)
-            if not envs.SGLANG_OPT_USE_TILELANG_MHC_POST.is_set():
-                envs.SGLANG_OPT_USE_TILELANG_MHC_POST.set(False)
-            if not envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.is_set():
-                envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.set(False)
-            if not envs.SGLANG_EAGER_INPUT_NO_COPY.is_set():
-                envs.SGLANG_EAGER_INPUT_NO_COPY.set(True)
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set_if_unset(False)
+            envs.SGLANG_OPT_USE_TILELANG_MHC_POST.set_if_unset(False)
+            envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.set_if_unset(False)
+            envs.SGLANG_EAGER_INPUT_NO_COPY.set_if_unset(True)
 
     elif model_arch in ["Xing4_0ForCausalLM"]:
         # Xing4_0 uses the TileLang mhc_pre/mhc_post kernels

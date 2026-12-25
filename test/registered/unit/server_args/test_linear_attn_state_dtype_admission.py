@@ -1,6 +1,4 @@
-"""SM100 FlashInfer admission follows effective SSM dtype without enabling
-unsupported ReplaySSM defaults.
-"""
+"""Linear-attention SSM state dtype admission on SM100 FlashInfer."""
 
 import unittest
 from contextlib import ExitStack
@@ -10,7 +8,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.arg_groups import attention_hook
-from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+from sglang.srt.arg_groups.attention_hook import (
+    handle_linear_attn_backend,
+)
 from sglang.srt.arg_groups.kimi_k3_hook import apply_kimi_k3_linear_attn_defaults
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig

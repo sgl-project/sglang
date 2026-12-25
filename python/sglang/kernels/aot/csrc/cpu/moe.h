@@ -164,6 +164,68 @@ inline void gelu_and_mul_stub(
 }
 
 template <typename scalar_t, typename input_t>
+inline void relu2_stub(scalar_t* __restrict__ out, const input_t* __restrict__ input, int64_t size) {
+  static_assert(
+      std::is_same_v<input_t, float> || std::is_same_v<input_t, scalar_t>,
+      "relu2_stub only supports input_t == float or input_t == scalar_t");
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+  const fVec zero = fVec(0.f);
+
+  int64_t d = 0;
+#pragma GCC unroll 4
+  for (; d <= size - bVec::size(); d += bVec::size()) {
+    auto [x0, x1] = load_float_vec2(input + d);
+    x0 = at::vec::maximum(x0, zero);
+    x1 = at::vec::maximum(x1, zero);
+    x0 = x0 * x0;
+    x1 = x1 * x1;
+    bVec out_vec = convert_from_float_ext<scalar_t>(x0, x1);
+    out_vec.store(out + d);
+  }
+  for (; d < size; ++d) {
+    float x_val = std::max(static_cast<float>(input[d]), 0.f);
+    out[d] = static_cast<scalar_t>(x_val * x_val);
+  }
+}
+
+template <typename scalar_t, typename input_t>
+inline void silu_and_mul_clamp_stub(
+    scalar_t* __restrict__ out,
+    const input_t* __restrict__ input,
+    const input_t* __restrict__ input2,
+    int64_t size,
+    const float swiglu_limit) {
+  static_assert(
+      std::is_same_v<input_t, float> || std::is_same_v<input_t, scalar_t>,
+      "silu_and_mul_clamp_stub only supports input_t == float or input_t == scalar_t");
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+  const fVec limit_v = fVec(swiglu_limit);
+  const fVec nlimit_v = fVec(-swiglu_limit);
+
+  int64_t d = 0;
+#pragma GCC unroll 4
+  for (; d <= size - bVec::size(); d += bVec::size()) {
+    auto [x0, x1] = load_float_vec2(input + d);
+    auto [y0, y1] = load_float_vec2(input2 + d);
+    x0 = at::vec::minimum(x0, limit_v);
+    x1 = at::vec::minimum(x1, limit_v);
+    y0 = at::vec::minimum(limit_v, at::vec::maximum(nlimit_v, y0));
+    y1 = at::vec::minimum(limit_v, at::vec::maximum(nlimit_v, y1));
+    x0 = fast_silu(x0) * y0;
+    x1 = fast_silu(x1) * y1;
+    bVec out_vec = convert_from_float_ext<scalar_t>(x0, x1);
+    out_vec.store(out + d);
+  }
+  for (; d < size; ++d) {
+    float x_val = std::min(static_cast<float>(input[d]), swiglu_limit);
+    float y_val = std::clamp(static_cast<float>(input2[d]), -swiglu_limit, swiglu_limit);
+    out[d] = static_cast<scalar_t>((x_val / (1.f + std::exp(-x_val))) * y_val);
+  }
+}
+
+template <typename scalar_t, typename input_t>
 inline void clamp_sigmoid_and_mul_stub(
     scalar_t* __restrict__ out, const input_t* __restrict__ input, int64_t size, const float alpha, const float limit) {
   static_assert(
@@ -217,6 +279,10 @@ inline void apply_moe_activation_tile(
   } else if (act_func == CPUActMethod::gelu_and_mul) {
     for (int64_t m = 0; m < m_size; ++m) {
       gelu_and_mul_stub(ic1_base + m * N + nb * block_n, C0 + m * block_n, C1 + m * block_n, block_n);
+    }
+  } else if (act_func == CPUActMethod::silu_and_mul_clamp) {
+    for (int64_t m = 0; m < m_size; ++m) {
+      silu_and_mul_clamp_stub(ic1_base + m * N + nb * block_n, C0 + m * block_n, C1 + m * block_n, block_n, limit);
     }
   } else if (act_func == CPUActMethod::swiglu) {
     for (int64_t m = 0; m < m_size; ++m) {

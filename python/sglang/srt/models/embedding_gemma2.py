@@ -50,13 +50,13 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.gemma4_audio import Gemma4AudioEncoder
 from sglang.srt.models.gemma4_causal import Gemma4MLP
 from sglang.srt.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
     Gemma4MultimodalEmbedder,
 )
-from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.models.gemma_common.gemma4_audio import Gemma4AudioEncoder
+from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import flatten_nested_list
@@ -373,12 +373,8 @@ class EmbeddingGemma2VocabParallelEmbedding(VocabParallelEmbedding):
         self.embed_scale: torch.Tensor
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if self.mm_token_ids:
-            for mm_id in self.mm_token_ids:
-                if (input_ids == mm_id).any():
-                    input_ids = torch.where(
-                        input_ids == mm_id, self.pad_token_id, input_ids
-                    )
+        for mm_id in self.mm_token_ids:
+            input_ids = torch.where(input_ids == mm_id, self.pad_token_id, input_ids)
         return super().forward(input_ids) * self.embed_scale.to(
             cast(torch.dtype, self.weight.dtype)
         )
