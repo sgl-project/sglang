@@ -32,7 +32,7 @@ than restating.
 - A cookbook PR should only touch: `docs/src/snippets/configs/<vendor>/*.jsx`
   (config + benchmarks), `docs/cookbook/**/*.mdx`, `docs/docs.json`,
   `docs/src/snippets/cookbook/model-index.jsx` (generated),
-  `docs/cookbook/<category>/intro.mdx` (vendor card), `docs/cards/logos/<vendor>.png`
+  `docs/src/snippets/cookbook/provider-marks.jsx` and `docs/cards/providers/*`
   (new vendor only). Flag stray files (`settings.local.json`, lockfiles, IDE configs).
 - Pages must be `.mdx`, not `.md`. Files end with a trailing newline. Check commit history
   for unrelated commits accidentally included.
@@ -41,8 +41,20 @@ than restating.
   (see `cookbook-add-model/references/engine-axis.md`); review them against that checklist.
 
 ### 2. Config quality (the per-model `config`)
-- Single `export const config = { ... }` literal — **no** function calls, spreads,
-  fragment refs, or IIFE (Mintlify re-evals at hydration → `ReferenceError`).
+- `export const config` is **self-contained**: a `{ ... }` literal, or an IIFE whose body
+  reads nothing at module scope. Mintlify re-evals the export at hydration with
+  module-level identifiers out of scope, so a call to, spread of, or reference to a
+  module-level helper or fragment → `ReferenceError`. A new autoregressive model config
+  is a plain literal; the IIFE form belongs to `commandBuilder` configs and to the
+  wrapped-legacy configs below.
+- **Wrapped-legacy configs** — `resolveCommand` + `cells: []`, header comment
+  `// Migrated from legacy …` — keep a page's original command generator verbatim behind
+  the shared engine. The shape exists only for pages carried over from the retired
+  per-model pickers: **flag `resolveCommand` on a new model page**. On an existing one
+  the cell-keyed items of this section and all of §3 do not apply (there are no cells,
+  and no verified badge); check instead that any edit to `generateCommand` or its
+  `options` is intended and described in the PR body, and that no option or dimension
+  id was renamed (next item). Rewriting one into cells is a `cookbook-migrate-model` PR.
 - No `!(x in y)` anywhere (Mintlify AST walker crashes) — use `obj.key === undefined`.
 - `supportedHardware` ⊆ `HARDWARE_CATALOG` (in `_deployment.jsx`) ∪ `config.hardware`. A
   model-specific GPU the shared catalog lacks must be declared in `config.hardware`
@@ -98,6 +110,8 @@ than restating.
   greyed "coming soon"; AMD was pruned or kept on purpose (not a leftover template family).
 
 ### 3. Cells / 5-dim matrix
+Skip this section for a wrapped-legacy config (§2) — its commands come from
+`resolveCommand`, not from cells.
 - Every cell `match` has EXACTLY the 5 keys (`hw`, `variant`, `quant`, `strategy`, `nodes`).
 - `env` / `flags` are flat literals (only `{{PLACEHOLDER}}` subst) — no shared
   `commonFlags` reference (Mintlify won't inline it).
@@ -194,10 +208,10 @@ than restating.
 - New page → `docs/docs.json` updated: under the right vendor group inside
   `navigation` → Cookbook → Autoregressive Models, root-relative, **no `.mdx`**:
   `cookbook/<category>/<Vendor>/<Model>`.
-- Homepage `<Card href>` in `docs/cookbook/<category>/intro.mdx` points to the vendor's
-  flagship; new vendors get a new `<Card>` + a logo at `docs/cards/logos/<vendor>.png` —
-  **940×525 RGBA transparent, icon-only (no wordmark)**, lowercase filename, tracked via
-  `git add -f` (`*.png` is gitignored repo-wide). Card order matches the `docs.json` nav order.
+- Category overviews (`docs/cookbook/autoregressive/intro.mdx`, `docs/cookbook/diffusion/intro.mdx`)
+  render from `model-index.jsx` and `provider-marks.jsx`. New vendors register their transparent mark
+  in `docs/src/snippets/cookbook/provider-marks.jsx` with artwork under `docs/cards/providers/`
+  (track PNGs via `git add -f` since `*.png` is gitignored repo-wide).
 - Don't change `docs/cookbook/intro.mdx` for individual model adds (top-level only).
 
 ### 9. Links & factual

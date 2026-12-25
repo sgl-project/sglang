@@ -4,48 +4,14 @@ from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
-from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
-NVIDIA_EXCLUDE_MODULES = [
-    "model.language_model.embed_tokens",
-    "model.language_model.layers.11.self_attn*",
-    "model.language_model.layers.11.mlp.gate",
-    "model.language_model.layers.11.mlp.shared_experts*",
-    "model.visual*",
-]
-
-RADIXARK_EXCLUDE_MODULES = [
-    "model.language_model.embed_tokens",
-    "model.language_model.layers.11.self_attn*",
-    "model.language_model.layers.11.mlp.gate",
-    "model.visual*",
-    "model.embed_tokens",
-    "model.layers.11.self_attn*",
-    "model.layers.11.mlp.gate",
-    "model.language_model.layers.45*",
-    "model.layers.45*",
-    "visual*",
-]
-
 
 class TestGlm5NextModelOpt(CustomTestCase):
-    def _config(self, exclude_modules):
-        config = ModelOptFp4Config(
-            is_checkpoint_nvfp4_serialized=True,
-            group_size=16,
-            exclude_modules=exclude_modules,
-        )
-        config.apply_weight_name_mapper(
-            Glm5NextForConditionalGeneration.hf_to_sglang_mapper
-        )
-        return config
-
     def _hf_config(self):
         return SimpleNamespace(
             text_config=SimpleNamespace(

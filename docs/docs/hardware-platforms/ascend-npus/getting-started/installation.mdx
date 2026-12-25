@@ -43,7 +43,7 @@ The table describes the published B060 images. Each CANN version requires its ow
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -93,7 +93,7 @@ The table describes the published B060 images. Each CANN version requires its ow
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -306,6 +306,52 @@ and so does a package from a release that predates this module; check with
 `python -c "import sgl_kernel_npu.norm.gemma_rmsnorm"`.
 </Note>
 
+#### MindIE-SD for diffusion
+
+Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) 3.3.4 if you want to use the optimized attention kernels for diffusion models. This is required
+if you use Laser Attention, `ascend_sparse_attn`, or quantized FlashAttention
+in SGLang Diffusion. In addition, MindIE-SD optimized kernels are used for MiniMax-H3 and MiniMax-Image.
+You can skip this step for native BF16 FlashAttention. Sparse and quantized attention require CANN >= 9.2.0.
+
+Install the [prebuilt wheel](https://pypi.org/project/mindiesd/3.3.4/#files):
+
+```bash Command
+python3 -m pip install "mindiesd==3.3.4"
+```
+
+<Accordion title="Build MindIE-SD from source">
+  If no wheel matches your environment, build from the pinned source revision
+  with the CANN development toolkit. Run the commands in a writable directory.
+
+  The example targets Ascend 950. For Ascend 910 series devices, replace
+  `ascend950` with `ascend910`, `ascend910b`, or `ascend910_93` to match your chip.
+
+  ```bash Command
+  # Adjust the path to your CANN installation.
+  source /usr/local/Ascend/ascend-toolkit/set_env.sh
+  git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
+  cd MindIE-SD
+  git checkout 27f62c0e9a0b8bfbc35fe667e509609f9c10bdfe
+  python3 -m pip install "setuptools>=65.5,<80" build wheel packaging "cmake<4.1"
+
+  MINDIE_SD_VERSION_OVERRIDE=3.3.4 ASCEND_COMPUTE_UNIT=ascend950 \
+    python3 -m build --wheel --no-isolation
+  python3 -m pip install --no-deps dist/mindiesd-3.3.4-*.whl
+  ```
+
+  `MINDIE_SD_VERSION_OVERRIDE` labels the local wheel as `3.3.4`. Its source
+  revision can differ from the PyPI release.
+</Accordion>
+
+Verify that the attention APIs import in the environment you use to run SGLang.
+
+```bash Command
+python3 -c "from mindiesd import attention_forward, quant_attention, sparse_attention"
+```
+
+For runtime configuration and examples, see
+[Ascend attention backends](/docs/sglang-diffusion/attention_backends#ascend-quantized-attention-with-mindie-sd).
+
 #### DeepEP-compatible Library
 
 We provide a DeepEP-compatible Library as a drop-in replacement of deepseek-ai's DeepEP library. Check
@@ -384,7 +430,7 @@ newer glibc than the host provides. See
 | Handled automatically by the runtime | Still set by the `docker run` command |
 |---|---|
 | NPU device nodes (`/dev/davinci*`, `/dev/davinci_manager`, `/dev/hisi_hdc`) for the ids in `ASCEND_VISIBLE_DEVICES` | The image tag |
-| Driver libraries (`/usr/local/Ascend/driver/lib64`, `/usr/local/Ascend/driver/include`) | The device ids in `ASCEND_VISIBLE_DEVICES`: `0-15` for a full A3 Series node (ids are DIE-level, see the [glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware)), `0-7` for a full 950PR/DT Series node |
+| Driver libraries (`/usr/local/Ascend/driver/lib64`, `/usr/local/Ascend/driver/include`) | The device ids in `ASCEND_VISIBLE_DEVICES`: `0-15` for a full A3 Series node (ids identify dies, see the [glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware)), `0-7` for a full 950PR/DT Series node |
 | `/usr/local/dcmi`, `/usr/local/bin/npu-smi`, `/var/queue_schedule` | Extra mounts such as `/usr/local/Ascend/driver`, `/usr/local/Ascend/firmware`, `/etc/ascend_install.info`, `/usr/local/sbin`, model weights, and the HF cache |
 
 `ASCEND_VISIBLE_DEVICES` accepts a single ID (`0`), a comma-separated list (`0,1`), an inclusive range (`0-15`),
@@ -408,6 +454,8 @@ Ensure sufficient disk space before pulling images. Each Docker image requires a
 We publish both **stable releases** and **daily builds**. Choose a stable release tag if you prefer a validated version, or a daily build tag if you need the latest development changes. Daily builds can be found at [quay.io/ascend/sglang](https://quay.io/ascend/sglang), e.g., `quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series) and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series).
 
 CANN 9.2.0 has no stable release yet, so use a validated build for now. The `cann9.2.0-<device>-B<NN>` tags (e.g., `cann9.2.0-a3-B060`, `cann9.2.0-950-B060`) are validated builds rather than stable releases; they stand in until a stable release is published. The exact component versions inside each build are listed in the [image dependency manifest](https://ascend.github.io/sglang/) — see for example the `cann9.2.0-950-B060` entry for the 950PR/DT Series.
+
+Starting with v1.0.1, SGLang's own NPU images are published to [`lmsysorg/sglang-npu`](https://hub.docker.com/r/lmsysorg/sglang-npu/tags) (stable) and [`lmsysorg/sglang-npu-nightly`](https://hub.docker.com/r/lmsysorg/sglang-npu-nightly/tags) (daily `main-cann<ver>-<device>`); earlier images, including the validated builds below, stay in `lmsysorg/sglang`. See [Docker image repositories](/docs/get-started/install#docker-image-repositories).
 
 {/* TODO: Interim explanation (CANN 9.2.0 has no stable release yet). Remove it and switch the tags below to the stable release once it is published. */}
 </Tip>
@@ -476,7 +524,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 # ============================================================
 
 # Create a shortcut 'drun' to launch a privileged Docker container
-# ASCEND_VISIBLE_DEVICES=0-15 selects all 16 DIE devices of a full A3 Series node
+# ASCEND_VISIBLE_DEVICES=0-15 selects all 16 dies of a full A3 Series node
 alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_VISIBLE_DEVICES=0-15 \
     --volume /usr/local/sbin:/usr/local/sbin --volume /usr/local/Ascend/driver:/usr/local/Ascend/driver \
@@ -487,7 +535,7 @@ alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-siz
 # The container runs with the '--rm' flag, so it will be automatically removed after the command finishes (including Ctrl+C)
 drun --env "HF_TOKEN=<secret>" \
     <image_name> \
-    python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
+    sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
 ```
 
   </Tab>
@@ -501,7 +549,7 @@ drun --env "HF_TOKEN=<secret>" \
 # ============================================================
 
 # Create a shortcut 'drun' to launch a privileged Docker container
-# ASCEND_VISIBLE_DEVICES=0-7 selects all 8 devices of a full 950PR/DT Series node
+# ASCEND_VISIBLE_DEVICES=0-7 selects all 8 dies of a full 950PR/DT Series node
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_USE_FIA=1 \
@@ -514,7 +562,7 @@ alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-siz
 # The container runs with the '--rm' flag, so it will be automatically removed after the command finishes (including Ctrl+C)
 drun --env "HF_TOKEN=<secret>" \
     <image_name> \
-    python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
+    sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
 ```
 
   </Tab>
@@ -601,7 +649,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 ```bash Command
 # Enabling CPU Affinity
 export SGLANG_SET_CPU_AFFINITY=1
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --attention-backend ascend \
   --host 127.0.0.1 \
@@ -616,7 +664,7 @@ python3 -m sglang.launch_server \
 export SGLANG_SET_CPU_AFFINITY=1
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 export ASCEND_USE_FIA=1
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --attention-backend ascend \
   --host 127.0.0.1 \
@@ -652,7 +700,7 @@ export SGLANG_SET_CPU_AFFINITY=1
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend ascend \
@@ -680,7 +728,7 @@ export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend ascend \
@@ -709,7 +757,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend ascend \
@@ -734,7 +782,7 @@ export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend ascend \
@@ -783,11 +831,11 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
   <Tab title="A3 Series">
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
-    --tp 4 \
+    --tp-size 4 \
     --device npu \
     --attention-backend ascend \
     --mm-attention-backend ascend_attn \
@@ -803,11 +851,11 @@ python3 -m sglang.launch_server \
 ```bash Command
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 export ASCEND_USE_FIA=1
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
-    --tp 4 \
+    --tp-size 4 \
     --device npu \
     --attention-backend ascend \
     --mm-attention-backend ascend_attn \
@@ -898,7 +946,7 @@ The image URL in the example below references an external resource (`raw.githubu
 curl http://127.0.0.1:30000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Qwen3-VL-30B-A3B-Instruct",
+    "model": "Qwen/Qwen3-VL-30B-A3B-Instruct",
     "messages": [{
       "role": "user",
       "content": [

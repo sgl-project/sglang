@@ -22,7 +22,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   modelNames: {
@@ -70,10 +70,10 @@ sgl-eval run gsm8k \\
   ],
 
   dockerImages: {
-    b300: "lmsysorg/sglang:dev-cu13",
-    b200: "lmsysorg/sglang:dev",
-    h200: "lmsysorg/sglang:dev",
-    h20:  "lmsysorg/sglang:dev",
+    b300: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    h20:  "lmsysorg/sglang-nightly:dev",
   },
 
   github: {
@@ -87,7 +87,7 @@ sgl-eval run gsm8k \\
           null,
           8,
           { value: 16, disable: { nodes: ["single"] },
-            disableReason: "TP=16 requires 16 ranks - switch the Deploy panel's Nodes to Multi-Nodes first." },
+            disableReason: "TP=16 requires 16 ranks - switch the Deploy panel's Nodes to Multi-Node first." },
         ]},
       ],
     },
@@ -103,7 +103,7 @@ sgl-eval run gsm8k \\
         null,
         8,
         { value: 16, disable: { nodes: ["single"] },
-          disableReason: "EP=16 requires 16 ranks - switch the Deploy panel's Nodes to Multi-Nodes first." },
+          disableReason: "EP=16 requires 16 ranks - switch the Deploy panel's Nodes to Multi-Node first." },
       ]},
     },
 
