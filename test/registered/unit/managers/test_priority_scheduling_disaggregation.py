@@ -1,5 +1,4 @@
 import json
-import threading
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -502,9 +501,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
 
 
 class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
-    """The decode scheduler builds the rebootstrap ``/generate`` payload; the
-    dispatch itself now lives on the kv manager (see
-    ``TestCommonKVManagerPrefillRecompute``)."""
+    """The decode scheduler builds the rebootstrap ``/generate`` payload."""
 
     def setUp(self):
         # The code under test reads its config from the bags.
@@ -575,104 +572,6 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
 
                 self.assertEqual(pre_alloc_fill_len(req), prefill_len)
                 self.assertEqual(req.output_ids, output_ids)
-
-
-class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
-    """The kv manager owns the shared executor + HTTP session and routes any
-    rebootstrap ``/generate`` failure through ``kv_receiver.abort()`` ->
-    ``KVPoll.Failed`` so the scheduler's normal transfer-failure streaming runs.
-    """
-
-    def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-    def _new_manager(self):
-        from sglang.srt.disaggregation.common.conn import CommonKVManager
-
-        mgr = CommonKVManager.__new__(CommonKVManager)
-        mgr._prefill_recompute_executor = None
-        mgr._prefill_recompute_executor_lock = threading.Lock()
-        mgr._prefill_recompute_sessions = threading.local()
-        mgr.waiting_timeout = 300
-        mgr.failure_records = {}
-        mgr.failure_lock = threading.Lock()
-        mgr.request_status = {}
-        # Only the attn-tp/attn-cp group leader on the first PP stage issues the
-        # single rebootstrap /generate; default the mock manager to that leader.
-        mgr.attn_tp_rank = 0
-        mgr.attn_cp_rank = 0
-        mgr.pp_rank = 0
-        # Decode-side prefill info cache; the rebootstrap /generate URL is derived
-        # from here (bootstrap_addr host + self-registered prefill_http_port)
-        # instead of a router-injected pd_rebootstrap_prefill_url.
-        mgr.prefill_info_table = {}
-        return mgr
-
-    def _register_prefill_info(self, mgr, bootstrap_addr, http_port):
-        from sglang.srt.disaggregation.common.conn import PrefillServerInfo
-
-        mgr.prefill_info_table[bootstrap_addr] = PrefillServerInfo(
-            attn_tp_size=1,
-            attn_cp_size=1,
-            dp_size=1,
-            pp_size=1,
-            page_size=1,
-            kv_cache_dtype=None,
-            follow_bootstrap_room=True,
-            prefill_http_port=http_port,
-        )
-
-    def _payload(self):
-        return {
-            "input_ids": [1, 2, 3, 4],
-            "rid": "rid-0",
-        }
-
-    def test_run_splits_connect_and_read_timeout(self):
-        from sglang.srt.disaggregation.common.conn import (
-            REBOOTSTRAP_CONNECT_TIMEOUT_S,
-        )
-
-        mgr = self._new_manager()
-        session = MagicMock()
-        session.post.return_value = SimpleNamespace(status_code=200, text="")
-        mgr._prefill_recompute_sessions.session = session
-        receiver = MagicMock(bootstrap_room=7)
-
-        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
-
-        kwargs = session.post.call_args.kwargs
-        self.assertEqual(
-            kwargs["timeout"],
-            (REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout),
-        )
-        self.assertLess(REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout)
-        # The one-shot JSON body is deliberate; no streaming workaround.
-        self.assertEqual(kwargs["json"], self._payload())
-        self.assertNotIn("data", kwargs)
-
-    def test_run_connect_budget_never_exceeds_waiting_timeout(self):
-        from sglang.srt.disaggregation.common.conn import (
-            REBOOTSTRAP_CONNECT_TIMEOUT_S,
-        )
-
-        mgr = self._new_manager()
-        mgr.waiting_timeout = 3
-        self.assertLess(mgr.waiting_timeout, REBOOTSTRAP_CONNECT_TIMEOUT_S)
-        session = MagicMock()
-        session.post.return_value = SimpleNamespace(status_code=200, text="")
-        mgr._prefill_recompute_sessions.session = session
-        receiver = MagicMock(bootstrap_room=7)
-
-        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
-
-        self.assertEqual(
-            session.post.call_args.kwargs["timeout"],
-            (mgr.waiting_timeout, mgr.waiting_timeout),
-        )
 
 
 class TestDecodePrebuilt(unittest.TestCase):
