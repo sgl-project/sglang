@@ -49,6 +49,7 @@ class LoadFormat(str, enum.Enum):
     PRIVATE = "private"
     RUNAI_STREAMER = "runai_streamer"
     IPC_CACHE = "ipc_cache"
+    SNAPSHOT_STORE = "snapshot_store"
 
 
 @dataclass
