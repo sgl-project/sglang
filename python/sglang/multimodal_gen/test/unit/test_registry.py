@@ -421,7 +421,7 @@ def flux_resolution(monkeypatch):
 
     def _model_index(model_path: str, revision: str | None = None) -> dict:
         if os.path.isdir(model_path):
-            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            from sglang.multimodal_gen.runtime.loader.weights.hub import (
                 verify_model_config_and_directory,
             )
 
@@ -579,8 +579,8 @@ def test_the_default_launch_resolves_the_schnell_recipe(tmp_path, monkeypatch) -
     from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
         resolve_sampling_params_cls,
     )
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hf_diffusers_utils
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
-    from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
 
     snapshot = _flux_checkpoint(
         tmp_path,

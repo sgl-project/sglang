@@ -6,8 +6,8 @@ import torch
 from torch import nn
 
 from sglang.multimodal_gen.runtime.distributed import parallel_state
-from sglang.multimodal_gen.runtime.distributed import pipeline_parallel as pp_module
-from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+from sglang.multimodal_gen.runtime.distributed.parallelism import pipeline as pp_module
+from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     PipelineStagePlaceholder,
     overlap_stage_outputs,
     owned_by_other_stage,

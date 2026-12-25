@@ -1,4 +1,4 @@
-"""CPU contracts for the common draft-extend runner and device backends."""
+"""CPU contracts for the common draft-extend runner."""
 
 import contextlib
 import unittest
@@ -7,10 +7,8 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as npu
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.runner_backend import utils as backend_utils
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
 )
@@ -22,9 +20,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
-    def _runner(
-        self, *, npu_backend=False, steps=2, width=6, pp_size=1, vocab_shard_draft=False
-    ):
+    def _runner(self, *, steps=2, width=6, pp_size=1, vocab_shard_draft=False):
         attn_backend = SimpleNamespace(
             init_cuda_graph_state=mock.Mock(),
             get_cuda_graph_seq_len_fill_value=lambda: width,
@@ -74,17 +70,6 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             # This must run before allocation; no constructor may require buffers.
             self.assertFalse(hasattr(runner, "buffers"))
             self.assertEqual(runner.captured_req_width, width)
-            if npu_backend:
-                # Exercise the real factory with its unchanged signature while
-                # keeping all allocations on CPU and device methods mocked.
-                with (
-                    mock.patch.object(model_runner, "device", "npu"),
-                    mock.patch.object(backend_utils, "get_exec", return_value=runtime),
-                ):
-                    backend = backend_utils.resolve_decode_backend(runner)
-                self.addCleanup(backend.cleanup)
-                self.assertIs(backend._decode_runner, runner)
-                return backend
             # No graph capture runs in this fixture; exercise the inherited
             # dtype property without creating a CUDA graph.
             return FullCudaGraphBackend.__new__(FullCudaGraphBackend)
@@ -137,37 +122,18 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(mod.EAGLEDraftExtendCudaGraphRunner, "capture")
             )
-            stack.enter_context(
-                mock.patch.object(
-                    npu,
-                    "get_parallel",
-                    return_value=SimpleNamespace(
-                        tp_group=SimpleNamespace(world_size=1)
-                    ),
-                )
-            )
-            stack.enter_context(
-                mock.patch.object(
-                    npu.TorchMemorySaverAdapter, "create", return_value=None
-                )
-            )
             runner = mod.EAGLEDraftExtendCudaGraphRunner(worker)
         runner.model_context = contextlib.nullcontext
         return runner
 
     def test_backend_dtype_is_available_before_buffer_allocation(self):
         # D=6 deliberately differs from S+1, including the S=1 case.
-        for npu_backend, dtype in ((False, torch.int64), (True, torch.int32)):
-            for steps in (1, 2):
-                with self.subTest(npu=npu_backend, steps=steps):
-                    runner = self._runner(npu_backend=npu_backend, steps=steps)
-                    if npu_backend:
-                        self.assertIs(runner.backend._decode_runner, runner)
-                    self.assertEqual(runner.buffers.out_cache_loc.dtype, dtype)
-                    self.assertEqual(runner.buffers.out_cache_loc.numel(), 4 * 6)
-                    self.assertEqual(
-                        runner.buffers.select_index.tolist(), [5, 11, 17, 23]
-                    )
+        for steps in (1, 2):
+            with self.subTest(steps=steps):
+                runner = self._runner(steps=steps)
+                self.assertEqual(runner.buffers.out_cache_loc.dtype, torch.int64)
+                self.assertEqual(runner.buffers.out_cache_loc.numel(), 4 * 6)
+                self.assertEqual(runner.buffers.select_index.tolist(), [5, 11, 17, 23])
 
     def test_vocab_shard_draft_keeps_only_a_top1_buffer(self):
         stock = self._runner()

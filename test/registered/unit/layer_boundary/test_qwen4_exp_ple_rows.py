@@ -36,7 +36,6 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
         layer.ple_embedding = MagicMock(
             return_value=torch.arange(embedding_rows, dtype=torch.float32).unsqueeze(-1)
         )
-        layer.ple_embedding.enable_ple_fusion = False
         layer.key_proj = MagicMock(side_effect=lambda value: (value, None))
         layer.value_proj = lambda value: (value, None)
         layer.norm_key = layer.norm_query = layer.norm_conv = None
