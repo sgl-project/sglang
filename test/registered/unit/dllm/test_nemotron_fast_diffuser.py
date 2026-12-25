@@ -605,6 +605,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
                     aborted = []
+                    retired = []
                     queued = []
                     sched_session = Session(128, session_id="s-sched")
                     noop = lambda *_a, **_kw: None
@@ -617,7 +618,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             uocr_runtime=None,
                             sampling_params_pool=SimpleNamespace(release=noop),
                             send_abort_output=on_abort,
-                            stream_output=noop,
+                            stream_output=lambda rows, _: retired.extend(rows),
                         )
 
                     def _send_request(
@@ -645,6 +646,10 @@ class TestNemotronFastDiffuser(CustomTestCase):
                                 stack,
                             )
 
+                    def _clamp_output(req):
+                        if req.rid == "sched-overlong":
+                            req.set_finish_with_abort("Insufficient KV capacity")
+
                     sched_stub = SimpleNamespace(
                         enable_session_radix_cache=False,
                         session_controller={"s-sched": sched_session},
@@ -658,7 +663,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         _create_generation_req=lambda _recv, *a, **kw: Req(*a, **kw),
                         dllm_config=dllm_cfg,
                         metrics_reporter=SimpleNamespace(enable_metrics=False),
-                        init_req_max_new_tokens=noop,
+                        init_req_max_new_tokens=_clamp_output,
                         _add_request_to_queue=queued.append,
                         _maybe_namespace_elastic_radix_cache=noop,
                         _record_kv_event_lora_name=noop,
@@ -669,6 +674,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         _embedding_preserve_last_token_id=False,
                         _lacks_decode_peer=lambda _r: False,
                         _validate_bidir_prompt_cut=lambda _r: None,
+                        _reject_over_mm_patch_budget=lambda _r: False,
                         enable_overlap=False,
                         max_req_input_len=8,
                         _bind_pp_arrival_prefetch=noop,
@@ -765,8 +771,16 @@ class TestNemotronFastDiffuser(CustomTestCase):
                                 parent_rid="sched-valid-first",
                                 **bad_extra,
                             )
-                            refused_req = queued.pop()
-                            self.assertIsInstance(refused_req.to_finish, FINISH_ABORT)
+                            if bad_rid == "sched-overlong":
+                                self.assertEqual(queued, [])
+                                refused_req = retired.pop()
+                                self.assertEqual(refused_req.rid, bad_rid)
+                                reason = refused_req.finished_reason
+                                self.assertEqual(reason.status_code, 400)
+                                self.assertIn("Input length", reason.message)
+                            else:
+                                reason = queued.pop().to_finish
+                            self.assertIsInstance(reason, FINISH_ABORT)
                             self.assertNotIn(bad_rid, sched_session.turns)
                             _assert_rejected_child(
                                 f"{bad_rid}-child", array("q", [11]), bad_rid

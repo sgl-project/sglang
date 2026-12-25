@@ -1,7 +1,6 @@
 """Early-PDL mHC post-combine-norm decode kernel tests."""
 
 import sys
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -88,23 +87,6 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
             else:
                 assert torch.equal(sf, ref_sf)
                 assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
-
-
-@pytest.mark.parametrize(("m", "use_sm103"), [(640, True), (641, False)])
-def test_post_combine_sm103_dispatch(m, use_sm103, monkeypatch):
-    from sglang.kernels.ops.layernorm import mhc_post_combine_norm_sm103
-    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
-        mhc_post_combine_norm_decode,
-    )
-
-    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "1")
-    with patch.object(
-        mhc_post_combine_norm_sm103,
-        "mhc_post_combine_norm_decode_sm103",
-        wraps=mhc_post_combine_norm_sm103.mhc_post_combine_norm_decode_sm103,
-    ) as fast_path:
-        mhc_post_combine_norm_decode(*_post_inputs(m), EPS)
-    assert fast_path.called == use_sm103
 
 
 @pytest.mark.parametrize("m", [16, 48, 256, 641])

@@ -531,6 +531,7 @@ def extend(reqs, model_runner):
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
         spec_algorithm=SpeculativeAlgorithm.NONE,
+        device=model_runner.device,
     )
     batch.prepare_for_extend()
     model_runner.sampling_params_pool.write(reqs)

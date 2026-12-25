@@ -17,7 +17,7 @@ export SGLANG_WEB_SEARCH_PROVIDER=epochal
 # Optional: set EPOCHAL_API_KEY for higher rate limits
 # export EPOCHAL_API_KEY=YOUR_EPOCHAL_KEY
 
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-8B \
   --tool-call-parser qwen \
   --port 30000

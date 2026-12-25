@@ -127,6 +127,20 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    max_mm_patch_tokens_per_request: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw image/video ViT patches per request, excluding precomputed embeddings.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
+    max_prefill_mm_patch_tokens: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw ViT patches per prefill batch. Oversized requests are rejected.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
     schedule_policy: A[
         str,
         Arg(
@@ -367,7 +381,9 @@ class Schedule(msgspec.Struct):
         (
             "Hold new prefills until at least N running-request slots have freed "
             "up, so they are admitted in one batch instead of one at a time. "
-            "Useful when each admission is disproportionately expensive, e.g. "
+            "When every waiting request already fits in the free slots, they "
+            "are held only a few scheduling rounds. Useful when each admission "
+            "is disproportionately expensive, e.g. "
             "speculative decoding with a separate draft prefill pass. An "
             "explicit value always wins, but 1, or a value at or above a DP "
             "rank's running-request limit (its share of --max-running-requests, "
