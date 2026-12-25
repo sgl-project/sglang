@@ -15,6 +15,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.allocation import alloc_req_slots, ensure_mamba_capacity
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
@@ -241,7 +242,9 @@ class TestMambaCapacity(unittest.TestCase):
         )
         queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
         queue.req_to_token_pool = pool
-        queue.token_to_kv_pool_allocator = SimpleNamespace(state=pool.state)
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            state=pool.state, pools_share_memory=False, window_pool_names=lambda: ()
+        )
         queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
             available_size=lambda: 1
         )
@@ -254,9 +257,13 @@ class TestMambaCapacity(unittest.TestCase):
         )
         queue._resolve_pending_reqs = MagicMock()
         queue._update_handshake_waiters = MagicMock()
-        queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
-        queue._uses_swa_reservation = MagicMock(return_value=False)
-        queue._admits_on_prefill_budget = MagicMock(return_value=False)
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            bind_window_tails=False,
+        )
         queue._admission_budget = MagicMock()
         queue._hicache_pending_restore_tokens = MagicMock(return_value=0)
         queue._match_prefix_and_lock = MagicMock()
@@ -278,9 +285,9 @@ class TestMambaCapacity(unittest.TestCase):
         self.assertIsNone(req.kv.req_pool_idx)
 
         move([req], queue.retracted_queue)
-        queue._prealloc_required = MagicMock(return_value=(1, {}))
-        queue._admit_preallocation = MagicMock(return_value=True)
-        queue.token_to_kv_pool_allocator = SimpleNamespace(state=pool.state)
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            state=pool.state, pools_share_memory=False, window_pool_names=lambda: ()
+        )
         with patch(
             "sglang.srt.disaggregation.decode.get_disagg",
             return_value=SimpleNamespace(
