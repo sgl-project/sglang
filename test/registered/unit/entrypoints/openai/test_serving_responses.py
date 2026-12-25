@@ -1392,18 +1392,6 @@ class OutputItemsTestCase(CustomTestCase):
         self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
 
 
-STORE_DISABLED_MESSAGE = (
-    "Response store is disabled. Stateful Responses require "
-    "--enable-response-store on a standalone server; response storage "
-    "is unavailable in PD mode."
-)
-STORE_PD_MESSAGE = (
-    "--enable-response-store is not supported with "
-    "--disaggregation-mode=prefill or decode; response storage must "
-    "remain disabled in PD mode."
-)
-
-
 @pytest.fixture(autouse=True)
 def isolated_response_config():
     reset_context()
@@ -1462,18 +1450,6 @@ async def create_response_result(serving, request):
         assert payloads[-1]["type"] == "response.completed"
         return ResponsesResponse.model_validate(payloads[-1]["response"])
     return result
-
-
-def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
-    assert response.status_code == status
-    assert meteorjson.loads(response.body) == {
-        "error": {
-            "message": message,
-            "type": "invalid_request_error",
-            "param": param,
-            "code": status,
-        }
-    }
 
 
 @pytest.mark.parametrize("stream", [False, True])

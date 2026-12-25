@@ -144,8 +144,8 @@ class TestProfilingSession(CustomTestCase):
                 tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1
             ),
         ):
-            with serving_session(output, ["CPU", "GPU", "PLUGIN"]):
-                pass
+            with serving_session(output, ["CPU", "GPU", "PLUGIN"]) as session:
+                self.assertEqual(len(session.inners), 1)
             self.assertEqual(profile.call_count, 1)
             self.assertEqual(
                 profile.call_args.kwargs["activities"],
@@ -170,8 +170,10 @@ class TestProfilingSession(CustomTestCase):
             get_parallel().override(
                 tp_rank=0, num_dp_ranks=1, pp_size=1, moe_ep_size=1
             ),
-            serving_session(output, ["CPU", "GPU", "RPD"]),
+            serving_session(output, ["CPU", "GPU", "RPD"]) as session,
         ):
+            self.assertEqual(len(session.inners), 1)
+            self.assertIsInstance(session.inners[0], _RpdProfiler)
             rpd_start.assert_called_once()
             torch_profile.assert_not_called()
         rpd_stop.assert_called_once_with(export=True)
@@ -187,7 +189,7 @@ class TestProfilingSession(CustomTestCase):
         ):
             options = CaptureProfileOptions("Runner", False, lambda: None)
             with create_capture_profile(options) as session:
-                pass
+                self.assertEqual(session.inners, [session.torch])
             session.finish()
             self.assertEqual(profile.call_count, 1)
             self.assertEqual(

@@ -1487,7 +1487,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker._draft_model_runners()
+                    self.draft_worker.draft_model_runners()
                     if self.draft_worker is not None
                     else ()
                 )
@@ -5184,6 +5184,7 @@ class Scheduler(
             self.abort_request(
                 AbortReq(
                     rid=req.rid,
+                    exact_match=True,
                     finished_reason=abort_reason and abort_reason.to_json(),
                     abort_message=abort_reason and abort_reason.message,
                 )

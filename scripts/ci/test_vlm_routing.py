@@ -191,7 +191,6 @@ class TestVlmLane(unittest.TestCase):
         for required in (
             "test/registered/unit/models/test_moss_vl_processor.py",
             "test/registered/unit/models/test_llava.py",
-            "test/registered/unit/models/test_llava_processor_pool.py",
         ):
             self.assertIn(required, selected_cpu)
 
