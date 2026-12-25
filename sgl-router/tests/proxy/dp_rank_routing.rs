@@ -94,6 +94,7 @@ fn context(
             supports_inline_system: false,
             prefill_answers_alone: false,
             media_url_policy: None,
+            mm_process_config: None,
             server_info_missing: false,
         };
         registry.add_with_cb(spec, None, profile).unwrap();

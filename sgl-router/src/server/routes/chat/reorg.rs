@@ -59,12 +59,22 @@ pub(super) async fn select_workers(
         ));
     }
     let prefix = crate::policies_reorg::cache_aware::PrefixMemo::default();
+    // Bucket Selection above uses `sequence_token_count` (excluding unconfirmed
+    // heuristic visual estimates), while cache-aware match ratio and load-based
+    // prefill prediction should see the full single-prompt work (`input_token_count`)
+    // for non-fan-out requests so Legacy and Reorg agree.
+    let routing_input_tokens = if request.fans_out {
+        input_tokens
+    } else {
+        request.input_token_count as u64
+    };
     let bucket_request = BucketRequest {
         prefix: Some(&prefix),
         model: &request.model,
-        input_tokens,
+        input_tokens: routing_input_tokens,
         total_input_tokens: request.input_token_count as u64,
         expected_peak_tokens,
+        prefix_query_tokens: request.prefix_query_tokens(),
         token_ids: request.tokens.as_ref().map(|tokens| tokens.ids.as_slice()),
         cache_namespace: &request.cache_namespace,
         session_key: ctx

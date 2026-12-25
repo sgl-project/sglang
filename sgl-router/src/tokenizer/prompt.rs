@@ -4,13 +4,36 @@
 use super::{adapter, TokenizerRegistry};
 use crate::discovery::ModelId;
 
+/// Origin of [`RequestTokens::ids`], distinguishing caller-supplied token IDs,
+/// full chat-template renders, and raw-text fallback extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSource {
+    /// Caller supplied `input_ids` directly.
+    CallerInputIds,
+    /// Router rendered the full chat template (with `image_placeholders` media
+    /// placeholder tokens; 0 for text-only chats).
+    RenderedChat { image_placeholders: usize },
+    /// Raw text extracted from messages without applying the chat template
+    /// (missing template framing tokens; never an exact prompt upper bound).
+    ExtractedTextFallback,
+}
+
 /// Tokens produced at ingress for routing and optional engine forwarding.
 pub struct RequestTokens {
-    /// The prompt token ids.
+    /// The prompt token ids (may include routing image identity tags when
+    /// rendered with images).
     pub ids: Vec<u32>,
-    /// Whether the IDs came from rendered chat messages.
+    /// Untagged prompt token length (`ids.len()` without routing image tags),
+    /// used for exact prompt token accounting.
+    pub prompt_token_count: usize,
+    /// Whether the IDs came from rendered text-only chat messages.
     /// Forwarding also requires the request safety guard.
     pub rendered_from_chat: bool,
+    /// Origin of `ids` for request-level token accounting.
+    pub source: TokenSource,
+    /// For `TokenSource::CallerInputIds`, the length of each contiguous run of
+    /// image placeholder tokens in `ids` (empty for other sources).
+    pub caller_placeholder_runs: Vec<usize>,
 }
 
 /// Whether the caller pre-tokenized the prompt (`input_ids` present and not
@@ -41,29 +64,43 @@ pub(crate) fn request_tokens_for_worker(
     if has_caller_input_ids(value) {
         // A flat u32 array (empty included) supplies routing tokens; anything
         // else yields none, leaving validation to the engine.
-        let ids = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
+        let ids: Vec<u32> = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
+        let prompt_token_count = ids.len();
+        let caller_placeholder_runs = count_placeholder_runs(&ids, tokenizers.media_token_ids());
         return Some(RequestTokens {
             ids,
+            prompt_token_count,
             rendered_from_chat: false,
+            source: TokenSource::CallerInputIds,
+            caller_placeholder_runs,
         });
     }
     if tokenizers.has_chat_formatter(&model_id.0)
         && value.get("messages").is_some_and(|m| m.is_array())
     {
-        if let Some(ids) =
-            tokenizers.encode_chat_for_worker(&model_id.0, value, true, mistral_common)
+        if let Some(encoded) =
+            tokenizers.encode_chat_for_worker_with_media(&model_id.0, value, true, mistral_common)
         {
             return Some(RequestTokens {
-                ids,
-                rendered_from_chat: true,
+                ids: encoded.ids,
+                prompt_token_count: encoded.prompt_token_count,
+                rendered_from_chat: encoded.image_placeholders == 0,
+                source: TokenSource::RenderedChat {
+                    image_placeholders: encoded.image_placeholders,
+                },
+                caller_placeholder_runs: Vec::new(),
             });
         }
     }
     let text = extract_prompt_text_from_value(value)?;
     let ids = tokenize_text(tokenizers, model_id, &text)?;
+    let prompt_token_count = ids.len();
     Some(RequestTokens {
         ids,
+        prompt_token_count,
         rendered_from_chat: false,
+        source: TokenSource::ExtractedTextFallback,
+        caller_placeholder_runs: Vec::new(),
     })
 }
 
@@ -141,4 +178,25 @@ pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<St
         return Some(s.to_string());
     }
     None
+}
+
+/// Return the length of each contiguous run of image placeholder tokens in `ids`.
+pub(crate) fn count_placeholder_runs(ids: &[u32], media_token_ids: &[u32]) -> Vec<usize> {
+    if media_token_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut current = 0usize;
+    for &id in ids {
+        if media_token_ids.contains(&id) {
+            current += 1;
+        } else if current > 0 {
+            runs.push(current);
+            current = 0;
+        }
+    }
+    if current > 0 {
+        runs.push(current);
+    }
+    runs
 }

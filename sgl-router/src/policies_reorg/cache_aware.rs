@@ -147,7 +147,11 @@ fn rank(loads: &CandidateLoads<'_>, left: &Candidate<'_>, right: &Candidate<'_>)
 }
 
 /// Each prefix holder's uncached share of `input`, by URL, before hit thresholds.
-fn uncached_by_url(signal: Option<&PrefixLookupResult>, input: u64) -> HashMap<&str, u64> {
+fn uncached_by_url(
+    signal: Option<&PrefixLookupResult>,
+    input: u64,
+    prefix_tokens: u64,
+) -> HashMap<&str, u64> {
     let Some(PrefixLookupResult {
         outcome: PrefixOutcome::Matched { matches, .. },
         query_blocks,
@@ -165,10 +169,8 @@ fn uncached_by_url(signal: Option<&PrefixLookupResult>, input: u64) -> HashMap<&
     depths
         .into_iter()
         .map(|(url, blocks)| {
-            (
-                url,
-                input - input.saturating_mul(blocks.min(query_blocks)) / query_blocks,
-            )
+            let matched = prefix_tokens.saturating_mul(blocks.min(query_blocks)) / query_blocks;
+            (url, input.saturating_sub(matched))
         })
         .collect()
 }
@@ -224,13 +226,14 @@ impl CacheAwarePolicy {
     ) -> Vec<Candidate<'e>> {
         let config = &self.config;
         let input = request.input_tokens;
+        let prefix_tokens = request.prefix_query_tokens.unwrap_or(input);
         let mut candidates: Vec<_> = engines
             .iter()
             .filter_map(|engine| {
                 let uncached_tokens = *uncached.get(engine.url.as_str())?;
                 let matched = input.saturating_sub(uncached_tokens);
                 config
-                    .is_cache_hit(input, matched, media_winners.contains(&engine.url))
+                    .is_cache_hit(prefix_tokens, matched, media_winners.contains(&engine.url))
                     .then_some(Candidate {
                         engine,
                         uncached_tokens,
@@ -318,7 +321,8 @@ impl Policy for CacheAwarePolicy {
             };
             // Capture load after remote I/O; selection and admission share it.
             let load = self.engine_load.capture_snapshot(Instant::now());
-            let uncached = uncached_by_url(signal.as_deref(), request.input_tokens);
+            let prefix_tokens = request.prefix_query_tokens.unwrap_or(request.input_tokens);
+            let uncached = uncached_by_url(signal.as_deref(), request.input_tokens, prefix_tokens);
             let media_winners = signal
                 .as_ref()
                 .map_or(&[][..], |s| s.media_winners.as_slice());

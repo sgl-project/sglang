@@ -67,6 +67,14 @@ fn media_placeholders(tokenizer: &Tokenizer) -> Vec<u32> {
         .collect()
 }
 
+/// Rendered chat token ids together with the untagged prompt length and
+/// image-placeholder count for exact multimodal token accounting.
+pub(crate) struct EncodedChat {
+    pub ids: Vec<u32>,
+    pub prompt_token_count: usize,
+    pub image_placeholders: usize,
+}
+
 impl ChatFormatter {
     /// Load model files and select a template or native formatter from dynamo-render.
     pub fn load(model_id: &str, tokenizer_path: &str) -> Result<Option<Self>> {
@@ -587,15 +595,44 @@ impl ChatFormatter {
         routing: bool,
         mistral_common: bool,
     ) -> Result<Vec<u32>> {
+        Ok(self
+            .encode_for_worker_with_media(tokenizer, request, routing, mistral_common)?
+            .ids)
+    }
+
+    pub(super) fn encode_for_worker_with_media(
+        &self,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Result<EncodedChat> {
         let (ids, images) = self.encode_rendered(tokenizer, request, mistral_common)?;
+        let prompt_token_count = ids.len();
+        let image_placeholders = images.len();
         if !routing || images.is_empty() {
-            return Ok(ids);
+            return Ok(EncodedChat {
+                ids,
+                prompt_token_count,
+                image_placeholders,
+            });
         }
-        Ok(super::tag_images(
+        let mut placeholders = media_placeholders(tokenizer);
+        if let Some(processor) = self.processor.as_ref() {
+            if let Some(token) = processor.media_placeholders().image {
+                if let Some(id) = super::resolve_media_token_id(tokenizer, token) {
+                    if !placeholders.contains(&id) {
+                        placeholders.push(id);
+                    }
+                }
+            }
+        }
+        let ids = super::tag_images(ids, &placeholders, &images);
+        Ok(EncodedChat {
             ids,
-            &media_placeholders(tokenizer),
-            &images,
-        ))
+            prompt_token_count,
+            image_placeholders,
+        })
     }
 
     /// The chat's ids, with the sources of the images its placeholders stand for.
@@ -629,7 +666,39 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let (prompt, prefix, images) = if let Some(formatter) = self.processor.as_ref() {
+            if formatter.media_placeholders().image.is_some() && has_image_part(request) {
+                let rendered = match formatter
+                    .render_request_with_media(request.clone(), &self.worker_defaults)
+                {
+                    Ok(rendered) => rendered,
+                    Err(err) => {
+                        if let Some((stripped, prefix)) = strip_media_continuation_prefix(request) {
+                            let mut rendered = formatter
+                                .render_request_with_media(stripped, &self.worker_defaults)
+                                .context("render chat with media")?;
+                            rendered.prefix = prefix;
+                            rendered
+                        } else {
+                            return Err(err).context("render chat with media");
+                        }
+                    }
+                };
+                let images = rendered
+                    .media
+                    .into_iter()
+                    .filter(|item| item.kind == sglang_processor::MediaKind::Image)
+                    .map(|item| item.identity_key())
+                    .collect();
+                (rendered.prompt, rendered.prefix, images)
+            } else {
+                let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                (prompt, prefix, Vec::new())
+            }
+        } else {
+            let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+            (prompt, prefix, Vec::new())
+        };
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
             Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
@@ -655,7 +724,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok((ids, images))
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.
@@ -663,6 +732,39 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request, false)?;
         Ok(prompt.into_text() + &prefix)
     }
+}
+
+/// Split a final non-empty assistant continuation prefix off a media chat so
+/// models whose `render_request_with_media` declines `continue_final_message`
+/// (e.g. MiniMax-M3) can still render the prompt template and append the
+/// continuation prefix for accurate token counting and bucket selection.
+fn strip_media_continuation_prefix(request: &JsonValue) -> Option<(JsonValue, String)> {
+    if !sglang_processor::continues_final_message(request).unwrap_or(false) {
+        return None;
+    }
+    let messages = request.get("messages")?.as_array()?;
+    if messages.len() < 2 {
+        return None;
+    }
+    let last = messages.last()?;
+    if !last
+        .get("role")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+    {
+        return None;
+    }
+    let prefix = last
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let mut stripped = request.clone();
+    stripped["messages"].as_array_mut()?.pop();
+    if let Some(obj) = stripped.as_object_mut() {
+        obj.insert("continue_final_message".into(), JsonValue::Bool(false));
+    }
+    Some((stripped, prefix))
 }
 
 /// Whether every message's content is a string or `text` parts only.
@@ -674,6 +776,19 @@ fn text_only_chat(request: &JsonValue) -> bool {
     request["messages"]
         .as_array()
         .is_none_or(|messages| messages.iter().all(text_only))
+}
+
+/// Whether any message content array contains an image part (`image_url` / `image`).
+fn has_image_part(request: &JsonValue) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(part["type"].as_str(), Some("image_url" | "image")))
+            })
+        })
+    })
 }
 
 /// Text where two encoders of one `tokenizer.json` can split differently:
@@ -1607,5 +1722,29 @@ mod tests {
             out,
             "<｜begin▁of▁sentence｜><｜User｜>hi\n\nb<｜Assistant｜></think>"
         );
+    }
+
+    #[test]
+    fn strip_media_continuation_prefix_handles_assistant_continuation() {
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a"}}, {"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": "partial answer"},
+            ],
+            "continue_final_message": true,
+        });
+        let (stripped, prefix) = strip_media_continuation_prefix(&req).unwrap();
+        assert_eq!(prefix, "partial answer");
+        assert_eq!(stripped["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(stripped["continue_final_message"], json!(false));
+
+        // Non-continuation or empty prefix returns None.
+        let mut not_cont = req.clone();
+        not_cont["continue_final_message"] = json!(false);
+        assert!(strip_media_continuation_prefix(&not_cont).is_none());
+
+        let mut empty_prefix = req;
+        empty_prefix["messages"][1]["content"] = json!("");
+        assert!(strip_media_continuation_prefix(&empty_prefix).is_none());
     }
 }
