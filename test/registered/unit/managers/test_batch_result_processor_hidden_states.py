@@ -45,7 +45,10 @@ def _make_processor(case, server_mode: str = "full") -> SchedulerBatchResultProc
     metrics_reporter.forward_ct_decode = 0
     # A tree that leases no state slots ahead of the checkpoints.
     tree_cache = SimpleNamespace(
-        lease_checkpoint_state_slots=lambda reqs: nullcontext()
+        lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+        supports_swa=lambda: False,
+        supports_prefix_sharing=lambda: False,
+        supports_mamba=lambda: False,
     )
     return SchedulerBatchResultProcessor(
         is_generation=True,
@@ -523,6 +526,7 @@ class TestDecodeHiddenStateRetention(CustomTestCase):
             reqs=[req],
             return_logprob=False,
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
+            decode_tracking=None,
             batch_size=lambda: 1,
         )
         first_step = torch.arange(8, dtype=torch.float32).view(4, 2)

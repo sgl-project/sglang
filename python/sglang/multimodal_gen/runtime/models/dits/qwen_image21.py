@@ -8,15 +8,20 @@ from torch import nn
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_defer_qwen21_gated_residual,
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
+    can_use_qwen21_gated_resnorm,
     can_use_xpu_layernorm_modulate,
     fused_complex_rope,
     fused_layernorm_modulate,
     fused_packed_silu_mul_bitexact,
     fused_silu_mul_bitexact,
+    is_plain_layer_norm,
     qknorm_complex_rope_cuda,
     qknorm_complex_rope_pack_,
+    qwen21_gated_resnorm_output_only_raw,
+    qwen21_gated_resnorm_raw,
     residual_gate_add,
     tensors_equal,
     xpu_layernorm_modulate,
@@ -53,7 +58,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )
@@ -63,7 +68,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -86,8 +91,27 @@ if _is_xpu:
         from sgl_kernel import fused_inplace_qknorm_rope
     except ImportError:  # an sgl-kernel-xpu wheel without the op keeps the eager chain
         pass
+_is_npu = current_platform.is_npu()
 
 logger = init_logger(__name__)
+
+# Optional wheel operators; a wheel that predates them fails this import and
+# the affected site then runs its eager chain.
+_npu_silu_mul = None
+_npu_rmsnorm_cast_before_weight = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.diffusion import (
+            rmsnorm_cast_before_weight as _npu_rmsnorm_cast_before_weight,
+        )
+        from sgl_kernel_npu.operators.diffusion import silu_mul as _npu_silu_mul
+    except (ImportError, RuntimeError):
+        logger.warning_once(
+            "sgl_kernel_npu lacks a diffusion operator (silu_mul or "
+            "rmsnorm_cast_before_weight); the affected Qwen-Image 2.1 site "
+            "falls back to its eager chain."
+        )
+
 _ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 complex RoPE")
 _SILU_MUL_FUSION = BitExactFusionGate("Qwen-Image 2.1 SiLU-mul")
 _XPU_MODULATION_FUSION = BitExactFusionGate(
@@ -108,6 +132,13 @@ _QKV_PACK_FUSION = BitExactFusionGate(
     "Qwen-Image 2.1 packed Q/K/V projection written into the packed QKV buffer"
 )
 _MODULATION_FUSION = BitExactFusionGate("Qwen-Image 2.1 LayerNorm modulation")
+_GATED_RESNORM_FUSION = BitExactFusionGate(
+    "Qwen-Image 2.1 gated residual + LayerNorm modulation"
+)
+_GATED_RESNORM_OUTPUT_FUSION = BitExactFusionGate(
+    "Qwen-Image 2.1 output gated residual + LayerNorm modulation"
+)
+_QK_NORM_NPU_FUSION = BitExactFusionGate("Qwen-Image 2.1 Q/K RMSNorm on NPU")
 
 
 def build_layout(image_slots, image_shapes, axes_dims, device):
@@ -200,6 +231,20 @@ def apply_qk_norm_rope(x, norm, rope):
     ):
         return _QK_ROPE_FUSION.run(
             lambda: qknorm_complex_rope(x, norm.weight, rope, norm.variance_epsilon),
+            lambda: apply_rope(norm(x), rope),
+            logger=logger,
+        )
+    if (
+        _is_npu
+        and _npu_rmsnorm_cast_before_weight is not None
+        and x.is_npu
+        and x.dtype in (torch.float16, torch.bfloat16)
+    ):
+        return _QK_NORM_NPU_FUSION.run(
+            lambda: apply_rope(
+                _npu_rmsnorm_cast_before_weight(x, norm.weight, norm.variance_epsilon),
+                rope,
+            ),
             lambda: apply_rope(norm(x), rope),
             logger=logger,
         )
@@ -347,6 +392,47 @@ def apply_modulation(x, norm, scale):
             logger=logger,
         )
     return norm(x) * (1 + scale)
+
+
+def apply_gated_resnorm(residual, update, gate, norm, scale):
+    if (
+        _is_cuda
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and can_use_qwen21_gated_resnorm(residual, update, gate, scale)
+        and _GATED_RESNORM_FUSION.can_attempt_once()
+    ):
+
+        def _reference():
+            updated = residual_gate_add(residual, update, gate)
+            return apply_modulation(updated, norm, scale), updated
+
+        return _GATED_RESNORM_FUSION.run(
+            lambda: qwen21_gated_resnorm_raw(residual, update, gate, scale, norm.eps),
+            _reference,
+            equal=tensors_equal,
+            logger=logger,
+        )
+    updated = residual_gate_add(residual, update, gate)
+    return apply_modulation(updated, norm, scale), updated
+
+
+def apply_gated_resnorm_output_only(residual, update, gate, norm, scale):
+    if (
+        _is_cuda
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and can_use_qwen21_gated_resnorm(residual, update, gate, scale)
+        and _GATED_RESNORM_OUTPUT_FUSION.can_attempt_once()
+    ):
+        return _GATED_RESNORM_OUTPUT_FUSION.run(
+            lambda: qwen21_gated_resnorm_output_only_raw(
+                residual, update, gate, scale, norm.eps
+            ),
+            lambda: apply_modulation(
+                residual_gate_add(residual, update, gate), norm, scale
+            ),
+            logger=logger,
+        )
+    return apply_modulation(residual_gate_add(residual, update, gate), norm, scale)
 
 
 class QwenImage21ZeroCenterRMSNorm(nn.Module):
@@ -543,6 +629,17 @@ class QwenImage21FeedForward(nn.Module):
         if _is_cuda and gate.dtype is torch.bfloat16:
             hidden = _SILU_MUL_FUSION.run(
                 lambda: fused_silu_mul_bitexact(gate, value),
+                lambda: nn.functional.silu(gate) * value,
+                logger=logger,
+            )
+        elif (
+            _is_npu
+            and _npu_silu_mul is not None
+            and gate.is_npu
+            and gate.dtype is torch.bfloat16
+        ):
+            hidden = _SILU_MUL_FUSION.run(
+                lambda: _npu_silu_mul(gate, value),
                 lambda: nn.functional.silu(gate) * value,
                 logger=logger,
             )
@@ -1059,6 +1156,7 @@ class QwenImage21TransformerBlock(nn.Module):
         caches,
         prefix_pad,
         use_packed_bf16_mlp=False,
+        defer_output_residual=False,
     ):
         # Cache-DiT's UnifiedBlocks forwards the same args to every layer.
         # Slice here so prefix KV stays per-layer after that wrap.
@@ -1076,8 +1174,14 @@ class QwenImage21TransformerBlock(nn.Module):
         peer_partials = (
             _is_cuda and get_tp_world_size() == 2 and not torch.compiler.is_compiling()
         )
+        if isinstance(hidden_states, tuple):
+            normed_hidden, hidden_states = apply_gated_resnorm(
+                *hidden_states, self.img_norm1, scale1
+            )
+        else:
+            normed_hidden = apply_modulation(hidden_states, self.img_norm1, scale1)
         attention, prefix_attentions = self.attn(
-            apply_modulation(hidden_states, self.img_norm1, scale1),
+            normed_hidden,
             ropes,
             prefixes,
             layouts,
@@ -1100,22 +1204,30 @@ class QwenImage21TransformerBlock(nn.Module):
                 gate2,
             )
         else:
-            hidden_states = residual_gate_add(hidden_states, attention, gate1)
-            hidden_states = residual_gate_add(
-                hidden_states,
-                self.img_mlp(
-                    apply_modulation(hidden_states, self.img_norm2, scale2),
-                    use_packed_bf16=use_packed_bf16_mlp,
-                ),
-                gate2,
+            normed_mlp, hidden_states = apply_gated_resnorm(
+                hidden_states, attention, gate1, self.img_norm2, scale2
             )
+            mlp_out = self.img_mlp(
+                normed_mlp,
+                use_packed_bf16=use_packed_bf16_mlp,
+            )
+            if (
+                defer_output_residual
+                and can_defer_qwen21_gated_residual(hidden_states, mlp_out, gate2)
+                and _GATED_RESNORM_FUSION.can_attempt_once()
+            ):
+                hidden_states = (hidden_states, mlp_out, gate2)
+            else:
+                hidden_states = residual_gate_add(hidden_states, mlp_out, gate2)
         for state, attention in zip(prefix_states, prefix_attentions, strict=True):
             if attention is not None:
                 _, pg1, ps2, pg2 = prefix_modulation
-                prefix = residual_gate_add(state["hidden_states"], attention, pg1)
+                normed_prefix, prefix = apply_gated_resnorm(
+                    state["hidden_states"], attention, pg1, self.img_norm2, ps2
+                )
                 state["hidden_states"] = residual_gate_add(
                     prefix,
-                    self.img_mlp(apply_modulation(prefix, self.img_norm2, ps2)),
+                    self.img_mlp(normed_prefix),
                     pg2,
                 )
         return hidden_states
@@ -1128,9 +1240,10 @@ class QwenImage21OutputNorm(nn.Module):
         self.norm = nn.LayerNorm(dim, eps=eps, elementwise_affine=False)
 
     def forward(self, x, temb):
-        return apply_modulation(
-            x, self.norm, self.linear(nn.functional.silu(temb))[:, None]
-        )
+        scale = self.linear(nn.functional.silu(temb))[:, None]
+        if isinstance(x, tuple):
+            return apply_gated_resnorm_output_only(*x, self.norm, scale)
+        return apply_modulation(x, self.norm, scale)
 
 
 _FUSED_GATE_UP = ".img_mlp.gate_up"
@@ -1265,6 +1378,26 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
             adapter, ffn_dim=self.config.hidden_size * self.config.mlp_ratio
         )
 
+    @staticmethod
+    def _can_defer_block_boundary(blocks, norm_out) -> bool:
+        if (
+            not _is_cuda
+            or get_tp_world_size() == 2
+            or torch.compiler.is_compiling()
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or type(norm_out) is not QwenImage21OutputNorm
+            or norm_out._forward_pre_hooks
+            or norm_out._forward_hooks
+        ):
+            return False
+        return all(
+            type(block) is QwenImage21TransformerBlock
+            and not block._forward_pre_hooks
+            and not block._forward_hooks
+            for block in blocks
+        )
+
     def prepare_modulation(self, temb):
         # All blocks share these gates. Preserve the native tanh and its dtype,
         # but compute it once per timestep instead of once per block.
@@ -1337,18 +1470,35 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         # Same extras for every block so Cache-DiT's UnifiedBlocks wrap is valid.
         # Each block slices prefix_caches by _layer_id. Visit once per layer for
         # layerwise offload.
+        defer_boundary = self._can_defer_block_boundary(
+            self.transformer_blocks, self.norm_out
+        )
         for block in self.transformer_blocks:
-            images = block(
-                images,
-                modulation,
-                prefix_states,
-                prefix_modulation,
-                layouts,
-                ropes,
-                prefix_caches,
-                prefix_pad,
-                use_packed_bf16_mlp=use_packed_bf16_mlp,
-            )
+            if defer_boundary:
+                images = block(
+                    images,
+                    modulation,
+                    prefix_states,
+                    prefix_modulation,
+                    layouts,
+                    ropes,
+                    prefix_caches,
+                    prefix_pad,
+                    use_packed_bf16_mlp=use_packed_bf16_mlp,
+                    defer_output_residual=True,
+                )
+            else:
+                images = block(
+                    images,
+                    modulation,
+                    prefix_states,
+                    prefix_modulation,
+                    layouts,
+                    ropes,
+                    prefix_caches,
+                    prefix_pad,
+                    use_packed_bf16_mlp=use_packed_bf16_mlp,
+                )
         output = self.proj_out(self.norm_out(images, temb))
         if sp > 1:
             output = sequence_model_parallel_all_gather(output, dim=1)

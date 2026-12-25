@@ -41,8 +41,7 @@ pre-commit run --all-files
 
 ## Run and add tests
 
-All NPU tests are end-to-end (E2E) and require launching a server with real model weights.
-Tests live under [`test/registered/npu/`](https://github.com/sgl-project/sglang/tree/main/test/registered/npu), organized by model type and functionality:
+NPU end-to-end (E2E) tests live under [`test/registered/npu/`](https://github.com/sgl-project/sglang/tree/main/test/registered/npu), organized by model type and functionality:
 
 ```
 ascend/
@@ -56,13 +55,15 @@ ascend/
 └── test_npu_memory_consumption.py
 ```
 
+Any NPU unit tests admitted under [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) live under `test/registered/unit/npu/` and register with `register_npu_ci(...)` -- never `base-a-test-cpu`.
+
 ### Adding a test
 
 See [`test_npu_sampling_backend.py`](https://github.com/sgl-project/sglang/tree/main/test/registered/npu/basic_function/backends/test_npu_sampling_backend.py) for a complete example. Key steps:
 
 1. Place your test file in the appropriate directory under `test/registered/npu/`.
 2. Extend `CustomTestCase` (from `sglang.test.test_utils`) for CI retry support.
-3. Launch server with `popen_launch_server()` in `setUpClass` and clean up with `kill_process_tree()` in `tearDownClass`.
+3. Launch server with `popen_launch_server()` in `setUpClass` and clean up with `terminate_and_kill_process_tree()` in `tearDownClass`.
 4. Register your test with `register_npu_ci()`:
 
    ```python
@@ -108,7 +109,7 @@ If your code changes the model output, run the accuracy tests. A quick sanity ch
 
 ```bash
 # Launch a server
-python3 -m sglang.launch_server --model Qwen/Qwen2-7B-Instruct
+sglang serve --model Qwen/Qwen2-7B-Instruct
 
 # Evaluate. --base-url must point at the server launched above.
 # The default SGLang server port is 30000; change it if you launched
