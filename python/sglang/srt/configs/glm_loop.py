@@ -364,6 +364,10 @@ class GlmLoopTextConfig(PretrainedConfig):
                 f"totaling qk_rope_head_dim / 2 = {self.qk_rope_head_dim // 2}"
             )
 
+    @property
+    def full_attention_layer_ids(self) -> List[int]:
+        return list(range(self.num_hidden_layers))
+
     def is_kda_layer(self, layer_idx: int) -> bool:
         return False
 
