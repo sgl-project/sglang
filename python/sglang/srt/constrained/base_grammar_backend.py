@@ -56,6 +56,11 @@ class GrammarRow(NamedTuple):
 
 
 class BaseGrammarObject:
+    # None disables accounting. An empty tuple still limits a single rank.
+    work_groups: Optional[tuple] = None
+    work_exhausted = False
+    supports_work_limit = False
+
     def __init__(self):
         self._finished = False
         self.grammar_stats = None
@@ -142,6 +147,33 @@ class BaseGrammarObject:
     @finished.setter
     def finished(self, finished):
         self._finished = finished
+
+
+def sync_matcher_failures(grammars, mask=None):
+    """Share failures on aligned rows, including ranks with no local failure."""
+    rows = [
+        (i, g)
+        for i, g in enumerate(grammars)
+        if isinstance(g, BaseGrammarObject) and g.work_groups is not None
+    ]
+    if not rows:
+        return
+    groups = rows[0][1].work_groups
+    if groups:
+        flags = torch.tensor(
+            [g.work_exhausted for _, g in rows], dtype=torch.int32, device="cpu"
+        )
+        for group in groups:
+            torch.distributed.all_reduce(
+                flags, op=torch.distributed.ReduceOp.MAX, group=group
+            )
+        for (_, g), failed in zip(rows, flags.tolist()):
+            g.work_exhausted = bool(failed)
+    if mask is not None:
+        for i, g in rows:
+            if g.work_exhausted:
+                mask[i].zero_()
+                mask[i, 0] = 1
 
 
 class GrammarMask(NamedTuple):

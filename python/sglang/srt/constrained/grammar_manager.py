@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import (
+    BaseGrammarObject,
     InvalidGrammarObject,
     create_grammar_backend,
 )
@@ -20,7 +21,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_parallel, get_serving
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.sampling_params import (
     get_request_answer_frame,
     get_request_reasoning_end_token_ids,
@@ -210,6 +211,14 @@ class GrammarManager:
         return thinking_budget if isinstance(thinking_budget, int) else None
 
     def _apply_request_reasoning_config(self, req: Req) -> None:
+        if (
+            isinstance(req.grammar, BaseGrammarObject)
+            and req.grammar.supports_work_limit
+            and self.pp_size == 1
+            and get_spec().speculative_algorithm is None
+            and get_disagg().disaggregation_mode == "null"
+        ):
+            req.grammar.work_groups = tuple(g for g, _ in self._active_sync_groups())
         if not isinstance(req.grammar, ReasonerGrammarObject):
             return
         think_end_ids = get_request_reasoning_end_token_ids(

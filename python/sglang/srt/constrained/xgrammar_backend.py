@@ -21,6 +21,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Union
 
 import msgspec
 import torch
+import xgrammar as xgr
 from xgrammar import (
     BatchGrammarMatcher,
     CompiledGrammar,
@@ -66,6 +67,8 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
 
 logger = logging.getLogger(__name__)
 MAX_ROLLBACK_TOKENS = 200
+# Native checkpoint visits per scalar operation, independent of elapsed time.
+_MATCHER_WORK_LIMIT = 1_000_000
 XGRAMMAR_BATCH_MIN_SIZE = 16
 XGRAMMAR_BATCH_MAX_THREADS = 4
 # Older xgrammar releases (e.g. the 0.1.33 pinned for Intel XPU) cannot compile Lark.
@@ -127,10 +130,30 @@ class XGrammarGrammar(BaseGrammarObject):
         self.grammar_stats = grammar_stats
         self.batch_matcher = batch_matcher
 
+    @property
+    def supports_work_limit(self):
+        # Older wheels lack the opt-in API. Thinking grammars have their own FSM.
+        return type(self) is XGrammarGrammar and hasattr(
+            GrammarMatcher, "accept_token_limited"
+        )
+
+    def _accept(self, token: int) -> bool:
+        if self.work_groups is None:
+            return self.matcher.accept_token(token)
+        try:
+            return self.matcher.accept_token_limited(
+                token, work_limit=_MATCHER_WORK_LIMIT
+            )
+        except xgr.MatcherWorkExhausted:
+            self.work_exhausted = True
+            return False
+
     def accept_token(self, token: int):
         if not self.is_terminated():
+            accepted = self._accept(token)
+            if self.work_exhausted:
+                return
             self.current_token = token
-            accepted = self.matcher.accept_token(token)
             if not accepted:
                 # log for debugging
                 raise ValueError(
@@ -144,7 +167,7 @@ class XGrammarGrammar(BaseGrammarObject):
     def rollback(self, k: int):
         if k < 0:
             raise ValueError(f"rollback count must be non-negative, got {k}")
-        if k == 0:
+        if k == 0 or self.work_exhausted:
             return
         self.matcher.rollback(k)
         del self.accepted_tokens[-k:]
@@ -156,7 +179,7 @@ class XGrammarGrammar(BaseGrammarObject):
         accepted = 0
         for token in tokens:
             # A rejected token leaves the xgrammar matcher state unchanged.
-            if not self.matcher.accept_token(token):
+            if not self._accept(token):
                 if accepted:
                     self.rollback(accepted)
                 self.current_token = current_token
@@ -167,7 +190,7 @@ class XGrammarGrammar(BaseGrammarObject):
         return True
 
     def is_terminated(self):
-        return self.matcher.is_terminated()
+        return self.work_exhausted or self.matcher.is_terminated()
 
     def allocate_vocab_mask(
         self, vocab_size: int, batch_size: int, device
@@ -175,7 +198,20 @@ class XGrammarGrammar(BaseGrammarObject):
         return _allocate_token_bitmask(vocab_size, batch_size)
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
-        self.matcher.fill_next_token_bitmask(vocab_mask, idx)
+        if self.work_groups is None:
+            self.matcher.fill_next_token_bitmask(vocab_mask, idx)
+            return
+        if not self.work_exhausted:
+            try:
+                self.matcher.fill_next_token_bitmask_limited(
+                    vocab_mask, idx, work_limit=_MATCHER_WORK_LIMIT
+                )
+                return
+            except xgr.MatcherWorkExhausted:
+                self.work_exhausted = True
+        # A partially written row cannot be used. The result is discarded.
+        vocab_mask[idx].zero_()
+        vocab_mask[idx, 0] = 1
 
     def fill_vocab_mask_batched(
         self, entries: List[GrammarRow], vocab_mask: torch.Tensor
@@ -186,7 +222,10 @@ class XGrammarGrammar(BaseGrammarObject):
         indices = []
         for entry in entries:
             grammar = entry.grammar
-            if type(grammar) is XGrammarGrammar or (
+            if grammar.work_groups is not None:
+                # The bulk API has no per-row work limit or failure status.
+                grammar.fill_vocab_mask(vocab_mask, entry.row)
+            elif type(grammar) is XGrammarGrammar or (
                 isinstance(grammar, XGrammarThinkingGrammar)
                 and grammar.phase != "thinking"
             ):
