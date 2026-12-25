@@ -302,6 +302,15 @@ def create_qsa_backend(runner):
     return QwenSparseAttnBackend(runner)
 
 
+@register_attention_backend("sparse_mqa")
+def create_sparse_mqa_backend(runner):
+    from sglang.srt.layers.attention.sparse_mqa_backend import (
+        create_sparse_mqa_backend,
+    )
+
+    return create_sparse_mqa_backend(runner)
+
+
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
     if (_is_hip or _is_npu) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
