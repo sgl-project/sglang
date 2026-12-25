@@ -798,9 +798,9 @@ class UlyssesAttention_VSA(UlyssesAttention):
                 "K/V-gather SP does not support video sparse attention."
             )
         # Check text tokens are not supported for VSA now
-        assert (
-            replicated_q is None and replicated_k is None and replicated_v is None
-        ), "Replicated QKV is not supported for VSA now"
+        assert replicated_q is None and replicated_k is None and replicated_v is None, (
+            "Replicated QKV is not supported for VSA now"
+        )
         # Check input shapes
         assert q.dim() == 4 and k.dim() == 4 and v.dim() == 4, "Expected 4D tensors"
 
@@ -1128,9 +1128,9 @@ class USPAttention(nn.Module):
         seq = q.shape[1] + (q_prefix.shape[1] if segmented_prefix else 0)
         indices = attn_mask_meta["indices"]
         inv_indices = attn_mask_meta["inv_indices"]
-        assert (
-            inv_indices.shape[0] == bs * seq
-        ), "attn_mask_meta shape does not match attn_mask"
+        assert inv_indices.shape[0] == bs * seq, (
+            "attn_mask_meta shape does not match attn_mask"
+        )
         if indices.shape[0] == 0:
             return None
         if bs > 1 and "max_seqlen" not in attn_mask_meta:
@@ -1294,10 +1294,8 @@ class USPAttention(nn.Module):
                     sequential,
                     layout="varlen-dense",
                     uses_dense_impl=True,
-                    attend_into=lambda q_g, k_g, v_g, dst: (
-                        self.attn_impl.forward_into(
-                            q_g, k_g, v_g, dst, ctx_attn_metadata
-                        )
+                    attend_into=lambda q_g, k_g, v_g, dst: self.attn_impl.forward_into(
+                        q_g, k_g, v_g, dst, ctx_attn_metadata
                     ),
                     seq_lens=seq_lens,
                 )
@@ -1473,9 +1471,9 @@ class USPAttention(nn.Module):
                     inv_indices = attn_mask_meta["inv_indices"]
                     # Guard against a caller passing meta from a different
                     # mask shape (silent corruption otherwise).
-                    assert (
-                        inv_indices.shape[0] == bs * seq
-                    ), "attn_mask_meta shape does not match attn_mask"
+                    assert inv_indices.shape[0] == bs * seq, (
+                        "attn_mask_meta shape does not match attn_mask"
+                    )
                     # All-False mask: varlen rejects zero-length input.
                     # Fall through to SDPA which handles it via broadcast.
                     # (Joint attention with an image side is always non-empty
@@ -1665,9 +1663,9 @@ class USPAttention(nn.Module):
                             # Zero-copy tail path: run varlen FA straight over
                             # the padded layout, each row split into
                             # [valid | pad] segments (no repacking).
-                            assert (
-                                cu_tail.numel() == 2 * bs + 1
-                            ), "cu_seqlens_tail does not match the batch size"
+                            assert cu_tail.numel() == 2 * bs + 1, (
+                                "cu_seqlens_tail does not match the batch size"
+                            )
                             out = flash_attn_varlen_func(
                                 q=q.reshape(bs * seq, *q.shape[2:]),
                                 k=k.reshape(bs * seq, *k.shape[2:]),
