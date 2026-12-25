@@ -12,8 +12,9 @@ eviction -- which is why the peak, not the decode steady state, sets the floor.
 
 import unittest
 from array import array
+from contextlib import ExitStack
 from types import MethodType, SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 
@@ -22,6 +23,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     IncLockRefResult,
     InsertParams,
+    InsertResult,
     MatchPrefixParams,
     TreeLock,
 )
@@ -37,6 +39,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedTreeNode,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
@@ -534,6 +537,7 @@ class TestPPMambaPoolSizing(CustomTestCase):
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
+            post_capture_mamba_active=False,
         )
         for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
             setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
@@ -596,6 +600,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         pp_spec=False,
         gdn=False,
         total_mib=120,
+        post_capture=False,
         **schedule,
     ):
         from sglang.srt import runtime_context as rc
@@ -624,6 +629,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
             hybrid_gdn_config=object() if gdn else None,
             hybrid_kda_config=None,
+            post_capture_mamba_active=post_capture,
         )
         fake._spec_intermediate_bytes = MethodType(
             KVCacheConfigurator._spec_intermediate_bytes, fake
@@ -688,6 +694,23 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                             remaining,
                             (120 << 20) - (slots + 1) * (12 << 20) // pp_size,
                         )
+
+    def test_post_capture_reserves_slots_and_charges_only_fixed_state(self):
+        """Sized after capture: the pool reserves VA for every slot the budget
+        could hold and charges nothing for it now; fixed request-row state and
+        the speculative scratch for the running requests are still allocated."""
+        mib = 1 << 20
+        self.assertEqual(self._size(0, post_capture=True), (29, 120 * mib))
+        self.assertEqual(self._size(4 * mib, post_capture=True), (14, 120 * mib))
+        self.assertEqual(
+            self._size(0, row_bytes=mib, max_running_requests=8, post_capture=True),
+            (26, 108 * mib),
+        )
+        # 4 running requests + the padding row, 2 draft snapshots of 4 MiB each.
+        self.assertEqual(
+            self._size(0, draft_tokens=2, max_running_requests=4, post_capture=True),
+            (29, 80 * mib),
+        )
 
     def test_speculative_auto_capacity_keeps_scratch_separate(self):
         # The mock's 3 pre-allocation scratch rows are guarded (upstream
@@ -911,17 +934,167 @@ class TestHostOnlyEmptyTrackingSlot(CustomTestCase):
                     self.assertEqual(params.mamba_host_src.tolist(), [5])
 
 
+class _FakeCopyEvent:
+    def __init__(self):
+        self.synchronize = Mock()
+
+
+def _host_only_component(*, enable_storage=False, linker=None, kv_storage=True):
+    """A MambaComponent whose HiCache D2H copy and state storage are recorded, not run."""
+    with patch(
+        "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+        return_value="cpu",
+    ):
+        cache, _, _ = build_fixture(
+            TestMambaDonationCheckpointIntegration.cfg, mamba_cache_chunk_size=4
+        )
+    comp = cache.components[ComponentType.MAMBA]
+    done = _FakeCopyEvent()
+    engine = SimpleNamespace(
+        device_to_host_stream=SimpleNamespace(wait_event=Mock()),
+        host_to_device_stream=SimpleNamespace(wait_event=Mock()),
+        submit_device_to_host=Mock(return_value=SimpleNamespace(finish_event=done)),
+    )
+    forward_stream = SimpleNamespace(wait_event=Mock())
+    controller = SimpleNamespace(
+        l2_transfer_engine=engine,
+        load_fence_stream=forward_stream,
+        write_fence_stream=forward_stream,
+        forward_on_fence_stream=True,
+        _move_write_operation=lambda op: (None, None, op.pool_transfers),
+        _l2_transfers=lambda host, device, pools: pools,
+        enable_storage=enable_storage,
+        kv_storage=SimpleNamespace(record_host_transfer=Mock()) if kv_storage else None,
+    )
+    cache.cache_controller = controller
+    cache.linker = linker
+    cache.enable_storage = enable_storage
+    comp._mamba_pool_host = SimpleNamespace(alloc=lambda n: torch.tensor([7]))
+    storage = SimpleNamespace(free_state_slots=Mock())
+    comp._state = lambda: (storage, "state")
+    return comp, controller, engine, done, storage
+
+
+class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
+    def _copy(self, comp, *, finished, keep_idx):
+        params = InsertParams()
+        comp._stash_host_checkpoint_source(
+            params, torch.tensor([3]), is_finished=finished, keep_idx=keep_idx
+        )
+        comp._copy_mamba_slot_to_host(params, params.mamba_host_src)
+        return params
+
+    def test_only_a_freed_unparked_source_waits_on_the_host(self):
+        for finished, keep_idx, host_wait, parked in (
+            (False, None, False, False),  # a running request keeps the slot
+            (True, None, True, False),  # the request slot is freed next
+            (True, 1, False, True),  # the tracking slot is parked instead
+        ):
+            comp, _, engine, done, _ = _host_only_component()
+            with self.subTest(finished=finished, keep_idx=keep_idx):
+                params = self._copy(comp, finished=finished, keep_idx=keep_idx)
+                self.assertEqual(done.synchronize.called, host_wait)
+                self.assertIs(params.mamba_host_parked, parked)
+                self.assertEqual(len(comp._parked), int(parked))
+                self.assertEqual(
+                    engine.host_to_device_stream.wait_event.called, not host_wait
+                )
+
+    def test_l3_storage_or_a_linker_waits_for_the_copy_before_publishing(self):
+        # Their CPU threads read and write host slots outside the waiting streams;
+        # the host waits anyway, so a finished request's tracking slot is not parked.
+        for l3 in (dict(enable_storage=True), dict(linker=object())):
+            for finished, keep_idx in ((False, None), (True, 1)):
+                comp, _, _, done, _ = _host_only_component(**l3)
+                with self.subTest(l3=l3, finished=finished):
+                    params = self._copy(comp, finished=finished, keep_idx=keep_idx)
+                    done.synchronize.assert_called_once()
+                    self.assertFalse(params.mamba_host_parked)
+                    self.assertEqual(comp.parked_slot_count(), 0)
+
+    def test_the_host_waits_where_write_backs_cannot_fence_on_streams(self):
+        """The write-back fence's gate: under PD decode, a buffer pipeline, unified
+        memory or a load fence off the forward stream, stream waits miss a reader."""
+        from sglang.srt import runtime_context as rc
+
+        for case in ("pd_decode", "buffer_pipeline", "unified_memory", "load_fence"):
+            for finished, keep_idx in ((False, None), (True, 1)):
+                comp, controller, _, done, _ = _host_only_component()
+                with self.subTest(case=case, finished=finished), ExitStack() as stack:
+                    if case == "pd_decode":
+                        stack.enter_context(
+                            rc.get_disagg().override(disaggregation_mode="decode")
+                        )
+                    elif case == "unified_memory":
+                        stack.enter_context(
+                            rc.get_memory().override(enable_unified_memory=True)
+                        )
+                    elif case == "buffer_pipeline":
+                        comp.cache.buffer_pipeline = object()
+                    else:
+                        controller.load_fence_stream = SimpleNamespace()
+                    params = self._copy(comp, finished=finished, keep_idx=keep_idx)
+                    done.synchronize.assert_called_once()
+                    self.assertFalse(params.mamba_host_parked)
+                    self.assertEqual(comp.parked_slot_count(), 0)
+
+    def test_an_unused_host_value_waits_for_its_copy_before_it_is_freed(self):
+        comp, _, _, done, _ = _host_only_component()
+        params = self._copy(comp, finished=False, keep_idx=None)
+        done.synchronize.assert_not_called()
+        freed = []
+        comp.free_host_values = lambda values: freed.append(
+            (done.synchronize.call_count, values)
+        )
+        comp._release_unused_host_checkpoint(
+            InsertResult(prefix_len=0, mamba_exist=True), params
+        )
+        self.assertEqual(freed, [(1, [params.mamba_host_value])])
+
+    def test_parked_slots_are_freed_two_steps_later_or_on_demand(self):
+        comp, _, _, done, storage = _host_only_component()
+        self._copy(comp, finished=True, keep_idx=0)
+        comp.reap_parked_slots()
+        storage.free_state_slots.assert_not_called()
+        comp.reap_parked_slots()
+        done.synchronize.assert_called_once()
+        self.assertEqual(comp.parked_slot_count(), 0)
+        self._copy(comp, finished=True, keep_idx=0)
+        comp.reap_parked_slots(force=True)
+        self.assertEqual(storage.free_state_slots.call_count, 2)
+
+    def test_a_cache_flush_returns_parked_slots_before_the_pool_clear(self):
+        """A flush resets the cache and then clears the pools; a slot still parked
+        across the clear is freed twice, and two requests get it."""
+        with patch(
+            "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+            return_value="cpu",
+        ):
+            cache, _, pool = build_fixture(
+                TestMambaDonationCheckpointIntegration.cfg, mamba_cache_chunk_size=4
+            )
+        comp = cache.components[ComponentType.MAMBA]
+        comp.host_only_checkpoint = True
+        cache.cache_controller = Mock(enable_storage=False)
+        comp._parked.append((0, pool.mamba_allocator.alloc(1), _FakeCopyEvent()))
+        cache.reset()
+        self.assertEqual(cache.mamba_protected_size(), 0)
+        pool.clear()
+        comp.reap_parked_slots(force=True)
+        free = pool.mamba_allocator.free_slots.tolist()
+        self.assertEqual(sorted(free), list(range(1, pool.mamba_allocator.size + 1)))
+
+
 class TestBidirMambaCacheBoundaries(CustomTestCase):
     def test_state_only_and_no_buffer_and_checkpoint_and_decode_guards(self):
         import sys
         import types
 
-        from sglang.srt.managers.schedule_batch import (
-            ScheduleBatch,
-            mamba_lazy_spec_in_window,
-        )
-        from sglang.srt.managers.scheduler_components.batch_result_processor import (
-            SchedulerBatchResultProcessor,
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.mem_cache.decode_tracking import (
+            plan_verify_tracking,
+            settle_decode_tracking,
+            verify_can_cross_boundary,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.runtime_context import get_context
@@ -1108,44 +1281,39 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
 
         # Decode Mamba tracking is suppressed for bidir requests.
         req_sq.kv.set_row_len(126)
-        lazy_sb = ScheduleBatch.__new__(ScheduleBatch)
-        lazy_sb.reqs = [req_sq]
-        lazy_sb._alloc_tracking_slots = lambda candidates: [True] * len(candidates)
-        lazy_sb.mamba_lazy_spec_prepare(mamba_track_interval=64, max_draft_tokens=4)
-        self.assertEqual(lazy_sb.mamba_lazy_spec_track_positions_cpu, [-1])
+        lazy_sb = ScheduleBatch(reqs=[req_sq])
+        lazy_sb.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=None, state=SimpleNamespace(tracks_decode_state=True)
+        )
+        lazy_sb.decode_tracking = plan_verify_tracking(
+            lazy_sb, mamba_track_interval=64, max_span=4
+        )
+        self.assertEqual(lazy_sb.decode_tracking.positions, (-1,))
         req_causal.kv.set_row_len(126)
         self.assertTrue(
-            mamba_lazy_spec_in_window(
-                req=req_causal, mamba_track_interval=64, max_draft_tokens=4
+            verify_can_cross_boundary(
+                req=req_causal, mamba_track_interval=64, max_span=4
             )
         )
-        proc = SimpleNamespace(
-            _mamba_check_track_boundary=lambda *_a: self.fail(
-                "bidir decode must not advance mamba tracking"
+        lazy_sb.spec_algorithm = SimpleNamespace(is_none=lambda: False)
+        with patch("sglang.srt.mem_cache.decode_tracking._verify_boundary") as crossing:
+            settle_decode_tracking(
+                SimpleNamespace(page_size=1),
+                req_sq,
+                lazy_sb,
+                0,
+                verify=VerifyProgress(start=126, end=130, device_end=130),
             )
-        )
-        SchedulerBatchResultProcessor._mamba_prefix_cache_update(
-            self=proc,
-            req=req_sq,
-            batch=SimpleNamespace(
-                token_to_kv_pool_allocator=SimpleNamespace(
-                    state=SimpleNamespace(tracks_decode_state=True)
-                )
-            ),
-            result=SimpleNamespace(),
-            i=0,
-        )
+            crossing.assert_not_called()
 
         # Prefill Mamba track end caps at bidir_prefix_len.
-        sb = ScheduleBatch.__new__(ScheduleBatch)
-        sb.model_config = SimpleNamespace(
-            hf_text_config=SimpleNamespace(mamba_chunk_size=64)
+        from sglang.srt.configs.mamba_utils import SnapshotGrid
+        from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
+            encode_track_seqlen,
         )
-        sb.tree_cache = SimpleNamespace(page_size=1)
-        sb.req_to_token_pool = SimpleNamespace(
-            get_mamba_ping_pong_other_idx=lambda idx: 1 - idx
-        )
-        sb.token_to_kv_pool_allocator = SimpleNamespace()
+        from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
+
+        pool = SimpleNamespace(get_mamba_ping_pong_other_idx=lambda idx: 1 - idx)
         req_pref = Req(
             rid="pref",
             origin_input_text="",
@@ -1158,21 +1326,30 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         req_pref.kv.mamba_next_track_idx = 0
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_cache_chunk_size",
+                "sglang.srt.mem_cache.prefill_checkpoint.mamba_cache_chunk_size",
                 return_value=64,
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_checkpoint_grid",
+                "sglang.srt.mem_cache.prefill_checkpoint.mamba_checkpoint_grid",
                 return_value=64,
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.kv_storage_of",
+                "sglang.srt.mem_cache.prefill_checkpoint.kv_storage_of",
                 return_value=SimpleNamespace(advance=lambda *_a, **_kw: None),
             ),
         ):
-            entry = sb._mamba_radix_cache_v2_req_prepare_for_extend(req_pref)
-        self.assertTrue(entry.track_mask)
-        self.assertEqual(entry.track_seqlen, 65)
+            entry = prepare_checkpoint(
+                req_pref,
+                tree_page=1,
+                snapshots=SnapshotGrid(64),
+                pool=pool,
+                allocator=SimpleNamespace(),
+            )
+        self.assertEqual(entry.depth, 64)
+        self.assertEqual(
+            encode_track_seqlen(entry, req_pref, snapshots=SnapshotGrid(64)),
+            65,
+        )
 
         # Decode prepare_for_decode clears track masks on bidir requests only.
         dec_bidir = Req(
@@ -1210,7 +1387,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         dec_sb.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.get_exec",
+                "sglang.srt.mem_cache.decode_tracking.get_exec",
                 return_value=SimpleNamespace(
                     mamba=SimpleNamespace(
                         enable_mamba_extra_buffer=True,
@@ -1220,7 +1397,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                 ),
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_track_grid",
+                "sglang.srt.mem_cache.decode_tracking.mamba_track_grid",
                 return_value=64,
             ),
             patch(
@@ -1237,10 +1414,9 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             ),
             patch.object(torch.Tensor, "pin_memory", lambda self: self),
         ):
-            # Test both hit (63->64) and next-step overlap boundary (62->63).
-            for start_len, expected_mask, expected_next in (
-                (63, [False, True], [False, False]),
-                (62, [False, False], [False, True]),
+            for start_len, expected_mask in (
+                (63, [False, True]),
+                (62, [False, False]),
             ):
                 dec_sb.seq_lens = torch.tensor(
                     [start_len, start_len], dtype=torch.int64
@@ -1252,8 +1428,9 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                     [start_len, start_len], dtype=torch.int64
                 )
                 dec_sb.prepare_for_decode()
-                self.assertEqual(dec_sb.mamba_track_mask_cpu, expected_mask)
-                self.assertEqual(dec_sb.mamba_track_mask_next_cpu, expected_next)
+                self.assertEqual(
+                    dec_sb.decode_tracking.boundaries.mask, tuple(expected_mask)
+                )
 
 
 if __name__ == "__main__":
