@@ -5380,7 +5380,7 @@ class DeepseekV4ForCausalLM(
         for item in items:
             item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
-            pixels = torch.as_tensor(item.feature).to(device, non_blocking=True)
+            pixels = torch.as_tensor(item.feature, device=device)
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
             if plan is not None:
                 patches = materialize_image_gpu(pixels, plan).to(dtype)
