@@ -54,7 +54,8 @@ constexpr Config tuned_config(uint32_t n, uint32_t k_blocks, uint32_t tokens) {
     return tokens > 8 ? Config{16, 1, 1, true, 1, true} : Config{16, 1, 1, false, 1, true};
   }
   if (n == 6144 && k_blocks == 16) return {8, 1, 1, true, 3, false};  // o_proj (TP8), no PDL launch as above
-  // Dense Qwen3 / Llama o_proj shapes measured on B300 (SM103).
+  // Dense Qwen3 / Llama o_proj shapes measured on B300 (SM103): pdl=true consistently
+  // beats pdl=false by 0.13-0.51 us behind attention BMM on SM103.
   if (n == 5120 && k_blocks == 8) return {8, 1, 1, true, 3, true};    // Qwen3-32B o_proj (TP8)
   if (n == 5120 && k_blocks == 10) return {10, 1, 1, true, 2, true};  // Qwen3-14B o_proj (TP4)
   if (n == 5120 && k_blocks == 16) {                                  // Qwen3-32B o_proj (TP4)
