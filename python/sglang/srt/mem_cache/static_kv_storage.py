@@ -1336,6 +1336,16 @@ def _static_state_entries(
             add(StateType.DSA, data_ptrs, data_lens, item_lens)
             if tail_ptrs:
                 add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            req_row_ptrs, req_row_lens, req_row_item_lens = (
+                token_to_kv_pool.get_request_row_buf_infos()
+            )
+            if req_row_ptrs:
+                add(
+                    StateType.REQUEST_ROW,
+                    req_row_ptrs,
+                    req_row_lens,
+                    req_row_item_lens,
+                )
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no

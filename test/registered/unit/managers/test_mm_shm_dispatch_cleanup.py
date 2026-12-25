@@ -1623,18 +1623,13 @@ def test_threaded_shm_write_matches_the_loop_write(full):
     on_loop, threaded = _mixed_request(), _mixed_request()
     with _writer_ctx() as (_, writer, _):
         try:
-            with patch.object(
-                mm_utils.envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA,
-                "get",
-                return_value=True,
+            mm_utils.wrap_shm_features(on_loop, pending_handles=loop_handles)
+            with patch.multiple(
+                mm_utils,
+                ShmPointerMMData=allocate,
+                _compact_inline_tensors=compact_on,
             ):
-                mm_utils.wrap_shm_features(on_loop, pending_handles=loop_handles)
-                with patch.multiple(
-                    mm_utils,
-                    ShmPointerMMData=allocate,
-                    _compact_inline_tensors=compact_on,
-                ):
-                    lease = asyncio.run(writer.write(threaded, pending_handles=handles))
+                lease = asyncio.run(writer.write(threaded, pending_handles=handles))
             assert len(loop_handles) == 6 and len(handles) == 6 - full
             assert writer.budget.held_bytes == lease.nbytes
             assert set(compact_threads) == {threading.main_thread()}

@@ -85,6 +85,11 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.packed_pixels import (
+    PACKED_PIXEL_PATCHES_KEY,
+    has_packed_pixel_patches,
+    materialize_pixel_features,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
@@ -1615,11 +1620,13 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             parallel = get_parallel()
             consumer_count = max(parallel.tp_size, 1)
 
+        selected_items = []
         features = []
         borrowed_items = []
         feature_offset = 0
         for index in indices:
             item = items[index]
+            selected_items.append(item)
             if device.type == "cuda":
                 proxy = item.feature
                 model_specific_data = getattr(item, "model_specific_data", {})
@@ -1651,9 +1658,17 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             features.append(item.feature)
             feature_offset += item.feature.shape[0]
         try:
-            materialized = materialize_multimodal_features(
-                features, device=device, dtype=self.visual.dtype
-            )
+            if any(has_packed_pixel_patches(item) for item in selected_items):
+                materialized = materialize_pixel_features(
+                    selected_items,
+                    features=features,
+                    device=device,
+                    dtype=self.visual.dtype,
+                )
+            else:
+                materialized = materialize_multimodal_features(
+                    features, device=device, dtype=self.visual.dtype
+                )
         except Exception:
             for item, proxy, _, _ in borrowed_items:
                 try:
@@ -1676,6 +1691,8 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             packed_ready.record(source_stream)
             for item, proxy, offset, length in borrowed_items:
                 item.feature = materialized.narrow(0, offset, length)
+                # Replaced with the unpacked slice; drop packed metadata for re-prefill.
+                item.model_specific_data.pop(PACKED_PIXEL_PATCHES_KEY, None)
                 item.model_specific_data[CUDA_IPC_FEATURE_COPY_EVENT_KEY] = packed_ready
                 try:
                     proxy.release_borrowed_on_current_stream()
