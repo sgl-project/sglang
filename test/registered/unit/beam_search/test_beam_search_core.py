@@ -240,7 +240,9 @@ class TestBeamGroup(CustomTestCase):
 
         req = SimpleNamespace(eos_token_ids={2}, tokenizer=None)
         params = SimpleNamespace(
-            ignore_eos=False, stop_token_ids={-1, 0, 5, 31, 32, 2**63}
+            ignore_eos=False,
+            stop_token_ids={-1, 0, 5, 31, 32, 2**63},
+            stop_token_ids_only=False,
         )
         ids = BeamCoordinator._collect_stop_token_ids(req, params, vocab_size=32)
         self.assertEqual(ids, [0, 2, 5, 31])

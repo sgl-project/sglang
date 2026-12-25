@@ -12,13 +12,13 @@
 //! Load is a *gauge*, not a delta: last value wins, no sequence/replay
 //! semantics. Entries older than [`EngineReportedLoadTable::freshness`] are ignored.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::Deserialize;
 
@@ -107,6 +107,14 @@ pub struct RankLoad {
     pub num_reqs: u64,
     /// When the router received the reading.
     pub at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RankLoadError {
+    SingleRank,
+    NoLoad,
+    IncompleteRanks,
+    StaleTtl,
 }
 
 /// Engine-reported per-worker scheduling load: capacity, queue pressure, and prefill estimates.
@@ -350,22 +358,45 @@ const DEFAULT_FRESHNESS: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 struct LoadEntry {
     load: LoadStat,
-    previous_native_cache: Option<NativeCacheRankLoad>,
+    /// Uncached prefill tokens per busy second, from the last two samples that
+    /// showed prefill progress; an idle rank keeps the rate it last measured.
+    prefill_tokens_per_s: Option<f64>,
     at: Instant,
 }
 
-type NativeRankObservation = (LoadStat, Option<NativeCacheRankLoad>, bool, Instant);
+/// `None` until the rank has shown prefill progress, and again after its
+/// cumulative counters go backwards (an engine restart).
+fn prefill_tokens_per_s(previous: Option<&LoadEntry>, load: &LoadStat) -> Option<f64> {
+    let native = load.native_cache.as_ref()?;
+    let previous = previous?;
+    let before = previous.load.native_cache.as_ref()?;
+    if native.total_prefill_uncached_tokens < before.total_prefill_uncached_tokens
+        || native.total_prefill_busy_us < before.total_prefill_busy_us
+    {
+        return None;
+    }
+    let tokens = native.total_prefill_uncached_tokens - before.total_prefill_uncached_tokens;
+    let busy_us = native.total_prefill_busy_us - before.total_prefill_busy_us;
+    if tokens == 0 || busy_us == 0 {
+        return previous.prefill_tokens_per_s;
+    }
+    Some(1_000_000.0 * tokens as f64 / busy_us as f64)
+}
+
+type NativeRankObservation = (LoadStat, Option<f64>, bool, Instant);
 type NativeWorkerObservations = HashMap<u32, NativeRankObservation>;
 
 /// Per-`(worker_url, dp_rank)` engine-reported load, written by the load
 /// subscriber pump and captured once at request ingress.
 #[derive(Debug)]
 pub struct EngineReportedLoadTable {
-    by_rank: DashMap<(String, u32), LoadEntry>,
+    /// Keyed by worker so the per-request decode path ([`Self::rank_loads`])
+    /// reads one worker's ranks instead of scanning the cluster.
+    by_rank: DashMap<String, BTreeMap<u32, LoadEntry>>,
     /// Per-rank publishers the worker advertised. A worker is usable only
     /// when every advertised rank has a fresh value; accepting a partial
     /// aggregate would make a silent rank look idle and attract traffic.
-    expected: DashSet<(String, u32)>,
+    expected: DashMap<String, BTreeSet<u32>>,
     freshness: Duration,
     version: AtomicU64,
 }
@@ -374,7 +405,7 @@ impl EngineReportedLoadTable {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             by_rank: DashMap::new(),
-            expected: DashSet::new(),
+            expected: DashMap::new(),
             freshness: DEFAULT_FRESHNESS,
             version: AtomicU64::new(0),
         })
@@ -384,7 +415,7 @@ impl EngineReportedLoadTable {
     pub fn with_freshness(freshness: Duration) -> Arc<Self> {
         Arc::new(Self {
             by_rank: DashMap::new(),
-            expected: DashSet::new(),
+            expected: DashMap::new(),
             freshness,
             version: AtomicU64::new(0),
         })
@@ -392,36 +423,35 @@ impl EngineReportedLoadTable {
 
     /// Record the latest load for one `(worker_url, dp_rank)`.
     pub fn set(&self, url: &str, dp_rank: u32, load: LoadStat, at: Instant) {
-        let key = (url.to_string(), dp_rank);
-        let previous_native_cache = self
-            .by_rank
-            .get(&key)
-            .and_then(|entry| entry.load.native_cache.clone());
-        self.by_rank.insert(
-            key,
+        let mut ranks = self.by_rank.entry(url.to_string()).or_default();
+        let prefill_tokens_per_s = prefill_tokens_per_s(ranks.get(&dp_rank), &load);
+        ranks.insert(
+            dp_rank,
             LoadEntry {
                 load,
-                previous_native_cache,
+                prefill_tokens_per_s,
                 at,
             },
         );
+        drop(ranks);
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Mark one advertised scheduler rank as expected to publish load.
     pub fn mark_expected_rank(&self, url: &str, dp_rank: u32) {
-        if self.expected.insert((url.to_string(), dp_rank)) {
+        if self
+            .expected
+            .entry(url.to_string())
+            .or_default()
+            .insert(dp_rank)
+        {
             self.version.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Number of workers expected to publish load.
     pub fn expected_count(&self) -> usize {
-        self.expected
-            .iter()
-            .map(|entry| entry.key().0.clone())
-            .collect::<HashSet<_>>()
-            .len()
+        self.expected.len()
     }
 
     /// Shared accumulation pass behind [`Self::capture_snapshot`]. It sums
@@ -441,19 +471,18 @@ impl EngineReportedLoadTable {
         // url -> rank -> (reported load, fresh, timestamp).
         let mut observed: HashMap<String, HashMap<u32, (LoadStat, bool, Instant)>> = HashMap::new();
         for entry in self.by_rank.iter() {
-            let at = entry.value().at;
-            let fresh = now.saturating_duration_since(at) <= self.freshness;
-            observed
-                .entry(entry.key().0.clone())
-                .or_default()
-                .insert(entry.key().1, (entry.value().load.clone(), fresh, at));
+            let ranks = observed.entry(entry.key().clone()).or_default();
+            for (&rank, le) in entry.value() {
+                let fresh = now.saturating_duration_since(le.at) <= self.freshness;
+                ranks.insert(rank, (le.load.clone(), fresh, le.at));
+            }
         }
         let mut expected: HashMap<String, HashSet<u32>> = HashMap::new();
         for entry in self.expected.iter() {
             expected
-                .entry(entry.key().0.clone())
+                .entry(entry.key().clone())
                 .or_default()
-                .insert(entry.key().1);
+                .extend(entry.value().iter().copied());
         }
 
         let workers: HashSet<String> = observed.keys().chain(expected.keys()).cloned().collect();
@@ -513,24 +542,21 @@ impl EngineReportedLoadTable {
     ) -> HashMap<String, EngineReportedSchedulingLoad> {
         let mut observed: HashMap<String, NativeWorkerObservations> = HashMap::new();
         for entry in self.by_rank.iter() {
-            let at = entry.value().at;
-            let fresh = now.saturating_duration_since(at) <= self.freshness;
-            observed.entry(entry.key().0.clone()).or_default().insert(
-                entry.key().1,
-                (
-                    entry.value().load.clone(),
-                    entry.value().previous_native_cache.clone(),
-                    fresh,
-                    at,
-                ),
-            );
+            let ranks = observed.entry(entry.key().clone()).or_default();
+            for (&rank, le) in entry.value() {
+                let fresh = now.saturating_duration_since(le.at) <= self.freshness;
+                ranks.insert(
+                    rank,
+                    (le.load.clone(), le.prefill_tokens_per_s, fresh, le.at),
+                );
+            }
         }
         let mut expected: HashMap<String, HashSet<u32>> = HashMap::new();
         for entry in self.expected.iter() {
             expected
-                .entry(entry.key().0.clone())
+                .entry(entry.key().clone())
                 .or_default()
-                .insert(entry.key().1);
+                .extend(entry.value().iter().copied());
         }
         let workers: HashSet<String> = observed.keys().chain(expected.keys()).cloned().collect();
         workers
@@ -553,7 +579,7 @@ impl EngineReportedLoadTable {
                 let mut complete_prefill_sample = !required.is_empty();
 
                 for rank in required {
-                    let (load, previous, fresh, at) = ranks.get(&rank)?;
+                    let (load, rank_tokens_per_s, fresh, at) = ranks.get(&rank)?;
                     let native = load.native_cache.as_ref()?;
                     if !fresh || load.max_total_num_tokens == 0 || native.max_running_requests == 0
                     {
@@ -571,25 +597,9 @@ impl EngineReportedLoadTable {
                         max_running_requests.saturating_add(native.max_running_requests);
                     oldest_at = Some(oldest_at.map_or(*at, |oldest: Instant| oldest.min(*at)));
 
-                    match previous {
-                        Some(previous)
-                            if native.total_prefill_uncached_tokens
-                                > previous.total_prefill_uncached_tokens
-                                && native.total_prefill_busy_us
-                                    > previous.total_prefill_busy_us =>
-                        {
-                            let tokens = native.total_prefill_uncached_tokens
-                                - previous.total_prefill_uncached_tokens;
-                            let busy_us =
-                                native.total_prefill_busy_us - previous.total_prefill_busy_us;
-                            let rate = 1_000_000.0 * tokens as f64 / busy_us as f64;
-                            if rate.is_finite() && rate > 0.0 {
-                                prefill_throughput_tokens_per_s += rate;
-                            } else {
-                                complete_prefill_sample = false;
-                            }
-                        }
-                        _ => complete_prefill_sample = false,
+                    match rank_tokens_per_s {
+                        Some(rate) => prefill_throughput_tokens_per_s += rate,
+                        None => complete_prefill_sample = false,
                     }
                 }
                 let prefill_throughput_tokens_per_s =
@@ -625,46 +635,79 @@ impl EngineReportedLoadTable {
     /// the request's ingress snapshot because in PD mode the decode rank is
     /// chosen after the admission wait.
     pub fn fresh_rank_loads(&self, worker_url: &str, now: Instant) -> Option<Vec<RankLoad>> {
-        let mut observed: HashMap<u32, (RankLoad, bool)> = HashMap::new();
-        for entry in self.by_rank.iter() {
-            if entry.key().0 != worker_url {
-                continue;
+        self.rank_loads(worker_url, now, None).ok()
+    }
+
+    /// Whether this worker has any reported or expected rank load entries.
+    pub(crate) fn has_worker(&self, worker_url: &str) -> bool {
+        self.by_rank.contains_key(worker_url) || self.expected.contains_key(worker_url)
+    }
+
+    /// Live decode additionally requires dense ranks and a shorter TTL.
+    pub(crate) fn rank_loads(
+        &self,
+        worker_url: &str,
+        now: Instant,
+        decode: Option<(usize, Duration)>,
+    ) -> Result<Vec<RankLoad>, RankLoadError> {
+        if matches!(decode, Some((0..=1, _))) {
+            return Err(RankLoadError::SingleRank);
+        }
+        let Some(observed) = self.by_rank.get(worker_url) else {
+            return Err(RankLoadError::NoLoad);
+        };
+        if observed.is_empty() {
+            return Err(RankLoadError::NoLoad);
+        }
+        let to_rank_load = |rank: u32, entry: &LoadEntry| RankLoad {
+            rank,
+            // Queued requests hold no KV yet, so in-use tokens alone make
+            // a rank with a deep queue look lightest.
+            num_tokens: entry
+                .load
+                .native_cache
+                .as_ref()
+                .map_or(entry.load.num_tokens, |native| native.num_total_tokens),
+            num_reqs: entry
+                .load
+                .num_running_reqs
+                .saturating_add(entry.load.num_waiting_reqs),
+            at: entry.at,
+        };
+        let expected = self.expected.get(worker_url);
+        let req_len = expected.as_ref().map_or(observed.len(), |r| r.len());
+        let mut ttl = self.freshness;
+        if let Some((n, max_age)) = decode {
+            if req_len != n {
+                return Err(RankLoadError::IncompleteRanks);
             }
-            let LoadEntry { load, at, .. } = entry.value();
-            let fresh = now.saturating_duration_since(*at) <= self.freshness;
-            let reading = RankLoad {
-                rank: entry.key().1,
-                // Queued requests hold no KV yet, so in-use tokens alone make
-                // a rank with a deep queue look lightest.
-                num_tokens: load
-                    .native_cache
-                    .as_ref()
-                    .map_or(load.num_tokens, |native| native.num_total_tokens),
-                num_reqs: load.num_running_reqs.saturating_add(load.num_waiting_reqs),
-                at: *at,
-            };
-            observed.insert(reading.rank, (reading, fresh));
+            ttl = ttl.min(max_age);
         }
-        let mut required: Vec<u32> = self
-            .expected
-            .iter()
-            .filter(|key| key.0 == worker_url)
-            .map(|key| key.1)
-            .collect();
-        if required.is_empty() {
-            required = observed.keys().copied().collect();
+        // A missing rank takes precedence even if another reading has expired.
+        let mut rows = Vec::with_capacity(req_len);
+        let mut stale = false;
+        if let Some(expected_ranks) = expected.as_deref() {
+            for (i, &rank) in expected_ranks.iter().enumerate() {
+                if decode.is_some() && rank as usize != i {
+                    return Err(RankLoadError::IncompleteRanks);
+                }
+                let entry = observed.get(&rank).ok_or(RankLoadError::IncompleteRanks)?;
+                stale |= now.saturating_duration_since(entry.at) > ttl;
+                rows.push(to_rank_load(rank, entry));
+            }
+        } else {
+            for (i, (&rank, entry)) in observed.iter().enumerate() {
+                if decode.is_some() && rank as usize != i {
+                    return Err(RankLoadError::IncompleteRanks);
+                }
+                stale |= now.saturating_duration_since(entry.at) > ttl;
+                rows.push(to_rank_load(rank, entry));
+            }
         }
-        if required.is_empty() {
-            return None;
+        if stale {
+            return Err(RankLoadError::StaleTtl);
         }
-        required.sort_unstable();
-        required
-            .into_iter()
-            .map(|rank| match observed.get(&rank) {
-                Some(&(reading, true)) => Some(reading),
-                _ => None,
-            })
-            .collect()
+        Ok(rows)
     }
 
     /// Captures one immutable view for all routing decisions in a request.
@@ -691,28 +734,30 @@ impl EngineReportedLoadTable {
 
         let mut by_url: HashMap<String, HashMap<u32, RankSample>> = HashMap::new();
         for entry in self.by_rank.iter() {
-            let (at, load) = (entry.value().at, &entry.value().load);
-            if now.saturating_duration_since(at) > self.freshness {
-                continue;
-            }
-            if let Some(native) = load.native_cache.as_ref() {
-                by_url.entry(entry.key().0.clone()).or_default().insert(
-                    entry.key().1,
-                    RankSample {
-                        prefill_tokens: native.total_prefill_uncached_tokens,
-                        prefill_busy_us: native.total_prefill_busy_us,
-                        telemetry: load.telemetry.unwrap_or_default(),
-                        at,
-                    },
-                );
+            let samples = by_url.entry(entry.key().clone()).or_default();
+            for (&rank, le) in entry.value() {
+                if now.saturating_duration_since(le.at) > self.freshness {
+                    continue;
+                }
+                if let Some(native) = le.load.native_cache.as_ref() {
+                    samples.insert(
+                        rank,
+                        RankSample {
+                            prefill_tokens: native.total_prefill_uncached_tokens,
+                            prefill_busy_us: native.total_prefill_busy_us,
+                            telemetry: le.load.telemetry.unwrap_or_default(),
+                            at: le.at,
+                        },
+                    );
+                }
             }
         }
         let mut expected: HashMap<String, Vec<u32>> = HashMap::new();
         for entry in self.expected.iter() {
             expected
-                .entry(entry.key().0.clone())
+                .entry(entry.key().clone())
                 .or_default()
-                .push(entry.key().1);
+                .extend(entry.value().iter().copied());
         }
         by_url
             .into_iter()
@@ -767,14 +812,14 @@ impl EngineReportedLoadTable {
     /// Drop every rank entry (and the expected mark) for a worker. Called on
     /// worker removal so a re-added worker does not leave stale load behind.
     pub fn forget_worker(&self, url: &str) {
-        self.by_rank.retain(|k, _| k.0 != url);
-        self.expected.retain(|key| key.0 != url);
+        self.by_rank.remove(url);
+        self.expected.remove(url);
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     #[cfg(test)]
     pub fn entry_count(&self) -> usize {
-        self.by_rank.len()
+        self.by_rank.iter().map(|e| e.value().len()).sum()
     }
 }
 
@@ -1080,5 +1125,42 @@ mod tests {
             worker.estimated_prefill_queue_ms,
             Some(666.666_666_666_666_6)
         );
+    }
+
+    #[test]
+    fn an_idle_rank_keeps_its_last_prefill_rate_until_its_counters_reset() {
+        let t = EngineReportedLoadTable::new();
+        let now = Instant::now();
+        let worker = "http://w:30000";
+        let sample = |waiting: u64, tokens: u64, busy_us: u64| {
+            let mut load = load(1, 0);
+            load.max_total_num_tokens = 32_000;
+            load.native_cache = Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: waiting,
+                num_total_tokens: 12_000,
+                max_running_requests: 64,
+                total_prefill_uncached_tokens: tokens,
+                total_prefill_busy_us: busy_us,
+            });
+            load.telemetry = None;
+            load
+        };
+        let estimate = |t: &EngineReportedLoadTable| {
+            t.capture_snapshot(now)
+                .fresh_native_cache_load_for_url(worker)
+                .expect("complete fresh rank must be usable")
+                .estimated_prefill_queue_ms
+        };
+        t.mark_expected_rank(worker, 0);
+
+        t.set(worker, 0, sample(0, 10_000, 2_000_000), now);
+        assert_eq!(estimate(&t), None);
+        t.set(worker, 0, sample(0, 22_000, 4_000_000), now);
+        assert_eq!(estimate(&t), Some(0.0));
+        // No prefill between these two samples, work waiting in the second.
+        t.set(worker, 0, sample(3_000, 22_000, 4_000_000), now);
+        assert_eq!(estimate(&t), Some(500.0));
+        t.set(worker, 0, sample(3_000, 100, 50_000), now);
+        assert_eq!(estimate(&t), None);
     }
 }

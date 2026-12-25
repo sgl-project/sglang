@@ -263,7 +263,7 @@ def _router_cli_args(config: dict) -> list:
 # still set. A recipe's own value for the replacement wins.
 _REMOVED_MONOKERNEL_BACKENDS = {
     "amd": "enable-amd-monokernel",
-    "msa": "enable-nvidia-megakernel",
+    "msa": "enable-megakernel",
 }
 
 
@@ -276,6 +276,9 @@ def _migrate_removed_options(args: dict, env: dict) -> None:
     for key in list(args):
         if "_" in key:
             args.setdefault(key.replace("_", "-"), args.pop(key))
+
+    if "enable-nvidia-megakernel" in args:
+        args.setdefault("enable-megakernel", args.pop("enable-nvidia-megakernel"))
 
     backend = args.pop("monokernel-backend", None)
     if backend is not None:
@@ -451,14 +454,29 @@ def run_point(
     config_key: str,
     title: str,
     inferencex_commit: str = INFERENCEX_COMMIT,
+    kv_offload_dram_size: str = "",
 ) -> None:
     """Measure AGENTX_POINT of the InferenceX row ``config_key`` (an
     ``amd-master.yaml`` key) and write its record; ``title`` heads the job summary.
-    A curve passes its own ``inferencex_commit`` only when its row moves on alone."""
+    A curve passes its own ``inferencex_commit`` only when its row moves on alone.
+    ``kv_offload_dram_size`` declares the DRAM KV-offload pool of a dram point whose
+    recipe leaves it out; the AgentX client requires it since InferenceX #5435."""
     e2e = _checkout_inferencex(inferencex_commit)
     variant, recipe, environment = _bind_point(
         e2e=e2e, config_key=config_key, commit=inferencex_commit, point=POINT
     )
+    benchmark_env = recipe["benchmark"]["env"]
+    if (
+        kv_offload_dram_size
+        and benchmark_env.get("KV_OFFLOADING", environment["KV_OFFLOADING"]) == "dram"
+        and not benchmark_env.get("KV_OFFLOAD_DRAM_SIZE")
+    ):
+        benchmark_env["KV_OFFLOAD_DRAM_SIZE"] = kv_offload_dram_size
+        print(
+            f"KV_OFFLOAD_DRAM_SIZE={kv_offload_dram_size}: from the test, "
+            "the recipe does not declare it",
+            flush=True,
+        )
     print(
         f"AgentX {config_key} {POINT}: {variant} at InferenceX {inferencex_commit}; "
         f"image {os.environ.get('CI_IMAGE', '?')}, "

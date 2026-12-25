@@ -50,7 +50,7 @@ const measuredProfiles = [
   ...["base", "distilled"].flatMap((variant) =>
     ["exact", "lossless"].map((quality) => ({
       hw: "arc_b", variant, quant: "bf16", mode: "t2i",
-      gpus_per_node: 2, tp_size: 2, attention: "fa", quality,
+      gpus_per_node: 2, tp_size: 2, placement: "auto", attention: "fa", quality,
     }))),
 ].map((recipe, index) => ({
   id: `measured-${index}`, nodes: 1, gpus_per_node: 1,
@@ -133,7 +133,7 @@ return {
       description: "A 1 MP, batch-1 workload fits resident on RTX 5090. Larger references or batches need additional headroom; use auto or offload when necessary.",
       default: "resident",
       options: [
-        { id: "auto", label: "Auto", flags: [] },
+        { id: "auto", label: "Auto", flags: [], recommendedWhen: (s) => s.hw === "arc_b" },
         {
           id: "offload",
           label: "CPU offload",
@@ -146,7 +146,7 @@ return {
           id: "resident",
           label: "GPU resident",
           flags: ["--component-residency all=resident"],
-          recommendedWhen: (s) => s.hw !== "rtx5090" || Number(s.batch_size) === 1,
+          recommendedWhen: (s) => s.hw !== "arc_b" && (s.hw !== "rtx5090" || Number(s.batch_size) === 1),
         },
       ],
     },

@@ -1238,12 +1238,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 RequestWindowSpec,
                 request_window_workspace_rows,
             )
-            from sglang.srt.mem_cache.kv.memory.request_window import (
-                RequestWindowMemory,
-            )
 
             self.swa_kv_pool = None
             self.unified_kv_pool = None
+            window_layout = self._window_kv_layout()
+            memory_cls, window_dtype, row_bytes = self._request_window_config(
+                window_layout, dtype
+            )
             window_spec = RequestWindowSpec.create(
                 num_slots=self.num_req_slots,
                 layers=swa_layer_num,
@@ -1254,11 +1255,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     self.sliding_window,
                     online_mtp_max_draft_tokens or 0,
                 ),
-                kv_layout=self._window_kv_layout(),
+                kv_layout=window_layout,
+                flat_row_bytes=row_bytes,
             )
-            self.request_window_memory = RequestWindowMemory(
+            self.request_window_memory = memory_cls(
                 window_spec,
-                dtype=dtype,
+                dtype=window_dtype,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
             )
@@ -1898,6 +1900,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         :func:`compressed_kv_layout` so backends resolve their row format per
         pool role; the default keeps the model-level value."""
         return self.kv_layout
+
+    def _request_window_config(self, layout, dtype):
+        from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
+
+        return RequestWindowMemory, dtype, None
 
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
         """See :func:`resolve_compressed_kv_layout`."""
