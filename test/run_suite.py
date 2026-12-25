@@ -118,6 +118,7 @@ PER_COMMIT_SUITES = {
         "extra-b-test-4-npu-a3",
         "extra-b-test-8-npu-a3",
         "extra-b-test-16-npu-a3",
+        "extra-b-test-4-npu-a5",
         "extra-c-acc-test-2-npu-a3",
         "extra-c-acc-test-16-npu-a3",
         "extra-c-perf-test-2-npu-a3",
