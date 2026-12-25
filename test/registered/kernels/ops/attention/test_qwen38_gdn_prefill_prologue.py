@@ -15,6 +15,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     QWEN38_GDN_NUM_V_HEADS,
     QWEN38_GDN_PROLOGUE_TILE_M,
     QWEN38_GDN_QKV_DIM,
+    _causal_conv1d_fn_triton,
     can_use_qwen38_gdn_prefill_prologue,
     causal_conv1d_fn,
     qwen38_gdn_prefill_prologue,
@@ -144,8 +145,11 @@ def _make_inputs(
 def _legacy_prologue(
     inputs: dict[str, torch.Tensor | list[int]],
     conv_state: torch.Tensor,
+    conv=_causal_conv1d_fn_triton,
 ) -> tuple[torch.Tensor, ...]:
-    mixed_qkv = causal_conv1d_fn(
+    """The unfused path. By default with the Triton conv, whose tile arithmetic
+    the producer reproduces bit for bit."""
+    mixed_qkv = conv(
         inputs["x"],
         inputs["weight"],
         inputs["bias"],
@@ -416,6 +420,41 @@ class TestQwen38GDNPrefillPrologue(unittest.TestCase):
                 self._assert_within_one_ulp("k", actual[1], expected[6])
                 self._assert_exact("conv_state", fused_state, ref_state)
 
+    def test_large_prefill_matches_dispatched_conv(self):
+        """At this size the unfused path's conv is AITER's FlyDSL kernel where
+        it is enabled (gfx950, SGLANG_USE_AITER), which rounds some outputs one
+        BF16 ulp away from the Triton conv."""
+        inputs = _make_inputs([4103], has_initial_state=True, has_bias=False)
+        ref_state = inputs["conv_state"].clone()
+        fused_state = inputs["conv_state"].clone()
+        expected = _legacy_prologue(inputs, ref_state, conv=causal_conv1d_fn)
+        actual = qwen38_gdn_prefill_prologue(
+            inputs["x"],
+            inputs["weight"],
+            inputs["bias"],
+            fused_state,
+            inputs["query_start_loc"],
+            inputs["seq_lens_cpu"],
+            inputs["cache_indices"],
+            inputs["has_initial_state"],
+            inputs["A_log"],
+            inputs["a"],
+            inputs["b"],
+            inputs["dt_bias"],
+        )
+        # v: one ulp of the conv output; q and k: that, carried through the norm.
+        for candidate, reference, rtol in (
+            (actual[0], expected[5], 2**-6),
+            (actual[1], expected[6], 2**-6),
+            (actual[2], expected[2], 2**-7),
+        ):
+            torch.testing.assert_close(
+                candidate.float(), reference.float(), rtol=rtol, atol=1e-6
+            )
+        self._assert_exact("g", actual[3], expected[3])
+        self._assert_exact("beta", actual[4], expected[4])
+        self._assert_exact("conv_state", fused_state, ref_state)
+
     def test_signed_zero_and_softplus_threshold_exact(self):
         inputs = _make_inputs([8], has_initial_state=False)
         inputs["A_log"].zero_()
@@ -579,8 +618,21 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
     def _forward(self, enabled):
         self.conv.copy_(self.conv_start)
         self.ssm.copy_(self.ssm_start)
+        scan_inputs = []
+        extend = gdn_backend.GDNKernelDispatcher.extend
+
+        def record(dispatcher, q, k, v, g, beta, **kwargs):
+            scan_inputs.append(
+                (
+                    *(t.contiguous().clone() for t in (q, k, v, g, beta)),
+                    kwargs.get("use_qk_l2norm_in_kernel", True),
+                )
+            )
+            return extend(dispatcher, q, k, v, g, beta, **kwargs)
+
         with (
             patch.object(gdn_backend, "_enable_qwen38_gdn_prefill_prologue", enabled),
+            patch.object(gdn_backend.GDNKernelDispatcher, "extend", record),
             patch.object(
                 gdn_backend,
                 "qwen38_gdn_prefill_prologue",
@@ -589,14 +641,32 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
         ):
             out = gdn_kit.run_gdn_fixture_eager(self.fixture)
         torch.cuda.synchronize()
-        return out, self.conv.clone(), self.ssm.clone(), producer.call_count
+        (scan,) = scan_inputs
+        return out, self.conv.clone(), self.ssm.clone(), producer.call_count, scan
 
     def test_forward_extend_on_and_off_match(self):
-        out_ref, conv_ref, ssm_ref, calls_ref = self._forward(False)
-        out, conv, ssm, calls = self._forward(True)
+        out_ref, conv_ref, ssm_ref, calls_ref, scan_ref = self._forward(False)
+        out, conv, ssm, calls, scan = self._forward(True)
         self.assertEqual((calls_ref, calls), (0, 1))
         self.assertTrue(torch.equal(conv, conv_ref))
-        # q and k differ by at most one BF16 ulp from l2norm_fwd's.
+
+        # The chunk scan gets the same v, g and beta; q and k arrive normalized,
+        # so the scan is told to skip its own norm.
+        q_ref, k_ref, v_ref, g_ref, beta_ref, norm_in_kernel_ref = scan_ref
+        q, k, v, g, beta, norm_in_kernel = scan
+        self.assertEqual((norm_in_kernel_ref, norm_in_kernel), (True, False))
+        for name, fused, unfused in (
+            ("v", v, v_ref),
+            ("g", g, g_ref),
+            ("beta", beta, beta_ref),
+        ):
+            self.assertTrue(torch.equal(fused, unfused), name)
+        for name, fused, raw in (("q", q, q_ref), ("k", k, k_ref)):
+            ulps = (
+                fused.view(torch.int16).int() - l2norm_fwd(raw).view(torch.int16).int()
+            )
+            self.assertLessEqual(int(ulps.abs().max()), 1, name)
+
         torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(ssm, ssm_ref, atol=2e-3, rtol=2e-2)
 
