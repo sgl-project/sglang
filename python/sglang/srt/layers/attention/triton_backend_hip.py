@@ -8,6 +8,7 @@ windows."""
 from __future__ import annotations
 
 import functools
+import logging
 
 import torch
 import triton
@@ -21,6 +22,8 @@ from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
 from sglang.srt.utils import is_gfx95_supported
+
+logger = logging.getLogger(__name__)
 
 _DECODE_SPLIT_MIN_TOKENS = 32
 _DECODE_SPLIT_MAX = 128
@@ -94,6 +97,10 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         model_runner.is_draft_worker and model_runner.spec_algorithm.is_dspark()
     )
     arch = model_runner.model_config.hf_config.architectures[0]
+    # Inkling2's relative-bias extend kernels compute their row offsets in 64 bits from an
+    # int64 qo_indptr (15-30% slower on MI350X); int32 holds any chunked-prefill batch
+    # (row offsets overflow only past ~2.8M tokens at 6 heads x 128).
+    backend.int32_qo_indptr = arch.startswith(INKLING2_ARCHS)
     if (
         arch.startswith(INKLING2_ARCHS)
         and not backend.use_mla
@@ -280,17 +287,21 @@ def window_num_kv_splits(backend, layer, kv_indptr, num_token):
     return splits, bound
 
 
-def check_extend(backend, rel_bias, sinks, layer, gate_sink):
-    """gate_sink is applied only by the split-KV relative-bias verify kernel, and
-    full-graph prefill is built for the relative-bias extend kernel only: the generic
-    extend kernels size their grids from host-side lengths, which a graph would
-    freeze at capture."""
+def check_extend(backend, rel_bias, sinks, layer, gate_sink, ua_rel_proj=None):
+    """gate_sink is applied only by the split-KV relative-bias verify kernel (short extends)
+    and the UA fork (ua_rel_proj, longer extends on gfx950), and full-graph prefill is built
+    for the relative-bias extend kernels only: the generic extend kernels size their grids
+    from host-side lengths, which a graph would freeze at capture."""
     if gate_sink is not None and not (
         takes_rel_extend(backend, rel_bias, sinks, layer)
-        and backend.forward_metadata.max_extend_len <= rel_verify_max_extend()
+        and (
+            backend.forward_metadata.max_extend_len <= rel_verify_max_extend()
+            or ua_rel_proj is not None
+        )
     ):
         raise NotImplementedError(
-            "gate_sink is applied only by the split-KV relative-bias verify kernel"
+            "gate_sink is applied only by the split-KV relative-bias verify kernel "
+            "and the UA fork (ua_rel_proj)"
         )
     bufs = backend.full_cg_extend_buffers
     if (
@@ -340,6 +351,129 @@ def takes_rel_extend(backend, rel_bias, sinks, layer):
     )
 
 
+# The largest local window the UA fork is tested at: keys behind the query (RadixAttention's
+# sliding_window_size), Inkling2's sliding_window_size 1024 minus the query's own key.
+_UA_MAX_WINDOW = 1023
+# Query heads per KV head the UA fork is tested at; its query block is 128 // this rows.
+_UA_QUERY_GROUP = 6
+
+
+def ua_supports(
+    *, is_local, q_heads, kv_heads, head_dim, d_rel, window, page_size, kv_dtype
+):
+    """Whether the UA-Gluon fork serves a layer's prefill: the geometry it is tested at,
+    Inkling2's at TP8 (one KV head per rank, 6 query heads, head dim 128, d_rel 16) on a bf16
+    KV cache, a local window (the attention's sliding_window_size, keys behind the query) of
+    at most 1023, and global layers on PAGE_GLOBAL-token pages. Other layers keep the
+    relative-bias extend kernel."""
+    from sglang.kernels.ops.attention.inkling2_ua_hip import PAGE_GLOBAL
+
+    return (
+        # the window staging rows are one KV head wide
+        kv_heads == 1
+        and q_heads == _UA_QUERY_GROUP * kv_heads
+        # the fork's FP8 KV mode is compiled out (static assert)
+        and kv_dtype == torch.bfloat16
+        and head_dim == 128
+        and d_rel == 16
+        and (0 <= window <= _UA_MAX_WINDOW if is_local else page_size == PAGE_GLOBAL)
+    )
+
+
+@functools.cache
+def ua_available() -> bool:
+    """Whether the UA fork's kernel imports (it needs aiter's Triton utilities and Triton's
+    Gluon); without them every layer keeps the relative-bias extend kernel."""
+    try:
+        import sglang.kernels.ops.attention.inkling2_ua_gluon_hip  # noqa: F401
+    # an older aiter or Triton can fail at import with other errors than ImportError
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Inkling2 UA prefill attention unavailable: %r", e)
+        return False
+    return True
+
+
+def _forward_ua(
+    *,
+    backend,
+    q,
+    k,
+    v,
+    layer,
+    kv_indptr,
+    kv_indices,
+    window,
+    causal,
+    r,
+    proj_t,
+    gate_sink,
+    forward_batch,
+    o,
+):
+    """A prefill on the UA-Gluon fork, the gated output in q's dtype; the kernel computes the
+    bias from r and proj_t (the transposed projection). Local layers (window >= 0) stage
+    their window rail; global layers read the full pool's
+    pages through a block table, the extend's K/V already stored."""
+    from sglang.kernels.ops.attention.inkling2_ua_hip import (
+        PAGE_GLOBAL,
+        ua_global_extend,
+        ua_local_extend,
+    )
+
+    assert causal and gate_sink is not None, (
+        "the UA path is a causal extend with the gate and sink"
+    )
+    kv = backend.kv_layers.read(layer.layer_id)
+    common = dict(
+        q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+        qo_indptr=backend.forward_metadata.qo_indptr,
+        r=r,
+        proj_t=proj_t,
+        gate=gate_sink[0],
+        sinks=gate_sink[1],
+        scale=layer.scaling,
+    )
+    # Write the gated output straight into the caller's buffer (in a prefill graph, the
+    # graph's attention output), so RadixAttention needs no copy afterwards.
+    rows = common["q"].shape[0]
+    if (
+        o is not None
+        and o.dtype == q.dtype
+        and o.is_contiguous()
+        and o.numel() == rows * layer.tp_q_head_num * layer.v_head_dim
+    ):
+        common["y"] = o.view(rows, -1)
+    if window >= 0:
+        return ua_local_extend(
+            k=k.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+            v=v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+            k_pool=kv.key(),
+            v_pool=kv.value(),
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            seq_lens=forward_batch.seq_lens,
+            window=window,
+            **common,
+        )
+    assert backend.page_size == PAGE_GLOBAL, (
+        f"the UA global path reads {PAGE_GLOBAL}-token pages; page size {backend.page_size}"
+    )
+    # page ids of each request's whole sequence; +2 columns: the kernel reads block ids up to
+    # two key tiles past its last one
+    pages = (
+        backend.req_to_token[forward_batch.req_pool_indices, ::PAGE_GLOBAL]
+        // PAGE_GLOBAL
+    )
+    block_table = torch.nn.functional.pad(pages.to(torch.int32), (0, 2))
+    return ua_global_extend(
+        k_pool=kv.key(),
+        v_pool=kv.value(),
+        block_table=block_table,
+        seq_lens=forward_batch.seq_lens,
+        **common,
+    )
+
+
 def forward_rel_extend(
     backend,
     q,
@@ -354,20 +488,46 @@ def forward_rel_extend(
     window,
     causal,
     gate_sink=None,
+    ua_rel_proj=None,
+    forward_batch=None,
 ):
     """Inkling2's relative-bias extend: skips the bias on key tiles beyond its
     extent, which the generic score_mod kernel evaluates everywhere. Short
     extends (MTP verify, and the bidirectional MTP draft blocks) split the
-    prefix keys across programs instead. Returns o, or with gate_sink (short
-    extends) the gated output of the split-KV reduction."""
+    prefix keys across programs instead. Returns o, or with gate_sink the gated output in
+    q's dtype: of the split-KV reduction (short extends) or, with ua_rel_proj, of the UA
+    fork, which computes the bias from rel_bias = r itself."""
     from sglang.kernels.ops.attention.inkling2_attn_hip import (
         REL_VERIFY_MAX_EXTEND,
         rel_extend_attention,
         rel_verify_attention,
     )
 
+    if ua_rel_proj is not None:
+        return _forward_ua(
+            backend=backend,
+            q=q,
+            k=k,
+            v=v,
+            layer=layer,
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            window=window,
+            causal=causal,
+            r=rel_bias,
+            proj_t=ua_rel_proj,
+            gate_sink=gate_sink,
+            forward_batch=forward_batch,
+            o=o,
+        )
     if lse is None:
         lse = q.new_empty((q.shape[0], layer.tp_q_head_num), dtype=torch.float32)
+    if gate_sink is not None and o.dtype != torch.float32:
+        # o is then the prefill graph's buffer for the gated output (q's dtype); the
+        # kernels write an FP32 o, which gate_sink reads.
+        o = q.new_empty(
+            (q.shape[0], layer.tp_q_head_num * layer.v_head_dim), dtype=torch.float32
+        )
     gated = None
     if backend.forward_metadata.max_extend_len <= REL_VERIFY_MAX_EXTEND:
         epilogue = None
