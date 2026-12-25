@@ -40,26 +40,6 @@ def _hybrid_pool(*, start_layer: int) -> HybridLinearKVPool:
     return pool
 
 
-class TestDcpKvGeometryMismatchMessage(CustomTestCase):
-    """A PD DCP geometry mismatch must name each side's KV layout, not only two
-    opaque item lengths."""
-
-    def test_dcp_geometry_mismatch_names_both_layouts(self):
-        manager = SimpleNamespace(
-            kv_args=SimpleNamespace(
-                page_size=64,
-                num_draft_entries=0,
-                kv_item_lens=[64 * 352],
-                kv_cache_dtype_str="nvfp4_ds_mla",
-            )
-        )
-        with self.assertRaises(RuntimeError) as ctx:
-            CommonKVManager.prepare_dcp_token_item_lens(manager, [64 * 576], 8)
-        message = str(ctx.exception)
-        self.assertIn("src 352 B/token, nvfp4_ds_mla", message)
-        self.assertIn("dst 576 B/token, fp8_e4m3 raw rows", message)
-
-
 class TestTransferStartLayer(CustomTestCase):
     """Bug regression: with prefill pp_size=2 on a 60-layer hybrid-linear model
     (full_attention_interval=4), stage 1's pool.start_layer is 30 — a global

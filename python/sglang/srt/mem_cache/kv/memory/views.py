@@ -23,5 +23,3 @@ class MLAKVView(KVLayoutView):
     rewrite ``RadixAttention.layer_id`` to address the view's layer."""
 
     storage_rank_replicated = True
-    # Rows are 352 B nvfp4_ds_mla records; only MLATokenToKVPool stores them.
-    dsa_kv_nvfp4 = False

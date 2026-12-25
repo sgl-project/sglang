@@ -148,7 +148,6 @@ from sglang.srt.layers.dcp.layout import (
 from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv_cache_dtype import uses_nvfp4_ds_mla_kv
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -572,21 +571,6 @@ def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
     return backend in ("trtllm", "prims_ts")
 
 
-def _check_nvfp4_ds_mla_kv_scales(model: torch.nn.Module) -> None:
-    """nvfp4_ds_mla records carry their own block scales and Prims-TS applies no
-    per-tensor KV descale to them, so a checkpoint KV scale cannot be honoured."""
-    from sglang.srt.layers.radix_attention import RadixAttention
-
-    for name, module in model.named_modules():
-        if not isinstance(module, RadixAttention):
-            continue
-        if module.k_scale_float not in (None, 1.0):
-            raise ValueError(
-                "--kv-cache-dtype nvfp4_ds_mla has no per-tensor KV scale, but "
-                f"{name} loaded k_scale={module.k_scale_float}."
-            )
-
-
 # A full-KV prims_ts prefill below this many rows keeps every row on every rank:
 # the q / output all-to-alls cost more than the replicated top-k reads.
 # Measured break-even on SM107 DCP8, 12 heads per rank, top-k 2048.
@@ -954,17 +938,13 @@ class DeepseekSparseAttnBackend(
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
         )
         self.kv_scale_ue8m0 = model_runner.token_to_kv_pool.kv_scale_ue8m0
-        # --kv-cache-dtype nvfp4_ds_mla: the same resolved flag sized the pool
-        # rows (calculate_mla_kv_cache_dim) and selects the pool writer.
-        self.dsa_kv_nvfp4 = uses_nvfp4_ds_mla_kv(
-            hf_config=hf_config, kv_cache_dtype=model_runner.kv_cache_dtype_str
-        )
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
         self.plans_padded_extend_rows = kimi_k31
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
+        self.dsa_shards_index_k = dsa_shards_index_k()
         if model_runner.is_draft_worker and not dsa_draft_shards_under_dcp(
             model_runner.model_config.hf_config, get_parallel().attn_dcp_size
         ):
@@ -972,7 +952,6 @@ class DeepseekSparseAttnBackend(
         else:
             self.attn_dcp_size = get_parallel().attn_dcp_size
             self.attn_dcp_rank = get_parallel().attn_dcp_rank
-        self.dsa_shards_index_k = dsa_shards_index_k() and self.attn_dcp_size > 1
         sharded_dcp_size = self.attn_dcp_size if self.dsa_shards_index_k else 1
         self.real_page_span = self.physical_page_size * sharded_dcp_size
         if self.dsa_shards_index_k and self.dsa_index_kpool > 1:
@@ -1012,15 +991,12 @@ class DeepseekSparseAttnBackend(
         self.runner_ids = model_runner.runner_ids
 
         self.use_mha: bool = False
-        self.supports_mha_one_shot: bool = (
-            not self.dsa_kv_nvfp4
-            and _supports_mha_one_shot(
-                hf_config=hf_config,
-                attn_dcp_size=self.attn_dcp_size,
-                shards_index_k=self.dsa_shards_index_k,
-                kv_shard_pool=self._kv_shard_pool,
-                deterministic=get_exec().deterministic.enable_deterministic_inference,
-            )
+        self.supports_mha_one_shot: bool = _supports_mha_one_shot(
+            hf_config=hf_config,
+            attn_dcp_size=self.attn_dcp_size,
+            shards_index_k=self.dsa_shards_index_k,
+            kv_shard_pool=self._kv_shard_pool,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
@@ -1087,37 +1063,22 @@ class DeepseekSparseAttnBackend(
         if "prims_ts" in (self.dsa_prefill_impl, self.dsa_decode_impl):
             if model_runner.kv_cache_dtype != torch.float8_e4m3fn:
                 raise ValueError(
-                    "--dsa-*-backend prims_ts needs --kv-cache-dtype fp8_e4m3 or "
-                    "nvfp4_ds_mla."
+                    "--dsa-*-backend prims_ts needs --kv-cache-dtype fp8_e4m3."
                 )
             _validate_prims_ts_dcp(
-                dcp_size=self.attn_dcp_size,
+                dcp_size=get_parallel().attn_dcp_size,
                 shards_index_k=self.dsa_shards_index_k,
             )
-            kv_cache_format = "nvfp4.fp8rope" if self.dsa_kv_nvfp4 else "native"
             check_prims_ts_sparse_mla_support(
                 device=torch.device(self.device),
                 num_heads=self.num_q_heads,
                 kv_lora_rank=self.kv_lora_rank,
                 qk_rope_head_dim=self.qk_rope_head_dim,
-                kv_cache_format=kv_cache_format,
             )
-            self._prims_ts = PrimsTSSparseMLA(
-                torch.device(self.device), kv_cache_format=kv_cache_format
-            )
-            if self.kv_cache_dim != self._prims_ts.row_bytes:
-                raise ValueError(
-                    f"prims_ts with {kv_cache_format} cache rows needs a "
-                    f"{self._prims_ts.row_bytes} B KV pool row; the pool has "
-                    f"{self.kv_cache_dim} B."
-                )
-            if self.dsa_kv_nvfp4:
-                _check_nvfp4_ds_mla_kv_scales(model_runner.model)
-        elif self.dsa_kv_nvfp4:
-            raise ValueError(
-                "--kv-cache-dtype nvfp4_ds_mla is read only by the prims_ts DSA "
-                "backend."
-            )
+            self._prims_ts = PrimsTSSparseMLA(torch.device(self.device))
+            # Compile before serving, not on first use. Prefill attends with
+            # this rank's heads; decode, target verify and draft extend with
+            # the DCP-gathered heads.
             prepare_max_rows: dict[int, int] = {}
             for impl, heads, max_rows in (
                 (

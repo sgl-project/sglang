@@ -474,10 +474,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                             calculate_mla_kv_cache_dim(
                                 model_config=kvc.model_config,
                                 kv_cache_dtype=draft_kv_cache_dtype,
-                                kv_cache_dtype_str=(
-                                    get_spec().speculative_draft_kv_cache_dtype
-                                    or kvc.kv_cache_dtype_str
-                                ),
                             )
                             * torch._utils._element_size(draft_kv_cache_dtype)
                             * draft_num_layers
@@ -640,7 +636,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 calculate_mla_kv_cache_dim(
                     model_config=model_config,
                     kv_cache_dtype=kv_cache_dtype,
-                    kv_cache_dtype_str=kvc.kv_cache_dtype_str,
                 )
                 * kv_size
             )
@@ -1122,7 +1117,6 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             full_kv_elements = calculate_mla_kv_cache_dim(
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
-                kv_cache_dtype_str=kvc.kv_cache_dtype_str,
             )
             swa_kv_elements = (
                 model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim

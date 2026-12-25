@@ -86,9 +86,6 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         self.assertEqual(kv_args.dsa_kv_format, "raw_fp8:512:64")
         self.target_dsa.dsa_kv_cache_store_fp8 = True
         self.assertEqual(self._run(draft).dsa_kv_format, "fp8_ds_mla:512:64")
-        self.target_dsa.dsa_kv_cache_store_fp8 = False
-        self.target_dsa.dsa_kv_nvfp4 = True
-        self.assertEqual(self._run(draft).dsa_kv_format, "nvfp4_ds_mla:512:64")
         self.assertEqual(
             kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
         )
