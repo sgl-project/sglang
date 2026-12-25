@@ -1,5 +1,4 @@
 import json
-import re
 from enum import Enum, auto
 from typing import Any, Iterator, List, Optional, Tuple
 
@@ -64,7 +63,6 @@ class PoolsideV1Detector(BaseFormatDetector):
     arg_value_start = "<arg_value>"
     arg_value_end = "</arg_value>"
 
-    tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
     _partial_tag_prefixes = (
         tool_call_start_token,
         tool_call_end_token,
@@ -260,6 +258,37 @@ class PoolsideV1Detector(BaseFormatDetector):
             yield key, body[value_start:value_end]
             search = value_end + len(self.arg_value_end)
 
+    def _find_tool_call_end(self, text: str, body_start: int) -> Optional[int]:
+        """Find the call-closing tag that is outside every raw argument value."""
+        pos = body_start
+        while True:
+            value_open = text.find(self.arg_value_start, pos)
+            call_end = text.find(self.tool_call_end_token, pos)
+            if call_end == -1:
+                return None
+            if value_open == -1 or call_end < value_open:
+                return call_end
+
+            value_start = value_open + len(self.arg_value_start)
+            value_end = self._find_arg_value_end(text, value_start, allow_end=False)
+            if value_end is None:
+                # Preserve recovery for a malformed value missing its close.
+                return call_end
+            pos = value_end + len(self.arg_value_end)
+
+    def _iter_tool_call_bodies(self, text: str) -> Iterator[str]:
+        search = 0
+        while True:
+            start = text.find(self.tool_call_start_token, search)
+            if start == -1:
+                return
+            body_start = start + len(self.tool_call_start_token)
+            call_end = self._find_tool_call_end(text, body_start)
+            if call_end is None:
+                return
+            yield text[body_start:call_end]
+            search = call_end + len(self.tool_call_end_token)
+
     # ---------- Non-streaming ----------
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
@@ -271,9 +300,9 @@ class PoolsideV1Detector(BaseFormatDetector):
         normal_text = text[:first_idx] if first_idx > 0 else ""
 
         calls: List[ToolCallItem] = []
-        for body in self.tool_call_regex.findall(text):
+        for body in self._iter_tool_call_bodies(text):
             # _find_name_boundary searches for `\n` / `<arg_key>` /
-            # `</tool_call>`, but the regex already stripped `</tool_call>`,
+            # `</tool_call>`, but the body already excludes `</tool_call>`,
             # so a no-arg call without a trailing newline
             # (`<tool_call>now</tool_call>`) gives boundary == -1. Treat
             # that case as "name == entire body".

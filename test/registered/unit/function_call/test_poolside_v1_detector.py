@@ -84,31 +84,34 @@ class TestPoolsideV1Detector(CustomTestCase):
         self.assertEqual(args["count"], 3)
         self.assertEqual(args["options"], {"verbose": True})
 
-    def test_literal_arg_value_close_tag_is_preserved_in_both_modes(self):
-        """A string containing the wire format's own close tag must survive
+    def test_literal_wire_close_tags_are_preserved_in_both_modes(self):
+        """A string containing the wire format's own close tags must survive
         non-streaming and streaming parsing without losing the following arg."""
-        location = "<div>hello</arg_value> world</div>"
-        text = (
-            "<tool_call>get_weather\n"
-            "<arg_key>location</arg_key>\n"
-            f"<arg_value>{location}</arg_value>\n"
-            "<arg_key>count</arg_key>\n<arg_value>3</arg_value>\n"
-            "</tool_call>"
-        )
-        expected = {"location": location, "count": 3}
+        for literal_close in ("</arg_value>", "</tool_call>"):
+            with self.subTest(literal_close=literal_close):
+                location = f"<div>hello{literal_close} world</div>"
+                text = (
+                    "<tool_call>get_weather\n"
+                    "<arg_key>location</arg_key>\n"
+                    f"<arg_value>{location}</arg_value>\n"
+                    "<arg_key>count</arg_key>\n<arg_value>3</arg_value>\n"
+                    "</tool_call>"
+                )
+                expected = {"location": location, "count": 3}
 
-        result = PoolsideV1Detector().detect_and_parse(text, self.tools)
-        self.assertEqual(len(result.calls), 1)
-        self.assertEqual(json.loads(result.calls[0].parameters), expected)
+                result = PoolsideV1Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(json.loads(result.calls[0].parameters), expected)
 
-        for chunk_size in (1, 5, len(text)):
-            with self.subTest(chunk_size=chunk_size):
-                chunks = [
-                    text[i : i + chunk_size] for i in range(0, len(text), chunk_size)
-                ]
-                names, params = self._collect(PoolsideV1Detector(), chunks)
-                self.assertEqual(names, ["get_weather"])
-                self.assertEqual(json.loads(params), expected)
+                for chunk_size in (1, 5, len(text)):
+                    with self.subTest(chunk_size=chunk_size):
+                        chunks = [
+                            text[i : i + chunk_size]
+                            for i in range(0, len(text), chunk_size)
+                        ]
+                        names, params = self._collect(PoolsideV1Detector(), chunks)
+                        self.assertEqual(names, ["get_weather"])
+                        self.assertEqual(json.loads(params), expected)
 
     def test_multiple_tool_calls(self):
         text = (
