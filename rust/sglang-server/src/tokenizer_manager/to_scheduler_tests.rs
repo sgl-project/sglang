@@ -1133,6 +1133,33 @@ fn negative_and_logprob_token_ids_rejected() {
     }
 }
 
+/// Python's `_validate_logprob_start_len`: below -1 is refused when logprobs
+/// are requested; -1 and a prompt position pass, and without `return_logprob`
+/// the field is not looked at.
+#[test]
+fn logprob_start_len_below_minus_one_is_rejected() {
+    let check = |return_logprob: bool, logprob_start_len: i64| {
+        let mut req = generate_req(25, SamplingParams::default());
+        if let RequestKind::Generate(g) = &mut req.kind {
+            g.return_logprob = return_logprob;
+            g.logprob_start_len = logprob_start_len;
+        }
+        validate(&mut req, &test_limits())
+    };
+    match check(true, -5) {
+        Err(Error::Validation(message)) => {
+            assert_eq!(
+                message,
+                "logprob_start_len must be an integer >= -1, got -5."
+            );
+        }
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+    assert!(check(true, -1).is_ok());
+    assert!(check(true, 2).is_ok());
+    assert!(check(false, -5).is_ok());
+}
+
 fn into_intake(g: GenerateRequest) -> Request {
     let (tx, _rx) = mpsc::channel(8);
     Request {
