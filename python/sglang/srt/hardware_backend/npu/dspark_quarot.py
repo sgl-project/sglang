@@ -110,11 +110,23 @@ class MiniMaxDSparkQuaRotAdapter(DraftQuaRotAdapter):
             yield "language_model.model.dspark." + name, table
 
 
+class MiniMaxBF16DSparkQuaRotAdapter(MiniMaxDSparkQuaRotAdapter):
+    draft_quantization = None
+
+    @classmethod
+    def _matches_export(cls, description: dict, draft_model_config) -> bool:
+        return (
+            envs.SGLANG_NPU_MINIMAX_DSPARK_APPLY_QUAROT_TO_BF16_DRAFT.get()
+            and super()._matches_export(description, draft_model_config)
+        )
+
+
 # Each target explicitly opts in. Rotation metadata alone says nothing about
 # the coordinate system of a separately exported draft.
 # Ordered pairs allow different draft exports for the same target.
 _DSPARK_ADAPTERS = (
     ("MiniMaxM3SparseForCausalLM", MiniMaxDSparkQuaRotAdapter),
+    ("MiniMaxM3SparseForCausalLM", MiniMaxBF16DSparkQuaRotAdapter),
     ("GlmMoeDsaForCausalLM", GlmDSparkQuaRotAdapter),
 )
 
