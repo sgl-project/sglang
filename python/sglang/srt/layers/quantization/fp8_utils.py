@@ -1643,44 +1643,48 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
     num_tokens = input_2d.shape[0]
-    # The CUTLASS groupwise kernel rejects some M % 4 != 0 (e.g. M = 1025).
-    row_pad = -num_tokens % 4 if backend == "cutlass" else 0
-    if row_pad:
-        input_2d = torch.nn.functional.pad(input_2d, (0, 0, 0, row_pad))
 
     # TRTLLM uses the existing SGLang column-major scale layout.
-    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m), so we normalize below.
+    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m) and rejects some
+    # M % 4 != 0 (e.g. M = 1025), so it runs on rows padded to a multiple of 4.
     if input_scale is None:
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d, block_size[1], column_major_scales=(backend == "trtllm")
-        )
+        if backend == "cutlass":
+            # Column-major scales: the transpose is the (k//block_k, m) layout.
+            q_input, x_scale = sglang_per_token_group_quant_fp8_row_padded(
+                input_2d, block_size[1]
+            )
+            x_scale = x_scale.t()
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], column_major_scales=True
+            )
     else:
         assert input.dtype == torch.float8_e4m3fn, (
             f"pre-quantized input must be float8_e4m3fn, got {input.dtype}"
         )
-        q_input = input_2d
         expected = (num_tokens, input_2d.shape[1] // block_size[1])
         assert input_scale.shape == expected, (
             f"pre-quantized input scales must be {expected}, "
             f"got {tuple(input_scale.shape)}"
         )
         if backend == "trtllm":
+            q_input = input_2d
             x_scale = input_scale.t().contiguous().t()
         else:
             # One copy, straight into the (k // block_k, m) layout CUTLASS reads.
-            x_scale = input_scale.t()
+            q_input, x_scale = input_2d, input_scale.t()
+            row_pad = ceil_align(num_tokens, 4) - num_tokens
             if row_pad:
+                q_input = torch.nn.functional.pad(q_input, (0, 0, 0, row_pad))
                 x_scale = torch.nn.functional.pad(x_scale, (0, row_pad), value=1.0)
             else:
                 x_scale = x_scale.contiguous()
     if backend == "cutlass":
         block_n, block_k = block_size
-        m, k = input_2d.shape
+        m, k = q_input.shape
         n = weight.shape[0]
         expected_x_scale_shape = (k // block_k, m)
         expected_weight_scale_shape = (k // block_k, n // block_n)
-        if input_scale is None and x_scale.shape == (m, k // block_k):
-            x_scale = x_scale.transpose(-1, -2).contiguous()
         if weight_scale.shape == (n // block_n, k // block_k):
             weight_scale = weight_scale.transpose(-1, -2).contiguous()
         assert x_scale.shape == expected_x_scale_shape, (
