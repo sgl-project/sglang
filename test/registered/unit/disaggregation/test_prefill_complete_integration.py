@@ -1512,6 +1512,34 @@ class TestAllocationIntegration(CustomTestCase):
             sender.failure_exception()
         self.assertTrue(table.rooms[1].failed)
 
+    def test_decode_abort_does_not_restore_failure_after_sender_clear(self):
+        sender = self.sender()
+        self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        mgr = self.prefill
+        table = mgr.deferred_bootstrap
+        abort = AbortNotification(room=1, decode_ip=DECODE[0], decode_port=DECODE[1])
+        self.assertTrue(mgr._cancel_bootstrap_for_abort(abort))
+        cancelled = table.cancelled_by_decode
+
+        def clear_before_worker_records_abort(room):
+            # The abort handler and scheduler finish while the worker is
+            # about to record the same cancellation.
+            result = cancelled(room)
+            mgr._mark_aborted_by_decode(room)
+            self.assertEqual(sender.poll(), KVPoll.Failed)
+            with self.assertRaises(KVTransferError):
+                sender.failure_exception()
+            return result
+
+        table.cancelled_by_decode = clear_before_worker_records_abort
+        status = mgr.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.assertEqual(status, KVPoll.Failed)
+        self.assertNotIn(1, mgr.request_status)
+        self.assertNotIn(1, mgr.failure_records)
+
     def test_recompute_http_error_after_success_before_retirement_is_ignored(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()

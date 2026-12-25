@@ -1502,6 +1502,12 @@ class CommonKVManager(BaseKVManager):
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
+            # clear() removes the room before dropping its failure under this lock.
+            if (
+                failure_reason == ABORT_REASON_DECODE
+                and bootstrap_room not in self.request_status
+            ):
+                return
             # An abort that lands after a real error (decode reacts to prefill's
             # own failure with an ABORT) must not replace the root cause.
             if is_abort_failure_reason(failure_reason):
