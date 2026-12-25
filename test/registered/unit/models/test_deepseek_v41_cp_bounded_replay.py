@@ -135,6 +135,141 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                     torch.testing.assert_close(hidden, expected)
                     torch.testing.assert_close(pre, expected)
 
+    def test_tail_router_ids_follow_moe_compute_rows(self):
+        # A local tail index cannot select rank-major gathered routing IDs.
+        # Exercise the real producer before its late-layer MoE reads the IDs.
+        for size in (1, 2, 4):
+            for rank in range(size):
+                for local_rows in (1, 5):
+                    for gathered in (False, True):
+                        with self.subTest(
+                            size=size, rank=rank, rows=local_rows, gathered=gathered
+                        ):
+                            cp = size > 1
+                            raw = torch.arange(size * local_rows) + 1000
+                            raw[-1] = 99999  # Distinguishable vision-token marker.
+                            local = raw[rank::size].contiguous()
+                            full = torch.cat([raw[r::size] for r in range(size)])
+                            indices = torch.arange(max(0, local_rows - 2), local_rows)
+                            expected = (
+                                torch.cat([raw[r::size][indices] for r in range(size)])
+                                if cp and gathered
+                                else local[indices]
+                            )
+                            positions = torch.arange(local_rows) * size + rank
+                            tail = LateLayerTail(
+                                token_indices=indices,
+                                positions=positions[indices],
+                                extend_seq_lens=torch.tensor([indices.numel() * size]),
+                                extend_seq_lens_cpu=[indices.numel() * size],
+                                swa_out_cache_loc=torch.arange(indices.numel() * size),
+                                cp_metadata=object() if cp else None,
+                            )
+                            seen = []
+
+                            def layer(*, state, input_ids, input_ids_global, **kwargs):
+                                seen.append(
+                                    (state.residual.shape[0], input_ids_global.clone())
+                                )
+                                return state
+
+                            body = deepseek_v4.DeepseekV4Model.__new__(
+                                deepseek_v4.DeepseekV4Model
+                            )
+                            torch.nn.Module.__init__(body)
+                            body.pp_group = SimpleNamespace(world_size=1)
+                            body.engram_hasher = None
+                            body.late_layer_start = 1
+                            body.start_layer, body.end_layer = 0, 2
+                            body.tail_writes_source_kv = False
+                            body.decoder_replay_tail = None
+                            body.moe_a2a_backend = SimpleNamespace(
+                                is_none=lambda: gathered
+                            )
+                            body._check_late_layer_tail_readers = mock.Mock()
+                            body.layers = [
+                                SimpleNamespace(
+                                    engram=None,
+                                    hc_cfg=None,
+                                    forward_hc_pre_from_prev=layer,
+                                )
+                                for _ in range(2)
+                            ]
+                            batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+                            backend = SimpleNamespace(
+                                tail_forward_metadata=SimpleNamespace(
+                                    late_layer_tail=tail
+                                ),
+                                enter_late_layer_tail=mock.Mock(return_value=object()),
+                                exit_late_layer_tail=mock.Mock(),
+                            )
+                            recorder = SimpleNamespace(
+                                with_current_layer=lambda _: contextlib.nullcontext()
+                            )
+
+                            def gather(ids):
+                                torch.testing.assert_close(
+                                    ids.squeeze(-1), local[indices]
+                                )
+                                return expected[:, None]
+
+                            with (
+                                mock.patch.object(deepseek_v4, "_is_cuda", False),
+                                mock.patch.object(deepseek_v4, "_is_hip", False),
+                                mock.patch.object(
+                                    deepseek_v4, "is_cp_active", return_value=cp
+                                ),
+                                mock.patch.object(
+                                    deepseek_v4,
+                                    "get_attn_backend",
+                                    return_value=backend,
+                                ),
+                                mock.patch.object(
+                                    deepseek_v4,
+                                    "get_parallel",
+                                    return_value=SimpleNamespace(attn_dp_size=1),
+                                ),
+                                mock.patch.object(
+                                    deepseek_v4,
+                                    "get_forward",
+                                    return_value=SimpleNamespace(sp_active=False),
+                                ),
+                                mock.patch.object(
+                                    deepseek_v4,
+                                    "is_in_breakable_cuda_graph",
+                                    return_value=False,
+                                ),
+                                mock.patch.object(
+                                    deepseek_v4,
+                                    "get_global_expert_distribution_recorder",
+                                    return_value=recorder,
+                                ),
+                                mock.patch.object(
+                                    deepseek_v4,
+                                    "attn_cp_interleave_gather",
+                                    side_effect=gather,
+                                    create=True,
+                                ) as collective,
+                            ):
+                                body._forward_layers_hc_pre_from_prev(
+                                    positions,
+                                    torch.zeros(local_rows, 1, 2),
+                                    batch,
+                                    local,
+                                    full,
+                                    False,
+                                    None,
+                                )
+                            compute_rows = seen[-1][0] * (
+                                size if cp and gathered else 1
+                            )
+                            self.assertEqual(seen[-1][1].numel(), compute_rows)
+                            torch.testing.assert_close(seen[-1][1], expected)
+                            self.assertEqual(
+                                collective.call_count, int(cp and gathered)
+                            )
+                            backend.exit_late_layer_tail.assert_called_once()
+
     def test_compact_global_rows_reach_logits_and_dspark(self):
         model, batch, tail = make_model(), make_batch(), make_tail()
         original_metadata = batch.attn_cp_metadata

@@ -3528,6 +3528,16 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             compress_ratio_override=compress_ratio_override,
         )
 
+    @functools.cached_property
+    def mega_mhc_enabled_phases(self):
+        # Resolve once, after the runner enables batch-invariant mode post-load.
+        # No architecture, env or capability checks in subsequent boundaries.
+        # SM90 shares one switch across both; SM100/gfx950 remain prefill-only.
+        return (
+            mhc._can_use_mega_mhc(self.hc_cfg, False),
+            mhc._can_use_mega_mhc(self.hc_cfg, True),
+        )
+
     def _init_hyper_connections(self) -> None:
         """(Re)bind the two hyper-connections to the current mixing weights."""
         if not self.hc_pre_from_prev_sublayer:

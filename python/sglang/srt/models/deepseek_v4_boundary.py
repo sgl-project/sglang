@@ -183,6 +183,8 @@ class HcReadCall(HcRead):
         ):
             return None
         hc = self.layer.attn_hc if self.attention else self.layer.ffn_hc
+        prefill_enabled, decode_enabled = self.layer.mega_mhc_enabled_phases
+        extend = mhc.is_local_extend(self.batch)
         return mhc.make_boundary(
             self.layer.input_layernorm
             if self.attention
@@ -197,7 +199,8 @@ class HcReadCall(HcRead):
                 if self.attention
                 else mhc.mega_moe_input_of(self.layer, self.batch)
             ),
-            extend=mhc.is_local_extend(self.batch),
+            extend=extend,
+            mega_mhc_enabled=decode_enabled or (extend and prefill_enabled),
         )
 
     def _after_post(self, residual, norm):
