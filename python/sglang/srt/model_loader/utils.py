@@ -239,6 +239,9 @@ def get_model_architecture(model_config: ModelConfig) -> Tuple[Type[nn.Module], 
         ModelRegistry.is_arch_supported(arch) for arch in architectures
     )
 
+    if not is_native_supported:
+        ModelRegistry.ensure_models_registered(architectures)
+
     if model_config.model_impl == ModelImpl.MINDSPORE:
         architectures = ["MindSporeForCausalLM"]
     elif not is_native_supported or model_config.model_impl == ModelImpl.TRANSFORMERS:

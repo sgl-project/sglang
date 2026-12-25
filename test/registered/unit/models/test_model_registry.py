@@ -11,6 +11,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch.nn as nn
@@ -42,6 +43,36 @@ FAKE_PACKAGES = {
     "another.models": {"DefaultArch": _ExternalModel},
 }
 EXTERNAL_MODELS = {"ExternalArch": _ExternalModel, "SharedArch": _ExternalOverride}
+
+
+class TestEmptyModelRegistry(CustomTestCase):
+    def test_empty_registry_reports_discovery_failure(self):
+        """Failed imports used to report an unsupported Transformers fallback."""
+        registry = _ModelRegistry()
+        with self.assertRaisesRegex(ValueError, "Qwen3ForCausalLM.*no models.*import"):
+            registry.resolve_model_cls(["Qwen3ForCausalLM"])
+
+    def test_loader_reports_empty_registry_before_transformers_fallback(self):
+        """Fallback must not mask failed model discovery or replace the requested name."""
+        from sglang.srt.configs.model_config import ModelImpl
+        from sglang.srt.model_loader.utils import get_model_architecture
+
+        hf_config = SimpleNamespace(architectures=["MissingArch"])
+        for impl in (ModelImpl.AUTO, ModelImpl.TRANSFORMERS):
+            config = SimpleNamespace(
+                hf_config=hf_config,
+                hf_text_config=hf_config,
+                model_impl=impl,
+                quantization=None,
+                is_generation=True,
+                is_multimodal=False,
+            )
+            with (
+                self.subTest(impl=impl),
+                patch.object(registry_module, "ModelRegistry", _ModelRegistry()),
+                self.assertRaisesRegex(ValueError, "MissingArch.*no models.*import"),
+            ):
+                get_model_architecture(config)
 
 
 class TestLazyDefaultModels(CustomTestCase):

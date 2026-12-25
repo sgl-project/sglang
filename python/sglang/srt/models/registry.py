@@ -102,6 +102,15 @@ class _ModelRegistry:
             normalized_arch.append("TransformersForCausalLM")
         return normalized_arch
 
+    def ensure_models_registered(self, architectures: Union[str, List[str]]) -> None:
+        self._load_default_models()
+        if not self.models:
+            raise ValueError(
+                f"Cannot resolve {architectures} because no models were registered. "
+                "Check the preceding model import warnings and "
+                "SGLANG_DISABLED_MODEL_ARCHS."
+            )
+
     def resolve_model_cls(
         self,
         architectures: Union[str, List[str]],
@@ -115,7 +124,7 @@ class _ModelRegistry:
             if model_cls is not None:
                 return model_cls, first_arch
 
-        self._load_default_models()
+        self.ensure_models_registered(architectures)
         architectures = self._normalize_archs(architectures)
 
         for arch in architectures:
