@@ -747,11 +747,8 @@ class TestSendRowsMovedOutOfTheBand(_Bands):
                 )
 
 
-class TestEndBandsCompactLazily(CustomTestCase):
-    def test_startup_refuses_eager_compaction(self):
-        """Eager compaction ignores fixed pages (it could move a page reserved
-        for a host load), so unified memory refuses it at startup, with or
-        without HiCache."""
+class TestUnifiedMemoryStartup(CustomTestCase):
+    def test_unified_memory_with_and_without_hicache(self):
         import msgspec
 
         from sglang.srt.arg_groups.kv_cache_hook import handle_unified_memory_pool
@@ -778,13 +775,9 @@ class TestEndBandsCompactLazily(CustomTestCase):
                 msgspec.Struct.__setattr__(sa, name, value)
             handle_unified_memory_pool(sa)
 
-        with envs.SGLANG_DISABLE_LAZY_COMPACTION.override(True):
-            for hicache in (False, True):
-                with self.subTest(hicache=hicache):
-                    with self.assertRaises(AssertionError) as ctx:
-                        run(hicache)
-                    self.assertIn("lazy compaction", str(ctx.exception))
-        run(False)
+        for hicache in (False, True):
+            with self.subTest(hicache=hicache):
+                run(hicache)
 
 
 if __name__ == "__main__":

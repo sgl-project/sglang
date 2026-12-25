@@ -29,7 +29,9 @@ from sglang.multimodal_gen.runtime.entrypoints.http_server import (
     health_generate,
     liveness,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
 from sglang.multimodal_gen.runtime.warmup import server as server_warmup
 from sglang.multimodal_gen.test.server.test_server_utils import ServerManager
 from sglang.test.test_utils import CustomTestCase
