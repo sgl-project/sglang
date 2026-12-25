@@ -2535,6 +2535,9 @@ class Envs:
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
+    # Ascend 950 DeepSeek-V4.1: fuse Q-norm + Q-RoPE + sparse decode attention +
+    # inverse O-RoPE + per-32 FP8 output cast into one kernel returning (out_fp8, out_sf).
+    SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)

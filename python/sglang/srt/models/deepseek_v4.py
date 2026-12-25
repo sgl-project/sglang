@@ -2204,17 +2204,19 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-            cos4_q, sin4_q = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                None,
-                cos4_q,
-                sin4_q,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
+            if not getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False):
+                if self.q_head_norm:
+                    q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                cos4_q, sin4_q = self._get_npu_rope_position_cache(
+                    forward_batch, positions, q.dtype, inverse=False
+                )
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    None,
+                    cos4_q,
+                    sin4_q,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
             if q_out is not None:
                 q_out.copy_(q)
             q.record_stream(stream_q)
@@ -2580,7 +2582,10 @@ class MQALayer(MqaAttentionBase):
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
+            skip_q_norm_rope = getattr(
+                self.attn_mqa, "_v41f_fused_flashmla_call", False
+            )
+            if self.q_head_norm and not skip_q_norm_rope:
                 q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
@@ -2592,13 +2597,22 @@ class MQALayer(MqaAttentionBase):
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
+            if skip_q_norm_rope:
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    kv.unsqueeze(1),
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+            else:
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
             kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
@@ -2993,6 +3007,17 @@ class MQALayer(MqaAttentionBase):
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        if _is_npu:
+            self.attn_mqa._v41f_fused_flashmla_call = (
+                dsv41_model_ops.should_use_fused_flashmla_decode(
+                    self,
+                    forward_batch,
+                    attn_backend,
+                    defer_all_reduce=defer_all_reduce,
+                )
+            )
+            self.attn_mqa._v41f_positions = positions
+
         q_rope_freqs = None
         if enable_decode_dp_for_prefill_cp:
             q, kv = self._forward_prepare_decode_dp_for_prefill_cp(
@@ -3162,7 +3187,10 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
-            o = o[:, tp_slice, :]
+            if isinstance(o, tuple):
+                o = tuple(t[:, tp_slice, :] for t in o)
+            else:
+                o = o[:, tp_slice, :]
         projected = None
         if _is_npu:
             projected = dsv41_model_ops.try_project_wv_o(
@@ -3190,6 +3218,28 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
+        if _is_npu and isinstance(o, tuple):
+            # Fused FlashMLA decode already applied inverse O-RoPE and per-32
+            # FP8 quantization, returning (out_fp8 [T,G,D], out_sf [T,G,D/64] int16).
+            o_fp8, o_sf = o
+            o_scale = (
+                o_sf.contiguous()
+                .view(torch.uint8)
+                .view(o_fp8.shape[0], self.n_local_groups, -1, 2)
+                .view(torch.float8_e8m0fnu)
+            )
+            return npu_matmul_ops.transpose_quant_batchmatmul(
+                o_fp8,
+                self.wo_a.weight,
+                dtype=torch.bfloat16,
+                bias=None,
+                group_sizes=(0, 0, 32),
+                x1_scale=o_scale,
+                x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 1, 2),
+                perm_y=(1, 0, 2),
+            )
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups

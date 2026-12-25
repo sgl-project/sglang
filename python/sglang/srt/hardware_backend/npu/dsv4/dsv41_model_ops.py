@@ -136,6 +136,85 @@ def setup_layer(layer) -> None:
         return
     _setup_wv_o_proj(layer, state)
     _setup_qkv_lora(layer, state)
+    _setup_fused_flashmla_decode(layer, state)
+
+
+def _has_fused_flashmla_decode_kernel() -> bool:
+    try:
+        from flash_mla import fused_norm_rope_attn_rope_cast
+
+        return hasattr(fused_norm_rope_attn_rope_cast, "decode")
+    except Exception:
+        return False
+
+
+def _setup_fused_flashmla_decode(layer, state: Dsv41ModelState) -> None:
+    """Enable fused Q-norm + Q-RoPE + decode attention + O-RoPE + FP8 cast on A5."""
+    from sglang.srt.environ import envs
+
+    layer.attn_mqa._v41f_fused_flashmla = False
+    if not layer.is_dsv41:
+        return
+    if not envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.get():
+        return
+    if not (state.use_wv_o_proj or getattr(layer, "use_npu_arch35_mxfp8_wo_a", False)):
+        return
+    if layer.attn_tp_size != 1 or layer.n_local_heads not in (64, 128):
+        return
+    if layer.head_dim != 512 or layer.qk_rope_head_dim != 64:
+        return
+    if layer.n_local_groups <= 0 or layer.n_local_heads % layer.n_local_groups != 0:
+        return
+    if not _has_fused_flashmla_decode_kernel():
+        return
+    cos_sin = state.cos_sin
+    if cos_sin is None:
+        cos_sin = Dsv4NpuRoPE.for_freqs(
+            layer.freqs_cis, getattr(layer, "rotary_emb", None)
+        ).ensure_half_split()
+        state.cos_sin = cos_sin
+    layer.attn_mqa._v41f_fused_flashmla = True
+    layer.attn_mqa._v41f_cos_sin = cos_sin
+    layer.attn_mqa._v41f_n_wv_group = layer.n_local_groups
+    layer.attn_mqa._v41f_enable_q_norm = bool(layer.q_head_norm)
+    layer.attn_mqa._v41f_rms_norm_eps = float(layer.eps)
+    if layer.layer_id == 0:
+        logger.info(
+            "fused_flashmla_decode enabled: layer=%s heads=%s groups=%s q_norm=%s wv_o_fused=%s mxfp8_wo_a=%s",
+            layer.layer_id,
+            layer.n_local_heads,
+            layer.n_local_groups,
+            layer.q_head_norm,
+            state.use_wv_o_proj,
+            getattr(layer, "use_npu_arch35_mxfp8_wo_a", False),
+        )
+
+
+def should_use_fused_flashmla_decode(
+    layer,
+    forward_batch,
+    attn_backend,
+    *,
+    defer_all_reduce: bool = False,
+) -> bool:
+    if not getattr(layer.attn_mqa, "_v41f_fused_flashmla", False):
+        return False
+    if not getattr(attn_backend, "use_dsv41_flashmla", False):
+        return False
+    if is_cp_active(forward_batch):
+        return False
+    mode = forward_batch.forward_mode
+    is_decode_or_verify = mode.is_decode() or (
+        mode.is_target_verify()
+        and forward_batch.spec_algorithm is not None
+        and forward_batch.spec_algorithm.is_dspark()
+    )
+    if not is_decode_or_verify:
+        return False
+    state = getattr(layer, "_dsv41_npu_state", None)
+    if state is not None and state.use_wv_o_proj and not defer_all_reduce:
+        return True
+    return bool(getattr(layer, "use_npu_arch35_mxfp8_wo_a", False))
 
 
 def _setup_wv_o_proj(layer, state: Dsv41ModelState) -> None:
@@ -383,14 +462,15 @@ def _forward_prepare_v41f_qkv_lora(
     # The kernel stops at the raw q_b GEMM output. V4.1 has no per-head
     # RMSNorm (q_head_norm False). The q RoPE stays here; the indexer accepts
     # the raw projection or the preprojected index Q folded into q_b.
-    if layer.q_head_norm:
-        q = npu_norm_ops.rms_norm(q, layer.q_rms_norm_ones, layer.eps)[0]
-    cos4_q, sin4_q = layer._get_npu_rope_position_cache(
-        forward_batch, positions, q.dtype, inverse=False
-    )
-    Dsv4NpuRoPE.apply_rotary_mul_inplace(
-        q, None, cos4_q, sin4_q, qk_nope_dim=layer.qk_nope_head_dim
-    )
+    if not getattr(layer.attn_mqa, "_v41f_fused_flashmla_call", False):
+        if layer.q_head_norm:
+            q = npu_norm_ops.rms_norm(q, layer.q_rms_norm_ones, layer.eps)[0]
+        cos4_q, sin4_q = layer._get_npu_rope_position_cache(
+            forward_batch, positions, q.dtype, inverse=False
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            q, None, cos4_q, sin4_q, qk_nope_dim=layer.qk_nope_head_dim
+        )
     if q_out is not None:
         q_out.copy_(q)
     if layer.compress_ratio in (1, 2) and (
@@ -498,7 +578,7 @@ def _can_use_v41f_wv_o_proj(
                     is not None
                 )
                 and forward_batch.forward_mode.is_extend_without_speculative()
-                and o.shape[0] <= _V41F_TAIL_MAX_TOKENS
+                and (o[0].shape[0] if isinstance(o, tuple) else o.shape[0]) <= _V41F_TAIL_MAX_TOKENS
             )
         )
     ):

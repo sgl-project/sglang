@@ -130,6 +130,95 @@ def dsv41_flashmla_decode(
     return out[:, :num_heads]
 
 
+def dsv41_flashmla_mega_decode(
+    q: torch.Tensor,
+    *,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    extra_k_cache: Optional[torch.Tensor] = None,
+    extra_indices: Optional[torch.Tensor] = None,
+    extra_topk_length: Optional[torch.Tensor] = None,
+    sinks: Optional[torch.Tensor],
+    softmax_scale: float,
+    live_rows: Optional[torch.Tensor],
+    head_dim_v: int = 512,
+    n_wv_group: int = 8,
+    enable_q_norm: bool = False,
+    rms_norm_eps: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q-norm + Q-RoPE + decode attention + O-RoPE + per-32 FP8 cast.
+
+    Returns ``(out_fp8, out_sf)`` where ``out_fp8`` is ``[T, G, H*512/G]`` E4M3
+    and ``out_sf`` is ``[T, G, H*8/G]`` int16 (MN-major packed UE8M0 pairs),
+    ready for ``v41f_wv_o_proj`` or NPU MXFP8 ``wo_a`` GEMM.
+    """
+    try:
+        from sgl_kernel_npu.operators.attention import fused_flash_mla_decode
+    except ImportError:
+        fused_flash_mla_decode = None
+
+    if fused_flash_mla_decode is not None:
+        return fused_flash_mla_decode(
+            q,
+            k_cache,
+            indices,
+            topk_length,
+            positions,
+            cos_sin_cache,
+            softmax_scale=softmax_scale,
+            sinks=sinks,
+            extra_k_cache=extra_k_cache,
+            extra_indices=extra_indices,
+            extra_topk_length=extra_topk_length,
+            live_rows=live_rows,
+            enable_q_norm=enable_q_norm,
+            rms_norm_eps=rms_norm_eps,
+            n_wv_group=n_wv_group,
+        )
+
+    from flash_mla import fused_norm_rope_attn_rope_cast as _mega
+
+    t = int(q.shape[0])
+    out_fp8, out_sf, lse = _mega.decode(
+        enable_q_norm=enable_q_norm,
+        rms_norm_eps=rms_norm_eps,
+        token_positions=positions.reshape(t).to(torch.int32).contiguous(),
+        is_rope_neox_style=False,
+        rope_dim=64,
+        cos_sin_cache=cos_sin_cache,
+        n_wv_group=n_wv_group,
+        num_per_channels=32,
+        use_tma_aligned_col_major_sf=True,
+        round_sf=True,
+        use_packed_ue8m0=True,
+        q=q,
+        k_cache=k_cache,
+        indices_in_kvcache=indices.reshape(t, -1).contiguous(),
+        sm_scale=softmax_scale,
+        d_v=head_dim_v,
+        attn_sink=sinks,
+        topk_length=topk_length.reshape(t).contiguous(),
+        extra_k_cache=extra_k_cache,
+        extra_indices_in_kvcache=(
+            None if extra_indices is None else extra_indices.reshape(t, -1).contiguous()
+        ),
+        extra_topk_length=(
+            None
+            if extra_topk_length is None
+            else extra_topk_length.reshape(t).contiguous()
+        ),
+    )
+    dead = lse[:, 0] == torch.inf
+    if live_rows is not None:
+        dead = dead | ~live_rows.reshape(t)
+    out_fp8.view(torch.int8).masked_fill_(dead[:, None, None], 0)
+    out_sf.permute(1, 2, 0).masked_fill_(dead[None, None, :], 0)
+    return out_fp8, out_sf
+
+
 def dsv41_flashmla_sparse_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
