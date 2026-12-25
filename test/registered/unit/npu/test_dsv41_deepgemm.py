@@ -312,7 +312,6 @@ class TestDSV41DeepGemm(CustomTestCase):
                 with envs.SGLANG_NPU_DSV41_FP8_ENGRAM.override(False):
                     self.assertFalse(projection_enabled(config, projection="engram"))
 
-
     def test_bf16_head_gate_keeps_other_formats_on_original_path(self):
         from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
 
@@ -470,7 +469,6 @@ class TestDSV41DeepGemm(CustomTestCase):
         x2 = torch.randn(2, 64, dtype=torch.bfloat16)
         torch.testing.assert_close(apply_fp8_projection(sharded, x2), sharded(x2))
 
-
     @staticmethod
     def _make_logits_processor(*, rl=None, batch_inv=False, tp_size=1):
         from sglang.srt.layers import logits_processor as lp
@@ -583,7 +581,6 @@ class TestDSV41DeepGemm(CustomTestCase):
         self.assertFalse(proc.use_npu_bf16_lm_head)
         proc = self._make_logits_processor(batch_inv=True, tp_size=1)
         self.assertFalse(proc.use_npu_bf16_lm_head)
-
 
     def test_dspark_draft_lm_head_uses_npu_bf16_gemm(self):
         from sglang.srt.models import deepseek_v4_dspark
@@ -730,8 +727,6 @@ class TestDSV41DeepGemm(CustomTestCase):
                     rows = torch.empty(m, 6144, device="meta")
                     self.assertEqual(engram.Engram.project_wkv(layer, rows), path)
 
-
-
     def test_logits_processor_all_gather_uses_native_bf16_epilogue(self):
         vendor = sys.modules["deep_gemm"]
         out_dtypes = []
@@ -783,7 +778,6 @@ class TestDSV41DeepGemm(CustomTestCase):
         shapes = {(item[0][1], item[1], item[2]) for item in recorded}
         self.assertEqual(shapes, {(64, (128, 64), torch.bfloat16)})
         self.assertEqual({item[2] for item in recorded}, {torch.bfloat16})
-
 
     def test_precompile_dsv41_projections_dry_run_and_sharding(self):
         from sglang.srt.environ import envs

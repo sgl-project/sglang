@@ -1021,7 +1021,6 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
-
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
