@@ -327,7 +327,7 @@ SHAPES_TILED = {
         Tile(17, 32, "n3072_k1536_q_m32", 32, 768, 1, True, False),
         Tile(33, 64, "n3072_k1536", 16, 256, 2, False, False),
         Tile(
-            65, 256, "n3072_k1536_m256", 128, 256, 0, True, False, "fmu_dsr1_b_f16", 16
+            65, 224, "n3072_k1536_m256", 128, 256, 0, True, False, "fmu_dsr1_b_f16", 16
         ),
     ),
     (2112, 7168): (
@@ -410,8 +410,7 @@ SHAPES_TILED = {
         Tile(5, 16, "n4096_k1024_q_m16", 16, 512, 1, True, True),
         Tile(17, 32, "n4096_k1024_q", 32, 512, 1, True, False),
         Tile(33, 64, "n4096_k1024_q_m64", 64, 256, 2, True, False),
-        Tile(65, 240, "n4096_k1024_m240", 128, 256, 0, True, False, "fmu_x16", 16),
-        Tile(241, 256, "n4096_k1024_m256", 128, 256, 0, True, False, "fmu_x16", 32),
+        Tile(65, 224, "n4096_k1024_m240", 128, 256, 0, True, False, "fmu_x16", 16),
     ),
     (512, 4096): (
         Tile(1, 1, "glm_shexp_gu_qp1", 16, 512, 2, True, True),
