@@ -799,8 +799,29 @@ def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
     is_partial: bool,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     use_world = world_dp_gather_enabled()
+    # Only fixed-layout, already replicated rows may use independent lanes.
+    # The partial, CP, elastic and variable-length paths are unchanged.
+    if (
+        attn_tp_replicated
+        and not is_partial
+        and not use_world
+        and get_flags().dp.scoped_gather_slot is None
+        and get_parallel().attn_cp_size == 1
+        and global_tokens.dtype == torch.bfloat16
+        and global_tokens.ndim == 2
+        and global_tokens.shape[0] > 0
+        and (lane := get_parallel().dp_lane_group) is not None
+        and get_parallel().attn_dp_size == lane.world_size
+        and get_parallel().attn_tp_size * lane.world_size == get_parallel().tp_size
+    ):
+        assert local_tokens.shape[0] * lane.world_size == global_tokens.shape[0]
+        assert local_tokens.shape[1:] == global_tokens.shape[1:]
+        lane.all_gather_into_tensor(global_tokens, local_tokens.contiguous())
+        return
 
     if get_parallel().attn_tp_size == 1:
         if use_world:
@@ -1140,6 +1161,8 @@ def _dp_gather(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     """Gather each DP group's rows into its slot of the global buffer.
 
@@ -1178,7 +1201,12 @@ def _dp_gather(
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
     ):
-        _dp_gather_via_all_gather(global_tokens, local_tokens, is_partial)
+        _dp_gather_via_all_gather(
+            global_tokens,
+            local_tokens,
+            is_partial,
+            attn_tp_replicated=attn_tp_replicated,
+        )
     else:
         _dp_gather_via_all_reduce(
             global_tokens, local_tokens, forward_batch, is_partial
@@ -1264,6 +1292,8 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     _dp_gather(
         global_tokens,
@@ -1271,6 +1301,7 @@ def dp_gather_replicate(
         forward_batch,
         is_partial=False,
         cp_shard_counts=cp_shard_counts,
+        attn_tp_replicated=attn_tp_replicated,
     )
 
 

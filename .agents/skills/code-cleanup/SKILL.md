@@ -114,9 +114,11 @@ runs produce port collisions (`EADDRINUSE`) that look like failures.
   cookbook updated, the result checked against the real parser.
 - **Default change:** end-to-end accuracy with sgl-eval on the target hardware, a log line or
   trace proving the new default path ran, and perf where the path is a fast path.
-- **Architecture gate change:** the gate written as a pure function of the capability tuple
-  and unit-tested on CPU across families (or `current_arch` patched), a probe on each
-  architecture it touches, and the kernel's tests on the hardware of the lane they are
+- **Architecture gate change:** verify the gate across architecture families (using
+  existing tests or a local probe; add a new CPU unit test only if it guards a non-trivial
+  cross-family invariant per [unit-test-admission](../../../.claude/rules/unit-test-admission.md),
+  never single-backend/niche-hardware gates in `base-a-test-cpu`), run a probe on each
+  architecture it touches, and run the kernel's tests on the hardware of the lane they are
   registered on.
 - **Diffusion fast path:** the tier it runs at, scored with
   `multimodal_gen/test/quality_tier_admission.py`, and `torch.equal` at `exact`.
@@ -126,8 +128,9 @@ runs produce port collisions (`EADDRINUSE`) that look like failures.
 Title `[Refactor] <area>: <what>`. In the body, in this order:
 
 1. Motivation: what drifted and how much, in one paragraph.
-2. **Bugs fixed (review these first)**: area, problem, fix, and the regression test that
-   fails on main.
+2. **Bugs fixed (review these first)**: area, problem, fix, and the repro or regression
+   test that fails on main (add a new unit test only per
+   [unit-test-admission](../../../.claude/rules/unit-test-admission.md)).
 3. **Behavior changes**: before / after table. A cleanup with no behavior change says so.
 4. What was deleted or merged, grouped by pattern, with the proof for each group.
 5. **Kept on purpose**: things that look removable and are not, with the reason.
