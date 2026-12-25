@@ -751,6 +751,7 @@ struct HierRingPlaneObj : public tvm::ffi::Object {
         num_rings(),
         num_slots(),
         slot_bytes(),
+        device_id(-1),
         semaphores{},
         workspaces{} {
     CHECK_HOST(3 < world_size && world_size <= kMaxWorldSize && world_size % 2 == 0)
@@ -786,6 +787,7 @@ struct HierRingPlaneObj : public tvm::ffi::Object {
     this->num_rings = static_cast<uint32_t>(rings);
     this->num_slots = static_cast<uint32_t>(slots);
     this->slot_bytes = bytes;
+    this->device_id = device_sym.unwrap().device_id;
     for (uint32_t i = 0; i < world_size; ++i) {
       this->semaphores[i] = static_cast<ring_simple::HierRingSemaphore*>(semaphores[i].data_ptr());
       this->workspaces[i] = static_cast<uint8_t*>(workspaces[i].data_ptr());
@@ -803,6 +805,7 @@ struct HierRingPlaneObj : public tvm::ffi::Object {
   uint32_t num_rings;
   uint32_t num_slots;
   int64_t slot_bytes;
+  int32_t device_id;
   std::array<ring_simple::HierRingSemaphore*, kMaxWorldSize> semaphores;  // symmetric memory
   std::array<uint8_t*, kMaxWorldSize> workspaces;                         // symmetric memory
 

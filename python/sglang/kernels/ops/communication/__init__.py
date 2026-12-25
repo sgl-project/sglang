@@ -141,3 +141,12 @@ for _fn in (
         target=f"sglang.kernels.ops.communication.tlx:{_fn}",
     )
 del _fn
+
+for _fn in ("custom_hier_ring_reduce_scatter", "custom_hier_ring_all_gather"):
+    register_op(
+        f"communication.{_fn}",
+        KernelBackend.JIT,
+        spec.HIP_ONLY,
+        module="ring_simple",
+    )
+del _fn
