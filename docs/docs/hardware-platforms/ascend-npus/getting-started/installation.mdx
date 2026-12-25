@@ -409,6 +409,8 @@ We publish both **stable releases** and **daily builds**. Choose a stable releas
 
 CANN 9.2.0 has no stable release yet, so use a validated build for now. The `cann9.2.0-<device>-B<NN>` tags (e.g., `cann9.2.0-a3-B060`, `cann9.2.0-950-B060`) are validated builds rather than stable releases; they stand in until a stable release is published. The exact component versions inside each build are listed in the [image dependency manifest](https://ascend.github.io/sglang/) — see for example the `cann9.2.0-950-B060` entry for the 950PR/DT Series.
 
+Starting with v1.0.1, SGLang's own NPU images are published to [`lmsysorg/sglang-npu`](https://hub.docker.com/r/lmsysorg/sglang-npu/tags) (stable) and [`lmsysorg/sglang-npu-nightly`](https://hub.docker.com/r/lmsysorg/sglang-npu-nightly/tags) (daily `main-cann<ver>-<device>`); earlier images, including the validated builds below, stay in `lmsysorg/sglang`. See [Docker image repositories](/docs/get-started/install#docker-image-repositories).
+
 {/* TODO: Interim explanation (CANN 9.2.0 has no stable release yet). Remove it and switch the tags below to the stable release once it is published. */}
 </Tip>
 
@@ -487,7 +489,7 @@ alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-siz
 # The container runs with the '--rm' flag, so it will be automatically removed after the command finishes (including Ctrl+C)
 drun --env "HF_TOKEN=<secret>" \
     <image_name> \
-    python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
+    sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
 ```
 
   </Tab>
@@ -514,7 +516,7 @@ alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-siz
 # The container runs with the '--rm' flag, so it will be automatically removed after the command finishes (including Ctrl+C)
 drun --env "HF_TOKEN=<secret>" \
     <image_name> \
-    python3 -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
+    sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --attention-backend ascend
 ```
 
   </Tab>
@@ -601,7 +603,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 ```bash Command
 # Enabling CPU Affinity
 export SGLANG_SET_CPU_AFFINITY=1
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --attention-backend ascend \
   --host 127.0.0.1 \
@@ -616,7 +618,7 @@ python3 -m sglang.launch_server \
 export SGLANG_SET_CPU_AFFINITY=1
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 export ASCEND_USE_FIA=1
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --attention-backend ascend \
   --host 127.0.0.1 \
@@ -652,7 +654,7 @@ export SGLANG_SET_CPU_AFFINITY=1
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend ascend \
@@ -680,7 +682,7 @@ export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend ascend \
@@ -709,7 +711,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend ascend \
@@ -734,7 +736,7 @@ export ASCEND_MF_TRANSFER_PROTOCOL="device_urma"
 # FREE_PORT: any available port
 # all SGLang servers need to be configured with the same PREFILL_IP and FREE_PORT
 export ASCEND_MF_STORE_URL="tcp://PREFILL_IP:FREE_PORT"
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend ascend \
@@ -783,7 +785,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
   <Tab title="A3 Series">
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
@@ -803,7 +805,7 @@ python3 -m sglang.launch_server \
 ```bash Command
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 export ASCEND_USE_FIA=1
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \

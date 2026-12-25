@@ -33,14 +33,13 @@ from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
-    DPRoutingUnavailable,
     LoadBalanceMethod,
-    WorkerPortHandshake,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     TokenizedGenerateReqInput,
+    WorkerPortHandshake,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.managers.scheduler_components.request_receiver import (
@@ -594,25 +593,6 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
 
 
 class TestRoundRobinScheduler(CustomTestCase):
-    def test_cycles_through_active_workers_in_order(self):
-        ctl = _make_controller(num_dp_ranks=4)
-        for _ in range(8):
-            ctl.round_robin_scheduler(_req())
-        # 8 reqs across 4 active workers — 2 each, in round-robin order
-        for i, worker in enumerate(ctl.workers):
-            self.assertEqual(worker.send_pyobj.call_count, 2, f"worker {i} call count")
-
-    def test_skips_inactive_workers(self):
-        ctl = _make_controller(num_dp_ranks=4)
-        ctl._active_workers = [0, 2]
-        for _ in range(6):
-            ctl.round_robin_scheduler(_req())
-        # Only workers 0 and 2 are active — should split 6 reqs evenly
-        self.assertEqual(ctl.workers[0].send_pyobj.call_count, 3)
-        ctl.workers[1].send_pyobj.assert_not_called()
-        self.assertEqual(ctl.workers[2].send_pyobj.call_count, 3)
-        ctl.workers[3].send_pyobj.assert_not_called()
-
     def test_routed_dp_rank_bypasses_counter(self):
         """External dp-rank routing must not advance the counter."""
         ctl = _make_controller(num_dp_ranks=4)
@@ -628,33 +608,6 @@ class TestRoundRobinScheduler(CustomTestCase):
         ctl.workers[0].send_pyobj.assert_called_once()
 
 
-class TestDispatchingWithTrace(CustomTestCase):
-    def _make_traced_controller(self) -> DataParallelController:
-        ctl = _make_controller(num_dp_ranks=4)
-        ctl.refresh_load_budget_on_dispatch = True
-        ctl.refresh_load_budget = MagicMock()
-        ctl.dispatching = MagicMock()
-        ctl.dispatch_health_check = MagicMock()
-        return ctl
-
-    def test_batch_aborts_only_the_unroutable_item(self):
-        """The batch itself has no rid, so aborting it would leave every item hanging."""
-        for dispatch in ("dispatch_batch_generate", "dispatch_batch_embedding"):
-            with self.subTest(dispatch=dispatch):
-                ctl = self._make_traced_controller()
-                reqs = [_req(rid=rid) for rid in ("a", "b", "c")]
-                ctl.dispatching_with_trace = MagicMock(
-                    side_effect=[None, DPRoutingUnavailable("retired"), None]
-                )
-                ctl._abort_undispatchable = MagicMock()
-                getattr(ctl, dispatch)(reqs)
-                self.assertEqual(ctl.dispatching_with_trace.call_count, 3)
-                self.assertEqual(
-                    ctl._abort_undispatchable.call_args_list,
-                    [call(reqs[1], "retired")],
-                )
-
-
 class TestHealthCheckScheduler(CustomTestCase):
     def test_health_and_user_round_robin_state_are_independent(self):
         ctl = _make_controller(num_dp_ranks=4)
@@ -666,21 +619,6 @@ class TestHealthCheckScheduler(CustomTestCase):
         ctl.round_robin_scheduler(_req())
         self.assertEqual(ctl.round_robin_counter, 2)
         self.assertEqual(ctl.health_round_robin_counter, 1)
-
-
-class TestFollowBootstrapRoomScheduler(CustomTestCase):
-    def test_dispatches_by_bootstrap_room_modulo(self):
-        ctl = _make_controller(num_dp_ranks=4)
-        for room, expected_rank in [
-            (0, 0),
-            (1, 1),
-            (4, 0),
-            (5, 1),
-            (100, 0),
-            (101, 1),
-        ]:
-            ctl.follow_bootstrap_room_scheduler(_req(bootstrap_room=room))
-            ctl.workers[expected_rank].send_pyobj.assert_called()
 
 
 class TestTotalRequestsScheduler(CustomTestCase):

@@ -1,4 +1,4 @@
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -19,6 +19,9 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import is_pin_memory_available
+
+if TYPE_CHECKING:
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 
 class PrefillPlacement(NamedTuple):
@@ -63,6 +66,8 @@ class TargetHiddenKvInjector:
         self.device = device
         self.verify_num_draft_tokens = verify_num_draft_tokens
         self._block_pos_offsets = block_pos_offsets
+        # Set once the draft pool exists, when the draft KV lives in a ring.
+        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
 
     @property
     def swa_ring_size(self) -> Optional[int]:
@@ -102,6 +107,30 @@ class TargetHiddenKvInjector:
             ctx_lens,
             int(sum(batch.extend_lens)),
         )
+        mrope_positions = None
+        if getattr(self.draft_model, "is_mrope_enabled", False):
+            # The target extend's own host positions, staged for one async copy.
+            host = ForwardBatch.extend_mrope_positions_cpu(
+                batch, batch.seq_lens_cpu
+            ).to(torch.int64)
+            if pin_memory:
+                host = host.pin_memory()
+            mrope_positions = host.to(device, non_blocking=pin_memory)
+        if self.draft_kv_ring is not None:
+            self.draft_kv_ring.record_floors(
+                batch.reqs,
+                batch.prefix_lens,
+                self.model_runner.req_to_token_pool.req_generation,
+            )
+            cache_loc = self.draft_kv_ring.extend_locs(
+                req_pool_indices=batch.req_pool_indices,
+                positions=positions,
+                extend_lens=ctx_lens,
+                seq_ends=draft_seq_lens + ctx_lens,
+            )
+            return PrefillPlacement(
+                cache_loc, positions, None, None, None, mrope_positions
+            )
         # A SWA ring is keyed by (draft req slot, position); thread the per-token
         # state_slot + the req's final position so the injector keeps only the
         # last SWA window (older prefill tokens share a ring slot and would race).
@@ -138,15 +167,6 @@ class TargetHiddenKvInjector:
             swa_loc = iteration_ids.write_ids(
                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
             )
-        mrope_positions = None
-        if getattr(self.draft_model, "is_mrope_enabled", False):
-            # The target extend's own host positions, staged for one async copy.
-            host = ForwardBatch.extend_mrope_positions_cpu(
-                batch, batch.seq_lens_cpu
-            ).to(torch.int64)
-            if pin_memory:
-                host = host.pin_memory()
-            mrope_positions = host.to(device, non_blocking=pin_memory)
         return PrefillPlacement(
             cache_loc, positions, state_slot, final_pos, swa_loc, mrope_positions
         )
@@ -427,6 +447,7 @@ class TargetHiddenKvInjector:
         commit_lens: torch.Tensor,
         bs: int,
         iteration_ids: IterationIds,
+        draft_ring_locs: Optional[torch.Tensor] = None,
     ) -> None:
         stride = self.verify_num_draft_tokens
         prefix_lens = batch.seq_lens
@@ -465,7 +486,9 @@ class TargetHiddenKvInjector:
             return
 
         positions_2d = prefix_lens.unsqueeze(1) + self._block_pos_offsets
-        verify_cache_loc = self.ids_for(iteration_ids)
+        verify_cache_loc = draft_ring_locs
+        if verify_cache_loc is None:
+            verify_cache_loc = self.ids_for(iteration_ids)
         verify_cache_loc_2d = verify_cache_loc.view(bs, stride)
         self.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),

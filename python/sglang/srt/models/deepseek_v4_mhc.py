@@ -57,8 +57,15 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_xpu
+from sglang.srt.utils import (
+    cpu_has_amx_support,
+    is_cpu,
+    is_gfx95_supported,
+    is_hip,
+    is_xpu,
+)
 
+_is_cpu = is_cpu() and cpu_has_amx_support()
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _model_ops = current_platform.get_dsv4_model_ops()
@@ -339,11 +346,8 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
-    return decode_like and (
-        not get_platform().is_sm90
-        or x.shape[0] == 1
-        or (forward_batch.forward_mode.is_decode() and 1 < x.shape[0] <= 64)
-    )
+    # Only small Hopper batches leave enough idle SMs to overlap the stats.
+    return decode_like and (not get_platform().is_sm90 or 0 < x.shape[0] <= 128)
 
 
 def mix_stats(
@@ -390,11 +394,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
-    min_bf16_rows = (
-        16
-        if get_platform().device_sm == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
-        else 32
-    )
+    min_bf16_rows = 16 if get_platform().device_sm == 103 else 32
     if (
         x.is_cuda
         and x_flat.shape[0] >= min_bf16_rows
@@ -424,6 +424,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         torch.version.cuda is not None
         and (get_platform().is_blackwell or hopper_fused_stats)
     )
+    if _is_cpu:
+        return hc_mix_stats_sinkhorn(
+            x_flat,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.rms_eps,
+            cfg.eps,
+        )
     if x.is_cuda and use_fused_stats and x.dtype == torch.bfloat16:
         # The default split-K/Sinkhorn fusion preserves batch invariance;
         # compensated projections above are disabled in batch-invariant mode.
@@ -690,7 +701,7 @@ def post(
 
         return mhc_post(x, residual, post_mix, comb)
 
-    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+    if _is_cpu or (not is_cpu() and envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()):
         if (
             cfg.pre_from_prev
             and get_platform().is_sm90
@@ -871,7 +882,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     return (
         0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
         # SM80 runs the kernel with one CTA per row (no clusters).
-        and (get_platform().is_blackwell or get_platform().device_sm == 80)
+        and (get_platform().is_blackwell or get_platform().device_sm in (80, 90))
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120

@@ -60,6 +60,7 @@ from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 
     create_block_causal_mask,
     position_ids_from_indexes,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import MemorySnapshot
 from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor import (
     PipelineExecutor,
 )
@@ -72,7 +73,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.s
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.perf_logger import MemorySnapshot
 
 
 class _FakeSenseNovaModel:

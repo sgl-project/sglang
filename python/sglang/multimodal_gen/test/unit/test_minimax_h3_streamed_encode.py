@@ -12,15 +12,15 @@ from unittest import mock
 
 import torch
 
-from sglang.multimodal_gen.runtime.entrypoints.utils import (
-    CudaVideoEncoder,
-    _try_save_cuda_video_direct,
-)
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
     AutoencoderKLLegacy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.decoding import (
     MiniMaxH3DecodingStage,
+)
+from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+    CudaVideoEncoder,
+    _try_save_cuda_video_direct,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -236,17 +236,17 @@ class TestStreamedEncode(CustomTestCase):
             self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
 
     def test_staging_buffer_serves_smaller_frames(self):
-        from sglang.multimodal_gen.runtime.entrypoints import utils
+        from sglang.multimodal_gen.runtime.postprocess.video import encoder
 
-        utils._close_cached_cuda_video_buffer()
-        with utils._acquire_cuda_video_buffer((4, 100)) as (array, rows):
+        encoder._close_cached_cuda_video_buffer()
+        with encoder._acquire_cuda_video_buffer((4, 100)) as (array, rows):
             address = array.ctypes.data
             self.assertTrue(rows.is_pinned())
-        with utils._acquire_cuda_video_buffer((3, 50)) as (array, rows):
+        with encoder._acquire_cuda_video_buffer((3, 50)) as (array, rows):
             self.assertEqual((array.shape, tuple(rows.shape)), ((3, 50), (3, 50)))
             self.assertEqual(array.ctypes.data, address)
             self.assertEqual(rows.data_ptr(), address)
-        utils._close_cached_cuda_video_buffer()
+        encoder._close_cached_cuda_video_buffer()
 
     def test_a_failed_encode_leaves_no_file(self):
         video = self._video(64, 96)

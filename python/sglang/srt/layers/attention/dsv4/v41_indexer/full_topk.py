@@ -19,12 +19,12 @@ from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils import is_xpu
 
 from .scoring import (
-    index_q_and_weights,
     decode_scores,
     dense_prefill_topk,
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
     get_index_k_cache,
+    index_q_and_weights,
     prefill_requests,
     select_decode,
     sharded_dense_prefill_topk,
