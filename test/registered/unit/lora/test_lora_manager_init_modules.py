@@ -14,14 +14,19 @@
 
 """LoRA attachment and target-validation contracts."""
 
+import json
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from safetensors.torch import save_file
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
@@ -159,6 +164,38 @@ class TestLoRAWeightLoading(CustomTestCase):
             weights,
             dict(peft_type="LORA", r=2, lora_alpha=2, target_modules="all-linear"),
         )
+
+    def test_reject_trained_bias_before_registration(self):
+        """Neither load path may register an adapter whose bias would be lost."""
+        model = torch.nn.Linear(8, 8)
+        model.config = SimpleNamespace(
+            num_hidden_layers=1, vocab_size=8, hidden_size=8, n_routed_experts=4
+        )
+        key = "layers.0.mlp.experts.down_proj.lora_B.weight"
+        weights = {key: torch.ones(4, 8, 2)}
+        config = dict(peft_type="LORA", r=2, lora_alpha=2, target_modules="all-linear")
+        with tempfile.TemporaryDirectory() as directory:
+            save_file(weights, str(Path(directory) / "adapter_model.safetensors"))
+            ref = LoRARef(lora_name="biased", lora_path=directory, pinned=False)
+            for bias in ("all", "lora_only"):
+                config["bias"] = bias
+                (Path(directory) / "adapter_config.json").write_text(json.dumps(config))
+                for route in ("file", "tensor"):
+                    with self.subTest(bias=bias, route=route):
+                        manager = self._manager(model, {"gate_up_proj", "down_proj"})
+                        manager.load_config = LoadConfig(load_format="safetensors")
+                        result = (
+                            manager._load_lora_adapter(ref)
+                            if route == "file"
+                            else manager.load_lora_adapter_from_tensors(
+                                ref, weights, config
+                            )
+                        )
+                        self.assertFalse(result.success)
+                        self.assertIn(f"bias={bias!r}", result.error_message)
+                        self.assertFalse(
+                            manager.loras or manager.configs or manager.lora_refs
+                        )
 
     def test_reject_incompatible_moe_hot_load_before_registration(self):
         model = torch.nn.Linear(8, 8)
