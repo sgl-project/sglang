@@ -13,6 +13,7 @@ from sglang.srt.layers.attention import fused_set_kv_buffer as fskb
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding
+from sglang.srt.layers.rotary_embedding import base as rope_base_mod
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -50,7 +51,7 @@ def _run_bf16_dispatch_case(
 ):
     T, nq, nk, D = 8, 8, 4, 128
     recorded_save_kv = []
-    with FakeTensorMode():
+    with FakeTensorMode(), patch.object(rope_base_mod, "_is_cuda", True):
         with torch.device("cuda"):
             rope = RotaryEmbedding(D, D, 1024, 1000000, True, torch.float32)
             qn = RMSNorm(D, eps=1e-6)
@@ -231,7 +232,11 @@ def test_radix_attention_fp8_path_under_fake_tensor_mode(quantize_q: bool):
 
     T, nq, nk, D = 8, 8, 2, 128
     recorded = []
-    with FakeTensorMode(), torch.no_grad():
+    with (
+        FakeTensorMode(),
+        torch.no_grad(),
+        patch.object(rope_base_mod, "_is_cuda", True),
+    ):
         with torch.device("cuda"):
             rope = RotaryEmbedding(D, D, 1024, 1000000, True, torch.float32)
             qn = RMSNorm(D, eps=1e-6)
@@ -308,7 +313,11 @@ def test_hooks_backend_deterministic_and_layout_guards_bypass_fusion():
 
     T, nq, nk, D = 4, 8, 4, 128
     cg_cfg = CudaGraphConfig()
-    with get_context().override_server_args(cuda_graph_config=cg_cfg), FakeTensorMode():
+    with (
+        get_context().override_server_args(cuda_graph_config=cg_cfg),
+        FakeTensorMode(),
+        patch.object(rope_base_mod, "_is_cuda", True),
+    ):
         with torch.device("cuda"):
             rope = RotaryEmbedding(D, D, 1024, 1000000, True, torch.float32)
             qn = RMSNorm(D, eps=1e-6)
@@ -367,7 +376,10 @@ def test_hooks_backend_deterministic_and_layout_guards_bypass_fusion():
                     rope,
                     "forward_cuda",
                     side_effect=lambda positions, query, key, **kw: (query, key),
-                ),
+                ) as m_rope,
+                # A host without CUDA resolves the op to forward_native, which rejects
+                # the fused KV-store argument: pin dispatch to the stubbed CUDA path.
+                patch.object(rope, "_forward_method", m_rope),
                 patch.object(
                     qrs, "apply_qknorm_rope_inplace_with_kvcache", return_value=None
                 ) as m_fused,
