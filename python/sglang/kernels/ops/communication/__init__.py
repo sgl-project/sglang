@@ -141,3 +141,14 @@ for _fn in (
         target=f"sglang.kernels.ops.communication.tlx:{_fn}",
     )
 del _fn
+
+# Two-rank collectives through pinned, device-mapped host memory (GPUs without peer
+# access); the communicator lives in srt/distributed/device_communicators.
+for _fn in ("all_reduce", "all_gather", "sum_halves"):
+    register_op(
+        f"communication.pinned_host_{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.communication.pinned_host_all_reduce:{_fn}",
+    )
+del _fn
