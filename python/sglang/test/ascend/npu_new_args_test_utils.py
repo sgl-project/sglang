@@ -22,6 +22,7 @@ from sglang.test.ascend.test_ascend_utils import (
     QWEN2_5_VL_3B_INSTRUCT_WEIGHTS_PATH,
     QWEN3_0_6B_WEIGHTS_PATH,
 )
+from sglang.test.ascend.test_npu_rl_utils import _is_ascend_950
 from sglang.test.server_fixtures.disaggregation_fixture import assert_process_healthy
 
 # Common Ascend PD launch arguments. `--disaggregation-decode-allocation-policy
@@ -80,6 +81,11 @@ QWEN2_5_VL_3B = _resolve_model(
     ("config.json", "tokenizer.json"),
 )
 
+# The Ascend 950 (A5) series only provides FIA attention ops; the AscendC
+# `flash_attention_qlens`/`paged_attention` ops used otherwise support arch22 (A3)
+# only. Keep the default attention path on A3 so nightly still covers it.
+NPU_SERVER_ENV = {"ASCEND_USE_FIA": "1"} if _is_ascend_950() else {}
+
 
 class NpuPDServerMixin:
     """Ascend launch settings for PDDisaggregationServerBase subclasses."""
@@ -96,6 +102,7 @@ class NpuPDServerMixin:
         cls.transfer_backend = ["--disaggregation-transfer-backend", "ascend"]
         cls.rdma_devices = []
         transfer_env = {
+            **NPU_SERVER_ENV,
             "ASCEND_MF_STORE_URL": (
                 f"tcp://{cls.base_host}:{int(cls.bootstrap_port) + 1}"
             ),
@@ -143,7 +150,7 @@ def launch_server_expecting_failure(args, env=None, wait=600):
     """
     process = subprocess.Popen(
         [sys.executable, "-m", "sglang.launch_server", *args],
-        env=dict(env or os.environ),
+        env={**os.environ, **NPU_SERVER_ENV, **(env or {})},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

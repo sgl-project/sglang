@@ -19,6 +19,7 @@ import time
 import unittest
 
 from sglang.test.ascend.npu_new_args_test_utils import (
+    NPU_SERVER_ENV,
     NPU_VLM_ARGS,
     QWEN2_5_VL_3B,
     LocalMediaServer,
@@ -38,6 +39,7 @@ class _MediaCase(DefaultServerBase):
     """VLM server plus a loopback HTTP server and two local PNG files."""
 
     model = QWEN2_5_VL_3B
+    server_env = NPU_SERVER_ENV
 
     @classmethod
     def build_media_args(cls):

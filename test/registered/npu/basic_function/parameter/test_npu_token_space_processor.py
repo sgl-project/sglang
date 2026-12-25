@@ -11,6 +11,7 @@ import unittest
 import requests
 
 from sglang.test.ascend.npu_new_args_test_utils import (
+    NPU_SERVER_ENV,
     NPU_VLM_ARGS,
     QWEN2_5_VL_3B,
     chat_with_image,
@@ -36,6 +37,7 @@ class TestNpuTokenSpaceProcessor(CustomTestCase):
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=NPU_VLM_ARGS + extra_args,
+            env=NPU_SERVER_ENV,
         )
 
     def _server_info(self):
