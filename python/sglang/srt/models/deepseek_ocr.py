@@ -817,7 +817,7 @@ class PatchEmbed(nn.Module):
             and self.proj.kernel_size == self.proj.stride
             and self.proj.padding == (0, 0)
         ):
-            from sgl_kernel_npu.operators.multimodal.patch_embed import patch_embed
+            from sglang.kernels.ops.mm.patch_embed import patch_embed
 
             return patch_embed(x, self.proj.weight, self.proj.bias)
         x = self.proj(x)

@@ -2,33 +2,12 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
-
-
-def _impl() -> str:
-    return os.environ.get("UOCR2_PAGE2D_ROPE_IMPL", "lossless")
-
-
-def _bf16_exact(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, head_dim: int
-) -> torch.Tensor:
-    t = x.shape[0]
-    v = x.view(t, -1, head_dim)
-    half = head_dim // 2
-    xl, xh = v[..., :half], v[..., half:]
-    out = torch.empty_like(v)
-    out[..., :half] = xl * cos[:, None, :half] - xh * sin[:, None, :half]
-    out[..., half:] = xh * cos[:, None, half:] + xl * sin[:, None, half:]
-    return out.view_as(x)
 
 
 def _single(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, head_dim: int
 ) -> torch.Tensor:
-    if _impl() == "bf16_exact":
-        return _bf16_exact(x, cos, sin, head_dim)
     from sgl_kernel_npu.operators.rope.rotary_mul import rotary_mul
 
     t = x.shape[0]
