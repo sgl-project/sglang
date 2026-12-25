@@ -239,6 +239,9 @@ class UnoForwardInput(SpecInput):
     # For UNO, this is forward width F, not proposal count F - 1.
     draft_token_num: int
 
+    # Branching factor for the tree-verify kernels; a UNO forward is a chain.
+    tree_topk: ClassVar[int] = 1
+
     # expected by interface
     custom_mask: Optional[torch.Tensor] = None
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
