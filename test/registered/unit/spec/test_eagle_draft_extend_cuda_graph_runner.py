@@ -8,6 +8,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
@@ -161,6 +162,28 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                     mock.patch.object(mod, "get_foundry_adapter", return_value=foundry),
                 ):
                     self.assertIs(runner.captures_top1(), active)
+
+    def test_captured_top1_uses_global_token_from_vocab_shards(self):
+        runner = self._runner()
+        layout = LogitsLayout(
+            kind="vocab", vocab=VocabSlice(start=0, valid=4, vocab_size=8)
+        )
+        logits = mod.LogitsProcessorOutput(
+            next_token_logits=torch.zeros(2, 4), next_token_logits_layout=layout
+        )
+        # Both winners come from the other rank.
+        tokens = torch.tensor([5, 7])
+        with (
+            mock.patch.object(LogitsLayout, "process_group", return_value=object()),
+            mock.patch(
+                "sglang.srt.speculative.sharded_verify.sharded_target_tokens",
+                return_value=tokens,
+            ),
+        ):
+            out = runner._capture_top1(logits, bs=2, num_tokens=12)
+        self.assertIs(out.next_token_logits_layout, layout)
+        self.assertTrue(torch.equal(out.topk_index, tokens[:, None]))
+        self.assertTrue(torch.equal(out.topk_p, torch.ones(2, 1)))
 
     def test_captured_top1_matches_eager_ops(self):
         # bs 4 of width 6; the seed capture holds one indexer top-k row per token.

@@ -478,11 +478,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         """The captured forward's output plus the rows the worker's eager path would
         compute from it after replay."""
         topk_p, topk_index = draft_top1_proposal(
-            out.next_token_logits, in_cuda_graph=True
+            out.next_token_logits,
+            logits_layout=out.next_token_logits_layout,
+            in_cuda_graph=True,
         )
         seed_capture = self.buffers.dsa_seed_topk_capture
         return DraftExtendLogitsOutput(
             next_token_logits=out.next_token_logits,
+            next_token_logits_layout=out.next_token_logits_layout,
             hidden_states=out.hidden_states,
             topk_p=topk_p,
             topk_index=topk_index,
@@ -870,6 +873,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if out.next_token_logits is None
                 else out.next_token_logits[:raw_bs]
             ),
+            next_token_logits_layout=out.next_token_logits_layout,
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.
             hidden_states=(

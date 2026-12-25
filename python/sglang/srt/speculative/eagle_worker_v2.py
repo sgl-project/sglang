@@ -13,6 +13,7 @@ from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.disaggregation.utils import metadata_buffer_device
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
@@ -349,6 +350,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self.hot_token_id is not None:
             return self.hot_token_id.shape[0]
         return self.draft_runner.model_config.vocab_size
+
+    def sharded_top1_model(self) -> Optional[torch.nn.Module]:
+        """The draft model when a topk-1 argmax is the only reader of its logits."""
+        model = self.draft_runner.model
+        if (
+            _is_cuda
+            and self.hot_token_id is None
+            and built_megakernel(model) is None
+            and not get_spec().speculative_use_rejection_sampling
+            # the key exchange state is shared with the target verify: same TP group,
+            # and the same vocab so its LM-head shards (hence key splits) match
+            and self.parallel_layout.tp_group is None
+            and self.draft_runner.model_config.vocab_size
+            == self.target_worker.model_config.vocab_size
+        ):
+            return model
+        return None
 
     def init_attention_backends(self):
         with (
@@ -1046,6 +1064,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
+                elif (
+                    layout := logits_output.next_token_logits_layout
+                ) is not None and layout.kind == "vocab":
+                    topk_p, topk_index = draft_top1_proposal(
+                        logits_output.next_token_logits, logits_layout=layout
+                    )
+                    if draft_tokens_topk1 is not None:
+                        draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
+                    forward_batch.positions.add_(1)
                 elif self.topk == 1:
                     if fold is not None:
                         topk_p, topk_index = fold.finalize(
@@ -1079,10 +1106,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
                 maybe_detect_oob(
-                    topk_index,
-                    0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    indices=topk_index,
+                    low=0,
+                    high=self.draft_probs_vocab_size,
+                    msg=f"draft_forward step {i}: topk_index OOB vs vocab_size={self.draft_probs_vocab_size}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1634,7 +1661,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
                 ret_topk_p, ret_topk_index = draft_top1_proposal(
-                    draft_logits_output.next_token_logits
+                    draft_logits_output.next_token_logits,
+                    logits_layout=draft_logits_output.next_token_logits_layout,
                 )
             else:
                 probs = renorm_draft_probs(
@@ -1793,7 +1821,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
         super().init_attention_backends()
         # Resolve once before any eager or captured post-verify path runs.
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
-            self.target_worker, supports_sharded_verify=self.topk == 1
+            self.target_worker,
+            supports_sharded_verify=self.topk == 1,
+            # a frozen-KV draft runs its own draft_forward
+            sharded_draft_model=(
+                self._draft_worker.sharded_top1_model()
+                if isinstance(self._draft_worker, EagleDraftWorker)
+                else None
+            ),
         )
         # not in __init__, which the standalone and frozen-KV workers do not run
         if (
