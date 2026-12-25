@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.layers.moe.utils import (
+    adds_replicated_output_to_partial,
     post_experts_output_is_complete,
     reduce_moe_output,
     should_add_replicated_moe_output,
@@ -17,11 +18,11 @@ from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def a2a(name=None):
-    names = ("flashinfer", "pplx", "flashinfer_megamoe")
+    names = ("flashinfer", "pplx", "flashinfer_megamoe", "mscclpp")
     return types.SimpleNamespace(
         **{f"is_{n}": (lambda n=n: n == name) for n in names},
         is_none=lambda: name is None,
@@ -128,12 +129,20 @@ class TestReplicatedMoeOutput(CustomTestCase):
         for config in (
             {},
             {"backend": "flashinfer"},
+            {"backend": "mscclpp"},
             {"fp4_allgather": True},
             {"reduce_scatterv": True},
         ):
             with self.subTest(**config):
                 outputs = self.summed_over_two_ranks(**config)
                 torch.testing.assert_close(outputs[1], torch.full((2, 3), 12.0))
+
+    def test_a_boundary_sum_skips_it_only_while_a_sum_is_owed(self):
+        for backend in ("flashinfer", "mscclpp"):
+            with self.subTest(backend=backend), moe_config(tp_rank=1, backend=backend):
+                self.assertTrue(adds_replicated_output_to_partial())
+        with moe_config(tp_rank=1):
+            self.assertFalse(adds_replicated_output_to_partial())
 
 
 class TestModelsWithExplicitDpCompletion(CustomTestCase):
@@ -180,6 +189,7 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                     model = types.SimpleNamespace(
                         dsa_enable_prefill_cp=False,
                         boundary_mhc_fusions=False,
+                        boundary_reduction="rsv",
                         config=types.SimpleNamespace(model_type="deepseek_v4"),
                         mlp=compute,
                     )

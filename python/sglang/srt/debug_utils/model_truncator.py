@@ -1,7 +1,7 @@
 # This file also references Slime :: fp8_cast_bf16.py
 import json
-import os
 import re
+import shutil
 from argparse import ArgumentParser
 from pathlib import Path
 from typing import Dict
@@ -19,7 +19,14 @@ def main(args):
     dir_output.mkdir(parents=True, exist_ok=True)
 
     for pattern in ["generation_config.json", "*.py", "tokenizer*"]:
-        os.system(f"cp -rf {dir_input}/{pattern} {dir_output}")
+        for source in dir_input.glob(pattern):
+            target = dir_output / source.name
+            if source.is_dir():
+                if dir_output.resolve().is_relative_to(source.resolve()):
+                    raise ValueError(f"Output directory is inside model asset {source}")
+                shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, target)
 
     _transform_json(
         dir_input,

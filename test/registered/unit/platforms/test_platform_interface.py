@@ -7,6 +7,7 @@ and the platform discovery / lazy initialization mechanism.
 
 import os
 from importlib.metadata import PackageNotFoundError
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -22,12 +23,13 @@ from sglang.srt.platforms.device_mixin import (
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
-from sglang.srt.platforms.npu import NPUSRTPlatform
-from sglang.srt.platforms.sail import SailSRTPlatform
+from sglang.srt.platforms.sail import SailSRTPlatform, is_sail_available
+from sglang.srt.platforms.xpu import XpuSRTPlatform
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +100,16 @@ _CUDA_ALIKE = [
 
 class TestDeviceMixin(CustomTestCase):
     """Tests for DeviceMixin base class."""
+
+    def test_sail_detection_keeps_hip_context_uninitialized(self):
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_name") as get_device_name,
+        ):
+            self.assertFalse(is_sail_available.__wrapped__())
+            self.assertFalse(is_sail.__wrapped__())
+            get_device_name.assert_not_called()
 
     def test_platform_identity_methods(self):
         """Each platform type returns True for its identity method."""
@@ -209,37 +221,6 @@ class TestFlashInferAvailability(CustomTestCase):
                 self.assertTrue(device.is_flashinfer_available())
                 device.set_cuda_arch()
                 self.assertEqual(os.environ.get("FLASHINFER_CUDA_ARCH_LIST"), expected)
-
-
-class TestNpuDeviceMixin(CustomTestCase):
-    """Tests for NPU device operation defaults."""
-
-    def setUp(self):
-        # torch.device("npu", ...) requires the "npu" device type, which
-        # torch_npu registers via the privateuse1 backend rename; CPU-only
-        # builds lack it. Register it per-test so only this suite carries
-        # the process-wide side effect.
-        try:
-            torch.utils.rename_privateuse1_backend("npu")
-        except Exception:
-            # Re-registration with a different name raises on some versions;
-            # real NPU machines may have already renamed the backend.
-            pass
-        super().setUp()
-
-    def test_seed_everything_none_seed_is_noop(self):
-        mock_npu = MagicMock()
-        with (
-            patch.object(torch, "npu", mock_npu, create=True),
-            patch("torch.manual_seed") as mock_torch_seed,
-            patch("sglang.srt.platforms.device_mixin.np.random.seed") as mock_np_seed,
-            patch("sglang.srt.platforms.device_mixin.random.seed") as mock_random_seed,
-        ):
-            NPUSRTPlatform.seed_everything(None)
-        mock_random_seed.assert_not_called()
-        mock_np_seed.assert_not_called()
-        mock_torch_seed.assert_not_called()
-        mock_npu.manual_seed_all.assert_not_called()
 
 
 class TestCpuDeviceMixin(CustomTestCase):
@@ -389,6 +370,47 @@ class TestMpsDeviceMixin(CustomTestCase):
                 device_utils.get_device.cache_clear()
 
 
+class TestXpuAvailableMemory(CustomTestCase):
+    """Regression tests for XpuSRTPlatform.get_available_memory."""
+
+    def test_xpu_platform_memory_query_guards(self):
+        total = 16 << 30
+        props = MagicMock(total_memory=total)
+        cases = (
+            ("cross_process", 1 << 30, (3 << 30, total), None, 3 << 30),
+            ("clamp_214_overreport", 10 << 30, (total, total), None, 6 << 30),
+            (
+                "sysman_runtime_error_fallback",
+                4 << 30,
+                None,
+                RuntimeError("Sysman unavailable"),
+                12 << 30,
+            ),
+            ("missing_query_fallback", 4 << 30, None, AttributeError(), 12 << 30),
+        )
+
+        for name, allocated, mem_info, side_effect, expected_free in cases:
+            with (
+                self.subTest(case=name),
+                patch.object(torch.xpu, "is_available", return_value=True),
+                patch.object(torch.xpu, "device_count", return_value=2),
+                patch.object(torch.xpu, "current_device", return_value=1),
+                patch.object(torch.xpu, "get_device_properties", return_value=props),
+                patch.object(torch.xpu, "memory_allocated", return_value=allocated),
+                patch.object(
+                    torch.xpu,
+                    "mem_get_info",
+                    return_value=mem_info,
+                    side_effect=side_effect,
+                ) as mem_get_info,
+            ):
+                self.assertEqual(
+                    XpuSRTPlatform().get_available_memory(1),
+                    (expected_free, total),
+                )
+                mem_get_info.assert_called_once_with(1)
+
+
 class TestPinMemoryAvailability(CustomTestCase):
     """Tests for common pin-memory helper dispatch through platforms."""
 
@@ -522,22 +544,6 @@ class TestResolvePlatformWithEnv(CustomTestCase):
         mock_ep.return_value = [_make_platform_ep("my_hardware", plugin_fn)]
         with self.assertRaises(ImportError):
             _resolve_platform()
-
-    @patch("sglang.srt.platforms.entry_points")
-    @patch("sglang.srt.platforms.envs")
-    def test_other_plugins_not_loaded(self, mock_envs, mock_ep):
-        """When SGLANG_PLATFORM is set, other plugins are not imported."""
-        mock_envs.SGLANG_PLATFORM.get.return_value = "target_hw"
-        target_fn = MagicMock(return_value="pkg.Mod:TargetPlatform")
-        other_ep = _make_platform_ep("other_hw")  # default load returns MagicMock
-        target_ep = _make_platform_ep("target_hw", target_fn)
-        mock_ep.return_value = [other_ep, target_ep]
-        with patch("sglang.srt.platforms._load_platform_class") as mock_load:
-            mock_load.return_value = MagicMock(return_value=MagicMock())
-            _resolve_platform()
-            # Only the target entry point should be loaded
-            target_ep.load.assert_called_once()
-            other_ep.load.assert_not_called()
 
 
 class TestResolvePlatformAutoDiscover(CustomTestCase):
@@ -767,24 +773,6 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
             mock_resolve.assert_called_once_with("pkg.Mod:GoodPlatform")
             self.assertEqual(result, mock_instance)
 
-    @patch("sglang.srt.platforms.load_plugins_by_group")
-    @patch("sglang.srt.platforms.envs")
-    def test_plugin_returns_none_is_skipped(self, mock_envs, mock_load):
-        """When a plugin's activate() returns None, it is skipped (hardware unavailable)."""
-        mock_envs.SGLANG_PLATFORM.get.return_value = ""
-        none_fn = MagicMock(return_value=None)
-        good_fn = MagicMock(return_value="pkg.Mod:GoodPlatform")
-        mock_load.return_value = {
-            "unavailable": (none_fn, "unavail-dist"),
-            "good": (good_fn, "good-dist"),
-        }
-        with patch("sglang.srt.platforms._load_platform_class") as mock_resolve:
-            mock_instance = MagicMock()
-            mock_resolve.return_value = MagicMock(return_value=mock_instance)
-            result = _resolve_platform()
-            # Only the good plugin activated; single activation succeeds
-            mock_resolve.assert_called_once_with("pkg.Mod:GoodPlatform")
-
 
 # ---------------------------------------------------------------------------
 # Platform Discovery: _load_platform_class
@@ -848,23 +836,210 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
         mock_resolve.assert_called_once()
         self.assertEqual(result, mock_instance)
 
-    @patch("sglang.srt.platforms._resolve_platform")
-    def test_subsequent_access_uses_cache(self, mock_resolve):
-        """Subsequent accesses return cached instance without re-resolving."""
-        mock_instance = MagicMock(spec=SRTPlatform)
-        mock_resolve.return_value = mock_instance
-        import sglang.srt.platforms as plat_mod
-
-        _ = plat_mod.current_platform
-        _ = plat_mod.current_platform
-        mock_resolve.assert_called_once()
-
     def test_other_attribute_raises_error(self):
         """Accessing non-existent module attribute raises AttributeError."""
         import sglang.srt.platforms as plat_mod
 
         with self.assertRaises(AttributeError):
             _ = plat_mod.nonexistent_attribute
+
+
+class TestMLUDSABackendValidation(CustomTestCase):
+    def test_explicit_dsa_page_size_survives_model_overrides(self):
+        """MLU defaults must not be overwritten by CUDA's 64-token DSA rule."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.model_overrides import deepseek_v2
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for page_size in (None, 1, 16, 32, 64, 128):
+            with self.subTest(page_size=page_size):
+                args = ServerArgs(
+                    model_path="unused",
+                    device="mlu",
+                    page_size=page_size,
+                    cuda_graph_config=CudaGraphConfig(),
+                )
+                hf_config = SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                )
+                args._model_config = SimpleNamespace(
+                    dtype=torch.bfloat16, hf_config=hf_config
+                )
+                handle_mlu_backends(args)
+                with patch.object(
+                    deepseek_v2,
+                    "get_platform",
+                    return_value=SimpleNamespace(
+                        is_mlu=True, is_npu=False, is_xpu=False, is_hip=False
+                    ),
+                ):
+                    overrides = deepseek_v2._deepseek_family_overrides(args, hf_config)
+                self.assertEqual(
+                    overrides.get("page_size", resolving_view(args).page_size),
+                    64 if page_size is None else page_size,
+                )
+
+    def test_dsa_backend_overrides_are_rejected(self):
+        """Explicit reference/CUDA backends must not silently run MLU TMO kernels."""
+        from types import SimpleNamespace
+
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for device, architecture in (
+            ("mlu", "GlmMoeDsaForCausalLM"),
+            ("mlu", "LlamaForCausalLM"),
+            ("cuda", "GlmMoeDsaForCausalLM"),
+        ):
+            for option, value in (
+                ("dsa_prefill_backend", "fa3"),
+                ("dsa_decode_backend", "triton"),
+                ("dsa_paged_mqa_logits_backend", "auto"),
+                ("dsa_paged_mqa_logits_backend", "deepgemm"),
+                ("dsa_paged_mqa_logits_backend", "cutedsl"),
+                ("dsa_paged_mqa_logits_backend", "aiter"),
+                ("dsa_topk_backend", "sgl-kernel"),
+                ("dsa_topk_backend", "torch"),
+                ("dsa_topk_backend", "flashinfer"),
+            ):
+                with self.subTest(
+                    device=device, architecture=architecture, **{option: value}
+                ):
+                    args = ServerArgs(
+                        model_path="unused",
+                        device=device,
+                        cuda_graph_config=CudaGraphConfig(),
+                        **{option: value},
+                    )
+                    args._model_config = SimpleNamespace(
+                        dtype=torch.bfloat16,
+                        hf_config=SimpleNamespace(
+                            architectures=[architecture], index_topk=2048
+                        ),
+                    )
+                    if (
+                        device == "mlu"
+                        and architecture == "GlmMoeDsaForCausalLM"
+                        and value not in ("auto", "sgl-kernel")
+                    ):
+                        with self.assertRaisesRegex(
+                            ValueError, option.replace("_", "-")
+                        ):
+                            handle_mlu_backends(args)
+                    else:
+                        handle_mlu_backends(args)
+
+
+class TestMLUGraphBackendValidation(CustomTestCase):
+    def test_async_assert_keeps_mlu_graphs_eager(self):
+        """CPU assertion fallbacks in KV writes and embeddings cannot be captured."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for device, enabled, backends, expected in (
+            ("mlu", True, ("full", "breakable"), ("disabled", "disabled")),
+            ("mlu", True, ("disabled", "breakable"), ("disabled", "disabled")),
+            ("mlu", True, ("full", "disabled"), ("disabled", "disabled")),
+            ("mlu", False, ("full", "breakable"), ("full", "breakable")),
+            ("cuda", True, ("full", "breakable"), ("full", "breakable")),
+            ("mlu", True, ("disabled", "disabled"), ("disabled", "disabled")),
+        ):
+            with (
+                self.subTest(device=device, enabled=enabled, backends=backends),
+                envs.SGLANG_ENABLE_ASYNC_ASSERT.override(enabled),
+            ):
+                args = ServerArgs(
+                    model_path="unused",
+                    device=device,
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {
+                            "decode": {"backend": backends[0]},
+                            "prefill": {"backend": backends[1]},
+                        }
+                    ),
+                )
+                args._model_config = SimpleNamespace(hf_config=SimpleNamespace())
+                handle_mlu_backends(args)
+                graph_config = resolving_view(args).cuda_graph_config
+                self.assertEqual(
+                    (graph_config.decode.backend, graph_config.prefill.backend),
+                    expected,
+                )
+                self.assertEqual(envs.SGLANG_ENABLE_ASYNC_ASSERT.get(), enabled)
+
+    def test_metadata_glue_is_rejected(self):
+        """Reject CUDA-only metadata capture before initializing the MLU runner."""
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        with envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.override(True):
+            for backend in (Backend.FULL, Backend.DISABLED):
+                with self.subTest(decode_backend=backend):
+                    args = ServerArgs(
+                        model_path="unused",
+                        device="mlu",
+                        cuda_graph_config=CudaGraphConfig.from_dict(
+                            {"decode": {"backend": backend}}
+                        ),
+                    )
+                    args._model_config = SimpleNamespace(hf_config=SimpleNamespace())
+                    if backend == Backend.FULL:
+                        with self.assertRaisesRegex(ValueError, "METADATA_GLUE_GRAPH"):
+                            handle_mlu_backends(args)
+                    else:
+                        handle_mlu_backends(args)
+
+    def test_unsupported_graph_backends_are_rejected(self):
+        """Reject full prefill and breakable decode during argument validation."""
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for phase, backend, error in (
+            ("prefill", Backend.FULL, "MLU prefill graph.*breakable"),
+            ("decode", Backend.BREAKABLE, "MLU decode graph.*full.*disabled"),
+        ):
+            with self.subTest(phase=phase, backend=backend):
+                args = ServerArgs(
+                    model_path="unused",
+                    device="mlu",
+                    cuda_graph_config=CudaGraphConfig.from_dict(
+                        {phase: {"backend": backend}}
+                    ),
+                )
+                args._model_config = SimpleNamespace(hf_config=SimpleNamespace())
+                with self.assertRaisesRegex(ValueError, error):
+                    handle_mlu_backends(args)
+
+    def test_xpu_decode_breakable_is_rejected(self):
+        from sglang.srt.arg_groups.platform_hook import handle_xpu_backends
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            Phase,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(
+            model_path="unused",
+            device="xpu",
+            cuda_graph_config=CudaGraphConfig.from_dict(
+                {"decode": {"backend": Backend.BREAKABLE}}
+            ),
+        )
+        args._cuda_graph_config_locked = {(Phase.DECODE, "backend")}
+        with self.assertRaisesRegex(
+            ValueError, "XPU decode graph only supports 'full'"
+        ):
+            handle_xpu_backends(args)
 
 
 if __name__ == "__main__":

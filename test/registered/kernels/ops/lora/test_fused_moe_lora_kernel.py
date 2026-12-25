@@ -1,10 +1,13 @@
 # Temporarily adapted from https://github.com/vllm-project/vllm/blob/main/tests/lora/test_fused_moe_lora_kernel.py, will optimize in future refactor
 import random
 import sys
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 
+from sglang.kernels.ops.lora.moe import fused_moe_lora_kernel as moe_lora_mod
 from sglang.kernels.ops.lora.moe.fused_moe_lora_kernel import fused_moe_lora
 from sglang.kernels.ops.lora.moe.moe_lora_align import moe_lora_align_block_size
 from sglang.srt.lora.lora_moe_runners import (
@@ -87,6 +90,7 @@ def use_fused_moe_lora_kernel(
     max_loras,
     num_experts,
     mul_routed_weight,
+    offset: int = 0,
 ):
     block_size = BLOCK_SIZE_M
     max_num_m_blocks = CEILDIV(
@@ -164,7 +168,7 @@ def use_fused_moe_lora_kernel(
         *shrink_tiles,
         *expand_tiles,
         mul_routed_weight,
-        offset=0,
+        offset=offset,
     )
 
 
@@ -288,6 +292,160 @@ def test_fused_moe_lora_kernel(launch, max_lora_rank, dtype, top_k_num, max_lora
     )
 
     torch.testing.assert_close(output, output2, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("launch", ["gate_up", "down"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_direct_add_preserves_nonzero_init_and_guard_columns(launch, dtype):
+    device = get_device()
+    set_random_seed(42)
+    torch.set_default_device(device)
+    num_tokens, num_sequences, max_loras, num_experts, top_k_num = 32, 4, 2, 8, 2
+    max_lora_rank, N, K, offset, trail = 16, 128, 128, 16, 8
+
+    topk_ids, topk_weights = assign_experts_to_tokens(
+        num_tokens, num_experts, top_k_num
+    )
+    _, seg_indptr, req_to_lora = assign_loras_to_tokens(
+        num_tokens, num_sequences, max_loras
+    )
+    topk_ids, topk_weights = topk_ids.to(device), topk_weights.to(device)
+    seg_indptr, req_to_lora = seg_indptr.to(device), req_to_lora.to(device)
+
+    r = max_lora_rank
+    if launch == "gate_up":
+        gate_up_a = torch.rand((max_loras, num_experts, 2 * r, K), dtype=dtype)
+        gate_up_b = torch.rand((max_loras, num_experts, 2 * N, r), dtype=dtype)
+        lora_a_stacked = [gate_up_a[:, :, :r], gate_up_a[:, :, r:]]
+        lora_b_stacked = [gate_up_b[:, :, :N], gate_up_b[:, :, N:]]
+        hidden_states = torch.rand((num_tokens, K), dtype=dtype)
+        mul_routed_weight = False
+    else:
+        lora_a_stacked = [torch.rand((max_loras, num_experts, r, K), dtype=dtype)]
+        lora_b_stacked = [torch.rand((max_loras, num_experts, N, r), dtype=dtype)]
+        hidden_states = torch.rand((num_tokens * top_k_num, K), dtype=dtype)
+        mul_routed_weight = True
+
+    width = len(lora_b_stacked) * N
+    output = torch.randn(
+        (num_tokens, top_k_num, offset + width + trail), dtype=dtype, device=device
+    )
+    expected = output.clone()
+    zero_output = torch.zeros_like(output)
+
+    use_fused_moe_lora_kernel(
+        topk_ids,
+        topk_weights,
+        seg_indptr,
+        req_to_lora,
+        max_lora_rank,
+        top_k_num,
+        lora_a_stacked,
+        lora_b_stacked,
+        hidden_states,
+        output,
+        max_loras,
+        num_experts,
+        mul_routed_weight=mul_routed_weight,
+        offset=offset,
+    )
+    use_fused_moe_lora_kernel(
+        topk_ids,
+        topk_weights,
+        seg_indptr,
+        req_to_lora,
+        max_lora_rank,
+        top_k_num,
+        lora_a_stacked,
+        lora_b_stacked,
+        hidden_states,
+        zero_output,
+        max_loras,
+        num_experts,
+        mul_routed_weight=mul_routed_weight,
+        offset=offset,
+    )
+    expected[:, :, offset : offset + width] += zero_output[
+        :, :, offset : offset + width
+    ]
+
+    assert torch.equal(output[:, :, :offset], expected[:, :, :offset])
+    assert torch.equal(output[:, :, offset + width :], expected[:, :, offset + width :])
+    assert torch.equal(
+        output[:, :, offset : offset + width],
+        expected[:, :, offset : offset + width],
+    )
+
+
+@pytest.mark.parametrize("supports_pdl", [False, True])
+def test_expand_preserves_pdl_launch_flags(supports_pdl):
+    captured = {}
+
+    def fake_launch(*args, **kwargs):
+        captured["USE_GDC"] = kwargs["USE_GDC"]
+        captured["launch_pdl"] = kwargs["launch_pdl"]
+        captured["ADD_TO_OUTPUT"] = kwargs["ADD_TO_OUTPUT"]
+
+    fake_kernel = mock.MagicMock()
+    fake_kernel.__getitem__.return_value = fake_launch
+
+    M, top_k_num, max_loras, num_experts, r, N = 4, 2, 1, 2, 16, 64
+    output = torch.zeros((M, top_k_num, N), dtype=torch.bfloat16)
+    a_cache = torch.zeros((1, M, top_k_num, r), dtype=torch.bfloat16)
+    lora_b = [torch.zeros((max_loras, num_experts, N, r), dtype=torch.bfloat16)]
+    topk_weights = torch.ones((M, top_k_num), dtype=torch.float32)
+    sorted_token_ids = torch.zeros((max_loras, 64), dtype=torch.int32)
+    expert_ids = torch.zeros((max_loras, 1), dtype=torch.int32)
+    num_tokens_post_padded = torch.full((max_loras,), 64, dtype=torch.int32)
+    lora_ids = torch.zeros((max_loras,), dtype=torch.int32)
+    adapter_enabled = torch.ones((max_loras,), dtype=torch.int32)
+
+    with (
+        mock.patch.object(
+            moe_lora_mod,
+            "current_arch",
+            return_value=SimpleNamespace(supports_pdl=supports_pdl),
+        ),
+        mock.patch.object(moe_lora_mod, "_get_ptr", return_value=torch.zeros(1)),
+        mock.patch.object(moe_lora_mod, "_fused_moe_lora_kernel", fake_kernel),
+    ):
+        moe_lora_mod._fused_moe_lora_expand(
+            output,
+            a_cache,
+            lora_b,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            top_k_num,
+            lora_ids,
+            adapter_enabled,
+            output.device,
+            N,
+            M,
+            64,
+            r,
+            M * top_k_num,
+            num_experts,
+            1,
+            r,
+            N,
+            64,
+            64,
+            16,
+            8,
+            4,
+            2,
+            1,
+            False,
+            0,
+        )
+
+    assert captured == {
+        "USE_GDC": supports_pdl,
+        "launch_pdl": supports_pdl,
+        "ADD_TO_OUTPUT": True,
+    }
 
 
 if __name__ == "__main__":

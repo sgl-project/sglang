@@ -6,27 +6,28 @@ import unittest
 from array import array
 from unittest import mock
 
+import numpy as np
 import torch
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
 
-from sglang.srt.multimodal.media_io import _load_image
+from sglang.srt.multimodal.media_io import _load_image, load_image
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 from sglang.srt.utils.device import (
     _get_device_sm_via_nvml,
     async_h2d_tensor,
+    is_cuda,
     is_gfx95_supported,
+    is_gfx115_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
 )
 from sglang.test.ci.ci_register import (
     register_amd_ci,
-    register_cpu_ci,
     register_cuda_ci,
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -125,6 +126,87 @@ class TestLoadImage(CustomTestCase):
                     )
 
 
+def _gradient_jpeg(size=(64, 32), mode="RGB", orientation=None) -> bytes:
+    width, height = size
+    x = np.linspace(0, 255, width, dtype=np.uint8)[None, :].repeat(height, axis=0)
+    y = np.linspace(0, 255, height, dtype=np.uint8)[:, None].repeat(width, axis=1)
+    img = Image.fromarray(np.stack([x, y, 255 - x], axis=-1), "RGB").convert(mode)
+    kwargs = {}
+    if orientation is not None:
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = orientation
+        kwargs["exif"] = exif
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95, **kwargs)
+    return buf.getvalue()
+
+
+@unittest.skipUnless(is_cuda(), "GPU JPEG decoding requires CUDA")
+class TestLoadImageGpuJpeg(CustomTestCase):
+    def test_grayscale_jpeg_decodes_to_rgb(self):
+        """Non-regression test for https://github.com/sgl-project/sglang/issues/44748.
+
+        A grayscale JPEG must come back with 3 channels like every other image;
+        a 1-channel tensor breaks stacking and RGB normalization downstream.
+        """
+        image, _ = load_image(_gradient_jpeg(mode="L"), gpu_image_decode=True)
+        self.assertIsInstance(image, torch.Tensor)
+        self.assertTrue(image.is_cuda)
+        self.assertEqual(tuple(image.shape), (3, 32, 64))
+
+    def test_exif_orientation_matches_pil(self):
+        """Non-regression test for https://github.com/sgl-project/sglang/issues/33464 (GPU path).
+
+        GPU and PIL decodes of the same photo must agree on its orientation.
+        """
+        data = _gradient_jpeg(size=(128, 64), orientation=6)
+        image, _ = load_image(data, gpu_image_decode=True)
+        reference = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        reference = torch.from_numpy(np.array(reference)).permute(2, 0, 1)
+
+        self.assertIsInstance(image, torch.Tensor)
+        self.assertEqual(image.shape, reference.shape)
+        # nvJPEG and PIL upsample chroma differently (~1 mean abs diff here);
+        # the opposite rotation is ~128 off.
+        diff = (image.cpu().int() - reference.int()).abs().float().mean().item()
+        self.assertLess(diff, 10.0)
+
+    def test_decode_waits_for_work_queued_on_the_current_stream(self):
+        """Non-regression test for https://github.com/sgl-project/sglang/issues/43075.
+
+        The decoder may be handed memory that queued kernels still read; writing
+        it before they run corrupts their results (e.g. NaN pixel_values).
+        """
+        data = _gradient_jpeg(size=(512, 512))
+        num_bytes = 3 * 512 * 512
+        values = (1, 2, 3, 4)
+        expected = float(sum(value * num_bytes for value in values))
+
+        landed_on_freed = 0
+        for _ in range(10):
+            victims = [
+                torch.full((num_bytes,), value, dtype=torch.uint8, device="cuda")
+                for value in values
+            ]
+            pointers = {victim.data_ptr() for victim in victims}
+            torch.cuda.synchronize()
+
+            torch.cuda._sleep(100_000_000)
+            total = torch.zeros((), dtype=torch.float64, device="cuda")
+            for victim in victims:
+                total = total + victim.sum(dtype=torch.float64)
+            victims.clear()
+
+            image, _ = load_image(data, gpu_image_decode=True)
+            self.assertIsInstance(image, torch.Tensor)
+            landed_on_freed += image.data_ptr() in pointers
+            torch.cuda.synchronize()
+            self.assertEqual(float(total), expected)
+
+        if not landed_on_freed:
+            self.skipTest("the allocator never reused a freed block")
+
+
 class _FakePynvml:
     """Records the NVML index it was asked for, so a test can tell which
     physical GPU the helper would have reported."""
@@ -192,12 +274,38 @@ class TestHipProbes(CustomTestCase):
     """These probes run at import time; a ROCm build with no visible GPU
     (CPU-only workers, routers) must get False instead of a CUDA init error."""
 
-    PROBES = (is_hip, is_gfx95_supported, is_gfx942_supported, is_gfx1250_supported)
+    PROBES = (
+        is_hip,
+        is_gfx95_supported,
+        is_gfx115_supported,
+        is_gfx942_supported,
+        is_gfx1250_supported,
+    )
 
     def setUp(self):
         for probe in self.PROBES:
             probe.cache_clear()
             self.addCleanup(probe.cache_clear)
+
+    def test_arch_families(self):
+        with (
+            mock.patch.object(torch.version, "hip", "7.2.0"),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_properties") as props,
+        ):
+            for arch, expected in (
+                ("gfx942:sramecc+:xnack-", is_gfx942_supported),
+                ("gfx950:sramecc+:xnack-", is_gfx95_supported),
+                ("gfx1150", is_gfx115_supported),
+                ("gfx1151", is_gfx115_supported),
+                ("gfx1250", is_gfx1250_supported),
+                ("gfx1100", None),
+            ):
+                props.return_value.gcnArchName = arch
+                for probe in self.PROBES[1:]:
+                    probe.cache_clear()
+                    with self.subTest(arch=arch, probe=probe.__name__):
+                        self.assertEqual(probe(), probe is expected)
 
     def test_returns_false_without_querying_the_device(self):
         def boom(device):

@@ -9,6 +9,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 logger = logging.getLogger(__name__)
 
+COMPRESS_RATIO_NEXTN_LAYER = 0
+
 
 def try_detect_fp4_experts(
     model_path: str, weights_path: Optional[str] = None

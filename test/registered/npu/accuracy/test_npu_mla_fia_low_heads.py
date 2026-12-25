@@ -86,6 +86,7 @@ def test_paged_mla_decode(npu, heads, modelslim):
         # Match the BF16 RoPE compensation in DeepSeek's MLA prepare step.
         q_rope = (q_rope.float() / (q_descale * scheme.k_scale)).bfloat16()
         ref_q = q.float().cpu() * q_descale.cpu()
+        ref_q_rope = q_rope.float().cpu() * (q_descale.cpu() * scheme.k_scale.cpu())
         ref_kv = kv.float().cpu() * scheme.k_scale.cpu()
         operator = "fused_infer_attention_score_v2"
     else:
@@ -168,7 +169,19 @@ def test_paged_mla_decode(npu, heads, modelslim):
         expected.append((logits * scale).softmax(dim=-1) @ keys)
     expected = torch.stack(expected).reshape(len(lengths), heads * latent).bfloat16()
     assert result.device.type == "npu"
-    torch.testing.assert_close(result.cpu(), expected, atol=4e-3, rtol=6e-3)
+    actual = result.cpu()
+    if modelslim:
+        # FIA v2 quantizes softmax probabilities to FP8 E4M3 before P @ V,
+        # which introduces larger elementwise noise than BF16 FIA v1.
+        cos = torch.nn.functional.cosine_similarity(
+            actual.float().reshape(len(lengths), heads, latent),
+            expected.float().reshape(len(lengths), heads, latent),
+            dim=-1,
+        )
+        assert cos.min().item() >= 0.995, f"min cosine similarity too low: {cos}"
+        torch.testing.assert_close(actual, expected, atol=6e-2, rtol=6e-2)
+    else:
+        torch.testing.assert_close(actual, expected, atol=4e-3, rtol=6e-3)
 
 
 if __name__ == "__main__":
