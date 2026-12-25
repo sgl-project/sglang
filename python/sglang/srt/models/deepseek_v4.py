@@ -232,6 +232,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     materialize_image_gpu,
     unpack_patches,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -5717,23 +5718,34 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if (
-            _is_npu
-            or _is_xpu
-            or _is_cpu
-            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
-        ):
+        if not current_platform.is_cuda():
             return
+
+        tic = time.perf_counter()
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
             None,
         )
-        if layer is None:
-            return
+        if layer is not None:
+            mhc.prewarm_post_combine_norm(layer.hc_cfg, layer.post_attention_layernorm)
+            if envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+                self._prewarm_tilelang_mhc(layer)
+                torch.cuda.synchronize()
+                # Runs before init_memory_pool(); don't let transients skew pool sizing.
+                torch.cuda.empty_cache()
 
+        compile_secs = time.perf_counter() - tic
+        get_parallel().tp_group.barrier()
+        logger.info(
+            "DeepSeek V4 MHC prewarm at load: compile %.1fs, rank sync +%.1fs",
+            compile_secs,
+            time.perf_counter() - tic - compile_secs,
+        )
+
+    @staticmethod
+    def _prewarm_tilelang_mhc(layer: DeepseekV4DecoderLayer) -> None:
         from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
 
-        tic = time.perf_counter()
         residual = torch.zeros(
             (1, layer.hc_mult, layer.hidden_size),
             dtype=torch.bfloat16,
@@ -5768,16 +5780,6 @@ class DeepseekV4ForCausalLM(
                 dtype=torch.float32,
                 device=residual.device,
             ),
-        )
-        torch.cuda.synchronize()
-        compile_secs = time.perf_counter() - tic
-        # Runs before init_memory_pool(); don't let transients skew pool sizing.
-        torch.cuda.empty_cache()
-        get_parallel().tp_group.barrier()
-        logger.info(
-            "DeepSeek V4 MHC prewarm at load: compile %.1fs, rank sync +%.1fs",
-            compile_secs,
-            time.perf_counter() - tic - compile_secs,
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
