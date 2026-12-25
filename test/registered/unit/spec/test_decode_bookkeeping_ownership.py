@@ -110,13 +110,17 @@ _OWNER_SITES = {
     # disaggregation decode prealloc: kv_allocated_len is settled inside the
     # owned-kv alloc_for_decode_prealloc(_hisparse) functions (op42).
     (
-        "disaggregation/decode.py",
-        "DecodePreallocQueue._pre_alloc",
+        "mem_cache/decode_allocation.py",
+        "allocate_decode_receive",
         "commit_prealloc",
     ): 1,
-    ("disaggregation/decode.py", "alloc_for_decode_prealloc", "allocate_prealloc"): 1,
     (
-        "disaggregation/decode.py",
+        "mem_cache/decode_allocation.py",
+        "alloc_for_decode_prealloc",
+        "allocate_prealloc",
+    ): 1,
+    (
+        "mem_cache/decode_allocation.py",
         "alloc_for_decode_prealloc_hisparse",
         "allocate_prealloc",
     ): 1,

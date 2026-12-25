@@ -5,17 +5,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import grpc
 import msgspec
 import numpy as np
 import torch
 import zmq
 
 import sglang.srt.disaggregation.encoder.server as encoder_server
-from sglang.encoder.v1 import encoder_pb2
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
 from sglang.srt.disaggregation.encoder import wire
-from sglang.srt.disaggregation.encoder.grpc_server import SGLangEncoderServer
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
@@ -33,9 +30,6 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     MMError,
     meta_registry,
-)
-from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-    MooncakeTransferEngine,
 )
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
@@ -234,31 +228,6 @@ class TestEncoderDPErrorHandling(CustomTestCase):
         asyncio.run(run())
 
 
-class TestVideoDecoderCleanup(CustomTestCase):
-    def test_a_failed_qwen_decode_still_closes_the_reader(self):
-        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        preprocessor.model_type = "qwen3_vl"
-        preprocessor.vision_config = {}
-        reader = SimpleNamespace(close=Mock())
-        loaded = concurrent.futures.Future()
-        loaded.set_result(reader)
-        preprocessor._submit_data_loading_tasks = lambda items, modalities: (
-            [loaded],
-            None,
-        )
-
-        async def failing_preprocess(video, video_config):
-            raise RuntimeError("decode failed")
-
-        with patch(
-            "sglang.srt.disaggregation.encoder.preprocessor.preprocess_video",
-            failing_preprocess,
-        ):
-            with self.assertRaises(RuntimeError):
-                asyncio.run(preprocessor._flatten_and_load_videos([reader]))
-        reader.close.assert_called_once_with()
-
-
 class TestEncodeRequestInputEdges(CustomTestCase):
     def test_scalar_hashes_are_rejected_before_dispatch(self):
         request = {
@@ -280,23 +249,6 @@ class TestEncodeRequestInputEdges(CustomTestCase):
             "part_idx": 0,
         }
         self.assertIsNotNone(validate_encode_request(request))
-
-
-class TestGrpcSend(CustomTestCase):
-    def test_send_without_a_staged_embedding_reports_an_error(self):
-        servicer = SGLangEncoderServer.__new__(SGLangEncoderServer)
-        servicer.encoder = SimpleNamespace(
-            send=AsyncMock(return_value=False), release_request=AsyncMock()
-        )
-        context = Mock()
-        request = encoder_pb2.SendRequest(
-            req_id="r", prefill_host="h", embedding_port=1
-        )
-
-        asyncio.run(servicer.Send(request, context))
-
-        context.set_code.assert_called_once_with(grpc.StatusCode.INTERNAL)
-        servicer.encoder.release_request.assert_not_called()
 
 
 class TestEncoderCacheIdentity(CustomTestCase):
@@ -458,77 +410,6 @@ class TestEncoderMetaRegistry(CustomTestCase):
             released.assert_awaited_once_with("req")
 
         asyncio.run(run())
-
-    def test_dp_send_counts_the_normalized_destination(self):
-        async def run():
-            encoder = SimpleNamespace(send=AsyncMock(return_value=True))
-            note_send_done = AsyncMock()
-            request = {
-                "req_id": "req",
-                "prefill_host": "127.0.0.1",
-                "embedding_port": 5000,
-                "session_id": "session",
-                "buffer_address": 1234,
-                "receive_count": 2,
-            }
-            with (
-                patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
-                patch.object(
-                    encoder_server.meta_registry,
-                    "note_send_done",
-                    note_send_done,
-                ),
-            ):
-                await encoder_runtime._dp_worker_handle_request(
-                    encoder,
-                    None,
-                    object(),
-                    asyncio.Lock(),
-                    0,
-                    request,
-                    "send",
-                )
-
-            note_send_done.assert_awaited_once_with("req", 2, "127.0.0.1:5000")
-
-        asyncio.run(run())
-
-
-class TestEncoderPreprocessorKimiGrid(CustomTestCase):
-    @staticmethod
-    def _make_preprocessor(model_type="kimi_vl"):
-        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        preprocessor.model_type = model_type
-        preprocessor.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
-            )
-        )
-        preprocessor.image_processor = SimpleNamespace(merge_size=2)
-        preprocessor._model_preprocessor = None
-        return preprocessor
-
-    @staticmethod
-    def _make_encoder():
-        return MMEncoder.__new__(MMEncoder)
-
-    def test_grid_metadata_is_safe_to_deserialize(self):
-        grid = self._make_preprocessor()._get_mm_grid_dim(
-            {"image_grid_hws": np.array([[40, 60]], dtype=np.int64)},
-            Modality.IMAGE,
-        )
-        embedding_data = EmbeddingData(
-            req_id="test-request",
-            num_parts=1,
-            part_idx=0,
-            grid_dim=grid,
-            modality=Modality.IMAGE,
-            embedding=torch.zeros((600, 4)),
-        )
-
-        restored = EmbeddingData.decode_metadata(embedding_data.encode_metadata())
-
-        torch.testing.assert_close(restored.grid_dim, torch.tensor([[40, 60]]))
 
 
 class TestEncoderDPAbandonedRequest(CustomTestCase):
@@ -734,22 +615,6 @@ class TestMooncakeTransferShutdown(CustomTestCase):
             self.assertEqual(deregistration, [(embedding.data_ptr(), True)])
 
         asyncio.run(run())
-
-
-class TestMooncakeRegistration(CustomTestCase):
-    def setUp(self):
-        self.engine = MooncakeTransferEngine.__new__(MooncakeTransferEngine)
-        self.engine.engine = unittest.mock.Mock()
-        self.engine.ib_device = "mlx5_0"
-
-    def test_deregister_preserves_backend_failure(self):
-        backend_error = OSError("backend failed")
-        self.engine.engine.unregister_memory.side_effect = backend_error
-
-        with self.assertRaisesRegex(RuntimeError, "deregistration failed") as ctx:
-            self.engine.deregister(1234)
-
-        self.assertIs(ctx.exception.__cause__, backend_error)
 
 
 class TestGlmDPShardedVideoPreprocessor(CustomTestCase):

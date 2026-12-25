@@ -44,6 +44,7 @@ def _jit_qknorm_rope_module(
     cache_has_full_width: bool = False,
     out_of_place: bool = False,
     half_warp: bool = True,
+    copy_v: bool = False,
 ) -> Module:
     """``half_warp=False`` keeps the one-row-per-warp kernel where the two-rows
     variant would apply; tests use it as the bit-exactness oracle."""
@@ -64,6 +65,11 @@ def _jit_qknorm_rope_module(
     ]
     if pack_kv:
         op_name, kernel_name = "qknorm_rope_pack_kv", "QKNormRopePackKVKernel"
+    elif copy_v:
+        op_name, kernel_name = (
+            "qknorm_rope_out_of_place_qkv",
+            "QKNormRopeOutOfPlaceQKVKernel",
+        )
     elif out_of_place:
         op_name, kernel_name = "qknorm_rope_out_of_place", "QKNormRopeOutOfPlaceKernel"
     else:
@@ -246,6 +252,61 @@ def fused_qknorm_rope_out_of_place(
     )
     module.qknorm_rope_out_of_place(
         q, k, q_out, k_out, q_weight, k_weight, cos_sin_cache, positions, eps
+    )
+
+
+@register_custom_op(mutates_args=["q_out", "k_out", "v_out"])
+def fused_qknorm_rope_out_of_place_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    is_neox: bool,
+    eps: float = 1e-6,
+    head_dim: int = 0,
+    rope_dim: int = 0,
+    round_norm_before_rope: bool = False,
+    cache_has_full_width: bool = False,
+) -> None:
+    """QK-norm + RoPE from ``q``/``k`` into ``q_out``/``k_out`` and dense copy
+    of ``v`` into ``v_out`` in one launch. Bit-identical to running
+    ``fused_qknorm_rope_out_of_place`` plus ``v_out.copy_(v)``."""
+    head_dim = head_dim or q.size(-1)
+    if not rope_dim:
+        cache_width = cos_sin_cache.size(-1)
+        rope_dim = cache_width // 2 if cache_has_full_width else cache_width
+    module = _jit_qknorm_rope_module(
+        head_dim,
+        rope_dim,
+        is_neox,
+        q.dtype,
+        cos_sin_cache.dtype,
+        round_norm_before_rope,
+        False,
+        cache_has_full_width,
+        True,
+        True,
+        True,
+    )
+    module.qknorm_rope_out_of_place_qkv(
+        q,
+        k,
+        v,
+        q_out,
+        k_out,
+        v_out,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        positions,
+        eps,
     )
 
 

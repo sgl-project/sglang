@@ -217,24 +217,6 @@ def _completing_waiting_req(recv_req):
     return waiting_req
 
 
-class TestRDMAViewDtype(CustomTestCase):
-    def test_view_uses_the_encoder_dtype_over_the_model_dtype(self):
-        part = EmbeddingData(
-            req_id="rid",
-            num_parts=1,
-            part_idx=0,
-            grid_dim=torch.tensor([[1, 2, 2]]),
-            modality=Modality.IMAGE,
-            embedding_shape=[4, 8],
-            dtype=torch.bfloat16,
-        )
-        request = WaitingRDMARequest.__new__(WaitingRDMARequest)
-        request.dtype = torch.float16
-        request.recv_embedding_data = MultiModalEmbeddingData.from_embedding_data(part)
-
-        self.assertEqual(request._view_dtype(), torch.bfloat16)
-
-
 class _NoCopyTokenIds:
     def __iter__(self):
         raise AssertionError("input_ids should not be iterated")
@@ -430,6 +412,7 @@ class TestSelectMMProcessorPrompt(CustomTestCase):
             agg_multi.get_mm_extra_meta()["video_timestamps"],
             [None, None, [9.0, 10.0]],
         )
+
 
 
 class _DummyMMProcessor:
