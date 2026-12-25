@@ -89,10 +89,9 @@ def blackwell_fp8_block_gemv(
 ) -> torch.Tensor:
     """Compute ``dequant(xq[M,K], xs) @ dequant(wq[N,K], ws).T`` in BF16 on SM10x.
 
-    Immutable weights and weight scales are prefetched before ``PDLWaitPrimary``
-    to overlap HBM latency with the tail of the upstream producer kernel; all
-    loads of upstream-produced activations (``xq``) and activation scales
-    (``xs``) are strictly ordered after ``PDLWaitPrimary``.
+    All global loads of activations (``xq``, ``xs``) and weights (``wq``, ``ws``)
+    execute strictly after ``PDLWaitPrimary`` so both upstream activation producers
+    and same-stream dynamic weight updates are properly synchronized.
 
     Args:
         xq: Contiguous float8_e4m3fn activation tensor ``[M, K]``, ``1 <= M <= 16``,

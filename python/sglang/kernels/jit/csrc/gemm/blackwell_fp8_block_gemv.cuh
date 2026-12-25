@@ -211,12 +211,14 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
     total[tl][0] = total[tl][1] = total[tl][2] = total[tl][3] = 0.0f;
   }
 
+  // Wait for upstream PDL producer completion before issuing any global loads so both
+  // activation producers and same-stream dynamic/RL weight updates are strictly ordered.
+  device::PDLWaitPrimary<kUsePDL>();
+
   uint32_t kb = first_kb;
 #pragma unroll 1
   do {
     const size_t koff = static_cast<size_t>(kb) * kBlock;
-    // Weights and weight scales are constant: issue before PDL wait to overlap HBM
-    // latency with the tail of the primary kernel.
     u32x8 w_lo, w_hi;
     if constexpr (kAligned32) {
       const uint8_t* p = w_base + koff;
@@ -232,10 +234,6 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
       w_hi = {{b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w}};
     }
     const float wsc = unpack_ue8m0(__ldg(ws_row + static_cast<int64_t>(kb >> 2) * ws_sk), kb);
-
-    if (kb == first_kb) {
-      device::PDLWaitPrimary<kUsePDL>();
-    }
 
     const int64_t xsk_off = static_cast<int64_t>(kb >> 2) * xs_sk;
     u32x8 xv[kTiles];
