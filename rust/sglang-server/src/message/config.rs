@@ -166,6 +166,9 @@ pub struct ServerArgs {
     pub grpc_response_timeout_secs: u64,
     /// Shutdown opt-in resolved by the Python launcher.
     pub native_shutdown_enabled: bool,
+    /// Ownership-fencing opt-in resolved by the Python launcher
+    /// (`SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING`).
+    pub ownership_fencing: bool,
     /// `--api-key` / `--admin-api-key`, enforced on the HTTP routes as
     /// Python's `add_api_key_middleware` enforces them.
     pub api_keys: ApiKeys,
@@ -399,6 +402,7 @@ impl ServerArgs {
         crash_dump,
         server_added_custom_params,
         native_shutdown_enabled,
+        ownership_fencing,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -481,6 +485,7 @@ impl ServerArgs {
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
         native_shutdown_enabled: bool,
+        ownership_fencing: bool,
     ) -> Self {
         Self {
             model_path,
@@ -500,6 +505,7 @@ impl ServerArgs {
             grpc_port,
             grpc_response_timeout_secs,
             native_shutdown_enabled,
+            ownership_fencing,
             api_keys: ApiKeys::new(api_key, admin_api_key),
             log_level,
             log_level_http,
@@ -593,6 +599,7 @@ impl Default for ServerArgs {
             grpc_port: None,
             grpc_response_timeout_secs: DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS,
             native_shutdown_enabled: false,
+            ownership_fencing: false,
             api_keys: ApiKeys::default(),
             log_level: "info".into(),
             log_level_http: None,

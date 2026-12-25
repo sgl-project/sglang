@@ -171,6 +171,7 @@ fn collapse(total: usize, mut failures: Vec<(RankId, CoreError)>) -> CoreError {
         },
         Some(CoreError::Rejected(abort)) => CoreError::Rejected(abort),
         Some(CoreError::Internal(_)) => CoreError::Internal(message),
+        Some(CoreError::NotOwner) => CoreError::NotOwner,
         // Every failure is bare: keep the category they all share, else
         // the mix has no single category to keep.
         Some(CoreError::Unavailable | CoreError::ResponseTruncated) | None => {

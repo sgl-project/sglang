@@ -3578,6 +3578,60 @@ pub struct OpenAiRetrieveModelRequest {
     #[prost(string, tag = "1")]
     pub model: ::prost::alloc::string::String,
 }
+/// SglangService.TransferOwnership, tracked in #60540. Disabled unless
+/// SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING=1 and --admin-api-key is configured.
+/// Ownership is local to one listener (one DP rank); a supervisor transfers
+/// each listener separately. Requires an Authorization bearer token matching
+/// --admin-api-key; controllers must not hold that key.
+///
+/// While fencing is on:
+///
+/// * Generate, Abort, OllamaChat, OllamaGenerate, AnthropicMessages,
+///   AnthropicStreamMessages, OpenAiScore and OpenAiResponses need the current
+///   grant. Without one the RPC is UNAUTHENTICATED; with a grant already stale
+///   on arrival it is FAILED_PRECONDITION, before anything is submitted or
+///   cancelled. Abort takes the grant, not the admin key.
+/// * A transfer cancels generations the old owner registered that Intake has
+///   not accepted; they never start, and a Generate stream ends with an error
+///   item (code 499). Accepted work keeps running; the new owner can Abort it.
+/// * A request whose grant goes stale while it is held (by a pause, say) is
+///   refused at registration. Generate reports FAILED_PRECONDITION; the
+///   Anthropic, Responses and Score adapters report it in their own status
+///   mapping.
+/// * HTTP generation carries no grant and is always refused.
+/// * Sessions, KvEvents and the admin-key management RPCs are not fenced.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TransferOwnershipRequest {
+    /// Required, nonempty, and equal to GetServerInfoResponse.instance_id.
+    /// An empty identity is INVALID_ARGUMENT; a different one is
+    /// FAILED_PRECONDITION. Grants never carry over to a restarted engine.
+    #[prost(string, tag = "1")]
+    pub expected_instance_id: ::prost::alloc::string::String,
+    /// Required; this listener's DeploymentInfo.dp_rank (0 when unreported).
+    /// Unset is INVALID_ARGUMENT; a different rank is FAILED_PRECONDITION.
+    #[prost(uint32, optional, tag = "2")]
+    pub dp_rank: ::core::option::Option<u32>,
+    /// The epoch the supervisor last observed; 0 before any transfer. A
+    /// mismatch is FAILED_PRECONDITION with the current epoch in the
+    /// `sglang-ownership-epoch` trailer. Of concurrent transfers that expect
+    /// the same epoch, exactly one succeeds.
+    #[prost(uint64, tag = "3")]
+    pub expected_epoch: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TransferOwnershipResponse {
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub dp_rank: u32,
+    /// The new epoch, expected_epoch + 1.
+    #[prost(uint64, tag = "3")]
+    pub epoch: u64,
+    /// Opaque credential for the new owner, sent as the single
+    /// `sglang-ownership-grant` metadata entry. Secret: do not log it.
+    #[prost(string, tag = "4")]
+    pub grant: ::prost::alloc::string::String,
+}
 /// `/parse_function_call`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ParseFunctionCallRequest {

@@ -315,6 +315,27 @@ pub mod sglang_service_client {
                 .insert(GrpcMethod::new("sglang.api.v1.SglangService", "Shutdown"));
             self.inner.unary(req, path, codec).await
         }
+        /// Opt-in administrative handover of this listener to a new controller
+        /// epoch; generation RPCs and Abort then require the returned grant.
+        pub async fn transfer_ownership(
+            &mut self,
+            request: impl tonic::IntoRequest<super::TransferOwnershipRequest>,
+        ) -> std::result::Result<tonic::Response<super::TransferOwnershipResponse>, tonic::Status>
+        {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/sglang.api.v1.SglangService/TransferOwnership",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new(
+                "sglang.api.v1.SglangService",
+                "TransferOwnership",
+            ));
+            self.inner.unary(req, path, codec).await
+        }
         /// `/set_internal_state`: override numeric scheduler knobs on every DP rank;
         /// one `updated` flag per rank.
         pub async fn set_internal_state(
@@ -1601,6 +1622,12 @@ pub mod sglang_service_server {
             &self,
             request: tonic::Request<super::ShutdownRequest>,
         ) -> std::result::Result<tonic::Response<super::ShutdownResponse>, tonic::Status>;
+        /// Opt-in administrative handover of this listener to a new controller
+        /// epoch; generation RPCs and Abort then require the returned grant.
+        async fn transfer_ownership(
+            &self,
+            request: tonic::Request<super::TransferOwnershipRequest>,
+        ) -> std::result::Result<tonic::Response<super::TransferOwnershipResponse>, tonic::Status>;
         /// `/set_internal_state`: override numeric scheduler knobs on every DP rank;
         /// one `updated` flag per rank.
         async fn set_internal_state(
@@ -2478,6 +2505,48 @@ pub mod sglang_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ShutdownSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/sglang.api.v1.SglangService/TransferOwnership" => {
+                    #[allow(non_camel_case_types)]
+                    struct TransferOwnershipSvc<T: SglangService>(pub Arc<T>);
+                    impl<T: SglangService>
+                        tonic::server::UnaryService<super::TransferOwnershipRequest>
+                        for TransferOwnershipSvc<T>
+                    {
+                        type Response = super::TransferOwnershipResponse;
+                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::TransferOwnershipRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SglangService>::transfer_ownership(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = TransferOwnershipSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

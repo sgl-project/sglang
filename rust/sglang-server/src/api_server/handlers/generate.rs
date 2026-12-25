@@ -26,6 +26,7 @@ impl CoreHandle {
         mut request: GenerateRequest,
         received: ReceivedAs,
     ) -> Result<CoreCall, CoreError> {
+        self.check_owner()?;
         // Counted, with its input ids, from here until intake pushes it, so
         // `/v1/loads` shows it while a pause holds it, as Python does, and
         // through media prefetch, preprocessing and tokenization.
@@ -39,10 +40,12 @@ impl CoreHandle {
         if self.rejects_late_pd_generation() {
             return Err(CoreError::Unavailable);
         }
-        let generation = self
-            .inner
-            .generations
-            .register(request.rid.clone(), self.inner.abort_tx.clone());
+        let generation = {
+            let _owner = self.owner_guard()?;
+            self.inner
+                .generations
+                .register(request.rid.clone(), self.inner.abort_tx.clone())
+        };
         self.generate_registered(request, received, generation, in_flight)
             .await
     }
@@ -126,6 +129,8 @@ impl CoreHandle {
             pending.generation.rid == request.rid,
             "the request claims its hold"
         );
+        // The hold registered first, so a transfer after this check cancels it.
+        self.check_owner()?;
         if self.rejects_late_pd_generation() {
             return Err(CoreError::Unavailable);
         }
@@ -232,6 +237,7 @@ impl CoreHandle {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
+        self.check_owner()?;
         // Each counted until intake pushes it, a pause included (see
         // `generate`).
         for request in &mut requests {
@@ -259,14 +265,17 @@ impl CoreHandle {
         if self.rejects_late_pd_generation() {
             return Err(CoreError::Unavailable);
         }
-        let mut generations: Vec<_> = requests
-            .iter()
-            .map(|request| {
-                self.inner
-                    .generations
-                    .register(request.rid.clone(), self.inner.abort_tx.clone())
-            })
-            .collect();
+        let mut generations: Vec<_> = {
+            let _owner = self.owner_guard()?;
+            requests
+                .iter()
+                .map(|request| {
+                    self.inner
+                        .generations
+                        .register(request.rid.clone(), self.inner.abort_tx.clone())
+                })
+                .collect()
+        };
         // Fetch concurrently, but stop only the cancelled item's preparation.
         // Per-item cancellation lets try_join_all use wake-driven polling for
         // large batches, without rescanning every receiver on each media wake.
@@ -835,6 +844,23 @@ impl Generations {
             }
         }
         matched
+    }
+
+    /// End every generation Intake has not accepted; it never starts.
+    /// Accepted generations stay registered.
+    pub(super) fn cancel_unstarted(&self) {
+        let mut swept = Vec::new();
+        self.0.lock().unwrap().retain(|_, group| {
+            swept.extend(
+                group
+                    .extract_if(|_, entry| entry.admission.cancel_if_pending())
+                    .map(|(_, entry)| entry),
+            );
+            !group.is_empty()
+        });
+        for entry in swept {
+            let _ = entry.cancelled.send((Cancellation::Error, false));
+        }
     }
 
     fn remove(&self, rid: &Rid) {

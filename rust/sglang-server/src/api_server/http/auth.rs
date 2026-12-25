@@ -239,7 +239,7 @@ pub(in crate::api_server) fn bearer_matches(authorization: Option<&str>, key: &s
 }
 
 /// Whether `presented` is `secret`, compared in constant time.
-pub(super) fn secret_matches(presented: &[u8], secret: &str) -> bool {
+pub(in crate::api_server) fn secret_matches(presented: &[u8], secret: &str) -> bool {
     presented.len() == secret.len()
         && presented
             .iter()

@@ -51,3 +51,24 @@ On these listeners the local drain gives KV transfers the configured
 with a 2-second minimum so an idle scheduler can report once after drain starts.
 Allow extra termination grace for active requests, the launcher's scheduler-exit window (15 seconds)
 and process teardown.
+
+### Ownership fencing
+
+`SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING=1` (with `--grpc-port` and `--admin-api-key`) lets
+one external controller own a listener at a time. The supervisor calls `TransferOwnership`
+with the admin bearer key, the listener's `instance_id` and `dp_rank`, and the epoch it last
+saw. Exactly one transfer from that epoch succeeds and returns the new epoch and an opaque grant.
+The new controller sends the grant as `sglang-ownership-grant` metadata on Generate, Abort
+and the Ollama, Anthropic, Score and Responses RPCs. A missing grant is `UNAUTHENTICATED`;
+a grant already stale on arrival is `FAILED_PRECONDITION`, before anything is submitted or
+cancelled. A request whose grant goes stale after it arrives (while a pause holds it, say)
+is refused when it registers; the Anthropic, Responses and Score adapters report that in
+their own status mapping.
+
+A transfer cancels the old owner's generations that Intake has not accepted yet. Accepted
+work keeps running, and the new owner can abort it by rid. gRPC Abort takes the grant, not
+the admin key; the supervisor can still abort through HTTP `/abort_request`, pause, and the
+other admin-key RPCs. HTTP generation carries no grant and is always refused, so `--warmups`
+is refused at launch. Sessions and KvEvents are not fenced. Ownership is per listener: send
+the grant to the listener that issued it, not through a router. A restart mints a new
+`instance_id` and starts at epoch 0 with no owner.

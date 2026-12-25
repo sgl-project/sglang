@@ -37,6 +37,13 @@ impl SglangService for Mock {
         Err(Status::unimplemented("mock does not own an engine"))
     }
 
+    async fn transfer_ownership(
+        &self,
+        _: Request<api::TransferOwnershipRequest>,
+    ) -> Result<Response<api::TransferOwnershipResponse>, Status> {
+        Err(Status::unimplemented("mock does not own an engine"))
+    }
+
     async fn generate(
         &self,
         request: Request<api::GenerateRequest>,

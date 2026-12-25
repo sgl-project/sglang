@@ -53,6 +53,7 @@ def _server_args(ext, port: int):
         http2=None,
         grpc_port=None,
         native_shutdown_enabled=False,
+        ownership_fencing=False,
         grpc_response_timeout_secs=300,
         api_key=None,
         admin_api_key=None,

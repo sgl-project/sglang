@@ -208,6 +208,7 @@ def _build_server_args(
         grpc_port=get_serving().grpc_port,
         grpc_response_timeout_secs=get_serving().grpc_response_timeout_secs,
         native_shutdown_enabled=envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.get(),
+        ownership_fencing=envs.SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING.get(),
         api_key=get_serving().api_key,
         admin_api_key=get_serving().admin_api_key,
         log_level=get_observability().log_level,

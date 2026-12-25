@@ -16,7 +16,7 @@ use crate::api_server::anthropic::Anthropic;
 use crate::api_server::core::{HealthStatus, ReceivedAs};
 use crate::api_server::handlers::{
     AbortEnding, CoreHandle, CorpusSource, DumperOutcome, ElasticEpState, HiCacheError,
-    HiCacheManager, LORA_DISABLED, ShutdownError, ToolSpec, WeightGroupOutcome,
+    HiCacheManager, LORA_DISABLED, ShutdownError, ToolSpec, TransferError, WeightGroupOutcome,
     WeightUpdateOutcome, parse_function_call, separate_reasoning,
 };
 use crate::api_server::http::openai::{ChatFormatter, load_chat_support};
@@ -155,6 +155,11 @@ fn response_timeout(secs: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// The metadata entry carrying a fenced listener's ownership grant.
+const OWNER_GRANT: &str = "sglang-ownership-grant";
+/// The trailer naming the current epoch on a stale TransferOwnership.
+const OWNER_EPOCH: &str = "sglang-ownership-epoch";
+
 /// Authenticate the configured admin key before any management fan-out.
 fn require_admin_bearer<T>(request: &Request<T>, key: &str) -> Result<(), Status> {
     // Unlike HTTP, reject repeated metadata entries rather than choosing one.
@@ -220,17 +225,36 @@ impl GrpcService {
         Ok(())
     }
 
-    fn anthropic(&self) -> Anthropic<'_> {
+    /// The core acting for this call's ownership grant. On a fenced listener
+    /// a missing grant is UNAUTHENTICATED and a stale one FAILED_PRECONDITION,
+    /// before any work.
+    fn owner_core<T>(&self, request: &Request<T>) -> Result<CoreHandle, Status> {
+        if !self.core.ownership_fenced() {
+            return Ok(self.core.clone());
+        }
+        let grants = request.metadata().get_all(OWNER_GRANT);
+        let mut values = grants.iter();
+        let grant = values
+            .next()
+            .filter(|_| values.next().is_none())
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("requires the current ownership grant"))?;
+        let core = self.core.with_owner_grant(grant);
+        core.check_owner().map_err(native_api::status)?;
+        Ok(core)
+    }
+
+    fn anthropic<'a>(&'a self, core: &'a CoreHandle) -> Anthropic<'a> {
         Anthropic {
-            core: &self.core,
+            core,
             chat_formatter: self.chat_formatter.as_ref(),
             server_args: &self.server_args,
         }
     }
 
-    fn ollama(&self) -> Ollama<'_> {
+    fn ollama<'a>(&'a self, core: &'a CoreHandle) -> Ollama<'a> {
         Ollama {
-            core: &self.core,
+            core,
             chat_formatter: self.chat_formatter.as_ref(),
             server_args: &self.server_args,
         }
@@ -297,6 +321,61 @@ impl SglangService for GrpcService {
         }))
     }
 
+    async fn transfer_ownership(
+        &self,
+        request: Request<api::TransferOwnershipRequest>,
+    ) -> Result<Response<api::TransferOwnershipResponse>, Status> {
+        self.require_configured_admin(&request)?;
+        if !self.core.ownership_fenced() {
+            return Err(Status::unimplemented(
+                "native ownership fencing is disabled",
+            ));
+        }
+        if self.admin_key.as_deref().is_none_or(str::is_empty) {
+            return Err(Status::unimplemented(
+                "ownership fencing requires --admin-api-key",
+            ));
+        }
+        let request = request.into_inner();
+        let transferred = self
+            .core
+            .transfer_ownership(
+                &request.expected_instance_id,
+                request.dp_rank,
+                request.expected_epoch,
+            )
+            .map_err(|error| match error {
+                TransferError::Disabled => {
+                    Status::unimplemented("native ownership fencing is disabled")
+                }
+                TransferError::MissingIdentity => {
+                    Status::invalid_argument("expected_instance_id is required")
+                }
+                TransferError::MissingRank => Status::invalid_argument("dp_rank is required"),
+                TransferError::DifferentInstance => {
+                    Status::failed_precondition("engine instance changed")
+                }
+                TransferError::DifferentRank => {
+                    Status::failed_precondition("this listener serves another dp rank")
+                }
+                TransferError::StaleEpoch { current } => {
+                    let mut trailers = tonic::metadata::MetadataMap::new();
+                    trailers.insert(OWNER_EPOCH, current.into());
+                    Status::with_metadata(
+                        tonic::Code::FailedPrecondition,
+                        "ownership epoch changed",
+                        trailers,
+                    )
+                }
+            })?;
+        Ok(Response::new(api::TransferOwnershipResponse {
+            instance_id: self.core.owning_instance_id().to_owned(),
+            dp_rank: transferred.dp_rank,
+            epoch: transferred.epoch,
+            grant: transferred.grant,
+        }))
+    }
+
     /// `/generate` over gRPC: one schema, one fan-out, one admission path. A
     /// body that fails normalization ends the RPC with INVALID_ARGUMENT before
     /// anything reaches the scheduler, as the HTTP 400 does.
@@ -304,6 +383,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        let core = self.owner_core(&request)?;
         let mut request = request.into_inner();
         // Read before the fills below: only a `max_new_tokens` the client set
         // is checked against the context window.
@@ -328,8 +408,7 @@ impl SglangService for GrpcService {
         // tokenization / multimodal preprocessing; `e2e_latency` measures from
         // the same boundary here.
         let created_at = Instant::now();
-        let calls = self
-            .core
+        let calls = core
             .generate_batch(payloads, ReceivedAs::without_headers())
             .await
             .map_err(native_api::status)?;
@@ -1213,15 +1292,24 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AbortRequest>,
     ) -> Result<Response<api::AbortResponse>, Status> {
-        self.require_configured_admin(&request)?;
+        // On a fenced listener the owner's grant authorizes Abort; requiring
+        // the admin key would hand controllers the key that transfers ownership.
+        let core = if self.core.ownership_fenced() {
+            self.owner_core(&request)?
+        } else {
+            self.require_configured_admin(&request)?;
+            self.core.clone()
+        };
         let request = request.into_inner();
         if request.abort_all != request.rid.is_empty() {
             return Err(Status::invalid_argument(
                 "provide either a nonempty rid or abort_all=true, not both",
             ));
         }
+        // A transfer waits until this abort has landed.
+        let _owner = core.owner_guard().map_err(native_api::status)?;
         Ok(Response::new(api::AbortResponse {
-            success: self.core.abort(
+            success: core.abort(
                 (!request.abort_all).then_some(request.rid.as_str()),
                 AbortEnding::CancelledError,
             ),
@@ -1235,10 +1323,11 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::OllamaChatRequest>,
     ) -> Result<Response<Self::OllamaChatStream>, Status> {
+        let core = self.owner_core(&request)?;
         let mut request = request.into_inner();
         request.apply_absent_defaults();
         let frames = self
-            .ollama()
+            .ollama(&core)
             .chat(request)
             .await
             .map_err(native_api::status)?;
@@ -1253,10 +1342,11 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::OllamaGenerateRequest>,
     ) -> Result<Response<Self::OllamaGenerateStream>, Status> {
+        let core = self.owner_core(&request)?;
         let mut request = request.into_inner();
         request.apply_absent_defaults();
         let frames = self
-            .ollama()
+            .ollama(&core)
             .generate(request)
             .await
             .map_err(native_api::status)?;
@@ -1269,14 +1359,16 @@ impl SglangService for GrpcService {
         &self,
         _request: Request<api::OllamaTagsRequest>,
     ) -> Result<Response<api::OllamaTagsResponse>, Status> {
-        Ok(Response::new(self.ollama().tags().await))
+        Ok(Response::new(self.ollama(&self.core).tags().await))
     }
 
     async fn ollama_show(
         &self,
         request: Request<api::OllamaShowRequest>,
     ) -> Result<Response<api::OllamaShowResponse>, Status> {
-        Ok(Response::new(self.ollama().show(request.into_inner())))
+        Ok(Response::new(
+            self.ollama(&self.core).show(request.into_inner()),
+        ))
     }
 
     /// `/v1/messages` without `stream`: failures are statuses with the
@@ -1285,9 +1377,10 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AnthropicMessagesRequest>,
     ) -> Result<Response<api::AnthropicMessagesResponse>, Status> {
+        let core = self.owner_core(&request)?;
         let mut request = request.into_inner();
         request.apply_absent_defaults();
-        self.anthropic()
+        self.anthropic(&core)
             .messages(request)
             .await
             .map(Response::new)
@@ -1302,10 +1395,11 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AnthropicMessagesRequest>,
     ) -> Result<Response<Self::AnthropicStreamMessagesStream>, Status> {
+        let core = self.owner_core(&request)?;
         let mut request = request.into_inner();
         request.apply_absent_defaults();
         let events = self
-            .anthropic()
+            .anthropic(&core)
             .messages_stream(request)
             .await
             .map_err(|failure| failure.grpc_status())?;
@@ -1316,7 +1410,7 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::AnthropicCountTokensRequest>,
     ) -> Result<Response<api::AnthropicCountTokensResponse>, Status> {
-        self.anthropic()
+        self.anthropic(&self.core)
             .count_tokens(request.into_inner())
             .await
             .map(Response::new)
@@ -1357,9 +1451,10 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::OpenAiScoreRequest>,
     ) -> Result<Response<api::OpenAiScoreResponse>, Status> {
+        let core = self.owner_core(&request)?;
         let request = request.into_inner();
         let scored = crate::api_server::http::openai::score::score_request(
-            &self.core,
+            &core,
             &self.server_args,
             ReceivedAs::without_headers,
             &request,
@@ -1405,9 +1500,10 @@ impl SglangService for GrpcService {
         &self,
         request: Request<api::OpenAiResponsesRequest>,
     ) -> Result<Response<api::OpenAiResponsesResponse>, Status> {
+        let core = self.owner_core(&request)?;
         let request = request.into_inner();
         let adapter = crate::api_server::responses::Responses {
-            core: &self.core,
+            core: &core,
             chat_formatter: self.chat_formatter.as_ref(),
             server_args: &self.server_args,
         };
@@ -1483,6 +1579,8 @@ mod tests {
     use crate::message::response::{ChunkEvent, ResponseItem, ResponseSink};
     use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
     use crate::utils::threads::ThreadPanics;
+
+    mod ownership;
 
     struct Harness {
         service: GrpcService,

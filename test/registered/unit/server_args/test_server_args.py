@@ -5580,6 +5580,27 @@ class TestGrpcServerArgs(CustomTestCase):
                         ):
                             handle_grpc_args(sa)
 
+    def test_ownership_fencing_requires_admin_key_and_grpc(self):
+        """Fencing must not start where a non-admin caller could transfer
+        ownership, or where HTTP warmups would be refused."""
+        base = ["--model-path", "/unused/fencing-model"]
+        grpc = ["--grpc-port", "40000"]
+        admin = ["--admin-api-key", "test-admin-key"]
+        cases = [
+            (base + admin, "requires --grpc-port"),
+            (base + grpc, "requires --admin-api-key"),
+            (base + grpc + admin + ["--warmups", "voice_chat"], "--warmups"),
+        ]
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            envs.SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING.override(True),
+        ):
+            for argv, message in cases:
+                with self.subTest(argv=argv):
+                    with self.assertRaisesRegex(ValueError, message):
+                        handle_grpc_args(prepare_server_args(argv))
+            handle_grpc_args(prepare_server_args(base + grpc + admin))
+
     def test_grpc_response_timeout(self):
         parser = self._sidecar_parser()
         for value in (300, 1800, 0, -1):

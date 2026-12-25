@@ -334,6 +334,22 @@ def handle_grpc_args(server_args: Any):
                 "--grpc-port / SGLANG_GRPC_PORT requires the Rust server: set "
                 "SGLANG_RUST_SERVER=1. The Python server no longer serves gRPC."
             )
+    if envs.SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING.get():
+        if cfg.grpc_port is None:
+            raise ValueError(
+                "SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING requires --grpc-port."
+            )
+        if not cfg.admin_api_key:
+            raise ValueError(
+                "SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING requires --admin-api-key: "
+                "only the admin key can transfer ownership."
+            )
+        # Warmups POST the listener's own HTTP /generate, which has no grant.
+        if cfg.warmups:
+            raise ValueError(
+                "SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING is incompatible with "
+                "--warmups: fenced listeners refuse HTTP generation."
+            )
 
 
 def handle_environment_variables(server_args: Any):

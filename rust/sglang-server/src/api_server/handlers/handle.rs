@@ -27,6 +27,7 @@ use crate::utils::threads::ThreadPanics;
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
 use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
+use super::ownership::OwnershipFence;
 use super::shutdown::ShutdownOwner;
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
@@ -104,6 +105,8 @@ pub(crate) struct CoreMetadata {
     /// typed ones, which an embedding package registers (see
     /// `RuntimeConfig::server_info_state_keys`).
     pub(super) server_info_state_keys: Vec<String>,
+    /// `ServerArgs::ownership_fencing`.
+    pub(super) ownership_fencing: bool,
 }
 
 impl CoreMetadata {
@@ -148,6 +151,7 @@ impl From<&ServerArgs> for CoreMetadata {
             launch_model_info: args.launch_model_info.0.clone(),
             default_priority: args.default_priority_value,
             server_info_state_keys: Vec::new(),
+            ownership_fencing: args.ownership_fencing,
         }
     }
 }
@@ -166,6 +170,9 @@ pub(super) struct InstalledProcessor {
 #[derive(Clone)]
 pub(crate) struct CoreHandle {
     pub(super) inner: Arc<CoreInner>,
+    /// The ownership grant this handle presents on a fenced listener
+    /// ([`Self::with_owner_grant`]).
+    pub(super) owner_grant: Option<Arc<str>>,
 }
 
 pub(super) struct CoreInner {
@@ -188,6 +195,8 @@ pub(super) struct CoreInner {
     /// Opaque owning-runtime boot identity for api.v1 `/server_info`. Minted
     /// once here; shared by every `CoreHandle` clone and protocol adapter.
     pub(super) instance_id: String,
+    /// Present when ownership fencing is on (see `ownership`).
+    pub(super) ownership: Option<OwnershipFence>,
     /// Configured SIGTERM policy, installed only by a launcher with a parent
     /// drain-notification channel. Absence means remote shutdown has no owner.
     pub(super) shutdown_owner: OnceLock<ShutdownOwner>,
@@ -226,7 +235,9 @@ impl CoreHandle {
         let dp_rank = metadata.deployment_info.dp_rank.unwrap_or(0);
         let pd_shutdown_supported =
             config.is_disaggregation && metadata.deployment_info.pd_shutdown_supported;
+        let ownership = metadata.ownership_fencing.then(OwnershipFence::default);
         Self {
+            owner_grant: None,
             inner: Arc::new(CoreInner {
                 intake_tx,
                 abort_tx,
@@ -240,6 +251,7 @@ impl CoreHandle {
                 multimodal: config.multimodal,
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
+                ownership,
                 shutdown_owner: OnceLock::new(),
                 rpc_shutdown_accepted: Mutex::new(false),
                 generations: Generations::default(),

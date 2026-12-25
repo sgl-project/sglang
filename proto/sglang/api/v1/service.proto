@@ -16,6 +16,7 @@ import "sglang/api/v1/hicache.proto";
 import "sglang/api/v1/kv_events.proto";
 import "sglang/api/v1/ollama.proto";
 import "sglang/api/v1/openai.proto";
+import "sglang/api/v1/ownership.proto";
 import "sglang/api/v1/parsers.proto";
 import "sglang/api/v1/shutdown.proto";
 import "sglang/api/v1/weights.proto";
@@ -61,6 +62,10 @@ service SglangService {
   // Opt-in administrative request to start the owning runtime's configured
   // SIGTERM shutdown. Acceptance only, not a drain/process-exit receipt.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+
+  // Opt-in administrative handover of this listener to a new controller
+  // epoch; generation RPCs and Abort then require the returned grant.
+  rpc TransferOwnership(TransferOwnershipRequest) returns (TransferOwnershipResponse);
 
   // `/set_internal_state`: override numeric scheduler knobs on every DP rank;
   // one `updated` flag per rank.

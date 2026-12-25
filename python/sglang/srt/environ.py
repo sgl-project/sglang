@@ -3107,6 +3107,9 @@ class Envs:
     # Administrative native api.v1 Shutdown; also requires --admin-api-key
     # and the owning launcher's installed SIGTERM/supervisor drain path.
     SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC = EnvBool(False)
+    # Native api.v1 listener ownership fencing (TransferOwnership); requires
+    # --grpc-port and --admin-api-key, and refuses --warmups.
+    SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING = EnvBool(False)
     # Serve a multimodal model with SGLang's Python processor on the Rust MM
     # workers even when the model has a built-in Rust pipeline.
     SGLANG_FORCE_PYTHON_MM_PROCESSOR = EnvBool(False)

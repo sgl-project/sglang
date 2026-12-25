@@ -543,6 +543,7 @@ MPS and does not read them.
 | `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION` | Have the `/health` endpoint run a generation as part of the check. | `true` |
 | `SGLANG_WARMUP_TIMEOUT` | If a warmup forward batch takes longer than this many seconds, the server crashes to avoid hanging. `-1` disables; increase (e.g. to 1800) to accommodate kernel JIT precompile. | `-1` |
 | `SGLANG_GRPC_PORT` | Port for the native gRPC server (`sglang.api.v1`); requires the Rust server (`SGLANG_RUST_SERVER=1`). | Not set |
+| `SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING` | Fence the native gRPC listener to one controller at a time: the `--admin-api-key` holder calls `TransferOwnership`, and Generate, Abort and the other generation RPCs then require the returned grant. Requires `--grpc-port` and `--admin-api-key`; refuses `--warmups`, since HTTP generation is refused. | `false` |
 
 ## NUMA & CPU
 

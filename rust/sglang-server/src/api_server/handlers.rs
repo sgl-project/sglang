@@ -12,6 +12,7 @@ mod health;
 mod hicache;
 mod info;
 mod multimodal;
+mod ownership;
 mod parsers;
 mod shutdown;
 #[cfg(test)]
@@ -29,6 +30,7 @@ pub(crate) use health::health_probe_request;
 pub(crate) use health::{VlmWarmup, VlmWarmupPrompt};
 pub(crate) use hicache::{ADMIN_KEY_MISSING, HiCacheError, HiCacheManager};
 pub(crate) use info::ElasticEpState;
+pub(crate) use ownership::TransferError;
 pub(crate) use parsers::{ToolSpec, parse_function_call, separate_reasoning};
 pub(crate) use shutdown::ShutdownError;
 pub(crate) use weights::{
