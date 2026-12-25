@@ -7,7 +7,6 @@ import torch
 
 from sglang.srt.hardware_backend.npu.ring_swa import (
     RingRegionAllocator,
-    attn_len,
     extend_locs,
     ring_write_slots,
     validate_ring_swa_config,
@@ -222,15 +221,6 @@ class TestRingSlots(CustomTestCase):
             ).tolist(),
             wrapped.tolist(),
         )
-
-    def test_attn_len_saturates_at_prompt_plus_window(self):
-        """Attention never reads past one window of generated tokens."""
-        got = attn_len(
-            prompt_lens=torch.tensor([10, 10]),
-            seq_lens=torch.tensor([12, 500]),
-            window=4,
-        )
-        self.assertEqual(got.tolist(), [12, 14])
 
 
 if __name__ == "__main__":

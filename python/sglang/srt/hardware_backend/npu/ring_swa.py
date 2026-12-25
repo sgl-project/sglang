@@ -211,10 +211,3 @@ def ring_write_slots(*, cache_loc, region_base, prompt_lens, window: int):
 
     offset = cache_loc.to(torch.int64) - region_base.to(torch.int64)
     return region_base + prompt_lens + torch.remainder(offset - prompt_lens, window)
-
-
-def attn_len(*, prompt_lens, seq_lens, window: int):
-    """KV length visible to attention: prompt plus at most one window."""
-    import torch
-
-    return torch.minimum(seq_lens, prompt_lens + window)
