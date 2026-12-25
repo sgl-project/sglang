@@ -1112,6 +1112,10 @@ class AiterAttnBackend(AttentionBackend):
         )
 
         self._init_unified_attention_paths(model_runner)
+        self._configure_fp8_prefill_q(
+            model_type=model_runner.model_config.hf_config.model_type,
+            is_draft_worker=model_runner.is_draft_worker,
+        )
 
         # aiter kernel related initialization
         self.max_num_partitions = (
@@ -1343,10 +1347,6 @@ class AiterAttnBackend(AttentionBackend):
             self.use_muse_verify
             and is_gfx95_supported()
             and envs.SGLANG_ROCM_MUSE_VERIFY_TLX.get()
-        )
-        self._configure_fp8_prefill_q(
-            model_type=model_runner.model_config.hf_config.model_type,
-            is_draft_worker=model_runner.is_draft_worker,
         )
         self.muse_extend_fp8_q = (
             self.use_muse_attention_paths and envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.get()
