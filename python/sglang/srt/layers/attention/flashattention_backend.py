@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.dcp_kernels import create_mla_kv_page_table_for_dcp
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -43,9 +44,15 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_cache_transfer_indices,
     is_cp_active,
 )
+from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    FA4_SM90_FP8_KV_HEAD_DIMS,
+    current_device_index,
+    fa4_casts_fp8_kv,
+    mxfp8_kv_via_bf16,
+)
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -110,6 +117,16 @@ def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
 
+def _mask_empty_dcp_decode_rows(
+    o: torch.Tensor, softmax_lse: torch.Tensor, cache_seqlens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # A rank holding no KV for a request must be neutral in the DCP LSE merge.
+    empty = cache_seqlens == 0
+    o = torch.where(empty[:, None, None], 0.0, o)
+    lse = torch.where(empty[:, None], -torch.inf, softmax_lse.T.contiguous())
+    return o, lse
+
+
 def _forward_splitkv_policy(
     *,
     forward_mode: ForwardMode,
@@ -122,6 +139,17 @@ def _forward_splitkv_policy(
     if forward_mode.is_target_verify() and target_verify_uses_decode_policy:
         return decode_num_splits, max_seqlen_k
     return prefill_num_splits, None
+
+
+class FlashAttentionKernels(NamedTuple):
+    """Kernels ``FlashAttentionBackend`` calls in place of an FA build. Each call
+    gets the arguments of ``flash_attn_varlen_func`` / ``flash_attn_with_kvcache``
+    of the FA version the layer is routed to: ``flash_attention_v3`` for
+    version 3, ``flash_attention_v4`` for version 4 (in
+    ``sglang.kernels.ops.attention``)."""
+
+    varlen_func: Callable
+    with_kvcache_func: Callable
 
 
 @dataclass
@@ -148,6 +176,9 @@ class FlashAttentionMetadata:
     fa_skip_max_seqlen_q: int = None
     # Packed absolute image ranges for Gemma4 prefill; None for text/decode.
     image_token_ranges: torch.Tensor = None
+    # Gemma 4 image masks apply only to sliding-window layers; DiffusionGemma
+    # opts out (False) so full-attention layers also attend bidirectionally.
+    image_mask_sliding_layers_only: bool = False
     # Window size (typically used by Gemma)
     window_size: tuple = (-1, -1)
     # Page table, the index of KV Cache Tables/Blocks
@@ -221,6 +252,7 @@ class FlashAttentionBackend(AttentionBackend):
         topk=0,
         speculative_num_steps=0,
         fa_impl_ver=3,
+        kernels: Optional[FlashAttentionKernels] = None,
     ):
         super().__init__()
 
@@ -331,6 +363,8 @@ class FlashAttentionBackend(AttentionBackend):
 
         # Select version
         self.fa_impl_ver = fa_impl_ver
+        if self._use_mla_dcp():
+            self.needs_cpu_seq_lens = True
         # FA3 kernels stop at head_dim 256; wider MHA layers (Gemma-4 full
         # attention, 512) run FA4 while the rest of the model stays on FA3.
         # Absorbed MLA is wider too but is a native FA3 path. _ver_for routes
@@ -341,7 +375,7 @@ class FlashAttentionBackend(AttentionBackend):
         )
         self._anchor_window_cache = {}
         self._anchor_first_layer = {}
-        device_capability = get_device_capability()
+        device_capability = get_device_capability(current_device_index())
         self.device_capability = device_capability
         if self.fa3_upgrades_to_fa4 and device_capability[0] < 9:
             raise ValueError(
@@ -350,17 +384,17 @@ class FlashAttentionBackend(AttentionBackend):
                 "Use --attention-backend triton on SM8x."
             )
         # FA4 on SM90 reads an fp8 e4m3 cache with unquantized Q, casting K/V in-kernel.
-        # MHA only: absorbed MLA passes qv, which that kernel path does not take.
-        self.fa4_casts_fp8_kv = (
-            device_capability[0] == 9
-            and self.kv_cache_dtype == torch.float8_e4m3fn
-            and not self.kv_cache_is_mxfp8
-            and not self.use_mla
+        # Shared with the DFLASH draft KV dtype resolution, which must agree with it.
+        self.fa4_casts_fp8_kv = fa4_casts_fp8_kv(
+            kv_cache_dtype=self.kv_cache_dtype,
+            kv_cache_dtype_str=self.kv_cache_dtype_str,
+            use_mla=self.use_mla,
+            device_capability=device_capability,
         )
         if (
             self.fa_impl_ver == 4
             and self.fa4_casts_fp8_kv
-            and model_head_dim not in (256, 512)
+            and model_head_dim not in FA4_SM90_FP8_KV_HEAD_DIMS
         ):
             raise ValueError(
                 "FA4 on SM90 reads an fp8_e4m3 KV cache only at head_dim 256 or "
@@ -377,7 +411,13 @@ class FlashAttentionBackend(AttentionBackend):
                 f"the fa3 backend runs head_dim {model_head_dim} layers on FA4. "
                 "Use a BF16 or fp8_e4m3 KV cache."
             )
-        self._init_flash_attention_functions(device_capability)
+        if kernels is None:
+            self._init_flash_attention_functions(device_capability)
+        else:
+            # The FA3 scheduler metadata and FA4 runtime policy are the FA builds'.
+            self._get_scheduler_metadata = None
+            self._get_fa_runtime_policy = None
+            self._fa_kernels = dict.fromkeys((3, 4), kernels)
 
         # Store head info for precomputing FA3 scheduler metadata
         self.head_dim = model_runner.model_config.head_dim
@@ -501,6 +541,27 @@ class FlashAttentionBackend(AttentionBackend):
         ):
             return 4
         return self.fa_impl_ver
+
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.dtype]:
+        # Mirrors prepare_paged_mha_query's quantize_q for an FA3 layer. Decode
+        # only: a prefill CUDA graph captured on text is also replayed for image
+        # batches, which send every layer to FA4, and FA4 takes an unquantized
+        # 16-bit q there.
+        if (
+            not forward_batch.forward_mode.is_decode()
+            or self.kv_cache_dtype_str == "auto"
+            or self.kv_cache_is_mxfp8
+            # the RoPE q_out path writes e4m3 only; e5m2 keeps the cast here
+            or self.kv_cache_dtype != torch.float8_e4m3fn
+            or self._ver_for(layer) != 3
+            or layer.head_dim > 256
+            or layer.is_cross_attention
+            or get_spec().speculative_algorithm is not None
+        ):
+            return None
+        return self.kv_cache_dtype
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -776,6 +837,13 @@ class FlashAttentionBackend(AttentionBackend):
     ):
         """Dispatch full-CG metadata: plain EXTEND (prefill) vs decode modes."""
         forward_mode = forward_batch.forward_mode
+        if self._use_mla_dcp():
+            if not forward_mode.is_decode_or_idle():
+                raise NotImplementedError(
+                    "FA3 MLA DCP requires eager prefill and does not support speculative decoding."
+                )
+            self._init_mla_dcp_metadata(forward_batch, in_graph=True)
+            return
         if forward_mode.is_extend() and not (
             forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()
@@ -1148,8 +1216,204 @@ class FlashAttentionBackend(AttentionBackend):
             return self.speculative_step_id + 1
         return 0
 
+    def _use_mla_dcp(self) -> bool:
+        if not (
+            getattr(self, "use_mla", False) and getattr(self, "fa_impl_ver", None) == 3
+        ):
+            return False
+        parallel = get_parallel()
+        try:
+            return bool(parallel.dcp_enabled)
+        except (RuntimeError, ValueError):
+            return False
+
+    @property
+    def requires_eager_metadata(self) -> bool:
+        # The DCP fill grid depends on the live host sequence lengths.
+        return self._use_mla_dcp()
+
+    def _fill_mla_dcp_decode_page_table(
+        self, page_table, req_pool_indices, local_seq_lens
+    ):
+        parallel = get_parallel()
+        pages_per_block = 128
+        blocks = max(1, (page_table.shape[1] + pages_per_block - 1) // pages_per_block)
+        runner_ids = self.runner_ids
+        v2p = (
+            runner_ids.space(IdSpaceKind.FULL).read_v2p
+            if runner_ids.is_translating
+            else None
+        )
+        create_mla_kv_page_table_for_dcp[(page_table.shape[0], blocks)](
+            self.req_to_token,
+            req_pool_indices,
+            local_seq_lens,
+            page_table,
+            v2p,
+            self.req_to_token.stride(0),
+            page_table.stride(0),
+            PHYSICAL_PAGE_SIZE=self.page_size,
+            DCP_SIZE=parallel.attn_dcp_size,
+            DCP_RANK=parallel.attn_dcp_rank,
+            PAGES_PER_BLOCK=pages_per_block,
+            HAS_V2P=v2p is not None,
+        )
+
+    def _mla_dcp_decode_graph_metadata(
+        self, bs: int, *, pages: int, max_local: int
+    ) -> FlashAttentionMetadata:
+        metadata = self.decode_cuda_graph_metadata.get(bs)
+        if metadata is None:
+            # Views of the max_bs decode buffers; DCP never runs the plain
+            # decode graph path that also uses them.
+            buffers = self.decode_cuda_graph_metadata
+            metadata = FlashAttentionMetadata(
+                cache_seqlens_int32=buffers["cache_seqlens"][:bs],
+                cu_seqlens_q=buffers["cu_seqlens_q"][: bs + 1],
+                cu_seqlens_k=buffers["cu_seqlens_k"][: bs + 1],
+                page_table=buffers["page_table"][:bs, :pages],
+                max_seq_len_q=1,
+                max_seq_len_k=max_local,
+            )
+            buffers[bs] = metadata
+        return metadata
+
+    def _init_mla_dcp_metadata(self, forward_batch: ForwardBatch, *, in_graph=False):
+        """FA3 reads local physical pages in decode and gathered token rows in prefill."""
+        if forward_batch.spec_info is not None:
+            raise NotImplementedError(
+                "FA3 MLA DCP does not support speculative decoding."
+            )
+        if forward_batch.encoder_lens is not None:
+            raise NotImplementedError("FA3 MLA DCP does not support cross attention.")
+        parallel = get_parallel()
+        bs = forward_batch.batch_size
+        lengths = forward_batch.seq_lens[:bs]
+        device = lengths.device
+        metadata = FlashAttentionMetadata()
+        if forward_batch.forward_mode.is_decode_or_idle():
+            host_lengths = forward_batch.seq_lens_cpu
+            active_max_seq_len = (
+                (int(host_lengths[:bs].max()) if bs else 0)
+                if host_lengths is not None
+                else self.max_kv_len
+            )
+            # Graph readers retain the captured allocation and strides, while the
+            # out-of-graph fill only visits columns this batch can read.
+            max_seq_len = self.max_kv_len if in_graph else active_max_seq_len
+            max_local = max(
+                1,
+                (max_seq_len + parallel.attn_dcp_size - 1) // parallel.attn_dcp_size,
+            )
+            pages = (max_local + self.page_size - 1) // self.page_size
+            if in_graph:
+                metadata = self._mla_dcp_decode_graph_metadata(
+                    bs, pages=pages, max_local=max_local
+                )
+            else:
+                workspace = getattr(self, "_mla_dcp_eager_page_table", None)
+                if (
+                    workspace is None
+                    or workspace.shape[0] < bs
+                    or workspace.shape[1] < pages
+                ):
+                    workspace = torch.empty(
+                        (
+                            max(bs, 1 if workspace is None else workspace.shape[0]),
+                            max(pages, 1 if workspace is None else workspace.shape[1]),
+                        ),
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    self._mla_dcp_eager_page_table = workspace
+                # The fill kernel writes every readable page; tails are masked by lengths.
+                metadata = FlashAttentionMetadata(
+                    cache_seqlens_int32=torch.empty(
+                        bs, dtype=torch.int32, device=device
+                    ),
+                    cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=device),
+                    cu_seqlens_k=torch.zeros(bs + 1, dtype=torch.int32, device=device),
+                    page_table=workspace[:bs, :pages],
+                    max_seq_len_q=1,
+                    max_seq_len_k=max_local,
+                )
+            metadata.cache_seqlens_int32.copy_(
+                get_dcp_lens(
+                    lengths, parallel.attn_dcp_size, parallel.attn_dcp_rank
+                ).to(torch.int32)
+            )
+            metadata.cu_seqlens_k[1:].copy_(
+                torch.cumsum(metadata.cache_seqlens_int32, dim=0)
+            )
+            if bs:
+                active_local = (
+                    active_max_seq_len + parallel.attn_dcp_size - 1
+                ) // parallel.attn_dcp_size
+                active_pages = max(
+                    1, (active_local + self.page_size - 1) // self.page_size
+                )
+                self._fill_mla_dcp_decode_page_table(
+                    metadata.page_table[:, :active_pages],
+                    forward_batch.req_pool_indices[:bs],
+                    metadata.cache_seqlens_int32,
+                )
+        elif forward_batch.forward_mode.is_extend():
+            dcp = forward_batch.attn_dcp_metadata
+            if dcp is None:
+                raise RuntimeError(
+                    "FA3 MLA DCP prefill requires the model's DCP metadata hook."
+                )
+            metadata.cache_seqlens_int32 = lengths.to(torch.int32)
+            metadata.cu_seqlens_k = torch.nn.functional.pad(
+                torch.cumsum(lengths, dim=0, dtype=torch.int32), (1, 0)
+            )
+            metadata.cu_seqlens_q = torch.nn.functional.pad(
+                torch.cumsum(
+                    forward_batch.extend_seq_lens[:bs], dim=0, dtype=torch.int32
+                ),
+                (1, 0),
+            )
+            metadata.max_seq_len_q = max(forward_batch.extend_seq_lens_cpu, default=0)
+            host_lengths = forward_batch.seq_lens_cpu
+            metadata.max_seq_len_k = (
+                int(host_lengths[:bs].max().item())
+                if bs and host_lengths is not None
+                else (self.max_kv_len if bs else 0)
+            )
+
+        else:
+            raise NotImplementedError(
+                f"FA3 MLA DCP does not support {forward_batch.forward_mode}."
+            )
+        self.forward_metadata = metadata
+        self.forward_metadata_spec_decode_expand = None
+
+    def _get_mla_dcp_prefill_page_table(self, forward_batch: ForwardBatch):
+        metadata = self.forward_metadata
+        if metadata.page_table is None:
+            dcp = forward_batch.attn_dcp_metadata
+            bs = forward_batch.batch_size
+            device = forward_batch.seq_lens.device
+            width = metadata.max_seq_len_k
+            positions = torch.arange(width, dtype=torch.int32, device=device)[None, :]
+            lens = dcp.dcp_kv_indptr[1 : bs + 1] - dcp.dcp_kv_indptr[:bs]
+            offsets = dcp.dcp_kv_indptr[:bs, None] + positions
+            if dcp.dcp_kv_indices.numel():
+                safe = offsets.clamp(max=dcp.dcp_kv_indices.numel() - 1).long()
+                metadata.page_table = torch.where(
+                    positions < lens[:, None], dcp.dcp_kv_indices[safe], 0
+                )
+            else:
+                metadata.page_table = torch.zeros(
+                    (bs, width), dtype=torch.int32, device=device
+                )
+        return metadata.page_table
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        if self._use_mla_dcp():
+            self._init_mla_dcp_metadata(forward_batch)
+            return
         metadata = FlashAttentionMetadata()
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
@@ -1666,9 +1930,15 @@ class FlashAttentionBackend(AttentionBackend):
         if self.kv_cache_dtype_str == "auto" or self.kv_cache_is_mxfp8:
             return q, q_rope, k_rope, k_descale, v_descale
         fa4_casts_kv = ver == 4 and self.fa4_casts_fp8_kv
-        quantize_q = (
-            not fa4_casts_kv and layer.head_dim <= 256 and (not is_prefill or ver != 4)
-        )
+        quantize_q = not fa4_casts_kv and layer.head_dim <= 256
+        if quantize_q and is_prefill and ver == 4:
+            # FA4 takes Q in the K/V dtype and reads the FP8 cache on SM100 only; the
+            # skip-KV-cache and MLA MHA prefills attend the batch's BF16 k/v instead.
+            quantize_q = (
+                self.device_capability[0] == 10
+                and not self.fa_skip_kv_cache
+                and not self.use_mla
+            )
         if (fa4_casts_kv or quantize_q) and layer.k_scale is not None:
             descale_shape = (logical_batch_size, kv_head_num)
             k_descale = layer.k_scale.expand(descale_shape)
@@ -1775,9 +2045,13 @@ class FlashAttentionBackend(AttentionBackend):
         rel_bias_decode_epilogue=None,
         rel_bias_presheared: bool = False,
     ):
-        ver = self._ver_for(
-            layer, needs_fa4=self.forward_metadata.image_token_ranges is not None
+        use_image_mask = self.forward_metadata.image_token_ranges is not None and (
+            not self.forward_metadata.image_mask_sliding_layers_only
+            or (
+                layer.sliding_window_size is not None and layer.sliding_window_size >= 0
+            )
         )
+        ver = self._ver_for(layer, needs_fa4=use_image_mask)
         if score_mod is not None and ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
         if return_lse and self.use_mla:
@@ -1891,7 +2165,7 @@ class FlashAttentionBackend(AttentionBackend):
         if score_mod is not None:
             kwargs["score_mod"] = score_mod
             kwargs["aux_tensors"] = aux_tensors
-        if metadata.image_token_ranges is not None:
+        if use_image_mask:
             if (
                 ver != 4
                 or cp_active
@@ -2395,11 +2669,19 @@ class FlashAttentionBackend(AttentionBackend):
                 # call takes the same qv/ver arguments as this extend path.
                 assert self.fa_impl_ver in (3, 4), "Only FA3/FA4 support here"
                 # Do absorbed multi-latent attention
-                kv_cache = self.kv_layers.read(layer.layer_id).key().to(q.dtype)
+                dcp = forward_batch.attn_dcp_metadata if self._use_mla_dcp() else None
+                if dcp is not None:
+                    page_table = self._get_mla_dcp_prefill_page_table(forward_batch)
+                kv_cache = (
+                    dcp.dcp_kv_buffer
+                    if dcp is not None
+                    else self.kv_layers.read(layer.layer_id).key()
+                ).to(q.dtype)
                 k_rope = kv_cache[:, :, layer.v_head_dim :]
                 c_kv = kv_cache[:, :, : layer.v_head_dim]
-                k_rope_cache = paged_view(k_rope, self.page_size)
-                c_kv_cache = paged_view(c_kv, self.page_size)
+                kv_page_size = 1 if dcp is not None else self.page_size
+                k_rope_cache = paged_view(k_rope, kv_page_size)
+                c_kv_cache = paged_view(c_kv, kv_page_size)
                 if q_rope is not None:
                     q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
                     q_rope = q_rope.view(
@@ -2543,7 +2825,12 @@ class FlashAttentionBackend(AttentionBackend):
         ver = self._ver_for(layer)
         if score_mod is not None and ver != 4:
             raise RuntimeError("score_mod is only supported by the FA4 backend.")
-        if return_lse and self.use_mla:
+        # The generic MLA DCP caller expects (output, LSE) without an explicit
+        # return_lse keyword. FA3 uses this tuple for the ag_rs correction.
+        return_lse = return_lse or (
+            self._use_mla_dcp() and forward_batch.forward_mode.is_decode_or_idle()
+        )
+        if return_lse and self.use_mla and not self._use_mla_dcp():
             raise NotImplementedError("MLA decode does not return an LSE.")
         num_splits = self.num_splits if layer.num_splits is None else layer.num_splits
         decode_num_splits = (
@@ -2747,11 +3034,11 @@ class FlashAttentionBackend(AttentionBackend):
                 )
 
                 # Default: single-token self-attention
-                # Use precomputed scheduler_metadata when available and applicable.
-                # scheduler_metadata is only valid for non-SWA, non-cascade decode.
+                # The precomputed FA3 metadata assumes causal, full-context attention.
                 sched_meta = None
                 if (
                     metadata.scheduler_metadata is not None
+                    and causal
                     and not is_swa_layer
                     and not use_cascade_attn
                     and not pa_swa_active
@@ -2883,10 +3170,15 @@ class FlashAttentionBackend(AttentionBackend):
                 softcap=layer.logit_cap,
                 k_descale=fa_k_descale,
                 v_descale=fa_v_descale,
-                return_softmax_lse=use_cascade_attn,  # softmax_lse is needed for merge states
+                return_softmax_lse=use_cascade_attn or return_lse,
                 num_splits=num_splits,
                 ver=ver,
             )
+            if return_lse and not use_cascade_attn:
+                o, softmax_lse, *_ = result
+                result, decode_lse = _mask_empty_dcp_decode_rows(
+                    o, softmax_lse, metadata.cache_seqlens_int32
+                )
             if use_cascade_attn:
                 o, softmax_lse, *rest = result
                 o_expand, softmax_lse_expand, *rest_expand = (
@@ -3337,6 +3629,10 @@ class FlashAttentionBackend(AttentionBackend):
                     "cache_seqlens"
                 ][:bs]
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                if self._decode_uses_static_max_seqlen_k:
+                    # A verify takes the decode SplitKV plan on this runtime,
+                    # and the graph bakes it: plan on the replay bound, as decode does.
+                    metadata.max_seq_len_k = self.max_kv_len
                 metadata.cu_seqlens_q = self.target_verify_metadata["cu_seqlens_q"][
                     : bs + 1
                 ]
@@ -3703,8 +3999,7 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k keeps the value bound with the buffers.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )

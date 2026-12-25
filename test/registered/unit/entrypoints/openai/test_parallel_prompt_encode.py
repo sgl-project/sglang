@@ -41,6 +41,11 @@ from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
+try:
+    from fastokens._compat import _TokenizerShim
+except ImportError:
+    _TokenizerShim = None
+
 register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 _TRAIN_CORPUS = [
@@ -254,6 +259,12 @@ def _post_processor_sequence(backend, duplicate=False):
     )
 
 
+def _fastokens_tokenizer():
+    tok = _tokenizer(_post_processor_adds_bos)
+    tok._tokenizer = _TokenizerShim(tok._tokenizer.to_str())
+    return tok
+
+
 class TestUnsafeTokenizersFallBack(_EncodeCase):
     def setUp(self):
         super().setUp()
@@ -331,6 +342,12 @@ class TestUnsafeTokenizersFallBack(_EncodeCase):
                 mutate(tokenizer._tokenizer)
                 self.assertIsNotNone(ppe._plan_for(tokenizer))
                 self._assert_original_encode(tokenizer, ({},))
+
+    @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
+    def test_fastokens_post_processor_falls_back(self):
+        tok = _fastokens_tokenizer()
+        self.assertIsNone(ppe._plan_for(tok))
+        self._assert_original_encode(tok)
 
 
 def _fuzz_segments():

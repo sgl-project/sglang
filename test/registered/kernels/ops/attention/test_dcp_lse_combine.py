@@ -20,14 +20,25 @@ register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-large-amd")
 
 
-class TestLSECombineTritonVsCPU(CustomTestCase):
-    """Test Triton LSE combine kernel against CPU reference."""
+class _CudaLSETest(CustomTestCase):
+    cuda_skip_reason = "CUDA required"
 
     @classmethod
     def setUpClass(cls):
         if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required for Triton kernel tests")
+            raise unittest.SkipTest(cls.cuda_skip_reason)
         cls.device = "cuda"
+
+    def _random_partials(self, *shape, dtype=torch.bfloat16):
+        outputs = torch.randn(*shape, device=self.device, dtype=dtype)
+        lses = torch.randn(*shape[:-1], device=self.device, dtype=torch.float32)
+        return outputs, lses
+
+
+class TestLSECombineTritonVsCPU(_CudaLSETest):
+    """Test Triton LSE combine kernel against CPU reference."""
+
+    cuda_skip_reason = "CUDA required for Triton kernel tests"
 
     def _run_combine_test(
         self, N, B, H_local, D, is_base_e, dtype=torch.bfloat16, atol=1e-2
@@ -37,16 +48,11 @@ class TestLSECombineTritonVsCPU(CustomTestCase):
 
         torch.manual_seed(42)
 
-        partial_outputs = torch.randn(N, B, H_local, D, device=self.device, dtype=dtype)
-        if is_base_e:
-            partial_lses = torch.randn(
-                N, B, H_local, device=self.device, dtype=torch.float32
-            )
-        else:
-            partial_lses = (
-                torch.randn(N, B, H_local, device=self.device, dtype=torch.float32)
-                * 5.0
-            )
+        partial_outputs, partial_lses = self._random_partials(
+            N, B, H_local, D, dtype=dtype
+        )
+        if not is_base_e:
+            partial_lses = partial_lses * 5.0
 
         cpu_result = lse_weighted_combine_cpu(
             partial_outputs.cpu(),
@@ -92,6 +98,41 @@ class TestLSECombineTritonVsCPU(CustomTestCase):
     def test_n4_large_head_dim(self):
         self._run_combine_test(N=4, B=8, H_local=8, D=512, is_base_e=True)
 
+    def test_non_contiguous_recv_lse_return_lse(self):
+        """out_lse uses its own strides rather than non-contiguous recv_lse strides."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+        from sglang.test.kernels.dcp import lse_weighted_combine_cpu
+
+        torch.manual_seed(42)
+        N, B, H_local, D = 2, 4, 8, 64
+        partial_outputs = torch.randn(
+            N, B, H_local, D, device=self.device, dtype=torch.bfloat16
+        )
+        # Transposed/non-contiguous recv_lse so recv_lse.stride(1) != out_lse.stride(0).
+        raw_lse = torch.randn(N, H_local, B, device=self.device, dtype=torch.float32)
+        recv_lse = raw_lse.transpose(1, 2)
+        assert not recv_lse.is_contiguous()
+
+        cpu_out = lse_weighted_combine_cpu(
+            partial_outputs.cpu(),
+            recv_lse.cpu(),
+            is_lse_base_on_e=True,
+        )
+        cpu_lse = torch.logsumexp(recv_lse.cpu().float(), dim=0)
+        triton_out, triton_lse = dcp_lse_combine_triton(
+            partial_outputs,
+            recv_lse,
+            is_lse_base_on_e=True,
+            return_lse=True,
+        )
+
+        torch.testing.assert_close(
+            triton_out.float().cpu(), cpu_out.float(), atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(
+            triton_lse.float().cpu(), cpu_lse.float(), atol=1e-5, rtol=1e-4
+        )
+
     def test_flashmla_natural_log_lse_correction(self):
         """Natural-log LSEs log(2), log(8) give an 8/10 local weight."""
         from sglang.kernels.ops.attention.dcp_kernels import correct_attn_out
@@ -114,25 +155,14 @@ class TestLSECombineTritonVsCPU(CustomTestCase):
         )
 
 
-class TestLSECombineSingleShard(CustomTestCase):
+class TestLSECombineSingleShard(_CudaLSETest):
     """N=1 should return input unchanged."""
-
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = "cuda"
 
     def test_single_shard(self):
         from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
 
         N, B, H_local, D = 1, 4, 8, 64
-        partial_outputs = torch.randn(
-            N, B, H_local, D, device=self.device, dtype=torch.bfloat16
-        )
-        partial_lses = torch.randn(
-            N, B, H_local, device=self.device, dtype=torch.float32
-        )
+        partial_outputs, partial_lses = self._random_partials(N, B, H_local, D)
 
         triton_result, _ = dcp_lse_combine_triton(
             partial_outputs, partial_lses, is_lse_base_on_e=True
@@ -146,25 +176,14 @@ class TestLSECombineSingleShard(CustomTestCase):
         )
 
 
-class TestLSECombineReturnLSE(CustomTestCase):
+class TestLSECombineReturnLSE(_CudaLSETest):
     """Verify return_lse=True produces valid global LSE."""
-
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = "cuda"
 
     def test_return_lse(self):
         from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
 
         N, B, H_local, D = 2, 4, 8, 64
-        partial_outputs = torch.randn(
-            N, B, H_local, D, device=self.device, dtype=torch.bfloat16
-        )
-        partial_lses = torch.randn(
-            N, B, H_local, device=self.device, dtype=torch.float32
-        )
+        partial_outputs, partial_lses = self._random_partials(N, B, H_local, D)
 
         triton_result, triton_lse = dcp_lse_combine_triton(
             partial_outputs, partial_lses, is_lse_base_on_e=True, return_lse=True
@@ -175,14 +194,8 @@ class TestLSECombineReturnLSE(CustomTestCase):
         self.assertFalse(torch.isnan(triton_lse).any())
 
 
-class TestLSECombineEdgeCases(CustomTestCase):
+class TestLSECombineEdgeCases(_CudaLSETest):
     """Test edge cases for LSE combine."""
-
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = "cuda"
 
     def test_all_empty_rows_stay_zero(self):
         from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
@@ -254,19 +267,14 @@ class TestLSEBaseByBackend(CustomTestCase):
 
         self.assertTrue(is_mla_dcp_lse_base_on_e("flashmla"))
         self.assertTrue(is_mla_dcp_lse_base_on_e("cutedsl_mla"))
+        self.assertTrue(is_mla_dcp_lse_base_on_e("fa3"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("flashinfer_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("trtllm_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e(None))
 
 
-class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
+class TestDCPA2AReduceWithCUDAGraphBuffers(_CudaLSETest):
     """Test dcp_a2a_lse_reduce with pre-allocated CUDA graph buffers."""
-
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = "cuda"
 
     def _make_mock_group(self, world_size):
         group = MagicMock()
@@ -280,19 +288,16 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
 
     def _make_cuda_graph_buffers(self, N, max_bs, H_per_rank, D, lpd=2):
         """Create fused CUDA graph buffers matching dcp_a2a_lse_reduce API."""
+        shape = (N, max_bs, H_per_rank)
         return {
             "send_combined": torch.empty(
-                N, max_bs, H_per_rank, D + lpd, dtype=torch.bfloat16, device=self.device
+                *shape, D + lpd, dtype=torch.bfloat16, device=self.device
             ),
             "recv_combined": torch.empty(
-                N, max_bs, H_per_rank, D + lpd, dtype=torch.bfloat16, device=self.device
+                *shape, D + lpd, dtype=torch.bfloat16, device=self.device
             ),
-            "send_lse": torch.empty(
-                N, max_bs, H_per_rank, dtype=torch.float32, device=self.device
-            ),
-            "recv_lse": torch.empty(
-                N, max_bs, H_per_rank, dtype=torch.float32, device=self.device
-            ),
+            "send_lse": torch.empty(*shape, dtype=torch.float32, device=self.device),
+            "recv_lse": torch.empty(*shape, dtype=torch.float32, device=self.device),
         }
 
     def test_cuda_graph_buffers_same_as_dynamic(self):
@@ -305,8 +310,7 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
 
         group = self._make_mock_group(N)
 
-        attn_out = torch.randn(B, H, D, device=self.device, dtype=torch.bfloat16)
-        attn_lse = torch.randn(B, H, device=self.device, dtype=torch.float32)
+        attn_out, attn_lse = self._random_partials(B, H, D)
 
         result_dynamic = dcp_a2a_lse_reduce(
             attn_out.clone(), attn_lse.clone(), group, is_lse_base_on_e=True
@@ -340,8 +344,7 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
 
         group = self._make_mock_group(N)
 
-        attn_out = torch.randn(B, H, D, device=self.device, dtype=torch.bfloat16)
-        attn_lse = torch.randn(B, H, device=self.device, dtype=torch.float32)
+        attn_out, attn_lse = self._random_partials(B, H, D)
 
         cuda_graph_buffers = self._make_cuda_graph_buffers(N, max_bs, H_per_rank, D)
 
@@ -371,8 +374,7 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
                 H = H_per_rank * N
                 lpd = _lse_pack_dim(dtype)
                 max_bs = B + 5
-                out = torch.randn(B, H, D, device=self.device, dtype=dtype)
-                lse = torch.randn(B, H, device=self.device, dtype=torch.float32)
+                out, lse = self._random_partials(B, H, D, dtype=dtype)
 
                 got = torch.zeros(
                     N, max_bs, H_per_rank, D + lpd, dtype=dtype, device=self.device
@@ -434,8 +436,7 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
         for N, B, H_per_rank, D in ((2, 4, 8, 128), (4, 1, 16, 512)):
             with self.subTest(N=N, B=B, H_per_rank=H_per_rank, D=D):
                 H = H_per_rank * N
-                out = torch.randn(B, H, D, device=self.device, dtype=torch.bfloat16)
-                lse = torch.randn(B, H, device=self.device, dtype=torch.float32)
+                out, lse = self._random_partials(B, H, D)
 
                 partial_o = torch.empty(
                     B, H_per_rank, N, D, dtype=torch.bfloat16, device=self.device
@@ -477,8 +478,7 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
         send_ptr = buffers["send_combined"].data_ptr()
         recv_ptr = buffers["recv_combined"].data_ptr()
 
-        attn_out = torch.randn(B, H, D, device=self.device, dtype=torch.bfloat16)
-        attn_lse = torch.randn(B, H, device=self.device, dtype=torch.float32)
+        attn_out, attn_lse = self._random_partials(B, H, D)
 
         dcp_a2a_lse_reduce(
             attn_out,

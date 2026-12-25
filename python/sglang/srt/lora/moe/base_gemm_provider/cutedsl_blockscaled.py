@@ -17,6 +17,7 @@ from sglang.srt.lora.moe.base_gemm_provider.base import (
     MoeBaseProviderContract,
     RowBuffers,
     prepare_buffer,
+    stage_buffers,
 )
 from sglang.srt.lora.moe.base_gemm_provider.contiguous_row_domain import (
     ContiguousRowDomainProvider,
@@ -33,6 +34,7 @@ from sglang.srt.lora.moe.quant_info import (
     MoeLoraMxfp8QuantInfo,
     MoeLoraNvFp4QuantInfo,
 )
+from sglang.srt.lora.workspace import MoeStageGroup, MoeStageSpec
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.lora.moe.quant_blockscaled import BlockScaledRows
@@ -49,6 +51,21 @@ class _CuteDslBlockScaledMixin(CuteDslTileMixin):
     # Per-token scale loads skip the kernel's bounds check (needs whole token tiles).
     _TOK_SCALE_FULL_TILES = False
 
+    def _input_specs(
+        self, prefix: str, lead: tuple[int, ...]
+    ) -> tuple[MoeStageSpec, ...]:
+        return (
+            *self._quant_specs(
+                MoeStageGroup.INPUT, f"{prefix}:rows", lead, self.quant_info.hidden_size
+            ),
+            *self._quant_specs(
+                MoeStageGroup.ACT,
+                f"{prefix}:act",
+                lead,
+                self.quant_info.intermediate_size,
+            ),
+        )
+
     def _input_buffers(
         self,
         workspace: LoraWorkspace | None,
@@ -58,18 +75,15 @@ class _CuteDslBlockScaledMixin(CuteDslTileMixin):
     ) -> tuple[torch.Tensor, RowBuffers]:
         """Allocate gate/up rows for the fill and down rows for activation or down()."""
         device = hidden_states.device
-        rows_q, sf_rows, rows_rs = self._quant_buffers(
-            workspace, f"{prefix}:rows", lead, hidden_states.size(1), device
-        )
-        act_q, act_sf, act_rs = self._quant_buffers(
-            workspace, f"{prefix}:act", lead, self.quant_info.intermediate_size, device
+        rows_q, sf_rows, act_q, act_sf = stage_buffers(
+            workspace, self._input_specs(prefix, lead), device
         )
         return rows_q, dict(
             sf_rows=sf_rows,
-            rows_rs=rows_rs,
+            rows_rs=self._row_scales(workspace, f"{prefix}:rows", lead, device),
             act_q=act_q,
             act_sf=act_sf,
-            act_rs=act_rs,
+            act_rs=self._row_scales(workspace, f"{prefix}:act", lead, device),
         )
 
     def _input_spec(self, rows, buffers):
@@ -191,35 +205,39 @@ class _CuteDslBlockScaledMixin(CuteDslTileMixin):
             self._TOK_SCALE_FULL_TILES,
         )
 
-    def _quant_buffers(self, workspace, prefix, rows_shape, k, device):
-        """``rows_shape`` is ``(slabs, rows)`` (expert slabs) or ``(rows,)`` (flat)."""
+    def _quant_specs(
+        self, group: MoeStageGroup, prefix: str, rows_shape: tuple[int, ...], k: int
+    ) -> tuple[MoeStageSpec, MoeStageSpec]:
+        """Rows and scale atoms of one quantized buffer; ``rows_shape`` is
+        ``(slabs, rows)`` (expert slabs) or ``(rows,)`` (flat)."""
         *slabs, rows = rows_shape
-        data = prepare_buffer(
-            workspace,
-            f"{prefix}:q",
-            (*slabs, rows, k // self._pack),
-            dtype=self._w13.dtype,
-            device=device,
+        return (
+            MoeStageSpec(
+                group=group,
+                name=f"{prefix}:q",
+                shape=(*slabs, rows, k // self._pack),
+                dtype=self._w13.dtype,
+            ),
+            MoeStageSpec(
+                group=group,
+                name=f"{prefix}:sf",
+                shape=(self._scale_atom_bytes(rows, k, self.SF_VEC_SIZE, *slabs),),
+                dtype=torch.uint8,
+            ),
         )
-        scales = prepare_buffer(
+
+    def _row_scales(self, workspace, prefix, rows_shape, device):
+        if not self._per_row:
+            return None
+        # Zeroed once: rows no fill writes (padding, unrouted) keep a finite scale.
+        return prepare_buffer(
             workspace,
-            f"{prefix}:sf",
-            (self._scale_atom_bytes(rows, k, self.SF_VEC_SIZE, *slabs),),
-            dtype=torch.uint8,
+            f"{prefix}:rs",
+            (math.prod(rows_shape),),
+            dtype=torch.float32,
             device=device,
+            zero_on_first_allocation=True,
         )
-        row_scales = None
-        if self._per_row:
-            # Zeroed once: rows no fill writes (padding, unrouted) keep a finite scale.
-            row_scales = prepare_buffer(
-                workspace,
-                f"{prefix}:rs",
-                (math.prod(slabs) * rows,),
-                dtype=torch.float32,
-                device=device,
-                zero_on_first_allocation=True,
-            )
-        return data, scales, row_scales
 
     def _rows_spec(self, stage, data, scales, rows_per_slab, row_scales=None):
         recipe = self._nvfp4_4over6
@@ -329,12 +347,8 @@ class _CuteDslBlockScaledMixin(CuteDslTileMixin):
         because down-A leaves some rows unwritten."""
         rows = self._rows_arg(row_state.act_q)
         shape = (max_loras, rows.shape[0] * rows.shape[1], -(-rank // 16) * 16)
-        planes = prepare_buffer(
-            workspace,
-            "down_epilogue:planes",
-            shape,
-            dtype=torch.bfloat16,
-            device=rows.device,
+        planes = workspace.stage(
+            "down_epilogue:planes", shape, dtype=torch.bfloat16, device=rows.device
         )
         planes.zero_()
         return planes
@@ -421,6 +435,8 @@ class _CuteDslNvFp4Mixin(_CuteDslBlockScaledMixin):
                 "gemm2": quant_info.w2_input_scale,
             }
         else:
+            # Beside-base routing was tuned with the static activation quantizer.
+            self.routes_beside_base = False
             self._per_row = True
             self._row_denominator = quant_info.activation_denominator
             self._nvfp4_4over6 = quant_info.recipe
@@ -566,6 +582,7 @@ class CuteDslMxfp4ContiguousProvider(_CuteDslBlockScaledContiguousProvider):
 class CuteDslNvFp4MaskedProvider(_CuteDslNvFp4Mixin, _CuteDslBlockScaledMaskedProvider):
     contract = _contract("cutedsl_nvfp4_masked", MoeLoraNvFp4QuantInfo)
     _DTYPE_TAG = "nvfp4"
+    routes_beside_base = True
 
 
 class CuteDslNvFp4ContiguousProvider(

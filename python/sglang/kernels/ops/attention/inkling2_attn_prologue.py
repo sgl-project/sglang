@@ -5,9 +5,18 @@ from triton.language.extra import libdevice
 
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.kernels.numerics import rsqrt_approx_f32
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 
 REL_WORKERS = 4
+
+
+def _prologue_launch(verify, unsheared, gfx950):
+    """(rel workers, num_warps) of _attention_prologue. gfx950 verify without a shear:
+    one wave and 2 rel workers (bitwise equal to 4 waves and 4 workers in replay)."""
+    if verify and unsheared and gfx950:
+        return 2, 1
+    return REL_WORKERS, 4
+
 
 _is_hip = is_hip()
 _IS_HIP = tl.constexpr(_is_hip)
@@ -208,7 +217,7 @@ def _verify_sconv(
     Y,
     Window,
     row,
-    seq,
+    window_row,
     bos,
     slot,
     has_cache,
@@ -231,7 +240,8 @@ def _verify_sconv(
     DYN_GROUPS: tl.constexpr,
 ):
     """The extend branch of _sconv_kernel (residual on) for one verify row of
-    width D, plus save_intermediate_conv_windows' window for this row."""
+    width D, plus save_intermediate_conv_windows' window for this row, at its
+    sequence's window_row."""
     col = tl.arange(0, D)
     current = tl.load(X + row * SX + col).to(tl.float32)
     acc = tl.full((D,), 0, tl.float32)
@@ -269,7 +279,11 @@ def _verify_sconv(
                 other=0,
             )
             tl.store(
-                Window + seq * SWB + (row - bos) * SWT + (W - 2 - lag) * SWW + col,
+                Window
+                + window_row * SWB
+                + (row - bos) * SWT
+                + (W - 2 - lag) * SWW
+                + col,
                 tl.where(from_x, raw, raw_prefix),
                 in_pool,
             )
@@ -363,6 +377,8 @@ def _attention_prologue(
     pool_stride=0,
     STORE_POOL: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    WindowRows=None,
+    WINDOW_ROWS: tl.constexpr = False,
 ):
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -385,6 +401,10 @@ def _attention_prologue(
             in_pool = tl.load(Mask + seq) != 0
             # CUDA-graph padding rows share the reserved slot 0 and must not read it.
             has_cache = in_pool & (slot > 0)
+            if WINDOW_ROWS:
+                window_row = tl.load(WindowRows + seq).to(tl.int64)
+            else:
+                window_row = seq
             _verify_sconv(
                 KX,
                 KWeight,
@@ -393,7 +413,7 @@ def _attention_prologue(
                 KConv + row * KV_WIDTH,
                 KWindow,
                 row,
-                seq,
+                window_row,
                 bos,
                 slot,
                 has_cache,
@@ -423,7 +443,7 @@ def _attention_prologue(
                 VConv + row * KV_WIDTH,
                 VWindow,
                 row,
-                seq,
+                window_row,
                 bos,
                 slot,
                 has_cache,
@@ -675,7 +695,7 @@ def _cuda_prologue(
     q_in, k_in, v_in, r_in, heads, kv_heads, d_rel, padded_group, k_sconv, v_sconv,
     k_cache, v_cache, metadata, q_scale, r_scale, rel_proj, outputs, windows,
     k_dynamic, v_dynamic, positions, tau_floor, tau_alpha, thresholds, eps, track,
-    shear=None,
+    shear=None, window_rows=None,
 ):  # fmt: skip
     """The compact-rel _attention_prologue in CUDA, VERIFY when windows is given
     (else decode, with track = (track_mask, track_indices) or None); False when
@@ -739,6 +759,7 @@ def _cuda_prologue(
             and track_indices.is_contiguous()
         )
         and (positions is None or positions.dtype == torch.int64)
+        and (window_rows is None or window_rows.dtype == torch.int32)
         and (
             shear is None or shear[0].dtype == torch.int32 and shear[0].is_contiguous()
         )
@@ -796,6 +817,7 @@ def _cuda_prologue(
         0 if decode else k_window.data_ptr(),
         0 if decode else v_window.data_ptr(),
         *((0, 0, 0) if decode else k_window.stride()[:3]),
+        ptr(window_rows),
         tokens,
         *thresholds,
         *eps,
@@ -838,6 +860,7 @@ def attention_prologue(
     track_mask=None,
     track_indices=None,
     verify_windows=None,
+    verify_window_rows=None,
     shear=None,
     kv_pool=None,
 ):
@@ -849,7 +872,8 @@ def attention_prologue(
     With verify_windows (k_window, v_window), the rows are MTP verify tokens: the
     convolutions read earlier tokens of the same sequence (metadata cu/si) instead
     of updating the cache, and each row's conv window is saved like
-    save_intermediate_conv_windows. k_dynamic / v_dynamic are the projected conv
+    save_intermediate_conv_windows, at verify_window_rows[seq] (int32) or seq when
+    that is None. k_dynamic / v_dynamic are the projected conv
     weights, or their (groups, tokens, n) FP32 split-K partials. With shear =
     (seqlens_k, window_left) (verify only), the rel bias is written sheared as
     FA4's ShearingBias builds it from the compact one for that verify attention
@@ -928,13 +952,17 @@ def attention_prologue(
                 -1 if shear[1] is None else shear[1],
                 0.0 if shear[1] is None else float("-inf"),
             ),
+            verify_window_rows,
         )  # fmt: skip
     ):
         return q, k, v, rel
     if tokens:
         k_conv = torch.empty((tokens, kv_width), device=device, dtype=dtype)
         v_conv = torch.empty_like(k_conv)
-        _attention_prologue[(tokens, 2 + REL_WORKERS)](
+        rel_workers, num_warps = _prologue_launch(
+            verify, shear is None, is_gfx95_supported()
+        )
+        _attention_prologue[(tokens, 2 + rel_workers)](
             q_in,
             k_in,
             v_in,
@@ -982,7 +1010,7 @@ def attention_prologue(
             out_heads,
             max(16, triton.next_power_of_2(out_heads)),
             float("-inf") if local_window else 0.0,
-            REL_WORKERS,
+            rel_workers,
             not sheared,
             width,
             dynamic,
@@ -998,8 +1026,10 @@ def attention_prologue(
                 if kv_pool is not None
                 else ()
             ),
-            num_warps=4,
+            num_warps=num_warps,
             enable_fp_fusion=False,
+            WindowRows=verify_window_rows,
+            WINDOW_ROWS=verify_window_rows is not None,
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
     return q, k, v, rel

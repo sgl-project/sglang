@@ -30,7 +30,7 @@ flate2 = "1"
 futures = { workspace = true }
 pyo3 = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -65,7 +65,7 @@ numpy = "0.29.0"
 # Pinned EXACTLY: this crate's accepted grammar defines the
 # "anything Rust admits, Python can compile" invariant in `message::sampling`.
 # A minor bump can widen it and silently reopen a scheduler-killing hole.
-regex-syntax = "=0.8.11"
+regex-syntax = "=0.8.12"
 # Plain HTTP only: the client that relays control requests to the other DP
 # ranks' listeners (`api_server::core::peer`). Already in the tree via dynamo.
 reqwest = { version = "0.12", default-features = false }
@@ -84,6 +84,9 @@ tokio-stream = { workspace = true }
 # (`SGLANG_ENABLE_REQUEST_DECOMPRESSION`).
 zstd = { version = "0.13", default-features = false }
 sglang_api_types = { package = "sglang-api-types", path = "../sglang-api-types" }
+# The KV event relay's SUB socket to the scheduler's publisher, which binds it
+# on a private ipc:// address.
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "ipc-transport"] }
 
 # Hardware SHA-256 extensions; identical digests. sha2 0.10 compiles its
 # aarch64 backend only with `asm` (x86 already uses SHA-NI without it).

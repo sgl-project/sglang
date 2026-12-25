@@ -34,6 +34,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    TokenizeRequest,
     Tool,
     ToolCall,
     UsageInfo,
@@ -246,6 +247,25 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertFalse(request.chat_template_kwargs.get("thinking"))
         self.assertFalse(request.chat_template_kwargs.get("enable_thinking"))
 
+    def test_reasoning_effort_off_is_the_none_tier(self):
+        """Qwen4 documents reasoning_effort="off"; it is accepted wherever an
+        effort is, and disables thinking like "none"."""
+        messages = [{"role": "user", "content": "Hello"}]
+        for body in (
+            {"reasoning_effort": "off"},
+            {"reasoning": {"effort": "off"}},
+            {"thinking": {"effort": "off"}},
+        ):
+            with self.subTest(**body):
+                request = ChatCompletionRequest(
+                    model="test-model", messages=messages, **body
+                )
+                self.assertEqual(request.reasoning_effort, "none")
+                self.assertIs(request.chat_template_kwargs["thinking"], False)
+                self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+        tokenize = TokenizeRequest(messages=messages, reasoning_effort="off")
+        self.assertEqual(tokenize.reasoning_effort, "none")
+
     def test_chat_completion_reasoning_effort_none_overrides_enabled(self):
         messages = [{"role": "user", "content": "Hello"}]
         request = ChatCompletionRequest(
@@ -323,6 +343,38 @@ class TestChatCompletionRequest(CustomTestCase):
                 ChatCompletionRequest(
                     model="test-model", messages=messages, **request_kwargs
                 )
+
+    def test_chat_completion_rejects_thinking_parts_outside_assistant(self):
+        """Bug regression: adding the thinking part to the SHARED content-part
+        union silently widened acceptance to every role (user/system/tool) and
+        every model family, where downstream templates cannot render it —
+        replacing the previous clean 422 with template-dependent behavior."""
+        from pydantic import ValidationError
+
+        for role in ("user", "system", "tool"):
+            with self.subTest(role=role), self.assertRaises(ValidationError):
+                ChatCompletionRequest(
+                    model="test-model",
+                    messages=[
+                        {
+                            "role": role,
+                            "content": [{"type": "thinking", "thinking": "x"}],
+                        }
+                    ],
+                )
+
+    def test_assistant_reasoning_alias_folds_into_reasoning_content(self):
+        for role, fields, expected in [
+            ("assistant", {"reasoning": "r"}, "r"),
+            ("assistant", {"reasoning": "r", "reasoning_content": "c"}, "c"),
+            ("system", {"reasoning": "r"}, None),
+        ]:
+            with self.subTest(role=role, fields=fields):
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": role, "content": "a", **fields}],
+                )
+                self.assertEqual(request.messages[0].reasoning_content, expected)
 
     def test_chat_completion_json_format(self):
         """Test chat completion json format"""
@@ -833,6 +885,65 @@ class TestAssistantToolCallNames(unittest.TestCase):
                 with self.assertRaises(ValidationError) as ctx:
                     self._request(function)
                 self.assertIn("'function.name' is required", str(ctx.exception))
+
+
+class TestDeepSeekPrefixCompletion(unittest.TestCase):
+    """The DeepSeek API spelling of prefix completion: a final assistant
+    message with `prefix: true` means continue_final_message."""
+
+    def _request(self, messages, **kwargs):
+        return ChatCompletionRequest(model="m", messages=messages, **kwargs)
+
+    def test_trailing_assistant_prefix_continues_the_message(self):
+        request = self._request(
+            [
+                {"role": "user", "content": "Please write quick sort code"},
+                {"role": "assistant", "content": "```python\n", "prefix": True},
+            ]
+        )
+        self.assertTrue(request.continue_final_message)
+        self.assertTrue(request.messages[-1].prefix)
+
+    def test_prefix_wins_over_an_explicit_continue_final_message(self):
+        request = self._request(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Sure,", "prefix": True},
+            ],
+            continue_final_message=False,
+        )
+        self.assertTrue(request.continue_final_message)
+
+    def test_prefix_false_or_absent_leaves_the_default(self):
+        for label, last in {
+            "false": {"role": "assistant", "content": "Sure,", "prefix": False},
+            "absent": {"role": "assistant", "content": "Sure,"},
+        }.items():
+            with self.subTest(case=label):
+                request = self._request([{"role": "user", "content": "hi"}, last])
+                self.assertFalse(request.continue_final_message)
+
+    def test_role_matching_is_case_insensitive(self):
+        """`_normalize_role` accepts any casing, and /v1/tokenize re-validates
+        the normalized dump; a case-sensitive read here made the two endpoints
+        disagree on the same messages."""
+        request = self._request(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "Assistant", "content": "Sure,", "prefix": True},
+            ]
+        )
+        self.assertTrue(request.continue_final_message)
+
+    def test_only_the_final_message_counts(self):
+        request = self._request(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Sure,", "prefix": True},
+                {"role": "user", "content": "go on"},
+            ]
+        )
+        self.assertFalse(request.continue_final_message)
 
 
 class TestThinkingObject(unittest.TestCase):

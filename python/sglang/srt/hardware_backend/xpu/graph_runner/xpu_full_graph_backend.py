@@ -21,8 +21,6 @@ from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     arc_allreduce_graph_capture,
 )
 from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
-    patch_sgl_kernel_scratchpad_buffers,
-    register_graph_scratchpad_owner,
     unregister_graph_scratchpad_owner,
 )
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
@@ -137,6 +135,11 @@ class FullXPUGraphBackend(BaseGraphBackend):
         self._capture_stream: Optional[torch.xpu.Stream] = None
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            init_xpu_graph_runtime,
+        )
+
+        init_xpu_graph_runtime(self)
 
     def capture_profile_context(self, options):
         profile_context = profile(
@@ -164,8 +167,11 @@ class FullXPUGraphBackend(BaseGraphBackend):
 
     @contextmanager
     def capture_session(self, stream: torch.xpu.Stream):
-        patch_sgl_kernel_scratchpad_buffers()
-        register_graph_scratchpad_owner(self)
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            init_xpu_graph_runtime,
+        )
+
+        init_xpu_graph_runtime(self)
         if self._pool is None:
             self._pool = get_or_create_global_graph_memory_pool(self._device_module)
         self._capture_stream = stream
@@ -252,11 +258,15 @@ class FullXPUGraphBackend(BaseGraphBackend):
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
-        for graph in self._graphs.values():
-            graph.reset()
-        self._graphs.clear()
-        self._outputs.clear()
-        self._capture_inputs.clear()
-        self._output_buffer = None
-        self._pool = None
-        unregister_graph_scratchpad_owner(self)
+        try:
+            if self._graphs and hasattr(self._device_module, "synchronize"):
+                self._device_module.synchronize()
+            for graph in self._graphs.values():
+                graph.reset()
+            self._graphs.clear()
+            self._outputs.clear()
+            self._capture_inputs.clear()
+            self._output_buffer = None
+            self._pool = None
+        finally:
+            unregister_graph_scratchpad_owner(self)
