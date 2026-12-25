@@ -10,7 +10,7 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd")
 
 H, I, E, TOPK, RSF = 7168, 256, 257, 9, 2.5
-MS = (1, 3, 8, 16, 17, 24)
+MS = (1, 3, 8, 15, 16)
 
 
 def _gfx942_aiter():
@@ -146,7 +146,7 @@ class TestDsr1RouteSortGfx942(CustomTestCase):
         import aiter
         from aiter import ActivationType, QuantType
 
-        for M in (1, 8, 24):
+        for M in (1, 8, 16):
             x, lg = self._inputs(M)
             (ti, tw), _, _ = _default_chain(x, lg, self.bias, self.rs._rows()[M])
             ref = aiter.fused_moe.fused_moe(
@@ -170,7 +170,7 @@ class TestDsr1RouteSortGfx942(CustomTestCase):
                 self.assertLess(rel, 2e-2)
 
     def test_cuda_graph_replay(self):
-        for M in (8, 17, 24):
+        for M in (1, 8, 16):
             x, lg = self._inputs(M)
             (ei, ew), esrt, (eq, es) = self.rs.route_sort_quant(x, lg, self.bias, RSF)
             g = torch.cuda.CUDAGraph()
@@ -207,12 +207,12 @@ class TestDsr1RouteSortGfx942(CustomTestCase):
         def run(x, lg):
             return self.rs.route_sort_quant(x, lg, self.bias, RSF)[1]
 
-        inputs = {M: self._inputs(M) for M in (24, 20)}
+        inputs = {M: self._inputs(M) for M in (16, 12)}
         refs = {M: run(*v) for M, v in inputs.items()}
         overwrite, _ = capture(fill)
         graphs = {M: capture(run, *v) for M, v in inputs.items()}
         torch.cuda.synchronize()
-        for M in (20, 24, 20):
+        for M in (12, 16, 12):
             overwrite.replay()
             graphs[M][0].replay()
             outs = {"graph": graphs[M][1], "eager": run(*inputs[M])}
@@ -229,7 +229,7 @@ class TestDsr1RouteSortGfx942(CustomTestCase):
 
     def test_first_call_in_a_capture(self):
         moe = self._moe()
-        x, _ = self._inputs(20)
+        x, _ = self._inputs(16)
         with mock.patch.object(self.rs, "_counters", {}):
             with torch.cuda.graph(torch.cuda.CUDAGraph()):
                 self.assertIsNone(self.hm.dsr1_route_sort_output(moe, x))
@@ -277,7 +277,7 @@ class TestDsr1RouteSortGfx942(CustomTestCase):
             return real(*a, **k)
 
         with mock.patch.object(self.rs, "_launch", count):
-            for M, hit in ((1, True), (24, True), (25, False), (64, False)):
+            for M, hit in ((1, True), (16, True), (17, False), (64, False)):
                 x, _ = self._inputs(M)
                 calls.clear()
                 with mock.patch.object(self.hm, "_DSR1_ROUTE_SORT", True):
