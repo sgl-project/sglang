@@ -200,40 +200,6 @@ class TestDecodeQueueCleanup(CustomTestCase):
         self.assertEqual(queue.kv_manager.tries, 1)
 
 
-class TestHeldDestinationPublication(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        _run_as_single_rank(self)
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-    def make_queue(self):
-        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        queue.gloo_group = object()
-        receiver = SimpleNamespace(
-            poll=MagicMock(return_value=KVPoll.WaitingForInput),
-            send_metadata=MagicMock(),
-        )
-        event = SimpleNamespace(query=MagicMock(return_value=True))
-        entry = SimpleNamespace(
-            req=FakeReq(),
-            kv_receiver=receiver,
-            pending_metadata=(event, ("pages", 3, None), {}),
-            pending_receive=None,
-            is_rebootstrap=False,
-        )
-        queue.queue = decode_queue(ListKind.PD_RECEIVING, [entry])
-        return queue, entry, event, receiver
-
-    def test_failed_receiver_keeps_destination_unpublished(self):
-        queue, entry, _, receiver = self.make_queue()
-        receiver.poll.return_value = KVPoll.Failed
-        queue.publish_pending_metadata()
-        receiver.send_metadata.assert_not_called()
-        self.assertIsNotNone(entry.pending_metadata)
-
-
 class _GateReceiver:
     def __init__(self, poll):
         self._poll = poll

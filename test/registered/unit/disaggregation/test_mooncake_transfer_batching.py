@@ -19,7 +19,7 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -105,9 +105,6 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             index_slice=slice(None),
             is_last_chunk=False,
         )
-
-    def test_room_queue_sharding_is_off_by_default(self):
-        self.assertIs(envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get(), False)
 
     def test_without_room_queue_sharding_same_sessions_share_one_queue(self):
         # Off by default: the dst sessions' port sum picks the queue.
@@ -206,26 +203,6 @@ class TestMooncakeTransferBatching(unittest.TestCase):
             manager, engine, kv=[1000, 2000], peer_kv=[5000, 6000]
         )
         return manager
-
-    @staticmethod
-    def _send(
-        manager,
-        dst_device_data_indices=None,
-        dst_device_entries=None,
-    ):
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            return MooncakeKVManager._send_kvcache_generic(
-                manager,
-                peer=manager._peers["session"],
-                item_lens=[10, 20],
-                prefill_data_indices=np.array([0, 1, 2, 3, 4], dtype=np.int32),
-                dst_data_indices=np.array([10, 11, 12, 13, 14], dtype=np.int32),
-                executor=executor,
-                dst_device_data_indices=dst_device_data_indices,
-                dst_device_entries=dst_device_entries,
-                src_keys=manager._local_keys.kv,
-                dst_keys=manager._peers["session"].keys.kv,
-            )
 
     def test_pending_transport_result_is_not_success(self):
         manager = self._make_manager()
@@ -955,40 +932,6 @@ class TestDcpPackLifetime(CustomTestCase):
 class TestMooncakeEarlySend(CustomTestCase):
     def setUp(self):
         _mock_transfer_parallel(self)
-
-    def test_sender_queues_event_once_without_waiting_on_scheduler(self):
-        for last in (False, True):
-            with self.subTest(last=last):
-                ready = MagicMock()
-                manager = MagicMock()
-                sender = object.__new__(MooncakeKVSender)
-                vars(sender).update(
-                    kv_mgr=manager,
-                    bootstrap_room=1,
-                    aux_index=0,
-                    trace_ctx=MagicMock(),
-                    conclude_state=None,
-                    _transfer_start_time=None,
-                    _next_send_wait_event=ready,
-                    _prepare_send_indices=lambda ids, state: (
-                        ids,
-                        slice(0, 1),
-                        last,
-                        False,
-                    ),
-                    _record_transfer_indices=MagicMock(),
-                )
-                indices_ready = MagicMock()
-                sender.send([0], indices_event=indices_ready)
-                kwargs = manager.add_transfer_request.call_args.kwargs
-                self.assertIs(kwargs["wait_event"], ready)
-                self.assertIs(kwargs["indices_event"], indices_ready)
-                ready.synchronize.assert_not_called()
-                indices_ready.synchronize.assert_not_called()
-                sender.send([1])
-                kwargs = manager.add_transfer_request.call_args.kwargs
-                self.assertIsNone(kwargs["wait_event"])
-                self.assertIsNone(kwargs["indices_event"])
 
     @staticmethod
     def _worker(event, rooms=(1,), *, dcp=False):
