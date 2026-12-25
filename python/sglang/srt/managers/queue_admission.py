@@ -48,9 +48,15 @@ def select_queue_evictions(
         victims = nlargest(excess_requests, eligible, key=eviction_key)
         return victims if len(victims) == excess_requests else None
 
-    victims = sorted(eligible, key=eviction_key, reverse=True)
-    for count, req in enumerate(victims, start=1):
+    candidates = list(eligible)
+    if (
+        len(candidates) < excess_requests
+        or sum(len(req.origin_input_ids) for req in candidates) < excess_tokens
+    ):
+        return None
+    candidates.sort(key=eviction_key, reverse=True)
+    for count, req in enumerate(candidates, start=1):
         excess_tokens -= len(req.origin_input_ids)
         if count >= excess_requests and excess_tokens <= 0:
-            return victims[:count]
+            return candidates[:count]
     return None

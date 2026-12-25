@@ -4854,15 +4854,17 @@ class Scheduler(
             ):
                 self.request_retirer.retire_unadmitted(req)
                 return
+            if self.uocr_runtime is not None and not self.uocr_runtime.prepare_enqueue(
+                req, is_retracted=is_retracted
+            ):
+                return
             if self._abort_on_queued_limit(req):
                 return
             self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
-            elif not self.uocr_runtime.enqueue(
-                self.waiting_queue, req, is_retracted=is_retracted
-            ):
-                return
+            else:
+                self.uocr_runtime.enqueue(self.waiting_queue, req)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
