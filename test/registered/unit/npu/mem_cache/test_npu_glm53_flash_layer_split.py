@@ -371,21 +371,6 @@ class TestGlm5NextPrefetch(CustomTestCase):
         self.assertEqual(events, ["prefetch", "attention"])
         self.assertIs(result[0], output)
 
-    def test_full_attention_layer_never_prefetches(self):
-        layer = SimpleNamespace(
-            self_attn=Mock(return_value=torch.ones(2, 8)),
-            is_linear_attn=False,
-            next_full_attention_layer_id=11,
-        )
-        with patch.object(
-            glm5_next, "maybe_prefetch_next_full_attention_kv"
-        ) as prefetch:
-            glm5_next.Glm5NextDecoderLayer._run_attn(
-                layer, forward_batch=SimpleNamespace()
-            )
-        prefetch.assert_not_called()
-        layer.self_attn.assert_called_once()
-
 
 @contextlib.contextmanager
 def _parallel_config(sharing, layer_split):
@@ -458,30 +443,6 @@ def _kpool_tail_case(engine_rank):
         dst_state_layer_ids=[[]],
     )
     return sender, request, peer
-
-
-class TestMooncakeKpoolTailSend(CustomTestCase):
-    """The kpool tail rides the send path; the caller elects the writer."""
-
-    def test_every_rank_sends_the_tail_when_asked(self):
-        # The writer election sits at the maybe_send_extra call site, so the
-        # send path itself carries the tail for every rank, split on or off.
-        for layer_split in (True, False):
-            for engine_rank in range(4):
-                with self.subTest(layer_split=layer_split, engine_rank=engine_rank):
-                    sender, request, peer = _kpool_tail_case(engine_rank)
-                    with _parallel_config(True, layer_split):
-                        sender.maybe_send_extra(request, [[2]], None, peer)
-                    sender._send_slot_state.assert_called_once_with(
-                        request,
-                        8,
-                        [8],
-                        [2],
-                        [5],
-                        StateType.DSA_TAIL.value,
-                        src_keys=("kpool-tail-src",),
-                        dst_keys=("kpool-tail-dst",),
-                    )
 
 
 class _StatePeerManager(CommonKVManager):

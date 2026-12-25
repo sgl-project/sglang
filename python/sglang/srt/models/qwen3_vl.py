@@ -19,7 +19,6 @@ import logging
 import re
 from array import array
 from collections import defaultdict
-from copy import copy
 from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
@@ -57,6 +56,10 @@ from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
@@ -814,10 +817,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
         It drops the per-image loop but has a fixed setup cost, so the loop is
         faster for a handful of images. Both give the same result.
         """
-        return (
-            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
-            and num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
-        )
+        return num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
 
     def fast_pos_embed_interpolate_vectorized(self, grid_thw):
         """Vectorized fast_pos_embed_interpolate_from_list (no per-image loop).
@@ -1398,15 +1398,20 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
-            "attn.qkv": "attn.qkv_proj",
+            ".attn.qkv.": ".attn.qkv_proj.",
         },
         orig_to_new_prefix={
+            "attn.qkv.": "attn.qkv_proj.",
             # mapping for new names in checkpoint saved after transformers v4.52
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
             # mapping for original checkpoint
             "lm_head.": "language_model.lm_head.",
             "model.": "language_model.model.",
+        },
+        orig_to_new_suffix={
+            ".attn.qkv": ".attn.qkv_proj",
+            "attn.qkv": "attn.qkv_proj",
         },
     )
 
@@ -1427,20 +1432,16 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         if should_skip_vision_tower(config):
             self.visual = None
         else:
-            vision_quant_config = None
-            if isinstance(quant_config, ModelSlimConfig):
-                vision_quant_config = copy(quant_config)
-                # Derived models may disable the language-name mapper while
-                # retaining this vision tower and its checkpoint names.
-                vision_quant_config.apply_weight_name_mapper(
-                    Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
-                )
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+                preserved_types=(ModelSlimConfig,),
+                preserved_name_mapper=Qwen3VLForConditionalGeneration.hf_to_sglang_mapper,
+            )
             # MoE and Qwen3.5 keep only the text config in self.config.
             self.vision_config = config.vision_config
             self.visual = Qwen3VLMoeVisionModel(
                 self.vision_config,
-                # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
-                # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
                 quant_config=vision_quant_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 prefix=add_prefix("model.visual", prefix),
