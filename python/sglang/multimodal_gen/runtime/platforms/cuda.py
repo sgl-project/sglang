@@ -975,6 +975,9 @@ class CudaPlatformBase(Platform):
                 maybe_optimize_autoencoder_kl,
                 maybe_optimize_flux2_vae,
             )
+            from sglang.multimodal_gen.runtime.models.vaes.hunyuan_vae_cuda_opt import (
+                maybe_optimize_hunyuan_vae,
+            )
             from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_cuda_opt import (
                 maybe_optimize_minimax_h3_vae,
             )
@@ -992,6 +995,7 @@ class CudaPlatformBase(Platform):
             vae = maybe_optimize_qwen_image_vae(vae)
             vae = maybe_optimize_qwen_image21_vae(vae)
             vae = maybe_optimize_minimax_h3_vae(vae)
+            vae = maybe_optimize_hunyuan_vae(vae)
         except Exception:
             logger.warning(
                 "Failed to apply CUDA VAE optimizations; using the unmodified VAE.",
