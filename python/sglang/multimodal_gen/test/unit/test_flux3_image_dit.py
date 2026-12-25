@@ -507,7 +507,7 @@ class TestFlux3ImageDiTContract(unittest.TestCase):
 
     def test_resolve_quant_config_from_metadata_or_cli(self):
         metadata = (
-            "sglang.multimodal_gen.runtime.utils.quantization_utils."
+            "sglang.multimodal_gen.runtime.loader.quantization."
             "get_quant_config_from_safetensors_metadata"
         )
         with mock.patch(metadata, return_value=object()):

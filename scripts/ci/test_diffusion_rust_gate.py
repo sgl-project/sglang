@@ -15,7 +15,13 @@ class TestDiffusionRustGate(unittest.TestCase):
         jobs = yaml.safe_load((ROOT / ".github/workflows/pr-test.yml").read_text())[
             "jobs"
         ]
-        for name in ("rust-ext-build", "rust-ext-build-aarch64"):
+        build_jobs = (
+            "rust-ext-build",
+            "rust-ext-build-aarch64",
+            "sgl-router-build",
+            "sgl-router-build-aarch64",
+        )
+        for name in build_jobs:
             for event in ("pull_request_target", "schedule", "workflow_dispatch"):
                 for main, jit, kernel, diffusion, vlm in (
                     (False, False, False, True, False),
@@ -23,6 +29,7 @@ class TestDiffusionRustGate(unittest.TestCase):
                     (False, True, False, True, False),
                     (False, False, True, True, False),
                     (False, False, False, True, True),
+                    (False, False, False, False, True),
                     (False, False, False, False, False),
                 ):
                     with self.subTest(
@@ -55,14 +62,17 @@ class TestDiffusionRustGate(unittest.TestCase):
                         actual = eval(
                             " ".join(expression.split()), {"__builtins__": {}}
                         )
-                        expected = (
-                            event != "pull_request_target"
-                            or not diffusion
-                            or main
-                            or jit
-                            or kernel
-                            or vlm
-                        )
+                        if name == "rust-ext-build":
+                            expected = (
+                                event != "pull_request_target"
+                                or not diffusion
+                                or main
+                                or jit
+                                or kernel
+                                or vlm
+                            )
+                        else:
+                            expected = event != "pull_request_target" or main or kernel
                         self.assertEqual(actual, expected)
 
         caller = jobs["call-multimodal-gen-tests"]
