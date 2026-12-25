@@ -72,6 +72,7 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     TokenizerManager,
     _add_sampling_mask_to_meta_info,
+    _OutputWaiter,
 )
 from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.transport.cuda_ipc import (  # noqa: E402
@@ -480,6 +481,51 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await pending)["output_ids"], [2])
             with self.assertRaises(StopAsyncIteration):
                 await anext(stream)
+
+    async def test_http_wait_polls_the_client_until_it_disconnects(self):
+        request = Mock()
+        # After the first output, then after each of two waits without one.
+        request.is_disconnected = AsyncMock(side_effect=[False, False, True])
+        self.tm.abort_request = Mock()
+        with patch(
+            "sglang.srt.managers.tokenizer_manager._REQUEST_STATE_WAIT_TIMEOUT", 0.05
+        ):
+            stream = self.tm._wait_one_response(self.state.obj, request)
+            self.state.out_list.append(
+                {"output_ids": [1], "meta_info": {"finish_reason": None}}
+            )
+            self.state.event.set()
+            self.assertEqual((await anext(stream))["output_ids"], [1])
+            with self.assertRaisesRegex(ValueError, "type 1"):
+                await asyncio.wait_for(anext(stream), 5)
+        self.assertEqual(request.is_disconnected.await_count, 3)
+        self.tm.abort_request.assert_called_once_with(
+            self.state.obj.rid, exact_match=True
+        )
+
+    async def test_output_waiter_times_each_wait_from_its_start(self):
+        waiter = _OutputWaiter(self.state, 0.2)
+        loop = asyncio.get_running_loop()
+        # An output halfway through the first timeout must not shorten the next.
+        loop.call_later(0.1, self.state.out_list.append, {})
+        loop.call_later(0.1, self.state.event.set)
+        self.assertTrue(await waiter.wait())
+        self.state.out_list.clear()
+        self.state.event.clear()
+        start = loop.time()
+        self.assertFalse(await waiter.wait())
+        self.assertGreaterEqual(loop.time() - start, 0.19)
+        self.assertFalse(self.state.event.is_set())
+
+    async def test_cancelled_output_wait_drops_its_timer(self):
+        waiter = _OutputWaiter(self.state, 60)
+        task = asyncio.create_task(waiter.wait())
+        await asyncio.sleep(0)
+        timer = waiter._timer
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(timer.cancelled())
 
     async def test_cumulative_stream_backlog_preserves_customized_info(self):
         """Cumulative streaming returns only the last queued output.

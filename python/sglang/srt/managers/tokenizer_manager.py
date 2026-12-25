@@ -497,6 +497,59 @@ class ReqState:
     prompt_token_ids: Optional[List[int]] = None
 
 
+class _OutputWaiter:
+    """Waits for a request's outputs with one timer for all of them.
+
+    ``asyncio.wait_for`` creates and cancels a timer per call, which is once per
+    token of every stream. This timer stays armed; if it fires while a later
+    output is awaited, it moves to that wait's deadline.
+    """
+
+    def __init__(self, state: ReqState, timeout: float):
+        self._state = state
+        self._timeout = timeout
+        self._loop = asyncio.get_running_loop()
+        self._timer: Optional[asyncio.TimerHandle] = None
+        # When the current wait times out; None between waits.
+        self._deadline: Optional[float] = None
+
+    async def wait(self) -> bool:
+        """True once there is output, False if none came before the timeout."""
+        state = self._state
+        if not state.event.is_set():
+            self._deadline = self._loop.time() + self._timeout
+            if self._timer is None:
+                self._timer = self._loop.call_at(self._deadline, self._on_timer)
+            try:
+                await state.event.wait()
+            except BaseException:
+                self._cancel()
+                raise
+            finally:
+                self._deadline = None
+        if state.finished:
+            self._cancel()
+        if state.out_list:
+            return True
+        # Woken by the timer.
+        state.event.clear()
+        return False
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        if self._deadline is None:
+            return
+        if self._loop.time() < self._deadline:
+            self._timer = self._loop.call_at(self._deadline, self._on_timer)
+        else:
+            self._state.event.set()
+
+    def _cancel(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+
 def _slice_streaming_output_meta_info(
     meta_info: Dict[Any, Any],
     last_output_offset: int,
@@ -3818,21 +3871,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_stream = getattr(obj, "stream", False)
         # 0.0 polls on the first output, catching a client lost while queued.
         next_disconnect_poll = 0.0
+        waiter = _OutputWaiter(state, _REQUEST_STATE_WAIT_TIMEOUT)
         while True:
-            try:
-                if request is None:
-                    # Engine requests have no HTTP client to poll for disconnects.
-                    await state.event.wait()
-                else:
-                    await asyncio.wait_for(
-                        state.event.wait(), timeout=_REQUEST_STATE_WAIT_TIMEOUT
-                    )
-            except asyncio.TimeoutError:
-                if (
-                    request is not None
-                    and not obj.background
-                    and await request.is_disconnected()
-                ):
+            if request is None:
+                # Engine requests have no HTTP client to poll for disconnects.
+                await state.event.wait()
+            elif not await waiter.wait():
+                if not obj.background and await request.is_disconnected():
                     # Abort the request for disconnected requests (non-streaming, waiting queue)
                     self.abort_request(obj.rid, exact_match=True)
                     # Use exception to kill the whole call stack and asyncio task
