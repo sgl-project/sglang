@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
     gather_seq,
     shard_seq,
@@ -375,7 +375,6 @@ class MOVADenoisingStage(PipelineStage):
         self,
         timestep: float,
         boundary_ratio: float | None,
-        server_args: ServerArgs,
         scheduler,
     ):
         if boundary_ratio is None or self.video_dit_2 is None:
@@ -411,7 +410,7 @@ class MOVADenoisingStage(PipelineStage):
         manager.begin_use(use, module=current_model)
         return True
 
-    def _ensure_shared_models_on_device(self, server_args: ServerArgs):
+    def _ensure_shared_models_on_device(self):
         """Ensure shared denoising modules are on the active device when cpu offload is enabled."""
         manager = self._component_residency_manager
         if manager is None:
@@ -455,7 +454,7 @@ class MOVADenoisingStage(PipelineStage):
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         self._maybe_compile_dits(server_args)
-        self._ensure_shared_models_on_device(server_args)
+        self._ensure_shared_models_on_device()
 
         paired_timesteps = batch.paired_timesteps
         if paired_timesteps is None:
@@ -504,7 +503,7 @@ class MOVADenoisingStage(PipelineStage):
                         timestep_device = audio_timestep_device = pair_t_device
 
                     cur_visual_dit = self._select_visual_dit(
-                        timestep.item(), boundary_ratio, server_args, scheduler
+                        timestep.item(), boundary_ratio, scheduler
                     )
 
                     attn_metadata = self._build_attn_metadata(

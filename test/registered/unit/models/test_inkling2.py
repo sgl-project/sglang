@@ -466,6 +466,7 @@ def test_chunked_prefill_excludes_padded_next_prompt_tokens(token_id, expected):
         model_config=SimpleNamespace(vocab_size=8, token_id_vocab_size=6),
         spec_algorithm=None,
         chunked_req=SimpleNamespace(extend_end=1, origin_input_ids=[1, token_id]),
+        device="cpu",
     )
     assert batch.chunked_req_next_prompt_token == expected
 

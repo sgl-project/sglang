@@ -1,6 +1,5 @@
 """BF16 MLA with full decode graphs and breakable prefill graphs."""
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -12,7 +11,6 @@ from sglang.kernels.ops.attention.kv_indices import (
 from sglang.kernels.ops.attention.kv_indices import (
     kv_indices_num_token_blocks,
 )
-from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionBackend
 from sglang.srt.hardware_backend.mlu.attention.metadata import ForwardMetadata
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
@@ -24,7 +22,6 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
-@dataclass
 class MLAForwardMetadata(ForwardMetadata):
     # Physical token slots in packed prefill request order, shared across layers.
     prefill_kv_indices: torch.Tensor | None = None
@@ -96,8 +93,6 @@ class MLUMLABackend(MLUAttentionBackend):
     def __init__(self, model_runner: "ModelRunner") -> None:
         super().__init__(model_runner)
         self.req_to_token_pool = model_runner.req_to_token_pool
-        if is_deepseek_dsa(model_runner.model_config.hf_config):
-            raise NotImplementedError("MLU MLA does not support DSA yet.")
         if self.kv_cache_dtype != torch.bfloat16:
             raise NotImplementedError("MLU MLA requires BF16 KV cache.")
         if get_parallel().attn_dcp_size != 1 or get_parallel().attn_cp_size != 1:
@@ -281,22 +276,45 @@ class MLUMLABackend(MLUAttentionBackend):
         cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
             -1, 1, self.page_size, layer.qk_head_dim
         )
-        block_tables = forward_metadata.block_tables[start_req:]
+        return self._forward_mla_cached_kv_attention(
+            q=q,
+            layer=layer,
+            k_cache=cache,
+            block_tables=forward_metadata.block_tables[start_req:],
+            context_lens=forward_metadata.seq_lens[start_req:],
+            # Include speculative headroom, including on draft decode steps.
+            max_context_len=forward_metadata.block_tables.shape[1] * self.page_size,
+            return_lse=return_lse,
+            out=out,
+        )
+
+    @staticmethod
+    def _forward_mla_cached_kv_attention(
+        q: torch.Tensor,
+        layer: "RadixAttention",
+        k_cache: torch.Tensor,
+        *,
+        block_tables: torch.Tensor,
+        context_lens: torch.Tensor,
+        max_context_len: int,
+        return_lse: bool = False,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run latent MLA over the supplied dense or sparse cache entries."""
         q = q.reshape(block_tables.shape[0], -1, layer.tp_q_head_num, layer.qk_head_dim)
         if out is not None:
             out = out.view(*q.shape[:-1], layer.v_head_dim)
         result = torch_mlu_ops.single_query_cached_kv_attn(
             q=q,
-            k_cache=cache,
+            k_cache=k_cache,
             v_cache=None,
             out=out,
             block_tables=block_tables,
-            context_lens=forward_metadata.seq_lens[start_req:],
+            context_lens=context_lens,
             k_cache_quant_scale=None,
             v_cache_quant_scale=None,
             alibi_slopes=None,
-            # Include speculative headroom, including on draft decode steps.
-            max_context_len=forward_metadata.block_tables.shape[1] * self.page_size,
+            max_context_len=max_context_len,
             windows_size_left=-1,
             windows_size_right=-1,
             softmax_scale=layer.scaling,
