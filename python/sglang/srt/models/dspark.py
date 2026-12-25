@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
@@ -19,6 +20,10 @@ from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.quantization.unquant import (
+    sm12x_bf16_lm_head,
+    sm12x_bf16_lm_head_applies,
+)
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
@@ -29,6 +34,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 if TYPE_CHECKING:
@@ -46,6 +52,16 @@ def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     scale = amax / _FP8_MAX
     x_fp8 = (x.to(torch.float32) / scale).clamp_(-_FP8_MAX, _FP8_MAX).to(_FP8_DTYPE)
     return x_fp8, scale
+
+
+# Quantized weight copies per owning module: (key, q, scale).
+_mxfp8_weight_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _weight_cache_key(weight: torch.Tensor) -> tuple:
+    # A row slice of markov_w2 starts at a fixed offset into its base weight, so its
+    # data_ptr (and this key) stays the same across calls.
+    return weight.data_ptr(), weight.shape, weight._version
 
 
 def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
@@ -69,24 +85,66 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
     )
 
 
-def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
-    from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
+def _mxfp8_quantize_weight(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    from flashinfer import block_scale_interleave, mxfp8_quantize
 
-    weight = lm_head.weight
-    cache = getattr(lm_head, "_mxfp8_weight_cache", None)
-    if cache is None or cache[0].shape != weight.shape:
-        n, k = weight.shape
-        w_q, w_sf = mxfp8_quantize(
-            weight.to(torch.bfloat16), is_sf_swizzled_layout=False
-        )
-        w_sf = block_scale_interleave(
-            w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
-        ).contiguous()
-        cache = (w_q, w_sf)
-        lm_head._mxfp8_weight_cache = cache
-    h_q, h_sf = mxfp8_quantize(hidden.to(torch.bfloat16), is_sf_swizzled_layout=True)
-    logits = mm_mxfp8(h_q, cache[0].t(), h_sf, cache[1], backend="cute-dsl")
+    n, k = weight.shape
+    w_q, w_sf = mxfp8_quantize(weight.to(torch.bfloat16), is_sf_swizzled_layout=False)
+    w_sf = block_scale_interleave(
+        w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
+    ).contiguous()
+    return w_q, w_sf
+
+
+def _refresh_mxfp8_weight_cache(*, weight: torch.Tensor, owner: nn.Module) -> None:
+    # An in-place weight write keeps the cache key, and captured graphs read the cached tensors.
+    cache = _mxfp8_weight_cache.get(owner)
+    if cache is None:
+        return
+    _, w_q, w_sf = cache
+    new_q, new_sf = _mxfp8_quantize_weight(weight)
+    w_q.copy_(new_q)
+    w_sf.copy_(new_sf)
+    _mxfp8_weight_cache[owner] = (_weight_cache_key(weight), w_q, w_sf)
+
+
+def _mxfp8_weight_matmul(
+    hidden: torch.Tensor, weight: torch.Tensor, owner: nn.Module
+) -> torch.Tensor:
+    from flashinfer import mm_mxfp8, mxfp8_quantize
+
+    from sglang.srt.layers.quantization.batch_invariant_quant import (
+        use_flashinfer_bi_quantizers,
+    )
+
+    key = _weight_cache_key(weight)
+    cache = _mxfp8_weight_cache.get(owner)
+    if cache is None or cache[0] != key:
+        w_q, w_sf = _mxfp8_quantize_weight(weight)
+        if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
+            _mxfp8_weight_cache[owner] = (key, w_q, w_sf)
+    else:
+        _, w_q, w_sf = cache
+    hidden_bf16 = hidden.to(torch.bfloat16)
+    # The deterministic mode runs the quantizer and the GEMM on FlashInfer's
+    # batch-invariant kernels, which take the "auto" backend only.
+    batch_invariant = use_flashinfer_bi_quantizers(hidden_bf16.device)
+    h_q, h_sf = mxfp8_quantize(
+        hidden_bf16, is_sf_swizzled_layout=True, batch_invariant=batch_invariant
+    )
+    logits = mm_mxfp8(
+        h_q,
+        w_q.t(),
+        h_sf,
+        w_sf,
+        backend="auto" if batch_invariant else "cute-dsl",
+        batch_invariant=batch_invariant,
+    )
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
+
+
+def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    return _mxfp8_weight_matmul(hidden, lm_head.weight, lm_head)
 
 
 def _is_pow2(n: int) -> bool:
@@ -139,7 +197,10 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
             and weight.shape[0] % 128 == 0
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
-    return torch.matmul(hidden.to(weight.dtype), weight.T)
+    hidden = hidden.to(weight.dtype)
+    if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
+        return sm12x_bf16_lm_head(x=hidden, weight=weight)
+    return torch.matmul(hidden, weight.T)
 
 
 class VocabShard(msgspec.Struct, frozen=True):
@@ -157,6 +218,9 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     vocab_size: int
     # The rank's slice of a TP-sharded vocab; None when the vocab is whole.
     vocab_shard: Optional[VocabShard] = None
+    # Applied to ``base_logits + bias`` before sampling, for a drafter trained
+    # with a logit activation after the Markov refine; None samples the sum.
+    step_logits_activation: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
@@ -183,10 +247,37 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         token's embedding, for the fused greedy kernel; otherwise None."""
         return None
 
+    def step_fold(self, prev_tokens, *, hidden_states, state):
+        """(latents, (weight, bias), next state) when the step bias is
+        torch.addmm(bias, latents, weight.T) over the rank's vocab shard, for the
+        sampling kernel to compute it; otherwise None."""
+        return None
+
+    def fold_gemv(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """(weight, bias) when the step bias is exactly addmm(bias, latent, weight^T)
+        of step_latent's latent, for the fused step kernel; otherwise None."""
+        return None
+
+    def step_latent(
+        self,
+        prev_tokens: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Return this step's fold latent and next state when fold_gemv is not None."""
+        raise NotImplementedError
+
+    # Step logits = softcap(base + bias), masked from step_vocab_limit on.
+    step_softcap: Optional[float] = None
+    step_vocab_limit: Optional[int] = None
+
 
 class VanillaMarkov(BaseDSparkMarkovHead):
     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
     _w2_rows: Optional[slice] = None
+    # "mxfp8" quantizes the markov_w2 bias projection; None keeps it as is.
+    bias_quant_dtype: Optional[str] = None
 
     def __init__(self, *, vocab_size: int, markov_rank: int) -> None:
         super().__init__()
@@ -239,8 +330,30 @@ class VanillaMarkov(BaseDSparkMarkovHead):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
+    def _w2_weight(self) -> torch.Tensor:
+        if self._w2_rows is None:
+            return self.markov_w2.weight
+        return self.markov_w2.weight[self._w2_rows]
+
+    def refresh_mxfp8_bias_weight(self) -> None:
+        _refresh_mxfp8_weight_cache(weight=self._w2_weight(), owner=self.markov_w2)
+
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
-        return self.markov_w2(latent_states)
+        weight = self._w2_weight()
+        dtype = self.bias_quant_dtype
+        if (
+            dtype == "mxfp8"
+            and latent_states.is_cuda
+            and weight.is_floating_point()
+            and latent_states.ndim == 2
+            and latent_states.shape[0] > 0
+            and weight.shape[-1] % 32 == 0
+            and weight.shape[0] % 128 == 0
+        ):
+            return _mxfp8_weight_matmul(latent_states, weight, self.markov_w2)
+        if self._w2_rows is None:
+            return self.markov_w2(latent_states)
+        return F.linear(latent_states, weight)
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
         # The bias comes out in the embedding's dtype.
@@ -255,9 +368,7 @@ class VanillaMarkov(BaseDSparkMarkovHead):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         del hidden_states
         latent = self.get_prev_embeddings(prev_tokens)
-        if self._w2_rows is None:
-            return self.project_bias(latent), state
-        return F.linear(latent, self.markov_w2.weight[self._w2_rows]), state
+        return self.project_bias(latent), state
 
     def greedy_w2_weight(self) -> Optional[torch.Tensor]:
         # The fused kernel picks a token from its own columns, no cross-rank exchange.
@@ -383,7 +494,9 @@ class RNNHead(VanillaMarkov):
         return bias, state
 
 
-def build_markov_head(config) -> Optional[nn.Module]:
+def build_markov_head(
+    config, *, rnn_head_cls: type[RNNHead] = RNNHead
+) -> Optional[nn.Module]:
     markov_rank = int(getattr(config, "markov_rank", 0))
     if markov_rank <= 0:
         raise ValueError(
@@ -400,7 +513,7 @@ def build_markov_head(config) -> Optional[nn.Module]:
             vocab_size=vocab_size, markov_rank=markov_rank, hidden_size=hidden_size
         )
     if markov_head_type == "rnn":
-        return RNNHead(
+        return rnn_head_cls(
             vocab_size=vocab_size, markov_rank=markov_rank, hidden_size=hidden_size
         )
     raise ValueError(f"Unsupported DSpark markov_head_type={markov_head_type!r}.")
@@ -519,6 +632,11 @@ class DSparkDraftMixin:
     # Drafts whose base logits leave the vocab-parallel lm_head via a TP-sharded
     # VanillaMarkov step (per-shard candidates) or the multimem all-gather.
     supports_vocab_parallel_draft_logits = False
+    # Markov heads whose markov_w2 is TP-sharded with the lm_head vocab.
+    vocab_sharded_markov_heads: Tuple[type, ...] = (VanillaMarkov,)
+    # --speculative-dspark-lm-head-dtype also quantizes the markov_w2 bias projection.
+    quantize_markov_bias = False
+    rnn_head_cls: type[RNNHead] = RNNHead
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
@@ -538,9 +656,48 @@ class DSparkDraftMixin:
                 config, quant_config, prefix
             )
         else:
-            self.markov_head = build_markov_head(config)
+            self.markov_head = build_markov_head(config, rnn_head_cls=self.rnn_head_cls)
         self.confidence_head = build_confidence_head(config)
         self.lm_head: Optional[nn.Module] = None
+        self._glm_dspark_quarot_config = None
+        if (
+            is_npu()
+            and not self.is_nemotron_35_draft
+            and envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.get()
+        ):
+            from sglang.srt.hardware_backend.npu.dspark_quarot import (
+                get_glm_dspark_quarot_config,
+            )
+
+            self._glm_dspark_quarot_config = get_glm_dspark_quarot_config()
+        if self._glm_dspark_quarot_config is not None:
+            if quant_config is not None:
+                raise ValueError(
+                    "GLM DSpark QuaRot correction requires an unquantized draft."
+                )
+            if int(config.hidden_size) != self._glm_dspark_quarot_config.hidden_size:
+                raise ValueError("GLM DSpark QuaRot target/draft hidden sizes differ.")
+            from sglang.srt.layers.vocab_parallel_embedding import (
+                ParallelLMHead,
+                VocabParallelEmbedding,
+                get_embedding_tp_kwargs,
+            )
+
+            # Construct inside the draft's existing dtype/device/TP scope so
+            # normal loading, postprocessing and KV budgeting see both tables.
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=f"{prefix}.embed_tokens" if prefix else "embed_tokens",
+                **get_embedding_tp_kwargs(),
+            )
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=f"{prefix}.lm_head" if prefix else "lm_head",
+            )
+            self.uses_own_vocab_modules = True
+            self._glm_dspark_quarot_weights_loaded = False
         # Expose the draft's own layer count so the draft ModelRunner sizes the
         # draft KV pool correctly. Some DSpark draft checkpoints inherit the
         # target's ``num_nextn_predict_layers`` (>0) on the config; without this
@@ -556,14 +713,20 @@ class DSparkDraftMixin:
     ) -> None:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
+        if hasattr(self, "configure_embed_dtype"):
+            self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
+        if self.quantize_markov_bias and isinstance(self.markov_head, VanillaMarkov):
+            self.markov_head.bias_quant_dtype = (
+                get_spec().speculative_dspark_lm_head_dtype
+            )
         if (
             not self.supports_vocab_parallel_draft_logits
             or int(getattr(lm_head, "tp_size", 1)) <= 1
         ):
             return
         if (
-            type(self.markov_head) is VanillaMarkov
+            type(self.markov_head) in self.vocab_sharded_markov_heads
             and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         ):
             self.markov_head.configure_tp_shard(
@@ -633,8 +796,29 @@ class DSparkDraftMixin:
         confidence_weights = []
         backbone_weights = []
         params_dict = dict(self.named_parameters())
+        quarot_config = self._glm_dspark_quarot_config
+        quarot_loaded = set()
         for name, loaded_weight in weights:
             normalized_name = name.removeprefix("model.")
+            if quarot_config is not None:
+                if normalized_name in ("embed_tokens.weight", "lm_head.weight"):
+                    param = params_dict[normalized_name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight)
+                    quarot_loaded.add(normalized_name)
+                    continue
+                if normalized_name in ("fc.weight", "encoder.fc.weight"):
+                    from sglang.srt.hardware_backend.npu.dspark_quarot import (
+                        fold_glm_dspark_fc,
+                    )
+
+                    # Always convert the newly received original weight, never
+                    # the already converted Parameter (including on reload).
+                    loaded_weight = fold_glm_dspark_fc(loaded_weight, quarot_config)
+                    name = "fc.weight"
+                    quarot_loaded.add(name)
             if any(
                 normalized_name.startswith(p) for p in _DSPARK_SKIPPED_WEIGHT_PREFIXES
             ):
@@ -652,6 +836,18 @@ class DSparkDraftMixin:
             else:
                 backbone_weights.append((name, loaded_weight))
 
+        if quarot_config is not None and not self._glm_dspark_quarot_weights_loaded:
+            missing = {
+                "embed_tokens.weight",
+                "lm_head.weight",
+                "fc.weight",
+            } - quarot_loaded
+            if missing:
+                raise ValueError(
+                    "GLM DSpark QuaRot correction is missing checkpoint weights: "
+                    + ", ".join(sorted(missing))
+                )
+
         super().load_weights(backbone_weights)
 
         for name, loaded_weight in markov_weights:
@@ -667,6 +863,8 @@ class DSparkDraftMixin:
         self._load_confidence_weights(
             confidence_weights=confidence_weights, params_dict=params_dict
         )
+        if quarot_config is not None:
+            self._glm_dspark_quarot_weights_loaded = True
 
     def _load_confidence_weights(
         self,
@@ -735,9 +933,7 @@ class DSparkDraftMixin:
         layer-major.
         """
         layers = list(self.layers)
-        if not layers or not (
-            hasattr(pool, "get_key_buffer") and hasattr(pool, "get_value_buffer")
-        ):
+        if not layers:
             return None
         # The fused kernel shares one location vector across every layer.
         if any(
@@ -845,6 +1041,25 @@ class DSparkDraftMixin:
         }
         return self._stacked_ctx_kv_cache
 
+    def precompute_ctx_kv(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        pool=None,
+        stacked: Optional[dict] = None,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if stacked is None:
+            if pool is None or self._fused_kv_write_bundle(pool) is not None:
+                return None
+            stacked = self._stacked_ctx_kv_params()
+            if stacked is None:
+                return None
+        ctx_hidden = self.project_target_hidden(target_hidden)
+        return self._project_ctx_kv_stacked(
+            ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+        )
+
     def write_target_hidden_kv(
         self,
         *,
@@ -856,14 +1071,18 @@ class DSparkDraftMixin:
         commit_lens: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
+        ctx_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> None:
-        ctx_hidden = (
-            target_hidden
-            if target_hidden_is_projected
-            else self.project_target_hidden(target_hidden)
-        )
+        if ctx_kv is not None:
+            ctx_hidden = None
+        else:
+            ctx_hidden = (
+                target_hidden
+                if target_hidden_is_projected
+                else self.project_target_hidden(target_hidden)
+            )
 
-        bundle = self._fused_kv_write_bundle(pool)
+        bundle = None if ctx_kv is not None else self._fused_kv_write_bundle(pool)
         if bundle is not None:
             from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
                 fused_kv_norm_rope_write,
@@ -895,11 +1114,15 @@ class DSparkDraftMixin:
             )
             return
 
-        stacked = self._stacked_ctx_kv_params()
-        if stacked is not None:
-            k_all, v_all = self._project_ctx_kv_stacked(
-                ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
-            )
+        if ctx_kv is not None:
+            stacked = True
+            k_all, v_all = ctx_kv
+        else:
+            stacked = self._stacked_ctx_kv_params()
+            if stacked is not None:
+                k_all, v_all = self._project_ctx_kv_stacked(
+                    ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+                )
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if isinstance(attn, DFlashMLAAttention):

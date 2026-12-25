@@ -11,7 +11,7 @@ import torch
 from sglang.srt.hardware_backend.npu import compile_backend as backend_module
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=1, suite="base-a-test-npu")
+register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
 
 class TestNpugraphExBackend(unittest.TestCase):
@@ -111,6 +111,7 @@ class TestNpugraphExBackend(unittest.TestCase):
             pp_size=1,
             nnodes=1,
             pp_max_micro_batch_size=None,
+            max_running_requests_cap=None,
             device="npu",
             enable_torch_compile=True,
             disable_cuda_graph=False,
@@ -140,6 +141,7 @@ class TestNpugraphExBackend(unittest.TestCase):
             pp_size=1,
             nnodes=1,
             pp_max_micro_batch_size=None,
+            max_running_requests_cap=None,
             device="npu",
             enable_torch_compile=True,
             disable_cuda_graph=False,

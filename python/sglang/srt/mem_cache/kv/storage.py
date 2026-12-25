@@ -52,7 +52,7 @@ from sglang.srt.mem_cache.kv.requests import RowState
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.req import Req, ReqKvInfo
 
 
 def window_tail_len(
@@ -134,7 +134,6 @@ class KVStorage:
         allocator,
         start_layer: int,
         requests=None,
-        scratch=None,
     ):
         self._plan = plan
         self.sized = sized
@@ -144,7 +143,6 @@ class KVStorage:
         self.start_layer = start_layer
         # The request table: rows, who holds each, and the ids they hold.
         self.requests = requests
-        self.scratch = scratch
         # Keyed by request identity (`_lifetime`), never ``rid``: a retry may
         # reuse a ``rid`` while the earlier request is in deferred release.
         # Network transfers in flight, per request, one per send or receive:
@@ -339,8 +337,9 @@ class KVStorage:
         rows: torch.Tensor,
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
-        last_loc: torch.Tensor,
+        last_loc: Optional[torch.Tensor],
         make_room: Callable[[int], Any],
+        req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         tree_cache=None,
         batch=None,
     ) -> Optional[torch.Tensor]:
@@ -349,7 +348,11 @@ class KVStorage:
         fit. See `take_extend` for ``tree_cache`` and ``batch``."""
 
         make_room(len(seq_lens) * self._allocator.page_size)
-        return self._allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+        if req_to_token_write is None:
+            return self._allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+        return self._allocator.alloc_decode(
+            seq_lens, seq_lens_cpu, last_loc, req_to_token_write=req_to_token_write
+        )
 
     def free_tokens(self, ids: torch.Tensor) -> None:
         """Give back owner token ids no request holds any more."""
@@ -366,6 +369,7 @@ class KVStorage:
         eviction_interval: int = 1,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
+        reprefill_tail_tokens: int = 0,
     ) -> None:
         """Apply checkpoint tracking and retire rows outside the read window.
 
@@ -393,6 +397,7 @@ class KVStorage:
             supports_prefix_sharing=shares_prefixes,
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
+            reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=sub_pool,
             free_segment=lambda ids, start_pos: self._allocator.free_window_segment(
                 sub_pool, ids, start_pos=start_pos
@@ -493,16 +498,21 @@ class KVStorage:
         """Give back rows `take_units` handed out."""
         self._band(sub_pool).free(ids)
 
-    def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
+    def free_units(
+        self, sub_pool: str, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
         """Give back a sub-pool's rows the tree held, as page-exact segments of
         owner token ids: the owner's rows alone, or a window's rows of those
-        token ids."""
+        token ids. A unified pool has no owner classes and ignores
+        ``rotation_base``."""
         if sub_pool in self._allocator.window_allocators:
             self._allocator.free_window_segment(sub_pool, ids, start_pos=0)
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
-    def free_token_rows(self, ids: torch.Tensor) -> None:
+    def free_token_rows(
+        self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
         """Give back every sub-pool's rows of these owner token ids."""
         self._allocator.free_segment(ids, start_pos=0)
 
@@ -777,6 +787,16 @@ class KVStorage:
             for s in self._plan.owner_first()
         )
 
+    def kv_bytes_usage(self, full_tokens: int, swa_tokens: int) -> Optional[float]:
+        """The arena's byte share of the pages that hold ``full_tokens`` owner
+        tokens and ``swa_tokens`` window tokens. None unless the chain is the
+        owner band and exactly one window band, with no state band."""
+        allocator = self._allocator
+        if len(allocator.window_allocators) != 1 or allocator.roles.state is not None:
+            return None
+        used_bytes = allocator.shared_bytes(full_tokens, swa_tokens)
+        return used_bytes / allocator.arena.total_bytes
+
     def page_envelope_pair(self) -> Optional[Tuple[str, str]]:
         """The two sub-pools whose host pools may share one page-envelope
         backing, owner first (kv/memory/host.py)."""
@@ -809,10 +829,11 @@ class KVStorage:
         return self._plan.storage_format_tag()
 
     def draft_hosting_sub_pools(self) -> Tuple[str, ...]:
-        """The sub-pools whose entries also hold a fused draft's rows."""
-        return tuple(
-            s.name for s in self._plan.sub_pools if s.spec.draft_region is not None
-        )
+        """The sub-pools whose entries also hold a fused draft's parts, draft-only
+        bands included."""
+        placement = self._plan.fused_draft
+        parts = {} if placement is None else placement.parts
+        return tuple(s.name for s in self._plan.sub_pools if s.name in parts)
 
     def holds_view(self, pool) -> bool:
         """Whether ``pool`` views this storage's own memory."""
@@ -925,15 +946,6 @@ class KVStorage:
         )
 
     def regions(self, sub_pool: str, *, part: Optional[str] = None) -> Region:
-        derived = [
-            d.part
-            for d in self._plan.derived_parts
-            if d.sub_pool == sub_pool
-            and (d.part.name == part or d.wire == part)
-            and part is not None
-        ]
-        if derived:
-            return self._allocator.arena.page_parts[sub_pool].regions(derived)
         if part not in (None, "kv", "state"):
             raise KeyError(f"sub-pool {sub_pool!r} has no transfer part {part!r}")
         view = self._views[sub_pool]
@@ -1170,7 +1182,6 @@ class KVStorage:
             # The table gather is a fresh tensor, and so is a cat: the state
             # band's ledger keeps it without a copy of its own.
             state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
-        self._allocator.set_latest_forward_done_event(forward_done)
         self._allocator.set_inflight_forward(
             forward_done,
             written_tokens,
