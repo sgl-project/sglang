@@ -435,6 +435,10 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         # capture. Otherwise retain the original writers and their memory usage.
         from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
 
+        # Small decode batches (~16 rows) regress with the fused op: on Ascend
+        # 910B3 (bf16, heads=16, head_dim=128, page_size=128) it costs ~185 us
+        # vs ~67 us for two scatter_nd_update calls, with identical K/V. The
+        # fused op only wins at large row counts, so the env flag defaults off.
         use_scatter_pa = (
             self.use_scatter_pa_kv_cache
             and callable(getattr(torch_npu, "npu_scatter_pa_kv_cache", None))
