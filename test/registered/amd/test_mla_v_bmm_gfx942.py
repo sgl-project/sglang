@@ -82,6 +82,7 @@ class TestMlaVBmmGfx942(CustomTestCase):
         x = _x(65, "randn", 0)
         attn = types.SimpleNamespace(
             w_vc=w,
+            w_vc_bf16=None,
             w_kc=w,
             w_scale=s,
             num_local_heads=16,
