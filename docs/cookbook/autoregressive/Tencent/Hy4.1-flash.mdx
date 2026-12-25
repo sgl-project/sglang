@@ -1,0 +1,779 @@
+---
+title: Hy4.1-flash
+description: "Deploy Tencent Hy4.1-flash with SGLang — launch recipes for the ~220B MoE vision-language model with DFly2.1 speculative decoding, HiCache, and PD disaggregation in BF16, INT4, and NVFP4 on H200, B300, and GB300."
+tag: NEW
+modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+For all methods and hardware platforms, see the [official SGLang installation guide](/docs/get-started/install). The two paths below match the **Python / Docker** toggle in the command panel.
+
+<Tabs>
+
+<Tab title="Docker">
+
+```bash Command
+docker pull lmsysorg/sglang:hy4.1-flash
+```
+
+The official multi-arch release tag `hy4.1-flash` supports `x86_64` and `arm64`. Follow [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker) and use the `sglang serve` command generated below.
+
+</Tab>
+
+<Tab title="Python (pip / uv)">
+
+Install SGLang from source on the latest `main` branch with Hy4.1-flash and DFly2.1 support:
+
+```bash Command
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+pip install --upgrade pip
+pip install -e "python"
+```
+
+Then run the **Python** output of the command panel below in that environment.
+
+</Tab>
+
+</Tabs>
+
+</Accordion>
+
+Pick your hardware, quantization, and serving strategy to generate the launch command. Both strategies enable **DFly2.1** with `--speculative-algorithm DFLY`.
+
+- **High-Throughput** (default) sets `--max-running-requests 128` for multi-user serving. At `c=128`, NVFP4 reached **7,956 output tok/s** on 4×GB300 and **7,799 output tok/s** on 4×B300. That’s 1.09×–1.11× the throughput of non-speculative serving with less than half the median time to first token (TTFT).
+- **Low-Latency** uses SGLang's default limit of 48 running requests for interactive chat and low-concurrency workloads.
+
+For grammar-constrained structured outputs or a baseline without speculative decoding, select **Speculative decoding → Off** in the [Playground](#playground) below.
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config }     from "/src/snippets/configs/tencent/hy4.1-flash.jsx";
+import { benchmarks } from "/src/snippets/configs/tencent/hy4.1-flash-benchmarks.jsx";
+
+<Deployment config={config} benchmarks={benchmarks} />
+
+## Playground
+
+Use the Playground to adjust the running request limit, toggle parsers, or override speculative decoding for the selected recipe. You can also use hierarchical KV caching (HiCache) and prefill–decode (PD) disaggregation with DFly2.1.
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
+## 1. Model introduction
+
+**Hy4.1-flash** is Tencent's ~220B-parameter (~12B active) multimodal Mixture-of-Experts vision-language model (`HYV4FlashForConditionalGeneration`, 1,048,576-token context window). Its 42-layer language backbone interleaves DeepSeek Sparse Attention (`compressed_indexer`, `index_topk=2048`, gated MLA with learnable sinks) and 512-token sliding-window attention across 512 routed latent experts (top-16) plus 1 shared expert, 4 Engram n-gram lookup layers (0-indexed backbone layers `[1, 11, 21, 31]`; `engram_layer_ids: [2, 12, 22, 32]` in `config.json`), and Hyper-Connections (`iHC`, `hc_mult=4`), paired with a 27-layer ViT encoder for image and video understanding with 3-channel mRoPE.
+
+- **License** — [Tencent Hy License](https://huggingface.co/tencent/Hy4.1-flash/blob/main/LICENSE)
+- **Official links** — [Website](https://hy.tencent.ai/research/hy4-flash) · [GitHub](https://github.com/Tencent-Hunyuan/Hy4.1-flash) · [Hugging Face](https://huggingface.co/tencent/Hy4.1-flash) · [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) · [AtomGit](https://ai.gitcode.com/tencent_hunyuan/Hy4.1-flash)
+- **Recommended generation defaults** — Tencent recommends `temperature=0.9` and `top_p=1.0` for sampling. Both strategies use greedy DFly2.1 verification. For non-greedy sampling, select **Speculative decoding → Off** in the [Playground](#playground). The model uses `reasoning_effort="high"` by default. Set it to `"no_think"` for direct answers.
+
+Hy4.1-flash includes **DFly2.1** (also called **DFly v2**), a 0.85B-parameter speculative drafter. Its 5 dense layers reuse the target model's KV cache (**KV Share**) and sparse indices (**Index Share**). The drafter uses `dfly_block_size=8`, `dfly_sample_from_anchor=true`, 3-slot MTP fusion (`fuse012`), low-rank SwiGLU `logit_correction` (`rank=128`), and `confidence_head`.
+
+<table style={{width: "100%", borderCollapse: "collapse"}}>
+  <colgroup>
+    <col style={{width: "30%"}} />
+    <col style={{width: "43%"}} />
+    <col style={{width: "27%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Checkpoint</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Precision &amp; Footprint</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Recommended Topologies</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/tencent/Hy4.1-flash"><code>tencent/Hy4.1-flash</code></a></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>BF16 (~410 GiB on disk; ~105.1 GB/GPU at TP4 with FP8-quantized Engram tables)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 / GB300 (TP4), 8×H200 (TP8)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/tencent/Hy4.1-flash-INT4"><code>tencent/Hy4.1-flash-INT4</code></a></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Mixed-precision W4A8 INT4 routed experts + W4A8 <code>logit_correction</code> + block-FP8 draft/private LM head (~201 GiB on disk; ~53.3 GB/GPU at TP4)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>8×H200 (TP8 <code>--ep-size 2</code>), 4×B300 / GB300 (TP4)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4"><code>RadixArk/Hy4.1-flash-NVFP4</code></a></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>ModelOpt NVFP4 routed experts (<code>--quantization modelopt_fp4</code>, BF16 attention/ViT/DFly2.1 preserved; ~211 GiB on disk; ~54.9 GB/GPU at TP4)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 / GB300 (TP4), or 1P1D TP2+TP2 on 4×B300 / GB300</td>
+    </tr>
+  </tbody>
+</table>
+
+## 2. Configuration tips &amp; verified B300, GB300, and H200 metrics
+
+### 2.1 DFly2.1 speculative decoding (`Q=7, V=8`)
+
+- **Block size and CUDA graphs** — Pass only `--speculative-algorithm DFLY`. SGLang reads `dfly_block_size: 8` from `config.json` and verifies one bonus token plus seven drafts (`V=8`, `Q=7`). With `dfly_sample_from_anchor: true`, the seven draft positions match the seven slots in `logit_correction`. SGLang automatically disables prefill CUDA graphs and retains target verification graphs. You can omit both the block-size override and `--cuda-graph-backend-prefill disabled`.
+- **Greedy verification** — Use `temperature=0` or `top_k=1` with DFly2.1. For grammar constraints (`response_format` or `strict` tools), turn off speculative decoding in the [Playground](#playground).
+
+### 2.2 W4A8 INT4 group-size alignment on H200 TP8 (`--ep-size 2`)
+
+- `tencent/Hy4.1-flash-INT4` packs routed MoE experts with `group_size = 128` (`moe_intermediate_size = 1536`).
+- At **TP4** (`ep_size = 1`), `intermediate_size_per_partition = 1536 / 4 = 384`, which is an exact multiple of `128`.
+- At **TP8** without expert parallelism, `1536 / 8 = 192` is **not** divisible by `128` and fails startup validation. Always pass `--tp 8 --ep-size 2` on 8×H200 so `moe_tp_size = 4` and `intermediate_size_per_partition = 384`, enabling Hopper SM90 CUTLASS W4A8 grouped MoE GEMM.
+- **Blackwell vs. Hopper quantization choice**: On Blackwell (`B300` / `GB300`), CUTLASS W4A8 grouped MoE GEMM is SM90 Hopper-only, so `compressed-tensors` W4A8 MoE falls back to Triton W4A16 MoE. Prefer **NVFP4** (`--quantization modelopt_fp4`, dispatching native Blackwell FP4 TensorCore `flashinfer_trtllm` kernels) or **BF16** on B300/GB300, and **INT4 (W4A8)** (`--tp 8 --ep-size 2`) on 8×H200.
+
+### 2.3 Verified 4×B300 decode throughput &amp; speculative acceptance
+
+The table below reports verified real-machine measurements on **4× NVIDIA B300 SXM6 AC** (`lmsysorg/sglang:hy4.1-flash` Day-0 build, 8 technical prompts, `temperature=0`, `max_tokens=256`, cold `/flush_cache` before warmup). The [GB300](#serving-gb300) and [H200](#serving-h200) serving sweeps used separate workloads.
+
+<table style={{width: "100%", borderCollapse: "collapse"}}>
+  <colgroup>
+    <col style={{width: "16%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "11%"}} />
+    <col style={{width: "11%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "10%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "10%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Hardware &amp; Topology</th>
+      <th style={{textAlign: "left", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Precision &amp; Strategy</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Weight / GPU</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>KV Pool (tok)</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Accept Len (<code>V=8</code>)</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}><code>bs=1</code> (tok/s)</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}><code>bs=8</code> Total (tok/s)</th>
+      <th style={{textAlign: "left", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Status</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 (TP4)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>BF16 · without DFly</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>105.11 GB</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>1,866,688</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>165.40</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>835.91</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>Verified</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 (TP4)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>BF16 · Low-Latency (<code>DFLY</code>)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>105.11 GB</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>1,866,688</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>2.85</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>247.11 (1.49×)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>818.56</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>Verified</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 (TP4)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>NVFP4 · without DFly</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>54.88 GB</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2,871,808</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>173.09</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>900.44</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>Verified</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 (TP4)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>NVFP4 · Low-Latency (<code>DFLY</code>)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>54.88 GB</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>~2,870,000</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>2.97</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>261.57 (1.51×)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>1,177.65 (1.31×)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>Verified</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 (TP4)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>INT4 (W4A8*) · without DFly</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>53.31 GB</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2,903,680</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>91.55</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>333.24</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>Verified</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 (TP4)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>INT4 (W4A8*) · Low-Latency (<code>DFLY</code>)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>53.31 GB</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2,903,680</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>2.85</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>97.00 (1.06×)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>298.84</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>Verified</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 (1P1D TP2+TP2)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>NVFP4 · PD Disagg + <code>DFLY</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>~109 GB</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>~1,835,000 (D)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>2.98</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>282.19 (1.85×)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>1,091.21 (1.46×)</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>Verified</td>
+    </tr>
+  </tbody>
+</table>
+
+<Note>
+*On Blackwell SM103 (`B300`), `compressed-tensors` W4A8 MoE executes via untuned Triton W4A16 MoE fallback because CUTLASS W4A8 grouped GEMM targets Hopper SM90 (`H200`). Use **NVFP4** or **BF16** on `B300` / `GB300`.
+</Note>
+
+### 2.4 High-concurrency serving on Blackwell
+
+The **4×B300** and [4×GB300](#serving-gb300) serving tests used `lmsysorg/sglang:hy4.1-flash` with random prompts, `temperature=0`, and `seed=42`. Both tables report aggregate output tok/s with DFly2.1. High-Throughput allows 128 running requests and Low-Latency uses the default of 48. The [Deployment](#deployment) cards report input plus output tok/s per GPU.
+
+On **4×B300** with TP4, NVFP4 with DFly2.1 outperformed non-speculative serving at every tested concurrency from 32 to 128 with the same 128-request limit. At `c=128`, output rose from **7,174.83 to 7,799.25 tok/s (+8.7%)** and median TTFT fell from 5,508.12 to 2,251.21 ms.
+
+<table style={{width: "100%", borderCollapse: "collapse"}}>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th>Precision &amp; strategy</th><th>Input / output tokens</th>
+      <th>Concurrency</th><th>Output tok/s</th>
+      <th>TTFT p50 (ms)</th><th>TPOT p50 / p99 (ms)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>1</td>
+      <td>321.80</td><td>213.59</td><td>2.81 / 3.63</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>32</td>
+      <td>3,937.96</td><td>748.73</td><td>6.31 / 9.50</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>64</td>
+      <td>5,867.74</td><td>1,507.66</td><td>7.47 / 13.16</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>96</td>
+      <td>6,960.28</td><td>1,817.41</td><td>9.26 / 17.82</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>128</td>
+      <td>7,799.25</td><td>2,251.21</td><td>11.50 / 20.36</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · DFly2.1 (64-request limit)</td><td>16384 / 512</td><td>8</td>
+      <td>687.88</td><td>1,437.49</td><td>7.63 / 14.36</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · Low-Latency</td><td>2048 / 1024</td><td>32</td>
+      <td>4,146.48</td><td>836.66</td><td>5.69 / 8.42</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · Low-Latency</td><td>2048 / 1024</td><td>64</td>
+      <td>4,365.79</td><td>2,981.12</td><td>9.34 / 14.88</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>2048 / 1024</td><td>1</td>
+      <td>301.28</td><td>214.32</td><td>3.12 / 3.60</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>2048 / 1024</td><td>32</td>
+      <td>3,075.34</td><td>712.65</td><td>8.47 / 12.40</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>2048 / 1024</td><td>64</td>
+      <td>3,585.69</td><td>3,223.82</td><td>10.99 / 17.24</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>16384 / 512</td><td>8</td>
+      <td>744.95</td><td>786.48</td><td>8.19 / 12.37</td>
+    </tr>
+  </tbody>
+</table>
+
+The B300 GSM8K scores cover the first 200 test questions at concurrency 24, `temperature=0.0` and `max_tokens=2048`. The denominator includes responses that reached the token limit.
+
+In a separate TP4 NVFP4 **HiCache L2** test, `--max-total-tokens 49152 --enable-hierarchical-cache --hicache-write-policy write_through --hicache-ratio 6.0` restored all 7 passkeys after GPU cache eviction. For four concurrent 8K follow-ups, TTFT p50 fell from 570.83 to 294.39 ms (1.94× faster). The first single restore included JIT compilation and took 2,419.55 ms.
+
+<a id="serving-gb300" />
+
+### 2.5 Serving with DFly2.1 on 4×GB300 (aarch64 SM103a)
+
+With TP4 and DFly2.1, NVFP4 scored **95.50%** (191/200) on GSM8K and passed **10/10** vision cases.
+BF16 and INT4 each scored **93.00%** (186/200). BF16 passed **10/10** vision cases and INT4 passed **9/10**, with one response reaching the token limit.
+
+The 4×GB300 tests used TP4 except for the single-node 1P1D run. NVFP4 with DFly2.1 outperformed non-speculative serving at every tested concurrency from 32 to 128 with the same 128-request limit. At `c=128`, output rose from **7,174.33 to 7,956.08 tok/s (+10.9%)** and median TTFT fell from 4,851.89 to 1,977.92 ms.
+
+<table style={{width: "100%", borderCollapse: "collapse"}}>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th>Precision &amp; strategy</th><th>Input / output tokens</th>
+      <th>Concurrency</th><th>Output tok/s</th>
+      <th>TTFT p50 (ms)</th><th>TPOT p50 / p99 (ms)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>1</td>
+      <td>322.35</td><td>228.92</td><td>2.85 / 3.47</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>32</td>
+      <td>4,033.85</td><td>746.77</td><td>5.90 / 9.11</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>64</td>
+      <td>5,956.67</td><td>1,143.24</td><td>7.81 / 12.51</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>96</td>
+      <td>7,092.38</td><td>1,533.21</td><td>9.74 / 17.22</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · High-Throughput</td><td>2048 / 1024</td><td>128</td>
+      <td>7,956.08</td><td>1,977.92</td><td>11.43 / 20.26</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · Low-Latency</td><td>2048 / 1024</td><td>1</td>
+      <td>332.08</td><td>236.21</td><td>2.76 / 3.29</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · Low-Latency</td><td>2048 / 1024</td><td>32</td>
+      <td>3,822.37</td><td>665.76</td><td>6.50 / 9.77</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · Low-Latency</td><td>2048 / 1024</td><td>64</td>
+      <td>4,417.60</td><td>2,898.04</td><td>8.94 / 14.90</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · Low-Latency</td><td>16384 / 512</td><td>8</td>
+      <td>847.11</td><td>1,264.85</td><td>6.28 / 11.09</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>2048 / 1024</td><td>1</td>
+      <td>315.20</td><td>223.98</td><td>2.94 / 3.34</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>2048 / 1024</td><td>32</td>
+      <td>3,106.84</td><td>649.48</td><td>8.64 / 12.45</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>2048 / 1024</td><td>64</td>
+      <td>3,597.64</td><td>3,307.69</td><td>11.25 / 17.65</td>
+    </tr>
+    <tr>
+      <td>BF16 · Low-Latency</td><td>16384 / 512</td><td>8</td>
+      <td>773.26</td><td>835.82</td><td>7.55 / 11.44</td>
+    </tr>
+    <tr>
+      <td>NVFP4 · 1P1D TP2+TP2</td><td>2048 / 1024</td><td>32</td>
+      <td>3,584.18</td><td>1,010.13</td><td>5.98 / 8.11</td>
+    </tr>
+  </tbody>
+</table>
+
+At concurrency 32, single-node 1P1D reduced NVFP4 p99 TPOT to **8.11 ms** but increased median TTFT to **1,010.13 ms**. See the single-node 4×GB300 tip in §3.3 below for the Mooncake settings.
+
+For multi-node GB300 NVL72 disaggregation (the Playground default with TP4 workers), export `NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True MC_FORCE_MNNVL=1` instead.
+In a separate 1P1D test with HiCache L2 on prefill, all 120 requests recovered the needle and stopped naturally at concurrency 8. The L2 hit rate was **86.88%**.
+
+<a id="serving-h200" />
+
+### 2.6 Serving on 8×H200
+
+On **8× NVIDIA H200 (141 GB)**, both BF16 (`--tp 8`, 53.84 GB weight/GPU, 1,162,368 KV tokens) and W4A8 INT4 (`--tp 8 --ep-size 2`, Hopper SM90 CUTLASS `CompressedTensorsW4AFP8MoE`, 27.98 GB weight/GPU, 1,677,760 KV tokens) were tested with and without DFly.
+
+On GSM8K (first 200 questions, `sgl-eval`, `temperature=0.0`, `max_tokens=2048`, concurrency 32), **BF16** scored **95.50%** (191/200) without DFly and **93.50%** (187/200, mean acceptance length **3.57**) with `DFLY`; **INT4 (W4A8)** scored **94.00%** (188/200) without DFly and **93.50%** (187/200, mean acceptance length **3.52**) with `DFLY`.
+
+The serving sweep below uses the default running limit of 48 (`sglang.benchmark.server_traffic`, `--dataset-name random`, `temperature=0.0`, `seed=42`, cache flush before warmup). Throughput counts aggregate output tokens across all users.
+
+<table style={{width: "100%", borderCollapse: "collapse"}}>
+  <colgroup>
+    <col style={{width: "22%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Precision &amp; Topology (<code>DFLY</code>)</th>
+      <th style={{textAlign: "left", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Input / Output Tokens</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Concurrency</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Output tok/s</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>TTFT p50 (ms)</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>TPOT p50 (ms)</th>
+      <th style={{textAlign: "right", padding: "10px 10px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>TPOT p99 (ms)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>BF16 · TP8</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2048 / 1024</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>239.79</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>194.05</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>3.94</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>4.66</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>BF16 · TP8</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2048 / 1024</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>32</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2,580.19</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>503.18</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>9.87</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>15.68</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>BF16 · TP8</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2048 / 1024</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>64</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>3,079.77</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>3,159.66</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>13.28</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>20.24</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>BF16 · TP8</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>16384 / 512</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>8</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>561.73</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>1,109.26</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>10.54</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>16.26</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>INT4 (W4A8) · TP8 EP2</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2048 / 1024</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>220.54</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>253.06</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>4.25</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>5.00</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>INT4 (W4A8) · TP8 EP2</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2048 / 1024</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>32</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2,718.08</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>544.65</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>9.61</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>14.28</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>INT4 (W4A8) · TP8 EP2</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>2048 / 1024</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>64</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>3,055.60</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>3,327.22</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>13.63</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>20.20</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>INT4 (W4A8) · TP8 EP2</td>
+      <td style={{padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>16384 / 512</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>8</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>506.90</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>1,066.09</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.05)"}}>12.80</td>
+      <td style={{textAlign: "right", padding: "8px 10px", backgroundColor: "rgba(255,255,255,0.02)"}}>20.76</td>
+    </tr>
+  </tbody>
+</table>
+
+<Note>
+For both BF16 and INT4, `--speculative-algorithm DFLY` uses `dfly_block_size: 8` in `config.json` to set `V=8` and `Q=7` automatically. The HiCache and 1P1D commands below also use these defaults and require no prefill CUDA graph override.
+</Note>
+
+## 3. Advanced usage
+
+### 3.1 Reasoning, tool calls, and image input
+
+All launch recipes pass `--reasoning-parser auto --tool-call-parser auto`, which SGLang's template detector resolves automatically to the `hunyuan` reasoning and tool-call parsers (`message.reasoning_content`, `message.content`, and `message.tool_calls`). Pass `extra_body={"chat_template_kwargs": {"reasoning_effort": "no_think"}}` when you want direct answers without thinking tokens.
+
+<Accordion title="Reasoning &amp; Math (Python)">
+
+```python Example
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+response = client.chat.completions.create(
+    model="tencent/Hy4.1-flash",
+    messages=[
+        {
+            "role": "user",
+            "content": "Compute 15 * 15 and explain briefly.",
+        }
+    ],
+    max_tokens=1024,
+)
+
+message = response.choices[0].message
+print("=============== Thinking =================")
+print(message.reasoning_content)
+print("=============== Content =================")
+print(message.content)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+=============== Thinking =================
+The user wants me to compute 15 * 15 and explain briefly.
+15 * 15 = (10 + 5) * 15 = 150 + 75 = 225.
+Let's keep the explanation clear and concise.
+=============== Content =================
+15 × 15 = **225**.
+
+You can break it down as \(15 \times (10 + 5) = 150 + 75 = 225\).
+```
+
+</Accordion>
+
+<Accordion title="Tool Calling (Python)">
+
+```python Example
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City name"},
+                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                },
+                "required": ["city"],
+            },
+        },
+    }
+]
+
+response = client.chat.completions.create(
+    model="tencent/Hy4.1-flash",
+    messages=[{"role": "user", "content": "Check the weather in Shenzhen in celsius."}],
+    tools=tools,
+    tool_choice="auto",
+    max_tokens=512,
+)
+
+message = response.choices[0].message
+print("Reasoning:", message.reasoning_content)
+print("Content:", message.content)
+for call in message.tool_calls or []:
+    print("Tool call:", call.function.name, call.function.arguments)
+print("Finish reason:", response.choices[0].finish_reason)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+Reasoning: The user asks for the current weather in Shenzhen in celsius. I should invoke `get_weather` with `city="Shenzhen"` and `unit="celsius"`.
+Content:
+Tool call: get_weather {"city": "Shenzhen", "unit": "celsius"}
+Finish reason: tool_calls
+```
+
+</Accordion>
+
+<Accordion title="Image understanding (Python)">
+
+Start the NVFP4 Low-Latency recipe and install `openai` and `Pillow`. This example creates a PNG in memory and sends it as a data URL alongside the question.
+
+```python Example
+import base64
+from io import BytesIO
+
+from openai import OpenAI
+from PIL import Image, ImageDraw
+
+image = Image.new("RGB", (960, 320), "white")
+draw = ImageDraw.Draw(image)
+for i, shape in enumerate("RBRRB"):
+    x = 110 + 185 * i
+    if shape == "R":
+        draw.ellipse((x - 60, 100, x + 60, 220), fill=(225, 25, 25), outline="black", width=4)
+    else:
+        draw.rectangle((x - 58, 102, x + 58, 218), fill=(25, 75, 225), outline="black", width=4)
+
+buffer = BytesIO()
+image.save(buffer, format="PNG")
+url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+prompt = (
+    "Count how many red circles and how many blue squares appear, and write the "
+    "5-item left-to-right sequence using R for red circle and B for blue square "
+    "separated by hyphens (for example R-B-R-B-R)."
+)
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+response = client.chat.completions.create(
+    model=client.models.list().data[0].id,
+    messages=[{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": prompt},
+        ],
+    }],
+    temperature=0.0,
+    max_tokens=768,
+    extra_body={"return_spec_tokens_details": True},
+)
+print(response.choices[0].message.content.strip())
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+Final message content from the NVFP4 model with DFly2.1 on 4×B300.
+
+```text Output
+3 red circles, 2 blue squares — **R-B-R-R-B**
+```
+
+</Accordion>
+
+### 3.2 Hierarchical KV cache (`--enable-hierarchical-cache`)
+
+Hy4.1-flash supports SGLang's Unified Radix Cache across GPU HBM (L1), Host DRAM (L2), and external storage backends (L3), preserving MLA KV, `FlashIndexPool` compressed sparse-attention indexer keys, and `FlashEngram` prefix state across evictions — both with and without `--speculative-algorithm DFLY`. Toggle **HiCache** in the [Playground above](#playground) or add `--enable-hierarchical-cache --hicache-write-policy write_through --hicache-ratio 2.0`:
+
+<Accordion title="HiCache L2 + DFly2.1 Launch Command (Bash)">
+
+```bash Command
+sglang serve \
+  --model-path tencent/Hy4.1-flash \
+  --tp 4 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --speculative-algorithm DFLY \
+  --enable-hierarchical-cache \
+  --hicache-write-policy write_through \
+  --hicache-ratio 2.0 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+</Accordion>
+
+### 3.3 1P1D prefill–decode disaggregation (`--disaggregation-mode prefill|decode`)
+
+Prefill and decode workers can run on dedicated GPU pools fronted by `sgl-router` on port `30000`, transferring MLA KV alongside open-group `FlashIndexPool` ring state, `FlashEngram` history, and mRoPE vision metadata over Mooncake (Intra-Node NVLink, GB300 MNNVL, or InfiniBand RDMA). With `--speculative-algorithm DFLY`, the decode worker automatically executes a safe unlive step-0 bootstrap and transitions to full `Q=7, V=8` speculative drafting from step 1 onward.
+
+<Tip>
+  For single-node 1P1D TP2+TP2 on **4×GB300 (aarch64 SM103a)**, replace the B300 Mooncake settings below on **both** workers.
+  Keep each worker's GPU assignment. This sends CPU metadata over TCP and GPU KV data over NVLink.
+
+  ```bash Command
+  export MC_FORCE_TCP=1 MOONCAKE_PROTOCOL=tcp SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK
+  export MC_TCP_ENABLE_CONNECTION_POOL=true
+  ```
+</Tip>
+
+<Accordion title="Single-Node 1P1D Intra-Node NVLink + DFly2.1 (4×B300: TP2 Prefill + TP2 Decode)">
+
+```bash Command
+# 1. Prefill worker on GPUs 0,1 (:30001)
+MC_INTRANODE_NVLINK=true MC_TCP_ENABLE_CONNECTION_POOL=true \
+SGLANG_MOONCAKE_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK CUDA_VISIBLE_DEVICES=0,1 \
+sglang serve \
+  --model-path RadixArk/Hy4.1-flash-NVFP4 \
+  --quantization modelopt_fp4 \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-bootstrap-port 8998 \
+  --tp 2 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --speculative-algorithm DFLY \
+  --host 0.0.0.0 \
+  --port 30001
+
+# 2. Decode worker on GPUs 2,3 (:30101)
+MC_INTRANODE_NVLINK=true MC_TCP_ENABLE_CONNECTION_POOL=true \
+SGLANG_MOONCAKE_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK CUDA_VISIBLE_DEVICES=2,3 \
+sglang serve \
+  --model-path RadixArk/Hy4.1-flash-NVFP4 \
+  --quantization modelopt_fp4 \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-bootstrap-port 8998 \
+  --tp 2 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --speculative-algorithm DFLY \
+  --host 0.0.0.0 \
+  --port 30101
+
+# 3. Router (:30000)
+sgl-router \
+  --model-id RadixArk/Hy4.1-flash-NVFP4 \
+  --no-tokenizer \
+  --worker-urls http://127.0.0.1:30001 http://127.0.0.1:30101 \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --disable-circuit-breaker
+```
+
+</Accordion>
+
+<Accordion title="Multi-Node 1P1D RDMA / MNNVL Launch Template (Bash)">
+
+```bash Command
+# For InfiniBand RDMA hosts, pass --disaggregation-ib-device <hca_list> (or omit for auto-detect).
+# On GB300 NVL72, export:
+#   export NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1 SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True MC_FORCE_MNNVL=1
+
+# Node 0 — Prefill worker (:30001)
+sglang serve \
+  --model-path tencent/Hy4.1-flash \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake \
+  --tp 4 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --speculative-algorithm DFLY \
+  --host 0.0.0.0 \
+  --port 30001
+
+# Node 1 — Decode worker (:30101)
+sglang serve \
+  --model-path tencent/Hy4.1-flash \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake \
+  --tp 4 \
+  --reasoning-parser auto \
+  --tool-call-parser auto \
+  --speculative-algorithm DFLY \
+  --host 0.0.0.0 \
+  --port 30101
+
+# Router (:30000)
+sgl-router \
+  --model-id tencent/Hy4.1-flash \
+  --no-tokenizer \
+  --worker-urls http://<prefill-host>:30001 http://<decode-host>:30101 \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --disable-circuit-breaker
+```
+
+</Accordion>

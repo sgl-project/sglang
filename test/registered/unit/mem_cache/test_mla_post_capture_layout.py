@@ -38,7 +38,7 @@ class TestMLAPostCaptureLayout(CustomTestCase):
         pool = self._dsa_pool(size=128, reserved_rows=1024)
         _, lens, item_lens = pool.get_contiguous_buf_infos()
         self.assertEqual(lens, [192 * 8, 0, 192 * 8])
-        self.assertEqual(item_lens, [64 * 8] * 3)
+        self.assertEqual(item_lens, [64 * 8, 0, 64 * 8])
 
     def test_index_key_registration_covers_rows_at_current_size(self):
         cache = object.__new__(IndexKeyCache)

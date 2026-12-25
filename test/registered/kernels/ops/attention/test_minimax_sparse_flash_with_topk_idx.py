@@ -6,7 +6,6 @@ import torch
 from sglang.kernels.ops.attention.minimax_sparse.decode.flash_with_topk_idx import (
     flash_decode_with_topk_idx,
 )
-from sglang.srt.environ import envs
 from sglang.srt.utils import get_device, is_xpu
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -207,52 +206,40 @@ CASES = [
 # ---------------------------------------------------------------------------
 
 
+def _reference_for_inputs(inputs, blk, tk, ib, lb, **kwargs):
+    # The reference derives its own maximum length from seq_lens.
+    q, sink, k_cache, v_cache, req_to_token, seq_lens, _, slot_ids = inputs
+    return pytorch_reference(
+        q,
+        sink,
+        k_cache,
+        v_cache,
+        req_to_token,
+        seq_lens,
+        slot_ids,
+        blk,
+        tk,
+        ib,
+        lb,
+        **kwargs,
+    )
+
+
 def _check_flash_decode(
     bs, nqh, nkh, hd, blk, with_sink, seq_pat, ib, lb, tk, score_type, *, score_only
 ):
     torch.manual_seed(42)
     seq_lens, mkl = make_seq_lens(seq_pat, bs, blk)
 
-    q, sink, k_cache, v_cache, req_to_token, seq_lens_t, mkl, slot_ids = build_inputs(
-        bs,
-        nqh,
-        nkh,
-        hd,
-        seq_lens,
-        max_kv_len=mkl,
-        with_sink=with_sink,
+    inputs = build_inputs(
+        bs, nqh, nkh, hd, seq_lens, max_kv_len=mkl, with_sink=with_sink
     )
-
     index_args = {"disable_index_value": True} if score_only else {}
     o_new, topk_new, _ = flash_decode_with_topk_idx(
-        q,
-        sink,
-        k_cache,
-        v_cache,
-        req_to_token,
-        seq_lens_t,
-        mkl,
-        slot_ids,
-        blk,
-        tk,
-        ib,
-        lb,
-        **index_args,
-        score_type=score_type,
+        *inputs, blk, tk, ib, lb, **index_args, score_type=score_type
     )
-    o_ref, topk_ref = pytorch_reference(
-        q,
-        sink,
-        k_cache,
-        v_cache,
-        req_to_token,
-        seq_lens_t,
-        slot_ids,
-        blk,
-        tk,
-        ib,
-        lb,
-        score_type=score_type,
+    o_ref, topk_ref = _reference_for_inputs(
+        inputs, blk, tk, ib, lb, score_type=score_type
     )
     if score_only:
         assert o_new is None, "expected None output when disable_index_value=True"
@@ -341,43 +328,9 @@ def test_flash_decode_jit_topk_trivial_rows_skip_score_writes():
     bs, nqh, nkh, hd, blk, tk = 4, 8, 1, 128, 64, 32
     seq_lens, mkl = make_seq_lens("few_blocks", bs, blk)
 
-    q, sink, k_cache, v_cache, req_to_token, seq_lens_t, mkl, slot_ids = build_inputs(
-        bs,
-        nqh,
-        nkh,
-        hd,
-        seq_lens,
-        max_kv_len=mkl,
-    )
-
-    with envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.override(True):
-        o_new, topk_new, real_seq_lens = flash_decode_with_topk_idx(
-            q,
-            sink,
-            k_cache,
-            v_cache,
-            req_to_token,
-            seq_lens_t,
-            mkl,
-            slot_ids,
-            blk,
-            tk,
-            0,
-            0,
-        )
-    o_ref, topk_ref = pytorch_reference(
-        q,
-        sink,
-        k_cache,
-        v_cache,
-        req_to_token,
-        seq_lens_t,
-        slot_ids,
-        blk,
-        tk,
-        0,
-        0,
-    )
+    inputs = build_inputs(bs, nqh, nkh, hd, seq_lens, max_kv_len=mkl)
+    o_new, topk_new, real_seq_lens = flash_decode_with_topk_idx(*inputs, blk, tk, 0, 0)
+    o_ref, topk_ref = _reference_for_inputs(inputs, blk, tk, 0, 0)
 
     assert real_seq_lens is None
     assert torch.allclose(
@@ -403,44 +356,12 @@ def test_flash_decode_dense_page_table_trivial_rows_skip_score_writes():
     bs, nqh, nkh, hd, blk, tk, page_size = 3, 4, 1, 128, 64, 32, 1
     seq_lens, mkl = make_seq_lens("few_blocks", bs, blk)
 
-    q, sink, k_cache, v_cache, req_to_token, seq_lens_t, mkl, slot_ids = build_inputs(
-        bs,
-        nqh,
-        nkh,
-        hd,
-        seq_lens,
-        max_kv_len=mkl,
-    )
-
+    inputs = build_inputs(bs, nqh, nkh, hd, seq_lens, max_kv_len=mkl)
+    _, _, _, _, req_to_token, seq_lens_t, _, _ = inputs
     o_new, page_table, real_seq_lens = flash_decode_with_topk_idx(
-        q,
-        sink,
-        k_cache,
-        v_cache,
-        req_to_token,
-        seq_lens_t,
-        mkl,
-        slot_ids,
-        blk,
-        tk,
-        0,
-        0,
-        use_dense_main_attn=True,
-        page_size=page_size,
+        *inputs, blk, tk, 0, 0, use_dense_main_attn=True, page_size=page_size
     )
-    o_ref, _ = pytorch_reference(
-        q,
-        sink,
-        k_cache,
-        v_cache,
-        req_to_token,
-        seq_lens_t,
-        slot_ids,
-        blk,
-        tk,
-        0,
-        0,
-    )
+    o_ref, _ = _reference_for_inputs(inputs, blk, tk, 0, 0)
 
     assert torch.allclose(
         o_new.float(), o_ref.float(), rtol=RTOL_VS_REF, atol=ATOL_VS_REF

@@ -137,6 +137,7 @@ struct ReduceScatterRows {
           reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data0_offset + rank * Codec::kRankTransmittedTileSize);
       codec.send(send_buffer, &tA[r * Codec::kRankAtoms]);
     }
+    wait_own_stores();
     __syncthreads();
     if (thread < kWorldSize) {
       uint32_t* flag_ptr =
@@ -213,6 +214,7 @@ struct ReduceScatterRowsH {
       }
     }
     const uint32_t comm_flags0_offset = first * (kWorldSize * sizeof(uint32_t));
+    wait_own_stores();
     __syncthreads();
     if (thread < kWorldSize) {
       uint32_t* flag_ptr =
@@ -286,6 +288,7 @@ struct AllGatherRows {
           reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data1_offset + rank * Codec::kRankTransmittedTileSize);
       codec.send(send_buffer, tR);
     }
+    wait_own_stores();
     __syncthreads();
     if (thread < kWorldSize) {
       uint32_t* flag_ptr =
