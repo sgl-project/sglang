@@ -64,7 +64,11 @@ def peer_transport_backend(config: dict[str, Any]) -> str:
     if not isinstance(backend, str):
         raise ValueError("Peer transport backend must be a string")
     backend = backend.strip().lower()
-    return {"ipc": "nvlink_ipc", "fabric": "nvlink_fabric"}.get(backend, backend)
+    return {
+        "ipc": "nvlink_ipc",
+        "fabric": "nvlink_fabric",
+        "rdma": "mooncake_rdma",
+    }.get(backend, backend)
 
 
 def resolve_supernode_peer(config: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:

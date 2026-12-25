@@ -320,6 +320,69 @@ class MooncakeTransferEngine(KVTransferEngine):
             )
         return ret
 
+    def transfer_sync_read(
+        self,
+        session_id: str,
+        buffer: int,
+        peer_buffer_address: int,
+        length: int,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """Synchronously RDMA-read data from the specified peer address."""
+        try:
+            ret = self.engine.transfer_sync_read(
+                session_id, buffer, peer_buffer_address, length
+            )
+        except Exception:
+            ret = -1
+
+        if ret < 0:
+            logger.debug(
+                "Failed to RDMA-read data from %s - %s into %s.",
+                session_id,
+                peer_buffer_address,
+                buffer,
+            )
+        return ret
+
+    def batch_transfer_sync_read(
+        self,
+        session_id: str,
+        buffers: List[int],
+        peer_buffer_addresses: List[int],
+        lengths: List[int],
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """Synchronously RDMA-read data from peer addresses in batches."""
+        if not buffers:
+            return 0
+        if hasattr(self.engine, "batch_transfer_sync_read"):
+            try:
+                ret = self.engine.batch_transfer_sync_read(
+                    session_id, buffers, peer_buffer_addresses, lengths
+                )
+            except Exception:
+                ret = -1
+        else:
+            ret = 0
+            for buf, peer_addr, length in zip(buffers, peer_buffer_addresses, lengths):
+                r = self.transfer_sync_read(
+                    session_id, buf, peer_addr, length, intent=intent
+                )
+                if r < 0:
+                    ret = r
+                    break
+
+        if ret < 0:
+            logger.debug(
+                "Failed to batch RDMA-read data. Buffers: %s, Session: %s, "
+                "Peer addresses: %s",
+                buffers,
+                session_id,
+                peer_buffer_addresses,
+            )
+        return ret
+
     def get_session_id(self):
         return self.session_id
 

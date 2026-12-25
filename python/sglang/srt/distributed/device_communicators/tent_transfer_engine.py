@@ -264,6 +264,14 @@ class TentTransferEngine(KVTransferEngine):
             ) from exc
         self._registered.update(zip(ptrs, lengths))
 
+    def try_register(self, ptr: int, length: int) -> bool:
+        end = ptr + length
+        for reg_ptr, reg_len in self._registered.items():
+            if ptr < reg_ptr + reg_len and reg_ptr < end:
+                return False
+        self.batch_register([ptr], [length])
+        return True
+
     def batch_deregister(self, ptrs: List[int]) -> int:
         lengths = [self._registered.pop(ptr, 0) for ptr in ptrs]
         try:
@@ -281,6 +289,42 @@ class TentTransferEngine(KVTransferEngine):
         lengths: List[int],
         intent: Optional[TransferIntent] = None,
     ) -> int:
+        return self._batch_transfer_sync(
+            opcode=self._tent.OpCode.WRITE,
+            session_id=session_id,
+            buffers=buffers,
+            peer_buffer_addresses=peer_buffer_addresses,
+            lengths=lengths,
+            intent=intent,
+        )
+
+    def batch_transfer_sync_read(
+        self,
+        session_id: str,
+        buffers: List[int],
+        peer_buffer_addresses: List[int],
+        lengths: List[int],
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        return self._batch_transfer_sync(
+            opcode=self._tent.OpCode.READ,
+            session_id=session_id,
+            buffers=buffers,
+            peer_buffer_addresses=peer_buffer_addresses,
+            lengths=lengths,
+            intent=intent,
+        )
+
+    def _batch_transfer_sync(
+        self,
+        *,
+        opcode: Any,
+        session_id: str,
+        buffers: List[int],
+        peer_buffer_addresses: List[int],
+        lengths: List[int],
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
         if not (len(buffers) == len(peer_buffer_addresses) == len(lengths)):
             logger.error("buffers, peer_buffer_addresses and lengths differ in size")
             return -1
@@ -289,7 +333,8 @@ class TentTransferEngine(KVTransferEngine):
         rc = -1
         handle = self._acquire_segment(session_id)
         try:
-            rc = self._write_and_wait(
+            rc = self._transfer_and_wait(
+                opcode=opcode,
                 handle=handle,
                 buffers=buffers,
                 peer_buffer_addresses=peer_buffer_addresses,
@@ -298,7 +343,7 @@ class TentTransferEngine(KVTransferEngine):
             )
         except self._tent.TentException as exc:
             logger.error(
-                "TENT batch transfer to %s failed (%d requests): %s",
+                "TENT batch transfer with %s failed (%d requests): %s",
                 session_id,
                 len(buffers),
                 exc,
@@ -361,9 +406,10 @@ class TentTransferEngine(KVTransferEngine):
         except self._tent.TentException as exc:
             logger.debug("TENT close_segment(%s) failed: %s", session_id, exc)
 
-    def _write_and_wait(
+    def _transfer_and_wait(
         self,
         *,
+        opcode: Any,
         handle: int,
         buffers: List[int],
         peer_buffer_addresses: List[int],
@@ -372,6 +418,7 @@ class TentTransferEngine(KVTransferEngine):
     ) -> int:
         deadline_ns = time.monotonic_ns() + self._timeout_ns + sum(lengths)
         batches = self._submit_all(
+            opcode=opcode,
             handle=handle,
             buffers=buffers,
             peer_buffer_addresses=peer_buffer_addresses,
@@ -393,6 +440,7 @@ class TentTransferEngine(KVTransferEngine):
     def _submit_all(
         self,
         *,
+        opcode: Any,
         handle: int,
         buffers: List[int],
         peer_buffer_addresses: List[int],
@@ -404,6 +452,7 @@ class TentTransferEngine(KVTransferEngine):
         def submit(start: int) -> _Batch:
             end = start + _SUBMIT_CHUNK
             return self._submit_chunk(
+                opcode=opcode,
                 handle=handle,
                 buffers=buffers[start:end],
                 peer_buffer_addresses=peer_buffer_addresses[start:end],
@@ -448,6 +497,7 @@ class TentTransferEngine(KVTransferEngine):
     def _submit_chunk(
         self,
         *,
+        opcode: Any,
         handle: int,
         buffers: List[int],
         peer_buffer_addresses: List[int],
@@ -455,9 +505,8 @@ class TentTransferEngine(KVTransferEngine):
         request_tail: _RequestTail,
     ) -> _Batch:
         request = self._tent.Request
-        write = self._tent.OpCode.WRITE
         requests = [
-            request(write, src, handle, dst, length, *request_tail)
+            request(opcode, src, handle, dst, length, *request_tail)
             for src, dst, length in zip(buffers, peer_buffer_addresses, lengths)
         ]
         batch_id = self.engine.allocate_transfer_batch(len(requests))
