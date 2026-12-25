@@ -172,6 +172,13 @@ class WeightUpdater:
             "Default torch process group must be initialized"
         )
         assert group_name != "", "Group name cannot be empty"
+        if group_name in self._model_update_group:
+            message = (
+                f"Group {group_name} already exists in _model_update_group. "
+                "Please call `destroy_weights_update_group` first."
+            )
+            logger.error(message)
+            return False, message
 
         rank = rank_offset + self.tp_rank
 

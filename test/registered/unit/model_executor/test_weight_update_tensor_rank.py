@@ -379,5 +379,66 @@ class TestDistributedWeightManifest(CustomTestCase):
                     torch.testing.assert_close(tensor, expected)
 
 
+class TestInitWeightsUpdateGroup(CustomTestCase):
+    def setUp(self):
+        self.updater = _updater(model=None)
+
+    def test_duplicate_group_name_is_rejected_without_overwriting_existing_handle(self):
+        first_handle = object()
+        second_handle = object()
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.init_custom_process_group",
+                side_effect=[first_handle, second_handle],
+            ) as init_pg,
+        ):
+            ok1, _ = self.updater.init_weights_update_group(
+                "127.0.0.1", 29500, 0, 1, "rl_group"
+            )
+            ok2, msg2 = self.updater.init_weights_update_group(
+                "127.0.0.1", 29501, 0, 1, "rl_group"
+            )
+
+        self.assertTrue(ok1)
+        self.assertFalse(ok2)
+        self.assertIn("rl_group", msg2)
+        self.assertIn("destroy_weights_update_group", msg2)
+        self.assertEqual(init_pg.call_count, 1)
+        self.assertIs(self.updater._model_update_group["rl_group"], first_handle)
+
+    def test_distinct_group_name_and_reinit_after_destroy_succeed(self):
+        first_handle = object()
+        other_handle = object()
+        recreated_handle = object()
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch(
+                "sglang.srt.model_executor.model_runner_components.weight_updater.init_custom_process_group",
+                side_effect=[first_handle, other_handle, recreated_handle],
+            ) as init_pg,
+            patch("torch.distributed.destroy_process_group") as destroy_pg,
+        ):
+            ok1, _ = self.updater.init_weights_update_group(
+                "127.0.0.1", 29500, 0, 1, "rl_group"
+            )
+            ok_other, _ = self.updater.init_weights_update_group(
+                "127.0.0.1", 29502, 0, 1, "other_group"
+            )
+            ok_destroy, _ = self.updater.destroy_weights_update_group("rl_group")
+            ok_reinit, _ = self.updater.init_weights_update_group(
+                "127.0.0.1", 29503, 0, 1, "rl_group"
+            )
+
+        self.assertTrue(ok1)
+        self.assertTrue(ok_other)
+        self.assertTrue(ok_destroy)
+        self.assertTrue(ok_reinit)
+        self.assertEqual(init_pg.call_count, 3)
+        destroy_pg.assert_called_once_with(first_handle)
+        self.assertIs(self.updater._model_update_group["other_group"], other_handle)
+        self.assertIs(self.updater._model_update_group["rl_group"], recreated_handle)
+
+
 if __name__ == "__main__":
     unittest.main()
