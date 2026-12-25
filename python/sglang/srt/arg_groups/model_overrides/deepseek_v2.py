@@ -104,6 +104,11 @@ def _reject_unsupported_hyv4_parallelism(cfg: Any, model_arch: str) -> None:
 
 
 def _reject_unsupported_hyv4_flash_parallelism(cfg: Any, model_arch: str) -> None:
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--pp-size > 1 is not supported for Hy4-Flash. "
+            f"Got architecture={model_arch!r} and pp_size={cfg.pp_size!r}."
+        )
     if cfg.enable_prefill_cp:
         raise ValueError(
             "--enable-prefill-cp is not supported for HYV4 because its "
@@ -191,11 +196,14 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
         "DP attention": attn_dp_enabled_of(cfg),
         "--moe-a2a-backend": cfg.moe_a2a_backend not in (None, "none")
         or cfg.enable_waterfill,
-        "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,
         "--enable-hisparse": cfg.enable_hisparse,
+        "--enable-unified-memory": cfg.enable_unified_memory,
         "two-batch overlap": cfg.enable_two_batch_overlap,
         "single-batch overlap": cfg.enable_single_batch_overlap,
-        "PD disaggregation": cfg.disaggregation_mode != "null",
+        "host-pool PD decode retraction": (
+            cfg.disaggregation_decode_retraction_backup == "host_pool"
+            or cfg.disaggregation_decode_host_receive_threshold < 1
+        ),
     }
     names = [name for name, enabled in unsupported.items() if enabled]
     if names:
