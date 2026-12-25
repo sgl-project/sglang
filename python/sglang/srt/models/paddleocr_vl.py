@@ -52,9 +52,22 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.ernie4 import Ernie4_5_ForCausalLM
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import get_device_capability, is_cuda, is_npu
 
 _is_npu = is_npu()
+
+
+def _vision_attention_backend() -> Optional[str]:
+    """`sdpa` on SM8x, else None (the platform default); --mm-attention-backend wins.
+
+    Below SM90 the platform default is `triton_attn`, whose kernel pads this tower's
+    head_dim of 72 to 128 and runs 64-row tiles without pipelining there. SDPA runs
+    PyTorch's flash kernel per image instead.
+    """
+    if is_cuda() and get_device_capability()[0] == 8:
+        return "sdpa"
+    return None
+
 
 # Patch counts (t, h, w) of one image, always materialized on the host.
 GridTHW = Tuple[int, int, int]
@@ -377,6 +390,7 @@ class SiglipEncoderLayer(nn.Module):
             use_qkv_parallel=True,
             qkv_bias=True,
             flatten_batch=True,
+            qkv_backend=_vision_attention_backend(),
             quant_config=quant_config,
             prefix=add_prefix("self_attn", prefix),
         )

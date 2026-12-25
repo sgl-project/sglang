@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
+from sglang.srt.models import paddleocr_vl
 from sglang.srt.models.paddleocr_vl import (
     Projector,
     SiglipVisionEmbeddings,
@@ -218,6 +219,28 @@ def test_packed_2d_position_ids_match_per_image_reference():
     assert torch.equal(pids, expected)
     # Must match the device-side `pids.max() + 1` it replaces.
     assert max_grid_size == int(expected.max()) + 1
+
+
+@pytest.mark.parametrize(
+    "cuda, capability, expected",
+    [
+        (True, (8, 0), "sdpa"),
+        (True, (8, 6), "sdpa"),
+        (True, (8, 9), "sdpa"),
+        # None keeps the platform default: fa3 on SM90, fa4 on SM100/SM120.
+        (True, (9, 0), None),
+        (True, (10, 0), None),
+        (True, (12, 0), None),
+        (True, (7, 5), None),
+        (False, (None, None), None),
+    ],
+)
+def test_vision_attention_backend_prefers_sdpa_on_sm8x(
+    monkeypatch, cuda, capability, expected
+):
+    monkeypatch.setattr(paddleocr_vl, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(paddleocr_vl, "get_device_capability", lambda: capability)
+    assert paddleocr_vl._vision_attention_backend() == expected
 
 
 if __name__ == "__main__":
