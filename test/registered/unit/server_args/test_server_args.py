@@ -1743,6 +1743,39 @@ class TestKV4Compatibility(unittest.TestCase):
         self._use_mla_backend_patcher.start()
         self.addCleanup(self._use_mla_backend_patcher.stop)
 
+        model = patch(
+            "sglang.srt.arg_groups.kv_cache_hook.model_config_of",
+            return_value=SimpleNamespace(is_hybrid_swa=False),
+        )
+        self.model_config = model.start().return_value
+        self.addCleanup(model.stop)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_fp4_rejects_dcp_and_hnd_before_allocation(self):
+        """DCP replicates KV heads and HND addresses pages instead of token rows."""
+        with self.assertRaisesRegex(ValueError, "--dcp-size"):
+            handle_kv4_compatibility(self._make_nvfp4_args(tp_size=4, dcp_size=2))
+        with (
+            envs.SGLANG_USE_HND_KVCACHE.override(True),
+            self.assertRaisesRegex(ValueError, "SGLANG_USE_HND_KVCACHE"),
+        ):
+            handle_kv4_compatibility(self._make_nvfp4_args())
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_hybrid_swa_rejects_non_native_prefill_before_loading_weights(self):
+        """The hybrid router cannot provide a single FlashInfer page table."""
+        self.model_config.is_hybrid_swa = True
+        for args in (
+            self._make_nvfp4_args(prefill_attention_backend="flashinfer"),
+            ServerArgs(
+                model_path="dummy",
+                kv_cache_dtype="fp4_mx_block16",
+                attention_backend="triton",
+            ),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "native FP4"):
+                handle_kv4_compatibility(args)
+
     @staticmethod
     def _make_nvfp4_args(**overrides):
         return ServerArgs(
@@ -1963,6 +1996,26 @@ class TestKV4Compatibility(unittest.TestCase):
         args = self._make_nvfp4_args(disaggregation_mode="decode")
         with self.assertRaisesRegex(ValueError, "PD disaggregation"):
             handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_sm100_native_nvfp4_rejects_prefill_cp(self):
+        """Native NVFP4 trtllm_mha prefill has no CP path, so reject it at
+        startup rather than on the first prompt that CP shards."""
+        args = self._make_nvfp4_args(
+            tp_size=2, attn_cp_size=2, enable_prefill_cp=True, cp_strategy="zigzag"
+        )
+        with self.assertRaisesRegex(ValueError, "prefill context parallelism"):
+            handle_kv4_compatibility(args)
+        # The mixed recipe prefills through FlashInfer's FP8 workspace instead.
+        args = self._make_nvfp4_args(
+            tp_size=2,
+            attn_cp_size=2,
+            enable_prefill_cp=True,
+            cp_strategy="zigzag",
+            prefill_attention_backend="flashinfer",
+            decode_attention_backend="trtllm_mha",
+        )
+        handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_nvfp4_rejects_unified_memory(self):

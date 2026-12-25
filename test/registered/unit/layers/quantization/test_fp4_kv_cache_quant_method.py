@@ -51,6 +51,28 @@ class TestCPUFP8KVCacheMethod(CustomTestCase):
         self.assertIsNone(buffers["v_scale_buffer"])
         self.assertEqual(method.compute_cell_size(2, 8, 1, 4), 128)
 
+    def test_cpu_fp8_hnd_single_token_pages(self):
+        """A one-token HND page still matches the CPU FP8 token row."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            CPUFP8KVCacheMethod,
+        )
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        with envs.SGLANG_USE_HND_KVCACHE.override(True):
+            pool = MHATokenToKVPool(
+                size=128,
+                page_size=1,
+                dtype=torch.float8_e4m3fn,
+                head_num=2,
+                head_dim=64,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+                quant_method=CPUFP8KVCacheMethod(),
+            )
+        self.assertEqual(pool.k_buffer[0].shape, (129, 2, 64))
+
     def test_defaults_to_unit_scales(self):
         from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
             CPUFP8KVCacheMethod,
@@ -146,6 +168,66 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         k_scale, v_scale = method.get_bmm_scales(0)
         self.assertAlmostEqual(k_scale, 0.012)
         self.assertAlmostEqual(v_scale, 0.018)
+
+    def test_fp4_pool_rejects_hnd_layout(self):
+        """FP4 recipes allocate one packed row per token, while HND buffer
+        descriptors expect one row per page: reject the pair before allocating."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            NVFP4KVCacheMethod,
+        )
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        method = NVFP4KVCacheMethod(num_layers=2, device="cpu", page_size=64)
+        method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+        with (
+            envs.SGLANG_USE_HND_KVCACHE.override(True),
+            self.assertRaisesRegex(ValueError, "SGLANG_USE_HND_KVCACHE"),
+        ):
+            MHATokenToKVPool(
+                size=128,
+                page_size=64,
+                dtype=torch.float4_e2m1fn_x2,
+                head_num=2,
+                head_dim=128,
+                layer_num=2,
+                device="cpu",
+                enable_memory_saver=False,
+                quant_method=method,
+            )
+
+    def test_scale_loading_resolves_wrapped_decoders(self):
+        """A VLM can expose .model.layers or an accessor on an outer wrapper
+        whose .model has no decoder layers."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            NVFP4KVCacheMethod,
+        )
+
+        attention = SimpleNamespace(
+            layer_id=1, k_scale=torch.tensor(0.002), v_scale=torch.tensor(0.003)
+        )
+        layers = [SimpleNamespace(self_attn=SimpleNamespace(attn=attention))]
+        wrapper = SimpleNamespace(model=SimpleNamespace(), get_layers=lambda: layers)
+        for model in (
+            wrapper,
+            SimpleNamespace(language_model=wrapper),
+            SimpleNamespace(
+                language_model=SimpleNamespace(model=SimpleNamespace(layers=layers))
+            ),
+        ):
+            with (
+                self.subTest(model=model),
+                patch(
+                    "sglang.srt.layers.quantization.fp4_kv_cache_quant_method.get_platform",
+                    return_value=SimpleNamespace(is_sm100=True),
+                ),
+            ):
+                method = NVFP4KVCacheMethod(num_layers=2, device="cpu")
+                method.load_scales_from_model(model)
+                self.assertEqual(method.get_bmm_scales(0), (1.0, 1.0))
+                k_scale, v_scale = method.get_bmm_scales(1)
+                self.assertAlmostEqual(k_scale, 0.012)
+                self.assertAlmostEqual(v_scale, 0.018)
 
 
 class TestFP4E4M3Block16KVCacheMethod(CustomTestCase):

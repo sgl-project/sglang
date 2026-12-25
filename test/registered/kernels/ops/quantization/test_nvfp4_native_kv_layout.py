@@ -2,6 +2,7 @@
 
 import math
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -326,6 +327,65 @@ def test_nvfp4_native_scale_move_preserves_logical_rows():
                 page, head, sw_t, sw_s
             ]
     torch.testing.assert_close(got_v, expected_v, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_hybrid_swa_pool_stores_native_fp4_per_sub_pool():
+    """A hybrid SWA pool built with the NVFP4 method owns native FP4 scales in
+    both sub-pools, routes each global layer to its sub-pool, and indexes the
+    per-layer global scale by global layer id."""
+    from sglang.srt.layers.attention.trtllm_mha_backend import (
+        _trtllm_native_nvfp4_kv_buffer,
+    )
+    from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    page_size, heads, head_dim, size = 16, 2, 128, 64
+    full_ids, swa_ids = [1, 3], [0, 2]
+    method = NVFP4KVCacheMethod(num_layers=4, device="cuda", page_size=page_size)
+    method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+    method.k_scales_gpu[3] = 4.0  # global layer 3 = full sub-pool layer 1
+    pool = SWAKVPool(
+        size=size,
+        size_swa=size,
+        page_size=page_size,
+        dtype=torch.float4_e2m1fn_x2,
+        head_num=heads,
+        head_dim=head_dim,
+        swa_attention_layer_ids=swa_ids,
+        full_attention_layer_ids=full_ids,
+        device="cuda",
+        quant_method=method,
+    )
+
+    torch.manual_seed(2)
+    k = torch.randn(8, heads, head_dim, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    loc = torch.arange(page_size, page_size + 8, device="cuda")
+    write_loc = KVWriteLoc(
+        loc, window_locs={SWAKVPool.WINDOW_SUB_POOL: loc}, physical=True
+    )
+    # Full layers go through SWAKVPool.set_kv_buffer, which drops the layer and
+    # leaves the sub-pool to map its index back through model_layer_ids.
+    # Sliding-window layers go through the router, which keeps the layer.
+    # Omitted scales must pick up the calibrated global scales.
+    for layer_id in full_ids:
+        pool.set_kv_buffer(SimpleNamespace(layer_id=layer_id), write_loc, k, v)
+    for layer_id in swa_ids:
+        pool.layer_router.layer(layer_id).store(
+            SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
+        )
+
+    native = {i: _trtllm_native_nvfp4_kv_buffer(pool, i) for i in (*full_ids, *swa_ids)}
+    for layer_id, (k_fp4, _, k_scale, _) in native.items():
+        assert k_fp4[loc].any(), layer_id
+        assert k_scale.view(torch.uint8).any(), layer_id
+    # Same input, global scale 4x larger: every block scale is ~4x smaller.
+    k_scale_1 = native[1][2].float()
+    k_scale_3 = native[3][2].float()
+    nonzero = k_scale_1 > 0
+    ratio = (k_scale_1[nonzero] / k_scale_3[nonzero]).median()
+    assert 3.5 < float(ratio) < 4.5
 
 
 if __name__ == "__main__":

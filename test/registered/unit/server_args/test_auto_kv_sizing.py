@@ -218,6 +218,13 @@ class TestAutoKVSizingDecision(CustomTestCase):
         self.assertFalse(_decide(env_switch=True, enable_kv_cache_sharding=True).active)
         self.assertFalse(_decide(env_switch=True, caller_set_mem_fraction=True).active)
 
+    def test_fp4_keeps_graph_reserve_even_with_opt_in(self):
+        """An eagerly allocated FP4 pool still needs room for graph capture."""
+        for dtype in ("nvfp4", "fp4_mx_block16"):
+            with self.subTest(dtype=dtype):
+                self.assertFalse(_decide(env_switch=True, kv_cache_dtype=dtype).active)
+        self.assertTrue(_decide(env_switch=True, kv_cache_dtype="fp8_e4m3").active)
+
     def test_unified_memory_capabilities_under_env_on(self):
         # Unified memory with DCP works under env=1; NIXL cannot register a
         # unified arena.

@@ -78,6 +78,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.kv_cache_dtype import check_fp4_hybrid_swa_supported
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -3167,6 +3168,19 @@ class KVCacheConfigurator:
             if self.kv_cache_dtype_str == "mxfp8"
             else mha_pool_class
         )
+        # FP4 recipes own packed data and block scales; both sub-pools share one
+        # method, whose per-layer global scales are indexed by global layer id.
+        # Only FP4 is wired here: other quant methods keep the existing pools.
+        quant_method = self._build_fp4_quant_method(
+            num_layers=self.layer_info.num_effective_layers
+        )
+        if quant_method is not None:
+            check_fp4_hybrid_swa_supported(
+                self.model_config,
+                native=quant_method.needs_native_fp4_scales()
+                and not quant_method.needs_dequant_workspace(),
+            )
+            kwargs["quant_method"] = quant_method
         # --kv-cache-dtype-skip-layers: the sliding-window sub-pool keeps the
         # model dtype while the full-attention sub-pool stores FP8.
         swa_dtype = self._kv_cache_dtype_skip_layers_swa_dtype()
@@ -3194,7 +3208,7 @@ class KVCacheConfigurator:
             size_swa=size_swa,
             page_size=self.pool_page_size,
             dtype=self.kv_cache_dtype,
-            post_capture_active=self.post_capture_kv_active,
+            post_capture_active=self.post_capture_kv_active and quant_method is None,
             head_num=self.model_config.get_num_kv_heads(
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),

@@ -24,7 +24,9 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
+    check_fp4_hybrid_swa_supported,
     mxfp8_kv_via_bf16,
+    swa_shares_full_kv_geometry,
 )
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
@@ -281,6 +283,22 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "the prefill dequant workspace."
             )
 
+        if cfg.dcp_size > 1:
+            raise ValueError("FP4 KV cache does not support --dcp-size > 1.")
+        if envs.SGLANG_USE_HND_KVCACHE.get():
+            raise ValueError("FP4 KV cache does not support SGLANG_USE_HND_KVCACHE.")
+        if not uses_mla:
+            model_config = model_config_of(server_args)
+            if model_config.is_hybrid_swa:
+                check_fp4_hybrid_swa_supported(
+                    model_config,
+                    native=(
+                        cfg.kv_cache_dtype == "nvfp4"
+                        and get_platform().is_sm100
+                        and prefill_backend == decode_backend == "trtllm_mha"
+                    ),
+                )
+
         # SM100 trtllm_mha owns physical, kernel-native NVFP4 scales. The
         # transfer and host-tier pools do not preserve that layout yet. Keep
         # these combinations fail-fast while allowing target verification to
@@ -406,6 +424,19 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "SM100 native NVFP4 with trtllm_mha does not yet support "
                 "hierarchical KV cache or LMCache because their host pools do "
                 "not preserve the physical block-scale layout."
+            )
+        # Native NVFP4 prefill raises on a CP batch (trtllm_mha forward_extend);
+        # stop here instead of on the first prompt long enough to shard.
+        if (
+            uses_sm100_trtllm_nvfp4
+            and prefill_backend == "trtllm_mha"
+            and cfg.enable_prefill_cp
+            and cfg.attn_cp_size > 1
+        ):
+            raise ValueError(
+                "SM100 native NVFP4 prefill with trtllm_mha does not yet support "
+                "prefill context parallelism (--enable-prefill-cp with "
+                f"--attn-cp-size {cfg.attn_cp_size})."
             )
 
         if prefill_backend != decode_backend and prefill_backend != "fa4":
@@ -544,16 +575,6 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
 KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS: frozenset = frozenset({"trtllm_mha"})
 
 
-def _swa_shares_full_kv_geometry(model_config: Any) -> bool:
-    """Whether sliding-window layers store K/V rows shaped like the full
-    layers'. The hybrid pool allocates both sub-pools with the full geometry."""
-    return (
-        model_config.get_swa_num_kv_heads(1) == model_config.get_num_kv_heads(1)
-        and model_config.swa_head_dim == model_config.head_dim
-        and model_config.swa_v_head_dim == model_config.v_head_dim
-    )
-
-
 def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     skip_layers = cfg.kv_cache_dtype_skip_layers
@@ -602,7 +623,7 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
         or use_mla_backend(server_args)
         or mambaish_config(model_config) is not None
         or model_config.is_hybrid_swa_compress
-        or not _swa_shares_full_kv_geometry(model_config)
+        or not swa_shares_full_kv_geometry(model_config)
     ):
         raise ValueError(
             f"{flag} supports only hybrid sliding-window models with "
