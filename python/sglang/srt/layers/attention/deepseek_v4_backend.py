@@ -153,6 +153,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_spec,
+    process_model_config,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import (
@@ -1435,6 +1436,13 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        # Keep short queries on the paged path on HIP (incorrect sparse
+        # results on MI355X). With prefill CP only V4.1's chunk cache is
+        # validated. Use the target config here, including for draft runners.
+        self._prefer_sparse_prefill = not get_platform().is_hip and (
+            not get_parallel().enable_prefill_cp
+            or process_model_config().hf_config.model_type == "deepseek_v41"
+        )
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         low_ratio_topk_selector = TopKSelector(
             self.dsa_topk_backend, device=self.device
@@ -3154,7 +3162,7 @@ class DeepseekV4AttnBackend(
             and (
                 cp_sparse_prefill
                 or num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
-                or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+                or self._prefer_sparse_prefill
             )
         )
 
@@ -5088,8 +5096,7 @@ class DeepseekV4AttnBackend(
         core_attn_metadata: DSV4AttnMetadata,
         attn_sink: torch.Tensor,
     ) -> torch.Tensor:
-        """_forward_prefill_sparse with an FP8 workspace and the SM90 Q8KV8 kernel;
-        SGLANG_DSV4_Q8KV8_PREFILL is a debug override on top of the CLI selection."""
+        """Sparse prefill with an FP8 workspace and the SM90 Q8KV8 kernel."""
 
         from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
             sparse_mla_q8kv8_prefill_fwd,
