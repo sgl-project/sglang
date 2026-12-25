@@ -28,6 +28,7 @@ class Dsv4NpuRoPE:
         self._tables: dict[
             tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        self._cos_sin_cache: dict[torch.device, torch.Tensor] = {}
 
     @classmethod
     def for_freqs(
@@ -114,6 +115,38 @@ class Dsv4NpuRoPE:
         else:
             self._tables[(dtype, self.freqs_cis.device)] = (cos, sin)
         return cos, sin
+
+    def ensure_cos_sin_cache(self, *, allow_build: bool = True) -> torch.Tensor:
+        """Return contiguous FP32 [max_pos, rope_dim] (cos | sin) table for FlashMLA."""
+        expected_shape = (self.freqs_cis.shape[0], self.freqs_cis.shape[1] * 2)
+        buf_name = "_npu_flashmla_cos_sin_cache"
+        if self.rotary_emb is not None:
+            cache = getattr(self.rotary_emb, buf_name, None)
+            if (
+                cache is not None
+                and tuple(cache.shape) == expected_shape
+                and cache.dtype == torch.float32
+                and cache.device == self.freqs_cis.device
+            ):
+                return cache
+        else:
+            cache = self._cos_sin_cache.get(self.freqs_cis.device)
+            if cache is not None and tuple(cache.shape) == expected_shape:
+                return cache
+
+        if not allow_build:
+            raise RuntimeError(
+                "NPU FlashMLA cos/sin cache is missing in a no-build path."
+            )
+
+        cache = torch.cat(
+            (self.freqs_cis.real.float(), self.freqs_cis.imag.float()), dim=-1
+        ).contiguous()
+        if self.rotary_emb is not None:
+            self._register_or_set_buffer(buf_name, cache)
+        else:
+            self._cos_sin_cache[self.freqs_cis.device] = cache
+        return cache
 
     def get_cos_sin(
         self,

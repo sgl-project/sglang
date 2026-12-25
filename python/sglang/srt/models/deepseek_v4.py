@@ -2197,17 +2197,19 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-            cos4_q, sin4_q = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                None,
-                cos4_q,
-                sin4_q,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
+            if not getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False):
+                if self.q_head_norm:
+                    q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                cos4_q, sin4_q = self._get_npu_rope_position_cache(
+                    forward_batch, positions, q.dtype, inverse=False
+                )
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    None,
+                    cos4_q,
+                    sin4_q,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
             if q_out is not None:
                 q_out.copy_(q)
             q.record_stream(stream_q)
@@ -2559,12 +2561,15 @@ class MQALayer(MqaAttentionBase):
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
+            fused_flashmla = getattr(
+                self.attn_mqa, "_v41f_fused_flashmla_call", False
+            )
             q_lora = self.q_norm(q_lora)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
+            if self.q_head_norm and not fused_flashmla:
                 q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
@@ -2576,13 +2581,23 @@ class MQALayer(MqaAttentionBase):
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
+            if fused_flashmla:
+                # Fused FlashMLA prefill applies Q-RoPE internally; only RoPE kv here.
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    kv.unsqueeze(1),
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+            else:
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
             kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
@@ -2966,6 +2981,30 @@ class MQALayer(MqaAttentionBase):
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
+        if _is_npu:
+            fused_flashmla_prefill = (
+                self.use_npu_arch35_mxfp8_wo_a
+                and envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_PREFILL.get()
+                and getattr(attn_backend, "use_dsv41_flashmla_prefill", False)
+                and q_padded is None
+                and not getattr(self.wo_a, "lora_active", False)
+                and not is_in_breakable_cuda_graph()
+                and not is_cp_active(forward_batch)
+                and not enable_decode_dp_for_prefill_cp
+                and self.n_local_heads in (64, 128)
+                and self.head_dim == 512
+                and x.shape[0] > 0
+                and attn_backend._dsv41_use_flashmla_prefill_for_batch(forward_batch)
+            )
+            self.attn_mqa._v41f_fused_flashmla_call = fused_flashmla_prefill
+            if fused_flashmla_prefill:
+                self.attn_mqa._v41f_positions = positions
+                self.attn_mqa._v41f_cos_sin = Dsv4NpuRoPE.for_freqs(
+                    self.freqs_cis, getattr(self, "rotary_emb", None)
+                ).ensure_cos_sin_cache()
+                self.attn_mqa._v41f_n_wv_group = self.n_local_groups
+                self.attn_mqa._v41f_enable_q_norm = bool(self.q_head_norm)
+                self.attn_mqa._v41f_rms_norm_eps = float(self.eps)
 
         q_rope_freqs = None
         if enable_decode_dp_for_prefill_cp:
@@ -3136,7 +3175,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
-            o = o[:, tp_slice, :]
+            if not isinstance(o, tuple):
+                o = o[:, tp_slice, :]
         o = self._project_wo_a(
             o,
             positions=positions,
@@ -3152,6 +3192,28 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
+        if _is_npu and self.use_npu_arch35_mxfp8_wo_a and isinstance(o, tuple):
+            # Fused FlashMLA prefill already applied inverse RoPE and emitted
+            # (out_fp8, out_sf) with two UE8M0 bytes packed per int16.
+            out_fp8, out_sf = o
+            o_scale = (
+                out_sf.contiguous()
+                .view(torch.uint8)
+                .view(out_fp8.shape[0], self.n_local_groups, -1, 2)
+                .view(torch.float8_e8m0fnu)
+            )
+            return npu_matmul_ops.transpose_quant_batchmatmul(
+                out_fp8,
+                self.wo_a.weight,
+                dtype=torch.bfloat16,
+                bias=None,
+                group_sizes=(0, 0, 32),
+                x1_scale=o_scale,
+                x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 1, 2),
+                perm_y=(1, 0, 2),
+            )
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
