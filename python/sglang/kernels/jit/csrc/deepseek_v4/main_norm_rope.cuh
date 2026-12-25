@@ -16,6 +16,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <type_traits>
 
 namespace sglang {
@@ -719,6 +720,8 @@ struct FusedQIndexerRopeHadamardQuantParams {
   const void* __restrict__ positions;  // (B,) PosT
   // Row stride for `weight` (caller passes the non-contiguous wk slice directly).
   int64_t weight_stride_batch;
+  // Number of cached positions in `rope_cache` (`rope_cache.size(0)`).
+  int64_t rope_cache_num_pos;
   uint32_t batch_size;
   uint32_t num_heads;
 };
@@ -759,8 +762,6 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
 
   const uint32_t batch_id = work_id / params.num_heads;
   const auto input_ptr = static_cast<const DType*>(params.q_input) + work_id * kHeadDim;
-  const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[batch_id]);
-  const auto rope_cache = params.rope_cache + position * kRopeDim;
 
   // Lane 0 prefetches the weight scalar for this (token, head) work item.
   // Weight is (B, num_heads) DType; we need one scalar per warp -- offload
@@ -768,6 +769,24 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   // is known (part 4).
 
   PDLWaitPrimary<kUsePDL>();
+  // Read `positions` after the PDL primary wait and guard `rope_cache` bounds
+  // on-device to avoid per-layer host synchronization or CUDA-graph breaks.
+  // All lanes of a warp share `batch_id`, so the trap is warp-uniform.
+  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[batch_id]);
+  if (position < 0 || position >= params.rope_cache_num_pos) {
+    if (lane_id == 0) {
+      printf(
+          "fused_q_indexer_rope_hadamard_quant: position %lld out of range [0, %lld)\n",
+          static_cast<long long>(position),
+          static_cast<long long>(params.rope_cache_num_pos));
+    }
+#ifndef USE_ROCM
+    __trap();
+#else
+    __builtin_trap();
+#endif
+  }
+  const auto rope_cache = params.rope_cache + position * kRopeDim;
   Float4 data, freq, freq_sin;
   const uint32_t head_id = work_id - batch_id * params.num_heads;
   const auto weight_val =
@@ -911,7 +930,8 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         .with_dtype<float>()
         .with_device(device_)
         .verify(weights_out);
-    TensorMatcher({-1, kRopeDim})  //
+    auto num_pos = SymbolicSize{"rope_cache_num_pos"};
+    TensorMatcher({num_pos, kRopeDim})  //
         .with_dtype<float>()
         .with_device(device_)
         .verify(rope_cache);
@@ -924,6 +944,7 @@ struct FusedQIndexerRopeHadamardQuantKernel {
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     const auto num_heads = static_cast<uint32_t>(H.unwrap());
     if (batch_size == 0) return;
+    RuntimeCheck(num_pos.unwrap() > 0, "rope_cache must be non-empty when batch_size > 0");
 
     // The kernel computes row pointers as `base + work_id * kHeadDim`, so
     // both inputs must be contiguous in (batch, head, elem) order.
@@ -946,6 +967,7 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         .rope_cache = static_cast<const float*>(rope_cache.data_ptr()),
         .positions = positions.data_ptr(),
         .weight_stride_batch = weight.stride(0),
+        .rope_cache_num_pos = num_pos.unwrap(),
         .batch_size = batch_size,
         .num_heads = num_heads,
     };
