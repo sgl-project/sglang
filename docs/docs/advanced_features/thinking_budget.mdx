@@ -40,7 +40,7 @@ These are hints to the model, not token guarantees. The model can overshoot the 
 Launch the server with `--enable-strict-thinking` and a reasoning parser:
 
 ```bash Launch with strict thinking
-python -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-32B \
     --host 0.0.0.0 \
     --reasoning-parser qwen3 \
@@ -102,7 +102,7 @@ print(response.choices[0].message.content)
 When the grammar backend cannot be used, a custom logit processor can enforce the budget instead. Launch the server with `--enable-custom-logit-processor`:
 
 ```bash Launch with custom logit processors
-python -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-32B \
     --host 0.0.0.0 \
     --reasoning-parser qwen3 \

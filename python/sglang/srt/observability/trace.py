@@ -88,6 +88,29 @@ def set_global_trace_level(level: int):
     get_resources().trace_level = level
 
 
+def get_request_trace_level(external_trace_header: Optional[Dict[str, str]]) -> int:
+    """One request's level: the caller's `tracestate: sglang-trace-level=<level>`,
+    else the global.
+
+    Callers can pick only on servers started with
+    SGLANG_ENABLE_REQUEST_TRACE_LEVEL=1, and never while the global level is 0,
+    which keeps tracing off for everyone.
+    The value travels in the request's W3C trace context, so every server that
+    handles the request (prefill and decode in PD mode) uses the same level.
+    """
+    level = None
+    if (
+        external_trace_header
+        and envs.SGLANG_ENABLE_REQUEST_TRACE_LEVEL.get()
+        and get_global_trace_level() > 0
+    ):
+        caller = trace.get_current_span(
+            _trace_context_propagator.extract(external_trace_header)
+        ).get_span_context()
+        level = caller.trace_state.get("sglang-trace-level")
+    return int(level) if level and level.isdecimal() else get_global_trace_level()
+
+
 @dataclass
 class TraceThreadInfo:
     host_id: str
@@ -127,8 +150,8 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
     """Custom ID generator with support for pre-setting the next span ID.
 
     Why custom IDs are needed:
-      The default IdGenerator may produce duplicate trace IDs across
-      multiple TP scheduler processes.
+      IDs are drawn from the OS entropy pool. A PRNG may produce duplicate
+      IDs across scheduler processes forked or seeded at the same moment.
 
     Preset mechanism (used by async tracing):
       When SGLANG_TRACE_ASYNC=1, span creation is deferred to an exporter
@@ -147,14 +170,10 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
 
     # Thread-local storage for the next span ID to use preset.
     _preset_local = threading.local()
-
-    def __init__(self):
-        super().__init__()
-        self.local_random = random.Random()
-        self.local_random.seed(time.time())
+    _random = random.SystemRandom()
 
     def generate_trace_id(self) -> int:
-        return self.local_random.getrandbits(64)
+        return self._nonzero_bits(128)
 
     def generate_span_id(self) -> int:
         # If a preset span ID was injected, consume it (one-shot).
@@ -162,7 +181,13 @@ class TraceCustomIdGenerator(id_generator.IdGenerator):
         if preset is not None:
             self._preset_local.span_id = None
             return preset
-        return self.local_random.getrandbits(64)
+        return self._nonzero_bits(64)
+
+    def _nonzero_bits(self, bits: int) -> int:
+        # An all-zero ID is invalid in W3C trace context.
+        while True:
+            if value := self._random.getrandbits(bits):
+                return value
 
     @classmethod
     def preset_next_span_id(cls, span_id: int):
@@ -358,7 +383,9 @@ class TraceReqContext:
     ):
         self.rid: str = str(rid)
         self.trace_level = (
-            trace_level if trace_level is not None else get_global_trace_level()
+            trace_level
+            if trace_level is not None
+            else get_request_trace_level(external_trace_header)
         )
         self.tracing_enable: bool = opentelemetry_initialized and self.trace_level > 0
 
@@ -858,7 +885,12 @@ class TraceNullContext:
 
 class SpanAttributes:
     # Attribute names copied from here to avoid version conflicts:
-    # https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/gen-ai-spans.md
+    # https://github.com/open-telemetry/semantic-conventions-genai
+    GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"
+    GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
+    GEN_AI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
+    GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS = "gen_ai.usage.cache_read.input_tokens"
+    # Deprecated in the conventions; still emitted so existing dashboards keep working.
     GEN_AI_USAGE_COMPLETION_TOKENS = "gen_ai.usage.completion_tokens"
     GEN_AI_USAGE_PROMPT_TOKENS = "gen_ai.usage.prompt_tokens"
     GEN_AI_USAGE_CACHED_TOKENS = "gen_ai.usage.cached_tokens"
