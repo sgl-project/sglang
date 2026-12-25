@@ -13,6 +13,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
+from sglang.srt.layers.attention.linear.kernels.kda_b12x_prefill import (
+    FlashInferB12xKDAPrefillKernel,
+)
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
     FlashInferKDAPrefillKernel,
 )
@@ -174,6 +177,210 @@ class TestFlashInferKDAPrefillDispatch(CustomTestCase):
 
         self.assertEqual(flashinfer_kernel.calls, 1)
         self.assertEqual(triton_kernel.calls, 0)
+
+
+class _FakeB12xSuite:
+    """Stand-in enforcing the ``flashinfer.experimental.b12x.sequence.kda_prefill``
+    plan / bind / run tensor contract without importing GPU vendor modules."""
+
+    class PreparedCall:
+        def __init__(self, run):
+            self.run = run
+
+    class Caps:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    def __init__(self, *, fail_bind: bool = False):
+        self.fail_bind = fail_bind
+        self.plan_calls = 0
+        self.bind_calls = 0
+        self.run_calls = 0
+        self.prepared = False
+
+    def prepare_default(self, req):
+        self.prepared = True
+        req[1](None)
+
+    def invocation_from_tensors(self, *, A_log, dt_bias, initial_state_indices):
+        if A_log.ndim != 1 or A_log.dtype != torch.float32:
+            raise RuntimeError("A_log must be 1D float32")
+        if dt_bias.ndim != 2 or dt_bias.dtype != torch.float32:
+            raise RuntimeError("dt_bias must be 2D float32")
+        if initial_state_indices.dtype != torch.int32:
+            raise RuntimeError("initial_state_indices must be int32")
+        return (A_log.shape, dt_bias.shape)
+
+    def plan(self, caps, *, invocation):
+        self.plan_calls += 1
+        suite = self
+
+        class _Plan:
+            def request(self, *, name, prepare_call):
+                return (name, prepare_call)
+
+            def scratch_specs(self):
+                class _Spec:
+                    nbytes = 4096
+
+                return [_Spec()]
+
+        _ = (caps, invocation, suite)
+        return _Plan()
+
+    def bind(self, plan_obj, **kw):
+        self.bind_calls += 1
+        if self.fail_bind:
+            raise RuntimeError("unsupported b12x head count")
+        if kw["q"].ndim != 3 or kw["raw_g"].shape != kw["q"].shape:
+            raise RuntimeError("b12x expects 3D packed q/k/v/raw_g")
+        if kw["dt_bias"].shape != (kw["q"].shape[1], kw["q"].shape[2]):
+            raise RuntimeError("b12x expects [H, K] float32 dt_bias")
+        return kw
+
+    def run(self, bound, *, lower_bound, max_live_tokens, max_live_seqs):
+        self.run_calls += 1
+        assert -5.0 <= lower_bound < 0.0
+        assert int(bound["num_tokens"].item()) == max_live_tokens
+        assert int(bound["num_seqs"].item()) == max_live_seqs
+        bound["output"].copy_(bound["v"] + 1.0)
+        slots = bound["final_state_indices"].long()
+        bound["recurrent_state"][slots] += 2.0
+
+
+class TestFlashInferB12xKDAPrefill(CustomTestCase):
+    def test_sm12x_dispatcher_selects_b12x_prefill_kernel(self):
+        with (
+            patch(
+                "sglang.srt.layers.attention.linear.kda_backend.is_cuda",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.attention.linear.kda_backend._is_sm12x_cuda_device",
+                return_value=True,
+            ),
+        ):
+            dispatcher = KDAKernelDispatcher(
+                decode_backend=LinearAttnKernelBackend.TRITON,
+                prefill_backend=LinearAttnKernelBackend.FLASHINFER,
+                verify_backend=LinearAttnKernelBackend.TRITON,
+            )
+        self.assertIsInstance(dispatcher.extend_kernel, FlashInferB12xKDAPrefillKernel)
+        self.assertFalse(dispatcher.extend_kernel.uses_state_checkpoints)
+        self.assertTrue(dispatcher.extend_kernel.supports_track_state_snapshot)
+
+    def test_rejects_non_sm12x_device_capability(self):
+        with self.assertRaisesRegex(ValueError, "SM120/SM121"):
+            FlashInferB12xKDAPrefillKernel(
+                triton_fallback=_RecordingKernel(), device_capability=(9, 0)
+            )
+
+    def test_untracked_prefill_runs_b12x_and_caches_plan(self):
+        triton_fallback = _RecordingKernel()
+        kernel = FlashInferB12xKDAPrefillKernel(
+            triton_fallback=triton_fallback, device_capability=(12, 1)
+        )
+        fake = _FakeB12xSuite()
+        inputs = _make_inputs(num_tokens=64, seq_lens=[32, 32])
+        inputs["v"].fill_(3.0)
+
+        with patch(
+            "sglang.srt.layers.attention.linear.kernels.kda_b12x_prefill._load_b12x_kda_prefill",
+            return_value=(fake, fake),
+        ):
+            out1 = kernel.extend(
+                inputs["q"],
+                inputs["k"],
+                inputs["v"],
+                inputs["g"],
+                inputs["beta"],
+                ssm_states=inputs["ssm_states"],
+                cache_indices=inputs["cache_indices"],
+                query_start_loc=inputs["query_start_loc"],
+                A_log=torch.zeros(H),
+                dt_bias=torch.zeros(H * K),
+                lower_bound=-5.0,
+                beta_is_raw=True,
+            )
+            out2, h2 = kernel.extend(
+                inputs["q"],
+                inputs["k"],
+                inputs["v"],
+                inputs["g"],
+                inputs["beta"],
+                ssm_states=inputs["ssm_states"],
+                cache_indices=inputs["cache_indices"],
+                query_start_loc=inputs["query_start_loc"],
+                A_log=torch.zeros(H),
+                dt_bias=torch.zeros(H * K),
+                lower_bound=-5.0,
+                beta_is_raw=True,
+                return_intermediate_states=True,
+            )
+
+        self.assertTrue(fake.prepared)
+        self.assertEqual(fake.plan_calls, 1)
+        self.assertEqual(fake.bind_calls, 2)
+        self.assertEqual(fake.run_calls, 2)
+        self.assertEqual(triton_fallback.calls, 0)
+        self.assertTrue(torch.all(out1 == 4.0))
+        self.assertTrue(torch.all(out2 == 4.0))
+        self.assertEqual(tuple(h2.shape), (1, 0, H, V, K))
+        self.assertTrue(torch.all(inputs["ssm_states"][1:3] == 4.0))
+
+    def test_tracked_or_failed_bind_routes_to_triton_without_state_corruption(self):
+        triton_fallback = _RecordingKernel()
+        kernel = FlashInferB12xKDAPrefillKernel(
+            triton_fallback=triton_fallback, device_capability=(12, 0)
+        )
+        fake = _FakeB12xSuite(fail_bind=True)
+        inputs = _make_inputs(num_tokens=64, seq_lens=[64])
+
+        # 1) Interior track snapshot bypasses b12x directly.
+        out_tracked, _ = kernel.extend(
+            inputs["q"],
+            inputs["k"],
+            inputs["v"],
+            inputs["g"],
+            inputs["beta"],
+            ssm_states=inputs["ssm_states"],
+            cache_indices=inputs["cache_indices"],
+            query_start_loc=inputs["query_start_loc"],
+            A_log=torch.zeros(H),
+            dt_bias=torch.zeros(H * K),
+            lower_bound=-5.0,
+            beta_is_raw=True,
+            return_intermediate_states=True,
+            track_ssm_h_src=torch.tensor([0]),
+        )
+        self.assertEqual(tuple(out_tracked.shape), (1, 64, H, V))
+        self.assertEqual(fake.bind_calls, 0)
+        self.assertEqual(triton_fallback.calls, 1)
+
+        # 2) Bind failure falls back cleanly before run() mutates ssm_states.
+        with patch(
+            "sglang.srt.layers.attention.linear.kernels.kda_b12x_prefill._load_b12x_kda_prefill",
+            return_value=(fake, fake),
+        ):
+            out_fb, _ = kernel.extend(
+                inputs["q"],
+                inputs["k"],
+                inputs["v"],
+                inputs["g"],
+                inputs["beta"],
+                ssm_states=inputs["ssm_states"],
+                cache_indices=inputs["cache_indices"],
+                query_start_loc=inputs["query_start_loc"],
+                A_log=torch.zeros(H),
+                dt_bias=torch.zeros(H * K),
+                lower_bound=-5.0,
+                beta_is_raw=True,
+            )
+        self.assertEqual(tuple(out_fb.shape), (1, 64, H, V))
+        self.assertEqual(fake.bind_calls, 1)
+        self.assertEqual(fake.run_calls, 0)
+        self.assertEqual(triton_fallback.calls, 2)
+        self.assertEqual(float(inputs["ssm_states"].abs().sum().item()), 0.0)
 
 
 if __name__ == "__main__":
