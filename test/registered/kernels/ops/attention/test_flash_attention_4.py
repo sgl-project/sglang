@@ -21,13 +21,9 @@ from sglang.kernels.ops.attention.flash_attention_v4 import (
 from sglang.kernels.ops.attention.flash_attention_v4 import (
     make_image_mask_mod,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import (
-    clear_shear_bias_workspace,
-)
 from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+    TensorwiseScales,
     _flash_attn_fwd,
-    _shear_bias_empty,
-    _shear_bias_workspace,
 )
 from sglang.kernels.ops.attention.flash_attn.cute.testing import (
     construct_chunk_mask,
@@ -48,6 +44,14 @@ skip_condition = torch.cuda.get_device_capability() < (10, 0)
 
 
 def test_shear_bias_workspace_is_stream_local_and_clearable():
+    from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
+        clear_shear_bias_workspace,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute_legacy.interface import (
+        _shear_bias_empty,
+        _shear_bias_workspace,
+    )
+
     clear_shear_bias_workspace()
     stream_a = torch.cuda.Stream()
     stream_b = torch.cuda.Stream()
@@ -1676,7 +1680,7 @@ class TestFlashAttention4SM90(CustomTestCase):
                 inputs = _gemma4_fp8_kv_inputs(
                     lengths, q_len, page_size, seed=q_len, dim=dim
                 )
-                out, _ = _flash_attn_fwd(
+                out, *_ = _flash_attn_fwd(
                     inputs["q"],
                     inputs["k"],
                     inputs["v"],
@@ -1687,8 +1691,9 @@ class TestFlashAttention4SM90(CustomTestCase):
                     softmax_scale=1.0,
                     causal=True,
                     window_size_left=window,
-                    k_descale=inputs["k_descale"],
-                    v_descale=inputs["v_descale"],
+                    scales=TensorwiseScales(
+                        k=inputs["k_descale"], v=inputs["v_descale"]
+                    ),
                     num_splits=splits,
                     intra_wg_overlap=overlap,
                 )
@@ -1943,6 +1948,74 @@ class TestFlashAttention4SM90(CustomTestCase):
                 ]
                 torch.testing.assert_close(outs[0], outs[1], atol=1e-2, rtol=1e-2)
 
+    def test_hd256_strided_paged_kv_read_in_place(self):
+        """An hd256 paged KV cache that is a strided view is read in place.
+
+        In the unified-memory pool one token slot holds the K and V of several
+        layers, so a layer's cache is a view whose token stride is the whole
+        slot. The SM90 kernel reads the real strides: the output matches a
+        dense copy bit for bit, and the call allocates no copy of the cache.
+        """
+        torch.manual_seed(0)
+        pages, page_size, kv_heads, dim, layers = 512, 64, 8, 256, 4
+        cell = kv_heads * dim
+        slot = 2 * layers * cell
+        band = torch.empty(
+            pages * page_size * slot, dtype=torch.uint8, device="cuda"
+        ).random_(0, 256)
+        band &= 0xBF  # |x| < 2, never an e4m3 NaN encoding
+        band = band.view(torch.float8_e4m3fn)
+        shape, stride = (
+            (pages, page_size, kv_heads, dim),
+            (page_size * slot, slot, dim, 1),
+        )
+        k = band.as_strided(shape, stride, 2 * cell)
+        v = band.as_strided(shape, stride, 3 * cell)
+        self.assertFalse(k.is_contiguous())
+
+        lengths, q_len, q_heads = (9, 1100, 3000), 8, 16
+        batch = len(lengths)
+        pages_per_seq = (max(lengths) + page_size - 1) // page_size
+        table = (
+            torch.randperm(pages, device="cuda")[: batch * pages_per_seq]
+            .view(batch, pages_per_seq)
+            .int()
+        )
+        q = torch.randn(
+            batch * q_len, q_heads, dim, device="cuda", dtype=torch.bfloat16
+        )
+        descale = torch.ones(batch, kv_heads, device="cuda", dtype=torch.float32)
+
+        def run(k_cache, v_cache):
+            return flash_attn_with_kvcache_v4(
+                q=q,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                cache_seqlens=torch.tensor(lengths, device="cuda", dtype=torch.int32),
+                page_table=table,
+                cu_seqlens_q=torch.arange(
+                    0, (batch + 1) * q_len, q_len, device="cuda"
+                ).int(),
+                max_seqlen_q=q_len,
+                softmax_scale=dim**-0.5,
+                causal=True,
+                window_size=(1023, 0),
+                k_descale=descale,
+                v_descale=descale,
+            )
+
+        dense = run(k.contiguous(), v.contiguous())
+        run(k, v)  # compile outside the measured call
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        out = run(k, v)
+        torch.cuda.synchronize()
+        extra = torch.cuda.max_memory_allocated() - base
+        self.assertTrue(torch.equal(out, dense))
+        # a dense copy of K alone takes k.numel() bytes (fp8)
+        self.assertLess(extra, k.numel() // 4)
+
     def test_image_mask(self):
         """Future tokens are visible only within one image, also after a prefix.
 
@@ -2027,6 +2100,55 @@ class TestFlashAttention4SM90(CustomTestCase):
                     torch.testing.assert_close(
                         out.float(), torch.cat(refs), atol=0.01, rtol=0.01
                     )
+
+
+def test_sm100_masked_block_uses_hardware_exp2():
+    """Masked SM100 K-blocks (mask_fn is not None) must use hardware exp2, not ex2_emulation_2.
+
+    For a single-block non-causal call (seqlen_k <= 128), n_block == n_block_max - 1 is always
+    masked with mask_seqlen=True, so the default SM100 config (ex2_emu_freq > 0) must agree
+    bit-for-bit with ex2_emu_freq=0.
+    """
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("Requires an SM100 (B200) GPU with ex2 emulation enabled")
+
+    from dataclasses import replace
+
+    from sglang.kernels.ops.attention.flash_attn.cute.config import (
+        FwdHeuristicInputs,
+        select_fwd_config,
+    )
+    from sglang.kernels.ops.attention.flash_attn.cute.interface import _flash_attn_fwd
+
+    torch.manual_seed(0)
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    for seqlen_k in (77, 128):
+        q = torch.randn(1, 512, 24, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, seqlen_k, 24, 128, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(1, seqlen_k, 24, 128, device="cuda", dtype=torch.bfloat16)
+        inputs = FwdHeuristicInputs(
+            device_arch=100,
+            num_sms=num_sms,
+            dtype="bfloat16",
+            head_dim=128,
+            head_dim_v=128,
+            num_heads=24,
+            num_heads_kv=24,
+            batch_size=1,
+            total_q=512,
+            total_k=seqlen_k,
+            max_seqlen_q=512,
+            max_seqlen_k=seqlen_k,
+        )
+        cfg_default = select_fwd_config(inputs)
+        assert cfg_default.ex2_emu_freq > 0
+        cfg_hw = replace(cfg_default, ex2_emu_freq=0, ex2_emu_start_frg=0)
+        out_default = _flash_attn_fwd(q, k, v, causal=False, config=cfg_default)[0]
+        out_hw = _flash_attn_fwd(q, k, v, causal=False, config=cfg_hw)[0]
+        assert torch.equal(out_default, out_hw), (
+            f"seqlen_k={seqlen_k}: masked block diverged from hardware exp2 "
+            f"(max_diff={(out_default.float() - out_hw.float()).abs().max().item():.6f})"
+        )
 
 
 if __name__ == "__main__":

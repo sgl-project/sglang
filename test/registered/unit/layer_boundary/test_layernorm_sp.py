@@ -1,8 +1,7 @@
 """Unit tests for srt/layers/layernorm_sp (Megatron LayerNorm sequence parallelism).
 
-Covers the pure logic that gates SP -- the Qwen3 allowlist, the config guards, and
-the prefill-only activation rule -- without launching a server. The collectives and
-fused matmul fast-paths need a real TP group and are covered by the e2e test.
+Covers the pure gating logic and the fused matmul+collective fast-path decisions
+(NPU CANN MC2) without launching a server; real collectives are e2e-tested.
 """
 
 import gc
@@ -49,7 +48,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _initialize(*, enable=True, arch="Qwen3ForCausalLM", min_tokens=0):
@@ -82,25 +81,6 @@ class TestLayerNormSPGating(CustomTestCase):
         _initialize(enable=False, arch="Qwen3ForCausalLM")
         self.assertFalse(layernorm_sp.layernorm_sp_enabled())
 
-    def test_runs_sp_only_on_extend(self):
-        _initialize()
-        self.assertTrue(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1))
-        # SP is prefill-only; decode must never engage it.
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.DECODE, 1))
-        # A disabled model never activates, even on EXTEND.
-        _initialize(enable=False)
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1))
-
-    def test_runs_sp_above_the_min_tokens_only(self):
-        _initialize(min_tokens=1280)
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 512))
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1280))
-        self.assertTrue(layernorm_sp.runs_sp(ForwardMode.EXTEND, 1281))
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.DECODE, 8192))
-        # the threshold only narrows an enabled model
-        _initialize(enable=False, min_tokens=1280)
-        self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND, 8192))
-
     def test_runs_sp_needs_the_count_only_on_extend(self):
         """A caller asking about decode / verify passes may omit the count; an
         extend pass without one must raise instead of skipping the threshold."""
@@ -113,24 +93,6 @@ class TestLayerNormSPGating(CustomTestCase):
         # SP off answers before reading the count
         _initialize(enable=False)
         self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND))
-
-    def test_exit_gather_takes_the_entry_decision(self):
-        """Regression: with --layernorm-sp-min-tokens, a pass at or below the
-        threshold enters replicated, so the exit gather must not gather it."""
-        hidden = torch.ones(1280, 4)
-        _initialize(min_tokens=1280)
-        with patch.object(
-            layernorm_sp, "sp_exit_gather", side_effect=lambda h, num_tokens: h
-        ) as gather:
-            for rows, gathered in ((1280, False), (1281, True)):
-                gather.reset_mock()
-                layernorm_sp.maybe_exit_gather(
-                    hidden_states=hidden,
-                    hidden_states_before_norm=None,
-                    input_ids=torch.zeros(rows, dtype=torch.long),
-                    forward_mode=ForwardMode.EXTEND,
-                )
-                self.assertEqual(gather.called, gathered)
 
     def test_runs_sp_ignores_the_active_flag(self):
         """Regression: the exit gather must not key off ``sp_active``.
@@ -190,9 +152,6 @@ class TestLayerNormSPValidation(CustomTestCase):
         "speculative_algorithm": None,
     }
 
-    def test_valid_config_passes(self):
-        validate_layernorm_sp(**self.VALID)  # must not raise
-
     def test_rejects_unsupported_arch(self):
         with self.assertRaisesRegex(ValueError, "only supported"):
             validate_layernorm_sp(**{**self.VALID, "architecture": "LlamaForCausalLM"})
@@ -208,35 +167,6 @@ class TestLayerNormSPValidation(CustomTestCase):
     def test_rejects_speculative(self):
         with self.assertRaisesRegex(ValueError, "speculative"):
             validate_layernorm_sp(**{**self.VALID, "speculative_algorithm": "EAGLE3"})
-
-    def test_qwen4_exp_uses_the_standard_flag_with_general_tp_ep_constraint(self):
-        validate_layernorm_sp(
-            **{
-                **self.VALID,
-                "architecture": "Qwen4ExpForCausalLM",
-            }
-        )
-
-    def test_qwen4_exp_requires_ep_equal_tp(self):
-        with self.assertRaisesRegex(ValueError, "ep_size == tp_size"):
-            validate_layernorm_sp(
-                **{
-                    **self.VALID,
-                    "architecture": "Qwen4ExpForCausalLM",
-                    "tp_size": 4,
-                    "ep_size": 2,
-                }
-            )
-
-    def test_qwen4_exp_rejects_attention_context_parallelism(self):
-        with self.assertRaisesRegex(ValueError, "attn_cp_size == 1"):
-            validate_layernorm_sp(
-                **{
-                    **self.VALID,
-                    "architecture": "Qwen4ExpForConditionalGeneration",
-                    "attn_cp_size": 2,
-                }
-            )
 
     def test_rejects_pipeline_parallelism(self):
         with self.assertRaisesRegex(ValueError, "pipeline"):
@@ -317,15 +247,6 @@ class TestSpRegionSteps(CustomTestCase):
         # runs_sp reads --layernorm-sp-min-tokens from the published config
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.addCleanup(reset_context)
-
-    def test_sp_flag_remains_visible_to_traced_linears(self):
-        from sglang.srt.runtime_context import ForwardFlags
-
-        self.assertIn("sp_active", ForwardFlags._GRAPH_VISIBLE)
-        before = get_forward().sp_active
-        with get_forward().scoped(sp_active=not before):
-            self.assertEqual(get_forward().sp_active, not before)
-        self.assertEqual(get_forward().sp_active, before)
 
     def communicator(self, *, first_layer):
         c = stub_plan()

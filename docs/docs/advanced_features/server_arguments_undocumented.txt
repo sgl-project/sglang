@@ -17,19 +17,16 @@
 --disaggregation-enable-kv-checksum
 --dsa-paged-mqa-logits-backend
 --dsv4-attn-backend
---dwdp-size
 --elastic-ep-initial-size
 --elastic-ep-join-mode
 --elastic-ep-join-rank-offset
 --elastic-ep-scale-timeout
---enable-cp-decode-attn-tp
 --enable-decoder-swa-bounded-replay
 --enable-dense-mlp-attn-tp
 --enable-dsa-cache-layer-split
 --enable-dsa-fused-indexer
 --enable-encoder-swa-bounded-replay
 --enable-flexkv
---enable-lean-attention
 --enable-linear-replayssm
 --enable-linear-replayssm-spec
 --enable-linker-mla-dedup
@@ -37,7 +34,6 @@
 --enable-response-store
 --enable-scattered-sconv
 --enable-session-radix-cache
---enable-shared-experts-attn-tp
 --enable-tp-lm-head-all-to-all
 --enable-w4a4-mxfp4-megamoe
 --flexkv-config-file
@@ -57,7 +53,6 @@
 --mm-feature-transport
 --mm-global-cache-backend
 --mm-io-worker-num
---mm-preprocess-cache-size-mb
 --mm-processor-worker-num
 --otlp-service-name
 --prefill-kv-cache-dequant-dtype
@@ -66,7 +61,6 @@
 --return-input-ids
 --return-output-ids
 --sampling-mask-max-tokens
---shared-experts-tp-size
 --sidecar
 --sidecar-args
 --spec-trace-dir
@@ -86,3 +80,4 @@
 --weight-cache-mode
 --weight-cache-socket
 --weight-cache-timeout
+--weight-cache-transport

@@ -1,0 +1,95 @@
+---
+title: Ling-3.3-flash
+description: "Deploy Ling-3.3-flash, a 560B FP8 vision-language MoE, with SGLang on NVIDIA GB300, B200 or H200 GPUs. Configure DSpark, HiCache and disaggregated serving."
+tag: NEW
+modalities: [text]
+capabilities: [vlm, mllm, moe, reasoning, tool-calling]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang and prepare the checkpoints">
+
+Pull the Day-0 image on your NVIDIA GPU host. Select **Docker** to launch from the host or run the **Python** command inside the image.
+
+```bash Command
+docker pull lmsysorg/sglang:ling-3.3-flash
+```
+
+The server loads `inclusionAI/Ling-3.3-flash`. Review the checkpoint code before launch because `BailingMM2Processor` requires `--trust-remote-code`.
+
+</Accordion>
+
+Start with **Spec Decode → Off** for standard decoding or select **DSpark** to use the draft model. Both modes were verified on 4× GB300 at TP4. The 8× B200 and 8× H200 TP8 recipes have not been tested on hardware.
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/inclusionAI/ling-3.3-flash.jsx";
+
+<Deployment config={config} />
+
+## Playground
+
+Use the Playground to add HiCache or split prefill and decode. The verification badges cover single-node serving without these overrides.
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
+## 1. Model introduction
+
+Ling-3.3-flash is a 560B-parameter FP8 mixture-of-experts model for text and image inputs. Its 72 language layers combine Kimi Delta Attention (KDA) with compressed sparse attention (CSA). The recipes use `--reasoning-parser auto` and `--tool-call-parser auto` to detect the parsers from the chat template.
+
+The native context window is **1M tokens (1,048,576)**. For very long prompts, size the KV cache pool and tensor parallelism for the combined prompt and output lengths at your expected concurrency.
+
+## 2. Configuration tips
+
+**GB300 (SM103)** requires `--bf16-gemm-backend torch` to keep BF16 matrix multiplication on the Torch path. Keep deterministic and batch-invariant inference disabled. This setting is independent of the FlashInfer draft attention backend.
+
+**Spec Decode → DSpark** loads `inclusionAI/Ling-3.3-flash-dspark` with FlashInfer draft attention.
+The recipe uses `--speculative-dspark-block-size 4 --speculative-num-draft-tokens 5` to reduce the draft block size by 20% because the checkpoint defaults (`5` / `6`) yielded 2.6% lower geometric mean throughput across eight 4× GB300 workloads with nearly identical acceptance length.
+
+### Benchmarks on 4× GB300 at TP4
+
+On the full OpenAI GSM8K test set, standard decoding answered **1,275 of 1,319 questions correctly (96.66%)** and DSpark answered **1,273 of 1,319 (96.51%)**. Both runs used greedy decoding with thinking off, a 768-token output limit and 32 concurrent requests.
+
+All 56 functional checks passed across the test runs. They covered reasoning on and off, streaming and non-streaming responses, single and parallel tool calls, tool results returned in reverse order, and questions about one or two images.
+
+Both modes retrieved the exact eight-digit value from uncached 16K, 32K and 64K prompts. Only standard decoding was tested at 128K, where it returned the correct value in 4.28 seconds end to end. These tests did not cover the full 1M context window.
+
+To reproduce the benchmark settings, add `--chunked-prefill-size 8192 --max-running-requests 32 --mem-fraction-static 0.90` to the generated command. The DSpark runs used `--speculative-dspark-block-size 4 --speculative-num-draft-tokens 5`.
+
+Each streaming request generated 512 tokens with no cached input tokens. The table shows aggregate output tokens per second across all four GPUs, averaged geometrically over four paired rounds. DSpark's geometric mean speedup across the eight workloads was **1.36×**.
+
+<table style={{width: "100%", textAlign: "left"}}>
+  <thead><tr><th>Input tokens</th><th>Concurrency</th><th>Target (tok/s)</th><th>DSpark (tok/s)</th><th>Speedup</th></tr></thead>
+  <tbody>
+    <tr><td>1K</td><td>1</td><td>124.9</td><td>201.7</td><td>1.61×</td></tr>
+    <tr><td>1K</td><td>8</td><td>729.1</td><td>925.5</td><td>1.27×</td></tr>
+    <tr><td>1K</td><td>16</td><td>1163.4</td><td>1438.0</td><td>1.24×</td></tr>
+    <tr><td>1K</td><td>32</td><td>1776.0</td><td>2105.6</td><td>1.19×</td></tr>
+    <tr><td>8K</td><td>1</td><td>122.1</td><td>204.4</td><td>1.67×</td></tr>
+    <tr><td>8K</td><td>4</td><td>365.4</td><td>495.7</td><td>1.36×</td></tr>
+    <tr><td>32K</td><td>1</td><td>103.0</td><td>151.6</td><td>1.47×</td></tr>
+    <tr><td>32K</td><td>4</td><td>236.6</td><td>279.5</td><td>1.18×</td></tr>
+  </tbody>
+</table>
+
+## 3. Advanced usage
+
+### HiCache
+
+Select **HiCache → Enable** to add `--enable-hierarchical-cache`. Keep **Host memory (L2)** for local reuse, or select **File (L3)** for local disk. For **Mooncake (L3)**, [start a Mooncake store](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake) with TCP transport and allocated storage, then set the master and metadata endpoints in the Playground. The generated command adds `--hicache-storage-backend mooncake`.
+
+<Tip>
+For prompt-prefix reuse with **HiCache + DSpark** near 64-token page or 256-token tracking boundaries, add `--hybrid-cache-checkpoints-level 3` to publish the prefill checkpoint before decoding. In separate cache tests, this restored both previously missed prefixes on File L3. With standard decoding, L2, File L3 and Mooncake Direct each restored 12/12 test prefixes.
+</Tip>
+
+### Prefill and decode disaggregation
+
+Use two hosts with matching GPU layouts and [Mooncake transfer](/docs/advanced_features/pd_disaggregation) configured. For GB300, allocate four GPUs per host. If you use RDMA, expose the network devices to both containers. In **PD Disagg**, select **Prefill** on the first host (`--disaggregation-mode prefill`, port 30000) and **Decode** on the second (`--disaggregation-mode decode`, port 30100). Enable HiCache only on prefill.
+
+Replace the host placeholders in the generated `sgl-router` command with the workers’ reachable addresses. Start the router and wait for `/readiness` on port 8000 to return HTTP 200 before sending requests to that port.

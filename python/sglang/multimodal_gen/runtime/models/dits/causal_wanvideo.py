@@ -12,7 +12,7 @@ from torch.nn.attention.flex_attention import (
     flex_attention,
 )
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 
@@ -505,6 +505,7 @@ class CausalWanTransformerBlock(nn.Module):
 
 
 class CausalWanTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
+    block_cls = CausalWanTransformerBlock
     _fsdp_shard_conditions = [is_block]
     _compile_conditions = [is_block]
     param_names_mapping = WanVideoConfig().param_names_mapping
@@ -549,7 +550,7 @@ class CausalWanTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         # 3. Transformer blocks
         self.blocks = nn.ModuleList(
             [
-                CausalWanTransformerBlock(
+                self.block_cls(
                     inner_dim,
                     config.ffn_dim,
                     config.num_attention_heads,
@@ -580,8 +581,6 @@ class CausalWanTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         self.scale_shift_table = nn.Parameter(
             torch.randn(1, 2, inner_dim) / inner_dim**0.5
         )
-
-        self.gradient_checkpointing = False
 
         # Causal-specific
         self.block_mask = None
@@ -713,37 +712,21 @@ class CausalWanTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
 
         # 4. Transformer blocks
         for block_index, block in enumerate(self.blocks):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                causal_kwargs = {
-                    "kv_cache": kv_cache[block_index],
-                    "current_start": current_start,
-                    "cache_start": cache_start,
-                    "block_mask": self.block_mask,
-                }
-                hidden_states = self._gradient_checkpointing_func(
-                    block,
-                    hidden_states,
-                    encoder_hidden_states,
-                    timestep_proj,
-                    freqs_cis,
-                    **causal_kwargs,
-                )
-            else:
-                causal_kwargs = {
-                    "kv_cache": kv_cache[block_index],
-                    "crossattn_cache": crossattn_cache[block_index],
-                    "current_start": current_start,
-                    "cache_start": cache_start,
-                    "block_mask": self.block_mask,
-                }
-                hidden_states = block(
-                    hidden_states,
-                    encoder_hidden_states,
-                    timestep_proj,
-                    freqs_cis,
-                    complex_freqs=complex_freqs,
-                    **causal_kwargs,
-                )
+            causal_kwargs = {
+                "kv_cache": kv_cache[block_index],
+                "crossattn_cache": crossattn_cache[block_index],
+                "current_start": current_start,
+                "cache_start": cache_start,
+                "block_mask": self.block_mask,
+            }
+            hidden_states = block(
+                hidden_states,
+                encoder_hidden_states,
+                timestep_proj,
+                freqs_cis,
+                complex_freqs=complex_freqs,
+                **causal_kwargs,
+            )
 
         # 5. Output norm, projection & unpatchify
         temb = temb.unflatten(dim=0, sizes=timestep.shape).unsqueeze(2)

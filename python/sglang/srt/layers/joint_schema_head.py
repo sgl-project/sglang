@@ -1,6 +1,6 @@
 """Joint schema head of Clef decision checkpoints.
 
-A Clef checkpoint is a Qwen3.5 backbone saved with ``joint_head_config.json``
+A Clef checkpoint is a Qwen3.5 or Qwen4 backbone saved with ``joint_head_config.json``
 and ``joint_head.safetensors``. The head reads the backbone's final hidden
 state at every prompt token and scores every allowed option of every question
 together: each option gathers evidence from the prompt, the questions attend
@@ -39,24 +39,13 @@ class LayoutQuestion(msgspec.Struct, frozen=True):
     option_spans: Tuple[Tuple[int, int], ...]
 
 
-def max_joint_prompt_tokens(
-    *,
-    context_len: int,
-    num_reserved_tokens: int,
-    max_req_input_len: int,
-    max_prefill_tokens: int,
-) -> int:
+def max_joint_prompt_tokens(*, max_req_input_len: int, max_prefill_tokens: int) -> int:
     """The longest prompt, images expanded, that the server runs as one prefill.
 
-    The tokenizer manager refuses a prompt of context_len - num_reserved_tokens
-    tokens, the scheduler one of max_req_input_len, and without chunked prefill
-    activation memory is reserved for max_prefill_tokens.
+    The server takes a prompt of up to max_req_input_len tokens, and without
+    chunked prefill activation memory is reserved for max_prefill_tokens.
     """
-    return min(
-        context_len - num_reserved_tokens - 1,
-        max_req_input_len - 1,
-        max_prefill_tokens,
-    )
+    return min(max_req_input_len, max_prefill_tokens)
 
 
 def pack_decision_layout(

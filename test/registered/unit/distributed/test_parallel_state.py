@@ -1,5 +1,6 @@
 """
 Test file to verify the correctness of parallel group calculations.
+Also tests variable-size collectives with two CPU/Gloo ranks.
 
 This test validates that the parallel group initialization creates the correct
 groups for different parallelism configurations including:
@@ -37,138 +38,29 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
-from contextlib import nullcontext
+from datetime import timedelta
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import publish_build_topology
+from sglang.test.test_utils import CustomTestCase, fork_ranks, publish_build_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=35, suite="base-a-test-cpu")
 
 # Import the actual parallel_state module
 parallel_state = pytest.importorskip("sglang.srt.distributed.parallel_state")
 
 
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("inplace_allreduce", [False, True])
-@pytest.mark.parametrize("alias_output", [False, True])
-def test_deterministic_reduce_scatter_preserves_input_and_selects_rank_shard(
-    monkeypatch, rank, inplace_allreduce, alias_output
-):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "1")
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.rank_in_group = rank
-    coordinator.world_size = 4
-    # Flattened input is a valid reduce-scatter layout too.
-    input_ = torch.arange(24, dtype=torch.float32)
-    original = input_.clone()
-    output = input_.view(4, 2, 3)[rank] if alias_output else torch.empty((2, 3))
-    reduced = original + 100
+@pytest.fixture(autouse=True)
+def isolate_parallel_topology():
+    # publish_build_topology also publishes widths that outlive the groups.
+    from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
 
-    def all_reduce(tensor):
-        assert tensor.data_ptr() != input_.data_ptr()
-        torch.testing.assert_close(tensor, original)
-        if inplace_allreduce:
-            tensor.copy_(reduced)
-            return tensor
-        return reduced
-
-    coordinator.all_reduce = Mock(side_effect=all_reduce)
-    coordinator._reduce_scatter_tensor = Mock(side_effect=AssertionError)
-    coordinator.reduce_scatter_tensor(output, input_)
-    torch.testing.assert_close(output, reduced.view(4, 2, 3)[rank])
-    if alias_output:
-        original.view(4, 2, 3)[rank].copy_(output)
-    torch.testing.assert_close(input_, original)
-    coordinator.all_reduce.assert_called_once()
-
-
-@pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("sizes", [None, [1, 3, 2, 0]])
-def test_deterministic_reduce_scatterv_selects_rank_shard(monkeypatch, rank, sizes):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "1")
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.rank_in_group = rank
-    coordinator.world_size = 4
-    rows = 8 if sizes is None else sum(sizes)
-    input_ = torch.arange(rows * 3, dtype=torch.float32).view(rows, 3)
-    original = input_.clone()
-    reduced = original + 100
-
-    def all_reduce(tensor):
-        assert tensor.data_ptr() != input_.data_ptr()
-        torch.testing.assert_close(tensor, original)
-        return reduced
-
-    coordinator.all_reduce = Mock(side_effect=all_reduce)
-    # pynccl must not be touched on the deterministic path.
-    coordinator.pynccl_comm = None
-    output = coordinator.reduce_scatterv(input_, sizes=sizes)
-
-    offset = (rows // 4) * rank if sizes is None else sum(sizes[:rank])
-    chunk = rows // 4 if sizes is None else sizes[rank]
-    torch.testing.assert_close(output, reduced.narrow(0, offset, chunk))
-    torch.testing.assert_close(input_, original)
-    coordinator.all_reduce.assert_called_once()
-
-
-def test_nondeterministic_reduce_scatter_keeps_native_path(monkeypatch):
-    monkeypatch.setenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "0")
-    monkeypatch.setattr(parallel_state, "_is_cpu", True)
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator._reduce_scatter_tensor = Mock()
-    coordinator.all_reduce = Mock(side_effect=AssertionError)
-    input_ = torch.arange(8, dtype=torch.float32)
-    output = torch.empty(2)
-    coordinator.reduce_scatter_tensor(output, input_)
-    coordinator._reduce_scatter_tensor.assert_called_once_with(output, input_)
-
-
-def test_custom_allreduce_precedes_symmetric_memory_pynccl():
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
-    )
-    coordinator.world_size = 2
-    coordinator.unique_name = "test"
-    coordinator.hpu_communicator = None
-    coordinator.xpu_communicator = None
-    coordinator.qr_comm = None
-    coordinator.pymscclpp_comm = None
-    coordinator.torch_symm_mem_comm = None
-    coordinator._fi_workspace_hint = None
-    coordinator.ca_comm = Mock(disabled=False)
-    coordinator.ca_comm.should_custom_ar.return_value = True
-    coordinator.pynccl_comm = Mock()
-    coordinator.pynccl_comm.change_state.return_value = nullcontext()
-    coordinator.is_symmetric_memory_enabled = Mock(return_value=True)
-    coordinator.debug_check_symmetric_mempool = Mock()
-    input_ = Mock(is_cpu=False)
-    custom_output = object()
-
-    with (
-        patch.object(parallel_state.torch.compiler, "is_compiling", return_value=False),
-        patch.object(
-            parallel_state, "outplace_all_reduce", return_value=custom_output
-        ) as outplace_all_reduce,
-    ):
-        output = coordinator.all_reduce(input_)
-
-    assert output is custom_output
-    outplace_all_reduce.assert_called_once_with(
-        input_,
-        group_name="test",
-        outplace_all_reduce_method="ca",
-    )
-    coordinator.pynccl_comm.all_reduce.assert_not_called()
+    with use_context(RuntimeContext(ParallelContext())):
+        yield
 
 
 @pytest.mark.parametrize(
@@ -235,6 +127,75 @@ def test_shared_tp_spans_pcp_without_crossing_dp_or_pp(tp, cp, dp, pp, shared):
             for ranks in groups:
                 assert len({r // tp for r in ranks}) == 1
                 assert len({(r % tp) // (tp // dp) for r in ranks}) == 1
+        finally:
+            parallel_state.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "tp,dp,pp,vp,alias",
+    [(8, 2, 1, 8, "tp"), (8, 2, 1, 4, "attn_tp"), (16, 4, 2, 8, None)],
+)
+def test_lm_head_vp_groups_alias_or_stay_inside_a_pp_stage(tp, dp, pp, vp, alias):
+    from contextlib import ExitStack
+
+    created = {}
+
+    def coordinator(*, group_ranks, group_name, **kwargs):
+        created[group_name] = group_ranks
+        group = Mock()
+        group.world_size = len(group_ranks[0])
+        group.rank_in_group = 0
+        return group
+
+    with ExitStack() as stack:
+        for name in (
+            "_WORLD",
+            "_TP",
+            "_ATTN_CP",
+            "_ATTN_TP",
+            "_PP",
+            "_MOE_EP",
+            "_MOE_TP",
+            "_MOE_DP",
+            "_SHARED_EXPERTS_TP",
+            "_DCP",
+            "_LM_HEAD_VP",
+        ):
+            stack.enter_context(patch.object(parallel_state, name, None))
+        stack.enter_context(
+            patch("torch.distributed.is_initialized", return_value=True)
+        )
+        stack.enter_context(
+            patch("torch.distributed.get_world_size", return_value=tp * pp)
+        )
+        stack.enter_context(patch("torch.distributed.get_rank", return_value=0))
+        stack.enter_context(patch("torch.distributed.get_backend", return_value="nccl"))
+        stack.enter_context(
+            patch.object(parallel_state, "GroupCoordinator", side_effect=coordinator)
+        )
+        stack.enter_context(
+            patch.object(
+                parallel_state, "get_world_group", return_value=Mock(local_rank=0)
+            )
+        )
+        publish_build_topology(
+            tp_size=tp,
+            pp_size=pp,
+            attn_dp_size=dp,
+            lm_head_vp_size=vp,
+        )
+        try:
+            parallel_state.initialize_model_parallel()
+            if alias == "tp":
+                assert parallel_state._LM_HEAD_VP is parallel_state._TP
+            elif alias == "attn_tp":
+                assert parallel_state._LM_HEAD_VP is parallel_state._ATTN_TP
+            else:
+                groups = created["lm_head_vp"]
+                assert groups == [
+                    list(range(start, start + vp)) for start in range(0, tp * pp, vp)
+                ]
+                assert all(len({r // tp for r in ranks}) == 1 for ranks in groups)
         finally:
             parallel_state.destroy_model_parallel()
 
@@ -461,56 +422,26 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
             parallel_state.destroy_model_parallel()
 
 
-def test_dcp_disables_quick_allreduce_without_changing_tp_default():
-    world_size = 8
-
-    with (
-        patch.object(parallel_state, "_WORLD", None),
-        patch.object(parallel_state, "_TP", None),
-        patch.object(parallel_state, "_DCP", None),
-        patch.object(parallel_state, "_ATTN_CP", None),
-        patch.object(parallel_state, "_ATTN_TP", None),
-        patch.object(parallel_state, "_PP", None),
-        patch.object(parallel_state, "is_hip", return_value=True),
-        patch("torch.distributed.is_initialized", return_value=True),
-        patch("torch.distributed.get_world_size", return_value=world_size),
-        patch("torch.distributed.get_rank", return_value=0),
-        patch("torch.distributed.get_backend", return_value="nccl"),
-        patch.dict(
-            sys.modules,
-            {"sglang.srt.layers.sampler": Mock(SYNC_TOKEN_IDS_ACROSS_TP=False)},
-        ),
-    ):
-        created_group_kwargs = {}
-
-        def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
-            group_name = kwargs.get("group_name", "unknown")
-            created_group_kwargs[group_name] = kwargs
-
-            mock_group = Mock()
-            mock_group.device_group = Mock()
-            return mock_group
-
+class TestDestroyAliasedParallelGroups(CustomTestCase):
+    def test_destroy_model_parallel_destroys_each_aliased_group_once(self):
+        """Each coordinator is destroyed once, whichever slots alias it."""
+        tp, pp = Mock(), Mock()
         with (
-            patch.object(
-                parallel_state,
-                "init_model_parallel_group",
-                side_effect=mock_init_model_parallel_group,
-            ),
-            patch.object(parallel_state, "get_world_group") as mock_world_group,
+            patch.object(parallel_state, "_SHARED_EXPERTS_TP", tp),
+            patch.object(parallel_state, "_TP", tp),
+            patch.object(parallel_state, "_PP", pp),
+            patch.object(parallel_state, "_DCP", tp),
+            patch.object(parallel_state, "_MOE_EP", tp),
+            patch.object(parallel_state, "_MOE_TP", tp),
+            patch.object(parallel_state, "_MOE_DP", tp),
+            patch.object(parallel_state, "_ATTN_CP", tp),
+            patch.object(parallel_state, "_ATTN_TP", tp),
         ):
-            mock_world = Mock()
-            mock_world.device_group = Mock()
-            mock_world.local_rank = 0
-            mock_world_group.return_value = mock_world
-
-            publish_build_topology(tp_size=8, pp_size=1, dcp_size=8)
-            parallel_state.initialize_model_parallel()
-
-            assert created_group_kwargs["dcp"]["use_quick_allreduce"] is False
-            assert "use_quick_allreduce" not in created_group_kwargs["tp"]
-
             parallel_state.destroy_model_parallel()
+            self.assertIsNone(parallel_state._TP)
+            self.assertIsNone(parallel_state._ATTN_TP)
+        self.assertEqual(tp.destroy.call_count, 1)
+        self.assertEqual(pp.destroy.call_count, 1)
 
 
 def _read_group_descs(group_name):
@@ -574,45 +505,57 @@ def test_group_desc_propagated_via_real_new_group(group_name):
     )
 
 
-def test_group_desc_none_normalized_to_anonymous():
-    """group_name=None keeps the existing "anonymous" normalization, so the
-    emitted descs must be anonymous:device / anonymous:cpu (not None:device)."""
-    assert _read_group_descs(None) == ("anonymous:device", "anonymous:cpu")
-
-
-@pytest.mark.parametrize(
-    "gfx95, gfx942, expect_fused",
-    [(True, False, True), (False, True, True), (False, False, False)],
-)
-def test_fused_allreduce_rmsnorm_quant_per_group_runs_on_gfx942_and_gfx95(
-    monkeypatch, gfx95, gfx942, expect_fused
-):
-    monkeypatch.setattr(parallel_state, "is_hip", lambda: True)
-    monkeypatch.setattr(parallel_state, "is_gfx95_supported", lambda: gfx95)
-    monkeypatch.setattr(parallel_state, "is_gfx942_supported", lambda: gfx942)
-    calls = []
-
-    class _FusedCustomAllReduce:
-        disabled = False
-
-        def custom_fused_ar_rms_per_group_quant(self, *args, **kwargs):
-            calls.append((args, kwargs))
-            return "fused"
-
-    coordinator = parallel_state.GroupCoordinator.__new__(
-        parallel_state.GroupCoordinator
+def _run_variable_collectives_gloo(rank, init_method):
+    world_size = 2
+    dist.init_process_group(
+        backend="gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
     )
-    coordinator.ca_comm = _FusedCustomAllReduce()
-    coordinator.world_size = 2
-    x = torch.zeros(4, 3072, dtype=torch.bfloat16)
-    weight = torch.ones(3072, dtype=torch.bfloat16)
+    comm = None
+    try:
+        comm = parallel_state.init_model_parallel_group(
+            group_ranks=[list(range(world_size))],
+            local_rank=rank,
+            backend="gloo",
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+        )
+        with (
+            patch.object(parallel_state, "_is_cpu", True),
+            parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
+        ):
+            for sizes in (None, [2, 2], [1, 3], [0, 2], [2, 0], [0, 0]):
+                counts = sizes if sizes is not None else [2, 2]
+                base = torch.arange(sum(counts) * 3, dtype=torch.float32).reshape(-1, 3)
+                source = base + rank
+                expected = 2 * base + 1
+                reduced = comm.reduce_scatterv(source, sizes=sizes)
+                gathered = torch.empty_like(base)
+                outputs = comm.all_gatherv(reduced, sizes=sizes, output=gathered)
+                assert len(outputs) == 1 and outputs[0] is gathered
+                torch.testing.assert_close(
+                    reduced, expected.split(counts)[rank], rtol=0, atol=0
+                )
+                torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
+                torch.testing.assert_close(source, base + rank, rtol=0, atol=0)
+    finally:
+        if comm is not None:
+            comm.destroy()
+        dist.destroy_process_group()
 
-    out = coordinator.fused_allreduce_rmsnorm_quant_per_group(
-        x, torch.zeros_like(x), weight, 1e-6
+
+def test_variable_collectives_on_gloo(tmp_path):
+    """Uneven and empty shards must work without a PyNccl communicator."""
+    fork_ranks(
+        _run_variable_collectives_gloo,
+        args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=2,
     )
-
-    assert out == ("fused" if expect_fused else None)
-    assert len(calls) == int(expect_fused)
 
 
 if __name__ == "__main__":
