@@ -48,7 +48,7 @@ ARG PYTORCH_VERSION="2.13.0"
 ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
-ARG MINDIESD_VERSION="3.3.3"
+ARG MINDIESD_VERSION="3.3.4"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
@@ -204,7 +204,6 @@ RUN set -eux; \
     ${PIP_INSTALL} \
         ./sgl_kernel_npu*.whl \
         ./deep_ep*.whl \
-        ./attentions*.whl \
         ./torch_memory_saver*.whl; \
     cd "$(python3 -m pip show deep-ep | awk '/^Location:/ {print $2}')"; \
     ln -sf deep_ep/deep_ep_cpp*.so; \
