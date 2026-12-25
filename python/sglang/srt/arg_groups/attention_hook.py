@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.overrides import (
     _deterministic_aiter_prefill_page_size,
     _deterministic_allreduce_fusion_disable,
     _deterministic_attention_backend,
+    _deterministic_moe_runner_backend,
     _deterministic_rocm_rccl_check,
     _deterministic_sampling_backend,
     _fa4_page_constraint,
@@ -36,6 +37,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
+    handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
 )
 from sglang.srt.configs.model_config import uses_kda_attention
@@ -125,6 +127,7 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _attention_backend_default)
 
     handle_mlu_attention_backend_compatibility(server_args)
+    handle_mlu_graph_backend_compatibility(server_args)
     handle_sail_attention_backend_compatibility(server_args)
 
     # Torch native and flex attention backends
@@ -248,35 +251,6 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     run_post_process_pass(server_args, _fa4_page_constraint)
 
-    # AMD platforms backends. Aiter's non-static workspace above 8k context
-    # is not part of the static pool, so an automatic mem fraction leaves 15%
-    # for it. An explicit --mem-fraction-static is the operator's budget and
-    # is allocated as given (sgl-project/sglang#50045).
-    if resolved_view(server_args).attention_backend == "aiter":
-        if model_config.context_len > 8192:
-            # The raw input snapshot, not the resolving view: memory setup
-            # fills mem_fraction_static when the operator left it unset, and
-            # that filled value must not count as an explicit setting.
-            explicit_mem_fraction = (
-                getattr(server_args, "_raw_input", None) or {}
-            ).get("mem_fraction_static") is not None
-            if not explicit_mem_fraction and cfg.mem_fraction_static is not None:
-                adjusted = cfg.mem_fraction_static * 0.85
-                logger.info(
-                    "attention_backend=aiter with context_len=%d (>8192) "
-                    "scales the automatic mem_fraction_static from %.3f to %.3f "
-                    "to reserve non-static attention workspace. Pass "
-                    "--mem-fraction-static to use a different fraction.",
-                    model_config.context_len,
-                    cfg.mem_fraction_static,
-                    adjusted,
-                )
-                declare_resolution(
-                    server_args,
-                    "_handle_attention_backend_compatibility",
-                    mem_fraction_static=adjusted,
-                )
-
     # Other platforms backends
     run_post_process_pass(server_args, _attention_backend_platform_fallbacks)
 
@@ -311,6 +285,89 @@ def ssm_state_dtype(server_args: Any) -> str:
     }[dtype]
 
 
+def _uses_kda_backend(server_args: Any) -> bool:
+    """Whether the model builds ``KDAAttnBackend`` (Kimi-Linear, Bailing KDA,
+    GLM-5-Next), using the same classification as backend construction."""
+    from sglang.srt.configs.hybrid_arch import glm5_next_config, kimi_linear_config
+
+    model_config = model_config_of(server_args)
+    return (
+        kimi_linear_config(model_config) is not None
+        or glm5_next_config(model_config) is not None
+    )
+
+
+def _handle_npu_gdn_speculative_ssm_dtype(cfg: Any, server_args: Any) -> None:
+    """Ensure GDN speculative verify on Ascend NPU uses bfloat16 SSM states.
+
+    ``AscendGDNAttnBackend`` routes target verification through
+    ``recurrent_gated_delta_rule``, which requires ``bfloat16`` for both the
+    persistent and intermediate SSM states across supported Ascend generations.
+    Default ``mamba_ssm_dtype`` to ``bfloat16`` when the user did not
+    explicitly request an incompatible dtype, and fail fast otherwise.
+    """
+    if not get_platform().is_npu:
+        return
+    algo = (cfg.speculative_algorithm or "").upper()
+    if not algo or algo == "NONE":
+        return
+
+    from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+
+    model_config = model_config_of(server_args)
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None or not hasattr(hf_config, "get_text_config"):
+        return
+    gdn_config = hybrid_gdn_config(model_config)
+    if gdn_config is None:
+        return
+
+    if cfg.mamba_ssm_dtype is not None:
+        if cfg.mamba_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "GDN speculative decoding on Ascend NPU requires "
+                "--mamba-ssm-dtype bfloat16 (recurrent_gated_delta_rule only "
+                f"supports bfloat16 SSM states), got {cfg.mamba_ssm_dtype!r}."
+            )
+        return
+
+    env_ssm_dtype = envs.SGLANG_MAMBA_SSM_DTYPE.get()
+    if env_ssm_dtype:
+        if env_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "GDN speculative decoding on Ascend NPU requires "
+                "bfloat16 SSM states (recurrent_gated_delta_rule only "
+                f"supports bfloat16), got SGLANG_MAMBA_SSM_DTYPE={env_ssm_dtype!r}. "
+                "Pass --mamba-ssm-dtype bfloat16 or set "
+                "SGLANG_MAMBA_SSM_DTYPE=bfloat16."
+            )
+        return
+
+    if ssm_state_dtype(server_args) == "bfloat16":
+        return
+
+    checkpoint_dtype = getattr(gdn_config, "mamba_ssm_dtype", None)
+    if checkpoint_dtype is not None:
+        logger.warning(
+            "Checkpoint configures mamba_ssm_dtype=%r, which is not "
+            "supported by Ascend NPU GDN speculative verify "
+            "(recurrent_gated_delta_rule requires bfloat16); "
+            "using --mamba-ssm-dtype bfloat16 instead.",
+            checkpoint_dtype,
+        )
+    else:
+        logger.info(
+            "Ascend NPU detected with GDN speculative decoding; "
+            "defaulting --mamba-ssm-dtype to bfloat16 "
+            "(recurrent_gated_delta_rule requires bfloat16 SSM states)."
+        )
+    declare_resolution(
+        server_args,
+        "_handle_linear_attn_backend",
+        mamba_ssm_dtype="bfloat16",
+    )
+
+
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
@@ -329,6 +386,8 @@ def handle_linear_attn_backend(server_args: Any):
             mamba_ssm_dtype="float32",
         )
 
+    _handle_npu_gdn_speculative_ssm_dtype(cfg, server_args)
+
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
     # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
@@ -340,10 +399,9 @@ def handle_linear_attn_backend(server_args: Any):
         and not cfg.enable_linear_replayssm
         and get_platform().is_sm100
         and cfg.mamba_ssm_dtype == "bfloat16"
-        # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
-        # as a free int64, so it reads the page-major/unified envelope-strided
-        # state correctly — the unified-memory skip is no longer needed (the
-        # page-major gate now allows flashinfer for linear-attn decode).
+        # FlashInfer's recurrent_kda computes slot offsets in 32 bits, which a
+        # unified-memory state view (strided by the whole entry) can overflow.
+        and not (cfg.enable_unified_memory and _uses_kda_backend(server_args))
     ):
         declare_resolution(
             server_args,
@@ -504,6 +562,12 @@ def handle_linear_attn_backend(server_args: Any):
     # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
     # same length and folds via its own fused verify ring-write +
     # commit_kda_replayssm_after_verify.
+    if cfg.enable_linear_replayssm_spec and verify == "aiter":
+        raise ValueError(
+            "--enable-linear-replayssm-spec verifies through its own "
+            "ReplaySSM kernels and cannot use "
+            "--linear-attn-verify-backend aiter."
+        )
     if cfg.enable_linear_replayssm_spec and _is_mamba2_ssd_model(server_args):
         _validate_mamba2_replayssm_spec(cfg, server_args)
     elif cfg.enable_linear_replayssm_spec:
@@ -514,12 +578,6 @@ def handle_linear_attn_backend(server_args: Any):
                 "kernel uses a strictly-lower causal mask and is invalid for "
                 "EAGLE tree verify. Got "
                 f"--speculative-eagle-topk={cfg.speculative_eagle_topk!r}."
-            )
-        if verify == "aiter":
-            raise ValueError(
-                "--enable-linear-replayssm-spec verifies through its own "
-                "ReplaySSM kernels and cannot use "
-                "--linear-attn-verify-backend aiter."
             )
         if decode not in ("triton", "flashinfer"):
             raise ValueError(
@@ -771,6 +829,7 @@ def handle_deterministic_inference(server_args: Any):
         # legacy slot.
 
         run_post_process_pass(server_args, _deterministic_allreduce_fusion_disable)
+        run_post_process_pass(server_args, _deterministic_moe_runner_backend)
 
         # The forced-pytorch sampling write and the attention backend
         # fill/validation moved to the resolution pipeline
@@ -787,6 +846,7 @@ def handle_deterministic_inference(server_args: Any):
                     "DeepseekV3ForCausalLM",
                     "DeepseekV32ForCausalLM",
                     "MistralLarge3ForCausalLM",
+                    "MistralLarge4ForCausalLM",
                     "PixtralForConditionalGeneration",
                     "GlmMoeDsaForCausalLM",
                     "Glm4MoeLiteForCausalLM",
@@ -799,8 +859,14 @@ def handle_deterministic_inference(server_args: Any):
         run_post_process_pass(server_args, _deterministic_attention_backend)
 
         attention_backend = resolved_view(server_args).attention_backend
+        radix_supported = (
+            attention_backend in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
+        )
         if is_deepseek_model:
-            if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+            # dsa reaches this point only in the configuration the check above
+            # accepted; it runs without the radix cache (turned off below), because
+            # an extend from a cached prefix is not yet verified to match a cold one.
+            if not radix_supported and attention_backend != "dsa":
                 raise ValueError(
                     f"Currently only {RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND} attention backends are supported for deterministic inference with absorbed-MLA models. But you're using {attention_backend}."
                 )
@@ -812,7 +878,7 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        if not radix_supported:
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,

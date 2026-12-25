@@ -180,28 +180,20 @@ class TestNixlAbortNotification(
         self.agent = MagicMock()
         self.agent.make_prepped_xfer.side_effect = lambda *args: object()
         attach_nixl_transport(
-            manager, self.agent, kv=[0x1000], peers=agent_names, peer_kv=[0x2000]
+            manager,
+            self.agent,
+            kv=[0x1000],
+            peers=agent_names,
+            peer_kv=[0x2000],
+            peer_aux=[0x4000],
+            peer_dst_homogeneous_mem_kind="VRAM",
         )
-        manager._init_equal_tp_prep_handle("", manager._local_keys.kv, num_slots=4)
-        manager.decode_kv_args_table = {}
+        manager._init_equal_tp_prep_handle(None, manager._local_keys.kv, num_slots=4)
         manager.transfer_infos = {ROOM: {}}
         for agent_name in agent_names:
-            manager._init_equal_tp_prep_handle(
-                agent_name, manager._peers[agent_name].keys.kv, num_slots=4
-            )
-            manager.decode_kv_args_table[agent_name] = SimpleNamespace(
-                unified_layout_error=None,
-                decode_tp_size=1,
-                requires_dcp_relayout=False,
-                kv_xfer_segments=None,
-                dst_homogeneous_mem_kind="VRAM",
-                dst_kv_ptrs=[0x2000],
-                dst_aux_ptrs=[0x4000],
-                dst_aux_item_lens=None,
-                dst_num_slots=None,
-                gpu_id=0,
-            )
-            manager.transfer_infos[ROOM][agent_name] = SimpleNamespace(
+            peer = manager._peers[agent_name]
+            manager._init_equal_tp_prep_handle(peer.remote, peer.keys.kv, num_slots=4)
+            manager.transfer_infos[ROOM][peer] = SimpleNamespace(
                 room=ROOM,
                 is_dummy=False,
                 agent_name=agent_name,

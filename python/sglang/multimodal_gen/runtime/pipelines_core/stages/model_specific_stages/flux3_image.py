@@ -9,13 +9,22 @@ import os
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.pipelines.flux3_image_package import (
+        Flux3ImagePackageConfig,
+    )
 
 import numpy as np
 import torch
 from PIL import Image, ImageOps
 from torch import Tensor
 
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGBranch,
+    CFGPolicy,
+)
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
     prefer_conditioning_cache,
@@ -25,17 +34,13 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
-    run_cfg_parallel,
-)
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGBranch,
-    CFGPolicy,
-)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     get_sp_world_size,
     get_tp_group,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
+    run_cfg_parallel,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
@@ -51,9 +56,6 @@ from sglang.multimodal_gen.runtime.models.dits.flux3_image import (
     pack,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
-from sglang.multimodal_gen.runtime.pipelines.flux3_image_package import (
-    Flux3ImagePackageConfig,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     normalize_output_seeds,
 )
@@ -484,26 +486,30 @@ def validate_generation(
 
 
 def _flux3_prims_ts_autotune_context(server_args: ServerArgs):
-    """Autotune FlashInfer PrimsTS GEMMs during FLUX.3 request warmup."""
-    from flashinfer.autotuner import autotune
+    """Autotune FlashInfer PrimsTS GEMMs during FLUX.3 request warmup.
 
-    cache_root = Path(envs.SGLANG_CACHE_DIR.get())
+    Winners go to this rank's FlashInfer-managed store. The process scope keeps the
+    store attached after warmup, so requests serve the tuned tactics and the next
+    server reuses them without measuring again.
+    """
+    from flashinfer import autotune_v2
+
     model_key = hashlib.sha256(str(server_args.model_path).encode()).hexdigest()[:16]
     rank = int(os.environ.get("RANK", "0"))
-    device = torch.cuda.get_device_name(torch.cuda.current_device()).replace(" ", "_")
-    cache_path = (
-        cache_root
+    # FlashInfer keys the GPU and its library versions below the root.
+    cache_root = (
+        Path(envs.SGLANG_CACHE_DIR.get())
         / "flashinfer"
         / "autotune"
         / "flux3_prims_ts"
-        / device
         / model_key
-        / f"rank{rank}.json"
+        / f"rank{rank}"
     )
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
     raw_buckets = envs.SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS.get()
     buckets = tuple(int(value) for value in raw_buckets) or None
-    return autotune(True, cache=str(cache_path), tuning_buckets=buckets, round_up=True)
+    return autotune_v2(
+        mode="tune", cache_root=cache_root, tuning_buckets=buckets, round_up=True
+    )
 
 
 def _mode(batch: Req, pipeline_config) -> str:

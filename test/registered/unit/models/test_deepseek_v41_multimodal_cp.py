@@ -261,44 +261,11 @@ class TestDSV41MultimodalCP(CustomTestCase):
                     torch.testing.assert_close(batch.input_ids, original)
                     self.assertNotIn("input_ids_global", vars(batch))
 
-    def test_vision_enabled_text_batch_skips_image_encoder(self):
-        for mm_inputs in (None, [None, None], []):
-            with self.subTest(mm_inputs=mm_inputs):
-                ids = torch.tensor([4, 5, 6])
-                model = NS(
-                    vision=object(),
-                    config=NS(image_token_id=IMAGE_ID),
-                    _prepare_mm_embeddings=Mock(),
-                )
-                batch = NS(forward_mode=ForwardMode.EXTEND, mm_inputs=mm_inputs)
-                result, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
-                    model, ids, batch
-                )
-                torch.testing.assert_close(result, ids)
-                self.assertIsNone(embeds)
-                model._prepare_mm_embeddings.assert_not_called()
-
-    def test_decode_idle_and_verify_preserve_vocab_ids(self):
-        for mode in (ForwardMode.DECODE, ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
-            with self.subTest(mode=mode):
-                ids = torch.tensor([4, IMAGE_ID, 6])
-                model = NS(
-                    vision=object(),
-                    config=NS(image_token_id=IMAGE_ID),
-                    _prepare_mm_embeddings=Mock(),
-                )
-                batch = NS(forward_mode=mode, mm_inputs=None)
-                result, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
-                    model, ids, batch
-                )
-                self.assertIs(result, ids)
-                self.assertIsNone(embeds)
-                model._prepare_mm_embeddings.assert_not_called()
-
     def test_image_embedding_failure_does_not_mutate_scheduler_ids(self):
         ids = torch.tensor([7, MM_PAD_SHIFT_VALUE + 12, 8])
         original = ids.clone()
         batch = NS(
+            rids=None,
             mm_inputs=[MultimodalInputs(mm_items=[])],
             extend_prefix_lens_cpu=[0],
             extend_seq_lens_cpu=[3],
@@ -314,90 +281,6 @@ class TestDSV41MultimodalCP(CustomTestCase):
                 DeepseekV4ForCausalLM._prepare_mm_embeddings(model, ids, batch)
         torch.testing.assert_close(ids, original)
         self.assertNotIn("mm_input_embeds", vars(batch))
-
-
-class TestDSV41MultimodalInputs(CustomTestCase):
-    def setUp(self):
-        self.ids = torch.tensor(
-            [7, MM_PAD_SHIFT_VALUE + 12, MM_PAD_SHIFT_VALUE + 12, 9, 10]
-        )
-        self.original = self.ids.clone()
-        self.embeds = torch.arange(15, dtype=torch.float32).reshape(5, 3)
-        self.model = _PreparedModel(
-            vision=object(),
-            config=NS(image_token_id=129264),
-            _prepare_mm_embeddings=Mock(return_value=self.embeds),
-        )
-        self.batch = NS(
-            input_ids=self.ids,
-            forward_mode=ForwardMode.EXTEND,
-            mm_inputs=[MultimodalInputs(mm_items=[])],
-        )
-
-    def test_prepare_global_embeddings_and_normalized_ids(self):
-        ids, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
-            self.model, self.ids, self.batch
-        )
-        self.assertEqual(ids.tolist(), [7, 129264, 129264, 9, 10])
-        self.assertIs(embeds, self.embeds)
-        self.model._prepare_mm_embeddings.assert_called_once_with(self.ids, self.batch)
-        self.assertTrue(torch.equal(self.ids, self.original))
-
-    def test_embedding_does_not_mutate_scheduler_hashes(self):
-        self.batch.extend_prefix_lens_cpu = [0]
-        self.batch.extend_seq_lens_cpu = [5]
-        self.model.get_input_embeddings = lambda: None
-
-        def embed(**kwargs):
-            kwargs["input_ids"].zero_()
-            return (self.embeds, {})
-
-        with patch("sglang.srt.models.deepseek_v4.embed_mm_inputs", side_effect=embed):
-            result = DeepseekV4ForCausalLM._prepare_mm_embeddings(
-                self.model, self.ids, self.batch
-            )
-        self.assertTrue(torch.equal(self.ids, self.original))
-        self.assertIs(result, self.batch.mm_input_embeds)
-
-    def test_cp_runner_prepares_before_sharding_and_uses_model_ids_for_logits(self):
-        normalized = torch.tensor([7, 129264, 129264, 9, 10])
-        self.batch.positions = torch.arange(5)
-        self.model.prepare_language_model_inputs = lambda ids, batch, emb: (
-            DeepseekV4ForCausalLM.prepare_language_model_inputs(
-                self.model, ids, batch, emb
-            )
-        )
-        self.model.get_input_embeddings = Mock(
-            side_effect=AssertionError("Raw hashes must not enter text embedding")
-        )
-        self.model.model = Mock(spec=[], return_value=self.embeds[1::4])
-        self.model.capture_aux_hidden_states = False
-        self.model.pp_group = NS(is_last_rank=True)
-        self.model.lm_head = object()
-        self.model.logits_processor = Mock(return_value="ok")
-
-        @contextmanager
-        def shard(embeds, positions, batch, ids):
-            self.assertIs(embeds, self.embeds)
-            self.assertTrue(torch.equal(ids, normalized))
-            yield (embeds[1::4], positions[1::4], ids[1::4])
-
-        runner = NS(model_runner=NS(model=self.model))
-        module = "sglang.srt.model_executor.runner.eager_runner"
-        with (
-            patch(module + ".cp_shard_model_inputs", side_effect=shard),
-            patch(module + ".cp_gather_after_forward", return_value=self.embeds),
-            patch(module + ".torch.cuda.current_stream", return_value=None),
-        ):
-            result = EagerRunner._execute_extend_cp(runner, self.batch, {})
-        self.assertEqual(result, "ok")
-        args, kwargs = self.model.model.call_args
-        self.assertEqual(args[0].tolist(), [129264])
-        self.assertTrue(torch.equal(kwargs["input_embeds"], self.embeds[1::4]))
-        self.assertTrue(
-            torch.equal(self.model.logits_processor.call_args.args[0], normalized)
-        )
-        self.assertTrue(torch.equal(self.batch.input_ids, self.original))
 
 
 if __name__ == "__main__":

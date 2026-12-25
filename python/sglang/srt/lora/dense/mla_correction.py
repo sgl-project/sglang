@@ -47,8 +47,7 @@ class _Prepared:
     done: torch.cuda.Event | None = None
 
 
-def _prepare(attn, x, side):
-    layer = attn.kv_b_proj
+def _prepare(layer, x, side, *, v_slice=None):
     runner = layer.lora_backend.runner
     a, b = layer.A_buffer, layer.B_buffer
     tokens, heads, input_dim = x.shape
@@ -57,9 +56,8 @@ def _prepare(attn, x, side):
         expand_weight = a.transpose(1, 2)
     else:
         shrink_weight = a
-        expand_weight = _b_slice_per_head(
-            b, heads, attn.qk_nope_head_dim, attn.v_head_dim
-        )
+        start, width = v_slice if v_slice is not None else (0, b.shape[1] // heads)
+        expand_weight = _b_slice_per_head(b, heads, start, width)
     plan = _mla_plan(runner.phase)
     workspace = runner.workspace
     # A reshape may copy; keep it before ready so side-stream reads are ordered.
@@ -131,8 +129,18 @@ def apply_correction(prepared, out):
 
 def prepare_q_correction(attn_module, q_nope):
     """Prepare before the base BMM; keep the result alive until apply."""
-    return _prepare(attn_module, q_nope, "q")
+    return _prepare(attn_module.kv_b_proj, q_nope, "q")
 
 
 def prepare_v_correction(attn_module, attn_output):
-    return _prepare(attn_module, attn_output, "v")
+    return _prepare(
+        attn_module.kv_b_proj,
+        attn_output,
+        "v",
+        v_slice=(attn_module.qk_nope_head_dim, attn_module.v_head_dim),
+    )
+
+
+def prepare_grouped_correction(layer, x):
+    """DeepSeek V4 wo_a shares A across groups and uses each group's full B block."""
+    return _prepare(layer, x, "v")
