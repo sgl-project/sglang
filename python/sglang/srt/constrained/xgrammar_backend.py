@@ -16,12 +16,10 @@
 import dataclasses
 import json
 import logging
-import time
 from threading import Lock
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Union
 
 import msgspec
-import numpy as np
 import torch
 from xgrammar import (
     BatchGrammarMatcher,
@@ -32,7 +30,6 @@ from xgrammar import (
     StructuralTagItem,
     TokenizerInfo,
     VocabType,
-    allocate_token_bitmask,
     bitmask_dtype,
     get_bitmask_shape,
 )
@@ -74,40 +71,6 @@ XGRAMMAR_BATCH_MAX_THREADS = 4
 # Older xgrammar releases (e.g. the 0.1.33 pinned for Intel XPU) cannot compile Lark.
 _XGRAMMAR_SUPPORTS_LARK = hasattr(GrammarCompiler, "compile_lark")
 
-# A grammar whose matching (mask + accept) averages more CPU time per token than
-# this is refused: it would block every running request at each step.
-_MAX_TOKEN_COST_S = 0.05
-# The trial output of `_exceeds_budget`: a few hundred characters, in tokens of a
-# typical length. Costly repetitions show within the first hundred.
-_TRIAL_TOKENS = 48
-_TRIAL_TOKEN_BYTES = 8
-# CPU time a trial may use before its average cost per token is judged, so a
-# reallocation spike of a cheap grammar is not mistaken for its steady cost.
-_TRIAL_GRACE_S = 1.0
-_TOO_EXPENSIVE = (
-    "too expensive to enforce, matching it takes more than "
-    f"{_MAX_TOKEN_COST_S * 1000:g} ms per token. "
-    "Simplify its nested or ambiguous repetitions."
-)
-
-
-def _iter_text_constraints(spec: Any) -> Iterator[Tuple[str, str]]:
-    """The regexes and EBNF texts in a JSON schema or structural tag, as
-    ("pattern" | "grammar", text). Only these can nest repetitions ambiguously."""
-    stack = [spec]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, list):
-            stack.extend(node)
-        elif isinstance(node, dict):
-            for name, value in node.items():
-                if name in ("pattern", "grammar") and isinstance(value, str):
-                    yield name, value
-                    continue
-                if name == "patternProperties" and isinstance(value, dict):
-                    yield from (("pattern", pattern) for pattern in value)
-                stack.append(value)
-
 
 def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
     # Pin where pinning exists, so the later H2D can be a genuine non_blocking
@@ -122,7 +85,7 @@ def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
 
 
 def _apply_token_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-    if logits.device.type in {"cuda", "xpu", "musa"}:
+    if logits.device.type in {"cuda", "xpu", "musa", "mlu"}:
         if _is_hip:
             apply_token_bitmask_inplace_cuda(logits, vocab_mask)
         else:
@@ -164,32 +127,10 @@ class XGrammarGrammar(BaseGrammarObject):
         self.grammar_stats = grammar_stats
         self.batch_matcher = batch_matcher
 
-    # Matcher calls since the last slow one; a step makes two.
-    _fast_calls = 2
-
-    def _timed(self, call: Callable, *args):
-        """Run one matcher call of a decode step and flag the grammar when it got
-        too slow. The trial at compile time matches only the start of an output, so
-        a costly part behind a long prefix or in another branch shows up here."""
-        start = time.thread_time()
-        result = call(*args)
-        cost_s = time.thread_time() - start
-        if cost_s <= _MAX_TOKEN_COST_S:
-            self._fast_calls += 1
-            return result
-        # One slow call alone is not the grammar's cost: a plain string of 50,000
-        # characters, 0.5 ms per step, has a single accept of about 85 ms on the
-        # way. A second one within the next step is, and so is one past the grace
-        # of the trial.
-        if self._fast_calls < 2 or cost_s > _TRIAL_GRACE_S:
-            self.error = f"The grammar is {_TOO_EXPENSIVE}"
-        self._fast_calls = 0
-        return result
-
     def accept_token(self, token: int):
         if not self.is_terminated():
             self.current_token = token
-            accepted = self._timed(self.matcher.accept_token, token)
+            accepted = self.matcher.accept_token(token)
             if not accepted:
                 # log for debugging
                 raise ValueError(
@@ -234,7 +175,7 @@ class XGrammarGrammar(BaseGrammarObject):
         return _allocate_token_bitmask(vocab_size, batch_size)
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
-        self._timed(self.matcher.fill_next_token_bitmask, vocab_mask, idx)
+        self.matcher.fill_next_token_bitmask(vocab_mask, idx)
 
     def fill_vocab_mask_batched(
         self, entries: List[GrammarRow], vocab_mask: torch.Tensor
@@ -475,86 +416,6 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         self.max_whitespace_cnt = max_whitespace_cnt
         self._thinking_metadata: Optional[ThinkingMetadata] = None
         self._thinking_metadata_lock = Lock()
-        self._trial_token_ids = self._order_trial_tokens(tokenizer_info)
-
-    @staticmethod
-    def _order_trial_tokens(info: TokenizerInfo) -> np.ndarray:
-        """Token ids by preference for a trial output: long text first; whitespace
-        and quotes last, since they stay outside or end the string being tried."""
-        vocab = info.decoded_vocab
-        reserved = {*info.stop_token_ids, *info.special_token_ids}
-        ids = [
-            token_id
-            for token_id, piece in enumerate(vocab)
-            if 0 < len(piece) <= _TRIAL_TOKEN_BYTES and token_id not in reserved
-        ]
-        ids.sort(key=lambda i: (b'"' in vocab[i], vocab[i].isspace(), -len(vocab[i])))
-        return np.array(ids, dtype=np.int64)
-
-    def _init_value_dispatch(
-        self, key: Tuple[str, str], require_reasoning: bool
-    ) -> BaseGrammarObject:
-        grammar = super()._init_value_dispatch(key, require_reasoning)
-        if isinstance(grammar, XGrammarGrammar) and self._is_too_expensive(
-            key=key, ctx=grammar.ctx
-        ):
-            logger.error(f"Rejecting too expensive {key[0]} grammar: {key[1][:1000]}")
-            return InvalidGrammarObject(_TOO_EXPENSIVE)
-        return grammar
-
-    def _is_too_expensive(self, key: Tuple[str, str], ctx: CompiledGrammar) -> bool:
-        """Measure matching here, on the compile thread: in the scheduler one step of
-        such a grammar can block every request for seconds and cannot be interrupted."""
-        key_type, key_string = key
-        if key_type not in ("json", "structural_tag"):
-            return self._exceeds_budget(ctx)
-        if key_string == "$$ANY$$":
-            return False
-        # Each text constraint on its own: a trial of the whole schema may never
-        # leave its first free-form string.
-        for name, text in dict.fromkeys(_iter_text_constraints(json.loads(key_string))):
-            try:
-                if name == "pattern":
-                    ctx = self.grammar_compiler.compile_json_schema(
-                        json.dumps({"type": "string", "pattern": text})
-                    )
-                else:
-                    ctx = self.grammar_compiler.compile_grammar(text)
-            except RuntimeError:
-                # The whole spec compiled, so this text is data or an ignored keyword.
-                continue
-            if self._exceeds_budget(ctx):
-                return True
-        return False
-
-    def _exceeds_budget(self, ctx: CompiledGrammar) -> bool:
-        """Match a synthetic output that repeats one token while the grammar allows it,
-        the input on which nested repetitions grow fastest."""
-        matcher = GrammarMatcher(
-            ctx,
-            max_rollback_tokens=MAX_ROLLBACK_TOKENS,
-            override_stop_tokens=self.override_stop_tokens,
-        )
-        mask = allocate_token_bitmask(1, self._tokenizer_info.vocab_size)
-        token = None
-        # CPU time of this thread: a busy host must not make a grammar expensive.
-        start = time.thread_time()
-        for num_tokens in range(1, _TRIAL_TOKENS + 1):
-            matcher.fill_next_token_bitmask(mask, 0)
-            allowed = np.unpackbits(mask.numpy().view(np.uint8), bitorder="little")
-            if token is None or not allowed[token]:
-                choices = allowed[self._trial_token_ids]
-                best = int(choices.argmax())
-                if not choices[best]:
-                    break
-                token = int(self._trial_token_ids[best])
-            matcher.accept_token(token)
-            cost_s = time.thread_time() - start
-            if cost_s > max(_TRIAL_GRACE_S, _MAX_TOKEN_COST_S * num_tokens):
-                return True
-            if matcher.is_terminated():
-                break
-        return False
 
     @property
     def is_support_token_filter(self):

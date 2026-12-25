@@ -120,13 +120,15 @@ class TestPendingChunkedAbortRace(CustomTestCase):
 
     def test_req_left_chunked_slot_is_aborted(self):
         req = _FakeReq("zombie_rid")
-        sched = _make_scheduler(req, chunked_req=None, running_reqs=[req])
+        sibling = _FakeReq("zombie_rid-1")
+        sched = _make_scheduler(req, chunked_req=None, running_reqs=[req, sibling])
         sched._pending_chunked_abort_reason = FINISH_ABORT(
             message=_TIMEOUT_MESSAGE, status_code=503
         )
 
         sched.process_pending_chunked_abort()
 
+        self.assertIsNone(sibling.to_finish)
         self.assertIsNotNone(req.to_finish, "recorded abort was never applied")
         self.assertEqual(req.to_finish.status_code, 503)
         self.assertEqual(req.to_finish.message, _TIMEOUT_MESSAGE)
@@ -164,23 +166,6 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
         self.assertEqual(abort_req.finished_reason, req.finished_reason.to_json())
         self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
-
-    def test_too_slow_grammar_aborts_its_request_with_a_400(self):
-        """A grammar flagged while generating leaves as a timeout does, with its
-        own message and status."""
-        slow, fine = _FakeReq("slow"), _FakeReq("fine")
-        slow.grammar = SimpleNamespace(error="The grammar is too expensive.")
-        fine.grammar = SimpleNamespace(error=None)
-        sched = _make_scheduler(None, chunked_req=None, running_reqs=[slow, fine])
-        sched.running_batch.has_grammar = True
-
-        (abort,) = sched._poll_timeout_aborts()
-        sched.abort_request(abort)
-
-        self.assertEqual(slow.to_finish.message, "The grammar is too expensive.")
-        self.assertEqual(slow.to_finish.status_code, 400)
-        self.assertIsNone(fine.to_finish)
-        self.assertEqual(sched._poll_timeout_aborts(), [])
 
     def test_timeout_abort_of_a_prefix_rid_sends_no_reason(self):
         """A timeout of `job_1` also matches `job_10` by prefix; `job_10` must not

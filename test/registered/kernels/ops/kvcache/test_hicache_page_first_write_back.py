@@ -23,6 +23,7 @@ from sglang.kernels.ops.kvcache.hicache import (
 )
 from sglang.srt.utils import (
     get_hip_version,
+    is_cuda,
     is_cuda_alike,
     is_hip,
     is_npu,

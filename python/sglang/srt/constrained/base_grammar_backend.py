@@ -56,10 +56,6 @@ class GrammarRow(NamedTuple):
 
 
 class BaseGrammarObject:
-    # Set once enforcing the grammar got too slow to go on; the scheduler then
-    # aborts the request with this message.
-    error: Optional[str] = None
-
     def __init__(self):
         self._finished = False
         self.grammar_stats = None

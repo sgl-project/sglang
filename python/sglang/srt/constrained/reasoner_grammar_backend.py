@@ -318,10 +318,6 @@ class ReasonerGrammarObject(BaseGrammarObject):
             self._generated += 1
         self.transfer_state(token)
 
-    @property
-    def error(self) -> Optional[str]:
-        return None if self.grammar is None else self.grammar.error
-
     def is_terminated(self):
         if self._grammar_active():
             return self.grammar.is_terminated()

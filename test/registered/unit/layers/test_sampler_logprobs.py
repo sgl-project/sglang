@@ -28,6 +28,7 @@ def _make_sampler(
     s.enable_deterministic = enable_deterministic
     s.use_log_softmax_logprob = rl_on_policy_target is not None
     s.use_ascend_backend = False
+    s.use_mlu_backend = False
     s.sampling_mask_max_tokens = 0
     s.output_logprob_processor = OutputLogprobProcessor()
     return s
@@ -152,35 +153,6 @@ class TestSamplerLogprobs(unittest.TestCase):
                     )
                 expected_selected = expected[torch.arange(4), tokens]
                 self.assertTrue(torch.equal(out.next_token_logprobs, expected_selected))
-
-    def test_no_log_softmax_overhead_when_return_logprob_is_false(self):
-        logits = torch.randn((4, 64), dtype=torch.float32)
-        out = LogitsProcessorOutput(next_token_logits=logits.clone())
-        with (
-            mock.patch.object(
-                torch.nn.functional,
-                "log_softmax",
-                wraps=torch.nn.functional.log_softmax,
-            ) as mock_log_softmax,
-            mock.patch.object(
-                sampler_module,
-                "sampler_softmax",
-                wraps=sampler_module.sampler_softmax,
-            ) as mock_sampler_softmax,
-        ):
-            _make_sampler(enable_deterministic=False).forward(
-                out,
-                _make_sampling_info(4, temperature=0.8, is_all_greedy=False),
-                return_logprob=False,
-                top_logprobs_nums=[0] * 4,
-                token_ids_logprobs=[None] * 4,
-                positions=torch.zeros(4, dtype=torch.int64),
-            )
-
-        mock_log_softmax.assert_not_called()
-        mock_sampler_softmax.assert_called_once()
-        # Fused temperature argument must still be passed on the return_logprob=False path.
-        self.assertIsNotNone(mock_sampler_softmax.call_args.args[1])
 
     def test_rl_on_policy_fsdp_preserves_bf16_log_softmax_path(self):
         gen = torch.Generator().manual_seed(11)
