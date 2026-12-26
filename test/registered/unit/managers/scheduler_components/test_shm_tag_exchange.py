@@ -166,11 +166,21 @@ def _exchange_rounds(rank: int, init_file: str) -> None:
                 rows = exchange.allgather([seq, 10 * seq + rank])
                 assert rows == [[seq, 10 * seq], [seq, 10 * seq + 1]], (seq, rows)
             tp_group = SimpleNamespace(rank=rank, ranks=[0, 1], cpu_group=group)
-            for reqs in ([], [{"rid": "a", "input_ids": [1, 2]}, "b"]):
-                got = _broadcast_via_exchange(
-                    reqs if rank == 0 else None, exchange=exchange, tp_group=tp_group
+            for idx, reqs in enumerate(([], [{"rid": "a", "input_ids": [1, 2]}, "b"])):
+                sent_tag = _DIGEST + idx
+                got, got_tag = _broadcast_via_exchange(
+                    reqs if rank == 0 else None,
+                    sent_tag if rank == 0 else 0,
+                    exchange=exchange,
+                    tp_group=tp_group,
                 )
-                assert got == reqs, (rank, reqs, got)
+                assert (got, got_tag) == (reqs, sent_tag), (
+                    rank,
+                    reqs,
+                    sent_tag,
+                    got,
+                    got_tag,
+                )
         finally:
             exchange.close()
     finally:

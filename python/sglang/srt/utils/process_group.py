@@ -28,7 +28,9 @@ from sglang.srt.utils.device import is_musa
 __all__ = [
     "monkey_patch_p2p_access_check",
     "broadcast_pyobj",
+    "broadcast_pyobj_with_int64",
     "point_to_point_pyobj",
+    "point_to_point_pyobj_with_int64",
     "init_custom_process_group",
 ]
 
@@ -77,6 +79,29 @@ def broadcast_pyobj(
     The `rank` here refer to the source rank on global process group (regardless
     of dist_group argument).
     """
+    return broadcast_pyobj_with_int64(
+        data,
+        0,
+        rank,
+        dist_group=dist_group,
+        src=src,
+        force_cpu_device=force_cpu_device,
+        codec=codec,
+    )[0]
+
+
+def broadcast_pyobj_with_int64(
+    data: Any,
+    header_int: int,
+    rank: int,
+    dist_group: Optional[torch.distributed.ProcessGroup] = None,
+    src: int = 0,
+    force_cpu_device: bool = True,
+    codec=pickle,
+) -> tuple[Any, int]:
+    """Broadcast ``(data, header_int)`` from global ``src`` rank over ``dist_group``.
+    ``header_int`` is a signed 64-bit integer piggybacked on the size header.
+    """
     device = torch.device(
         "cuda"
         if torch.cuda.is_available() and not force_cpu_device
@@ -88,8 +113,10 @@ def broadcast_pyobj(
     if rank == src:
         size_code = _empty_size_code(data)
         if size_code is not None:
-            tensor_size = torch.tensor([size_code], dtype=torch.long, device=device)
-            dist.broadcast(tensor_size, src=src, group=dist_group)
+            header = torch.tensor(
+                [size_code, header_int], dtype=torch.int64, device=device
+            )
+            dist.broadcast(header, src=src, group=dist_group)
         else:
             serialized_data = codec.dumps(data)
             size = len(serialized_data)
@@ -97,24 +124,24 @@ def broadcast_pyobj(
             tensor_data = torch.ByteTensor(
                 np.frombuffer(serialized_data, dtype=np.uint8)
             ).to(device)
-            tensor_size = torch.tensor([size], dtype=torch.long, device=device)
+            header = torch.tensor([size, header_int], dtype=torch.int64, device=device)
 
-            dist.broadcast(tensor_size, src=src, group=dist_group)
+            dist.broadcast(header, src=src, group=dist_group)
             dist.broadcast(tensor_data, src=src, group=dist_group)
-        return data
+        return data, header_int
     else:
-        tensor_size = torch.tensor([0], dtype=torch.long, device=device)
-        dist.broadcast(tensor_size, src=src, group=dist_group)
-        size = tensor_size.item()
+        header = torch.empty(2, dtype=torch.int64, device=device)
+        dist.broadcast(header, src=src, group=dist_group)
+        size, received_int = header.tolist()
 
         if size in _EMPTY_BY_SIZE:
-            return _EMPTY_BY_SIZE[size]()
+            return _EMPTY_BY_SIZE[size](), received_int
 
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
         dist.broadcast(tensor_data, src=src, group=dist_group)
 
         data = codec.loads(tensor_data.cpu().numpy())
-        return data
+        return data, received_int
 
 
 def point_to_point_pyobj(
@@ -128,6 +155,37 @@ def point_to_point_pyobj(
     codec=pickle,
 ):
     """Send data from src to dst in group."""
+    result = point_to_point_pyobj_with_int64(
+        data,
+        0,
+        rank,
+        group=group,
+        src=src,
+        dst=dst,
+        async_send=async_send,
+        tag=tag,
+        codec=codec,
+    )
+    if rank == dst and rank != src:
+        return result[0]
+    return result
+
+
+def point_to_point_pyobj_with_int64(
+    data: Any,
+    header_int: int,
+    rank: int,
+    group: Optional[torch.distributed.ProcessGroup] = None,
+    src: int = 0,
+    dst: int = 1,
+    async_send: bool = False,
+    tag: int = 0,
+    codec=pickle,
+):
+    """Send ``(data, header_int)`` from ``src`` to ``dst`` in ``group``; ``header_int``
+    is a signed 64-bit integer. Returns ``List[P2PWork]`` on ``src``, ``(data, header_int)``
+    on ``dst``, and ``[]`` on other ranks.
+    """
     from sglang.srt.distributed.parallel_state import P2PWork, isend_outside_profiler
 
     if async_send:
@@ -138,52 +196,42 @@ def point_to_point_pyobj(
         p2p_works = []
         size_code = _empty_size_code(data)
         if size_code is not None:
-            tensor_size = torch.tensor(
-                [size_code],
-                dtype=torch.long,
-            )
-            work = send_func(tensor_size, dst, group=group, tag=tag)
+            header = torch.tensor([size_code, header_int], dtype=torch.int64)
+            work = send_func(header, dst, group=group, tag=tag)
             if async_send:
-                p2p_works.append(P2PWork(work, tensor_size))
+                p2p_works.append(P2PWork(work, header))
         else:
             serialized_data = codec.dumps(data)
             size = len(serialized_data)
             tensor_data = torch.ByteTensor(
                 np.frombuffer(serialized_data, dtype=np.uint8)
             )
-            tensor_size = torch.tensor([size], dtype=torch.long)
+            header = torch.tensor([size, header_int], dtype=torch.int64)
 
-            work = send_func(tensor_size, dst, group=group, tag=tag)
+            work = send_func(header, dst, group=group, tag=tag)
             if async_send:
-                p2p_works.append(P2PWork(work, tensor_size))
+                p2p_works.append(P2PWork(work, header))
             work = send_func(tensor_data, dst, group=group, tag=tag)
             if async_send:
                 p2p_works.append(P2PWork(work, tensor_data))
         return p2p_works
 
     elif rank == dst:
-        tensor_size = torch.tensor(
-            [0],
-            dtype=torch.long,
-        )
-        work = dist.irecv(tensor_size, src=src, group=group, tag=tag)
+        header = torch.empty(2, dtype=torch.int64)
+        work = dist.irecv(header, src=src, group=group, tag=tag)
         work.wait()
-        size = tensor_size.item()
+        size, received_int = header.tolist()
 
         if size in _EMPTY_BY_SIZE:
-            return _EMPTY_BY_SIZE[size]()
+            return _EMPTY_BY_SIZE[size](), received_int
 
-        tensor_data = torch.empty(
-            size,
-            dtype=torch.uint8,
-        )
+        tensor_data = torch.empty(size, dtype=torch.uint8)
         work = dist.irecv(tensor_data, src=src, group=group, tag=tag)
         work.wait()
 
         data = codec.loads(tensor_data.cpu().numpy())
-        return data
+        return data, received_int
 
-    # Other ranks in pp_group do nothing
     return []
 
 

@@ -571,19 +571,6 @@ def _order_stream_after(dst_stream, src_stream, ev) -> None:
     dst_stream.wait_event(ev)
 
 
-def _consensus_monotonic_time(
-    groups: Sequence[Optional[torch.distributed.ProcessGroup]],
-) -> float:
-    now = torch.tensor([time.monotonic()], dtype=torch.float64)
-    for group in groups:
-        if group is not None and torch.distributed.get_world_size(group) > 1:
-            # Collective: every rank in the attention group must enter in the same pass.
-            torch.distributed.all_reduce(
-                now, op=torch.distributed.ReduceOp.MAX, group=group
-            )
-    return float(now.item())
-
-
 def _accumulate_decode_moment(
     totals: list[float],
     batch_size: int,
@@ -5714,7 +5701,7 @@ class Scheduler(
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
         consensus_now = (
-            _consensus_monotonic_time((self.attn_tp_cpu_group, self.attn_cp_cpu_group))
+            self.request_receiver.leader_clock_s
             if self.schedule_planner.needs_consensus_clock and self.waiting_queue
             else None
         )

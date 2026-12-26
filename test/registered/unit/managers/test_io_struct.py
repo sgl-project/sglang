@@ -428,9 +428,9 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=None),
                 patch.object(
                     rr,
-                    "broadcast_pyobj",
-                    side_effect=lambda reqs, *a, codec=None, **kw: (
-                        seen_codecs.append(codec) or reqs
+                    "broadcast_pyobj_with_int64",
+                    side_effect=lambda reqs, header_int, *a, codec=None, **kw: (
+                        seen_codecs.append(codec) or (reqs, header_int)
                     ),
                 ),
             ):
@@ -447,8 +447,8 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(
                     rr,
                     "_broadcast_via_exchange",
-                    side_effect=lambda reqs, *, exchange, tp_group, codec=None: (
-                        seen_codecs.append(codec) or reqs
+                    side_effect=lambda reqs, header_int, *, exchange, tp_group, codec=None: (
+                        seen_codecs.append(codec) or (reqs, header_int)
                     ),
                 ),
             ):

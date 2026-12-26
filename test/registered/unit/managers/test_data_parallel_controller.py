@@ -784,6 +784,10 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
                 return_value=local_control,
             ),
             patch(
+                _RECEIVER + "attn_cp_tp_broadcast_pyobj_with_int64",
+                side_effect=lambda reqs, header_int: (reqs, header_int),
+            ),
+            patch(
                 _RECEIVER + "attn_cp_tp_broadcast_pyobj",
                 side_effect=lambda reqs: reqs,
             ),
