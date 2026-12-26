@@ -1272,6 +1272,15 @@ class Envs:
     # aiter all-gather's registered input pool with the pad rows zeroed (one kernel),
     # in place of masked_fill on the rows plus the all-gather's own copy-in.
     SGLANG_HIP_DP_FUSED_PAD_GATHER = EnvBool(False)
+    # MoRI a2a MoE (--moe-a2a-backend mori) with attention TP: decode batches
+    # take the unpadded batch's path, so each attention-TP rank dispatches the
+    # attention's whole rows after one attention-TP all-reduce instead of its
+    # slice of them between a reduce-scatter and an all-gather. Experts see
+    # every decode row once per attention-TP rank.
+    SGLANG_A2A_DECODE_ON_ATTENTION_ROWS = EnvBool(False)
+    # Only when every DP group's padded decode rows are at most this many
+    # (0: no limit): the doubled expert work outgrows the saved collectives.
+    SGLANG_A2A_DECODE_ON_ATTENTION_ROWS_MAX_ROWS = EnvInt(0)
     # MAX_LEN DP gather + aiter MoE runner on HIP: route the gathered pad rows (zero-filled
     # before the gather) to an expert this rank masks off, so the MoE sort drops them
     # instead of piling them (bias-only router logits) onto the same few local experts.

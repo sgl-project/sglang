@@ -137,6 +137,7 @@ from sglang.srt.layers.dp_attention import (
     require_gathered_buffer,
     require_mlp_sync,
 )
+from sglang.srt.layers.layer_boundary.layout import batch_on_attention_rows
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
@@ -2290,6 +2291,7 @@ class ModelRunner:
                     forward_batch.attn_tp_sequence_sharded
                     and not is_dsa_enable_prefill_cp()
                     and not is_mla_cp_enabled()
+                    and not batch_on_attention_rows(forward_batch)
                 ),
             )
 
