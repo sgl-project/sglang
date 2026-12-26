@@ -7,6 +7,8 @@
   --sg-sb-thumb: rgba(0, 0, 0, 0.42);
   --sg-sb-thumb-hover: rgba(0, 0, 0, 0.56);
   --sg-sb-thumb-active: rgba(0, 0, 0, 0.64);
+  /* Every command pane shares the face Mintlify loads for its own code blocks. */
+  --sg-mono: var(--font-paper-mono, var(--default-mono-font-family, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace));
 }
 
 :is(html.dark, [data-theme="dark"]),
@@ -325,8 +327,33 @@
   background-color: rgba(0, 0, 0, 0.045) !important;
 }
 
+/* Mintlify headings are flex rows, so a long identifier must also shrink the minimum width. Paragraphs
+   that hold block content render as span[data-as="p"]. */
+.prose :where(h1, h2, h3, h4, h5, h6, [data-as="p"]):not(.not-prose *) {
+  overflow-wrap: anywhere;
+}
+
 .prose :where(p, li, strong, em, a):not(.not-prose *) {
   overflow-wrap: break-word;
+}
+
+/* Mintlify draws prose links with a bottom border on the edge of the text box, where descenders touch it.
+   A text underline sits below them, at the offset every widget link already uses. */
+.prose a:is(.link, [class=""], :not([class])):not(.not-prose *) {
+  border-bottom: 0;
+  text-decoration: underline 1px rgb(var(--primary));
+  text-underline-offset: 0.34em;
+  text-decoration-skip-ink: none;
+}
+
+:is(html.dark, [data-theme="dark"]) .prose a:is(.link, [class=""], :not([class])):not(.not-prose *) {
+  text-decoration-color: rgb(var(--primary-light));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .prose a:is(.link, [class=""], :not([class])):not(.not-prose *):hover {
+    text-decoration-thickness: 2px;
+  }
 }
 
 .prose table:not(.sg-bench-table):not(.not-prose table) tbody td {
@@ -346,9 +373,46 @@
     white-space: normal !important;
   }
 
-  /* Command flags keep whole words in the first column. */
-  .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(3)) td:first-child:has(code) {
+  /* Keep two-column option flags and multi-column code cells readable without squeezing reference descriptions. */
+  .prose table:not(.sg-bench-table):not(.not-prose table) td:first-child:has(code) {
     min-width: min(9.5rem, 42vw) !important;
+  }
+
+  .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(3)) td:first-child:has(code) {
+    min-width: min(11rem, 48vw) !important;
+  }
+
+  .prose table:not(.sg-bench-table):not(.not-prose table) th:has(code) {
+    min-width: min(7rem, 32vw) !important;
+  }
+
+  .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(3)) td:not(:first-child):has(code) {
+    min-width: min(8rem, 36vw) !important;
+  }
+
+  .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(4)):not(:has(tr > :nth-child(6))) td:last-child {
+    min-width: min(9rem, 40vw) !important;
+  }
+
+  .prose [data-table-wrapper] table:not(.not-prose table):has(tr > :nth-child(3)) {
+    width: max-content !important;
+    min-width: 100%;
+    max-width: 33rem;
+  }
+
+  .prose [data-table-wrapper] table:not(.not-prose table):has(tr > :nth-child(4)) {
+    max-width: 41rem;
+  }
+
+  .prose > table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(3))::after {
+    content: "";
+    display: table-caption;
+    caption-side: bottom;
+    width: 33rem;
+  }
+
+  .prose > table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(4))::after {
+    width: 41rem;
   }
 }
 
@@ -548,12 +612,8 @@ html:not(.dark) .mdx-content a.link:not(.not-prose *, :hover, :focus-visible) {
   border-bottom-color: #ed986d;
 }
 
-#navigation-items a {
+#navigation-items :is(a, li > button) {
   border-radius: 6px;
-}
-
-#navigation-items a.text-primary {
-  box-shadow: inset 3px 0 currentColor;
 }
 
 html:not(.dark) #navigation-items a.text-primary {
@@ -633,6 +693,7 @@ html:not(.dark) #navigation-items a.text-primary {
   color: #171717;
   font-size: 0.88rem;
   line-height: normal;
+  text-overflow: ellipsis;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
 }
 
@@ -673,9 +734,11 @@ html:not(.dark) #navigation-items a.text-primary {
   transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.sgc-dir-clear-btn:hover {
-  background: rgba(0, 0, 0, 0.06);
-  color: #171717;
+@media (hover: hover) and (pointer: fine) {
+  .sgc-dir-clear-btn:hover {
+    background: rgba(0, 0, 0, 0.06);
+    color: #171717;
+  }
 }
 
 .sgc-dir-options {
@@ -687,6 +750,7 @@ html:not(.dark) #navigation-items a.text-primary {
   width: 100%;
   box-sizing: border-box;
   max-height: min(40vh, 18rem);
+  max-height: min(40svh, 18rem);
   overflow: auto;
   padding: 6px;
   border: 1px solid #d4d4d4;
@@ -716,9 +780,14 @@ html.dark .sgc-dir-options,
   font-size: 0.875rem;
 }
 
-.sgc-dir-options [aria-selected="true"],
-.sgc-dir-options [role="option"]:hover {
+.sgc-dir-options [aria-selected="true"] {
   background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sgc-dir-options [role="option"]:hover {
+    background: color-mix(in srgb, currentColor 10%, transparent);
+  }
 }
 
 .sgc-dir-row {
@@ -841,6 +910,7 @@ html.dark .sgc-dir-options,
 
 .sgc-dir-count {
   color: #737373;
+  font-family: var(--font-family-headings-custom, inherit);
   font-size: 0.78rem;
   font-weight: 600;
   line-height: 1.2;
@@ -887,11 +957,13 @@ html.dark .sgc-dir-options,
   cursor: pointer;
 }
 
-.sgc-dir-link:hover {
-  text-decoration: underline;
-  text-underline-offset: 0.34em;
-  text-decoration-thickness: 1px;
-  text-decoration-skip-ink: none;
+@media (hover: hover) and (pointer: fine) {
+  .sgc-dir-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.34em;
+    text-decoration-thickness: 1px;
+    text-decoration-skip-ink: none;
+  }
 }
 
 .sgc-dir-section {
@@ -972,8 +1044,10 @@ html.dark .sgc-dir-options,
   text-decoration-color: #f0854e;
 }
 
-.prose a.sg-hf-link:hover > span {
-  text-decoration-thickness: 1.5px;
+@media (hover: hover) and (pointer: fine) {
+  .prose a.sg-hf-link:hover > span {
+    text-decoration-thickness: 1.5px;
+  }
 }
 
 .sgc-dir-expand {
@@ -1112,10 +1186,12 @@ html.dark .sgc-dir-options,
   transition: color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
 }
 
-.sgc-model-card:hover .sgc-model-card-arrow {
-  color: #D45D44;
-  opacity: 1;
-  transform: translateX(2px);
+@media (hover: hover) and (pointer: fine) {
+  .sgc-model-card:hover .sgc-model-card-arrow {
+    color: #D45D44;
+    opacity: 1;
+    transform: translateX(2px);
+  }
 }
 
 .sgc-model-card-title {
@@ -1175,13 +1251,21 @@ html.dark .sgc-dir-options,
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.sgc-model-tag:hover,
 .sgc-model-tag:focus-visible,
 .sgc-model-tag[data-current="true"] {
   background: rgba(212, 93, 68, 0.12);
   border-color: rgba(212, 93, 68, 0.35);
   color: #b5452d;
   text-decoration: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sgc-model-tag:hover {
+    background: rgba(212, 93, 68, 0.12);
+    border-color: rgba(212, 93, 68, 0.35);
+    color: #b5452d;
+    text-decoration: none;
+  }
 }
 
 .sgc-model-tag:focus-visible {
@@ -1252,6 +1336,13 @@ html.dark .sgc-dir-options,
   pointer-events: auto;
 }
 
+/* iOS Safari consumes the first tap when hover reveals content. A touch tap expands the tags in the card. */
+@media (hover: none) {
+  .sgc-tag-more-pop-wrap {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sgc-pill,
   .sgc-dir-btn,
@@ -1304,6 +1395,7 @@ html.dark .sgc-dir-options,
    search field in place when few results match. */
 .sgc-dir {
   min-height: calc(100vh - 30rem);
+  min-height: calc(100svh - 30rem);
   scroll-margin-top: 8rem;
 }
 
@@ -1315,6 +1407,13 @@ html.dark .sgc-dir-options,
 
 .sgc-provider-shelf {
   margin: 0 0 2rem;
+}
+
+.sgc-provider-order {
+  margin-left: auto;
+  font-family: var(--font-family-headings-custom, inherit);
+  font-size: 0.78rem;
+  line-height: 1.2;
 }
 
 .sgc-provider-grid {
@@ -1368,6 +1467,15 @@ html.dark .sgc-dir-options,
   object-fit: contain;
 }
 
+.sgc-provider-grid[data-marks-ready="false"] .sgc-mark > img {
+  opacity: 0;
+}
+
+.sgc-provider-grid[data-marks-ready="true"] .sgc-mark > img {
+  opacity: 1;
+  transition: opacity 120ms ease;
+}
+
 .sgc-mark > .sgc-mark-dark,
 :is(html.dark, [data-theme="dark"]) .sgc-mark > .sgc-mark-light {
   display: none;
@@ -1388,16 +1496,21 @@ html.dark .sgc-dir-options,
 }
 
 .sgc-provider-name {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
   max-width: 100%;
-  margin-top: 0.75rem;
+  margin-top: 0.625rem;
   overflow-wrap: anywhere;
+  text-wrap: balance;
   font-size: 0.8125rem;
   font-weight: 600;
   line-height: 1.3;
 }
 
 .sgc-provider-count {
-  margin-top: 0.125rem;
+  margin-top: 0.25rem;
   color: var(--sgm-label-2);
   font-size: 0.75rem;
   line-height: 1.35;
@@ -1481,7 +1594,8 @@ html.dark .sgc-dir-options,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sgc-provider {
+  .sgc-provider,
+  .sgc-provider-grid[data-marks-ready="true"] .sgc-mark > img {
     transition: none;
   }
 
@@ -1595,6 +1709,11 @@ html.dark .sgc-dir-options,
 .sg-agentx button[aria-pressed]:not(:disabled):active,
 .sg-specbundle button:not(:disabled):active {
   transform: scale(0.985);
+}
+
+.sg-command-visualizer,
+.sg-community-notes {
+  --font-weight-body-custom: initial;
 }
 
 .sg-command-visualizer .sg-command-visualizer-choice {
@@ -2003,7 +2122,6 @@ html.dark .sg-command-visualizer .sg-command-action-btn[data-copied="true"],
   table-layout: auto;
   margin: 0;
   font-size: 12px;
-  font-variant-numeric: tabular-nums;
 }
 
 .sg-command-visualizer .sg-bench-table thead tr {
@@ -2227,6 +2345,7 @@ html.dark .sg-command-visualizer .sg-command-action-btn[data-accent="warm"],
   max-width: min(320px, calc(100vw - 32px));
   box-sizing: border-box;
   max-height: min(40vh, 240px);
+  max-height: min(40svh, 240px);
   overflow-y: auto;
   padding: 4px;
   border: 1px solid #d4d4d4;
@@ -2270,9 +2389,14 @@ html.dark .sg-command-visualizer .sg-command-action-btn[data-accent="warm"],
   overflow-wrap: anywhere;
 }
 
-.sg-command-visualizer .sg-command-select-option:not(:disabled)[data-highlighted="true"],
-.sg-command-visualizer .sg-command-select-option:not(:disabled):hover {
+.sg-command-visualizer .sg-command-select-option:not(:disabled)[data-highlighted="true"] {
   background-color: #f0f0f0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sg-command-visualizer .sg-command-select-option:not(:disabled):hover {
+    background-color: #f0f0f0;
+  }
 }
 
 .sg-command-visualizer .sg-command-select-option:not(:disabled)[aria-selected="true"] {
@@ -2317,10 +2441,15 @@ html.dark .sg-command-visualizer .sg-command-select-option,
 }
 
 html.dark .sg-command-visualizer .sg-command-select-option:not(:disabled)[data-highlighted="true"],
-[data-theme="dark"] .sg-command-visualizer .sg-command-select-option:not(:disabled)[data-highlighted="true"],
-html.dark .sg-command-visualizer .sg-command-select-option:not(:disabled):hover,
-[data-theme="dark"] .sg-command-visualizer .sg-command-select-option:not(:disabled):hover {
+[data-theme="dark"] .sg-command-visualizer .sg-command-select-option:not(:disabled)[data-highlighted="true"] {
   background-color: #38383b;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html.dark .sg-command-visualizer .sg-command-select-option:not(:disabled):hover,
+  [data-theme="dark"] .sg-command-visualizer .sg-command-select-option:not(:disabled):hover {
+    background-color: #38383b;
+  }
 }
 
 html.dark .sg-command-visualizer .sg-command-select-option:not(:disabled)[aria-selected="true"],
@@ -2608,8 +2737,8 @@ html.dark .sg-command-visualizer .sg-pg-axes > * + *,
 .sg-command-visualizer .sg-pg-slider-val {
   display: inline-grid !important;
   align-items: center;
-  justify-items: start;
-  text-align: left !important;
+  justify-items: end;
+  text-align: right !important;
   line-height: 1 !important;
   flex-shrink: 0;
 }
@@ -2833,7 +2962,8 @@ html.dark .sg-command-visualizer .sg-modal-close-btn:focus-visible,
   flex-direction: column !important;
   padding: 0 !important;
   overflow: hidden !important;
-  max-height: min(85dvh, calc(100% - 24px)) !important;
+  max-height: calc(100% - 24px) !important;
+  max-height: min(85dvh, calc(100% - 24px - var(--sg-dialog-inset, 0px))) !important;
   box-sizing: border-box !important;
 }
 
@@ -2858,10 +2988,12 @@ html.dark .sg-command-visualizer .sg-modal-head,
   padding: 14px 20px 16px;
 }
 
-/* The WebKit scrollbar sits in the body padding, so fields and the footer share one right edge. */
+/* The WebKit scrollbar sits in the body padding, so fields and the footer share one right edge. Safari
+   reserves no gutter for a styled scrollbar until the box overflows, so the box always scrolls. */
 @supports selector(::-webkit-scrollbar) and (scrollbar-gutter: stable) and (not (-webkit-touch-callout: none)) {
   .sg-command-visualizer .sg-modal-body {
     padding-right: calc(20px - var(--sg-sb-size));
+    overflow-y: scroll;
     scrollbar-gutter: stable;
   }
 }
@@ -3249,9 +3381,15 @@ html.dark .sg-command-visualizer .sg-modal-head,
   height: 100%;
   max-width: none;
   max-height: none;
+  box-sizing: border-box;
   margin: 0;
-  padding: 0;
+  padding: var(--sg-vv-top, 0px) env(safe-area-inset-right, 0px) var(--sg-vv-bottom, 0px) env(safe-area-inset-left, 0px);
   border: 0;
+}
+
+.sg-command-visualizer dialog.sg-modal-box[open] {
+  --sg-dialog-inset: calc(var(--sg-vv-top, 0px) + var(--sg-vv-bottom, 0px));
+  inset-block: var(--sg-vv-top, 0px) var(--sg-vv-bottom, 0px);
 }
 
 /* Without the top layer, the page content rises above the header to carry the modal. */
@@ -3301,6 +3439,11 @@ html.dark .sg-command-visualizer .sg-modal-head,
 
   .sg-command-visualizer .sg-sel-choices[data-stacked="true"] .sg-command-visualizer-choice > span {
     overflow-wrap: anywhere;
+  }
+
+  .sg-command-visualizer .sg-sel-choices[data-stacked="true"] > .sg-dep-blocked-note,
+  .sg-command-visualizer .sg-dep-blocked-note {
+    grid-column: 1 / -1;
   }
 
   .sg-command-visualizer .sg-hw-choices .sg-command-visualizer-choice,
@@ -3431,7 +3574,7 @@ html.dark .sg-command-visualizer .sg-modal-head,
     overflow-x: auto !important;
     -webkit-overflow-scrolling: touch;
     padding: 10px 12px !important;
-    font-size: 11.5px !important;
+    font-size: 12px !important;
     line-height: 1.5 !important;
   }
 
@@ -3665,7 +3808,7 @@ html.dark .sg-command-visualizer .sg-modal-head,
 
   .sg-command-visualizer .sg-pg-flag-sub {
     display: block;
-    font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
+    font-family: var(--sg-mono);
     font-size: 11px;
     font-weight: 400;
     color: #6b6b6b;
@@ -3714,8 +3857,13 @@ html.dark .sg-command-visualizer .sg-modal-head,
   }
 
   .sg-command-visualizer .sg-pg-axis .sg-command-visualizer-choice {
-    min-height: 40px;
-    padding: 6px 12px !important;
+    min-height: 34px;
+    padding: 6px 10px !important;
+  }
+
+  .sg-command-visualizer .sg-bench-table thead th:not(:first-child),
+  .sg-command-visualizer .sg-bench-table tbody td {
+    text-align: left !important;
   }
 
   .sg-command-visualizer .sg-pg-slider-val {
@@ -3748,7 +3896,8 @@ html.dark .sg-command-visualizer .sg-modal-head,
     flex-direction: column !important;
     width: calc(100vw - 24px) !important;
     max-width: 100% !important;
-    max-height: min(82dvh, calc(100% - 24px)) !important;
+    max-height: calc(100% - 24px) !important;
+    max-height: min(82dvh, calc(100% - 24px - var(--sg-dialog-inset, 0px))) !important;
     padding: 0 !important;
     overflow: hidden !important;
     border-radius: 12px !important;
@@ -3784,6 +3933,7 @@ html.dark .sg-command-visualizer .sg-modal-head,
   @supports selector(::-webkit-scrollbar) and (scrollbar-gutter: stable) and (not (-webkit-touch-callout: none)) {
     .sg-command-visualizer .sg-modal-body {
       padding-right: calc(16px - var(--sg-sb-size));
+      overflow-y: scroll;
     }
   }
 
@@ -3934,6 +4084,7 @@ html.dark .sg-command-visualizer .sg-modal-head,
     width: 100%;
     box-sizing: border-box;
     max-height: min(45vh, 280px);
+    max-height: min(45svh, 280px);
     overflow-y: auto;
     padding: 4px;
     border: 1px solid #d4d4d4;
@@ -3967,9 +4118,14 @@ html.dark .sg-command-visualizer .sg-modal-head,
     cursor: pointer;
   }
 
-  .sgc-dir-mobile-select-option[data-highlighted="true"],
-  .sgc-dir-mobile-select-option:hover {
+  .sgc-dir-mobile-select-option[data-highlighted="true"] {
     background-color: #f0f0f0;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .sgc-dir-mobile-select-option:hover {
+      background-color: #f0f0f0;
+    }
   }
 
   .sgc-dir-mobile-select-option[aria-selected="true"] {
@@ -4332,17 +4488,449 @@ html.dark .sg-command-visualizer .sg-modal-head,
   }
 }
 
-/* The list scrollbar sits in the panel padding, so note cards align with the composer. */
+/* The list scrollbar sits in the panel padding, so note cards align with the composer. Safari reserves
+   the gutter only for a box that scrolls, and the component sets overflow inline. */
 .sg-community-notes .sg-community-list {
   margin-right: -14px;
   padding-right: calc(14px - var(--sg-sb-size));
+  overflow-y: scroll !important;
   scrollbar-gutter: stable;
 }
 
-/* On 320px screens the page dots shrink, so the Next arrow stays whole. */
+/* Popular models carousel (/src/snippets/_popular_models.jsx). Desktop keeps the label and controls on
+   one line above the slide. */
+.sg-popular-models {
+  display: grid;
+  grid-template: "label controls" auto "slides slides" auto / minmax(0, 1fr) auto;
+  gap: 0.6rem 0.75rem;
+  align-items: center;
+  padding: 0.8rem 1rem 0.9rem;
+}
+
+.sg-popular-models[data-variant="hero"] {
+  row-gap: 0.9rem;
+  padding: clamp(1.5rem, 4vw, 2.5rem);
+}
+
+.sg-pop-glow {
+  position: absolute;
+  top: -6rem;
+  right: -4rem;
+  width: 14rem;
+  height: 14rem;
+  border-radius: 999px;
+  background: rgba(251, 146, 60, 0.18);
+  filter: blur(2px);
+}
+
+.sg-pop-label {
+  position: relative;
+  z-index: 1;
+  grid-area: label;
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 0.35rem;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 0.66rem;
+  font-weight: 750;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.sg-pop-label-compact {
+  display: none;
+}
+
+.sg-pop-controls {
+  position: relative;
+  z-index: 2;
+  grid-area: controls;
+  display: inline-flex;
+  align-items: center;
+  gap: clamp(4px, 0.45rem, 8px);
+  max-width: 100%;
+}
+
+.sg-pop-dots {
+  display: inline-flex;
+  align-items: center;
+}
+
+.sg-popular-models button[aria-label$=" model"] {
+  width: clamp(20px, 1.25rem, 22px);
+  height: clamp(20px, 1.25rem, 22px);
+}
+
+.sg-pop-viewport {
+  position: relative;
+  z-index: 1;
+  grid-area: slides;
+  min-width: 0;
+  margin: -4px -14px;
+  padding: 4px 14px;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+
+.sg-pop-track {
+  display: flex;
+  align-items: stretch;
+  gap: 24px;
+}
+
+/* The neighbouring slide follows the finger during a swipe. */
+.sg-pop-track[data-dragging="true"],
+.sg-pop-track[data-dragging="true"] > * {
+  opacity: 1 !important;
+  transition: none !important;
+}
+
+.sg-pop-compact {
+  display: grid;
+  grid-template: "mark name open" auto "mark tags open" auto / auto minmax(0, 1fr) auto;
+  gap: 0.35rem 0.75rem;
+  align-items: center;
+  align-content: center;
+  color: #ffffff;
+  text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sg-pop-mark {
+  grid-area: mark;
+  width: 3.4rem;
+  aspect-ratio: 16 / 9;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 0.35rem;
+  background: #ffffff center / cover no-repeat;
+}
+
+.sg-pop-name {
+  grid-area: name;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.sg-pop-title {
+  font-size: 1.02rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+.sg-pop-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.24rem 0.45rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #7c2d12;
+  font-size: 0.6rem;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* Global span weights would otherwise replace the weight declared on the parent. */
+.sg-pop-label > :is(.sg-pop-label-wide, .sg-pop-label-compact),
+.sg-pop-open > .sg-pop-open-label {
+  font-weight: inherit;
+}
+
+.sg-pop-badge > span,
+.sg-pop-tag > span {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+}
+
+.sg-pop-tags {
+  grid-area: tags;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.sg-pop-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0.18rem 0.45rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 0.68rem;
+  font-weight: 650;
+  line-height: 1.2;
+}
+
+.sg-pop-open {
+  grid-area: open;
+  padding: 0.25rem 0.55rem;
+  border-radius: 0.4rem;
+  background: rgba(255, 255, 255, 0.92);
+  color: #7c2d12;
+  font-size: 0.7rem;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.sg-pop-open-extra {
+  display: none;
+}
+
+@media (min-width: 1280px) {
+  .sg-popular-models[data-variant="hero"] .sg-pop-label {
+    gap: 0.45rem;
+    padding: 0.35rem 0.7rem;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #ffffff;
+    font-size: 0.72rem;
+    letter-spacing: 0.08em;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-glow {
+    top: -7rem;
+    right: -5rem;
+    width: 18rem;
+    height: 18rem;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-compact {
+    display: none;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-track > div {
+    display: flex;
+    align-items: center;
+  }
+
+  .sg-pop-banner {
+    display: flex;
+    width: 100%;
+  }
+}
+
+.sg-pop-slot {
+  display: flow-root;
+}
+
+.sg-pop-slot[data-variant="hero"] {
+  min-height: 220px;
+}
+
+.sg-pop-slot[data-variant="strip"] {
+  min-height: 214px;
+}
+
+@media (min-width: 640px) and (max-width: 1279.98px) {
+  .sg-pop-slot[data-variant="hero"] {
+    min-height: 179px;
+  }
+
+  .sg-pop-slot[data-variant="strip"] {
+    min-height: 194px;
+  }
+}
+
+@media (max-height: 480px) and (pointer: coarse) {
+  .sg-pop-slot[data-variant="hero"] {
+    min-height: 169px;
+  }
+}
+
+@media (min-width: 1280px) {
+  .sg-pop-slot[data-variant="hero"] {
+    min-height: 474px;
+  }
+
+  .sg-pop-slot[data-variant="strip"] {
+    min-height: 186px;
+  }
+}
+
+/* Phones and tablets: compact preview bar for strip below 1024px, and a richer featured card for hero below 1280px. */
+@media (max-width: 1023.98px) {
+  .sg-popular-models[data-variant] {
+    grid-template: "label" auto "slides" auto "controls" auto / minmax(0, 1fr);
+    gap: 8px;
+    padding: 12px 14px 10px;
+    border-radius: 14px !important;
+  }
+
+  .sg-pop-banner {
+    display: none;
+  }
+
+  .sg-pop-badge > span,
+  .sg-pop-tag > span {
+    font-weight: inherit;
+  }
+
+  .sg-pop-label {
+    font-size: clamp(11px, 0.69rem, 13px);
+    line-height: 1.2;
+  }
+
+  .sg-pop-controls {
+    display: flex;
+    justify-content: space-between;
+    gap: 0;
+  }
+
+  .sg-popular-models button[aria-label$=" model"] {
+    width: 26px;
+    height: 26px;
+  }
+
+  .sg-pop-compact {
+    grid-template: "mark name open" auto "tags tags tags" auto / auto minmax(0, 1fr) auto;
+    gap: 9px 10px;
+    align-content: start;
+  }
+
+  .sg-pop-mark {
+    width: 36px;
+    aspect-ratio: 1;
+    border-radius: 9px;
+  }
+
+  .sg-pop-name {
+    gap: 4px 6px;
+  }
+
+  .sg-pop-title {
+    font-size: clamp(15px, 1rem, 20px);
+  }
+
+  .sg-pop-badge {
+    padding: 4px 6px;
+    font-size: clamp(9.5px, 0.6rem, 12px);
+  }
+
+  .sg-pop-tags {
+    gap: 5px;
+  }
+
+  .sg-pop-tag {
+    min-height: 20px;
+    padding: 0 8px;
+    font-size: clamp(11px, 0.69rem, 13px);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .sg-pop-open {
+    display: inline-flex;
+    align-items: center;
+    min-height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    font-size: clamp(12px, 0.75rem, 15px);
+    line-height: 1;
+  }
+}
+
+/* The precision list takes the second line on phones, so all slides share one two-line shape. */
+@media (max-width: 639.98px) {
+  .sg-pop-compact {
+    column-gap: 9px;
+  }
+
+  .sg-pop-title {
+    font-size: clamp(15px, 0.94rem, 20px);
+  }
+
+  .sg-pop-tags {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    justify-items: start;
+  }
+
+  .sg-pop-tag:nth-child(n + 3) {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Large phones in landscape and tablets fit the label and controls on one line. */
+@media (min-width: 640px) and (max-width: 1023.98px) {
+  .sg-popular-models[data-variant] {
+    grid-template: "label controls ." auto "slides slides slides" auto / minmax(0, 1fr) auto minmax(0, 1fr);
+    padding: 10px 14px 12px;
+  }
+
+  .sg-pop-controls {
+    gap: 12px;
+  }
+
+  .sg-pop-compact {
+    grid-template: "mark name open" auto "mark tags open" auto / auto minmax(0, 1fr) auto;
+    gap: 5px 12px;
+    align-content: center;
+  }
+
+  .sg-pop-mark {
+    width: 44px;
+    border-radius: 11px;
+  }
+}
+
+/* Below 390px the arrow alone marks the link, so the longest name keeps its badge on one line. */
+@media (max-width: 389.98px) {
+  .sg-pop-open-label {
+    display: none;
+  }
+
+  .sg-pop-open {
+    justify-content: center;
+    width: 30px;
+    padding: 0;
+  }
+}
+
+/* On 320px screens the page dots and the name shrink too. */
 @media (max-width: 359.98px) {
   .sg-popular-models button[aria-label^="Show "] {
-    min-width: 20px !important;
+    min-width: 22px !important;
+  }
+
+  .sg-popular-models[data-variant] {
+    padding-inline: 12px;
+  }
+
+  .sg-pop-viewport {
+    margin-inline: -12px;
+    padding-inline: 12px;
+  }
+
+  .sg-pop-compact {
+    column-gap: 7px;
+  }
+
+  .sg-pop-mark {
+    width: 32px;
+    border-radius: 8px;
+  }
+
+  .sg-pop-name {
+    column-gap: 4px;
+  }
+
+  .sg-pop-title {
+    font-size: clamp(13.5px, 0.84rem, 18px);
+  }
+
+  .sg-pop-open {
+    width: 28px;
+    min-height: 28px;
   }
 }
 
@@ -4448,6 +5036,13 @@ html.dark .sg-command-visualizer .sg-modal-head,
     margin-block: -16px !important;
   }
 
+  @media (min-width: 640px) {
+    .sg-command-visualizer .sg-dep-footer-note > button {
+      padding-block: 8px !important;
+      margin-block: -8px !important;
+    }
+  }
+
   .sg-command-visualizer .sg-modal-head .sg-modal-close-btn {
     width: 44px !important;
     height: 44px !important;
@@ -4537,6 +5132,305 @@ html.dark .sg-command-visualizer .sg-modal-head,
 
   .sg-popular-models button[aria-label="Next model"]::after {
     inset: -19px -19px -7px -7px;
+  }
+
+  .sg-popular-models button[aria-label^="Show "] {
+    position: relative;
+  }
+
+  .sg-popular-models button[aria-label^="Show "]::after {
+    content: "";
+    position: absolute;
+    inset: -10px 0;
+  }
+
+  @media (max-width: 1279.98px) {
+    .sg-popular-models button[aria-label$=" model"]::after {
+      inset: -10px !important;
+    }
+  }
+
+  @media (min-width: 641px) {
+    .sg-agentx .sg-agentx-row,
+    .sg-specbundle .sg-specbundle-label,
+    .sg-command-visualizer .sg-pg-axis:has(.sg-command-select) .sg-pg-axis-title {
+      min-height: 44px !important;
+      display: flex;
+      align-items: center;
+    }
+  }
+
+  .sg-agentx [data-fixed="true"] {
+    min-height: 44px !important;
+  }
+
+  .sg-agentx a {
+    padding-block: 8px;
+    margin-block: -8px;
+  }
+
+  @media (min-width: 640px) {
+    .sg-agentx a {
+      padding-block: 4px;
+      margin-block: -4px;
+    }
+  }
+
+  .sg-home-gh-btn {
+    position: relative;
+  }
+
+  .sg-home-gh-btn::after {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+}
+
+/* Home featured preview card: 3-tier responsive spec below 1280px (phone, tablet, and iPad Pro portrait). */
+@media (max-width: 1279.98px) {
+  .sg-popular-models[data-variant="hero"] .sg-pop-banner,
+  .sg-popular-models[data-variant="hero"] .sg-pop-badge {
+    display: none !important;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-label-wide {
+    display: inline;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-compact {
+    display: grid !important;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-label {
+    gap: 0.35rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: rgba(255, 255, 255, 0.78);
+    font-size: clamp(11px, 0.69rem, 13px);
+    letter-spacing: 0.08em;
+    line-height: 1.2;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-title {
+    font-family: var(--font-family-headings-custom, inherit);
+    font-weight: 600;
+    font-size: clamp(17px, 1.0625rem, 22px);
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-summary {
+    grid-area: summary;
+    display: block;
+    min-height: 2lh;
+    color: rgba(255, 255, 255, 0.82);
+    font-size: clamp(13px, 0.8125rem, 17px);
+    font-weight: 400;
+    line-height: 1.4;
+    text-wrap: pretty;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    height: max(22px, 1.5rem);
+    max-height: max(22px, 1.5rem);
+    overflow: hidden;
+    align-content: flex-start;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-tag {
+    min-height: 22px;
+    height: max(22px, 1.5rem);
+    padding: 0 8px;
+    white-space: nowrap;
+    font-size: clamp(11px, 0.69rem, 14px);
+    font-weight: 400;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-mark {
+    width: 40px;
+    aspect-ratio: 1;
+    border-radius: 10px;
+  }
+}
+
+@media (max-width: 639.98px) {
+  .sg-popular-models[data-variant="hero"] .sg-pop-compact {
+    grid-template: "mark name open" auto "summary summary summary" auto "tags tags tags" auto / auto minmax(0, 1fr) auto;
+    gap: 8px 10px;
+  }
+}
+
+@media (max-width: 359.98px) {
+  .sg-popular-models[data-variant="hero"] .sg-pop-mark {
+    width: 36px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-title {
+    font-size: clamp(15.5px, 0.97rem, 19px);
+  }
+}
+
+@media (min-width: 640px) and (max-width: 1279.98px) {
+  .sg-popular-models[data-variant="hero"] {
+    grid-template: "label controls ." auto "slides slides slides" auto / minmax(0, 1fr) auto minmax(0, 1fr) !important;
+    gap: 10px !important;
+    padding: 14px 18px 16px !important;
+    border-radius: 16px !important;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-viewport {
+    margin-inline: -18px;
+    padding-inline: 18px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-compact {
+    grid-template: "mark name open" auto "mark summary summary" auto "mark tags tags" auto / auto minmax(0, 1fr) auto;
+    gap: 5px 16px;
+    align-content: center;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-mark {
+    width: 72px;
+    border-radius: 16px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-title {
+    font-size: clamp(20px, 1.25rem, 26px);
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-summary {
+    min-height: 1lh;
+    font-size: clamp(14px, 0.9375rem, 19px);
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-tag {
+    font-size: clamp(12px, 0.75rem, 15px);
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-controls {
+    gap: 12px;
+  }
+
+  .sg-popular-models[data-variant="hero"] button[aria-label$=" model"] {
+    width: 26px;
+    height: 26px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-open {
+    min-height: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: clamp(13px, 0.8125rem, 16px);
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-open-extra {
+    display: inline;
+  }
+}
+
+@media (min-width: 640px) and (max-width: 1279.98px) and (max-height: 480px) {
+  .sg-popular-models[data-variant="hero"] {
+    padding: 10px 14px 12px !important;
+    gap: 8px !important;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-viewport {
+    margin-inline: -14px;
+    padding-inline: 14px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-compact {
+    gap: 4px 14px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-mark {
+    width: 60px;
+    border-radius: 14px;
+  }
+}
+
+@media (min-width: 1024px) and (max-width: 1279.98px) {
+  .sg-popular-models[data-variant="hero"] {
+    grid-template: "label controls" auto "slides slides" auto / minmax(0, 1fr) auto !important;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-label {
+    white-space: nowrap;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-mark {
+    width: 64px;
+    border-radius: 14px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-compact {
+    column-gap: 14px;
+  }
+
+  .sg-popular-models[data-variant="hero"] .sg-pop-summary {
+    font-size: clamp(13px, 0.8125rem, 17px);
+  }
+}
+
+.not-prose:has(> .sg-popular-models[data-variant="hero"]) {
+  container: sg-pop / inline-size;
+}
+
+@media (min-width: 640px) and (max-width: 1279.98px) {
+  @container sg-pop (max-width: 26rem) {
+    .sg-popular-models[data-variant="hero"] {
+      grid-template: "label" auto "slides" auto "controls" auto / minmax(0, 1fr) !important;
+      gap: 8px !important;
+      padding: 12px 14px 10px !important;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-viewport {
+      margin-inline: -14px;
+      padding-inline: 14px;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-label {
+      white-space: normal;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-controls {
+      display: flex;
+      justify-content: space-between;
+      gap: 0;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-compact {
+      grid-template: "mark name open" auto "summary summary summary" auto "tags tags tags" auto / auto minmax(0, 1fr) auto;
+      gap: 8px 10px;
+      align-content: start;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-mark {
+      width: 40px;
+      border-radius: 10px;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-summary {
+      min-height: 2lh;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-open-label {
+      display: none;
+    }
+
+    .sg-popular-models[data-variant="hero"] .sg-pop-open {
+      justify-content: center;
+      width: 34px;
+      padding: 0;
+    }
   }
 }
 
@@ -4993,16 +5887,13 @@ html.dark .sgd-builder-row-links a,
   gap: 8px;
 }
 
+/* The stepper is the only frame in its row. */
 .sgd-builder-stepper-field {
   display: flex;
-  min-height: 36px;
-  padding: 4px 6px 4px 10px;
+  min-height: 32px;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  border: 1px solid var(--sgdb-line);
-  border-radius: 7px;
-  background: var(--sgdb-raised);
+  gap: 12px;
 }
 
 .sgd-builder-stepper-field--inline {
@@ -5013,9 +5904,6 @@ html.dark .sgd-builder-row-links a,
   width: fit-content;
   max-width: none;
   min-height: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
 }
 
 .sgd-builder-stepper-field > div:first-child {
@@ -5036,24 +5924,32 @@ html.dark .sgd-builder-row-links a,
 
 .sgd-builder-stepper {
   display: grid;
-  grid-template-columns: 28px 36px 28px;
+  grid-template-columns: 30px 38px 30px;
   align-items: center;
   border: 1px solid var(--sgdb-border);
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--sgdb-surface);
-  overflow: hidden;
 }
 
 .sgd-builder-stepper[data-wide="true"] {
-  grid-template-columns: 28px 72px 28px;
+  grid-template-columns: 30px 72px 30px;
+}
+
+.sgd-builder-stepper button:first-child {
+  border-radius: 6px 0 0 6px;
+}
+
+.sgd-builder-stepper button:last-child {
+  border-radius: 0 6px 6px 0;
 }
 
 .sgd-builder-stepper button {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
-  min-height: 26px;
+  min-width: 30px;
+  min-height: 28px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -5063,9 +5959,11 @@ html.dark .sgd-builder-row-links a,
   transition: background-color 150ms var(--sgdb-ease);
 }
 
+/* One centered value needs no digit column. Inter draws a slab 1 for tabular figures, which reads as a
+   second typeface beside the label. */
 .sgd-builder-stepper input {
-  width: 36px;
-  height: 26px;
+  width: 38px;
+  height: 28px;
   padding: 0;
   box-sizing: border-box;
   border-top: 0;
@@ -5077,8 +5975,8 @@ html.dark .sgd-builder-row-links a,
   background: transparent;
   color: var(--sgdb-ink);
   font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
+  font-variant-numeric: normal;
+  font-weight: 500;
   line-height: normal;
   text-align: center;
 }
@@ -5215,9 +6113,11 @@ html.dark .sgd-builder-stepper button:disabled,
   transition: border-color 150ms var(--sgdb-ease), background-color 150ms var(--sgdb-ease), box-shadow 150ms var(--sgdb-ease);
 }
 
-.sgd-builder-select-trigger:hover {
-  border-color: var(--sgdb-border-hover);
-  background-color: var(--sgdb-hover);
+@media (hover: hover) and (pointer: fine) {
+  .sgd-builder-select-trigger:hover {
+    border-color: var(--sgdb-border-hover);
+    background-color: var(--sgdb-hover);
+  }
 }
 
 .sgd-builder-select-trigger:focus-visible,
@@ -5300,14 +6200,24 @@ html.dark .sgd-builder-select-menu,
   cursor: pointer;
 }
 
-.sgd-builder-select-option[data-highlighted="true"],
-.sgd-builder-select-option:hover {
+.sgd-builder-select-option[data-highlighted="true"] {
   background: var(--sgdb-hover);
 }
 
-:is(html.dark, [data-theme="dark"]) .sgd-builder-select-option[data-highlighted="true"],
-:is(html.dark, [data-theme="dark"]) .sgd-builder-select-option:hover {
+@media (hover: hover) and (pointer: fine) {
+  .sgd-builder-select-option:hover {
+    background: var(--sgdb-hover);
+  }
+}
+
+:is(html.dark, [data-theme="dark"]) .sgd-builder-select-option[data-highlighted="true"] {
   background: #38383b;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(html.dark, [data-theme="dark"]) .sgd-builder-select-option:hover {
+    background: #38383b;
+  }
 }
 
 .sgd-builder-select-option[aria-selected="true"],
@@ -5335,7 +6245,7 @@ html.dark .sgd-builder-select-menu,
 }
 
 .sgd-builder-scope-panel > .sgd-builder-messages {
-  margin: 2px 0 4px;
+  margin: 10px 0 0;
 }
 
 .sgd-builder-messages[data-state="error"] {
@@ -5670,6 +6580,7 @@ html.dark .sgd-builder-output-index,
   border-radius: 0;
   background: var(--sgdb-code-bg);
   color: var(--sgdb-ink);
+  font-family: var(--sg-mono);
   font-size: 12px;
   line-height: 1.55;
   white-space: pre;
@@ -5682,6 +6593,7 @@ html.dark .sgd-builder-output-index,
 .sgd-builder-code > pre.is-expanded {
   height: auto;
   max-height: 70vh;
+  max-height: 70svh;
 }
 
 .sgd-builder-output code {
@@ -5772,14 +6684,6 @@ html.dark .sgd-builder-docs-tip a,
   outline-offset: -2px;
 }
 
-.sgd-builder-stepper button:first-child:focus-visible {
-  border-radius: 5px 0 0 5px;
-}
-
-.sgd-builder-stepper button:last-child:focus-visible {
-  border-radius: 0 5px 5px 0;
-}
-
 @container command-builder (min-width: 560px) {
   .sgd-builder-row-section {
     display: grid;
@@ -5801,10 +6705,7 @@ html.dark .sgd-builder-docs-tip a,
     min-height: 43px;
   }
   .sgd-builder-row-section:has(.sgd-builder-stepper-field[data-has-unit="false"]) .sgd-builder-section-heading > span {
-    min-height: 28px;
-  }
-  .sgd-builder-row-section:has(.sgd-builder-stepper-field:not([data-has-unit="false"])) .sgd-builder-section-heading > span {
-    min-height: 38px;
+    min-height: 30px;
   }
   .sgd-builder-section-meta {
     flex-direction: column;
@@ -5814,7 +6715,8 @@ html.dark .sgd-builder-docs-tip a,
     padding-top: 6px;
   }
   .sgd-builder-resource-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(2, max-content);
+    column-gap: 28px;
   }
 }
 
@@ -5915,35 +6817,78 @@ html.dark .sgd-builder-docs-tip a,
     inset: -9px -6px;
   }
   .sgd-builder-text-action.sgd-builder-topology-toggle::after {
-    inset: -12px -6px;
+    inset: -4px -6px -20px;
   }
-  .sgd-builder-scope-tabs button,
   .sgd-builder-select-trigger,
   .sgd-builder-select-option {
     min-height: 44px;
   }
+  /* Tabs, steppers, and the copy button draw at 34px to 36px inside a 44px target. */
+  .sgd-builder-scope-tabs button {
+    min-height: 34px;
+    font-size: 13px;
+  }
+  .sgd-builder-scope-tabs button::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
   @container command-builder (min-width: 560px) {
-    .sgd-builder-row-section:has(.sgd-builder-stepper-field:not([data-has-unit="false"])) .sgd-builder-section-heading > span {
-      min-height: 56px;
+    .sgd-builder-section-heading > span,
+    .sgd-builder-row-section:has(.sgd-builder-stepper-field) .sgd-builder-section-heading > span {
+      min-height: 36px;
     }
-    .sgd-builder-row-section:has(.sgd-builder-stepper-field[data-has-unit="false"]) .sgd-builder-section-heading > span {
-      min-height: 46px;
+  }
+  .sgd-builder-stepper-field {
+    min-height: 36px;
+  }
+  .sgd-builder-stepper-field span {
+    font-size: 13px;
+  }
+  .sgd-builder-section-heading > span {
+    font-size: 13px;
+  }
+  @media (max-width: 639.98px) {
+    .sgd-builder-row-section:has(.sgd-builder-stepper-field) .sgd-builder-section-heading {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+    }
+    .sgd-builder-row-section:has(.sgd-builder-stepper-field) .sgd-builder-section-meta {
+      min-height: 2.7em;
+      text-align: left;
     }
   }
   .sgd-builder-stepper {
     flex-shrink: 0;
-    grid-template-columns: 44px 44px 44px;
+    grid-template-columns: 44px 46px 44px;
+    border-radius: 9px;
   }
   .sgd-builder-stepper[data-wide="true"] {
     grid-template-columns: 44px 76px 44px;
   }
   .sgd-builder-stepper button {
     min-width: 44px;
-    min-height: 44px;
+    min-height: 34px;
+  }
+  .sgd-builder-stepper button:first-child {
+    border-radius: 8px 0 0 8px;
+  }
+  .sgd-builder-stepper button:last-child {
+    border-radius: 0 8px 8px 0;
+  }
+  .sgd-builder-stepper button::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
+  .sgd-builder-stepper button svg {
+    width: 15px;
+    height: 15px;
   }
   .sgd-builder-stepper input {
-    width: 44px;
-    height: 44px;
+    width: 46px;
+    height: 34px;
     padding: 0;
     font-size: 16px;
     line-height: normal;
@@ -5957,8 +6902,19 @@ html.dark .sgd-builder-docs-tip a,
     font-size: 16px;
   }
   .sgd-builder-copy {
-    width: 44px;
-    height: 44px;
+    position: relative;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+  }
+  .sgd-builder-copy::after {
+    content: "";
+    position: absolute;
+    inset: -9px;
+  }
+  .sgd-builder-copy svg {
+    width: 16px;
+    height: 16px;
   }
   .sgd-builder-output-tabs button {
     min-width: 44px;
@@ -6006,10 +6962,12 @@ html.dark .sgc-dir-status,
   color: #a1a1a1;
 }
 
-html.dark .sgc-dir-clear-btn:hover,
-[data-theme="dark"] .sgc-dir-clear-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #f5f5f5;
+@media (hover: hover) and (pointer: fine) {
+  html.dark .sgc-dir-clear-btn:hover,
+  [data-theme="dark"] .sgc-dir-clear-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f5f5f5;
+  }
 }
 
 html.dark .sgc-dir-title,
@@ -6103,10 +7061,15 @@ html.dark .sgc-dir-mobile-select-option,
 }
 
 html.dark .sgc-dir-mobile-select-option[data-highlighted="true"],
-[data-theme="dark"] .sgc-dir-mobile-select-option[data-highlighted="true"],
-html.dark .sgc-dir-mobile-select-option:hover,
-[data-theme="dark"] .sgc-dir-mobile-select-option:hover {
+[data-theme="dark"] .sgc-dir-mobile-select-option[data-highlighted="true"] {
   background-color: #38383b;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html.dark .sgc-dir-mobile-select-option:hover,
+  [data-theme="dark"] .sgc-dir-mobile-select-option:hover {
+    background-color: #38383b;
+  }
 }
 
 html.dark .sgc-dir-mobile-select-option[aria-selected="true"],
@@ -6191,12 +7154,20 @@ html.dark .sgc-tag-more-pop,
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
 }
 
-:is(html.dark, [data-theme="dark"]) .sgc-model-tag:is(:hover, :focus-visible),
+:is(html.dark, [data-theme="dark"]) .sgc-model-tag:focus-visible,
 html.dark .sgc-model-tag[data-current="true"],
 [data-theme="dark"] .sgc-model-tag[data-current="true"] {
   background: rgba(212, 93, 68, 0.18);
   border-color: rgba(212, 93, 68, 0.45);
   color: #f0957f;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(html.dark, [data-theme="dark"]) .sgc-model-tag:hover {
+    background: rgba(212, 93, 68, 0.18);
+    border-color: rgba(212, 93, 68, 0.45);
+    color: #f0957f;
+  }
 }
 
 :is(html.dark, [data-theme="dark"]) .sgc-model-tag:focus-visible {
@@ -6426,8 +7397,10 @@ html:has([data-assistant-bar]:not([aria-hidden="true"], :focus-within)) {
   color: var(--sgm-label-2);
 }
 
-.chat-assistant-sheet-header button:hover {
-  background-color: var(--sgm-fill);
+@media (hover: hover) and (pointer: fine) {
+  .chat-assistant-sheet-header button:hover {
+    background-color: var(--sgm-fill);
+  }
 }
 
 .chat-assistant-sheet-header button:active {
@@ -6620,7 +7593,11 @@ html:has([data-assistant-bar]:not([aria-hidden="true"], :focus-within)) {
   }
 
   #assistant-entry-mobile {
-    margin-inline: -0.75rem -0.8125rem;
+    margin-inline: -0.75rem -0.5625rem;
+  }
+
+  #assistant-entry-mobile > svg {
+    color: var(--sgm-tint);
   }
 
   #assistant-entry-mobile:active {
@@ -6633,12 +7610,100 @@ html:has([data-assistant-bar]:not([aria-hidden="true"], :focus-within)) {
   }
 }
 
-@media (max-width: 639.98px) {
-  [data-assistant-bar] .chat-assistant-floating-input > div {
-    max-width: 14.5rem;
-    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+/* Option C: hide the floating Ask a question pill on phones (portrait and landscape) when the
+   hosted top-right navbar sparkle button is present so page controls stay uncovered. */
+@media (max-width: 639.98px), (max-height: 480px) and (pointer: coarse) {
+  html:has(#assistant-entry-mobile) [data-assistant-bar] {
+    display: none !important;
   }
 }
+
+@media (pointer: coarse) {
+  [data-assistant-bar] .chat-assistant-floating-input > div {
+    transition: none;
+  }
+
+  /* The empty send button is disabled and swallows taps. They reach the input below it. */
+  [data-assistant-bar] .chat-assistant-send-button:disabled {
+    pointer-events: none;
+  }
+
+  :is(a, button, label, summary, select, textarea, input, [role="tab"], [role="option"], [role="radio"], [role="button"]) {
+    touch-action: manipulation;
+  }
+
+  .sg-command-visualizer .sg-pg-slider-wrap input[type="range"] {
+    touch-action: pan-y;
+  }
+}
+
+@media (max-width: 1023.98px) {
+  /* The sheet height is 85vh, and iOS resolves vh against the viewport without toolbars. The fixed
+     wrapper matches the visible area, so its height caps the sheet. custom.js sets the --sg-vv values
+     while the keyboard is open. */
+  :has(> #chat-assistant-sheet) {
+    box-sizing: border-box;
+    padding-block: var(--sg-vv-top, 0px) var(--sg-vv-bottom, 0px);
+  }
+
+  #chat-assistant-sheet {
+    max-height: calc(100% + var(--bleed, 0px) - max(0.75rem, env(safe-area-inset-top, 0px)));
+  }
+
+  #chat-assistant-sheet[role="dialog"] {
+    transform: none !important;
+    translate: none !important;
+    animation: none !important;
+    transition: opacity 180ms ease !important;
+  }
+
+  #chat-assistant-sheet[role="dialog"]:is([data-starting-style], [data-ending-style]) {
+    opacity: 0 !important;
+    transform: none !important;
+  }
+
+  @starting-style {
+    #chat-assistant-sheet[role="dialog"] {
+      opacity: 0 !important;
+    }
+  }
+
+  .chat-assistant-sheet-header {
+    flex-shrink: 0;
+  }
+
+  .chat-assistant-sheet-header,
+  #chat-assistant-sheet div:has(> div > div > div > textarea.chat-assistant-input) {
+    padding-left: max(1rem, env(safe-area-inset-left, 0px));
+    padding-right: max(1rem, env(safe-area-inset-right, 0px));
+  }
+
+  #chat-content {
+    padding-left: max(1.25rem, env(safe-area-inset-left, 0px));
+    padding-right: max(1.25rem, env(safe-area-inset-right, 0px));
+  }
+
+  /* The sheet already adds the bottom inset. */
+  #chat-assistant-sheet div:has(> div > div > div > textarea.chat-assistant-input) {
+    padding-bottom: max(0px, 0.75rem - env(safe-area-inset-bottom, 0px));
+  }
+
+  /* The viewport meta tag uses viewport-fit=cover, so landscape content clears the sensor housing here. */
+  #navbar {
+    padding-left: max(0px, env(safe-area-inset-left, 0px) - 1rem);
+    padding-right: max(0px, env(safe-area-inset-right, 0px) - 1rem);
+  }
+
+  #content-container {
+    padding-left: max(1.25rem, env(safe-area-inset-left, 0px));
+    padding-right: max(1.25rem, env(safe-area-inset-right, 0px));
+  }
+
+  #mobile-nav {
+    padding-left: max(0px, env(safe-area-inset-left, 0px) - 1rem);
+  }
+}
+
 
 @media (prefers-reduced-transparency: reduce) {
   :root {
@@ -6692,6 +7757,10 @@ html:has([data-assistant-bar]:not([aria-hidden="true"], :focus-within)) {
 
   #chat-assistant-sheet[aria-hidden="false"] {
     animation: none;
+  }
+
+  #chat-assistant-sheet[role="dialog"] {
+    transition: none !important;
   }
 }
 
@@ -6822,14 +7891,35 @@ html:has(dialog[open]) {
   border-bottom-right-radius: 12px !important;
 }
 
-#page-context-menu > button:hover {
-  background-color: #f3f3f3 !important;
-  border-color: #d4d4d4 !important;
+@media (pointer: coarse) {
+  #page-context-menu > button {
+    position: relative;
+    overflow: visible;
+  }
+
+  #page-context-menu > button::after {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+
+  #page-context-menu > button:not(#page-context-menu-button)::after {
+    right: -10px;
+  }
 }
 
-:is(html.dark, [data-theme="dark"]) #page-context-menu > button:hover {
-  background-color: #282828 !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
+@media (hover: hover) and (pointer: fine) {
+  #page-context-menu > button:hover {
+    background-color: #f3f3f3 !important;
+    border-color: #d4d4d4 !important;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(html.dark, [data-theme="dark"]) #page-context-menu > button:hover {
+    background-color: #282828 !important;
+    border-color: rgba(255, 255, 255, 0.14) !important;
+  }
 }
 
 /* Restrained party popper burst when clicking "Yes" on Mintlify's page feedback bar. */
@@ -7064,6 +8154,347 @@ html.dark :not(pre) > code,
   color: #ededed;
 }
 
+/* R2 mobile and Safari screen-compatibility fixes (Auditors 2, 3, and 4). */
+[role="menu"] {
+  max-height: min(428px, var(--available-height, 428px)) !important;
+}
+
+/* Prevent WebKit search scroll lock from blanking scrolled page content behind the search dialog. */
+body[style*="position: fixed"][style*="overflow: hidden"] {
+  overflow: visible !important;
+}
+
+/* Keep wrapper display stable below 1024px so phone rotation, Duo fold, and iPad rotation preserve scrollY in WebKit. */
+@media (max-width: 1023.98px) {
+  #body-content {
+    display: flex !important;
+    flex-direction: column;
+  }
+
+  .max-lg\:contents.lg\:flex-1 {
+    display: block !important;
+    overflow-x: clip;
+    width: 100%;
+  }
+
+  .max-lg\:contents.lg\:flex {
+    display: flex !important;
+    flex-direction: column;
+    width: 100%;
+  }
+}
+
+@media (max-width: 1023.98px) {
+  #mobile-nav {
+    width: calc(min(22rem, 100vw - 4rem) + var(--bleed)) !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+
+  #mobile-nav [aria-label="Close navigation"] {
+    transition: opacity 120ms ease 160ms;
+  }
+
+  #mobile-nav:is([data-starting-style], [data-ending-style]) [aria-label="Close navigation"] {
+    opacity: 0;
+    transition-delay: 0ms;
+  }
+
+  #navbar button > .overflow-hidden > .shrink-0 {
+    flex-shrink: 4;
+    min-width: 2.5rem;
+  }
+
+  #navbar button > .overflow-hidden > .shrink-0 > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  #navbar button > .overflow-hidden > .truncate {
+    flex: 0 1 auto;
+  }
+
+  #navbar a:has(> .nav-logo) {
+    margin-left: 0.25rem;
+  }
+}
+
+@media (max-width: 1023.98px) and (pointer: coarse) {
+  button[aria-label="Close navigation"] {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  #mobile-nav li :is(a, button) {
+    min-height: 44px;
+    align-items: center;
+  }
+}
+
+@media (max-width: 639.98px) {
+  #footer {
+    gap: 1.25rem 1rem;
+  }
+
+  #footer > :first-child {
+    flex: 0 0 auto;
+    max-width: 100%;
+    gap: 1.25rem min(1.25rem, 5vw);
+  }
+}
+
+@media (max-width: 767.98px) {
+  [data-component-name="mermaid-container"] .mermaid {
+    overflow-x: auto;
+  }
+
+  [data-component-name="mermaid-container"] .mermaid > svg {
+    width: 9999px !important;
+    zoom: 0.8;
+  }
+
+  [data-component-name="mermaid-controls-wrapper"] {
+    grid-template-columns: 1fr;
+  }
+
+  [data-component-name="mermaid-controls-wrapper"] > :not([aria-label="Open fullscreen"]) {
+    display: none;
+  }
+}
+
+@media (min-width: 1024px) and (max-width: 1279.98px) {
+  #content-container {
+    padding-inline: 2rem !important;
+  }
+}
+
+#navbar button > .overflow-hidden > .truncate,
+details.accordion [data-component-part="accordion-title"],
+p[data-component-part="step-title"],
+#pagination [data-component-part="pagination-title"] {
+  font-weight: 600;
+}
+
+.eyebrow {
+  height: auto !important;
+  min-height: 1.25rem;
+}
+
+html[data-current-path^="/cookbook/"] .eyebrow {
+  display: flex;
+  align-items: center;
+}
+
+html[data-current-path^="/cookbook/"] .eyebrow::before {
+  content: none;
+  flex: none;
+  width: var(--sg-eyebrow-w, 16px);
+  height: 16px;
+  margin-right: 7px;
+  background: center / contain no-repeat;
+  background-image: var(--sg-eyebrow-img, none);
+}
+
+/* BEGIN GENERATED: provider-eyebrows */
+/* Generated by docs/scripts/gen_cookbook_model_index.mjs from provider-marks.jsx and docs.json. */
+html:is([data-current-path="/cookbook/autoregressive/Amazon/Ergo"], [data-current-path="/cookbook/autoregressive/Amazon/Ora"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Amazon/Ergo"], [data-current-path="/cookbook/autoregressive/Amazon/Ora"]) { --sg-eyebrow-w: 36px }
+html:is([data-current-path="/cookbook/autoregressive/Amazon/Ergo"], [data-current-path="/cookbook/autoregressive/Amazon/Ora"]) { --sg-eyebrow-img: url(/cards/providers/amazon.svg) }
+html:is([data-current-path="/cookbook/autoregressive/AnswerAI/ModernBERT"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/AnswerAI/ModernBERT"]) { --sg-eyebrow-w: 15.1px }
+html:is([data-current-path="/cookbook/autoregressive/AnswerAI/ModernBERT"]) { --sg-eyebrow-img: url(/cards/providers/answerai.png) }
+html:is([data-current-path="/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5-VL"], [data-current-path="/cookbook/autoregressive/Baidu/PaddleOCR-VL"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR-2"], [data-current-path="/cookbook/diffusion/Ernie-Image/Ernie-Image"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5-VL"], [data-current-path="/cookbook/autoregressive/Baidu/PaddleOCR-VL"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR-2"], [data-current-path="/cookbook/diffusion/Ernie-Image/Ernie-Image"]) { --sg-eyebrow-w: 14.5px }
+html:is([data-current-path="/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5-VL"], [data-current-path="/cookbook/autoregressive/Baidu/PaddleOCR-VL"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR-2"], [data-current-path="/cookbook/diffusion/Ernie-Image/Ernie-Image"]) { --sg-eyebrow-img: url(/cards/providers/baidu-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5-VL"], [data-current-path="/cookbook/autoregressive/Baidu/PaddleOCR-VL"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR-2"], [data-current-path="/cookbook/diffusion/Ernie-Image/Ernie-Image"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Baidu/ERNIE-5.5-Flash"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5"], [data-current-path="/cookbook/autoregressive/Baidu/Ernie4.5-VL"], [data-current-path="/cookbook/autoregressive/Baidu/PaddleOCR-VL"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR"], [data-current-path="/cookbook/autoregressive/Baidu/Unlimited-OCR-2"], [data-current-path="/cookbook/diffusion/Ernie-Image/Ernie-Image"]) { --sg-eyebrow-img: url(/cards/providers/baidu-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/FLUX/FLUX"], [data-current-path="/cookbook/diffusion/FLUX/FLUX-3-Action"], [data-current-path="/cookbook/diffusion/FLUX/FLUX.3"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/FLUX/FLUX"], [data-current-path="/cookbook/diffusion/FLUX/FLUX-3-Action"], [data-current-path="/cookbook/diffusion/FLUX/FLUX.3"]) { --sg-eyebrow-w: 22.7px }
+html:is([data-current-path="/cookbook/diffusion/FLUX/FLUX"], [data-current-path="/cookbook/diffusion/FLUX/FLUX-3-Action"], [data-current-path="/cookbook/diffusion/FLUX/FLUX.3"]) { --sg-eyebrow-img: url(/cards/providers/blackforestlabs-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/FLUX/FLUX"], [data-current-path="/cookbook/diffusion/FLUX/FLUX-3-Action"], [data-current-path="/cookbook/diffusion/FLUX/FLUX.3"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/FLUX/FLUX"], [data-current-path="/cookbook/diffusion/FLUX/FLUX-3-Action"], [data-current-path="/cookbook/diffusion/FLUX/FLUX.3"]) { --sg-eyebrow-img: url(/cards/providers/blackforestlabs-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Cloudflare/clef"], [data-current-path="/cookbook/autoregressive/Cloudflare/clef-2"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Cloudflare/clef"], [data-current-path="/cookbook/autoregressive/Cloudflare/clef-2"]) { --sg-eyebrow-w: 35px }
+html:is([data-current-path="/cookbook/autoregressive/Cloudflare/clef"], [data-current-path="/cookbook/autoregressive/Cloudflare/clef-2"]) { --sg-eyebrow-img: url(/cards/providers/cloudflare.svg) }
+html:is([data-current-path="/cookbook/autoregressive/DeepReinforce/Ornith-1.0"], [data-current-path="/cookbook/autoregressive/DeepReinforce/Ornith-1.5"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/DeepReinforce/Ornith-1.0"], [data-current-path="/cookbook/autoregressive/DeepReinforce/Ornith-1.5"]) { --sg-eyebrow-w: 33.7px }
+html:is([data-current-path="/cookbook/autoregressive/DeepReinforce/Ornith-1.0"], [data-current-path="/cookbook/autoregressive/DeepReinforce/Ornith-1.5"]) { --sg-eyebrow-img: url(/cards/providers/deepreinforce.png) }
+html:is([data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-OCR"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-R1"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3_1"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3_2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V4"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-OCR"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-R1"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3_1"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3_2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V4"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1"]) { --sg-eyebrow-w: 21.7px }
+html:is([data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-OCR"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-R1"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3_1"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V3_2"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V4"], [data-current-path="/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1"]) { --sg-eyebrow-img: url(/cards/providers/deepseek.svg) }
+html:is([data-current-path="/cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview"]) { --sg-eyebrow-w: 15px }
+html:is([data-current-path="/cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview"]) { --sg-eyebrow-img: url(/cards/providers/diffuspace.png) }
+html:is([data-current-path="/cookbook/diffusion/FireRed/FireRed-Image-Edit"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/FireRed/FireRed-Image-Edit"]) { --sg-eyebrow-w: 25.1px }
+html:is([data-current-path="/cookbook/diffusion/FireRed/FireRed-Image-Edit"]) { --sg-eyebrow-img: url(/cards/providers/fireredteam.png) }
+html:is([data-current-path="/cookbook/autoregressive/FlashLabs/Chroma1.0"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/FlashLabs/Chroma1.0"]) { --sg-eyebrow-w: 33px }
+html:is([data-current-path="/cookbook/autoregressive/FlashLabs/Chroma1.0"]) { --sg-eyebrow-img: url(/cards/providers/flashlabs.png) }
+html:is([data-current-path="/cookbook/autoregressive/GLM/GLM-4.5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.5V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.1"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.2"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.4"], [data-current-path="/cookbook/autoregressive/GLM/GLM-Glyph"], [data-current-path="/cookbook/autoregressive/GLM/GLM-OCR"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/GLM/GLM-4.5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.5V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.1"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.2"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.4"], [data-current-path="/cookbook/autoregressive/GLM/GLM-Glyph"], [data-current-path="/cookbook/autoregressive/GLM/GLM-OCR"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/GLM/GLM-4.5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.5V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.1"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.2"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.4"], [data-current-path="/cookbook/autoregressive/GLM/GLM-Glyph"], [data-current-path="/cookbook/autoregressive/GLM/GLM-OCR"]) { --sg-eyebrow-img: url(/cards/providers/glm-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/GLM/GLM-4.5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.5V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.1"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.2"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.4"], [data-current-path="/cookbook/autoregressive/GLM/GLM-Glyph"], [data-current-path="/cookbook/autoregressive/GLM/GLM-OCR"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/GLM/GLM-4.5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.5V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.6V"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7"], [data-current-path="/cookbook/autoregressive/GLM/GLM-4.7-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.1"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.2"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.3-Flash"], [data-current-path="/cookbook/autoregressive/GLM/GLM-5.4"], [data-current-path="/cookbook/autoregressive/GLM/GLM-Glyph"], [data-current-path="/cookbook/autoregressive/GLM/GLM-OCR"]) { --sg-eyebrow-img: url(/cards/providers/glm-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/GensPI/Motubrain-2.0"], [data-current-path="/cookbook/diffusion/GensPI/Vidu-S3"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/GensPI/Motubrain-2.0"], [data-current-path="/cookbook/diffusion/GensPI/Vidu-S3"]) { --sg-eyebrow-w: 15.7px }
+html:is([data-current-path="/cookbook/diffusion/GensPI/Motubrain-2.0"], [data-current-path="/cookbook/diffusion/GensPI/Vidu-S3"]) { --sg-eyebrow-img: url(/cards/providers/genspi-light.png) }
+html.dark:is([data-current-path="/cookbook/diffusion/GensPI/Motubrain-2.0"], [data-current-path="/cookbook/diffusion/GensPI/Vidu-S3"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/GensPI/Motubrain-2.0"], [data-current-path="/cookbook/diffusion/GensPI/Vidu-S3"]) { --sg-eyebrow-img: url(/cards/providers/genspi-dark.png) }
+html:is([data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat4"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat4"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat4"]) { --sg-eyebrow-img: url(/cards/providers/gigachat-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat4"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning"], [data-current-path="/cookbook/autoregressive/GigaChat/GigaChat4"]) { --sg-eyebrow-img: url(/cards/providers/gigachat-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Google/DiffusionGemma"], [data-current-path="/cookbook/autoregressive/Google/EmbeddingGemma"], [data-current-path="/cookbook/autoregressive/Google/EmbeddingGemma2"], [data-current-path="/cookbook/autoregressive/Google/Gemma4"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Google/DiffusionGemma"], [data-current-path="/cookbook/autoregressive/Google/EmbeddingGemma"], [data-current-path="/cookbook/autoregressive/Google/EmbeddingGemma2"], [data-current-path="/cookbook/autoregressive/Google/Gemma4"]) { --sg-eyebrow-w: 15.7px }
+html:is([data-current-path="/cookbook/autoregressive/Google/DiffusionGemma"], [data-current-path="/cookbook/autoregressive/Google/EmbeddingGemma"], [data-current-path="/cookbook/autoregressive/Google/EmbeddingGemma2"], [data-current-path="/cookbook/autoregressive/Google/Gemma4"]) { --sg-eyebrow-img: url(/cards/providers/google.svg) }
+html:is([data-current-path="/cookbook/diffusion/HiDream/HiDream-O1-Image"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/HiDream/HiDream-O1-Image"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/diffusion/HiDream/HiDream-O1-Image"]) { --sg-eyebrow-img: url(/cards/providers/hidream.png) }
+html:is([data-current-path="/cookbook/autoregressive/IBM/Granite-4.2"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/IBM/Granite-4.2"]) { --sg-eyebrow-w: 36px }
+html:is([data-current-path="/cookbook/autoregressive/IBM/Granite-4.2"]) { --sg-eyebrow-img: url(/cards/providers/ibm-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/IBM/Granite-4.2"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/IBM/Granite-4.2"]) { --sg-eyebrow-img: url(/cards/providers/ibm-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/IFM/Jais-3"], [data-current-path="/cookbook/autoregressive/IFM/K2-Horizon"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/IFM/Jais-3"], [data-current-path="/cookbook/autoregressive/IFM/K2-Horizon"]) { --sg-eyebrow-w: 19px }
+html:is([data-current-path="/cookbook/autoregressive/IFM/Jais-3"], [data-current-path="/cookbook/autoregressive/IFM/K2-Horizon"]) { --sg-eyebrow-img: url(/cards/providers/ifm-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/IFM/Jais-3"], [data-current-path="/cookbook/autoregressive/IFM/K2-Horizon"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/IFM/Jais-3"], [data-current-path="/cookbook/autoregressive/IFM/K2-Horizon"]) { --sg-eyebrow-img: url(/cards/providers/ifm-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/IQuestLab/IQuest-Q1"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/IQuestLab/IQuest-Q1"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/IQuestLab/IQuest-Q1"]) { --sg-eyebrow-img: url(/cards/providers/iquestlab-light.png) }
+html.dark:is([data-current-path="/cookbook/autoregressive/IQuestLab/IQuest-Q1"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/IQuestLab/IQuest-Q1"]) { --sg-eyebrow-img: url(/cards/providers/iquestlab-dark.png) }
+html:is([data-current-path="/cookbook/diffusion/Ideogram/Ideogram4"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/Ideogram/Ideogram4"]) { --sg-eyebrow-w: 17.6px }
+html:is([data-current-path="/cookbook/diffusion/Ideogram/Ideogram4"]) { --sg-eyebrow-img: url(/cards/providers/ideogram-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/Ideogram/Ideogram4"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/Ideogram/Ideogram4"]) { --sg-eyebrow-img: url(/cards/providers/ideogram-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/InclusionAI/LLaDA-2.1"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-2.5-1T"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-2.6"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-tiny"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.1-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.2-air"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.2-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.3-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ring-2.5-1T"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ring-2.6-1T"], [data-current-path="/cookbook/diffusion/inclusionAI/Ming-Image"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/InclusionAI/LLaDA-2.1"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-2.5-1T"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-2.6"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-tiny"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.1-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.2-air"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.2-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.3-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ring-2.5-1T"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ring-2.6-1T"], [data-current-path="/cookbook/diffusion/inclusionAI/Ming-Image"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/InclusionAI/LLaDA-2.1"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-2.5-1T"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-2.6"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.0-tiny"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.1-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.2-air"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.2-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ling-3.3-flash"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ring-2.5-1T"], [data-current-path="/cookbook/autoregressive/InclusionAI/Ring-2.6-1T"], [data-current-path="/cookbook/diffusion/inclusionAI/Ming-Image"]) { --sg-eyebrow-img: url(/cards/providers/inclusionai.png) }
+html:is([data-current-path="/cookbook/autoregressive/InternLM/Intern-S1"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Mobius"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Preview"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/InternLM/Intern-S1"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Mobius"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Preview"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/InternLM/Intern-S1"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Mobius"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Preview"]) { --sg-eyebrow-img: url(/cards/providers/internlm-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/InternLM/Intern-S1"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Mobius"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Preview"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/InternLM/Intern-S1"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Mobius"], [data-current-path="/cookbook/autoregressive/InternLM/Intern-S2-Preview"]) { --sg-eyebrow-img: url(/cards/providers/internlm-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/InternVL/InternVL3.5"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/InternVL/InternVL3.5"]) { --sg-eyebrow-w: 19px }
+html:is([data-current-path="/cookbook/autoregressive/InternVL/InternVL3.5"]) { --sg-eyebrow-img: url(/cards/providers/internvl.png) }
+html:is([data-current-path="/cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit"], [data-current-path="/cookbook/diffusion/JoyEcho/JoyEcho"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit"], [data-current-path="/cookbook/diffusion/JoyEcho/JoyEcho"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit"], [data-current-path="/cookbook/diffusion/JoyEcho/JoyEcho"]) { --sg-eyebrow-img: url(/cards/providers/jd.png) }
+html:is([data-current-path="/cookbook/autoregressive/Jina/Jina-reranker-m0"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Jina/Jina-reranker-m0"]) { --sg-eyebrow-w: 16.9px }
+html:is([data-current-path="/cookbook/autoregressive/Jina/Jina-reranker-m0"]) { --sg-eyebrow-img: url(/cards/providers/jina.svg) }
+html:is([data-current-path="/cookbook/diffusion/Kandinsky/Kandinsky6"], [data-current-path="/cookbook/diffusion/Kandinsky/Kandinsky6-SR"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/Kandinsky/Kandinsky6"], [data-current-path="/cookbook/diffusion/Kandinsky/Kandinsky6-SR"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/diffusion/Kandinsky/Kandinsky6"], [data-current-path="/cookbook/diffusion/Kandinsky/Kandinsky6-SR"]) { --sg-eyebrow-img: url(/cards/providers/kandinsky.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.5"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.6"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.7-Code"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-Linear"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.5"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.6"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.7-Code"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-Linear"]) { --sg-eyebrow-w: 15.8px }
+html:is([data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.5"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.6"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.7-Code"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-Linear"]) { --sg-eyebrow-img: url(/cards/providers/moonshotai-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.5"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.6"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.7-Code"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-Linear"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.5"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.6"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K2.7-Code"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro"], [data-current-path="/cookbook/autoregressive/Moonshotai/Kimi-Linear"]) { --sg-eyebrow-img: url(/cards/providers/moonshotai-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/Krea/Krea-2"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/Krea/Krea-2"]) { --sg-eyebrow-w: 10.8px }
+html:is([data-current-path="/cookbook/diffusion/Krea/Krea-2"]) { --sg-eyebrow-img: url(/cards/providers/krea-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/Krea/Krea-2"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/Krea/Krea-2"]) { --sg-eyebrow-img: url(/cards/providers/krea-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/LTX/LTX2 & LTX2.3"], [data-current-path="/cookbook/diffusion/LTX/LTX2.5"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/LTX/LTX2 & LTX2.3"], [data-current-path="/cookbook/diffusion/LTX/LTX2.5"]) { --sg-eyebrow-w: 36px }
+html:is([data-current-path="/cookbook/diffusion/LTX/LTX2 & LTX2.3"], [data-current-path="/cookbook/diffusion/LTX/LTX2.5"]) { --sg-eyebrow-img: url(/cards/providers/lightricks-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/LTX/LTX2 & LTX2.3"], [data-current-path="/cookbook/diffusion/LTX/LTX2.5"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/LTX/LTX2 & LTX2.3"], [data-current-path="/cookbook/diffusion/LTX/LTX2.5"]) { --sg-eyebrow-img: url(/cards/providers/lightricks-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/LiquidAI/LFM2.5"], [data-current-path="/cookbook/autoregressive/LiquidAI/LFM3"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/LiquidAI/LFM2.5"], [data-current-path="/cookbook/autoregressive/LiquidAI/LFM3"]) { --sg-eyebrow-w: 13.3px }
+html:is([data-current-path="/cookbook/autoregressive/LiquidAI/LFM2.5"], [data-current-path="/cookbook/autoregressive/LiquidAI/LFM3"]) { --sg-eyebrow-img: url(/cards/providers/liquidai-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/LiquidAI/LFM2.5"], [data-current-path="/cookbook/autoregressive/LiquidAI/LFM3"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/LiquidAI/LFM2.5"], [data-current-path="/cookbook/autoregressive/LiquidAI/LFM3"]) { --sg-eyebrow-img: url(/cards/providers/liquidai-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/MAGI/MAGI-2"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/MAGI/MAGI-2"]) { --sg-eyebrow-w: 14.2px }
+html:is([data-current-path="/cookbook/diffusion/MAGI/MAGI-2"]) { --sg-eyebrow-img: url(/cards/providers/magi-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/MAGI/MAGI-2"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/MAGI/MAGI-2"]) { --sg-eyebrow-img: url(/cards/providers/magi-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Meituan/LongCat-2.0"], [data-current-path="/cookbook/diffusion/LongCat/LongCat-Image"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Meituan/LongCat-2.0"], [data-current-path="/cookbook/diffusion/LongCat/LongCat-Image"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/Meituan/LongCat-2.0"], [data-current-path="/cookbook/diffusion/LongCat/LongCat-Image"]) { --sg-eyebrow-img: url(/cards/providers/meituan.png) }
+html:is([data-current-path="/cookbook/autoregressive/Meta/Llama3.1"], [data-current-path="/cookbook/autoregressive/Meta/Llama3.3-70B"], [data-current-path="/cookbook/autoregressive/Meta/Llama4"], [data-current-path="/cookbook/autoregressive/Meta/MuseGlimmer"], [data-current-path="/cookbook/autoregressive/Meta/MuseGlimmer1.5"], [data-current-path="/cookbook/autoregressive/Meta/MuseSparkOpen"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Meta/Llama3.1"], [data-current-path="/cookbook/autoregressive/Meta/Llama3.3-70B"], [data-current-path="/cookbook/autoregressive/Meta/Llama4"], [data-current-path="/cookbook/autoregressive/Meta/MuseGlimmer"], [data-current-path="/cookbook/autoregressive/Meta/MuseGlimmer1.5"], [data-current-path="/cookbook/autoregressive/Meta/MuseSparkOpen"]) { --sg-eyebrow-w: 24.1px }
+html:is([data-current-path="/cookbook/autoregressive/Meta/Llama3.1"], [data-current-path="/cookbook/autoregressive/Meta/Llama3.3-70B"], [data-current-path="/cookbook/autoregressive/Meta/Llama4"], [data-current-path="/cookbook/autoregressive/Meta/MuseGlimmer"], [data-current-path="/cookbook/autoregressive/Meta/MuseGlimmer1.5"], [data-current-path="/cookbook/autoregressive/Meta/MuseSparkOpen"]) { --sg-eyebrow-img: url(/cards/providers/meta.svg) }
+html:is([data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2.5"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2.7"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M3"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M3.1"], [data-current-path="/cookbook/diffusion/MiniMax/MiniMax-H3"], [data-current-path="/cookbook/diffusion/MiniMax/MiniMax-H3-Image"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2.5"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2.7"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M3"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M3.1"], [data-current-path="/cookbook/diffusion/MiniMax/MiniMax-H3"], [data-current-path="/cookbook/diffusion/MiniMax/MiniMax-H3-Image"]) { --sg-eyebrow-w: 19px }
+html:is([data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2.5"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M2.7"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M3"], [data-current-path="/cookbook/autoregressive/MiniMax/MiniMax-M3.1"], [data-current-path="/cookbook/diffusion/MiniMax/MiniMax-H3"], [data-current-path="/cookbook/diffusion/MiniMax/MiniMax-H3-Image"]) { --sg-eyebrow-img: url(/cards/providers/minimax.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Mistral/Devstral-2"], [data-current-path="/cookbook/autoregressive/Mistral/Ministral-3"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-5"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Large-4"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Medium-3.5"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Small-4"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Mistral/Devstral-2"], [data-current-path="/cookbook/autoregressive/Mistral/Ministral-3"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-5"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Large-4"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Medium-3.5"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Small-4"]) { --sg-eyebrow-w: 22.4px }
+html:is([data-current-path="/cookbook/autoregressive/Mistral/Devstral-2"], [data-current-path="/cookbook/autoregressive/Mistral/Ministral-3"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-5"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Large-4"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Medium-3.5"], [data-current-path="/cookbook/autoregressive/Mistral/Mistral-Small-4"]) { --sg-eyebrow-img: url(/cards/providers/mistral.svg) }
+html:is([data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Nano"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Nano-Omni"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Super"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Ultra"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Decision"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Super"], [data-current-path="/cookbook/diffusion/Cosmos/Cosmos3"], [data-current-path="/cookbook/diffusion/LongLive/LongLive-2.0"], [data-current-path="/cookbook/diffusion/SANA-Video/SANA-Video"], [data-current-path="/cookbook/diffusion/SANA-WM/SANA-WM"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Nano"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Nano-Omni"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Super"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Ultra"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Decision"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Super"], [data-current-path="/cookbook/diffusion/Cosmos/Cosmos3"], [data-current-path="/cookbook/diffusion/LongLive/LongLive-2.0"], [data-current-path="/cookbook/diffusion/SANA-Video/SANA-Video"], [data-current-path="/cookbook/diffusion/SANA-WM/SANA-WM"]) { --sg-eyebrow-w: 24.2px }
+html:is([data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Nano"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Nano-Omni"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Super"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3-Ultra"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Decision"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Rerank"], [data-current-path="/cookbook/autoregressive/NVIDIA/Nemotron3.5-Super"], [data-current-path="/cookbook/diffusion/Cosmos/Cosmos3"], [data-current-path="/cookbook/diffusion/LongLive/LongLive-2.0"], [data-current-path="/cookbook/diffusion/SANA-Video/SANA-Video"], [data-current-path="/cookbook/diffusion/SANA-WM/SANA-WM"]) { --sg-eyebrow-img: url(/cards/providers/nvidia.svg) }
+html:is([data-current-path="/cookbook/autoregressive/OpenAI/GPT-OSS"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/OpenAI/GPT-OSS"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/OpenAI/GPT-OSS"]) { --sg-eyebrow-img: url(/cards/providers/openai-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/OpenAI/GPT-OSS"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/OpenAI/GPT-OSS"]) { --sg-eyebrow-img: url(/cards/providers/openai-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM-V-4_6"], [data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM-V-4_7"], [data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM5-2B"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM-V-4_6"], [data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM-V-4_7"], [data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM5-2B"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM-V-4_6"], [data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM-V-4_7"], [data-current-path="/cookbook/autoregressive/OpenBMB/MiniCPM5-2B"]) { --sg-eyebrow-img: url(/cards/providers/openbmb.svg) }
+html:is([data-current-path="/cookbook/diffusion/MOVA/MOVA"], [data-current-path="/cookbook/diffusion/OpenMOSS/MOSS-Image"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/MOVA/MOVA"], [data-current-path="/cookbook/diffusion/OpenMOSS/MOSS-Image"]) { --sg-eyebrow-w: 36px }
+html:is([data-current-path="/cookbook/diffusion/MOVA/MOVA"], [data-current-path="/cookbook/diffusion/OpenMOSS/MOSS-Image"]) { --sg-eyebrow-img: url(/cards/providers/openmoss-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/MOVA/MOVA"], [data-current-path="/cookbook/diffusion/OpenMOSS/MOSS-Image"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/MOVA/MOVA"], [data-current-path="/cookbook/diffusion/OpenMOSS/MOSS-Image"]) { --sg-eyebrow-img: url(/cards/providers/openmoss-dark.png) }
+html:is([data-current-path="/cookbook/diffusion/OpenPI/Pi0.5"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/OpenPI/Pi0.5"]) { --sg-eyebrow-w: 16.5px }
+html:is([data-current-path="/cookbook/diffusion/OpenPI/Pi0.5"]) { --sg-eyebrow-img: url(/cards/providers/openpi-light.png) }
+html.dark:is([data-current-path="/cookbook/diffusion/OpenPI/Pi0.5"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/OpenPI/Pi0.5"]) { --sg-eyebrow-img: url(/cards/providers/openpi-dark.png) }
+html:is([data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"], [data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"], [data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B"]) { --sg-eyebrow-w: 15px }
+html:is([data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"], [data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B"]) { --sg-eyebrow-img: url(/cards/providers/perplexity-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"], [data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"], [data-current-path="/cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B"]) { --sg-eyebrow-img: url(/cards/providers/perplexity-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Poolside/Laguna-M.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-S-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS.2"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Poolside/Laguna-M.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-S-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS.2"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/Poolside/Laguna-M.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-S-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS.2"]) { --sg-eyebrow-img: url(/cards/providers/poolside-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Poolside/Laguna-M.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-S-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS.2"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Poolside/Laguna-M.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-S-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS-2.1"], [data-current-path="/cookbook/autoregressive/Poolside/Laguna-XS.2"]) { --sg-eyebrow-img: url(/cards/providers/poolside-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Qwen/Qwen2.5-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.5"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.6"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-27B"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen4-35B-A3B"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-2.1"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-Edit"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Qwen/Qwen2.5-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.5"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.6"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-27B"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen4-35B-A3B"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-2.1"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-Edit"]) { --sg-eyebrow-w: 15.7px }
+html:is([data-current-path="/cookbook/autoregressive/Qwen/Qwen2.5-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.5"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.6"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-27B"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen4-35B-A3B"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-2.1"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-Edit"]) { --sg-eyebrow-img: url(/cards/providers/qwen-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Qwen/Qwen2.5-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.5"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.6"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-27B"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen4-35B-A3B"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-2.1"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-Edit"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Qwen/Qwen2.5-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Coder-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3-VL"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.5"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.6"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-27B"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next"], [data-current-path="/cookbook/autoregressive/Qwen/Qwen4-35B-A3B"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-2.1"], [data-current-path="/cookbook/diffusion/Qwen-Image/Qwen-Image-Edit"]) { --sg-eyebrow-img: url(/cards/providers/qwen-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/RadixArk/DaisyRose-27B"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/RadixArk/DaisyRose-27B"]) { --sg-eyebrow-w: 12.9px }
+html:is([data-current-path="/cookbook/autoregressive/RadixArk/DaisyRose-27B"]) { --sg-eyebrow-img: url(/cards/providers/radixark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Recursive/Flint"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Recursive/Flint"]) { --sg-eyebrow-w: 13.9px }
+html:is([data-current-path="/cookbook/autoregressive/Recursive/Flint"]) { --sg-eyebrow-img: url(/cards/providers/recursive-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Recursive/Flint"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Recursive/Flint"]) { --sg-eyebrow-img: url(/cards/providers/recursive-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/RedNote/Dots3-Note"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/RedNote/Dots3-Note"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/RedNote/Dots3-Note"]) { --sg-eyebrow-img: url(/cards/providers/rednote.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Reflection/Beam-1_0"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Reflection/Beam-1_0"]) { --sg-eyebrow-w: 33.6px }
+html:is([data-current-path="/cookbook/autoregressive/Reflection/Beam-1_0"]) { --sg-eyebrow-img: url(/cards/providers/reflection-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Reflection/Beam-1_0"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Reflection/Beam-1_0"]) { --sg-eyebrow-img: url(/cards/providers/reflection-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0"], [data-current-path="/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World-2.0"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0"], [data-current-path="/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World-2.0"]) { --sg-eyebrow-w: 16.7px }
+html:is([data-current-path="/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0"], [data-current-path="/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World-2.0"]) { --sg-eyebrow-img: url(/cards/providers/robbyant-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0"], [data-current-path="/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World-2.0"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/LingBot-VLA/LingBot-VLA-2.0"], [data-current-path="/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World"], [data-current-path="/cookbook/diffusion/LingBot-World/LingBot-World-2.0"]) { --sg-eyebrow-img: url(/cards/providers/robbyant-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/Runway/Praxis-1"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/Runway/Praxis-1"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/diffusion/Runway/Praxis-1"]) { --sg-eyebrow-img: url(/cards/providers/runway-light.svg) }
+html.dark:is([data-current-path="/cookbook/diffusion/Runway/Praxis-1"]), html[data-theme="dark"]:is([data-current-path="/cookbook/diffusion/Runway/Praxis-1"]) { --sg-eyebrow-img: url(/cards/providers/runway-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT"]) { --sg-eyebrow-img: url(/cards/providers/sensenova.png) }
+html:is([data-current-path="/cookbook/autoregressive/StepFun/Step-3.7-Flash"], [data-current-path="/cookbook/autoregressive/StepFun/Step-5-Preview"], [data-current-path="/cookbook/autoregressive/StepFun/Step3-VL-10B"], [data-current-path="/cookbook/autoregressive/StepFun/Step3.5"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/StepFun/Step-3.7-Flash"], [data-current-path="/cookbook/autoregressive/StepFun/Step-5-Preview"], [data-current-path="/cookbook/autoregressive/StepFun/Step3-VL-10B"], [data-current-path="/cookbook/autoregressive/StepFun/Step3.5"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/StepFun/Step-3.7-Flash"], [data-current-path="/cookbook/autoregressive/StepFun/Step-5-Preview"], [data-current-path="/cookbook/autoregressive/StepFun/Step3-VL-10B"], [data-current-path="/cookbook/autoregressive/StepFun/Step3.5"]) { --sg-eyebrow-img: url(/cards/providers/stepfun-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/StepFun/Step-3.7-Flash"], [data-current-path="/cookbook/autoregressive/StepFun/Step-5-Preview"], [data-current-path="/cookbook/autoregressive/StepFun/Step3-VL-10B"], [data-current-path="/cookbook/autoregressive/StepFun/Step3.5"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/StepFun/Step-3.7-Flash"], [data-current-path="/cookbook/autoregressive/StepFun/Step-5-Preview"], [data-current-path="/cookbook/autoregressive/StepFun/Step3-VL-10B"], [data-current-path="/cookbook/autoregressive/StepFun/Step3.5"]) { --sg-eyebrow-img: url(/cards/providers/stepfun-dark.svg) }
+html:is([data-current-path="/cookbook/autoregressive/Tencent/Hunyuan3-Preview"], [data-current-path="/cookbook/autoregressive/Tencent/Hy3"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4-Preview"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4-flash"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4.1-flash"], [data-current-path="/cookbook/diffusion/HY-Nomas/HY-Nomas"], [data-current-path="/cookbook/diffusion/Tencent/Hunyuan3D-2"], [data-current-path="/cookbook/diffusion/Tencent/HunyuanImage3"], [data-current-path="/cookbook/diffusion/Tencent/HunyuanVideo-1.5"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Tencent/Hunyuan3-Preview"], [data-current-path="/cookbook/autoregressive/Tencent/Hy3"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4-Preview"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4-flash"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4.1-flash"], [data-current-path="/cookbook/diffusion/HY-Nomas/HY-Nomas"], [data-current-path="/cookbook/diffusion/Tencent/Hunyuan3D-2"], [data-current-path="/cookbook/diffusion/Tencent/HunyuanImage3"], [data-current-path="/cookbook/diffusion/Tencent/HunyuanVideo-1.5"]) { --sg-eyebrow-w: 15.9px }
+html:is([data-current-path="/cookbook/autoregressive/Tencent/Hunyuan3-Preview"], [data-current-path="/cookbook/autoregressive/Tencent/Hy3"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4-Preview"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4-flash"], [data-current-path="/cookbook/autoregressive/Tencent/Hy4.1-flash"], [data-current-path="/cookbook/diffusion/HY-Nomas/HY-Nomas"], [data-current-path="/cookbook/diffusion/Tencent/Hunyuan3D-2"], [data-current-path="/cookbook/diffusion/Tencent/HunyuanImage3"], [data-current-path="/cookbook/diffusion/Tencent/HunyuanVideo-1.5"]) { --sg-eyebrow-img: url(/cards/providers/tencent.svg) }
+html:is([data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-Small"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-Small"]) { --sg-eyebrow-w: 36px }
+html:is([data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-Small"]) { --sg-eyebrow-img: url(/cards/providers/thinkingmachines-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-Small"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small"], [data-current-path="/cookbook/autoregressive/ThinkingMachines/Inkling-Small"]) { --sg-eyebrow-img: url(/cards/providers/thinkingmachines-dark.svg) }
+html:is([data-current-path="/cookbook/diffusion/Z-Image/Z-Image-Turbo"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/Z-Image/Z-Image-Turbo"]) { --sg-eyebrow-w: 16.1px }
+html:is([data-current-path="/cookbook/diffusion/Z-Image/Z-Image-Turbo"]) { --sg-eyebrow-img: url(/cards/providers/tongyimai.png) }
+html:is([data-current-path="/cookbook/diffusion/Wan/Wan-Animate-2"], [data-current-path="/cookbook/diffusion/Wan/Wan2.1"], [data-current-path="/cookbook/diffusion/Wan/Wan2.2"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/diffusion/Wan/Wan-Animate-2"], [data-current-path="/cookbook/diffusion/Wan/Wan2.1"], [data-current-path="/cookbook/diffusion/Wan/Wan2.2"]) { --sg-eyebrow-w: 16.1px }
+html:is([data-current-path="/cookbook/diffusion/Wan/Wan-Animate-2"], [data-current-path="/cookbook/diffusion/Wan/Wan2.1"], [data-current-path="/cookbook/diffusion/Wan/Wan2.2"]) { --sg-eyebrow-img: url(/cards/providers/wan.png) }
+html:is([data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"], [data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2.5"], [data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2.6"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"], [data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2.5"], [data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2.6"]) { --sg-eyebrow-w: 16px }
+html:is([data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"], [data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2.5"], [data-current-path="/cookbook/autoregressive/Xiaomi/MiMo-V2.6"]) { --sg-eyebrow-img: url(/cards/providers/xiaomi.png) }
+html:is([data-current-path="/cookbook/autoregressive/Zyphra/Zaya1.5"]) .eyebrow::before { content: "" }
+html:is([data-current-path="/cookbook/autoregressive/Zyphra/Zaya1.5"]) { --sg-eyebrow-w: 21.9px }
+html:is([data-current-path="/cookbook/autoregressive/Zyphra/Zaya1.5"]) { --sg-eyebrow-img: url(/cards/providers/zyphra-light.svg) }
+html.dark:is([data-current-path="/cookbook/autoregressive/Zyphra/Zaya1.5"]), html[data-theme="dark"]:is([data-current-path="/cookbook/autoregressive/Zyphra/Zaya1.5"]) { --sg-eyebrow-img: url(/cards/providers/zyphra-dark.svg) }
+/* END GENERATED: provider-eyebrows */
+
 .code-block[data-has-floating-buttons][language="shellscript"] {
   padding-top: 36px;
   overflow: hidden;
@@ -7120,11 +8551,42 @@ html.dark :not(pre) > code,
   opacity: 1;
 }
 
+.code-block-copy-button button > svg {
+  color: #737373;
+}
+
+:is(html.dark, [data-theme="dark"]) .code-block-copy-button button > svg {
+  color: rgba(255, 255, 255, 0.6);
+}
+
+@media (pointer: coarse) {
+  .code-block-copy-button button {
+    position: relative;
+  }
+
+  .code-block-copy-button button::after {
+    content: "";
+    position: absolute;
+    inset: -9px;
+  }
+
+  .code-block-copy-button button > svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .sg-command-visualizer .sg-command-action-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+}
+
 /* Tighten Mintlify's wide 8px horizontal padding on inline prose code pills without overriding .not-prose widgets. */
 .prose :not(pre) > code:not([class*="language-"]):not(.not-prose *) {
   padding: 1px 4px;
   border-radius: 5px;
   vertical-align: baseline;
+  word-break: keep-all;
 }
 
 /* Search placeholder, shortcut and footer attribution stay above 4.5:1. */
@@ -7164,7 +8626,11 @@ html.dark #footer a[href*="mintlify.com"]:not(:hover) {
 }
 
 .sg-command-visualizer .sg-cmd-pre:has(+ .sg-cmd-warn) {
-  padding-bottom: 8px !important;
+  padding-bottom: 2px !important;
+}
+
+.sg-command-visualizer .sg-cmd-pre + .sg-cmd-warn {
+  margin-top: 8px !important;
 }
 
 .sg-command-visualizer .sg-cmd-warn + .sg-cmd-warn {
@@ -7390,9 +8856,11 @@ details.accordion[open] > summary:focus-visible {
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-.sg-home-gh-btn:hover {
-  background: #f5f5f5;
-  border-color: #bdbdbd;
+@media (hover: hover) and (pointer: fine) {
+  .sg-home-gh-btn:hover {
+    background: #f5f5f5;
+    border-color: #bdbdbd;
+  }
 }
 
 .sg-home-gh-btn:focus-visible {
@@ -7411,9 +8879,11 @@ details.accordion[open] > summary:focus-visible {
   color: #ededed;
 }
 
-:is(html.dark, [data-theme="dark"]) .sg-home-gh-btn:hover {
-  background: #2e2e31;
-  border-color: rgba(255, 255, 255, 0.24);
+@media (hover: hover) and (pointer: fine) {
+  :is(html.dark, [data-theme="dark"]) .sg-home-gh-btn:hover {
+    background: #2e2e31;
+    border-color: rgba(255, 255, 255, 0.24);
+  }
 }
 
 :is(html.dark, [data-theme="dark"]) .sg-home-gh-btn:focus-visible {

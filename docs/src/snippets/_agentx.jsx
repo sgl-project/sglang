@@ -661,7 +661,7 @@ export const AgentX = ({ data: input }) => {
   const ctrlBorder = isDark ? "#3f3f3f" : "#d4d4d4";
   const muted = isDark ? "#a1a1a1" : "#6b6b6b";
   const ink = isDark ? "#ededed" : "#171717";
-  const mono = "'Menlo', 'Monaco', 'Courier New', monospace";
+  const mono = "var(--sg-mono)";
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
     const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 1.3 : 1.15, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
@@ -684,7 +684,7 @@ export const AgentX = ({ data: input }) => {
       display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px",
       border: `1px solid ${ctrlBorder}`, borderRadius: "6px", cursor: "default",
       fontSize: "12px", fontWeight: 500, background: isDark ? "#181818" : "#fafafa", color: ink,
-      textAlign: "left", lineHeight: 1,
+      textAlign: "left", lineHeight: 1.25,
     } : {
       display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: "2px",
       minHeight: "28px", padding: "5px 10px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",

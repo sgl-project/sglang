@@ -40,6 +40,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const [suggestPlaceTop, setSuggestPlaceTop] = useState(false);
   const [suggestMenuMaxH, setSuggestMenuMaxH] = useState(260);
   const dirRef = useRef(null);
+  const shelfGridRef = useRef(null);
   const searchInputRef = useRef(null);
   const mobileSelectWrapRef = useRef(null);
   const mobileSelectTriggerRef = useRef(null);
@@ -69,7 +70,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     const inp = searchInputRef.current;
     if (!inp || typeof window === "undefined") return;
     const r = inp.getBoundingClientRect();
-    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    const vv = window.visualViewport;
+    const visibleH = vv ? vv.height + vv.offsetTop : window.innerHeight;
+    const spaceBelow = Math.max(0, visibleH - r.bottom - 12);
     const spaceAbove = Math.max(0, r.top - getTopSafeInset());
     const estH = 260;
     const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
@@ -93,6 +96,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const lastPointerRef = useRef({ x: null, y: null });
   const lastProviderRef = useRef(null);
   const focusProviderRef = useRef(false);
+  const restoreProviderFocusRef = useRef(false);
 
   useEffect(() => {
     if (!mobileSelectOpen) return;
@@ -135,11 +139,14 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   useEffect(() => {
     if (!suggestOpen || !query.trim()) return;
     syncSuggestLayout();
+    const vv = window.visualViewport;
     window.addEventListener("resize", syncSuggestLayout);
     window.addEventListener("scroll", syncSuggestLayout, true);
+    if (vv) vv.addEventListener("resize", syncSuggestLayout);
     return () => {
       window.removeEventListener("resize", syncSuggestLayout);
       window.removeEventListener("scroll", syncSuggestLayout, true);
+      if (vv) vv.removeEventListener("resize", syncSuggestLayout);
     };
   }, [suggestOpen, query]);
 
@@ -355,7 +362,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     fadeResultsRef.current = false;
     if (!dirRef.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     for (const el of dirRef.current.querySelectorAll(":scope > :not(.sgc-dir-bar)")) {
-      el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: "ease-out" });
+      el.animate([{ opacity: 0.6 }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
     }
   }, [provider, selected, roleModality, filterSignature]);
   const hasFilters = Boolean(selected || roleModality || provider || trimmedQuery || filters.length);
@@ -372,7 +379,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   ];
   // Most recipes first, so the providers a reader most likely wants lead the shelf.
   const providers = [];
-  if (marks && !isShort) {
+  if (marks && section && !isShort) {
     for (const m of models) {
       const entry = providers.find((p) => p.name === m.vendor);
       if (entry) entry.count += 1;
@@ -433,8 +440,10 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
       return;
     }
     const name = lastProviderRef.current;
+    const shouldFocus = restoreProviderFocusRef.current;
     lastProviderRef.current = null;
-    if (!name || !dirRef.current || document.activeElement !== document.body) return;
+    restoreProviderFocusRef.current = false;
+    if (!name || !shouldFocus || !dirRef.current || document.activeElement !== document.body) return;
     const tile = [...dirRef.current.querySelectorAll(".sgc-provider")]
       .find((a) => a.getAttribute("href") === `?provider=${encodeURIComponent(name)}`);
     if (tile) tile.focus();
@@ -445,6 +454,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     focusProviderRef.current = true;
+    restoreProviderFocusRef.current = event.detail === 0;
     navigate(hash, filters, name);
   };
   const toggleTag = (id) => navigate(selected === id && !roleModality ? "" : id, filters);
@@ -853,15 +863,72 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     requestAnimationFrame(() => window.scrollBy({ top: button.getBoundingClientRect().top - top, behavior: "instant" }));
   };
 
+  // On a cold direct visit to an overview page, hold shelf mark opacity briefly until the active
+  // theme icons finish decoding so they reveal together in one pass. When custom.js already
+  // prebuffered them, every active image is complete immediately and paints on frame 1.
+  const showProviderShelf = providers.length > 0 && !hasFilters;
+  useEffect(() => {
+    const grid = shelfGridRef.current;
+    if (!grid || !showProviderShelf) return undefined;
+    const root = document.documentElement;
+    const dark = root.classList.contains("dark") || root.getAttribute("data-theme") === "dark";
+    const activeImgs = [...grid.querySelectorAll(".sgc-mark > img")].filter((img) => {
+      if (img.classList.contains("sgc-mark-dark")) return dark;
+      if (img.classList.contains("sgc-mark-light")) return !dark;
+      return true;
+    });
+    const pending = activeImgs.filter((img) => !(img.complete && img.naturalWidth > 0));
+    if (!pending.length) {
+      grid.dataset.marksReady = "true";
+      return undefined;
+    }
+    let cancelled = false;
+    grid.dataset.marksReady = "false";
+    const reveal = () => {
+      if (!cancelled) grid.dataset.marksReady = "true";
+    };
+    const timer = setTimeout(reveal, 450);
+    Promise.all(
+      pending.map(
+        (img) =>
+          new Promise((resolve) => {
+            if (img.complete && img.naturalWidth > 0) {
+              resolve();
+              return;
+            }
+            const finish = () => {
+              img.removeEventListener("load", onLoad);
+              img.removeEventListener("error", finish);
+              resolve();
+            };
+            const onLoad = () => {
+              if (typeof img.decode === "function") img.decode().catch(() => {}).finally(finish);
+              else finish();
+            };
+            img.addEventListener("load", onLoad, { once: true });
+            img.addEventListener("error", finish, { once: true });
+          }),
+      ),
+    ).then(() => {
+      clearTimeout(timer);
+      reveal();
+    });
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [showProviderShelf, providers.length]);
+
   const renderProviderShelf = () => {
-    if (!providers.length || hasFilters) return null;
+    if (!showProviderShelf) return null;
     return (
       <section className="sgc-provider-shelf" aria-label="Providers">
         <div className="sgc-dir-head">
           <h2 className="sgc-dir-title">Providers</h2>
           <span className="sgc-dir-count">{providers.length}</span>
+          <span className="sgc-dir-status sgc-provider-order">Most recipes first</span>
         </div>
-        <ul className="sgc-provider-grid">
+        <ul className="sgc-provider-grid" ref={shelfGridRef}>
           {providers.map((p) => (
             <li key={p.name}>
               <a className="sgc-provider" href={`?provider=${encodeURIComponent(p.name)}`} onClick={(e) => openProvider(e, p.name)}>
