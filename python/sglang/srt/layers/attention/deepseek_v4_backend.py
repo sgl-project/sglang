@@ -4064,13 +4064,15 @@ class DeepseekV4AttnBackend(
             proj = compressor.project_fused(x) if projected is None else projected
             out_loc = core.c2_out_loc
 
-        # A prefill graph break passes only live rows, while the KV and
-        # index-K locations in the shared metadata still span the bucket.
+        # A graph break can pass only live rows, while the KV and index-K
+        # locations in the shared metadata still span the captured bucket.
+        # Keep the row counts consistent for both extend and decode kernels.
+        num_tokens = pos.shape[0]
         raw_out_loc = core.raw_out_loc
-        if extend_offsets is not None and raw_out_loc.shape[0] > pos.shape[0]:
-            raw_out_loc = raw_out_loc[: pos.shape[0]]
-            if out_loc is not None:
-                out_loc = out_loc[: pos.shape[0]]
+        if raw_out_loc.shape[0] > num_tokens:
+            raw_out_loc = raw_out_loc[:num_tokens]
+        if out_loc is not None and out_loc.shape[0] > num_tokens:
+            out_loc = out_loc[:num_tokens]
 
         indexer = layer.indexer
         owns_k = indexer is not None and indexer.owns_k
