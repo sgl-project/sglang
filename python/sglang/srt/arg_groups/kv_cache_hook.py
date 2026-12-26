@@ -865,7 +865,6 @@ def handle_cache_compatibility(server_args: Any) -> None:
 
 
 def handle_unified_memory_pool(server_args: Any) -> None:
-
     cfg = resolving_view(server_args)
     if not cfg.enable_unified_memory:
         return
@@ -1027,16 +1026,8 @@ def handle_unified_memory_pool(server_args: Any) -> None:
     # facing) loc before every replay, and the read tables are refilled
     # out-of-graph from the live v2p.
     #
-    # The FULL backend is the one exception, and not for a unified reason: its
-    # metadata path (`_init_full_cg_prefill_metadata`) exists only on the
-    # fa3/fa4 family and backends registered with `full_prefill_cuda_graph=True`.
-    # fa3/fa4 count only on models without linear-attention layers: no in-tree
-    # linear-attention backend can run its extend inside a full prefill graph
-    # (#48593), and the capture runs it alongside fa3/fa4.
-    # Any other backend lands in the decode-shaped
-    # `_apply_cuda_graph_metadata`, which has no EXTEND branch at all. Inkling
-    # declares FULL as a MODEL default, indistinguishable here from a flag the
-    # user typed, so warn and fall back rather than refuse to boot.
+    # FULL requires capture-stable prefill metadata. Built-in dense
+    # backends cannot capture linear-attention layers alongside attention.
     _cg_cfg = cfg.cuda_graph_config
     if _cg_cfg is not None and _cg_cfg.prefill.backend == Backend.FULL:
         from sglang.srt.layers.attention.attention_registry import (
@@ -1046,7 +1037,10 @@ def handle_unified_memory_pool(server_args: Any) -> None:
         # Only EXTEND is captured, which HybridAttnBackend routes to prefill.
         prefill_attention_backend, _ = attention_backends_of(resolved_view(server_args))
         keeps_full = prefill_attention_backend in FULL_PREFILL_CUDA_GRAPH_BACKENDS
-        if not keeps_full and prefill_attention_backend in ("fa3", "fa4"):
+        if not keeps_full and (
+            prefill_attention_backend in ("fa3", "fa4")
+            or (prefill_attention_backend == "trtllm_mha" and get_platform().is_sm100)
+        ):
             model_config = model_config_of(server_args)
             # Inkling keeps only short convs in the Mamba pool and runs full
             # attention in every layer. Checking it first also skips its cache
@@ -1065,12 +1059,9 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             )
             logger.warning(
                 "--enable-unified-memory: disabling the FULL prefill "
-                "cuda-graph backend. It builds its block table in "
-                "_init_full_cg_prefill_metadata, which only fa3/fa4 (on models "
-                "without linear-attention layers) and backends registered with "
-                "full_prefill_cuda_graph=True implement; the resolved prefill "
-                "attention backend is %s. Decode capture and the other prefill "
-                "backends are unaffected.",
+                "cuda-graph backend. The resolved prefill attention backend %s "
+                "does not support full capture for this model and device. "
+                "Decode capture and the other prefill backends are unaffected.",
                 prefill_attention_backend,
             )
 
