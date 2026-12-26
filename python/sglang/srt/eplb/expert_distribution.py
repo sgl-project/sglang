@@ -168,6 +168,9 @@ class ExpertDistributionRecorder(ABC):
     def get_current_pass_count_buffer(self):
         return None
 
+    def is_recording_current_pass(self) -> bool:
+        return False
+
     def get_current_pass_local_count_buffer(
         self, *, num_experts: int, ep_rank: int, ep_size: int
     ) -> Optional[torch.Tensor]:
@@ -303,6 +306,9 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def on_select_experts(self, topk_ids: torch.Tensor):
         self._on_hook("on_select_experts", topk_ids=topk_ids)
+
+    def is_recording_current_pass(self) -> bool:
+        return self._hook_enabled()
 
     def get_current_pass_count_buffer(self):
         if not self._hook_enabled():

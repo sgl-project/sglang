@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.mega_moe_flydsl import _row_bound_kwargs
 from sglang.srt.layers.moe.topk import TopKConfig
@@ -299,13 +300,15 @@ def test_overlap_follows_the_route_of_the_plan_the_call_runs(
 
 
 @pytest.mark.parametrize(
-    "a2a_backend, in_mega, recorder_mode, remap, gate_masked, padded",
+    "a2a_backend, in_mega, recorder, remap, gate_masked, padded",
     [
         # MegaMoE drops the out-of-range id 8; a gate that wrote it leaves nothing.
         (MoeA2ABackend.MEGAMOE, True, None, False, False, "dropped"),
         (MoeA2ABackend.MEGAMOE, True, None, False, True, "kept"),
+        # A pass the recorder skips (decode under the prefill-only recorder).
+        (MoeA2ABackend.MEGAMOE, True, "skips", False, False, "dropped"),
         # A remap table, the recorder or another consumer needs in-range ids.
-        (MoeA2ABackend.MEGAMOE, True, "stat", False, False, "zeroed"),
+        (MoeA2ABackend.MEGAMOE, True, "records", False, False, "zeroed"),
         (MoeA2ABackend.MEGAMOE, True, None, True, False, "zeroed"),
         (MoeA2ABackend.NONE, True, None, False, False, "zeroed"),
         # A megamoe-backend layer falling back to the fused MoE.
@@ -313,7 +316,7 @@ def test_overlap_follows_the_route_of_the_plan_the_call_runs(
     ],
 )
 def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
-    monkeypatch, a2a_backend, in_mega, recorder_mode, remap, gate_masked, padded
+    monkeypatch, a2a_backend, in_mega, recorder, remap, gate_masked, padded
 ):
     monkeypatch.setattr(topk_module, "_is_cuda", False)
     monkeypatch.setattr(topk_module, "_is_hip", True)
@@ -321,8 +324,14 @@ def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
     monkeypatch.setattr(topk_module, "_skip_hip_pad_mask", False)
     monkeypatch.setattr(topk_module, "is_expert_remapping_enabled", lambda: remap)
     monkeypatch.setattr(topk_module, "topk_ids_logical_to_physical", lambda ids, _: ids)
+    recording = recorder == "records"
+    monkeypatch.setattr(
+        topk_module,
+        "get_global_expert_distribution_recorder",
+        lambda: SimpleNamespace(is_recording_current_pass=lambda: recording),
+    )
     config = get_context().override_server_args(
-        expert_distribution_recorder_mode=recorder_mode
+        expert_distribution_recorder_mode=None if recorder is None else "stat"
     )
     config.install()
     ids = torch.tensor([[3, 1], [2, 5], [7, 6]], dtype=torch.int32)
@@ -352,6 +361,73 @@ def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
     expected_ids = [[8, 8], [8, 8]] if padded == "dropped" else ids[1:].tolist()
     assert out_ids[1:].tolist() == expected_ids
     torch.testing.assert_close(out_weights[1:], weights[1:])
+
+
+def test_static_eplb_fallback_masks_padded_rows_after_the_remap(monkeypatch):
+    # The dropped id lies past the map: filling it before the remap would index out of range.
+    monkeypatch.setattr(topk_module, "_is_cuda", False)
+    monkeypatch.setattr(topk_module, "_is_hip", True)
+    monkeypatch.setattr(topk_module, "_is_gfx1250", False)
+    monkeypatch.setattr(topk_module, "_is_gfx95", True)
+    monkeypatch.setattr(topk_module, "_use_aiter", True)
+    config = get_context().override_server_args(
+        ep_dispatch_algorithm="static",
+        init_expert_location="map.pt",
+        enable_eplb=False,
+        expert_distribution_recorder_mode=None,
+    )
+    # 8 logical experts on 10 physical slots.
+    to_physical = torch.tensor([4, 9, 0, 6, 1, 8, 3, 5])
+    info = ExpertLocationDispatchInfo(
+        ep_dispatch_algorithm="static",
+        partial_logical_to_rank_dispatch_physical_map=to_physical,
+        partial_logical_to_all_physical_map=to_physical[:, None],
+        partial_logical_to_all_physical_map_num_valid=torch.ones_like(to_physical),
+        num_physical_experts=10,
+    )
+    config.install()
+    try:
+        with (
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            topk_module.megamoe_routing(),
+        ):
+            out_ids, _, _ = topk_module._post_process_topk_ids(
+                torch.tensor([[3, 1], [2, 5], [7, 6]], dtype=torch.int32),
+                torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.9, 0.1]]),
+                topk_config=TopKConfig(top_k=2),
+                router_logits=torch.zeros(3, 8),
+                layer_id=0,
+                num_token_non_padded=torch.tensor(2),
+                expert_location_dispatch_info=info,
+            )
+    finally:
+        config.restore()
+    assert out_ids.tolist() == [[6, 9], [0, 8], [10, 10]]
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_dynamic_eplb_gate_maps_only_on_passes_the_recorder_skips(
+    monkeypatch, recording
+):
+    # A recording pass needs the logical ids, so only the passes the recorder skips
+    # (decode and verify under the MegaMoE prefill-only recorder) map in the gate.
+    monkeypatch.setattr(topk_module, "_is_gfx95", True)
+    monkeypatch.setattr(topk_module, "_use_aiter", True)
+    monkeypatch.setattr(
+        topk_module,
+        "get_global_expert_distribution_recorder",
+        lambda: SimpleNamespace(is_recording_current_pass=lambda: recording),
+    )
+    config = get_context().override_server_args(
+        ep_dispatch_algorithm="static",
+        enable_eplb=True,
+        expert_distribution_recorder_mode="stat",
+    )
+    config.install()
+    try:
+        assert topk_module._router_gate_static_eplb_enabled() is not recording
+    finally:
+        config.restore()
 
 
 def test_gfx1250_megamoe_keeps_in_range_padded_ids(monkeypatch):

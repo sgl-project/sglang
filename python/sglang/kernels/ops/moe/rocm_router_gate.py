@@ -224,6 +224,7 @@ def _router_gate_kernel(
     weights_ptr,  # [M, TOPK] fp32
     ids_ptr,  # [M, TOPK] int32
     num_valid_ptr,  # [1] rows below it are real tokens (MASK_PADDED)
+    map_ptr,  # [384] logical -> physical expert id (MAP_IDS)
     stride_lm,
     stride_ps,
     stride_pm,
@@ -238,6 +239,7 @@ def _router_gate_kernel(
     TOPK: tl.constexpr,
     NUM_SHARED: tl.constexpr,
     MASK_PADDED: tl.constexpr,
+    MAP_IDS: tl.constexpr,
 ):
     row = tl.program_id(0)
     weights, ids = _gate_row(
@@ -256,6 +258,8 @@ def _router_gate_kernel(
         TOPK,
     )
     lane = tl.arange(0, 64)
+    if MAP_IDS:
+        ids = tl.load(map_ptr + ids, mask=lane < TOPK, other=0).to(tl.int32)
     if NUM_SHARED > 0:
         # fused_append_shared_experts: shared slot s holds id shared_id_base + s, weight 1.0
         is_shared = lane >= TOPK
@@ -281,12 +285,14 @@ def rocm_router_gate(
     num_shared: int = 0,
     num_token_non_padded: Optional[torch.Tensor] = None,
     padded_id: int = 0,
+    to_physical_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """aiter topk_gating(..., score_func="sqrtsoftplus") for 384 experts: fp32 weights and int32
     ids [M, topk]; with partials their fixed-order sum is gated and written into
     gating_output. num_shared > 0 appends fused_append_shared_experts(..., scale_factor=1.0,
     N=384) columns: ids and weights become [M, topk + num_shared]. With num_token_non_padded,
-    the rows from it on get id padded_id and weight 0 in every column."""
+    the rows from it on get id padded_id and weight 0 in every column. With to_physical_map
+    the routed ids are its entries (the logical -> physical map of static EPLB dispatch)."""
     M, num_experts = gating_output.shape
     assert rocm_router_gate_supports(num_experts=num_experts, topk=topk)
     assert 0 <= num_shared <= _WARP - topk
@@ -312,6 +318,13 @@ def rocm_router_gate(
         assert (
             correction_bias.shape == (num_experts,) and correction_bias.is_contiguous()
         )
+    if to_physical_map is not None:
+        assert (
+            to_physical_map.shape == (num_experts,)
+            and to_physical_map.is_contiguous()
+            and not to_physical_map.dtype.is_floating_point
+            and to_physical_map.device == gating_output.device
+        )
     width = topk + num_shared
     weights = torch.empty((M, width), dtype=torch.float32, device=gating_output.device)
     ids = torch.empty((M, width), dtype=torch.int32, device=gating_output.device)
@@ -324,6 +337,7 @@ def rocm_router_gate(
         weights,
         ids,
         num_token_non_padded if num_token_non_padded is not None else ids,
+        to_physical_map if to_physical_map is not None else ids,
         gating_output.stride(0),
         stride_ps,
         stride_pm,
@@ -338,6 +352,7 @@ def rocm_router_gate(
         TOPK=topk,
         NUM_SHARED=num_shared,
         MASK_PADDED=num_token_non_padded is not None,
+        MAP_IDS=to_physical_map is not None,
         num_warps=1,
     )
     return weights, ids
