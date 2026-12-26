@@ -125,8 +125,11 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 )
             else:
                 self.preprocess_backend = "rust"
+                common = getattr(extension, "common", None)
                 self.cpu_patchify = partial(
-                    patchify_image_rust, resize_patchify=resize_patchify
+                    patchify_image_rust,
+                    resize_patchify=resize_patchify,
+                    resize_rgb=getattr(common, "resize_rgb", None),
                 )
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
@@ -153,13 +156,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         return [self._patchify_image(image) for image in images]
 
     def _patchify_image(self, image):
-        plan = None
-        if self.preprocess_backend == "gpu":
-            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
-            h = plan["height"] // plan["patch_size"]
-            w = plan["width"] // plan["patch_size"]
-        else:
-            patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        patches, plan, h, w, lh, lw = self._patchify(image)
         if self.keep_mm_features_on_device:
             # Before the next image is prepared, so one host copy is live at a time.
             patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
@@ -227,13 +224,15 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             im_token_id=self.image_token_id,
         )
 
-    def _patchify(self, image):
+    def _patchify(self, image, *, retain: bool = False):
         """Return ``(feature, plan, n_vit_h, n_vit_w, n_llm_h, n_llm_w)``."""
         if self.preprocess_backend == "gpu":
             pixels, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
             p = plan["patch_size"]
             return pixels, plan, plan["height"] // p, plan["width"] // p, lh, lw
-        patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        patches, h, w, lh, lw = self.cpu_patchify(
+            image, self.hf_config, defer_normalization=retain
+        )
         return patches, None, h, w, lh, lw
 
     def prepare_artifact_batch(
@@ -246,13 +245,13 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         )
         artifacts = []
         for entry in entries:
-            feature, plan, h, w, lh, lw = self._patchify(entry.media)
+            feature, plan, h, w, lh, lw = self._patchify(
+                entry.media, retain=entry.retain
+            )
             cache_feature = None
-            if entry.retain and plan is None:
+            if entry.retain and feature.dtype == torch.bfloat16:
                 packed = _pack_patches(feature)
                 if packed is not None:
-                    # packed uint8 travels directly to the model and is unpacked
-                    # on the GPU, avoiding per-hit host allocations and halving SHM
                     feature = packed
             if device is not None:
                 if entry.retain:

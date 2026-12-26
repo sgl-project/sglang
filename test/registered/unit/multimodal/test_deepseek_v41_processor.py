@@ -17,6 +17,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     materialize_image_gpu,
     patchify_image,
+    patchify_image_rust,
     plan_image_grid,
     prepare_image_gpu,
     unpack_patches,
@@ -100,6 +101,33 @@ class TestDeepseekV41ImageResize(CustomTestCase):
                     atol=2**-15,
                 )
 
+    def test_rust_cache_bytes_match_normalized_patches(self):
+        try:
+            from sglang.srt.rust_extensions import _multimodal
+        except ImportError:
+            if is_in_ci():
+                raise
+            self.skipTest("Rust multimodal extension not built")
+
+        resize_patchify = _multimodal.dsv41.resize_patchify
+        for width, height in (SIZES["wide"], SIZES["square"], (1, 20_000)):
+            with self.subTest(width=width, height=height):
+                pixels = torch.arange(height * width * 3, dtype=torch.uint8)
+                image = Image.fromarray(pixels.reshape(height, width, 3).numpy())
+                expected, *grid = patchify_image_rust(
+                    image, self.config, resize_patchify=resize_patchify
+                )
+                packed, *packed_grid = patchify_image_rust(
+                    image,
+                    self.config,
+                    resize_patchify=resize_patchify,
+                    resize_rgb=_multimodal.common.resize_rgb,
+                    defer_normalization=True,
+                )
+                self.assertEqual(packed_grid, grid)
+                self.assertEqual(packed.dtype, torch.uint8)
+                self.assertTrue(torch.equal(unpack_patches(packed), expected))
+
     def test_one_pixel_wide_image_resize_preserves_pixel_values(self):
         """Resize a varying column to detect errors hidden by constant colors."""
         rng = torch.Generator().manual_seed(2026)
@@ -111,6 +139,12 @@ class TestDeepseekV41ImageResize(CustomTestCase):
                 image = Image.fromarray(rgb.numpy())
                 pixels, plan, _, _ = prepare_image_gpu(image, self.config)
                 expected, *_ = patchify_image(image, self.config)
+                packed, *_ = patchify_image(
+                    image, self.config, defer_normalization=True
+                )
+                torch.testing.assert_close(
+                    unpack_patches(packed), expected, rtol=0, atol=0
+                )
                 # Allow one uint8 level after interpolation and BF16 rounding.
                 torch.testing.assert_close(
                     materialize_image_gpu(pixels, plan), expected, rtol=0, atol=3 / 256
@@ -249,8 +283,8 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                 copy_threads.append(threading.current_thread())
                 return self.patches
 
-        def staged_patchify(image, config):
-            patches, *grid = prepare(image, config)
+        def staged_patchify(image, config, **kwargs):
+            patches, *grid = prepare(image, config, **kwargs)
             return (StagedPatches(patches), *grid)
 
         ids, images = self._prompt([_image("tall"), _image("wide"), _image("square")])
@@ -290,9 +324,7 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                     self._process(prompt, images)
 
     def test_conversation_resending_screenshots_matches_the_uncached_output(self):
-        """With the preprocess cache on, every turn of a conversation that resends
-        its screenshots gets the uncached output; a screenshot is patchified on
-        first sight and when first resent, then served from the cache."""
+        """Check first use, retention and hits against the uncached processor."""
         args = ServerArgs(
             model_path="dummy",
             image_processor_backend="pil",
@@ -304,17 +336,25 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         config = SimpleNamespace(**values, to_dict=lambda: values)
         cached = DeepseekV41ImageProcessor(config, args, self.tokenizer, "default")
         self.addCleanup(cached.shutdown)
-        patchify = cached._patchify
+        patchify = cached.cpu_patchify
         patchified = []
 
-        def record(image):
-            patchified.append(image.size)
-            return patchify(image)
+        def record(image, config, **kwargs):
+            result = patchify(image, config, **kwargs)
+            patchified.append((image.size, result[0].dtype))
+            return result
 
-        cached._patchify = record
-        turns = (["wide"], ["wide", "tall"], ["wide", "tall", "square"])
+        cached.cpu_patchify = record
+        # Each turn specifies the request, the PIL cache misses and their dtype.
+        all_images = ["wide", "tall", "square"]
+        turns = (
+            (["wide"], ["wide"], torch.bfloat16),
+            (["wide"], ["wide"], torch.uint8),
+            (["tall"], ["tall"], torch.bfloat16),
+            (all_images, ["tall", "square"], torch.uint8),
+        )
         identities = {}
-        for names in turns:
+        for names, misses, dtype in turns:
             with self.subTest(names=names):
                 patchified.clear()
                 ids, images = self._prompt([_image(name) for name in names])
@@ -325,12 +365,10 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                 self.assertEqual(output.input_ids, expected.input_ids)
                 for name, item, want in zip(names, output.mm_items, expected.mm_items):
                     self.assertEqual(item.offsets, want.offsets)
-                    is_packed = bool(item.model_specific_data.get(PACKED_PATCHES_KEY))
-                    self.assertEqual(is_packed, len(names) > 1)
+                    self.assertEqual(item.feature.dtype, dtype)
                     expected_meta = dict(want.model_specific_data)
-                    if is_packed:
+                    if dtype == torch.uint8:
                         expected_meta[PACKED_PATCHES_KEY] = True
-                        self.assertEqual(item.feature.dtype, torch.uint8)
                         restored = unpack_patches(item.feature, want.feature.dtype)
                     else:
                         restored = item.feature
@@ -341,22 +379,19 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                     self.assertEqual(
                         identities.setdefault(name, item.identity), item.identity
                     )
-                self.assertEqual(
-                    patchified,
-                    {1: [SIZES["wide"]], 2: [SIZES["wide"], SIZES["tall"]]}.get(
-                        len(names), [SIZES["square"]]
-                    ),
-                )
+                self.assertEqual(patchified, [(SIZES[name], dtype) for name in misses])
         # All three are cached, as uint8 at half the bytes of their bf16 patches.
         bf16_bytes = sum(item.feature.nbytes for item in expected.mm_items)
         stats = cached.mm_preprocess_cache.stats()
-        self.assertEqual(stats["entries"], 3)
+        self.assertEqual(stats["entries"], len(all_images))
         self.assertLess(stats["size_bytes"], 0.6 * bf16_bytes)
         # Cache hits hand out the cached uint8 tensor directly without host copies.
-        ids, images = self._prompt([_image(name) for name in turns[-1]])
+        patchified.clear()
+        ids, images = self._prompt([_image(name) for name in all_images])
         hit_output = asyncio.run(
             cached.process_mm_data_async(images, ids, request_obj=None)
         )
+        self.assertFalse(patchified)
         for prev_item, hit_item in zip(output.mm_items, hit_output.mm_items):
             self.assertEqual(prev_item.feature.data_ptr(), hit_item.feature.data_ptr())
         cached.clear_preprocess_cache()
