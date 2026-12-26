@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import triton_backend, triton_draft_hip
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -241,6 +242,7 @@ def _draft_worker(*, backend=None):
             linear_attn_registry_result=None,
         ),
         model=object(),
+        attn_backend=AttentionBackend(),
         spec_aux_config=SpecAuxHiddenStateConfig(),
         spec_algorithm=SpeculativeAlgorithm.DSPARK,
     )
