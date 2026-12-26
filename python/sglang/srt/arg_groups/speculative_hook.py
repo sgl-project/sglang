@@ -1827,11 +1827,10 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "trtllm_mha backend only supports topk = 1 for speculative decoding."
             )
 
-    # ROCm/HIP has no CUDA/MUSA sampling-verify kernels, so EAGLE verify would
-    # otherwise fall back to greedy (argmax) and silently ignore temperature and
-    # top_p. Default rejection sampling on -- it routes verify through the Triton
-    # chain sampler -- for configs that support it. See
-    # _should_auto_enable_hip_rejection_sampling for the cases we must not flip.
+    # Without rejection sampling, only gfx95 has a sampling-verify kernel on ROCm;
+    # other devices fall back to greedy (argmax). Default rejection sampling on for
+    # configs that support it. See _should_auto_enable_hip_rejection_sampling for
+    # the cases we must not flip.
     if _should_auto_enable_hip_rejection_sampling(
         is_hip=get_platform().is_hip,
         use_rejection_sampling=cfg.speculative_use_rejection_sampling,
@@ -1849,8 +1848,8 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             speculative_use_rejection_sampling=True,
         )
         logger.info(
-            "ROCm needs rejection sampling for EAGLE spec-decode to sample at all; "
-            "enabling speculative_use_rejection_sampling by default."
+            "Enabling speculative_use_rejection_sampling by default for EAGLE "
+            "spec-decode on ROCm."
         )
 
     # resolved_view, not cfg: the block above may have just decided this field,

@@ -54,6 +54,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -659,15 +660,16 @@ def _verify_uses_greedy(
     is_hip: bool,
     is_xpu: bool,
     use_rejection_sampling: bool,
+    has_tree_sampler: bool,
 ) -> bool:
     """Whether EAGLE verify must commit argmax instead of taking the sampling path.
 
-    HIP has no CUDA/MUSA sampling-verify kernels, so it used to be listed here
-    unconditionally. Rejection sampling routes it through the pure-Triton chain
-    sampler instead, so only a HIP run without that still has to go greedy. Every
-    other platform reduces to the original predicate.
+    HIP samples through the Triton chain sampler (rejection sampling) or the
+    Triton target-only tree sampler, which only gfx95 has. With neither, it must
+    go greedy.
     """
-    return is_all_greedy or is_cpu or is_xpu or (is_hip and not use_rejection_sampling)
+    hip_cannot_sample = is_hip and not use_rejection_sampling and not has_tree_sampler
+    return is_all_greedy or is_cpu or is_xpu or hip_cannot_sample
 
 
 def _can_use_sparse_uno_tree_target_sampling(
@@ -971,7 +973,14 @@ def _tree_accept(
         is_hip=_is_hip,
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
+        has_tree_sampler=tree_speculative_sampling_target_only is not None,
     )
+    if greedy and _is_hip and not sampling_info.facts.all_greedy:
+        print_warning_once(
+            "This ROCm device has no tree sampling-verify kernel, so speculative "
+            "decoding without rejection sampling commits argmax tokens and ignores "
+            "temperature, top_p and top_k."
+        )
     sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
         uno_target_max_top_k,
         sampling_info,
