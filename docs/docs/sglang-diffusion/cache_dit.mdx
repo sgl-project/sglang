@@ -816,6 +816,21 @@ family. Examples include:
 | Qwen-Image, Qwen-Image-Edit, Qwen-Image 2.1 | Image generation or editing, depending on the checkpoint |
 | [MiniMax-H3](/cookbook/diffusion/MiniMax/MiniMax-H3) | T2VA, FL2VA and Ref2VA. The separate MiniMax-H3-Image pipeline does not support Cache-DiT. |
 
+## Distributed Parallelism Compatibility
+
+In SGLang-native diffusion pipelines, Cache-DiT supports single-device and distributed execution across Tensor Parallelism (`--tp-size`), Sequence Parallelism (`--sp-degree` / Ulysses / Ring), CFG Parallelism (`--enable-cfg-parallel`), Data Parallelism, and hybrid combinations such as 16-device Wan2.2 inference:
+
+```bash Command
+SGLANG_CACHE_DIT_ENABLED=true sglang generate \
+  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --prompt "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage." \
+  --tp-size 2 --sp-degree 4 --enable-cfg-parallel --num-gpus 16
+```
+
+- **Per-branch TP x SP synchronization**: When TP and/or SP are enabled, Cache-DiT synchronizes residual-difference checks strictly within each CFG/DP branch's `TP x SP` slice (for example, ranks `0..7` and `8..15` independently under `--tp-size 2 --sp-degree 4 --enable-cfg-parallel`). Positive and negative CFG branches decide caching independently without cross-branch synchronization.
+- **Portable collective reduction**: Similarity synchronization uses `ReduceOp.SUM` over a packed float32 buffer, working consistently across NCCL (GPU), HCCL (Ascend NPU), and Gloo (CPU).
+- **FSDP**: Cache-DiT is incompatible with `--use-fsdp-inference` (SGLang automatically disables FSDP inference when `SGLANG_CACHE_DIT_ENABLED=true`).
+
 ## Performance Tips
 
 Compare Cache-DiT on and off with the same checkpoint, hardware, prompt,
@@ -829,7 +844,7 @@ before combining them.
 
 ## Limitations
 
-- **SGLang-native pipelines**: Distributed Cache-DiT paths exist for supported pipelines. Hybrid SP+TP configurations add communication and cache coordination overhead, so validate them on the target model and hardware before using them as production defaults.
+- **SGLang-native pipelines**: Distributed Cache-DiT supports TP, SP (Ulysses/Ring), CFG parallel, DP, and hybrid `TP x SP x CFG` configurations for both single- and dual-transformer models (such as Wan2.2). Hybrid SP+TP configurations add cache-coordination collectives within each `TP x SP` slice, so validate latency and quality on the target model and hardware before adopting them as production defaults.
 - **DiT layerwise offload**: Compatible. Skipped blocks are not streamed, and the first layer after a skip may sync-load. Still incompatible with `--use-fsdp-inference`.
 - **SCM minimum steps**: SCM presets require >= 8 inference steps (or exactly 4 or 6). Some pipelines report `steps - 1` NFEs (for example MiniMax-H3 `num_inference_steps=8` is 7 NFEs), which trips the upstream `steps_mask` assertion; use at least 9 requested steps or custom bins.
 - **Model support**: The model must be registered in Cache-DiT's
