@@ -8,6 +8,9 @@ from sgl_kernel_npu.operators.mamba import (
     move_intermediate_cache,
 )
 
+from sglang.srt.hardware_backend.npu.attention.ascend_linear_replayssm import (
+    snapshot_and_advance_replayssm_write_pos,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -20,6 +23,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_memory
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
 
@@ -55,6 +59,11 @@ def _mamba_scatter_h_block_size(intermediate_state_cache: torch.Tensor) -> int:
 
 
 class AscendMambaAttnBackendBase(MambaAttnBackendBase):
+    replayssm_write_pos_list = None
+    replayssm_force_flush_list = None
+    _replayssm_ff_dirty = None
+    state_pool = None
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.state_indices_list_gdn = []
@@ -64,12 +73,31 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
             f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
         )
         draft_token_num = max_num_tokens // max_bs
+        replayssm_on = bool(getattr(self.state_pool, "enable_linear_replayssm", False))
+        # Intentional graph-mode optimization: skip force-flush buffer allocation
+        # and clearing when radix cache is disabled (no radix checkpoint reads).
+        need_ff = (
+            replayssm_on
+            and not getattr(self.state_pool, "replayssm_is_kda", False)
+            and not get_memory().disable_radix_cache
+        )
+        self.replayssm_write_pos_list = [] if replayssm_on else None
+        self.replayssm_force_flush_list = [] if need_ff else None
+        self._replayssm_ff_dirty = [False] * max_bs if need_ff else None
         for i in range(max_bs):
             self.state_indices_list.append(
                 torch.full(
                     (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
                 )
             )
+            if replayssm_on:
+                self.replayssm_write_pos_list.append(
+                    torch.zeros((i + 1,), dtype=torch.int32, device=self.device)
+                )
+            if need_ff:
+                self.replayssm_force_flush_list.append(
+                    torch.zeros((i + 1,), dtype=torch.int32, device=self.device)
+                )
             self.state_indices_list_gdn.append(
                 torch.full(
                     ((i + 1) * draft_token_num,),
@@ -116,6 +144,18 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
     ):
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        replayssm_decode = (
+            self.replayssm_write_pos_list is not None
+            and forward_mode.is_decode_or_idle()
+        )
+        replayssm_write_pos = (
+            self.replayssm_write_pos_list[bs - 1] if replayssm_decode else None
+        )
+        replayssm_force_flush = (
+            self.replayssm_force_flush_list[bs - 1]
+            if (replayssm_decode and self.replayssm_force_flush_list is not None)
+            else None
+        )
         if forward_mode.is_decode_or_idle():
             self.query_start_loc_list[bs - 1].copy_(
                 self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
@@ -146,12 +186,16 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
                 retrieve_parent_token=self.retrieve_parent_token_list[bs - 1],
+                replayssm_write_pos=replayssm_write_pos,
+                replayssm_force_flush=replayssm_force_flush,
             )
         else:
             return ForwardMetadata(
                 query_start_loc=self.query_start_loc_list[bs - 1],
                 mamba_cache_indices=self.state_indices_list[bs - 1],
                 mamba_cache_indices_gdn=self.state_indices_list_gdn[bs - 1],
+                replayssm_write_pos=replayssm_write_pos,
+                replayssm_force_flush=replayssm_force_flush,
             )
 
     def _replay_metadata(
@@ -176,17 +220,65 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         if seq_lens_cpu is None:
             num_padding = 0
         else:
-            num_padding = torch.count_nonzero(
-                seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+            num_padding = int(
+                torch.count_nonzero(
+                    seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+                )
             )
         # Make sure forward metadata is correctly handled for padding reqs
-        req_pool_indices[bs - num_padding :] = 0
+        if num_padding > 0:
+            req_pool_indices[bs - num_padding :] = 0
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        mamba_indices[bs - num_padding :] = 0
-        self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        replayssm_decode = (
+            self.replayssm_write_pos_list is not None
+            and forward_mode.is_decode_or_idle()
+        )
+        if num_padding > 0:
+            mamba_indices[bs - num_padding :] = -1 if replayssm_decode else 0
+        static_mamba_indices = self.state_indices_list[bs - 1]
+        static_mamba_indices[: len(mamba_indices)].copy_(mamba_indices)
         track_buf = None
         if mamba_track_indices is not None:
             track_buf = mamba_track_indices
+        replayssm_write_pos = None
+        replayssm_force_flush = None
+        if replayssm_decode:
+            mamba_pool = self.state_pool
+            write_pos_buf = mamba_pool.replayssm_write_pos
+            replayssm_write_pos = self.replayssm_write_pos_list[bs - 1]
+            has_ff_buf = self.replayssm_force_flush_list is not None
+            if has_ff_buf:
+                replayssm_force_flush = self.replayssm_force_flush_list[bs - 1]
+            if write_pos_buf is not None:
+                has_active_ff = False
+                if has_ff_buf and seq_lens_cpu is not None:
+                    ff_mask = self._replayssm_track_flush_mask(seq_lens_cpu, bs)
+                    if num_padding > 0:
+                        ff_mask[bs - num_padding :] = False
+                    if bool(ff_mask.any()):
+                        replayssm_force_flush.copy_(
+                            ff_mask.to(device=self.device, dtype=torch.int32),
+                            non_blocking=True,
+                        )
+                        self._replayssm_ff_dirty[bs - 1] = True
+                        has_active_ff = True
+                    elif self._replayssm_ff_dirty[bs - 1]:
+                        replayssm_force_flush.zero_()
+                        self._replayssm_ff_dirty[bs - 1] = False
+                elif has_ff_buf and self._replayssm_ff_dirty[bs - 1]:
+                    replayssm_force_flush.zero_()
+                    self._replayssm_ff_dirty[bs - 1] = False
+
+                n_rows = len(mamba_indices)
+                snapshot_and_advance_replayssm_write_pos(
+                    static_mamba_indices[:n_rows],
+                    write_pos_buf,
+                    replayssm_write_pos,
+                    replayssm_force_flush,
+                    cache_len=mamba_pool.linear_replayssm_cache_len,
+                    has_force_flush=has_active_ff,
+                    advance=not in_capture,
+                )
         if forward_mode.is_decode_or_idle():
             if num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
@@ -236,6 +328,8 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
                 retrieve_parent_token=self.retrieve_parent_token_list[bs - 1],
+                replayssm_write_pos=replayssm_write_pos,
+                replayssm_force_flush=replayssm_force_flush,
             )
         else:
             return ForwardMetadata(
@@ -243,6 +337,8 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 mamba_cache_indices=self.state_indices_list[bs - 1],
                 mamba_cache_indices_gdn=self.state_indices_list_gdn[bs - 1],
                 mamba_track_indices=track_buf,
+                replayssm_write_pos=replayssm_write_pos,
+                replayssm_force_flush=replayssm_force_flush,
             )
 
     def get_cuda_graph_seq_len_fill_value(self):

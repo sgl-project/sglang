@@ -16,9 +16,7 @@ register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 maybe_stub_npu()
 
-from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
-    ascend_kda_backend as kda_mod,
-)
+from sglang.srt.hardware_backend.npu.attention import ascend_kda_backend as kda_mod  # noqa: E402
 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (  # noqa: E402
     AscendKDAAttnBackend,
     _AscendKDAExtendKernel,
@@ -199,6 +197,82 @@ class TestForwardDecode(CustomTestCase):
         kwargs = dispatcher.decode.call_args.kwargs
         self.assertEqual(kwargs["q"].shape, (1, 2, 2, 4))
         self.assertEqual(kwargs["k"].shape, (1, 2, 2, 4))
+
+    def test_replayssm_decode_dispatches_fused_op(self):
+        # Verify ReplaySSM takes precedence even when supports_packed_decode=True.
+        dispatcher = _Dispatcher(packed=True)
+        layer_cache = SimpleNamespace(
+            conv=[torch.zeros(4, 4, 24)],
+            temporal=torch.zeros(4, 2, 64, 64, dtype=torch.bfloat16),
+            replayssm_d=torch.zeros(4, 2, 16, 64, dtype=torch.bfloat16),
+            replayssm_k=torch.zeros(4, 2, 16, 64, dtype=torch.bfloat16),
+            replayssm_g=torch.zeros(4, 2, 16, 64, dtype=torch.float32),
+        )
+        backend = _make_backend(dispatcher, layer_cache=layer_cache)
+        write_pos = torch.tensor([0, 3], dtype=torch.int32)
+        backend.forward_metadata = _make_metadata(
+            replayssm_write_pos=write_pos,
+            replayssm_force_flush=None,
+        )
+        layer = _make_layer(
+            head_q_dim=64,
+            head_k_dim=64,
+            head_v_dim=64,
+            A_log=torch.randn(2, dtype=torch.float32),
+            dt_bias=torch.randn(2, 64, dtype=torch.float32),
+            lower_bound=-5.0,
+        )
+        with (
+            patch.object(
+                kda_mod,
+                "causal_conv1d",
+                MagicMock(return_value=torch.zeros(2, 384, dtype=torch.bfloat16)),
+            ),
+            patch(
+                "sgl_kernel_npu.operators.attention.fused_linear_replayssm_decode",
+                create=True,
+            ) as fused_op,
+        ):
+            out = backend.forward_decode(
+                layer,
+                SimpleNamespace(batch_size=2),
+                torch.zeros(2, 384, dtype=torch.bfloat16),
+                torch.zeros(2, 128, dtype=torch.bfloat16),
+                torch.zeros(2, 2, dtype=torch.bfloat16),
+            )
+        self.assertEqual(tuple(out.shape), (1, 2, 2, 64))
+        dispatcher.packed_decode.assert_not_called()
+        dispatcher.decode.assert_not_called()
+        fused_op.assert_called_once()
+        kwargs = fused_op.call_args.kwargs
+        self.assertTrue(kwargs["is_kda"])
+        self.assertEqual(kwargs["lower_bound"], -5.0)
+        self.assertIs(kwargs["write_pos"], write_pos)
+        self.assertEqual(tuple(kwargs["a"].shape), (2, 2, 64))
+        self.assertEqual(tuple(kwargs["b"].shape), (2, 2))
+        self.assertEqual(tuple(kwargs["dt_bias"].shape), (2, 64))
+
+        # Non-T=1 mismatch must fail loudly before reshaping/launching.
+        with (
+            patch.object(
+                kda_mod,
+                "causal_conv1d",
+                MagicMock(return_value=torch.zeros(3, 384, dtype=torch.bfloat16)),
+            ),
+            patch(
+                "sgl_kernel_npu.operators.attention.fused_linear_replayssm_decode",
+                create=True,
+            ) as fused_op,
+            self.assertRaises(AssertionError),
+        ):
+            backend.forward_decode(
+                layer,
+                SimpleNamespace(batch_size=2),
+                torch.zeros(3, 384, dtype=torch.bfloat16),
+                torch.zeros(3, 128, dtype=torch.bfloat16),
+                torch.zeros(3, 2, dtype=torch.bfloat16),
+            )
+        fused_op.assert_not_called()
 
 
 class TestPrepareExtendGateInputs(CustomTestCase):
