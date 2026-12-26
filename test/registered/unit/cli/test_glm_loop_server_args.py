@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import (
     validate_declarations,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_encoder_disaggregation
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -90,6 +91,7 @@ def make_server_args(**overrides):
         speculative_draft_kv_cache_dtype=None,
         enable_hierarchical_cache=False,
         enable_lmcache=False,
+        enable_unified_cache_external_linker=False,
         swa_full_tokens_ratio=None,
         disable_hybrid_swa_memory=False,
         disaggregation_mode="null",
@@ -382,6 +384,16 @@ class TestGlmLoopServerArgs(CustomTestCase):
         self.assertEqual(graphs.decode.backend, Backend.DISABLED)
         self.assertEqual(graphs.prefill.backend, Backend.DISABLED)
 
+    def test_a_warm_up_without_loop_state_is_rejected_by_name(self):
+        """Its forwards reach a stage that waits for the open cycle and die on a
+        missing hand-off field, after the weights are loaded."""
+        with envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.override(True):
+            resolve_and_validate(make_server_args(), make_hf_config())
+            with self.assertRaisesRegex(
+                ValueError, "SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP"
+            ):
+                resolve_and_validate(make_server_args(pp_size=2), make_hf_config())
+
     def test_query_parallel_loop_stage(self):
         with override_platform(
             is_cuda=True,
@@ -433,6 +445,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
                 ),
                 dict(pp_size=2, disable_hybrid_swa_memory=True),
                 dict(pp_size=2, enable_hierarchical_cache=True),
+                dict(pp_size=2, enable_unified_cache_external_linker=True),
                 dict(
                     pp_size=2,
                     cuda_graph_config=with_phase(

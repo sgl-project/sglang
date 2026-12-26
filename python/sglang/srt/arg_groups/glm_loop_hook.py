@@ -428,6 +428,12 @@ def _validate_loop_pipeline(cfg, reject) -> None:
             "host load-back counts only the layers a stage runs",
         ),
         (
+            "--enable-unified-cache-external-linker",
+            cfg.enable_unified_cache_external_linker,
+            "a load covers only the layers a stage runs, not its copies of an "
+            "earlier stage's layers",
+        ),
+        (
             "--enable-hisparse",
             cfg.enable_hisparse,
             "a HiSparse buffer row is addressed through its own translation",
@@ -436,6 +442,11 @@ def _validate_loop_pipeline(cfg, reject) -> None:
             "--enable-dynamic-chunking",
             cfg.enable_dynamic_chunking,
             "its profiling forwards carry no loop state",
+        ),
+        (
+            "SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP",
+            envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get(),
+            "its warm-up forwards carry no loop state",
         ),
     ):
         if value:

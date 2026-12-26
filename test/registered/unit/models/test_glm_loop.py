@@ -3,6 +3,7 @@
 import copy
 import itertools
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -881,6 +882,20 @@ def _toy_model_forward(model, _, positions, batch, *, input_embeds, pp_proxy_ten
     return proxy
 
 
+@contextmanager
+def _toy_pipeline_patches():
+    with (
+        patch.object(Glm5NextModel, "forward", _toy_model_forward),
+        patch.object(Glm5NextDecoderLayer, "forward", _toy_layer_forward),
+        patch(
+            "sglang.srt.models.glm_loop.get_parallel",
+            lambda: SimpleNamespace(attn_dp_size=1),
+        ),
+        patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
+    ):
+        yield
+
+
 class TestLoopPipelineCuts(CustomTestCase):
     # The loop opens on the prelude's Top-K and one group ends mid-loop.
     INDEXER_TYPES = ["full", "shared", "full", "shared", "full", "shared", "full"]
@@ -948,16 +963,7 @@ class TestLoopPipelineCuts(CustomTestCase):
         """A later cycle on another stage must see the cycle-0 KV of every
         chunk, the paired Top-K, and the open cycle's blend state; missing any
         of them still generates text, only a wrong one."""
-        with (
-            torch.no_grad(),
-            patch.object(Glm5NextModel, "forward", _toy_model_forward),
-            patch.object(Glm5NextDecoderLayer, "forward", _toy_layer_forward),
-            patch(
-                "sglang.srt.models.glm_loop.get_parallel",
-                lambda: SimpleNamespace(attn_dp_size=1),
-            ),
-            patch("sglang.srt.models.glm_loop.is_cp_active", return_value=False),
-        ):
+        with torch.no_grad(), _toy_pipeline_patches():
             for cycles in (2, 3):
                 config = make_config(cycles, list(self.INDEXER_TYPES))
                 expand_glm_loop_config(config)
@@ -968,6 +974,43 @@ class TestLoopPipelineCuts(CustomTestCase):
                         torch.testing.assert_close(
                             self._run(config, cuts), whole, rtol=0, atol=0
                         )
+
+    def test_autotune_forward_runs_on_a_stage_inside_the_loop(self):
+        """The kernel autotune builds only the generic hand-off; a stage that
+        receives an open cycle dies at startup unless the loop fields it fills in
+        have the layout a real hand-off has."""
+        config = make_config(CYCLES, list(self.INDEXER_TYPES))
+        expand_glm_loop_config(config)
+        slots = resolve_glm_loop_layout(config).effective_layers
+        loc = self.CHUNKS[0]
+        with (
+            torch.no_grad(),
+            _toy_pipeline_patches(),
+            patch(
+                "sglang.srt.models.glm_loop.get_in_autotune_dummy_run",
+                return_value=True,
+            ),
+        ):
+            for start in range(1, slots):
+                model = self._stage(config, start, slots)
+                if not model.loop_stage.receives_cycle:
+                    continue
+                kv = _ToyKV(
+                    (*range(start, slots), *model.loop_stage.borrowed_prefix), 8
+                )
+                batch = SimpleNamespace(
+                    residual_stream=None,
+                    forward_mode=ForwardMode.DECODE,
+                    out_cache_loc=loc,
+                    kv=kv,
+                )
+                proxy = PPProxyTensors({"hidden_states": torch.zeros(len(loc), 8)})
+                with (
+                    self.subTest(start=start),
+                    patch("sglang.srt.models.glm_loop.get_kv_layers", lambda: kv),
+                ):
+                    out = model.forward(None, loc, batch, pp_proxy_tensors=proxy)
+                    self.assertEqual(out.shape, (len(loc), 8))
 
     def test_each_stage_loads_every_layer_it_runs_once(self):
         """A stage that runs a layer only in a later cycle has no cycle-0 slot

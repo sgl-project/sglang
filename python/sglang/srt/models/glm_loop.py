@@ -60,12 +60,7 @@ from sglang.srt.models.glm5_next import (
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
 )
-from sglang.srt.models.glm_loop_pipeline import (
-    CYCLE_BETA,
-    CYCLE_INPUT,
-    LoopHandoff,
-    cycle0_topk_anchors,
-)
+from sglang.srt.models.glm_loop_pipeline import LoopHandoff, cycle0_topk_anchors
 from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
@@ -419,13 +414,7 @@ def _sync_moe_correction_bias(layer: nn.Module) -> None:
 # The stage hand-off fields that hold one row per token, by name: a producer
 # may pad its rows (for example to its attention-TP width), so a field is a
 # token field by its name and never by the size of its first dimension.
-_TOKEN_ROW_FIELDS = (
-    "hidden_states",
-    "residual",
-    "topk_indices",
-    CYCLE_INPUT,
-    CYCLE_BETA,
-)
+_TOKEN_ROW_FIELDS = ("hidden_states", "residual", "topk_indices")
 _TOKEN_ROW_PAD_VALUES = {"topk_indices": -1}
 
 

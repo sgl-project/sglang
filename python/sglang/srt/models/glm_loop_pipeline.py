@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 CYCLE_INPUT = "loop_cycle_input"
 CYCLE_BETA = "loop_beta"
-# [num_tokens, num_incoming_slots, row_bytes / 8], int64 words of the KV rows.
+# [num_incoming_slots, num_tokens, row_bytes / 8], int64 words of the KV rows.
 PREFIX_KV = "loop_prefix_kv"
 
 
@@ -96,9 +96,7 @@ class LoopHandoff:
                 self._anchors[slot]
             ]
         for slot in self._stage.borrowed_prefix:
-            _row_words(kv_layers, slot)[loc] = state.incoming_kv[
-                :, incoming.index(slot)
-            ]
+            _row_words(kv_layers, slot)[loc] = state.incoming_kv[incoming.index(slot)]
         first = self._stage.start
         if self._anchors.get(first, first) != first:
             tensors["topk_indices"] = topk[self._anchors[first]]
@@ -146,7 +144,7 @@ class LoopHandoff:
             CYCLE_INPUT: torch.zeros_like(hidden_states),
             CYCLE_BETA: hidden_states.new_zeros((rows, 1)),
             PREFIX_KV: hidden_states.new_zeros(
-                (rows, len(incoming), words), dtype=torch.int64
+                (len(incoming), rows, words), dtype=torch.int64
             ),
         }
         for anchor in self._anchors_of(incoming):
@@ -165,16 +163,18 @@ class LoopHandoff:
         kv_layers: KVLayerRouter,
         loc: torch.Tensor,
     ) -> torch.Tensor:
-        # Materialized on the forward stream: the send runs on another stream
-        # and must not copy out of a buffer this one may reuse.
-        parts = []
-        if self._relayed:
-            first = self._stage.incoming_prefix.index(self._relayed[0])
-            parts.append(incoming_kv[:, first:])
-        if self._local:
-            parts.append(
-                torch.stack(
-                    [_row_words(kv_layers, slot)[loc] for slot in self._local], dim=1
-                )
-            )
-        return torch.cat(parts, dim=1).contiguous()
+        # A buffer of its own: the send runs on another stream and must not copy
+        # out of one this stream may reuse.
+        relayed = len(self._relayed)
+        # The last slot of a stage that sends is a loop slot; see dummy_fields.
+        words = _row_words(kv_layers, self._stage.end - 1).shape[1]
+        rows = torch.empty(
+            (relayed + len(self._local), loc.shape[0], words),
+            dtype=torch.int64,
+            device=loc.device,
+        )
+        if relayed:
+            rows[:relayed] = incoming_kv[-relayed:]
+        for out, slot in zip(rows[relayed:], self._local):
+            torch.index_select(_row_words(kv_layers, slot), 0, loc, out=out)
+        return rows
