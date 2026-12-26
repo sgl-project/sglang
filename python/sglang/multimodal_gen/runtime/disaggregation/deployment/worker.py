@@ -24,6 +24,11 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
 from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import REQUEST_CONTEXT
 from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import (
     TensorTransport,
+    bind_router,
+    decode_request,
+)
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    request_pickle_globals,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_world_group
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
@@ -90,7 +95,9 @@ def broadcast_request(scheduler, req):
         trace_ctx=req.trace_ctx if req is not None else TraceNullContext(),
         modules={},
     )
-    restore_request(restored, context, device)
+    restore_request(
+        restored, context, device, resolve_sampling_params_cls(scheduler.server_args)
+    )
     return restored
 
 
@@ -190,7 +197,7 @@ class DeploymentWorker:
             )
             for path, value in values.items():
                 if path == REQUEST_CONTEXT:
-                    restore_request(req, value, self.device)
+                    restore_request(req, value, self.device, self.sampling_params_cls)
                 else:
                     write_field(req, path, value)
         if "_deployment_output_fields" in req.extra:
@@ -260,7 +267,8 @@ class DeploymentWorker:
         self.context = zmq.asyncio.Context()
         socket = self.context.socket(zmq.ROUTER)
         socket.setsockopt(zmq.LINGER, 0)
-        socket.bind(self.args.stage_endpoint)
+        allowed_globals = request_pickle_globals(self.sampling_params_cls)
+        bind_router(self.context, socket, self.args.stage_endpoint)
         logger.info(
             "Stage role %s ready at %s", self.role.name, self.args.stage_endpoint
         )
@@ -283,9 +291,10 @@ class DeploymentWorker:
                     frames = await asyncio.wait_for(socket.recv_multipart(), 1)
                 except TimeoutError:
                     continue
-                task = asyncio.create_task(
-                    self._handle(socket, frames[:-1], pickle.loads(frames[-1]))
-                )
+                message = await decode_request(socket, frames, allowed_globals)
+                if message is None:
+                    continue
+                task = asyncio.create_task(self._handle(socket, frames[:-1], message))
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
         finally:

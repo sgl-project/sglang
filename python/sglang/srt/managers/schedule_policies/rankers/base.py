@@ -23,7 +23,7 @@ class QueueMatch:
     of the requests sharing one, the first by ``leader_key`` (or by queue order)
     runs and the rest are temporarily deprioritized."""
 
-    leader_key: Optional[Callable[[Req], float]] = None
+    leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,7 @@ class HeadWindowMatch:
     deprioritized ones to the end of the queue."""
 
     window: int
-    leader_key: Callable[[Req], float]
+    leader_key: Callable[[Req], float | tuple[int, float]]
 
 
 MatchPlan = Union[NoMatch, QueueMatch, HeadWindowMatch]
@@ -78,7 +78,9 @@ class BaseRanker:
         holds the rids that share an uncached prefix with a request ahead."""
         raise NotImplementedError
 
-    def prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
+    def prefill_rank(
+        self, r: Req, work: int, processed_tokens: int
+    ) -> float | tuple[int, float]:
         """The admission rank of ``r`` with ``work`` prefill tokens left; lower
         goes first."""
         raise NotImplementedError

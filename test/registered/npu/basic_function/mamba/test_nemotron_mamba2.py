@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -131,12 +131,14 @@ class TestAscendNemotronMamba2(CustomTestCase):
     def test_mtp_tracking_skips_invalid_destinations(self):
         conv = self.rand(2, 7, 6, 128)
         temporal = self.rand(2, 7, 16, 64, 128, dtype=torch.float32)
-        snapshots = self.rand(2, 4, 4, 16, 64, 128, dtype=torch.float32)
+        snapshots = self.rand(2, 5, 4, 16, 64, 128, dtype=torch.float32)
         cache = SimpleNamespace(
             conv=[conv], temporal=temporal, intermediate_ssm=snapshots
         )
         hybrid = SimpleNamespace(
+            _update_ple_state_after_mtp_verify=Mock(),
             linear_attn_backend=SimpleNamespace(
+                _request_ids=SimpleNamespace(ids=lambda rows: torch.full_like(rows, 4)),
                 conv_history_len=3,
                 state_pool=SimpleNamespace(
                     verify_scratch_by_request_unit=False,
@@ -173,6 +175,8 @@ class TestAscendNemotronMamba2(CustomTestCase):
                     working=working, track=track, request_units=units
                 ),
             )
+            hybrid._update_ple_state_after_mtp_verify.assert_called_once()
+            hybrid._update_ple_state_after_mtp_verify.reset_mock()
             torch.testing.assert_close(temporal.cpu(), expected, atol=0, rtol=0)
             actual = conv.cpu()
             torch.testing.assert_close(

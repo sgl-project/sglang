@@ -26,6 +26,7 @@ APPROVAL_WORKFLOWS = (
     ".github/workflows/pr-test.yml",
     ".github/workflows/pr-test-extra.yml",
     ".github/workflows/pr-test-mlu.yml",
+    ".github/workflows/pr-test-ppu.yml",
     ".github/workflows/pr-test-sgl-router.yml",
     ".github/workflows/pr-test-xpu.yml",
     ".github/workflows/pr-test-xeon.yml",
