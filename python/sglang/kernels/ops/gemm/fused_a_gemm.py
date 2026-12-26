@@ -55,8 +55,8 @@ _FP8_SMALL_M_SHAPES = frozenset(
         (6144, 2048),  # o_proj (TP8)
     }
 )
-# Additional Qwen3.6-35B-A3B projections measured on B300. TP2 out_proj
-# and in_proj_qkvz already match the SM10x shapes above.
+# Additional Qwen3.6-35B-A3B and dense attention o_proj shapes measured on B300 (M <= 16).
+# TP2 Qwen3.6 out_proj and in_proj_qkvz already match the SM10x shapes above.
 _SM103_FP8_SMALL_M_SHAPES = frozenset(
     {
         (2048, 4096),  # TP1 GDN out_proj / attention o_proj
@@ -65,6 +65,20 @@ _SM103_FP8_SMALL_M_SHAPES = frozenset(
         (4608, 2048),  # TP2 attention qkv_proj
         (512, 2048),  # TP2 shared expert gate_up_proj
         (2048, 256),  # TP2 shared expert down_proj
+        (5120, 1024),  # Qwen3-32B o_proj (TP8)
+        (5120, 1280),  # Qwen3-14B o_proj (TP4)
+        (5120, 2048),  # Qwen3-32B o_proj (TP4)
+        (4096, 1024),  # Qwen3-8B o_proj (TP4)
+        (4096, 4096),  # Qwen3-8B o_proj (TP1)
+        (5120, 4096),  # Qwen3-32B o_proj (TP2)
+        (8192, 2048),  # Llama3-70B o_proj (TP4)
+    }
+)
+# Larger dense o_proj shapes on B300 where W8A16 beats DeepGEMM (quant+GEMM) for M <= 8
+# while DeepGEMM wins past M = 8.
+_SM103_FP8_SMALL_M_8_SHAPES = frozenset(
+    {
+        (5120, 8192),  # Qwen3-32B o_proj (TP1)
     }
 )
 
@@ -109,7 +123,10 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
     weight, scale = layer.weight, layer.weight_scale_inv
     n, k = weight.shape
     supported_shape = (n, k) in _FP8_SMALL_M_SHAPES or (
-        _DEVICE_SM == 103 and (n, k) in _SM103_FP8_SMALL_M_SHAPES
+        _DEVICE_SM == 103
+        and (
+            (n, k) in _SM103_FP8_SMALL_M_SHAPES or (n, k) in _SM103_FP8_SMALL_M_8_SHAPES
+        )
     )
     if not supported_shape:
         return False
@@ -134,10 +151,24 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
     return scale.dtype == torch.int32 and tuple(scale.shape) == (n, (k + 511) // 512)
 
 
+def fp8_small_m_max_tokens(layer: torch.nn.Module) -> int:
+    """Maximum token count routed to :func:`fp8_small_m_linear` for ``layer``."""
+    weight = getattr(layer, "weight", None)
+    if (
+        weight is not None
+        and weight.ndim == 2
+        and _DEVICE_SM == 103
+        and (weight.shape[0], weight.shape[1]) in _SM103_FP8_SMALL_M_8_SHAPES
+    ):
+        return 8
+    return _FP8_MAX_TOKENS
+
+
 def fp8_small_m_linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    max_tokens = fp8_small_m_max_tokens(layer)
     if (
         x.ndim != 2
-        or not 1 <= x.shape[0] <= _FP8_MAX_TOKENS
+        or not 1 <= x.shape[0] <= max_tokens
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
         or x.storage_offset() % 8 != 0  # 16-byte vector loads of BF16
