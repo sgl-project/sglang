@@ -90,6 +90,16 @@ class BaseFormatDetector(ABC):
             return False
         return not any(tool.function.name == name for tool in tools)
 
+    def _tool_name_ready_for_streaming(
+        self, current_tool_call: Dict, is_complete: bool
+    ) -> bool:
+        """Whether a parsed partial call may already send its name to the client.
+
+        Formats where a name-only object can also be an unfinished snippet
+        override this to wait for stronger evidence that a call is real.
+        """
+        return True
+
     def parse_base_json(self, action: Any, tools: List[Tool]) -> List[ToolCallItem]:
         tool_indices = self._get_tool_indices(tools)
         if not isinstance(action, list):
@@ -262,96 +272,104 @@ class BaseFormatDetector(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name and function_name in self._tool_indices:
-                    # If this is a new tool (current_tool_id was -1), initialize it
-                    if self.current_tool_id == -1:
-                        self.current_tool_id = 0
-                        self.streamed_args_for_tool.append("")
-                    # If this is a subsequent tool, ensure streamed_args_for_tool is large enough
-                    elif self.current_tool_id >= len(self.streamed_args_for_tool):
-                        while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                            self.streamed_args_for_tool.append("")
-
-                    # Send the tool name with empty parameters
-                    res = StreamingParseResult(
-                        calls=[
-                            ToolCallItem(
-                                tool_index=self.current_tool_id,
-                                name=function_name,
-                                parameters="",
-                            )
-                        ],
+                if not (
+                    function_name
+                    and function_name in self._tool_indices
+                    and self._tool_name_ready_for_streaming(
+                        current_tool_call, is_current_complete
                     )
-                    self.current_tool_name_sent = True
-                else:
-                    res = StreamingParseResult()
+                ):
+                    return StreamingParseResult()
 
-            # Case 2: Handle streaming arguments
-            # This happens when we've already sent the tool name and now need to stream arguments incrementally
+                # If this is a new tool (current_tool_id was -1), initialize it
+                if self.current_tool_id == -1:
+                    self.current_tool_id = 0
+                    self.streamed_args_for_tool.append("")
+                # If this is a subsequent tool, ensure streamed_args_for_tool is large enough
+                elif self.current_tool_id >= len(self.streamed_args_for_tool):
+                    while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                        self.streamed_args_for_tool.append("")
+
+                # Send the tool name with empty parameters
+                res = StreamingParseResult(
+                    calls=[
+                        ToolCallItem(
+                            tool_index=self.current_tool_id,
+                            name=function_name,
+                            parameters="",
+                        )
+                    ],
+                )
+                self.current_tool_name_sent = True
             else:
-                cur_arguments = current_tool_call.get("arguments")
                 res = StreamingParseResult()
 
-                if cur_arguments is not None:
-                    # Calculate how much of the arguments we've already streamed
-                    sent = len(self.streamed_args_for_tool[self.current_tool_id])
-                    cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
-                    prev_arguments = None
-                    if self.current_tool_id < len(self.prev_tool_call_arr):
-                        prev_arguments = self.prev_tool_call_arr[
-                            self.current_tool_id
-                        ].get("arguments")
+            # Case 2: Handle streaming arguments
+            # This happens after the name has been sent. A call whose name and
+            # arguments arrive in the same step sends both in one result.
+            cur_arguments = current_tool_call.get("arguments")
+            if cur_arguments is None and is_current_complete:
+                # A complete zero-argument call has no arguments key. Batch
+                # parsing normalizes it to {}, so stream the same value.
+                cur_arguments = {}
+                current_tool_call["arguments"] = cur_arguments
 
-                    argument_diff = None
+            if cur_arguments is not None:
+                # Calculate how much of the arguments we've already streamed
+                sent = len(self.streamed_args_for_tool[self.current_tool_id])
+                cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
+                prev_arguments = None
+                if self.current_tool_id < len(self.prev_tool_call_arr):
+                    prev_arguments = self.prev_tool_call_arr[self.current_tool_id].get(
+                        "arguments"
+                    )
 
-                    # If the current tool's JSON is complete, send all remaining arguments
-                    if is_current_complete:
-                        argument_diff = cur_args_json[sent:]
-                        completing_tool_id = (
-                            self.current_tool_id
-                        )  # Save the ID of the tool that's completing
+                argument_diff = None
 
-                        # Only remove the processed portion, keep unprocessed content
-                        self._buffer = current_text[start_idx + end_idx :]
+                # If the current tool's JSON is complete, send all remaining arguments
+                if is_current_complete:
+                    argument_diff = cur_args_json[sent:]
+                    completing_tool_id = (
+                        self.current_tool_id
+                    )  # Save the ID of the tool that's completing
 
-                    # If the tool is still being parsed, send incremental changes
-                    elif prev_arguments:
-                        prev_args_json = json.dumps(prev_arguments, ensure_ascii=False)
-                        if cur_args_json != prev_args_json:
-                            prefix = _find_common_prefix(prev_args_json, cur_args_json)
-                            argument_diff = prefix[sent:]
+                    # Only remove the processed portion, keep unprocessed content
+                    self._buffer = current_text[start_idx + end_idx :]
 
-                    # Update prev_tool_call_arr with current state
-                    if self.current_tool_id >= 0:
-                        # Ensure prev_tool_call_arr is large enough
-                        while len(self.prev_tool_call_arr) <= self.current_tool_id:
-                            self.prev_tool_call_arr.append({})
-                        self.prev_tool_call_arr[self.current_tool_id] = (
-                            current_tool_call
+                # If the tool is still being parsed, send incremental changes
+                elif prev_arguments:
+                    prev_args_json = json.dumps(prev_arguments, ensure_ascii=False)
+                    if cur_args_json != prev_args_json:
+                        prefix = _find_common_prefix(prev_args_json, cur_args_json)
+                        argument_diff = prefix[sent:]
+
+                # Update prev_tool_call_arr with current state
+                if self.current_tool_id >= 0:
+                    # Ensure prev_tool_call_arr is large enough
+                    while len(self.prev_tool_call_arr) <= self.current_tool_id:
+                        self.prev_tool_call_arr.append({})
+                    self.prev_tool_call_arr[self.current_tool_id] = current_tool_call
+
+                # Advance to next tool if complete
+                if is_current_complete:
+                    self.current_tool_name_sent = False
+                    self.current_tool_id += 1
+
+                # Send the argument diff if there's something new
+                if argument_diff is not None:
+                    # Use the correct tool_index: completing_tool_id for completed tools, current_tool_id for ongoing
+                    tool_index_to_use = (
+                        completing_tool_id
+                        if is_current_complete
+                        else self.current_tool_id
+                    )
+                    res.calls.append(
+                        ToolCallItem(
+                            tool_index=tool_index_to_use,
+                            parameters=argument_diff,
                         )
-
-                    # Advance to next tool if complete
-                    if is_current_complete:
-                        self.current_tool_name_sent = False
-                        self.current_tool_id += 1
-
-                    # Send the argument diff if there's something new
-                    if argument_diff is not None:
-                        # Use the correct tool_index: completing_tool_id for completed tools, current_tool_id for ongoing
-                        tool_index_to_use = (
-                            completing_tool_id
-                            if is_current_complete
-                            else self.current_tool_id
-                        )
-                        res = StreamingParseResult(
-                            calls=[
-                                ToolCallItem(
-                                    tool_index=tool_index_to_use,
-                                    parameters=argument_diff,
-                                )
-                            ],
-                        )
-                        self.streamed_args_for_tool[tool_index_to_use] += argument_diff
+                    )
+                    self.streamed_args_for_tool[tool_index_to_use] += argument_diff
 
             return res
 
