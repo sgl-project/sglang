@@ -446,11 +446,22 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             routing_method_type=self.experts.routing_method_type,
         )
 
+        # Qwen3.5/3.6 hybrid MoE can opt into FP32 routing so near-tied
+        # scores are not rounded to BF16 before expert selection.
+        router_dtype = (
+            getattr(config, "router_dtype", None)
+            if config.model_type == "qwen3_5_moe_text"
+            else None
+        )
+        if router_dtype not in (None, "fp32"):
+            raise ValueError("Qwen3.5 MoE router_dtype must be None or 'fp32'")
+        self.router_dtype = torch.float32 if router_dtype == "fp32" else None
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.num_experts,
             bias=False,
             quant_config=None,
+            params_dtype=self.router_dtype,
             prefix=add_prefix("gate", prefix),
         )
         self.gate.is_moe_router = True
@@ -684,7 +695,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         shared_output = None
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
-            router_logits, _ = self.gate(hidden_states)
+            router_logits, _ = self.gate(hidden_states.to(self.router_dtype))
             if enable_dual_stream:
                 from sglang.srt.hardware_backend.npu.cmo import (
                     shared_expert_on_independent_stream,
@@ -753,7 +764,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         topk_ids = None
         topk_weights = None
         if num_tokens > 0:
-            router_logits, _ = self.gate(hidden_states)
+            router_logits, _ = self.gate(hidden_states.to(self.router_dtype))
             shared_output = self._forward_shared_experts(hidden_states)
             topk_output = self.topk(
                 hidden_states,
@@ -801,7 +812,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
         # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
+        router_logits, _ = self.gate(hidden_states.to(self.router_dtype))
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:

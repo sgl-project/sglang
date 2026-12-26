@@ -12,6 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
 from transformers import Qwen2MoeConfig
 
 from sglang.srt.configs.qwen3_5 import Qwen3_5MoeConfig
@@ -176,6 +177,54 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
             else:
                 model_disabled = layout.fusion_disabled
         return layout, block, model_disabled
+
+    def test_qwen35_explicit_router_precision(self):
+        previous_dtype = torch.get_default_dtype()
+        self.addCleanup(torch.set_default_dtype, previous_dtype)
+        torch.set_default_dtype(torch.bfloat16)
+        hidden = torch.tensor([[1.0, 0.5] + [0.0] * 14], dtype=torch.bfloat16)
+        # Distinct FP32 scores round to a tie at BF16 output precision.
+        weight = torch.zeros((_NUM_EXPERTS, 16), dtype=torch.bfloat16)
+        weight[0, 0], weight[0, 1] = 1.0, 0.0
+        weight[1, 0], weight[1, 1] = 1.0, 0.00390625
+        expected_fp32 = torch.nn.functional.linear(hidden.float(), weight.float())
+        expected_bf16 = expected_fp32.to(torch.bfloat16)
+        self.assertEqual(expected_bf16[0, 0], expected_bf16[0, 1])
+        self.assertGreater(expected_fp32[0, 1], expected_fp32[0, 0])
+        with self._platform("cpu"):
+            for router_dtype, expected in (
+                (None, expected_bf16),
+                ("fp32", expected_fp32),
+            ):
+                with self.subTest(router_dtype=router_dtype):
+                    config = _qwen3_5_config(shared_intermediate_size=0)
+                    config.text_config.router_dtype = router_dtype
+                    _, block, _ = self._build(
+                        Qwen3_5MoeForConditionalGeneration,
+                        config,
+                        _qwen3_5_block,
+                        block_config=config.text_config,
+                    )
+                    block.gate.weight_loader(block.gate.weight, weight)
+                    self.assertEqual(block.gate.weight.dtype, expected.dtype)
+
+                    # Stop at the routed logits without invoking a fused backend.
+                    class CaptureTopK(torch.nn.Module):
+                        def forward(self, hidden_states, router_logits):
+                            return router_logits
+
+                    class EchoExperts(torch.nn.Module):
+                        def forward(self, hidden_states, topk_output):
+                            return topk_output
+
+                    block.topk = CaptureTopK()
+                    block.experts = EchoExperts()
+                    for logits in (
+                        block._forward_router_experts(hidden),
+                        block._forward_deepep(hidden, SimpleNamespace()),
+                    ):
+                        self.assertEqual(logits.dtype, expected.dtype)
+                        torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
     def _assert_block(self, block, *, fused, disabled, model_disabled):
         self.assertEqual(block.num_fused_shared_experts, fused)
