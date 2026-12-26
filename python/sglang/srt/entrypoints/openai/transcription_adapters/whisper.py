@@ -304,6 +304,21 @@ class WhisperAdapter(TranscriptionAdapter):
         )
 
     @staticmethod
+    def _resolve_timestamp_base_token_id(tokenizer) -> int:
+        convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+        if callable(convert):
+            ts_id = convert("<|0.00|>")
+            unk_id = getattr(tokenizer, "unk_token_id", None)
+            if (
+                isinstance(ts_id, int)
+                and not isinstance(ts_id, bool)
+                and ts_id >= 0
+                and ts_id != unk_id
+            ):
+                return ts_id
+        return WhisperAdapter.TIMESTAMP_BASE_TOKEN_ID
+
+    @staticmethod
     def _parse_segments(
         output_ids: List[int],
         tokenizer,
@@ -326,7 +341,7 @@ class WhisperAdapter(TranscriptionAdapter):
         the chunk's start time within the original audio.
         """
         eos_token_id = getattr(tokenizer, "eos_token_id", 50257)
-        ts_base = WhisperAdapter.TIMESTAMP_BASE_TOKEN_ID
+        ts_base = WhisperAdapter._resolve_timestamp_base_token_id(tokenizer)
         ts_step = WhisperAdapter.TIMESTAMP_BASE_OFFSET
 
         segments: list[TranscriptionSegment] = []
