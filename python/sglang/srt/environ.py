@@ -1538,8 +1538,9 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
-    # Use cann/ops-transformer FlashAttn (device-side cu_seqlens/seqused_kv) for
-    # the non-MLA GQA attention path instead of FIA host-length launches.
+    # Use CANN FlashAttention with device-side sequence lengths for non-MLA GQA.
+    # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
+    # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
     SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
 
     # ===================================================================
