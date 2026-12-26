@@ -511,6 +511,9 @@ class Envs:
     # ===================================================================
     SGLANG_GRAMMAR_POLL_INTERVAL = EnvFloat(0.005)
     SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = EnvInt(10000)
+    # Workaround for #41449. Run explicit grammar requests alone on multi-rank
+    # DSpark. Long requests can block the queue while it drains or they decode.
+    SGLANG_ENABLE_DSPARK_GRAMMAR_ISOLATION = EnvBool(False)
 
     # ===================================================================
     # Fault injection and regression tests

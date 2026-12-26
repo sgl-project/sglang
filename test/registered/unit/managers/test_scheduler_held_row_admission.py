@@ -1,6 +1,7 @@
 """Prefill admission groups requests by input format and multi-item scoring mode."""
 
 import unittest
+from contextlib import suppress
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -24,6 +26,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -155,6 +159,67 @@ class TestHeldRowAdmission(CustomTestCase):
         s.running_reqs = KeyedReqList(ListKind.DECODING)
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
+
+    def test_dspark_grammar_isolation(self):
+        """A schema request must drain a running batch and keep later rows out
+        until it finishes, even across the last chunk of a long prompt."""
+
+        def request(rid, kind, held=False):
+            req = _Req(holds_row=held, rid=rid, input_len=3)
+            # Strict thinking can attach a grammar even to a plain request.
+            req.grammar = object()
+            req.sampling_params = SamplingParams(
+                json_schema='{"type":"object"}' if kind == "json" else None
+            )
+            return req
+
+        for running, first, second, resumed, isolate, admitted in (
+            (None, "json", "plain", False, True, 1),
+            (None, "plain", "json", False, True, 1),
+            (None, "json", "json", False, True, 1),
+            (None, "json", "plain", True, True, 1),
+            (None, "plain", "json", True, True, 1),
+            ("plain", "json", "plain", False, True, 0),
+            ("json", "plain", "plain", False, True, 0),
+            ("plain", "plain", "plain", False, True, 2),
+            (None, "json", "plain", False, False, 2),
+        ):
+            with self.subTest(
+                running=running,
+                first=first,
+                second=second,
+                resumed=resumed,
+                isolate=isolate,
+            ):
+                active = [request("active", running, True)] if running else []
+                head = request("first", first, resumed)
+                tail = request("second", second)
+                s = self._scheduler(active, head, [tail])
+                if not resumed:
+                    move([head], s.waiting_queue, at=0)
+                s.spec_algorithm = SpeculativeAlgorithm.DSPARK
+                s.dp_tp_group = SimpleNamespace(world_size=4)
+                s.enable_hisparse = False
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    envs.SGLANG_ENABLE_DSPARK_GRAMMAR_ISOLATION.override(isolate),
+                    patch(
+                        "sglang.srt.managers.scheduler.GrammarManager",
+                        return_value=s.grammar_manager,
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    s.init_grammar_manager()
+                    with suppress(_BatchBuilt):
+                        s._get_new_batch_prefill_raw(
+                            prefill_delayer_single_pass=None,
+                            running_batch=ScheduleBatch(reqs=active),
+                        )
+                self.assertEqual(list(s.prefill_launched_reqs), [head, tail][:admitted])
+                self.assertEqual(list(s.waiting_queue), [head, tail][admitted:])
 
     def test_prefill_keeps_input_embeds_separate_from_token_ids(self):
         for first_embeds, bidir_len, resumed in (

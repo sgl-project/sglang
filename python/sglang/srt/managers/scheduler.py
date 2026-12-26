@@ -100,7 +100,10 @@ from sglang.srt.configs.model_execution import (
     resolve_model_execution_configs,
     roles_with_models,
 )
-from sglang.srt.constrained.grammar_manager import GrammarManager
+from sglang.srt.constrained.grammar_manager import (
+    GrammarManager,
+    has_output_grammar,
+)
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
@@ -612,6 +615,7 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    isolate_dspark_grammar: bool = False
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
@@ -3126,6 +3130,26 @@ class Scheduler(
 
     def init_grammar_manager(self) -> None:
         self.grammar_manager = GrammarManager(self)
+        self.isolate_dspark_grammar = (
+            envs.SGLANG_ENABLE_DSPARK_GRAMMAR_ISOLATION.get()
+            and self.spec_algorithm.is_dspark()
+            and self.dp_tp_group.world_size > 1
+        )
+        if not self.isolate_dspark_grammar:
+            return
+        if (
+            self.disaggregation_mode != DisaggregationMode.NULL
+            or self.enable_hisparse
+            or get_parallel().pp_size > 1
+        ):
+            raise ValueError(
+                "SGLANG_ENABLE_DSPARK_GRAMMAR_ISOLATION requires colocated prefill "
+                "and decode, PP size 1 and HiSparse disabled."
+            )
+        logger.warning(
+            "DSpark grammar isolation is enabled. Requests with explicit output "
+            "constraints run alone and can delay other requests."
+        )
 
     def maybe_init_mm_feature_receive_budget(self) -> None:
         self.mm_feature_receive_budget = None
@@ -5903,6 +5927,15 @@ class Scheduler(
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
+            if self.isolate_dspark_grammar:
+                # A prefill joins the running batch on the next step. Starting
+                # empty, a constrained row can only be the first and only row.
+                # Stop at it so later requests cannot keep refilling the batch.
+                active = running_batch.reqs or adder.counted_reqs
+                if active and (
+                    has_output_grammar(active[0]) or has_output_grammar(req)
+                ):
+                    break
             if not self._compatible_prefill_candidate(
                 req=req,
                 admitted=adder.can_run_list,
