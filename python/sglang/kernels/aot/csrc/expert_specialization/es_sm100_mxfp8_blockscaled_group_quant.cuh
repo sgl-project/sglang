@@ -148,7 +148,7 @@ __inline__ __device__ void mxfp8_group_quant_tile(
     TensorD& tensor_d,
     TensorSharedSF& tensor_shared_sf,
     TensorSF& tensor_sf,
-    int m,
+    int tile_m,
     TiledCopyG2R& tiled_copy_g2r,
     TiledCopyR2G& tiled_copy_r2g,
     TiledCopyR2S& tiled_copy_r2s) {
@@ -189,13 +189,16 @@ __inline__ __device__ void mxfp8_group_quant_tile(
   auto squeeze_tiled_tensor_sf = take<0, 2>(tiled_tensor_sf);
   auto squeeze_tiled_tensor_shared_sf = take<0, 2>(tiled_tensor_shared_sf);
 
+  if (tile_m <= 0) {
+    return;
+  }
+
   constexpr int tile_loop_count = size<1>(tiled_tensor_s);
   constexpr int rows_in_tile = 16;
-  // We don't need to clear shared memory
-  // clear(squeeze_tiled_tensor_shared_sf);
+  static_assert(THREAD_BLOCK_SIZE * sizeof(uint32_t) == 512);
 #pragma unroll 4
   for (int t = 0; t < tile_loop_count; t++) {
-    if (t * rows_in_tile >= m) {
+    if (t * rows_in_tile >= tile_m) {
       break;
     }
     auto current_copy_tile_s = tensor<0>(squeeze_tiled_tensor_s(_, t));
@@ -222,17 +225,24 @@ __inline__ __device__ void mxfp8_group_quant_tile(
     auto shared_sf_fragment = make_fragment_like(thr_tile_r2s_shared_sf);
 
     // CopyG2R & convert & CopyR2G
+    clear(input_fragment);
     copy_if(tiled_copy_g2r, thr_tile_g2r_p, thr_tile_g2r_s, input_fragment);
     uint8_t fp8_sf_val = cvt_warp_fp16_to_mxfp8(input_fragment, output_fragment);
     copy_if(tiled_copy_r2g, thr_tile_r2g_p, output_fragment, thr_tile_r2g_d);
     shared_sf_fragment[0] = fp8_sf_val;
 
-    // Before first copy r2s, clear shared memory and wait previous group
-    if (t == 0 && threadIdx.x == 0) {
-      // Wait for the group to have completed reading from shared memory.
-      cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<0>());
+    // Before first copy r2s, wait for previous TMA read and zero shared memory if tile has padding rows
+    if (t == 0) {
+      if (threadIdx.x == 0) {
+        // Wait for the group to have completed reading from shared memory.
+        cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<0>());
+      }
+      __syncthreads();
+      if (tile_m < BLOCK_M) {
+        reinterpret_cast<uint32_t*>(tensor_shared_sf.data().get())[threadIdx.x] = 0;
+        __syncthreads();
+      }
     }
-    __syncthreads();
 
     if (threadIdx.x % 2 == 0) {
       copy(tiled_copy_r2s, shared_sf_fragment, thr_tile_r2s_shared_sf);
@@ -334,6 +344,10 @@ __global__ void mxfp8_group_quant(
       auto current_predict_tile = tensor<0>(tiled_predict_tensor(_, blk_offset));
       auto current_scale_factor_tile = tensor<0>(scale_factor_tensor(_, blk_offset));
 
+      int m_tile = static_cast<int>(get<0>(idx2crd(blk_offset, shape<1>(tiled_input_tensor))));
+      int remaining_m = m - m_tile * BLOCK_M;
+      int tile_m = remaining_m < BLOCK_M ? remaining_m : BLOCK_M;
+
       mxfp8_group_quant_tile<
           decltype(current_input_tile),
           decltype(current_predict_tile),
@@ -348,7 +362,7 @@ __global__ void mxfp8_group_quant(
           current_quant_output_tile,
           scale_factor_shared,
           current_scale_factor_tile,
-          m,
+          tile_m,
           tiled_copy_g2r,
           tiled_copy_r2g,
           tiled_copy_r2s);
