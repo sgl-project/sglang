@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Mapping
 from typing import Any, List, Optional
 
@@ -41,6 +40,11 @@ class K2V3Detector(BaseFormatDetector):
     _TOOL_CALL_END = "</ifm|tool_call>"
 
     _ARG_KEY_START = "<ifm|arg_key>"
+    _ARG_KEY_END = "</ifm|arg_key>"
+    _ARG_TYPE_START = "<ifm|arg_type>"
+    _ARG_TYPE_END = "</ifm|arg_type>"
+    _ARG_VALUE_START = "<ifm|arg_value>"
+    _ARG_VALUE_END = "</ifm|arg_value>"
 
     _THINK_PAIRS = (
         ("<ifm|think>", "</ifm|think>"),
@@ -60,13 +64,6 @@ class K2V3Detector(BaseFormatDetector):
         "</ifm|think_faster>",
     )
 
-    _ARG_PATTERN = re.compile(
-        r"<ifm\|arg_key>(.*?)</ifm\|arg_key>\s*"
-        r"(?:<ifm\|arg_type>(.*?)</ifm\|arg_type>\s*)?"
-        r"<ifm\|arg_value>(.*?)</ifm\|arg_value>",
-        re.DOTALL,
-    )
-
     def __init__(self) -> None:
         super().__init__()
         self.bot_token = self._TOOL_CALL_START
@@ -74,6 +71,7 @@ class K2V3Detector(BaseFormatDetector):
         self._next_tool_index = 0
         self._at_stream_start = True
         self._inside_tool_group = False
+        self._end_scan: Optional[dict[str, Any]] = None
 
     def has_tool_call(self, text: str) -> bool:
         return self._TOOL_CALL_START in text
@@ -81,6 +79,7 @@ class K2V3Detector(BaseFormatDetector):
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         if not self.has_tool_call(text):
             return StreamingParseResult(normal_text=text)
+        self._end_scan = None
 
         # Reasoning extraction belongs to ReasoningParser. Keep a leading IFM
         # reasoning block out of tool parsing, but pass it through unchanged so
@@ -93,7 +92,9 @@ class K2V3Detector(BaseFormatDetector):
         group_start = working.find(self._TOOL_CALLS_START)
         if group_start != -1:
             group_body_start = group_start + len(self._TOOL_CALLS_START)
-            group_end = working.find(self._TOOL_CALLS_END, group_body_start)
+            group_end = self._find_end_outside_arg_value(
+                working, self._TOOL_CALLS_END, group_body_start
+            )
             if group_end != -1:
                 parsed_group = self._parse_complete_region(
                     working[group_body_start:group_end], tools
@@ -124,17 +125,21 @@ class K2V3Detector(BaseFormatDetector):
 
             normal_parts.append(working[cursor:start])
             body_start = start + len(self._TOOL_CALL_START)
-            end = working.find(self._TOOL_CALL_END, body_start)
+            end = self._find_end_outside_arg_value(
+                working, self._TOOL_CALL_END, body_start
+            )
             if end == -1:
-                # Preserve an unterminated block verbatim instead of silently
-                # dropping the model's output.
-                normal_parts.append(working[start:])
-                break
+                end = self._recover_json_block_end(working, body_start, -1)
+                if end == -1:
+                    # Preserve an unterminated block verbatim instead of silently
+                    # dropping the model's output.
+                    normal_parts.append(working[start:])
+                    break
 
-            raw_block = working[start : end + len(self._TOOL_CALL_END)]
             parsed = self._parse_block(working[body_start:end], tools)
             if parsed is None:
-                normal_parts.append(raw_block)
+                end = self._recover_json_block_end(working, body_start, end)
+                normal_parts.append(working[start : end + len(self._TOOL_CALL_END)])
             else:
                 calls.extend(self._items_from_calls(parsed, tools, len(calls)))
             cursor = end + len(self._TOOL_CALL_END)
@@ -206,17 +211,22 @@ class K2V3Detector(BaseFormatDetector):
             self._buffer = self._buffer[start:]
 
             body_start = len(self._TOOL_CALL_START)
-            end = self._buffer.find(self._TOOL_CALL_END, body_start)
+            end = self._find_end_outside_arg_value(
+                self._buffer, self._TOOL_CALL_END, body_start, final=flush
+            )
             if end == -1:
-                if flush:
+                if not flush:
+                    break
+                end = self._recover_json_block_end(self._buffer, body_start, -1)
+                if end == -1:
                     normal_parts.append(self._buffer)
                     self._buffer = ""
-                break
+                    break
 
-            raw_block = self._buffer[: end + len(self._TOOL_CALL_END)]
             parsed = self._parse_block(self._buffer[body_start:end], tools)
             if parsed is None:
-                normal_parts.append(raw_block)
+                end = self._recover_json_block_end(self._buffer, body_start, end)
+                normal_parts.append(self._buffer[: end + len(self._TOOL_CALL_END)])
             else:
                 new_items = self._items_from_calls(parsed, tools, self._next_tool_index)
                 calls.extend(new_items)
@@ -224,6 +234,229 @@ class K2V3Detector(BaseFormatDetector):
             self._buffer = self._buffer[end + len(self._TOOL_CALL_END) :]
 
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+
+    def _find_end_outside_arg_value(
+        self, text: str, token: str, start: int, *, final: bool = True
+    ) -> int:
+        """Locate a closing tag, skipping literal occurrences inside argument
+        values: an XML value may quote the model's own tool-call framing, and
+        a JSON string may quote any tag.
+
+        The scan is resumable: while streaming, a paused block keeps its scan
+        position so each chunk only reads the newly appended text instead of
+        re-reading the whole buffer. An XML value whose own closing tag never
+        arrives is malformed: its block ends at the first closing tag so
+        framing rejects it rather than swallowing the next well-formed call.
+        """
+        state = self._end_scan
+        if state is None or state["start"] != start or state["token"] != token:
+            state = {
+                "start": start,
+                "token": token,
+                "i": start,
+                "body_cur": start,
+                "classified": False,
+                "is_json": False,
+                "phase": "loop",
+                "quote": -1,
+                "search": 0,
+                "value_body": -1,
+                "value_pos": 0,
+                "end_pos": -1,
+            }
+
+        while True:
+            if state["phase"] == "json_string":
+                close, search = self._scan_json_string_end(
+                    text, state["quote"], state["search"]
+                )
+                state["search"] = search
+                if close == -1:
+                    return self._pause_scan(state, final=final)
+                state["i"] = close + 1
+                state["phase"] = "loop"
+                continue
+            if state["phase"] == "xml_value":
+                kind, idx, pos = self._scan_xml_value(
+                    text,
+                    state["value_body"],
+                    state["value_pos"],
+                    final=final,
+                    malformed_pos=state["end_pos"],
+                )
+                state["value_pos"] = pos
+                if kind == "closed":
+                    state["i"] = idx + len(self._ARG_VALUE_END)
+                    state["phase"] = "loop"
+                    continue
+                if kind == "malformed":
+                    return self._finish_scan(idx)
+                return self._pause_scan(state, final=final)
+
+            i = state["i"]
+            if i >= len(text):
+                return self._pause_scan(state, final=final)
+            if not state["classified"]:
+                j = state["body_cur"]
+                while j < len(text) and text[j].isspace():
+                    j += 1
+                if j >= len(text):
+                    return self._pause_scan(state, final=final)
+                state["is_json"] = text[j] in "{["
+                state["classified"] = True
+            if state["is_json"]:
+                end = text.find(token, i)
+                quote = text.find('"', i)
+                next_call = text.find(self._TOOL_CALL_START, i)
+                if (
+                    end != -1
+                    and (quote == -1 or end < quote)
+                    and (next_call == -1 or end < next_call)
+                ):
+                    return self._finish_scan(end)
+                if next_call != -1 and (quote == -1 or next_call < quote):
+                    state["i"] = next_call + len(self._TOOL_CALL_START)
+                    state["body_cur"] = state["i"]
+                    state["classified"] = False
+                    continue
+                if quote == -1:
+                    return self._pause_scan(state, final=final)
+                state["phase"] = "json_string"
+                state["quote"] = quote
+                state["search"] = quote + 1
+                continue
+
+            end = text.find(token, i)
+            if end == -1:
+                return self._pause_scan(state, final=final)
+            value_start = text.find(self._ARG_VALUE_START, i)
+            next_call = text.find(self._TOOL_CALL_START, i)
+            if (
+                next_call != -1
+                and next_call < end
+                and (value_start == -1 or next_call < value_start)
+            ):
+                state["i"] = next_call + len(self._TOOL_CALL_START)
+                state["body_cur"] = state["i"]
+                state["classified"] = False
+                continue
+            if value_start == -1 or value_start > end:
+                return self._finish_scan(end)
+            state["phase"] = "xml_value"
+            state["value_body"] = value_start + len(self._ARG_VALUE_START)
+            state["value_pos"] = state["value_body"]
+            state["end_pos"] = end
+            continue
+
+    def _pause_scan(self, state: dict[str, Any], *, final: bool) -> int:
+        self._end_scan = None if final else state
+        return -1
+
+    def _finish_scan(self, end: int) -> int:
+        self._end_scan = None
+        return end
+
+    @staticmethod
+    def _scan_json_string_end(text: str, quote: int, search: int) -> tuple[int, int]:
+        """Find the unescaped closing quote of a JSON string opened at ``quote``,
+        resuming the search at ``search`` so a long unfinished string is not
+        re-read on every streaming chunk. Returns (close_index, next_search)."""
+        p = search
+        while True:
+            close = text.find('"', p)
+            if close == -1:
+                return -1, len(text)
+            backslashes = 0
+            k = close - 1
+            while k >= 0 and text[k] == "\\":
+                backslashes += 1
+                k -= 1
+            if backslashes % 2 == 0:
+                return close, close + 1
+            p = close + 1
+
+    def _matching_call_end(self, text: str, opener: int) -> int:
+        """Return the closing tag matching a quoted call opener, balancing
+        nested openers, or -1 when it has not arrived yet."""
+        depth = 1
+        i = opener + len(self._TOOL_CALL_START)
+        while i < len(text):
+            nested = text.find(self._TOOL_CALL_START, i)
+            closer = text.find(self._TOOL_CALL_END, i)
+            if closer == -1:
+                return -1
+            if nested != -1 and nested < closer:
+                depth += 1
+                i = nested + len(self._TOOL_CALL_START)
+            else:
+                depth -= 1
+                if depth == 0:
+                    return closer
+                i = closer + len(self._TOOL_CALL_END)
+        return -1
+
+    def _scan_xml_value(
+        self,
+        text: str,
+        value_body: int,
+        pos: int,
+        *,
+        final: bool,
+        malformed_pos: int,
+    ) -> tuple[str, int, int]:
+        """Find an XML value's own closing tag, treating a complete quoted call
+        (opener through its matching closer) as literal content. A bare quoted
+        opener with no matching closer before the value's closing tag is just
+        text. Returns (kind, index, next_pos) where kind is closed/malformed/
+        hold; ``malformed_pos`` is the first literal closing tag bounding an
+        unclosed value."""
+        p = pos
+        while True:
+            value_end = text.find(self._ARG_VALUE_END, p)
+            opener = text.find(self._TOOL_CALL_START, p)
+            if value_end != -1 and (opener == -1 or value_end < opener):
+                return "closed", value_end, p
+            if opener == -1:
+                if final:
+                    return "malformed", malformed_pos, p
+                return "hold", -1, p
+            closer = self._matching_call_end(text, opener)
+            if closer != -1 and (value_end == -1 or closer < value_end):
+                p = closer + len(self._TOOL_CALL_END)
+                continue
+            if value_end == -1:
+                if final:
+                    return "malformed", malformed_pos, p
+                return "hold", -1, opener
+            # The first arg closer after the opener is the quoted call's own
+            # argument when the opener started an argument list; otherwise the
+            # opener is literal text and this closer ends the value.
+            if self._ARG_KEY_START in text[opener:value_end]:
+                if closer == -1:
+                    if final:
+                        return "malformed", malformed_pos, p
+                    return "hold", -1, opener
+                p = closer + len(self._TOOL_CALL_END)
+                continue
+            return "closed", value_end, p
+
+    def _recover_json_block_end(self, text: str, body_start: int, end: int) -> int:
+        """A malformed JSON block whose unfinished string ran into the next call
+        is re-split at its first literal closing tag so later calls survive.
+        Applies to an unterminated scan (end == -1) as well as a merged span."""
+        if not self._body_looks_json(text, body_start):
+            return end
+        first = text.find(self._TOOL_CALL_END, body_start)
+        if first != -1 and (end == -1 or first < end):
+            return first
+        return end
+
+    @staticmethod
+    def _body_looks_json(text: str, start: int) -> bool:
+        # Same self-describing framing rule as _parse_block.
+        while start < len(text) and text[start].isspace():
+            start += 1
+        return start < len(text) and text[start] in "{["
 
     def _parse_complete_region(
         self, text: str, tools: List[Tool]
@@ -243,7 +476,9 @@ class K2V3Detector(BaseFormatDetector):
             if text[cursor:start].strip():
                 return None
             body_start = start + len(self._TOOL_CALL_START)
-            end = text.find(self._TOOL_CALL_END, body_start)
+            end = self._find_end_outside_arg_value(
+                text, self._TOOL_CALL_END, body_start
+            )
             if end == -1:
                 return None
             block_calls = self._parse_block(text[body_start:end], tools)
@@ -416,25 +651,58 @@ class K2V3Detector(BaseFormatDetector):
         argument_text = block[first_arg:]
         arguments: dict[str, Any] = {}
         cursor = 0
-        for match in self._ARG_PATTERN.finditer(argument_text):
-            if argument_text[cursor : match.start()].strip():
+        while cursor < len(argument_text):
+            cursor = self._skip_xml_whitespace(argument_text, cursor)
+            if cursor >= len(argument_text):
+                break
+            if not argument_text.startswith(self._ARG_KEY_START, cursor):
                 raise ValueError("Malformed K2-v3 XML argument framing")
-            key = match.group(1).strip()
+            key_start = cursor + len(self._ARG_KEY_START)
+            key_end = argument_text.find(self._ARG_KEY_END, key_start)
+            if key_end == -1:
+                raise ValueError("Malformed K2-v3 XML argument framing")
+            key = argument_text[key_start:key_end].strip()
             if not key:
                 raise ValueError("K2-v3 XML argument is missing a key")
-            inline_type = match.group(2).strip() if match.group(2) else None
+            cursor = self._skip_xml_whitespace(
+                argument_text, key_end + len(self._ARG_KEY_END)
+            )
+
+            inline_type = None
+            if argument_text.startswith(self._ARG_TYPE_START, cursor):
+                type_start = cursor + len(self._ARG_TYPE_START)
+                type_end = argument_text.find(self._ARG_TYPE_END, type_start)
+                if type_end == -1:
+                    raise ValueError("Malformed K2-v3 XML argument framing")
+                inline_type = argument_text[type_start:type_end].strip() or None
+                cursor = self._skip_xml_whitespace(
+                    argument_text, type_end + len(self._ARG_TYPE_END)
+                )
+
+            if not argument_text.startswith(self._ARG_VALUE_START, cursor):
+                raise ValueError("Malformed K2-v3 XML argument framing")
+            value_body = cursor + len(self._ARG_VALUE_START)
+            kind, value_end, _ = self._scan_xml_value(
+                argument_text, value_body, value_body, final=True, malformed_pos=-1
+            )
+            if kind != "closed":
+                raise ValueError("Malformed K2-v3 XML argument framing")
             arguments[key] = self._coerce_value(
-                match.group(3),
+                argument_text[value_body:value_end],
                 name,
                 key,
                 tools,
                 inline_type=inline_type,
                 from_text=True,
             )
-            cursor = match.end()
-        if argument_text[cursor:].strip():
-            raise ValueError("Malformed K2-v3 XML argument framing")
+            cursor = value_end + len(self._ARG_VALUE_END)
         return [(name, arguments)]
+
+    @staticmethod
+    def _skip_xml_whitespace(text: str, cursor: int) -> int:
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        return cursor
 
     def _items_from_calls(
         self,

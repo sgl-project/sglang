@@ -29,6 +29,20 @@ def make_weather_tool() -> Tool:
     )
 
 
+def make_write_file_tool() -> Tool:
+    return Tool(
+        type="function",
+        function=Function(
+            name="write_file",
+            description="Write text to a file",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "text": {"type": "string"}},
+            },
+        ),
+    )
+
+
 def make_reasoning_with_tool_marker(tag: str) -> str:
     return (
         f"<ifm|{tag}>Consider "
@@ -285,6 +299,89 @@ class TestK2V3Detector(CustomTestCase):
             "<ifm|tool_call>get_weather<ifm|arg_key>city",
         )
         self.assertEqual(finished.calls, [])
+
+    def test_unfinished_json_string_does_not_swallow_next_call(self):
+        """A JSON call whose string argument is cut mid-value must not consume
+        the well-formed call that follows it: the later call still parses, in
+        both non-streaming and streaming modes."""
+        wire = (
+            '<ifm|tool_call>{"name": "write_file", "arguments": '
+            '{"path": "a.txt", "text": "cut</ifm|tool_call>\n'
+            '<ifm|tool_call>{"name": "write_file", "arguments": '
+            '{"path": "b.txt", "text": "second ok"}}</ifm|tool_call>'
+        )
+        want = [{"path": "b.txt", "text": "second ok"}]
+        tools = [make_write_file_tool()]
+
+        result = K2V3Detector().detect_and_parse(wire, tools)
+        self.assertEqual([json.loads(c.parameters) for c in result.calls], want)
+
+        detector = K2V3Detector()
+        calls = []
+        for i in range(0, len(wire), 4):
+            calls.extend(
+                detector.parse_streaming_increment(wire[i : i + 4], tools).calls
+            )
+        calls.extend(detector.finish(tools).calls)
+        self.assertEqual([json.loads(c.parameters) for c in calls], want)
+
+    def test_xml_value_quoting_whole_call_is_preserved(self):
+        """An XML argument value may quote a complete tool call (opening and
+        closing tag, with or without its own argument tags); the outer call
+        must parse with that quoted text intact, streaming included."""
+        tools = [make_write_file_tool()]
+        inners = (
+            "<ifm|tool_call>write_file</ifm|tool_call>",
+            "<ifm|tool_call>write_file<ifm|arg_key>path</ifm|arg_key>"
+            "<ifm|arg_value>b.txt</ifm|arg_value></ifm|tool_call>",
+        )
+        for inner in inners:
+            with self.subTest(inner=inner):
+                wire = (
+                    "<ifm|tool_call>write_file<ifm|arg_key>path</ifm|arg_key>"
+                    "<ifm|arg_value>a.txt</ifm|arg_value><ifm|arg_key>text</ifm|arg_key>"
+                    f"<ifm|arg_value>docs: {inner} end</ifm|arg_value></ifm|tool_call>"
+                )
+                want = [{"path": "a.txt", "text": f"docs: {inner} end"}]
+                result = K2V3Detector().detect_and_parse(wire, tools)
+                self.assertEqual([json.loads(c.parameters) for c in result.calls], want)
+
+                detector = K2V3Detector()
+                calls = []
+                for i in range(0, len(wire), 4):
+                    calls.extend(
+                        detector.parse_streaming_increment(wire[i : i + 4], tools).calls
+                    )
+                calls.extend(detector.finish(tools).calls)
+                self.assertEqual([json.loads(c.parameters) for c in calls], want)
+
+    def test_long_json_string_stream_matches_non_stream(self):
+        """Incremental streaming of a long JSON string with escaped quotes and
+        literal framing tags must agree with the one-shot parse at every chunk
+        boundary, not just at the end."""
+        tools = [make_write_file_tool()]
+        text = 'a "quoted" \\ backslash </ifm|tool_call> <ifm|tool_call> ' + "x" * 5000
+        wire = (
+            '<ifm|tool_call>{"name": "write_file", "arguments": {"path": "a.txt", "text": '
+            + json.dumps(text)
+            + "}}</ifm|tool_call>"
+        )
+        one_shot = K2V3Detector().detect_and_parse(wire, tools)
+        self.assertEqual(
+            [json.loads(c.parameters) for c in one_shot.calls],
+            [{"path": "a.txt", "text": text}],
+        )
+        detector = K2V3Detector()
+        calls = []
+        for i in range(0, len(wire), 4):
+            calls.extend(
+                detector.parse_streaming_increment(wire[i : i + 4], tools).calls
+            )
+        calls.extend(detector.finish(tools).calls)
+        self.assertEqual(
+            [json.loads(c.parameters) for c in calls],
+            [{"path": "a.txt", "text": text}],
+        )
 
     def test_function_call_parser_registry(self):
         parser = FunctionCallParser(
