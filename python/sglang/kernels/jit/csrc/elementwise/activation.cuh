@@ -122,6 +122,48 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
   PDLTriggerSecondary<kUsePDL>();
 }
 
+template <typename T, ActivationKind kAct, bool kUsePDL, bool kFastMath, bool kRoundActivation = false>
+__global__ void act_and_mul_filtered_persistent_kernel(const __grid_constant__ ActivationParams params) {
+  using namespace device;
+  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
+  using vec_t = AlignedVector<T, kMaxVecBytes / sizeof(T)>;
+  const uint32_t num_vecs = params.hidden_dim / kVecSize;
+  const uint32_t num_tokens = params.num_tokens;
+  const uint32_t step = params.expert_step;
+  const int32_t* __restrict__ expert_ids = params.expert_ids;
+  bool pdl_waited = false;
+
+  for (uint32_t token_id = blockIdx.x; token_id < num_tokens; token_id += gridDim.x) {
+    if (expert_ids[token_id / step] == -1) continue;
+    if constexpr (kUsePDL) {
+      if (!pdl_waited) {
+        PDLWaitPrimary<true>();
+        pdl_waited = true;
+      }
+    }
+    const uint64_t in_base = static_cast<uint64_t>(token_id) * (num_vecs * 2u);
+    const uint64_t out_base = static_cast<uint64_t>(token_id) * num_vecs;
+    for (uint32_t offset = threadIdx.x; offset < num_vecs; offset += blockDim.x) {
+      const auto gate = device::load_as<vec_t>(params.input, in_base + offset);
+      const auto up = device::load_as<vec_t>(params.input, in_base + num_vecs + offset);
+      vec_t out;
+#pragma unroll
+      for (int i = 0; i < kVecSize; ++i) {
+        const float gate_f32 = device::cast<fp32_t>(gate[i]);
+        const float up_f32 = device::cast<fp32_t>(up[i]);
+        if constexpr (kRoundActivation) {
+          const T activated = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32));
+          out[i] = device::cast<T>(device::cast<fp32_t>(activated) * up_f32);
+        } else {
+          out[i] = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32);
+        }
+      }
+      device::store_as<vec_t>(params.out, out, out_base + offset);
+    }
+  }
+  PDLTriggerSecondary<kUsePDL>();
+}
+
 struct UnaryActivationParams {
   const void* __restrict__ input;
   void* __restrict__ out;
@@ -321,6 +363,15 @@ struct ActivationKernel {
       }
     } else if (expert_ids != nullptr) {
       RuntimeCheck(expert_step > 0, "expert_step must be positive");
+      if constexpr (!kReuseInput && !kClamp) {
+        if (type == "silu" && num_tokens >= 1024u) {
+          const uint32_t p_blocks = num_tokens < 2048u ? num_tokens : 2048u;
+          const auto p_kernel =
+              act_and_mul_filtered_persistent_kernel<T, ActivationKind::kSiLU, kUsePDL, kFastMath, kRoundActivation>;
+          LaunchKernel(p_blocks, kBlockSize, device).enable_pdl(kUsePDL)(p_kernel, params);
+          return;
+        }
+      }
       const auto kernel = select_kernel<true, kRoundActivation, kReuseInput>(type);
       LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
     } else {
