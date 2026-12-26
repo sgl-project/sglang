@@ -358,6 +358,12 @@ class KDAKernelDispatcher:
         self.supports_packed_decode_safe_gate = getattr(
             self.decode_kernel, "supports_packed_decode_safe_gate", False
         )
+        # FlashInfer and both GPU Triton extends (chunk_kda, the gfx950 HIP kernel)
+        # read q/k/v as contiguous [tokens, dim] planes; the prefill conv writes them
+        # so. The CPU conv writes interleaved q/k/v only.
+        self.extend_takes_qkv_planes = prefill_backend.is_flashinfer() or (
+            self.extend_kernel is triton_kernel and not is_cpu()
+        )
 
         rank0_log(
             f"KDA kernel dispatcher: decode={self.decode_kernel.__class__.__name__}, "
@@ -1374,13 +1380,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
         cache_indices: torch.Tensor,
         block_table: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return Q/K/V, using contiguous planes for equal-width FlashInfer prefill."""
+        """Return Q/K/V, as contiguous planes when they are equal-width and the
+        extend kernel takes planes."""
         graph_kwargs = {} if block_table is None else {"block_table": block_table}
         # Depthwise conv is channel-independent, so one packed call over the
         # full qkv width matches the decode path and saves two kernel launches.
         split_size = (
             layer.q_dim
-            if self.kernel_dispatcher.prefill_backend.is_flashinfer()
+            if self.kernel_dispatcher.extend_takes_qkv_planes
             and layer.q_dim == layer.k_dim == layer.v_dim
             else 0
         )
