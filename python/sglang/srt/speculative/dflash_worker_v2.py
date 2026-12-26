@@ -122,6 +122,7 @@ from sglang.srt.speculative.domino_corrector import (
     check_corrector_pd_transfer,
 )
 from sglang.srt.speculative.domino_utils import (
+    corrector_pool_size,
     domino_greedy_rollout,
     validate_domino_runtime,
 )
@@ -863,21 +864,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.domino_candidate_pool_size = int(
             get_spec().speculative_domino_candidate_pool_size
         )
-        # A sampled proposal hands the accept its q over the candidate pool.
-        self._corrector_sampling_enabled = (
-            self.corrector is not None
-            and self._selector_sampling_enabled
-            and 0
-            < self.domino_candidate_pool_size
-            < int(self.model_runner.model_config.vocab_size)
-        )
-        if get_exec().features.enable_watermark and not (
-            (self.selector is not None and self._selector_sampling_enabled)
-            or self._corrector_sampling_enabled
-            or self._lilicorr_sampling_enabled
-            or is_dflash_sampling_verify_available()
-        ):
-            raise ValueError("DFLASH watermarking requires sampled target verification")
         if self._is_domino:
             if self.domino_candidate_pool_size < 0:
                 raise ValueError(
@@ -913,23 +899,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                     prefix_gru=prefix_gru,
                     embed_proj=embed_proj,
                 )
-        self._block_verification = get_spec().speculative_use_block_verification
-        if (
-            self._block_verification
-            and not self._corrector_sampling_enabled
-            and (
-                self._is_domino
-                or (self.selector is None and not self._lilicorr_sampling_enabled)
-            )
-            and get_parallel().tp_rank == 0
-        ):
-            # A greedy draft is a point mass, where token-wise verification
-            # already accepts every prefix with its target probability.
-            logger.warning(
-                "--speculative-use-block-verification has no effect for this DFLASH "
-                "draft: it proposes greedy tokens, and block verification only "
-                "differs from token-wise verification for sampled proposals."
-            )
         if get_spec().speculative_num_draft_tokens is None:
             # Should not happen (ServerArgs should have inferred it), but keep a fallback.
             self.block_size = int(draft_config.resolve_block_size(default=16))
@@ -956,6 +925,40 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise ValueError(
                 "DFLASH Domino requires speculative_num_draft_tokens > 1, "
                 f"got {self.block_size}."
+            )
+        # A sampled proposal hands the accept its q over the candidate pool,
+        # which only exists when at least one draft slot is corrected.
+        self._corrector_sampling_enabled = self._resolve_corrector_sampling_enabled(
+            has_corrector=self.corrector is not None,
+            selector_sampling_enabled=self._selector_sampling_enabled,
+            block_size=self.block_size,
+            pure_draft_prefix_len=draft_config.pure_draft_prefix_len,
+            candidate_pool_size=self.domino_candidate_pool_size,
+            vocab_size=int(self.model_runner.model_config.vocab_size),
+        )
+        if get_exec().features.enable_watermark and not (
+            (self.selector is not None and self._selector_sampling_enabled)
+            or self._corrector_sampling_enabled
+            or self._lilicorr_sampling_enabled
+            or is_dflash_sampling_verify_available()
+        ):
+            raise ValueError("DFLASH watermarking requires sampled target verification")
+        self._block_verification = get_spec().speculative_use_block_verification
+        if (
+            self._block_verification
+            and not self._corrector_sampling_enabled
+            and (
+                self._is_domino
+                or (self.selector is None and not self._lilicorr_sampling_enabled)
+            )
+            and get_parallel().tp_rank == 0
+        ):
+            # A greedy draft is a point mass, where token-wise verification
+            # already accepts every prefix with its target probability.
+            logger.warning(
+                "--speculative-use-block-verification has no effect for this DFLASH "
+                "draft: it proposes greedy tokens, and block verification only "
+                "differs from token-wise verification for sampled proposals."
             )
 
         self._mask_token = draft_config.mask_token
@@ -1869,6 +1872,46 @@ class DFlashWorkerV2(BaseSpecWorker):
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
         )
+
+    @staticmethod
+    def _resolve_corrector_sampling_enabled(
+        *,
+        has_corrector: bool,
+        selector_sampling_enabled: bool,
+        block_size: int,
+        pure_draft_prefix_len: Optional[int],
+        candidate_pool_size: int,
+        vocab_size: int,
+    ) -> bool:
+        return (
+            has_corrector
+            and selector_sampling_enabled
+            and pure_draft_prefix_len is not None
+            and corrector_pool_size(
+                num_corrected_slots=block_size - 1 - pure_draft_prefix_len,
+                candidate_pool_size=candidate_pool_size,
+                vocab_size=vocab_size,
+            )
+            > 0
+        )
+
+    def _read_corrector_graph_output(
+        self, *, bs: int, block_size: int, sampling_info
+    ) -> torch.Tensor:
+        draft_next = self._draft_sampler.out[: bs * (block_size - 1)].view(
+            bs, block_size - 1
+        )
+        # Only stage graph pool outputs when the sampler actually populated them.
+        if (
+            self._corrector_sampling_enabled
+            and not sampling_info.facts.all_greedy
+            and self._draft_sampler.q_out.shape[-1] > 0
+        ):
+            self._selector_sample = (
+                self._draft_sampler.candidate_out[:bs],
+                self._draft_sampler.q_out[:bs],
+            )
+        return draft_next
 
     def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
         """Call inside the draft TP scope: the sampler's collectives span that group."""
@@ -4296,17 +4339,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             and self._draft_sampler is not None
             and draft_out.can_run_graph
         ):
-            draft_next = self._draft_sampler.out[: bs * (block_size - 1)].view(
-                bs, block_size - 1
+            draft_next = self._read_corrector_graph_output(
+                bs=bs,
+                block_size=block_size,
+                sampling_info=batch.sampling_info,
             )
-            if (
-                self._corrector_sampling_enabled
-                and not batch.sampling_info.facts.all_greedy
-            ):
-                self._selector_sample = (
-                    self._draft_sampler.candidate_out[:bs],
-                    self._draft_sampler.q_out[:bs],
-                )
         elif self.corrector is not None:
             with draft_tp_context(self.draft_parallel_layout):
                 if self._corrector_sampler is None:
