@@ -256,6 +256,8 @@ _EXPORTS: dict[str, str] = {
     "group_limited_topk": "routing.group_limited_topk_triton",
     "magi2_route_tokens": "routing.magi2_route_triton",
     "magi2_split_bf16x3": "routing.magi2_route_triton",
+    "can_use_fused_rope_rotate_half_fp32_rows": "rope.rope_rotate_half_fp32_rows",
+    "fused_rope_rotate_half_fp32_rows": "rope.rope_rotate_half_fp32_rows",
     # GEMMs with fused epilogues
     "flux3_clustered_fp8_linear": "gemm.flux3_fp8_prims_ts",
     "flux3_clustered_fp8_qkv_qknorm_rope": "gemm.flux3_fp8_prims_ts",
@@ -639,6 +641,11 @@ _register(
     op="pack_qkv_destination_major",
 )
 _register("copy_head_groups", KernelBackend.TRITON)
+_register(
+    "fused_rope_rotate_half_fp32_rows",
+    KernelBackend.TRITON,
+    op="rope_rotate_half_fp32_rows",
+)
 for _op, _symbol in (
     ("varlen_pack_qkv", "fused_pack_qkv"),
     ("varlen_pack_segmented_qkv", "fused_pack_segmented_qkv"),
