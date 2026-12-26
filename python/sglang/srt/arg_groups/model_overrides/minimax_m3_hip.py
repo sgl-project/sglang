@@ -136,8 +136,9 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
 
 
 def _m31_gfx950_all_reduce(cfg: Any) -> None:
-    """The quick all-reduce both M3.1 checkpoints take at TP4, where it was measured."""
-    if cfg.tp_size != 4:
+    """The quick all-reduce both M3.1 checkpoints take at TP2 and TP4, where the INT4 level
+    helps the all-reduce. TP4 is measured; TP2 mirrors the gfx942 TP2 result (#59453)."""
+    if cfg.tp_size not in (2, 4):
         return
     # INT4 measured faster on the long-prefill all-reduce with GSM8K unchanged. A level
     # already set stays: an INT8 the ROCm images export reads the same as one the user chose
@@ -160,6 +161,10 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
         or cfg.dtype not in ("auto", "bfloat16")
         or os.environ.get("ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", "1") == "0"
     ):
+        return
+    # the JIT build and the custom-AR size cap were measured at TP4; keep them TP4-only until
+    # TP2 is measured. The INT4 level above is the portable win and is all TP2 takes for now.
+    if cfg.tp_size != 4:
         return
     # the JIT build is faster at TP4; it matches sgl-kernel's bitwise at the level it runs,
     # which for INT4 is INT8 below SGLANG_ROCM_QUICK_REDUCE_INT8_BELOW_MB
