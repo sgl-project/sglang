@@ -10,7 +10,7 @@ from sglang.srt.speculative import base_spec_worker as spec
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _kv_pool(state_pool):
@@ -39,7 +39,7 @@ def _worker(monkeypatch, draft_config, target_pool, draft_pools):
     )
     worker = SimpleNamespace(
         target_worker=SimpleNamespace(model_runner=target),
-        _draft_model_runners=lambda: runners,
+        draft_model_runners=lambda: runners,
     )
     return worker, target, runners
 

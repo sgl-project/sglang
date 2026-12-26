@@ -28,7 +28,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _loc_info(virtual_loc, swa_phys=None, full_phys=None, physical=False):
@@ -77,7 +77,7 @@ class TestUnifiedSWARouting(unittest.TestCase):
         full, swa = _RecordingPool(), _RecordingPool()
         # layer 0 -> full attention; layer 1 -> SWA, each index 0 in its view.
         pool = RoutedKVCache(
-            arena=types.SimpleNamespace(device="cpu"),
+            arena=types.SimpleNamespace(device="cpu", custom_mem_pool=None),
             owner="full",
             layer_maps=[("full", full, {0: 0}), ("swa", swa, {1: 0})],
             page_size=1,

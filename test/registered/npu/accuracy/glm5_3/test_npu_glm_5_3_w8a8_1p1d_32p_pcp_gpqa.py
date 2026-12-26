@@ -33,13 +33,11 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
-    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "TASK_QUEUE_ENABLE": "2",
     "ENABLE_PROFILING": "0",
     # "DEEPEP_HCCL_BUFFSIZE": "2500",
     "SGLANG_PP_LAYER_PARTITION": "18,20,24,16",
     # "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
-    # "SGLANG_ENABLE_SPEC_V2": "1",
     # "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
     # "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
@@ -68,15 +66,19 @@ GLM_5_3_PCP_PD_SEP_DECODE_ENVS = {
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
-    # "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-    "SGLANG_ENABLE_SPEC_V2": "1",
     # "DEEPEP_HCCL_BUFFSIZE": "1600",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
     "TASK_QUEUE_ENABLE": "0",
     # "SGLANG_NPU_USE_MULTI_STREAM": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
+    # HiSparse on Ascend: enable sparsity-driven KV offload on decode with the
+    # fused LIM/CopySFA path so PD receives KV into the host sparse pool.
+    "SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD": "1",
+    "SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA": "1",
+    # 4 draft tokens * model index_topk (2048).
+    "SGLANG_NPU_SPARSE_KV_CACHE_SIZE": "8192",
 }
 
 GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
@@ -142,13 +144,13 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     # Ratio-based sizing keeps the L2 host pool proportional to the device pool.
-    # A fixed --hicache-size 80 allocated ~88 GB per PP2 rank, which exhausted
-    # the host huge pages and made the Mooncake store's HalMemCreate fall back
-    # to 2MB pages (12+ minutes per rank, or a hard hang).
+    # A fixed --hicache-size 80 allocated ~88 GB of host pool per rank, which
+    # exhausted the host huge pages and made the Mooncake store's HalMemCreate
+    # fall back to 2MB pages (12+ minutes per rank, or a hard hang).
     "--hicache-ratio",
     1.2,
     "--hicache-mem-layout",
-    "page_first",
+    "layer_first",
     "--hicache-write-policy",
     "write_through",
     "--hicache-storage-prefetch-policy",
@@ -280,13 +282,16 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
         # --hicache-storage-backend-extra-config (once it carries
         # master_server_address the client ignores the MOONCAKE_* env vars).
         # The master runs on the first prefill pod; each scheduler rank
-        # contributes global_segment_size to the pool.
+        # contributes global_segment_size // (tp_size * pp_size), so 16gb over
+        # tp8 x pp4 = 32 ranks gives 512 MiB per rank. Those 32 ranks span the
+        # 2 prefill nodes, i.e. 16 ranks and ~8 GiB per node, matching the
+        # other NPU L3 cases without starving the L2 host pool.
         l3_config = json.dumps(
             {
                 "master_server_address": get_mooncake_master_server_address(),
                 "metadata_server": "P2PHANDSHAKE",
                 "protocol": "ascend",
-                "global_segment_size": "2gb",
+                "global_segment_size": "16gb",
                 "local_hostname": resolve_local_ip(),
                 "extra_backend_tag": "pd-1p1d-glm5.3-w8a8-pcp",
             }
@@ -319,8 +324,6 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
                 **mooncake_envs,
             },
             "router_args": [
-                "--policy",
-                "round_robin",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",

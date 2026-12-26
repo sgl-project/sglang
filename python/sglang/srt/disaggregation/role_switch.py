@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -134,8 +134,6 @@ def handle_pd_role_switch(
         )
 
     scheduler._pd_role_switch_in_progress = True
-    # Whichever role the scheduler ends in continues from this published busy time.
-    busy_us = scheduler._get_total_prefill_busy_us()
     try:
         # Teardown + role flip + rebuild are one logical atomic step. If any of
         # them raises, the instance is left half-torn-down (old role released,
@@ -179,7 +177,6 @@ def handle_pd_role_switch(
         return _fail(f"role switch raised: {e}")
     finally:
         scheduler._pd_role_switch_in_progress = False
-        scheduler._carry_prefill_busy_us(busy_us)
 
 
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:
@@ -263,6 +260,9 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
             km = getattr(q, "kv_manager", None)
             if km is not None:
                 km.teardown()
+                if isinstance(km, CommonKVManager):
+                    # decode engines must drop its endpoints: a failure fails the switch
+                    km.deregister_from_bootstrap()
             scheduler.disagg_prefill_bootstrap_queue = None
     elif mode == DisaggregationMode.DECODE:
         q = getattr(scheduler, "disagg_decode_prealloc_queue", None)

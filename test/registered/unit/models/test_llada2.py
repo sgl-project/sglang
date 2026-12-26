@@ -2,13 +2,11 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.models.llada2 import (
     LLaDA2MoeGate,
@@ -19,7 +17,7 @@ from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestLLaDA2BlockRoutingValidation(CustomTestCase):
@@ -44,17 +42,6 @@ class TestLLaDA2BlockRoutingValidation(CustomTestCase):
                 moe_ep_rank=0,
             )
         )
-
-    def _build_experts(self, method):
-        with patch.object(method, "create_weights"):
-            return FusedMoE(
-                num_experts=4,
-                top_k=2,
-                hidden_size=8,
-                intermediate_size=256,
-                layer_id=0,
-                quant_method=method,
-            )
 
     def test_fused_scaling_contract_applies_scale_once(self):
         block = LLaDA2MoeSparseMoeBlock.__new__(LLaDA2MoeSparseMoeBlock)
