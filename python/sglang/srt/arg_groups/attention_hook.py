@@ -176,17 +176,28 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     # Whisper's encoder token padding conflicts with prefix caching.
     # Only disable for Whisper; other encoder-decoder models (e.g., mllama) use radix cache.
-    if (
+    is_whisper = (
         model_config.is_encoder_decoder
-        and not cfg.disable_radix_cache
         and "WhisperForConditionalGeneration"
         in (model_config.hf_config.architectures or [])
-    ):
+    )
+    if is_whisper and not cfg.disable_radix_cache:
         logger.info("Radix cache is disabled for Whisper")
         declare_resolution(
             server_args,
             "_handle_attention_backend_compatibility",
             disable_radix_cache=True,
+        )
+
+    # Ascend Whisper decode needs fresh host lengths for both attention types.
+    if is_whisper and attention_backends_of(resolved_view(server_args))[1] == "ascend":
+        logger.info("Decode graph is disabled for Whisper on Ascend")
+        declare_resolution(
+            server_args,
+            "_handle_attention_backend_compatibility",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+            ),
         )
 
     # Major NVIDIA platforms backends: the page-size snaps of this family

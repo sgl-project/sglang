@@ -158,6 +158,9 @@ class ForwardMetadata:
     ] = None
     # calculated map for kv positions [bs * maxseqlen]
     block_tables: Optional[torch.Tensor] = None
+    cross_block_tables: Optional[torch.Tensor] = None
+    cross_seq_lens: Optional[List[int]] = None
+    self_attn_mask: Optional[torch.Tensor] = None
 
     # mapped block_tables for swa
     block_tables_swa: Optional[torch.Tensor] = None
@@ -404,6 +407,8 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    use_encoder_decoder_paged: bool = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
@@ -541,7 +546,25 @@ class AscendAttnBackend(AttentionBackend):
             # The DCP read (dsa_dcp) passes no tile_size.
             self.dcp_fp8_sparse_attention = kv_quant_sparse_flash_attention
         self.graph_mode = False
-        self.use_fa = get_bool_env_var("ASCEND_USE_FA", "False")
+        # Generic FA/FIA assume a single KV range starting at row offset zero.
+        is_whisper = "WhisperForConditionalGeneration" in (
+            model_runner.model_config.hf_config.architectures or ()
+        )
+        self.use_encoder_decoder_paged = (
+            is_whisper
+            and self.page_size == 128
+            and self.model_dtype == self.kv_cache_dtype == torch.float16
+            and not self.use_mla
+            and not parallel.dcp_enabled
+            and parallel.attn_dp_size == parallel.attn_cp_size == 1
+            and not model_runner.is_hybrid_swa
+            and model_runner.spec_algorithm.is_none()
+        )
+        if self.use_encoder_decoder_paged:
+            self.kv_positions = torch.arange(
+                self.max_num_pages * self.page_size, device=self.device
+            )
+        self.use_fa = not is_whisper and get_bool_env_var("ASCEND_USE_FA", "False")
         offload_mode = get_sparse_kv_offload_mode(
             model_config=model_runner.model_config,
             use_mla_backend=model_runner.use_mla_backend,
@@ -583,7 +606,7 @@ class AscendAttnBackend(AttentionBackend):
             )
         else:
             self.sparse_kv_manager = None
-        self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
+        self.use_fia = not is_whisper and get_bool_env_var("ASCEND_USE_FIA", "False")
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -650,7 +673,7 @@ class AscendAttnBackend(AttentionBackend):
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
             # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
             if model_runner.spec_algorithm.is_ngram() or (
-                self.use_fia
+                (self.use_fia or self.use_encoder_decoder_paged)
                 and not (
                     self.use_quant_flash_attn
                     or self.use_flash_mla
@@ -978,6 +1001,10 @@ class AscendAttnBackend(AttentionBackend):
             self.graph_mode = False
             return
         self.forward_metadata = self._create_forward_metadata()
+        if self.use_encoder_decoder_paged and forward_batch.forward_mode.is_decode():
+            self._prepare_encoder_decoder_metadata(forward_batch)
+            self.graph_mode = False
+            return
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
@@ -1328,6 +1355,33 @@ class AscendAttnBackend(AttentionBackend):
     def _create_forward_metadata(self) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
+
+    def _prepare_encoder_decoder_metadata(self, batch: ForwardBatch) -> None:
+        # One request row holds [encoder | decoder]. Both layers use the same
+        # slot map, but their KV buffers and valid token ranges are different.
+        metadata = self.forward_metadata
+        page_size = self.page_size
+        rows = batch.req_pool_indices[:, None]
+        encoder = batch.encoder_lens[:, None]
+        offset = encoder % page_size
+        pages = self.kv_positions[::page_size]
+        metadata.cross_block_tables = (
+            self.req_to_token[rows, torch.where(pages < encoder, pages, 0)] // page_size
+        )
+        metadata.cross_seq_lens = batch.encoder_lens_cpu
+
+        # FIA starts at a page boundary. Count the leading slots in the
+        # physical length but mask them out of the decoder's softmax.
+        end = offset + batch.seq_lens[:, None]
+        columns = torch.where(pages < end, encoder - offset + pages, 0)
+        metadata.block_tables = self.req_to_token[rows, columns] // page_size
+        metadata.self_attn_mask = (
+            (self.kv_positions < offset) | (self.kv_positions >= end)
+        )[:, None, None, :]
+        metadata.seq_lens_cpu_list = [
+            enc % page_size + dec
+            for enc, dec in zip(batch.encoder_lens_cpu, batch.seq_lens_cpu.tolist())
+        ]
 
     def _prepare_quant_flash_attn_metadata(
         self,
@@ -4988,15 +5042,20 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_out
 
-            if self.use_fia:
-                if self.forward_metadata.seq_lens_cpu_int is None:
-                    actual_seq_len_kv = self.forward_metadata.seq_lens_cpu_list
+            if self.use_fia or self.use_encoder_decoder_paged:
+                metadata = self.forward_metadata
+                block_table = metadata.block_tables
+                mask = metadata.self_attn_mask
+                if self.use_encoder_decoder_paged and layer.is_cross_attention:
+                    block_table = metadata.cross_block_tables
+                    actual_seq_len_kv = metadata.cross_seq_lens
+                    mask = None
+                elif metadata.seq_lens_cpu_int is None:
+                    actual_seq_len_kv = metadata.seq_lens_cpu_list
                 else:
-                    actual_seq_len_kv = (
-                        self.forward_metadata.seq_lens_cpu_int.cpu().int().tolist()
-                    )
+                    actual_seq_len_kv = metadata.seq_lens_cpu_int.cpu().int().tolist()
                 num_token_padding = q.shape[0]
-                actual_bs = self.forward_metadata.block_tables.shape[0]
+                actual_bs = block_table.shape[0]
                 q = q[:actual_bs]
                 attn_output, _ = fused_infer_attention_score(
                     q.view(
@@ -5014,9 +5073,9 @@ class AscendAttnBackend(AttentionBackend):
                     num_heads=layer.tp_q_head_num,
                     num_key_value_heads=layer.tp_k_head_num,
                     input_layout="BSND",
-                    atten_mask=None,
+                    atten_mask=mask,
                     block_size=self.page_size,
-                    block_table=self.forward_metadata.block_tables,
+                    block_table=block_table,
                     actual_seq_lengths_kv=actual_seq_len_kv,
                     scale=layer.scaling,
                 )
