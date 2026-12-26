@@ -650,8 +650,8 @@ class Magi2SinkAttention(nn.Module):
             causal=False,
             softmax_scale=self.softmax_scale,
             num_kv_heads=kv_heads,
-            # The parameter stays fp32, but FA3 wants sinks in the q dtype.
-            sinks=None if sinks is None else sinks.to(dtype).contiguous(),
+            # Copy on cast so odd-head bf16 slices get 4B-aligned storage for FA4.
+            sinks=None if sinks is None else sinks.to(dtype=dtype, copy=True),
             window_size=self.window_size,
         )
 
