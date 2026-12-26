@@ -35,18 +35,31 @@ if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 1
 
 
 @pytest.mark.parametrize(
-    ("length", "padding", "num_sms", "shared_offsets", "expected_m"),
+    (
+        "length",
+        "padding",
+        "num_batch",
+        "num_head_kv",
+        "num_sms",
+        "shared_offsets",
+        "expected_m",
+    ),
     [
-        (6177, 31, 188, True, 128),
-        (6205, 19, 188, True, 128),
-        (3329, 31, 188, True, 64),  # Eight long CTAs in the final wide-tile wave.
-        (6177, 128, 188, True, 64),
-        (6177, 31, 110, True, 64),
-        (6177, 31, 188, False, 64),
+        (6177, 31, 2, 56, 188, True, 128),
+        (6205, 19, 2, 56, 188, True, 128),
+        (3329, 31, 2, 56, 188, True, 64),  # 9 vs 16 waves exceeds 10% budget.
+        (6177, 128, 2, 56, 188, True, 64),
+        (6177, 31, 2, 56, 110, True, 64),
+        (6177, 31, 2, 56, 188, False, 64),
+        (57612, 0, 1, 6, 188, True, 128),
+        (57613, 3, 2, 2, 170, True, 128),
+        (57612, 0, 1, 1, 188, True, 64),  # 3 vs 5 waves exceeds 10% budget.
+        (3072, 0, 1, 4, 188, True, 128),
+        (57612, 3, 1, 6, 188, True, 64),
     ],
 )
 def test_sm120_packed_global_mha_query_tile(
-    length, padding, num_sms, shared_offsets, expected_m
+    length, padding, num_batch, num_head_kv, num_sms, shared_offsets, expected_m
 ):
     from sglang.kernels.ops.attention.fa4_sm120.flash_fwd import (
         FlashAttentionForwardSm120,
@@ -55,15 +68,62 @@ def test_sm120_packed_global_mha_query_tile(
     assert FlashAttentionForwardSm120.get_fwd_tile_size(
         128,
         128,
-        num_batch=2,
-        num_head_kv=56,
+        num_batch=num_batch,
+        num_head_kv=num_head_kv,
         qhead_per_kvhead=1,
         seqlen_q=length,
         seqlen_k=length,
         is_plain_packed_self_attention=shared_offsets,
-        total_q_rows=(length + padding) * 56,
+        total_q_rows=(length + padding) * num_head_kv,
         num_sms=num_sms,
     ) == (expected_m, 64)
+
+
+def test_sm120_wide_query_tile_matches_m64_with_sinks(monkeypatch):
+    """Long global MHA with sinks selects (128, 64) for dense and shared varlen."""
+    sm120_forward_host.clear_launch_plans()
+    selected = []
+    orig_select_config = Sm120ForwardHost.select_config
+
+    def record_select_config(**kwargs):
+        config = orig_select_config(**kwargs)
+        selected.append((config.tile_m, config.tile_n))
+        return config
+
+    monkeypatch.setattr(
+        Sm120ForwardHost, "select_config", staticmethod(record_select_config)
+    )
+    torch.manual_seed(20261226)
+    seq_len, num_heads = 3072, 6
+    q, k, v = _dense_qkv(
+        1, seq_len, seq_len, num_heads, num_heads, 128, 128, torch.bfloat16
+    )
+    sinks = torch.randn(num_heads, device="cuda", dtype=torch.bfloat16)
+    cu = _cu_seqlens((seq_len,))
+    varlen_kwargs = dict(
+        cu_seqlens_q=cu, max_seqlen_q=seq_len, max_seqlen_k=seq_len, sinks=sinks
+    )
+
+    out_varlen = flash_attn_varlen_func(
+        q[0], k[0], v[0], cu_seqlens_k=cu, **varlen_kwargs
+    )
+    out_dense = flash_attn_varlen_func(q, k, v, sinks=sinks)[0]
+    out_m64 = flash_attn_varlen_func(
+        q[0], k[0], v[0], cu_seqlens_k=cu.clone(), **varlen_kwargs
+    )
+
+    wide = (
+        (128, 64)
+        if torch.cuda.get_device_properties(0).multi_processor_count >= 170
+        else (64, 64)
+    )
+    assert selected == [wide, wide, (64, 64)]
+    torch.testing.assert_close(out_varlen, out_m64, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out_dense, out_m64, atol=0.0, rtol=0.0)
+    ref_h0, _ = _attention_reference(
+        q[0, :, :1], k[0, :, :1], v[0, :, :1], sinks=sinks[:1]
+    )
+    _assert_attention_close(out_varlen[:, :1], ref_h0)
 
 
 def test_sm120_runtime_policy_delegates_decode_shapes():
