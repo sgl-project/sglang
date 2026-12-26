@@ -75,6 +75,7 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Compressor,
     DeepseekV41Indexer,
 )
+from sglang.srt.layers.attention.dsv4.hip_attn_block import take_q_norm_quant
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import index_q_and_weights
 from sglang.srt.layers.attention.graph_utils import (
@@ -615,6 +616,11 @@ def _apply_wo_a_bf16_matmul(
 
 
 def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
+    if not e8m0:
+        # q_lora's norm + quant, when the gfx950 attention-block q front already made it
+        fused = take_q_norm_quant(hidden_states, weight, eps)
+        if fused is not None:
+            return fused
     if e8m0:
         # Consumers run the e8m0 mxscale GEMM (SGLANG_DSV4_DENSE_MXSCALE).
         from sglang.kernels.ops.layernorm.rmsnorm_fp8_e8m0 import (
@@ -1021,6 +1027,8 @@ class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
+    # wo_a.weight holds the gfx950 (16, 16) shuffle (SGLANG_HIP_DSV4_O_PROJ_GEMM).
+    wo_a_preshuffled: bool = False
     use_mega_attention: bool = False
     enable_decode_dp_for_prefill_cp: bool = False
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
@@ -3170,6 +3178,7 @@ class MQALayer(MqaAttentionBase):
                 *o,
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
+                preshuffled=self.wo_a_preshuffled,
             )
         elif (
             self.wo_a_fp8
@@ -3190,8 +3199,10 @@ class MQALayer(MqaAttentionBase):
                 G,
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
+                preshuffled=self.wo_a_preshuffled,
             )
         else:
+            assert not self.wo_a_preshuffled
             # Grouped wo_a reads the weight directly, bypassing the linear
             # wrapper. Its adapter needs the inverse-rotated input and BF16 output.
             wo_a_lora = getattr(self.wo_a, "lora_active", False)
@@ -5630,6 +5641,11 @@ class DeepseekV4ForCausalLM(
                     "DSV4 wo_a was B-preshuffled by the fp8 linear method; the "
                     "aiter mxscale absorb GEMM needs the row-major weight"
                 )
+                # prepare_attn_proj_gemms shuffles after this and then rejects reloads
+                assert not attn.wo_a_preshuffled, (
+                    "DSV4 wo_a holds the gfx950 (16, 16) shuffle; the e8m0 convert "
+                    "reads it row-major"
+                )
                 weight, scale = _wo_a_weight_scale_to_e8m0(
                     attn.wo_a.weight.data,
                     attn.wo_a.weight_scale_inv.data,
@@ -5716,6 +5732,9 @@ class DeepseekV4ForCausalLM(
             # only MQALayer routes wo_b through _hip.fused_wo_b
             _hip.prepare_fused_wo_b(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
+            )
+            _hip.prepare_attn_proj_gemms(
+                [m for m in self.modules() if isinstance(m, MQALayer)]
             )
 
     def _prewarm_mhc_kernels(self) -> None:

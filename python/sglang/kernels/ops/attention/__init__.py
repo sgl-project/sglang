@@ -241,6 +241,19 @@ register_op(
     spec.HIP_ONLY,
     module="dspark_ring_window_hip",
 )
+# gfx950 DeepSeek-V4 attention block (srt/layers/attention/dsv4/hip_attn_block.py).
+register_op(
+    "attention.dsv4_fused_qkv_a_reduce_q_norm_quant",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.q_front_fused_hip:fused_qkv_a_reduce_q_norm_quant",
+)
+register_op(
+    "attention.dsv4_compress_forward_bf16in",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",

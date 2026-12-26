@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import contextmanager
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
@@ -2260,6 +2261,30 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
     return "fp8" if _use_aiter_bpreshuffle_gfx95 else ""
 
 
+# Scoped replacement of the gfx950 bpreshuffle block-fp8 GEMM below, armed for one
+# DeepSeek-V4 attention block by layers/attention/dsv4/hip_attn_block.py; returns None
+# for every GEMM it does not take. Module state: set only by bpreshuffle_gemm_override's
+# try/finally on the forward thread, so it is None for any call outside that block.
+_bpreshuffle_gemm_override: Optional[Callable[..., Optional[torch.Tensor]]] = None
+# (weight, rows) -> True for a GEMM the armed override takes; a load-bound
+# _attn_proj_gemm on that weight steps aside so the override sees it.
+_bpreshuffle_gemm_claims: Optional[Callable[[torch.Tensor, int], bool]] = None
+
+
+@contextmanager
+def bpreshuffle_gemm_override(
+    fn: Callable[..., Optional[torch.Tensor]],
+    claims: Callable[[torch.Tensor, int], bool],
+):
+    global _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims
+    prev = (_bpreshuffle_gemm_override, _bpreshuffle_gemm_claims)
+    _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = fn, claims
+    try:
+        yield
+    finally:
+        _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = prev
+
+
 def aiter_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2326,6 +2351,23 @@ def aiter_w8a8_block_fp8_linear(
         if bias is not None:
             output += bias
         return output.to(dtype=out_dtype).view(*output_shape)
+
+    # A per-shape gfx950 GEMM bound to this weight at load (DeepSeek-V4 attention
+    # projections, deepseek_v4_attn_proj_gfx950); None outside its tuned rows keeps the chain below.
+    proj_gemm = getattr(weight, "_attn_proj_gemm", None)
+    if (
+        proj_gemm is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and input_scale is None
+        and bias is None
+        and not (
+            _bpreshuffle_gemm_claims is not None
+            and _bpreshuffle_gemm_claims(weight, input_2d.shape[0])
+        )
+    ):
+        out = proj_gemm(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
 
     n, k = weight.shape
     # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
@@ -2406,13 +2448,23 @@ def aiter_w8a8_block_fp8_linear(
     else:
         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
 
-    output = gemm_a8w8_blockscale_op(
-        q_input,
-        weight,
-        x_scale,
-        weight_scale,
-        dtype=output_dtype,
-    )
+    output = None
+    if (
+        _bpreshuffle_gemm_override is not None
+        and _use_aiter_bpreshuffle_gfx95
+        and not use_triton
+    ):
+        output = _bpreshuffle_gemm_override(
+            q_input, weight, x_scale, weight_scale, output_dtype
+        )
+    if output is None:
+        output = gemm_a8w8_blockscale_op(
+            q_input,
+            weight,
+            x_scale,
+            weight_scale,
+            dtype=output_dtype,
+        )
 
     if bias is not None:
         output += bias

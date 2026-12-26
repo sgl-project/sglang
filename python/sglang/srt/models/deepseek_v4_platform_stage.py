@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.layers.attention.dsv4.hip_attn_block import attn_block_scope
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -327,7 +328,10 @@ class NonCudaDecoderMixin:
         else:
             x_quant = None
 
-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+        with (
+            self.self_attn.maybe_use_decode_attn_tp(forward_batch),
+            attn_block_scope(self.self_attn, hidden_states, forward_batch),
+        ):
             hidden_states = self.self_attn(
                 x=hidden_states,
                 positions=positions,

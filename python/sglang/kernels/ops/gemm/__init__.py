@@ -543,6 +543,15 @@ register_op(
     spec.CUDA_SM12X,
     module="sm12x_bf16_gemv",
 )
+# gfx950 DeepSeek-V4 attention block-fp8 GEMM variants over aiter (bit-equal to its dispatch).
+for _fn in ("wqkv_a_split_k_partials", "prefill_tile_gemm"):
+    register_op(
+        f"gemm.dsv4_attn_{_fn}",
+        KernelBackend.AITER,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip:{_fn}",
+    )
+del _fn
 for _name, _backend, _module in (
     ("nvfp4_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
     ("mxfp8_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
@@ -695,3 +704,24 @@ del _dtype
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn
+
+
+# DeepSeek-V4 gfx950 attention projections, bound per layer at load by
+# srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py; each returns None (the
+# caller's aiter chain) outside its tuned rows.
+for _op, _backend, _target in (
+    ("dsv4_wqkv_a_gemm", KernelBackend.TRITON, "dsv4_wqkv_a_gfx950:wqkv_a_gemm"),
+    (
+        "dsv4_wo_a_bmm_preshuffled",
+        KernelBackend.FLYDSL,
+        "dsv4_o_proj_gfx950:wo_a_bmm_preshuffled",
+    ),
+    ("dsv4_wo_b_gemm", KernelBackend.FLYDSL, "dsv4_o_proj_gfx950:wo_b_gemm"),
+):
+    register_op(
+        f"gemm.{_op}",
+        _backend,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.gemm.{_target}",
+    )
+del _op, _backend, _target

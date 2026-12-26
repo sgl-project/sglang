@@ -21,6 +21,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_gfx95_dense as gfx95_dense
+from sglang.srt.models.deepseek_common.amd.deepseek_v4_attn_proj_gfx950 import (  # noqa: F401  deepseek_v4 reaches it through this module
+    prepare_attn_proj_gemms,
+)
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (  # noqa: F401  deepseek_v4 reaches apply_attention_mhc through this module
     apply_attention_mhc,
 )
