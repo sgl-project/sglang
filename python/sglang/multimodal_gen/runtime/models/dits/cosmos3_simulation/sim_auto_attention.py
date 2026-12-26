@@ -633,6 +633,30 @@ def _pad_bshd(tensor: torch.Tensor, length: int) -> torch.Tensor:
     return tensor.contiguous()
 
 
+def try_replay_fa4(q, k, v, history, captions, mask: ReplayMask) -> torch.Tensor | None:
+    """Fuse the current/ring/caption concatenations with FA4 padding."""
+    if (
+        not isinstance(mask, ReplayFa4Mask)
+        or not q.is_cuda
+        or q.size(1) != mask.q_len
+        or k.size(1) + history[0].size(1) + captions[0].size(1) != mask.kv_len
+    ):
+        return None
+    from sglang.kernels.ops.diffusion import try_pack_replay_qkv
+
+    inputs = try_pack_replay_qkv(
+        q, k, v, history, captions, mask.padded_q_len, mask.padded_kv_len
+    )
+    if inputs is None:
+        return None
+    return _replay_fa4(*inputs, mask)
+
+
+def _replay_fa4(q, k, v, mask: ReplayFa4Mask) -> torch.Tensor:
+    out = fa4_block_sparse_attention(q, k, v, sparsity=mask.sparsity)
+    return out[:, : mask.q_len]
+
+
 def replay_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: ReplayMask
 ) -> torch.Tensor:
@@ -643,13 +667,12 @@ def replay_attention(
             f"q={tuple(q.shape)}, k={tuple(k.shape)}, plan=({mask.q_len}, {mask.kv_len})."
         )
     if isinstance(mask, ReplayFa4Mask):
-        out = fa4_block_sparse_attention(
+        return _replay_fa4(
             _pad_bshd(q, mask.padded_q_len),
             _pad_bshd(k, mask.padded_kv_len),
             _pad_bshd(v, mask.padded_kv_len),
-            sparsity=mask.sparsity,
+            mask,
         )
-        return out[:, : mask.q_len]
     out = flex_attention(
         _pad_bhsd(q, mask.padded_q_len),
         _pad_bhsd(k, mask.padded_kv_len),

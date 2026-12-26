@@ -56,6 +56,7 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_multiview import (
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_attention import (
     ReplayMask,
     replay_attention,
+    try_replay_fa4,
 )
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation.sim_auto_layout import (
     StreamItem,
@@ -370,14 +371,18 @@ def _replay_layer_attention(
         # its keys in the same order as in a full forward; the other rows are
         # zeros whose output is dropped below.
         q = q.new_zeros((batch_size, k.shape[1], *q.shape[2:])).index_copy_(1, rows, q)
-    # Key order is the plan's stream order: current chunk, ring, captions.
-    keys = torch.cat([k, history[0], captions[0]], dim=1)
-    values = torch.cat([v, history[1], captions[1]], dim=1)
-    out = replay_attention(q, keys, values, mask)
-    if sp_check is not None:
-        sp_check.compare(
-            shard, q=q, keys=keys, values=values, mask=mask, out=out, rows=rows
-        )
+    out = None
+    if shard is None and sp_check is None:
+        out = try_replay_fa4(q, k, v, history, captions, mask)
+    if out is None:
+        # Key order is the plan's stream order: current chunk, ring, captions.
+        keys = torch.cat([k, history[0], captions[0]], dim=1)
+        values = torch.cat([v, history[1], captions[1]], dim=1)
+        out = replay_attention(q, keys, values, mask)
+        if sp_check is not None:
+            sp_check.compare(
+                shard, q=q, keys=keys, values=values, mask=mask, out=out, rows=rows
+            )
     if rows is not None:
         out = out.index_select(1, rows)
     if shard is not None:

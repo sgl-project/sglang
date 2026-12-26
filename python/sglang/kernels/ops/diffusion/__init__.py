@@ -199,6 +199,7 @@ _EXPORTS: dict[str, str] = {
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
     "hunyuan_qkv_rope_pack": "rope.hunyuan_qkv_pack_triton",
+    "try_pack_replay_qkv": "layout.replay_qkv_triton",
     "joint_qkv_cat": "layout.joint_qkv_cat_triton",
     "can_use_ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
     "ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
@@ -640,6 +641,7 @@ _register(
 )
 _register("copy_head_groups", KernelBackend.TRITON)
 for _op, _symbol in (
+    ("pack_replay_qkv", "try_pack_replay_qkv"),
     ("varlen_pack_qkv", "fused_pack_qkv"),
     ("varlen_pack_segmented_qkv", "fused_pack_segmented_qkv"),
     ("varlen_scatter_to_padded", "fused_scatter_to_padded"),

@@ -473,5 +473,71 @@ def test_anima_modulation_reuse_respects_weight_epoch_and_budget():
             assert lookup(owner, owner.norms, embedded, temb) is None
 
 
+@pytest.mark.parametrize(
+    "tokens,padded_q,packed", [(780, 1024, True), (2340, 2560, False)]
+)
+@torch.inference_mode()
+def test_sim_auto_pack_replay_qkv(tokens, padded_q, packed):
+    from sglang.kernels.ops.diffusion import try_pack_replay_qkv
+    from sglang.multimodal_gen.runtime.models.dits.cosmos3_simulation import (
+        sim_auto_attention as attn,
+    )
+
+    def data(n, heads=8):
+        bits = torch.randint(
+            -32768, 32768, (1, n, heads, 128), device="cuda", dtype=torch.int16
+        )
+        return bits.view(torch.bfloat16)
+
+    q = data(tokens, 48 if packed else 32)[:, :, :32]
+    k, v = data(tokens), data(tokens)
+    history = data(4680), data(4680)
+    captions = data(269), data(269)
+    padded_kv = 5760 if packed else 7296
+
+    def check(inputs):
+        assert inputs is not None
+        streams = [
+            torch.cat([t, h, c], dim=1)
+            for t, h, c in zip((k, v), history, captions, strict=True)
+        ]
+        expected = [
+            attn._pad_bshd(q, padded_q),
+            *(attn._pad_bshd(x, padded_kv) for x in streams),
+        ]
+        for a, b in zip(inputs, expected, strict=True):
+            assert a.is_contiguous()
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+    args = (q, k, v, history, captions, padded_q, padded_kv)
+    check(try_pack_replay_qkv(*args))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = try_pack_replay_qkv(*args)
+    for x in (q, k, v, *history, *captions):
+        x.normal_()
+    graph.replay()
+    check(out)
+
+    mask = attn.ReplayFa4Mask(
+        object(), tokens, tokens + 4680 + 269, padded_q, padded_kv
+    )
+    with patch.object(attn, "fa4_block_sparse_attention", return_value=out[0]) as fa4:
+        actual = attn.try_replay_fa4(q, k, v, history, captions, mask)
+        check(fa4.call_args.args)
+        assert fa4.call_args.kwargs["sparsity"] is mask.sparsity
+        assert torch.equal(actual, q)
+        assert attn.try_replay_fa4(q[:, 1:], k, v, history, captions, mask) is None
+        fa4.assert_called_once()
+    assert try_pack_replay_qkv(q._neg_view(), *args[1:]) is None
+    assert try_pack_replay_qkv(*args[:-1], padded_kv - 128) is None
+    assert (
+        try_pack_replay_qkv(
+            q, k, v, history, (captions[0], captions[1].half()), padded_q, padded_kv
+        )
+        is None
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
