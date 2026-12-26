@@ -79,6 +79,7 @@ class TestHiSparseDecodeRemap(CustomTestCase):
             (1, 1, 3), dtype=torch.int32
         )
         coordinator._skip_first_backup = [True]
+        coordinator.ssd_tier = None
         out_loc = allocator.alloc(1)
         with patch("sglang.srt.managers.hisparse_coordinator._is_hip", False):
             for _ in range(2):
