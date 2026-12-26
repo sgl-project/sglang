@@ -394,6 +394,19 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+    if (
+        cfg.language_only
+        and cfg.attn_dp_size > 1
+        and cfg.encoder_transfer_backend == "zmq_to_scheduler"
+    ):
+        # The scheduler receiver waits for one delivery per TP rank, but an
+        # attention-DP request lives on one rank, so the wait never completes.
+        raise ValueError(
+            "--encoder-transfer-backend zmq_to_scheduler does not support "
+            "--attn-dp-size > 1 on a language-only server; set "
+            "--encoder-transfer-backend zmq_to_tokenizer on the encoder and "
+            "language servers."
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",
@@ -412,6 +425,7 @@ def handle_encoder_disaggregation(server_args: Any):
         "KimiK31ForConditionalGeneration",
         "MiMoV2ForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "MuseSparkForConditionalGeneration",
         *INKLING2_ARCHS,
@@ -419,8 +433,8 @@ def handle_encoder_disaggregation(server_args: Any):
         raise ValueError(
             f"Model type {model_arch} is not supported for encoder disaggregation. "
             f"Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
-            f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark, "
-            f"Inkling2."
+            f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, GLM LoopLM, "
+            f"MiniMax-M3, MuseSpark, Inkling2."
         )
 
     if (

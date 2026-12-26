@@ -231,7 +231,9 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
 
         layer = attn_module.attn_mqa
         if (
-            layer.tp_q_head_num != num_heads
+            getattr(layer, "loop_prefix_layer_id", None) is not None
+            or getattr(layer, "loop_split_decode", False)
+            or layer.tp_q_head_num != num_heads
             or layer.head_dim != 576
             or layer.v_head_dim != 512
         ):
@@ -342,10 +344,12 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
         sm_scale: float,
         topk_length: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
+        return_lse: bool = False,
         allow_small_heads: bool = False,
+        active_heads: Optional[int] = None,
         q_parts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         layer_id: Optional[int] = None,
-    ) -> torch.Tensor:
+    ):
         """`q_parts` (q_nope, q_rope) replaces `q_all`: the concatenation is then
         written straight into the head-padded query when padding is needed."""
         stash = self._fused_mla_q_stash
@@ -358,10 +362,14 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
         else:
             num_tokens, num_heads, head_dim = q_all.shape
             q_dtype = q_all.dtype
+        if active_heads is None:
+            active_heads = num_heads
+        # The compact kernel returns no LSE, which a dual-bank merge needs.
         use_small_heads = (
             allow_small_heads
+            and not return_lse
             and self.sparse_prefill_small_heads
-            and 0 < num_heads <= 32
+            and 0 < active_heads <= 32
             and head_dim in (512, 576)
             and kv_cache.dtype == torch.bfloat16
             and q_dtype == torch.bfloat16
@@ -370,9 +378,12 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
             and page_table_1.shape[-1] % 64 == 0
         )
 
-        # The compact kernel computes 8 or 32 heads out of a Q64 tile.
-        active_heads = 8 if num_heads <= 8 else 32
-        required_padding = 64 if use_small_heads else self.flashmla_sparse_head_padding
+        # Compact calls use Q64; native calls retain their existing padding.
+        required_padding = (
+            64
+            if use_small_heads
+            else (128 if self.device_sm_major >= 10 and num_heads > 64 else 64)
+        )
         need_padding = num_heads % required_padding != 0
         target_heads = required_padding if need_padding else num_heads
 
@@ -445,12 +456,12 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
                 kv_cache,
                 indices_input,
                 sm_scale,
-                active_heads,
+                8 if active_heads <= 8 else 32,
                 sink_input,
                 topk_length,
             )
         else:
-            o, _, _ = self._call_flash_mla_sparse_fwd(
+            o, _, lse = self._call_flash_mla_sparse_fwd(
                 q=q_input,
                 kv=kv_cache,
                 indices=indices_input,
@@ -460,8 +471,14 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
                 topk_length=topk_length,
             )
 
-        # Trim output back to original num_heads if we padded
+        # Trim output back to original num_heads if we padded. The LSE is
+        # [num_tokens, num_heads] and is trimmed with it; both slices are made
+        # contiguous because merge_state requires contiguous inputs.
         if need_padding:
-            o = o[:, :num_heads, :]
+            o = o[:, :num_heads, :].contiguous()
+            if return_lse:
+                lse = lse[:, :num_heads].contiguous()
 
+        if return_lse:
+            return o, lse
         return o

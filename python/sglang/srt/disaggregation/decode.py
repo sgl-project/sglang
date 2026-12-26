@@ -82,9 +82,9 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
-    is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
+    pd_kv_is_mla,
     poll_and_all_reduce,
     poll_and_all_reduce_pp,
     poll_and_all_reduce_with_staging,
@@ -93,6 +93,7 @@ from sglang.srt.disaggregation.utils import (
     setup_page_row_kv_args,
     setup_state_kv_args,
     state_indices_per_entry,
+    transfer_draft_kv_pool,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -647,7 +648,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.draft_kv_ring = draft_kv_ring
         self.corrector_context = corrector_context
         self.corrector_on_wire = corrector_on_wire
-        self.is_mla_backend = is_mla_backend(self.token_to_kv_pool)
+        self.is_mla_backend = pd_kv_is_mla(
+            self.token_to_kv_pool,
+            kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator),
+        )
         # Whether the last move_preallocated stopped on a full host staging pool.
         self.host_pool_blocked = False
         self.metadata_buffers = metadata_buffers
@@ -814,11 +818,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             kv_item_lens += device_kv_item_lens[c4_layer_num:]
             kv_data_mem_kinds += ["VRAM"] * len(device_kv_data_ptrs[c4_layer_num:])
         num_draft_entries = 0
-        if self.draft_token_to_kv_pool is not None:
+        draft_kv_pool = transfer_draft_kv_pool(storage, self.draft_token_to_kv_pool)
+        if draft_kv_pool is not None:
             # Draft KV shares target virtual ids. Unified target KV is transferred
             # with physical ids, so it needs a separate draft index vector.
             draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
-                self.draft_token_to_kv_pool.get_contiguous_buf_infos()
+                draft_kv_pool.get_contiguous_buf_infos()
             )
             kv_data_ptrs += draft_kv_data_ptrs
             kv_data_lens += draft_kv_data_lens
@@ -831,12 +836,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.kv_item_lens = kv_item_lens
         kv_args.num_draft_entries = num_draft_entries
         kv_args.draft_rows_dcp_collapsed = (
-            self.draft_token_to_kv_pool is not None
-            and self.draft_token_to_kv_pool.rows_are_dcp_collapsed
+            draft_kv_pool is not None and draft_kv_pool.rows_are_dcp_collapsed
         )
         kv_args.kv_layer_ids = build_kv_layer_ids(
             token_to_kv_pool=self.token_to_kv_pool,
-            draft_token_to_kv_pool=self.draft_token_to_kv_pool,
+            draft_token_to_kv_pool=draft_kv_pool,
             num_draft_entries=num_draft_entries,
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
             storage=storage,
@@ -1264,7 +1268,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             budget = self._admission_budget(
                 credit=None, extra_reserved_reqs=len(resumed_reqs)
             )
-            if not self.preallocator.admit_resume(req, budget):
+            if not self.preallocator.admit_resume(req, budget, clip=CLIP_MAX_NEW_TOKEN):
                 break
 
             resumed_reqs.append(req)
@@ -1868,6 +1872,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 total_prefix_len,
                 seq_len,
                 self.token_to_kv_pool.page_size,
+                allocator=self.token_to_kv_pool_allocator,
             )
 
         def _minimax_payload():
@@ -1887,6 +1892,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 total_prefix_len,
                 seq_len,
                 dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
+                allocator=self.token_to_kv_pool_allocator,
             )
 
         def _dsa_tail_payload():

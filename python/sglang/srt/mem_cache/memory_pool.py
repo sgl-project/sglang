@@ -4975,6 +4975,10 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "kv_scale_ue8m0", False)
 
     @property
+    def fp8_cast_on_write(self) -> bool:
+        return getattr(self.full_kv_pool, "fp8_cast_on_write", False)
+
+    @property
     def use_fp4_indexer(self) -> bool:
         return getattr(self.full_kv_pool, "use_fp4_indexer", False)
 

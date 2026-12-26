@@ -359,6 +359,11 @@ The `SGLANG_CUSTOM_MEM_POOL` environment variable enables the custom memory pool
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code> (disabled)</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**`MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER`**, **`MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER`**</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Mooncake's per-peer admission limits for its TCP transport, counted in transfer descriptors. Mooncake uses TCP for <code>mooncake_tcp</code> and whenever it finds no RDMA device. Mooncake 0.3.13 and 0.3.13.post1 default both to <code>1024</code> and can stop serving a decode rank after one overflow (<a href="https://github.com/kvcache-ai/Mooncake/pull/4063">kvcache-ai/Mooncake#4063</a>), so SGLang sets them when they are unset and sends each transfer in sequential batches small enough for every transfer thread to fit in the queue together.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>65535</code> (set by SGLang when unset)</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**`SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT`**</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Timeout (seconds) for receiving destination KV indices during request initialization</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`300`</td>

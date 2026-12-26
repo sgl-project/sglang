@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional, Tuple, Type
 
 import torch
@@ -55,6 +56,8 @@ class Fp4Indexer(Indexer):
         weights_raw: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        cos_sin_cache: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Reached from the merged no-RoPE K / head-gate GEMM only, whose gate is BF16.
         return q, indexer_head_gate(weights_raw, self.softmax_scale)
@@ -104,6 +107,8 @@ class Fp4Indexer(Indexer):
         weights: torch.Tensor,
         ks: torch.Tensor,
         ke: torch.Tensor,
+        *,
+        alloc_ctx=None,
     ) -> torch.Tensor:
         from deep_gemm import fp8_fp4_mqa_logits
 
@@ -112,14 +117,15 @@ class Fp4Indexer(Indexer):
         if q_fp4.shape[1] > num_heads:
             q_sf = torch.nn.functional.pad(q_sf, (0, q_fp4.shape[1] - num_heads))
         k, k_scale = kv
-        return fp8_fp4_mqa_logits(
-            (q_fp4, q_sf),
-            (k.view(torch.int8), k_scale.view(torch.int32)),
-            weights,
-            ks,
-            ke,
-            clean_logits=False,
-        )
+        with alloc_ctx if alloc_ctx is not None else nullcontext():
+            return fp8_fp4_mqa_logits(
+                (q_fp4, q_sf),
+                (k.view(torch.int8), k_scale.view(torch.int32)),
+                weights,
+                ks,
+                ke,
+                clean_logits=False,
+            )
 
     def _halops_prefill_topk(
         self,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass, field
 from functools import partial
@@ -318,6 +319,73 @@ def _swa_allocation_callbacks(allocator) -> dict:
     return dict(device_alloc_fn=allocator.alloc, device_free_fn=allocator.free)
 
 
+def _hybrid_swa_format_tag(full_layer_mapping: dict[int, int]) -> str:
+    """Name the storage format of a page that holds only these full layers."""
+    layers = repr(sorted(full_layer_mapping)).encode()
+    return "swa-full-" + hashlib.sha256(layers).hexdigest()[:12]
+
+
+def _hybrid_swa_full_entries(
+    *,
+    page_size: int,
+    full_kv_pool: Any,
+    full_layer_mapping: dict[int, int],
+    transfer_layer_id_max: int,
+    kv_host_size: Optional[float],
+    mtp_full_device_pools: tuple[Any, ...],
+) -> list[PoolEntry]:
+    """The full side of a hybrid-SWA host group: its KV anchor first, then the
+    index-key sidecars a DSA full pool carries, which a host or storage restore
+    must bring back with the latent KV or the indexer selects from stale keys."""
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    if isinstance(full_kv_pool, DSATokenToKVPool):
+        config = prepare_host_pool_config(
+            root=full_kv_pool,
+            full_layer_mapping=full_layer_mapping,
+            transfer_layer_id_max=transfer_layer_id_max,
+            transfer_page_size=page_size,
+            packed_draft_device_pools=mtp_full_device_pools,
+        )
+        kv_host_pool = build_kv_host_pool(
+            kv_pool=config.root,
+            page_size=page_size,
+            host_size=kv_host_size,
+            mtp_draft_device_pools=config.packed_draft_device_pools,
+            pool_label="full",
+        )
+        # The page holds only the full layers, while the same model served
+        # without the window sub-pool persists every layer under its name.
+        kv_host_pool.storage_format_tag = _hybrid_swa_format_tag(full_layer_mapping)
+        return _build_pool_entries(config=config, root_host_pool=kv_host_pool)
+
+    kv_host_pool = build_kv_host_pool(
+        kv_pool=full_kv_pool,
+        page_size=page_size,
+        host_size=kv_host_size,
+        mtp_draft_device_pools=mtp_full_device_pools,
+        pool_label="full",
+    )
+    if mtp_full_device_pools:
+        full_layer_mapping = with_packed_draft_layer_mapping(
+            full_layer_mapping,
+            transfer_layer_start=transfer_layer_id_max,
+            target_device_layer_num=full_kv_pool.layer_num,
+            draft_layer_num=len(mtp_full_device_pools),
+        )
+    return [
+        build_pool_entry(
+            name=PoolName.KV,
+            host_pool=kv_host_pool,
+            device_pool=full_kv_pool,
+            layer_mapping=full_layer_mapping,
+            transfer_layer_id_max=transfer_layer_id_max + len(mtp_full_device_pools),
+            is_anchor=True,
+            packed_draft_device_pools=mtp_full_device_pools,
+        )
+    ]
+
+
 def build_hybrid_swa_group(
     *,
     page_size: int,
@@ -347,13 +415,15 @@ def build_hybrid_swa_group(
             (full_kv_pool, *mtp_full_device_pools),
             mtp_swa_full_device_pools,
         )
-    kv_host_pool = build_kv_host_pool(
-        kv_pool=full_kv_pool,
+    full_entries = _hybrid_swa_full_entries(
         page_size=page_size,
-        host_size=kv_host_size,
-        mtp_draft_device_pools=mtp_full_device_pools,
-        pool_label="full",
+        full_kv_pool=full_kv_pool,
+        full_layer_mapping=full_layer_mapping,
+        transfer_layer_id_max=transfer_layer_id_max,
+        kv_host_size=kv_host_size,
+        mtp_full_device_pools=mtp_full_device_pools,
     )
+    kv_host_pool = full_entries[0].host_pool
     swa_host_pool = build_kv_host_pool(
         kv_pool=swa_kv_pool,
         page_size=page_size,
@@ -361,13 +431,6 @@ def build_hybrid_swa_group(
         mtp_draft_device_pools=mtp_swa_device_pools,
         pool_label="swa",
     )
-    if mtp_full_device_pools:
-        full_layer_mapping = with_packed_draft_layer_mapping(
-            full_layer_mapping,
-            transfer_layer_start=transfer_layer_id_max,
-            target_device_layer_num=full_kv_pool.layer_num,
-            draft_layer_num=len(mtp_full_device_pools),
-        )
     if mtp_swa_device_pools:
         swa_layer_mapping = with_packed_draft_layer_mapping(
             swa_layer_mapping,
@@ -377,16 +440,7 @@ def build_hybrid_swa_group(
         )
     group = HostPoolGroup(
         [
-            build_pool_entry(
-                name=PoolName.KV,
-                host_pool=kv_host_pool,
-                device_pool=full_kv_pool,
-                layer_mapping=full_layer_mapping,
-                transfer_layer_id_max=transfer_layer_id_max
-                + len(mtp_full_device_pools),
-                is_anchor=True,
-                packed_draft_device_pools=mtp_full_device_pools,
-            ),
+            *full_entries,
             build_pool_entry(
                 name=PoolName.SWA,
                 host_pool=swa_host_pool,
@@ -460,13 +514,21 @@ def _draft_swa_entry(
     )
 
 
+def _draft_has_window(pool: Any) -> bool:
+    from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+
+    return pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
+
+
 def _mtp_full_device_pools(params: CacheInitParams) -> tuple[Any, ...]:
-    # Each draft depth may use full or sliding-window attention.
-    return tuple(
-        pool.full_kv_pool
-        for pool in params.mtp_draft_device_pools
-        if pool.full_kv_pool.layer_num
-    )
+    # Each draft depth may use full or sliding-window attention; a draft pool
+    # with no window sub-pool (GLM LoopLM's NextN) is all full attention.
+    pools = []
+    for pool in params.mtp_draft_device_pools:
+        full_pool = pool.full_kv_pool if _draft_has_window(pool) else pool
+        if full_pool.layer_num:
+            pools.append(full_pool)
+    return tuple(pools)
 
 
 def _mtp_swa_device_pools(
@@ -475,7 +537,9 @@ def _mtp_swa_device_pools(
     return tuple(
         pool.swa_kv_pool
         for pool in params.mtp_draft_device_pools
-        if pool.swa_kv_pool.layer_num and pool.swa_uses_full_indices == full_indices
+        if _draft_has_window(pool)
+        and pool.swa_kv_pool.layer_num
+        and pool.swa_uses_full_indices == full_indices
     )
 
 
@@ -2662,9 +2726,30 @@ class _SwaStrategy(StackStrategy):
                 ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
                 ComponentType.SWA: host_pool_group.get_pool(PoolName.SWA),
             },
-            pools_desc="Full + SWA",
-            sidecars=_mtp_swa_sidecar_specs(host_pool_group),
+            pools_desc=" + ".join(
+                str(name).upper() for name in host_pool_group.entry_map
+            ),
+            sidecars=_full_index_sidecar_specs(host_pool_group)
+            + _mtp_swa_sidecar_specs(host_pool_group),
+            device_pool_names=_full_device_pool_names(kvcache.full_kv_pool),
         )
+
+
+def _full_index_sidecar_specs(group: HostPoolGroup) -> list[SidecarPoolSpec]:
+    # A DSA full side's index keys follow its KV indices and storage keys.
+    if PoolName.INDEXER not in group.entry_map:
+        return []
+    return [SidecarPoolSpec(pool_name=PoolName.INDEXER, indices_from_pool=PoolName.KV)]
+
+
+def _full_device_pool_names(full_kv_pool: Any) -> Optional[tuple[PoolName, ...]]:
+    """What a DSA full side exposes for host transfer, so a sidecar it grows
+    later cannot go unassembled unnoticed; None leaves other pools unchecked."""
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    if not isinstance(full_kv_pool, DSATokenToKVPool):
+        return None
+    return tuple(info.pool_name for info in full_kv_pool.get_device_pool_infos())
 
 
 class _MambaSwaStrategy(StackStrategy):

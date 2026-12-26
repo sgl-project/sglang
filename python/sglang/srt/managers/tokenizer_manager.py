@@ -1021,7 +1021,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 self.processor = _processor
                 self.tokenizer = get_tokenizer_from_processor(self.processor)
-                os.environ["TOKENIZERS_PARALLELISM"] = "false"
+                # Keep Rust tokenizers Rayon pool enabled when parallel prompt encoding is active;
+                # forked multimodal CPU workers disable it in _init_cpu_worker.
+                os.environ.setdefault(
+                    "TOKENIZERS_PARALLELISM",
+                    "true" if envs.SGLANG_PARALLEL_PROMPT_ENCODE.get() else "false",
+                )
         else:
             self.mm_processor = self.processor = None
 
@@ -1845,11 +1850,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         special_tokens_mask,
                     ) = await self._tokenize_texts(input_text, is_cross_encoder_request)
 
-        if contains_mm_input and get_disagg().language_model_only:
-            raise ValueError(
-                "Multimodal inputs are not supported when --language-model-only "
-                "is set; the encoder is not loaded. Restart without the flag."
-            )
+        if contains_mm_input:
+            if getattr(get_disagg(), "language_model_only", False) is True:
+                raise ValueError(
+                    "Multimodal inputs are not supported when --language-model-only "
+                    "is set; the encoder is not loaded. Restart without the flag."
+                )
+            if getattr(self.model_config, "is_lm_only", False) is True:
+                raise ValueError(
+                    "Multimodal inputs are not supported for a language-model-only "
+                    "checkpoint; the encoder is not loaded."
+                )
 
         # Reject audio early when audio_config is explicitly None (audio
         # tower disabled, e.g. gemma-4-31B-it); otherwise the audio items
@@ -2271,6 +2282,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "use /v1/systemone or max_new_tokens <= 1."
                 )
         input_len = len(input_ids) if input_ids is not None else 0
+        if (
+            isinstance(obj, GenerateReqInput)
+            and input_len == 0
+            and obj.input_embeds is None
+            and not obj.need_wait_for_mm_inputs
+            and obj.session_params is None
+            and not self.model_config.is_encoder_decoder
+        ):
+            raise ValueError(
+                "Input prompt is empty after tokenization; provide non-empty input."
+            )
         is_bidir = isinstance(obj, GenerateReqInput) and (
             obj.bidir_prefix_len not in (None, -1)
         )

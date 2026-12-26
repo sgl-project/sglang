@@ -256,6 +256,7 @@ class Glm4vPatchMerger(nn.Module):
         bias: bool = False,
         prefix: str = "",
         use_data_parallel: bool = False,
+        layer_norm_eps: float = 1e-6,
     ) -> None:
         super().__init__()
         self.hidden_size = d_model
@@ -267,7 +268,7 @@ class Glm4vPatchMerger(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("proj", prefix),
         )
-        self.post_projection_norm = LayerNorm(self.hidden_size)
+        self.post_projection_norm = LayerNorm(self.hidden_size, eps=layer_norm_eps)
         self.gate_up_proj = MergedColumnParallelLinear(
             input_size=self.hidden_size,
             output_sizes=[context_dim] * 2,

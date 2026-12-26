@@ -669,6 +669,9 @@ class MoEGate(nn.Module):
         self.rocm_router_max_tokens = (
             _hip_moe.router_max_tokens(self, config, is_hash_moe) if _is_hip else -1
         )
+        self.cublas_fp32_logits = _is_cuda and getattr(
+            config, "router_logits_cublas_fp32", False
+        )
 
     def forward(
         self,
@@ -686,6 +689,9 @@ class MoEGate(nn.Module):
                 None,  # bias
                 True,  # is_vnni
             )
+
+        if self.cublas_fp32_logits:
+            return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
 
         if get_exec().deterministic.enable_deterministic_inference:
             if _is_cuda or _is_hip:
@@ -2433,6 +2439,19 @@ class DeepseekV2MoE(nn.Module):
         )
 
 
+_MHA_FORWARD_METHODS = frozenset(
+    {
+        AttnForwardMethod.MHA,
+        AttnForwardMethod.MHA_CHUNKED_KV,
+        AttnForwardMethod.MHA_ONE_SHOT,
+        AttnForwardMethod.MHA_NPU,
+        AttnForwardMethod.MHA_ROCM,
+        AttnForwardMethod.MHA_ONE_SHOT_ROCM,
+        AttnForwardMethod.MHA_CHUNKED_KV_ROCM,
+    }
+)
+
+
 class DeepseekV2AttentionMLA(
     nn.Module,
     DeepseekMHAForwardMixin,
@@ -2501,7 +2520,8 @@ class DeepseekV2AttentionMLA(
         self.kv_cache_dtype = get_model().kv_cache_dtype
 
         # NOTE modification to rope_scaling must be done early enough, b/c e.g. Indexer needs it
-        if rope_scaling:
+        is_mrope = bool(rope_scaling and "mrope_section" in rope_scaling)
+        if rope_scaling and not is_mrope:
             rope_scaling["rope_type"] = "deepseek_yarn"
 
         # For tensor parallel attention
@@ -2546,6 +2566,9 @@ class DeepseekV2AttentionMLA(
         self.skip_topk = None
         self.next_skip_topk = None
         self.indexer = None
+        self.loop_force_mla = False
+        self.loop_return_topk = False
+        self.loop_query_buffer = None
         if self.use_dsa:
             # Refer: https://arxiv.org/abs/2603.12201 for more details.
             # skip_topk: when True, this layer will skip computation and reuse previous layer's topk indices.
@@ -2635,11 +2658,15 @@ class DeepseekV2AttentionMLA(
                 device=get_device().device,
             )
 
-            if rope_scaling and rope_scaling.get("apply_yarn_scaling", True):
+            if (
+                rope_scaling
+                and not is_mrope
+                and rope_scaling.get("apply_yarn_scaling", True)
+            ):
                 self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
         else:
             self.rotary_emb = None
-        self.use_deepseek_yarn_rope = rope_scaling is not None
+        self.use_deepseek_yarn_rope = rope_scaling is not None and not is_mrope
 
         self.attn_mqa = RadixAttention(
             self.num_local_heads,
@@ -2809,7 +2836,10 @@ class DeepseekV2AttentionMLA(
         self.current_attention_backend = attention_backend
 
         handler = AttentionBackendRegistry.get_handler(attention_backend)
-        return resolve_rocm_forward_method(handler(self, forward_batch))
+        forward_method = resolve_rocm_forward_method(handler(self, forward_batch))
+        if self.loop_force_mla and forward_method in _MHA_FORWARD_METHODS:
+            return AttnForwardMethod.MLA
+        return forward_method
 
     def op_prepare(self, state):
         state.attn_intermediate_state = self.forward_prepare(
@@ -3110,7 +3140,11 @@ class DeepseekV2DecoderLayer(nn.Module):
             rope_theta = config.rope_parameters["rope_theta"]
             assert rope_theta is not None, f"rope_theta not found in config: {config}"
             rope_type = config.rope_parameters.get("rope_type")
-            rope_scaling = config.rope_parameters if rope_type != "default" else None
+            rope_scaling = (
+                config.rope_parameters
+                if rope_type != "default" or "mrope_section" in config.rope_parameters
+                else None
+            )
         else:
             rope_theta = config.rope_theta
             rope_scaling = config.rope_scaling
