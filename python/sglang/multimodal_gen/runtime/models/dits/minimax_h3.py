@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor
 
@@ -335,6 +336,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "text_pos_info",
         "img_pos_for_infer_output_info",
         "local_embedding_layout",
+        "local_logits_layout",
         "packed_seq_params",
         "refiner_packed_seq_params",
         # pi-H3 DWD: also return the generated video rows' pixel-head features
@@ -3199,6 +3201,94 @@ def _reject_adaln_lora(names: list[str]) -> None:
     )
 
 
+def _sp_gather_modality_logits(
+    local_logits: torch.Tensor,
+    pos: torch.Tensor,
+    plan: dict | None,
+    *,
+    sp_group,
+    sp_ws: int,
+    sp_rank: int,
+    seq_len: int,
+) -> torch.Tensor:
+    """Gather only the valid rows of one modality across SP ranks, restoring
+    exact ``pos`` order with bitwise parity to full-sequence all_gather +
+    index_select."""
+    width = local_logits.shape[-1]
+    device = local_logits.device
+    if plan is None:
+        # Fallback for direct callers that did not precompute a host layout.
+        gathered = sp_group.all_gather(local_logits, dim=0)
+        return gathered.index_select(0, pos.to(device))
+
+    total = plan["total"]
+    if total == 0:
+        return local_logits.new_empty((0, width))
+
+    single_owner = plan["single_owner"]
+    if single_owner is not None:
+        if sp_rank == single_owner:
+            sl = plan["my_local_slice"]
+            if sl is not None:
+                out = local_logits[sl[0] : sl[1]].contiguous()
+            else:
+                out = local_logits.index_select(0, plan["my_local_idx"]).contiguous()
+        else:
+            out = torch.empty((total, width), dtype=local_logits.dtype, device=device)
+        dist.broadcast(
+            out, src=sp_group.ranks[single_owner], group=sp_group.device_group
+        )
+        if not plan["is_identity_order"]:
+            restored = torch.empty_like(out)
+            restored.index_copy_(0, plan["out_order"], out)
+            return restored
+        return out
+
+    if not plan.get("pack_before_gather", True):
+        gathered = sp_group.all_gather(local_logits, dim=0)
+        g_slice = plan["global_slice"]
+        if g_slice is not None:
+            return gathered[g_slice[0] : g_slice[1]]
+        return gathered.index_select(0, pos.to(device))
+
+    # Pack only valid rows on this rank into a uniform padded send buffer,
+    # all-gather across SP ranks, then strip padding and restore exact order.
+    max_rows = plan["max_rows"]
+    my_count = plan["my_count"]
+    sl = plan["my_local_slice"]
+    if my_count == max_rows and sl is not None:
+        send_buf = local_logits[sl[0] : sl[1]].contiguous()
+    elif my_count == max_rows:
+        send_buf = local_logits.index_select(0, plan["my_local_idx"])
+    else:
+        send_buf = torch.empty(
+            (max_rows, width), dtype=local_logits.dtype, device=device
+        )
+        if my_count:
+            if sl is not None:
+                send_buf[:my_count].copy_(local_logits[sl[0] : sl[1]])
+            else:
+                send_buf[:my_count].copy_(
+                    local_logits.index_select(0, plan["my_local_idx"])
+                )
+    recv_buf = torch.empty(
+        (sp_ws * max_rows, width), dtype=local_logits.dtype, device=device
+    )
+    dist.all_gather_into_tensor(recv_buf, send_buf, group=sp_group.device_group)
+    counts = plan["per_rank_counts"]
+    parts = [
+        recv_buf[r * max_rows : r * max_rows + cnt]
+        for r, cnt in enumerate(counts)
+        if cnt
+    ]
+    packed_out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+    if not plan["is_identity_order"]:
+        restored = torch.empty_like(packed_out)
+        restored.index_copy_(0, plan["out_order"], packed_out)
+        return restored
+    return packed_out
+
+
 class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin):
     _aliases = (
         "MiniMaxH3Transformer3DModel",
@@ -4633,29 +4723,75 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 # condition rows have no frames to predict
                 live = update_mask.view(-1).to(device).bool()
                 dwd_features = dwd_features[live]
+        # Preserve the full-row output GEMM (and therefore its numerical
+        # contract), but transmit only live modality rows across SP ranks and
+        # defer TP column gathers until after dead text/padding rows are gone.
         if sp_ws > 1:
             from sglang.multimodal_gen.runtime.distributed.parallel_state import (
                 get_sp_group,
             )
 
-            video_width = video_logits.shape[-1]
-            logits = get_sp_group().all_gather(
-                torch.cat((video_logits, audio_logits), dim=-1), dim=0
-            )
-            video_logits, audio_logits = logits.split(
-                (video_width, logits.shape[-1] - video_width), dim=-1
-            )
+            sp_group = get_sp_group()
+            sp_rank = ring_rank * ulysses_ws + ulysses_rank
+            logits_layout = kwargs.get("local_logits_layout")
+            if (
+                logits_layout is not None
+                and logits_layout.get("seq_len") == seq_len
+                and logits_layout.get("world_size") == sp_ws
+                and logits_layout.get("rank") == sp_rank
+            ):
+                video_plan = logits_layout["video"]
+                audio_plan = logits_layout["audio"]
+            else:
+                from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
+                    _build_local_logits_layout,
+                )
 
-        # Preserve the full-row output GEMM (and therefore its numerical
-        # contract), but defer TP column gathers until after dead text/padding
-        # rows have been removed. For hybrid TP+Ulysses, the preceding SP row
-        # gather also carries only the TP-local output width.
-        video_logits = video_logits.index_select(0, infer_out_pos.to(device))
-        if self.arch.audio_enabled:
-            audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+                if (
+                    not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    built = _build_local_logits_layout(
+                        seq_len=seq_len,
+                        infer_out_pos=infer_out_pos.detach().cpu(),
+                        audio_pos=audio_pos.detach().cpu(),
+                        world_size=sp_ws,
+                        rank=sp_rank,
+                        device=device,
+                    )
+                    video_plan = built["video"] if built is not None else None
+                    audio_plan = built["audio"] if built is not None else None
+                else:
+                    video_plan = audio_plan = None
+
+            video_logits = _sp_gather_modality_logits(
+                video_logits,
+                infer_out_pos,
+                video_plan,
+                sp_group=sp_group,
+                sp_ws=sp_ws,
+                sp_rank=sp_rank,
+                seq_len=seq_len,
+            )
+            if self.arch.audio_enabled:
+                audio_logits = _sp_gather_modality_logits(
+                    audio_logits,
+                    audio_pos,
+                    audio_plan,
+                    sp_group=sp_group,
+                    sp_ws=sp_ws,
+                    sp_rank=sp_rank,
+                    seq_len=seq_len,
+                )
+            else:
+                audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))
         else:
-            # No audio rows (checked above) and no audio head.
-            audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))
+            video_logits = video_logits.index_select(0, infer_out_pos.to(device))
+            if self.arch.audio_enabled:
+                audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+            else:
+                # No audio rows (checked above) and no audio head.
+                audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))
         if get_tp_world_size() > 1:
             video_logits = tensor_model_parallel_all_gather(video_logits)
             if self.arch.audio_enabled:
