@@ -418,6 +418,8 @@ def column_parallel_g_matmul(
                 linear.weight,
                 get_parallel().tp_group.device_group,
                 workspace=sp_collective_gemm_workspace,
+                # The previous AG was followed by a row-parallel RS collective.
+                prior_collective=True,
             )[:num_tokens]
         else:
             group_name = get_parallel().tp_group.device_group.group_name
