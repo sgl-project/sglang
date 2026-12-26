@@ -39,6 +39,7 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
     handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
+    handle_xpu_attention_backend_compatibility,
 )
 from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
@@ -262,6 +263,7 @@ def handle_attention_backend_compatibility(server_args: Any):
         _check_xpu_dcp(server_args, model_config)
 
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
+    handle_xpu_attention_backend_compatibility(server_args)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 
