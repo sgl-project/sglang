@@ -330,6 +330,9 @@ class KVCacheEventRecorder:
     empty list, so callers never have to guard.
     """
 
+    # Subclasses that hash placements natively (e.g. Rust TreeCore) override this.
+    uses_native_hash: bool = True
+
     def __init__(
         self,
         *,

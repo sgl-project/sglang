@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.kv_events import (
     select_kv_publisher_dp_rank,
 )
 from sglang.srt.managers.io_struct import hook_custom_types, sock_send
+from sglang.srt.mem_cache.cpp_utils.native_hash import ensure_native_hash
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import is_unreachable_host
 
@@ -106,6 +107,11 @@ class SchedulerKvEventsPublisher:
                 self.storage_advertise_host = urlsplit(
                     owner_source["source_control_endpoint"]
                 ).hostname
+            if self._needs_native_hash():
+                # Python KV event recorders hash pages with the C++ native hash
+                # extension; load it at launch so missing OpenSSL headers fail
+                # before /health returns 200 instead of on the first request.
+                ensure_native_hash()
             self.kv_event_publisher = EventPublisherFactory.create(
                 kv_events_config,
                 select_kv_publisher_dp_rank(
@@ -115,6 +121,15 @@ class SchedulerKvEventsPublisher:
             )
             if owner_source is not None:
                 self._require_external_source()
+
+    def _needs_native_hash(self) -> bool:
+        recorder = getattr(self.tree_cache, "kv_events", None)
+        if recorder is None:
+            tree_core = getattr(self.tree_cache, "tree_core", None)
+            recorder = getattr(tree_core, "kv_events", None)
+        return bool(
+            recorder is not None and recorder.enabled and recorder.uses_native_hash
+        )
 
     def _require_external_source(self) -> None:
         """Fail at launch unless a subscriber on another host can reach the events."""

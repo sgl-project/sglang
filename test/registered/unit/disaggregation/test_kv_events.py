@@ -17,6 +17,7 @@ import time
 import unittest
 from collections import OrderedDict, deque
 from queue import Queue
+from types import SimpleNamespace
 from typing import get_args, get_type_hints
 from unittest.mock import patch
 
@@ -750,6 +751,126 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self._request(client)
         self._close_and_wait_for_release(client)
         self.assertFalse(self.publisher._pending_replays)
+
+
+class TestKvEventsNativeHashPrecondition(CustomTestCase):
+    @staticmethod
+    def _init_publisher(kv_events_config, tree_cache, *, attn_tp_rank=0):
+        from sglang.srt.managers.scheduler_components import kv_events_publisher
+
+        parallel = SimpleNamespace(
+            pp_rank=0,
+            attn_tp_rank=attn_tp_rank,
+            attn_cp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            dp_rank=0,
+        )
+        with (
+            patch.object(kv_events_publisher, "get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.disaggregation.kv_events.get_parallel",
+                return_value=parallel,
+            ),
+        ):
+            return kv_events_publisher.SchedulerKvEventsPublisher(
+                kv_events_config=kv_events_config,
+                tree_cache=tree_cache,
+                send_metrics_from_scheduler=None,
+                get_max_running_requests=lambda: 1,
+                max_total_num_tokens=1,
+                get_stats=lambda: None,
+            )
+
+    def test_init_fails_fast_when_native_hash_cannot_build(self):
+        """Startup fails before publisher creation when native hashing cannot build."""
+        from sglang.srt.managers.scheduler_components import kv_events_publisher
+        from sglang.srt.mem_cache.cpp_utils import native_hash
+        from sglang.srt.mem_cache.events import KVCacheEventRecorder
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        config = json.dumps({"publisher": "zmq"})
+        caches = (
+            ("radix_cache", RadixCache.create_simulated(enable_kv_cache_events=True)),
+            (
+                "unified_python_tree_core",
+                SimpleNamespace(
+                    storage_kv_events_enabled=False,
+                    tree_core=SimpleNamespace(
+                        kv_events=KVCacheEventRecorder(enabled=True, page_size=16)
+                    ),
+                ),
+            ),
+        )
+        self.addCleanup(native_hash._load_native_hash_module.cache_clear)
+        for name, tree_cache in caches:
+            with self.subTest(cache=name):
+                native_hash._load_native_hash_module.cache_clear()
+                with (
+                    patch.object(native_hash.sys, "platform", "linux"),
+                    patch.object(native_hash.sys, "byteorder", "little"),
+                    patch(
+                        "sglang.srt.utils.cpp_extension_loader."
+                        "load_extension_with_recovery",
+                        side_effect=OSError("openssl/sha.h: No such file"),
+                    ),
+                    patch.object(
+                        kv_events_publisher.EventPublisherFactory, "create"
+                    ) as create,
+                    self.assertRaisesRegex(RuntimeError, "libssl-dev"),
+                ):
+                    self._init_publisher(config, tree_cache)
+                create.assert_not_called()
+
+    def test_init_skips_native_hash_when_not_needed(self):
+        """Disabled events, non-publisher ranks, disabled radix caches, and recorders
+        that hash natively must not trigger C++ native hash compilation."""
+        from sglang.srt.managers.scheduler_components import kv_events_publisher
+        from sglang.srt.mem_cache.events import KVCacheEventRecorder
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        class _NativeHashingRecorder(KVCacheEventRecorder):
+            uses_native_hash = False
+
+        config = json.dumps({"publisher": "zmq"})
+        cases = (
+            ("events_disabled", None, 0, RadixCache.create_simulated()),
+            (
+                "non_publisher_rank",
+                config,
+                1,
+                RadixCache.create_simulated(enable_kv_cache_events=True),
+            ),
+            (
+                "radix_cache_disabled",
+                config,
+                0,
+                RadixCache.create_simulated(disable=True, enable_kv_cache_events=True),
+            ),
+            (
+                "native_hashing_recorder",
+                config,
+                0,
+                SimpleNamespace(
+                    storage_kv_events_enabled=False,
+                    tree_core=SimpleNamespace(
+                        kv_events=_NativeHashingRecorder(enabled=True, page_size=16)
+                    ),
+                ),
+            ),
+        )
+        for name, kv_events_config, attn_tp_rank, tree_cache in cases:
+            with self.subTest(case=name):
+                with (
+                    patch.object(
+                        kv_events_publisher, "ensure_native_hash"
+                    ) as ensure_hash,
+                    patch.object(kv_events_publisher.EventPublisherFactory, "create"),
+                ):
+                    self._init_publisher(
+                        kv_events_config, tree_cache, attn_tp_rank=attn_tp_rank
+                    )
+                ensure_hash.assert_not_called()
 
 
 if __name__ == "__main__":

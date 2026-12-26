@@ -665,6 +665,7 @@ class TestRustRecorderQueue(CustomTestCase):
             binding, enabled=True, page_size=2, lora_names=KvEventLoraNames()
         )
         self.assertIsInstance(recorder, KVCacheEventRecorder)
+        self.assertFalse(recorder.uses_native_hash)
         recorder.enqueue(stored())
         self.assertEqual(recorder.take(), [AllBlocksCleared(), stored()])
 
