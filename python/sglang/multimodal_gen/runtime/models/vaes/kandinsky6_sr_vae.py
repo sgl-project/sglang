@@ -426,7 +426,8 @@ def _can_tile_spatial_modulation(residual: torch.Tensor) -> bool:
         return False
     from sglang.kernels.arch import current_arch
 
-    return current_arch().is_sm(10, 0) and (
+    arch = current_arch()
+    return (arch.is_sm(10, 0) or arch.is_sm(10, 3)) and (
         not torch.distributed.is_initialized()
         or torch.distributed.get_world_size() == 1
     )
