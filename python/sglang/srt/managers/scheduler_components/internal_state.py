@@ -140,24 +140,8 @@ class SchedulerInternalStateController:
         accept_length = self._average_accept_length()
         if accept_length is not None:
             state["avg_spec_accept_length"] = accept_length
-        if (
-            scheduler.spec_algorithm.is_dflash_family()
-            and scheduler.draft_worker is not None
-        ):
-            info_record = scheduler.draft_worker.dump_info_records()
-            if info_record is not None:
-                state["dspark_info_record"] = info_record
-            if scheduler.spec_algorithm.is_dflash():
-                self._add_dflash_sparse_verify(state)
-
-    def _add_dflash_sparse_verify(self, state: Dict[str, Any]) -> None:
-        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
-
-        draft_worker = self.scheduler.draft_worker
-        if isinstance(draft_worker, DFlashWorkerV2):
-            sparse_verify_ct = draft_worker.sparse_verify_ct
-            if sparse_verify_ct is not None:
-                state["dflash_sparse_verify_ct"] = sparse_verify_ct
+        if scheduler.draft_worker is not None:
+            state.update(scheduler.draft_worker.extra_internal_state())
 
     def _add_lora(self, state: Dict[str, Any]) -> None:
         if not get_lora().enable_lora:

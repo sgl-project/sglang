@@ -433,10 +433,10 @@ not a particular kernel. You do not need to enable CUDA IPC to use GPU preproces
 `--mm-feature-transport` controls how preprocessed features reach the scheduler.
 Use `--mm-feature-transport=cuda_ipc` to reduce transfer latency at the cost of reserving a bounded GPU pool (`SGLANG_MM_FEATURE_CACHE_MB`, default `1024` MiB on the base GPU):
 
-- **Default behavior (`cpu`)**: Multimodal feature tensors are moved to CPU after processing to preserve GPU KV cache headroom.
+- **Default behavior (`cpu`)**: Multimodal feature tensors are moved to CPU after processing and passed to the scheduler over POSIX shared memory (`/dev/shm`) to preserve GPU KV cache headroom. When `--mm-preprocess-cache-size-mb` is enabled on a single-node single-tokenizer-worker colocated Linux deployment, admitted CPU features are promoted once into read-only `/dev/shm` segments (bounded to at most 25% of `/dev/shm` and mapped 1x across all TP scheduler ranks) so repeated history images in multi-turn conversations send only a small reference with zero per-request copy.
 - **With `--mm-feature-transport=cuda_ipc`**: Feature tensors stay in a bounded GPU pool shared over CUDA IPC, reducing device-to-host copy overhead and improving latency. When the scheduler's receive-time hot-queue GPU budget (`min(1024 MiB, SGLANG_MM_FEATURE_CACHE_MB)`) is full under deep request queues, overflow requests are staged directly from the IPC pool into pinned host memory so queued requests do not cause unbounded scheduler VRAM growth.
 
-Use `cuda_ipc` when you have sufficient GPU memory headroom for the pool (`--mem-fraction-static` sized accordingly) and want to minimize latency for multimodal inference.
+Use `--mm-feature-transport=cuda_ipc` when you have sufficient GPU memory headroom for the pool (`--mem-fraction-static` sized accordingly) and want to minimize latency for single-turn multimodal inference.
 
 #### Dynamic VRAM headroom under high concurrency
 
