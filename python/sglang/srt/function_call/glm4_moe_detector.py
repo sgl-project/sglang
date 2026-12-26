@@ -413,61 +413,8 @@ class Glm4MoeDetector(BaseFormatDetector):
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
 
-    def _get_value_type(self, func_name: str, key: str, tools: List[Tool]) -> str:
-        """Get parameter type from tool definition, with fallback to auto-detection.
-
-        Args:
-            func_name: Name of the function
-            key: Parameter name
-            tools: List of available tools
-
-        Returns:
-            Type string: 'string', 'number', 'object', 'array', or 'boolean'
-        """
-        arg_type = get_argument_type(func_name, key, tools)
-        if arg_type:
-            return arg_type
-
-        # Improved auto-detection type from value (best effort)
-        value_content = self._current_value.strip() if self._current_value else ""
-
-        if not value_content:
-            return "string"
-
-        # Try to parse as valid JSON first
-        try:
-            parsed = json.loads(value_content)
-            if isinstance(parsed, dict):
-                return "object"
-            elif isinstance(parsed, list):
-                return "array"
-            elif isinstance(parsed, bool):
-                return "boolean"
-            elif isinstance(parsed, (int, float)):
-                return "number"
-            # For string values, check if they look like numbers
-            elif isinstance(parsed, str):
-                if parsed.isdigit() or (
-                    parsed.startswith("-") and parsed[1:].isdigit()
-                ):
-                    return "number"
-                return "string"
-        except json.JSONDecodeError:
-            # Not valid JSON, try heuristic detection
-            first_char = value_content[0] if value_content else ""
-
-            if first_char.isdigit() or first_char in ["-", "."]:
-                return "number"
-            elif first_char in ["{", "["]:
-                return "object"
-            elif first_char in ['"', "'"]:
-                return "string"
-
-        # Default to string (safest fallback)
-        return "string"
-
     def _format_value_complete(
-        self, value: str, value_type: str, allows_null: bool = False
+        self, value: str, value_type: Optional[str], allows_null: bool = False
     ) -> str:
         """Format complete value based on type.
 
@@ -479,21 +426,24 @@ class Glm4MoeDetector(BaseFormatDetector):
         Returns:
             Properly formatted JSON value string
         """
+        if value_type is None:
+            # Match _parse_argument_pairs, including its non-JSON fallback.
+            parsed, valid = parse_arguments(value)
+            return json.dumps(parsed if valid else value, ensure_ascii=False)
         if value_type == "string":
             if allows_null and _is_json_null(value):
                 return "null"
             # Ensure proper JSON string formatting with quotes
             return json.dumps(value, ensure_ascii=False)
         elif value_type == "number":
-            try:
-                num = _convert_to_number(value.strip())
+            num = _convert_to_number(value.strip())
+            # _convert_to_number returns the input unchanged when it is not
+            # numeric, so an isinstance check is required: returning str(num)
+            # blindly would emit a bare, invalid JSON token (123abc).
+            if isinstance(num, (int, float)) and not isinstance(num, bool):
                 return str(num)
-            except (ValueError, AttributeError):
-                # Fallback to string if not a valid number
-                logger.warning(
-                    f"Failed to parse '{value}' as number, treating as string"
-                )
-                return json.dumps(str(value), ensure_ascii=False)
+            logger.warning(f"Failed to parse '{value}' as number, treating as string")
+            return json.dumps(str(value), ensure_ascii=False)
         else:
             # For object/array types, return as-is (should already be valid JSON)
             return value
@@ -543,8 +493,8 @@ class Glm4MoeDetector(BaseFormatDetector):
                     self._current_value = ""
                     self._xml_tag_buffer = ""
                     self._value_started = False
-                    # Determine and cache the value type at the start
-                    self._cached_value_type = self._get_value_type(
+                    # Only an explicit schema type is known before the first byte.
+                    self._cached_value_type = get_argument_type(
                         func_name, self._current_key, tools
                     )
                     self._cached_value_allows_null = (
@@ -558,7 +508,7 @@ class Glm4MoeDetector(BaseFormatDetector):
                     self._current_value += final_value
 
                     # Use cached value type for consistency
-                    value_type = self._cached_value_type or "string"
+                    value_type = self._cached_value_type
 
                     if self._value_started:
                         # Output any remaining content
@@ -595,9 +545,14 @@ class Glm4MoeDetector(BaseFormatDetector):
                     if not is_potential_closing:
                         content = self._xml_tag_buffer
                         # Use cached value type for consistency
-                        value_type = self._cached_value_type or "string"
+                        value_type = self._cached_value_type
 
-                        if value_type == "string":
+                        if value_type is None:
+                            # Wait for the complete value before deciding whether
+                            # to quote it (e.g. 123 vs 123abc).
+                            self._current_value += content
+                            self._xml_tag_buffer = ""
+                        elif value_type == "string":
                             # Delay only the prefix needed to distinguish JSON null
                             # from an ordinary nullable string such as "nullish".
                             if (
