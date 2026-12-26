@@ -2389,7 +2389,10 @@ class ModelRunner:
                 self.forward_pass_id,
                 forward_batch,
             ) as recorder_outputs,
-            get_forward().scoped(forward_batch=forward_batch),
+            get_forward().scoped(
+                forward_batch=forward_batch,
+                model_role=self.model_role,
+            ),
         ):
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
             if self.enable_elastic_ep:

@@ -1213,6 +1213,25 @@ class TestForwardFlags(_IsolatedServerArgs):
     """ctx.forward: contextvar-backed per-forward flags; scoped() restores,
     threads see defaults."""
 
+    def test_forward_batch_and_role_restore_together(self):
+        """A failed draft forward must restore the enclosing target batch and role."""
+        from sglang.srt.configs.model_execution import ModelRole
+        from sglang.srt.runtime_context import get_forward
+
+        reset_context()
+        fwd = get_forward()
+        target, draft = object(), object()
+        with fwd.scoped(forward_batch=target, model_role=ModelRole.TARGET):
+            with self.assertRaisesRegex(RuntimeError, "draft failed"):
+                with fwd.scoped(forward_batch=draft, model_role=ModelRole.DRAFT):
+                    self.assertIs(fwd.forward_batch, draft)
+                    self.assertIs(fwd.model_role, ModelRole.DRAFT)
+                    raise RuntimeError("draft failed")
+            self.assertIs(fwd.forward_batch, target)
+            self.assertIs(fwd.model_role, ModelRole.TARGET)
+        self.assertIsNone(fwd.forward_batch)
+        self.assertIsNone(fwd.model_role)
+
     def test_scoped_set_restore_and_nesting(self):
         from sglang.srt.runtime_context import get_forward
 

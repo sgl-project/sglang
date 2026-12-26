@@ -798,6 +798,8 @@ class ForwardFlags:
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
+        # The runner's ModelRole. Both target and draft can use TARGET_VERIFY.
+        "model_role": None,
         # Whether the FFN stage's MoE input is a contiguous attention-TP slice
         # of the DP shard (True) or the gathered full shard on every rank
         # (False). None means the stage did not declare it.
