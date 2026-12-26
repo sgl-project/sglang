@@ -331,6 +331,11 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
                 del probs
 
+        # TP sync can replace the local draw. Gather the logprob for the returned ID.
+        _trace_e2e_sampler("token_sync_enter")
+        self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
+        _trace_e2e_sampler("token_sync_returned")
+
         if return_logprob:
             if target_logprobs is not None:
                 logprobs = target_logprobs
@@ -343,10 +348,6 @@ class Sampler(nn.Module):
                 batch_next_token_ids,
             )
             logprob_result.write_output_to(logits_output)
-
-        _trace_e2e_sampler("token_sync_enter")
-        self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
-        _trace_e2e_sampler("token_sync_returned")
 
         if return_sampling_mask:
             assert sampling_mask_batch_indices is not None
