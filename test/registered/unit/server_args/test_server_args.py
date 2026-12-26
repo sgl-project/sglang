@@ -3991,6 +3991,7 @@ class TestPipelineParallelCompat(CustomTestCase):
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
+            enable_two_batch_overlap=False,
         )
         cfg.update(overrides)
         return SimpleNamespace(**cfg)
@@ -4055,6 +4056,39 @@ class TestPipelineParallelCompat(CustomTestCase):
             check_pipeline_parallel_compat(cfg)
             with self.assertRaisesRegex(AssertionError, "SGLANG_ENABLE_PP_SPEC"):
                 check_pipeline_parallel_compat(self._cfg(speculative_algorithm="EAGLE"))
+
+    def test_dflash_decodes_behind_the_pp_spec_gate(self):
+        relay_cfg = dict(
+            speculative_algorithm="DFLASH",
+            disaggregation_mode="null",
+            speculative_adaptive=False,
+            attn_dp_size=1,
+            ep_join_mode=None,
+        )
+        with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
+            check_pipeline_parallel_compat(self._cfg(**relay_cfg))
+        with patch.object(
+            validation_hook.envs.SGLANG_ENABLE_PP_SPEC, "get", return_value=True
+        ):
+            check_pipeline_parallel_compat(self._cfg(**relay_cfg))
+            # PD prefill keeps its own relay, and PD decode has no pipeline.
+            with self.assertRaisesRegex(AssertionError, "DFLASH PD prefill"):
+                check_pipeline_parallel_compat(
+                    self._cfg(**{**relay_cfg, "disaggregation_mode": "prefill"})
+                )
+            with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
+                check_pipeline_parallel_compat(
+                    self._cfg(**{**relay_cfg, "disaggregation_mode": "decode"})
+                )
+            with self.assertRaisesRegex(AssertionError, "DSPARK.*prefill"):
+                check_pipeline_parallel_compat(
+                    self._cfg(**{**relay_cfg, "speculative_algorithm": "DSPARK"})
+                )
+            # Its layer loop skips the target-layer captures.
+            with self.assertRaisesRegex(AssertionError, "two-batch-overlap"):
+                check_pipeline_parallel_compat(
+                    self._cfg(**{**relay_cfg, "enable_two_batch_overlap": True})
+                )
 
     def test_nextn_resolves_to_eagle_and_is_allowed(self):
         """`--speculative-algorithm NEXTN` has collapsed to EAGLE by the time the

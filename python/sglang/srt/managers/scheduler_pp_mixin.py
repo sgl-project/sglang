@@ -51,11 +51,18 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
+from sglang.srt.mem_cache.kv.track_slots import EMPTY_TRACKING
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_spec,
+    mamba_track_grid,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -148,12 +155,31 @@ def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Te
     return output.out_cache_loc
 
 
-def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
+def _pp_snapshot_forward_batch(
+    batch: ScheduleBatch, result: GenerationBatchResult
+) -> Optional[ScheduleBatch]:
     if batch.spec_algorithm.is_none():
         return None
     fwd_batch = batch.copy()
     fwd_batch.req_pool_indices = batch.req_pool_indices.clone()
+    if result.spec_verify_out_cache_loc is not None:
+        # Forward isolation put back the track slots the batch had before this
+        # verify; the relayed commit needs the ones the verify ran with, or none
+        # when it has nothing to track.
+        track_metadata = result.spec_verify_track_metadata
+        if track_metadata.indices is not None and not _pp_verify_may_cross_track(batch):
+            track_metadata = EMPTY_TRACKING
+        fwd_batch.state_track_metadata = track_metadata
     return fwd_batch
+
+
+def _pp_verify_may_cross_track(batch: ScheduleBatch) -> bool:
+    """Whether a row of this verify can cross a state-tracking boundary: it
+    accepts at most ``speculative_num_draft_tokens`` tokens past its committed
+    length, which moves only once the round's result is processed."""
+    grid = mamba_track_grid(batch.tree_cache.page_size)
+    near = grid - get_spec().speculative_num_draft_tokens
+    return any(req.kv.kv_committed_len % grid >= near for req in batch.reqs)
 
 
 def _pp_exchange_outputs_before_forward(
@@ -163,13 +189,17 @@ def _pp_exchange_outputs_before_forward(
     async_batch_depth: int,
 ) -> bool:
     """Extend microbatches launch first: they need nothing from the relay, and
-    exchanging first caps every stage at (pp_size - 1) / pp_size. A verify round
-    must exchange first or the ring deadlocks on its tree rebuild."""
+    exchanging first caps every stage at (pp_size - 1) / pp_size. A tree verify
+    round must exchange first or the ring deadlocks on its tree rebuild. A block
+    verify round (DFLASH) is laid out without a host synchronization, so it
+    launches first too."""
     if async_batch_depth > 0:
         return True
     if not spec_relay or is_last_rank or cur_batch is None:
         return False
-    return not (cur_batch.forward_mode.is_extend() or cur_batch.is_extend_in_batch)
+    if cur_batch.forward_mode.is_extend() or cur_batch.is_extend_in_batch:
+        return False
+    return not cur_batch.spec_algorithm.is_dflash()
 
 
 @dataclass
@@ -1425,18 +1455,23 @@ class SchedulerPPMixin:
             # next round's verify chain.
             tensor_dict["spec_accept_lens"] = result.accept_lens
             tensor_dict["spec_new_seq_lens"] = result.new_seq_lens
-            tensor_dict["spec_bonus_tokens"] = result.next_draft_input.bonus_tokens
+            if result.next_verify_chain is None:
+                # Without a drafted chain the bonus token alone roots the next
+                # round; a chain carries it in column 0.
+                tensor_dict["spec_bonus_tokens"] = result.next_draft_input.bonus_tokens
             if result.accept_index is not None:
                 # Relayed recurrent commits also need chain accept indices.
                 tensor_dict["spec_accept_index"] = result.accept_index
             if result.next_verify_chain is not None:
                 # Tail-drafted tree for the next verify round (root = bonus),
-                # with the topology its tokens were arranged by.
+                # with the topology its tokens were arranged by. A drafted
+                # block (DFLASH) is a chain and relays no topology.
                 tensor_dict["spec_next_chain"] = result.next_verify_chain
-                tensor_dict["spec_next_parents"] = result.next_verify_parent_list
-                tensor_dict["spec_next_top_scores"] = (
-                    result.next_verify_top_scores_index
-                )
+                if result.next_verify_parent_list is not None:
+                    tensor_dict["spec_next_parents"] = result.next_verify_parent_list
+                    tensor_dict["spec_next_top_scores"] = (
+                        result.next_verify_top_scores_index
+                    )
 
         # Draft extend runs only on the last stage, but every rank needs its relayed
         # output to fill PD auxiliary buffers.
@@ -1444,6 +1479,9 @@ class SchedulerPPMixin:
         if (
             draft_input is not None
             and not batch.spec_algorithm.is_dspark()
+            # The gated relay carries a DFLASH block; its draft input's
+            # EAGLE-shaped fields are empty.
+            and not (self._pp_spec_relay and batch.spec_algorithm.is_dflash())
             and draft_input.topk_p is not None
         ):
             tensor_dict["draft_topk_p"] = draft_input.topk_p.contiguous()
@@ -1805,9 +1843,9 @@ class SchedulerPPMixin:
             # no consumer reads, and storing it would seed the next verify
             # round with a token the model never emitted. The decode rounds
             # relay their own state, so the future_map stash is skipped.
-            if batch.contains_last_prefill_chunk:
-                from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
-
+            # A mixed chunk's decode rows did sample one and dropped their draft;
+            # its chunked row is filtered out before any verify round reads it.
+            if batch.contains_last_prefill_chunk or batch.forward_mode.is_mixed():
                 fwd_batch = (
                     mb_metadata.fwd_batch
                     if mb_metadata.fwd_batch is not None
@@ -1815,7 +1853,7 @@ class SchedulerPPMixin:
                 )
                 self._pp_spec_set_relay(
                     batch,
-                    PPSpecRelayInput.degenerate(
+                    self._pp_spec_relay_type(batch).degenerate(
                         rids=[req.rid for req in fwd_batch.reqs],
                         bonus_tokens=next_token_ids,
                         num_draft_tokens=get_spec().speculative_num_draft_tokens,
@@ -1945,8 +1983,7 @@ class SchedulerPPMixin:
         The relayed rows are labelled with the composition that ran the
         forward; the live microbatch may have been recomposed since, so they
         are folded in by rid rather than by position."""
-        from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
-
+        relay_type = self._pp_spec_relay_type(batch)
         num_draft_tokens = get_spec().speculative_num_draft_tokens
         chain = pp_outputs.tensors.get("spec_next_chain")
         if chain is None:
@@ -1954,19 +1991,31 @@ class SchedulerPPMixin:
             # keeps draft KV warm without proposing). The bonus token it
             # sampled must still become the next round's root: keeping the
             # old row would re-verify a token that was already accepted.
-            relayed = PPSpecRelayInput.degenerate(
+            relayed = relay_type.degenerate(
                 rids=fwd_rids,
                 bonus_tokens=pp_outputs["spec_bonus_tokens"],
                 num_draft_tokens=num_draft_tokens,
             )
         else:
-            relayed = PPSpecRelayInput(
+            relayed = relay_type(
                 rids=fwd_rids,
                 tokens=chain.to(torch.int64).reshape(len(fwd_rids), num_draft_tokens),
                 parents=pp_outputs.tensors.get("spec_next_parents"),
                 top_scores=pp_outputs.tensors.get("spec_next_top_scores"),
             )
         self._pp_spec_set_relay(batch, relayed)
+
+    @staticmethod
+    def _pp_spec_relay_type(batch: ScheduleBatch):
+        """The class of the rows a request carries between rounds: an EAGLE-style
+        tree, or the block DFLASH drafts."""
+        if batch.spec_algorithm.is_dflash():
+            from sglang.srt.speculative.dflash_info_v2 import DFlashPPRelayInput
+
+            return DFlashPPRelayInput
+        from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
+
+        return PPSpecRelayInput
 
     def _pp_spec_set_relay(self: Scheduler, batch: ScheduleBatch, relayed) -> None:
         """Attach rows labelled with the forward-time composition to the live
@@ -2004,6 +2053,18 @@ class SchedulerPPMixin:
         ).repeat(bs, 1)
         return parent_list, top_scores_index
 
+    def _pp_spec_prepare_verify_forward(self: Scheduler, batch: ScheduleBatch):
+        """The verify forward of a stage that holds no draft, from the verify
+        input `_pp_spec_rebuild_verify_input` left on the batch. Returns the
+        forward batch and whether it can run a CUDA graph."""
+        if batch.spec_algorithm.is_dflash():
+            return batch.spec_info.prepare_for_verify(batch, self.tp_worker)
+        from sglang.srt.speculative.eagle_utils import eagle_prepare_for_verify
+
+        return eagle_prepare_for_verify(
+            batch.spec_info, self.req_to_token_pool, batch, self.tp_worker
+        )
+
     def _pp_spec_rebuild_verify_input(self: Scheduler, batch: ScheduleBatch) -> None:
         """Rebuild batch.spec_info (EagleVerifyInput) from relayed per-request
         state, without a draft model.
@@ -2014,6 +2075,16 @@ class SchedulerPPMixin:
         first decode after prefill) carries a degenerate row -- bonus token
         plus zero drafts over a chain topology -- whose drafts simply get
         rejected, costing acceptance rate, not correctness."""
+        if batch.spec_algorithm.is_dflash():
+            # The relayed block is the verify input as it stands, and the
+            # decode preparation has sized its draft input for these rows.
+            if batch.spec_info.rids != [req.rid for req in batch.reqs]:
+                raise RuntimeError(
+                    "DFLASH pipeline-parallel relay rows do not match the batch "
+                    "they were prepared for."
+                )
+            return
+
         from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
         from sglang.srt.speculative.eagle_info import EagleVerifyInput
         from sglang.srt.speculative.eagle_utils import (
@@ -2444,7 +2515,7 @@ class SchedulerPPMixin:
                     linker_load_reqs=(
                         tuple(cur_batch.reqs) if cur_batch.pp_linker_load else None
                     ),
-                    fwd_batch=_pp_snapshot_forward_batch(cur_batch),
+                    fwd_batch=_pp_snapshot_forward_batch(cur_batch, result),
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),

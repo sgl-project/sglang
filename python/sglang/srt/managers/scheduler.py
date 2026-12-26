@@ -6787,29 +6787,25 @@ class Scheduler(
                     # returns pp_hidden_states_proxy_tensors for relay.
                     self.resolve_forward_inputs(batch, self.future_map)
                     if is_verify_round:
-                        from sglang.srt.speculative.eagle_utils import (
-                            eagle_prepare_for_verify,
-                        )
-
-                        # Isolation is load-bearing: eagle_prepare_for_verify
+                        # Isolation is load-bearing: the verify preparation
                         # mutates SB fields (forward_mode -> TARGET_VERIFY,
                         # input_ids, out_cache_loc); without the restore the
                         # next get_next_batch_to_run treats this decode batch
                         # as extend and re-merges it (duplicate reqs).
                         with self._forward_isolation(batch, overlap=False):
                             verify_forward_batch, can_run_cuda_graph = (
-                                eagle_prepare_for_verify(
-                                    batch.spec_info,
-                                    self.req_to_token_pool,
-                                    batch,
-                                    self.tp_worker,
-                                )
+                                self._pp_spec_prepare_verify_forward(batch)
                             )
                             batch_result = self.tp_worker.forward_batch_generation(
                                 batch=None,
                                 forward_batch=verify_forward_batch,
                                 pp_proxy_tensors=pp_proxy_tensors,
                                 is_verify=True,
+                            )
+                            # The verify's own slots: leaving the isolation
+                            # restores the earlier ones on the batch.
+                            batch_result.spec_verify_track_metadata = (
+                                batch.state_track_metadata
                             )
                         batch_result.can_run_cuda_graph = can_run_cuda_graph
                         # The isolation above restores batch.out_cache_loc, but
@@ -6849,7 +6845,13 @@ class Scheduler(
                     new_seq_lens = batch_result.new_seq_lens
                     # Extend rounds return batch.seq_lens itself; copying it back
                     # would block the scheduler until the whole forward has run.
-                    if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
+                    # So would a relayed block round's, and its lengths come back
+                    # to every stage with the relayed result.
+                    if (
+                        new_seq_lens is not None
+                        and new_seq_lens is not batch.seq_lens
+                        and not (is_verify_round and batch.spec_algorithm.is_dflash())
+                    ):
                         batch.seq_lens = new_seq_lens
                         if batch.seq_lens_cpu is not None:
                             batch.seq_lens_cpu = new_seq_lens.to("cpu")

@@ -52,6 +52,9 @@ from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_load
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
+    adopt_pp_aux_hidden_states,
+    relay_pp_aux_hidden_states,
+    relays_dflash_captures,
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -2049,6 +2052,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     def end_layer(self) -> int:
         return self._end_layer
 
+    @relays_dflash_captures
     @torch.no_grad()
     def forward(
         self,
@@ -2083,6 +2087,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
+        adopt_pp_aux_hidden_states(aux_hidden_states, pp_proxy_tensors)
         # Pass through decoder layers
         for layer_idx in range(self.start_layer, self.end_layer):
             layer = self.layers[layer_idx]
@@ -2112,7 +2117,9 @@ class Qwen3_5ForCausalLM(nn.Module):
                 )
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            return relay_pp_aux_hidden_states(
+                residual_batch.to_pp(hidden_states, forward_batch), aux_hidden_states
+            )
 
         hidden_states = residual_batch.final_norm(
             hidden_states,

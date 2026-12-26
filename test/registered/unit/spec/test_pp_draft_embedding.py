@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import torch
 from safetensors.torch import save_file
@@ -14,6 +15,7 @@ from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.pp_draft_embedding import (
     load_draft_embedding_from_checkpoint,
+    load_target_input_embedding,
     resolve_draft_embed_and_head,
     resolve_target_embed_and_head,
 )
@@ -193,6 +195,34 @@ class TestLoadDraftEmbeddingFromCheckpoint(CustomTestCase):
     def test_draft_without_embedding_fails_loudly(self):
         with self.assertRaises(ValueError):
             self._load(_Draft(with_embedding=False), "/nonexistent")
+
+    def _load_target(self, root):
+        model_config = SimpleNamespace(
+            vocab_size=VOCAB,
+            hf_text_config=SimpleNamespace(hidden_size=HIDDEN),
+            model_path=root,
+            revision=None,
+        )
+        return load_target_input_embedding(model_config, AUTO, dtype=torch.float32)
+
+    def test_target_embedding_loads_as_a_module_of_its_own(self):
+        expected = torch.randn(VOCAB, HIDDEN)
+        with tempfile.TemporaryDirectory() as root:
+            save_file({MAIN_KEY: expected}, os.path.join(root, "model.safetensors"))
+            embedding = self._load_target(root)
+        self._assert_loaded(embedding.weight, expected)
+
+    def test_quantized_target_embedding_fails_loudly(self):
+        for name, table in (
+            # Two values per byte, half the hidden width.
+            ("4-bit", torch.zeros(VOCAB, HIDDEN // 2, dtype=torch.uint8)),
+            # Same shape as a plain table; only the dtype tells them apart.
+            ("fp8", torch.zeros(VOCAB, HIDDEN, dtype=torch.float8_e4m3fn)),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                save_file({MAIN_KEY: table}, os.path.join(root, "model.safetensors"))
+                with self.assertRaisesRegex(ValueError, "quantized embedding"):
+                    self._load_target(root)
 
     def test_streamed_draft_embedding_is_reused_without_reopening_checkpoint(self):
         for target_owns_embedding in (False, True):

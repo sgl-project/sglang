@@ -31,7 +31,14 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateList,
+    RelaysDFlashCaptures,
+    adopt_pp_aux_hidden_states,
+    pp_relayed_aux_hidden_size,
+    relay_pp_aux_hidden_states,
+    relays_dflash_captures,
+)
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -690,6 +697,7 @@ class GptOssModel(nn.Module):
 
         self.layers_to_capture = []
 
+    @relays_dflash_captures
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -713,6 +721,7 @@ class GptOssModel(nn.Module):
         # Capture hidden-state boundaries: boundary 0 is the embedding output,
         # and boundary i + 1 is the output after transformer block i.
         aux_hidden_states = AuxHiddenStateList()
+        adopt_pp_aux_hidden_states(aux_hidden_states, pp_proxy_tensors)
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 layer = self.layers[i]
@@ -725,7 +734,9 @@ class GptOssModel(nn.Module):
                     else None,
                 )
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            return relay_pp_aux_hidden_states(
+                residual_batch.to_pp(hidden_states, forward_batch), aux_hidden_states
+            )
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if hidden_states.shape[0] != 0:
@@ -747,7 +758,7 @@ class GptOssModel(nn.Module):
         return hidden_states, aux_hidden_states
 
 
-class GptOssForCausalLM(nn.Module):
+class GptOssForCausalLM(nn.Module, RelaysDFlashCaptures):
     fall_back_to_pt_during_load = False
 
     _lora_pattern_moe = re.compile(
@@ -1371,16 +1382,20 @@ class GptOssForCausalLM(nn.Module):
                 self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
-            return
-
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
 
-        self.capture_aux_hidden_states = True
+        # Every pipeline stage captures its own layers and relays them on; the
+        # last stage hands the whole set to the draft.
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        self.pp_proxy_dspark_hidden_size = pp_relayed_aux_hidden_size(
+            self.config.hidden_size,
+            self.model.layers_to_capture,
+            self.model.start_layer,
+        )
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):

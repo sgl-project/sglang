@@ -9,7 +9,14 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateList,
+    RelaysDFlashCaptures,
+    adopt_pp_aux_hidden_states,
+    pp_relayed_aux_hidden_size,
+    relay_pp_aux_hidden_states,
+    relays_dflash_captures,
+)
 from sglang.srt.layers.layer_boundary import (
     NORM_QUANT_READOUT,
     append_stages,
@@ -773,6 +780,7 @@ class Qwen3Model(Qwen2Model):
             alt_stream=alt_stream,
         )
 
+    @relays_dflash_captures
     def forward(
         self,
         input_ids,
@@ -791,6 +799,7 @@ class Qwen3Model(Qwen2Model):
                 pp_proxy_tensors, forward_batch
             )
         aux_hidden_states = AuxHiddenStateList()
+        adopt_pp_aux_hidden_states(aux_hidden_states, pp_proxy_tensors)
         for i in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[i](
                 positions,
@@ -801,7 +810,9 @@ class Qwen3Model(Qwen2Model):
                 else None,
             )
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            return relay_pp_aux_hidden_states(
+                residual_batch.to_pp(hidden_states, forward_batch), aux_hidden_states
+            )
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm, skip_empty=True
         )
@@ -810,7 +821,7 @@ class Qwen3Model(Qwen2Model):
         )
 
 
-class Qwen3ForCausalLM(nn.Module):
+class Qwen3ForCausalLM(nn.Module, RelaysDFlashCaptures):
     # Startup weight-loading overlap; a subclass does not inherit it.
     supports_startup_weight_overlap = True
 
@@ -1018,18 +1029,22 @@ class Qwen3ForCausalLM(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
-            return
-
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
 
-        self.capture_aux_hidden_states = True
+        # Every pipeline stage captures its own layers and relays them on; the
+        # last stage hands the whole set to the draft.
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
         # SGLang captures "before layer i". To capture the hidden state after target
         # layer `k` (HF-style), we capture before layer `k + 1`.
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        self.pp_proxy_dspark_hidden_size = pp_relayed_aux_hidden_size(
+            self.config.hidden_size,
+            self.model.layers_to_capture,
+            self.model.start_layer,
+        )
 
 
 EntryClass = Qwen3ForCausalLM

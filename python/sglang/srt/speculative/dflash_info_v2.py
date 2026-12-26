@@ -4,10 +4,11 @@ import contextlib
 import functools
 import logging
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
@@ -17,8 +18,18 @@ from sglang.srt.mem_cache.allocation_sizing import (
     spec_decode_headroom_pages,
 )
 from sglang.srt.mem_cache.capacity import tokens_fit
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
+from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import is_pin_memory_available
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.tp_worker import TpModelWorker
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+_is_npu = is_npu()
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +142,13 @@ class DFlashDraftInputV2(SpecInput):
             return buf is None or buf.numel() < bs
 
         def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs or str(buf.device) != str(device)
+            if buf is None or buf.numel() < bs:
+                return True
+            # "cuda" names the current device, which a buffer reports by index.
+            target = torch.device(device)
+            return buf.device.type != target.type or (
+                target.index is not None and buf.device.index != target.index
+            )
 
         def grown_capacity(buf: Optional[torch.Tensor]) -> int:
             current = 0 if buf is None else int(buf.numel())
@@ -318,4 +335,147 @@ class DFlashDraftInputV2(SpecInput):
         )
         self.hidden_states = torch.cat(
             [self.hidden_states, spec_info.hidden_states], dim=0
+        )
+
+
+def prepare_block_verify_forward(
+    batch: ScheduleBatch,
+    target_worker: "TpModelWorker",
+    verify_input: DFlashVerifyInput,
+    draft_input: DFlashDraftInputV2,
+    *,
+    defer_metadata_init: bool = False,
+) -> tuple["ForwardBatch", bool]:
+    """The target forward that verifies one block, over ``batch.out_cache_loc``.
+    Returns the forward batch and whether it can run a CUDA graph."""
+    seq_lens_cpu, seq_lens_sum = batch.seq_lens_cpu, batch.seq_lens_sum
+    if seq_lens_cpu is not None:
+        # Verify host bound = committed prefix + one verify block (matches draft).
+        batch.seq_lens_cpu = seq_lens_cpu + verify_input.draft_token_num
+        batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+    elif draft_input.nxt_kv_lens_cpu is not None:
+        batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
+        batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
+    verify_forward_batch, can_run_cuda_graph = verify_input.prepare_for_verify(
+        batch, target_worker, defer_metadata_init=defer_metadata_init
+    )
+    batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
+    if not (_is_npu or defer_metadata_init):
+        verify_forward_batch.mark_forward_metadata_ready()
+    return verify_forward_batch, can_run_cuda_graph
+
+
+def block_accept_index(accept_lens: torch.Tensor, block_size: int) -> torch.Tensor:
+    """The verify steps each row accepts, [bs, block_size] padded with -1:
+    row i's block is steps ``i * block_size`` onwards of the verify forward."""
+    device = accept_lens.device
+    steps = _block_steps(block_size, device, torch.int32)
+    row_starts = torch.arange(
+        0, len(accept_lens) * block_size, block_size, dtype=torch.int32, device=device
+    )
+    return torch.where(
+        steps < accept_lens.unsqueeze(1), row_starts.unsqueeze(1) + steps, -1
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _block_steps(
+    block_size: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """The offsets of a block's steps, built once: every round reads them."""
+    return torch.arange(block_size, dtype=dtype, device=device)
+
+
+_PREPARE_BUFFERS = (
+    "_prepare_batch_seq_lens_cpu_buf",
+    "_prepare_cur_kv_lens_cpu_buf",
+    "_prepare_nxt_kv_lens_cpu_buf",
+    "_prepare_cur_kv_lens_gpu_buf",
+    "_prepare_nxt_kv_lens_gpu_buf",
+)
+
+
+class DFlashPPRelayInput(PPSpecRelayInput):
+    """DFLASH's rows between pipeline-parallel rounds: ``tokens`` is the block
+    the last stage drafted, [bs, block_size] with the bonus token in column 0.
+
+    Only the last stage holds the draft, and the earlier stages need a round's
+    block before they run their layers over it. So the last stage drafts the
+    next round's block right after it accepts the current one, and every stage
+    verifies the relayed block. A request fresh out of prefill carries the
+    degenerate row, whose drafts are rejected.
+    """
+
+    # The round's ordinary DFLASH draft input. Preparing the decode builds it,
+    # so every stage reserves the same KV slots for the block.
+    draft_input: Optional[DFlashDraftInputV2] = None
+    # The last draft input this relay prepared. The next round reuses its scratch
+    # buffers: they only grow, and a round reads only what it wrote itself.
+    _buffer_donor: Optional[DFlashDraftInputV2] = None
+
+    def prepare_for_decode(self, batch: ScheduleBatch) -> None:
+        # draft_worker_common imports this module.
+        from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
+
+        draft_input = make_draft_input_v2(
+            bonus_tokens=self.tokens[:, 0].contiguous(), new_seq_lens=batch.seq_lens
+        )
+        donor = self._buffer_donor
+        if donor is not None:
+            # The donor's round has been verified before this one is prepared,
+            # so its copies out of these buffers are done.
+            for name in _PREPARE_BUFFERS:
+                setattr(draft_input, name, getattr(donor, name))
+        draft_input.prepare_for_decode(batch)
+        self.draft_input = self._buffer_donor = draft_input
+
+    def filter_batch(
+        self, new_indices: torch.Tensor, new_indices_cpu: Optional[List[int]] = None
+    ) -> None:
+        super().filter_batch(new_indices, new_indices_cpu)
+        # Sized for the rows before the change; the next prepare rebuilds it.
+        self.draft_input = None
+
+    def merge_batch(self, other: PPSpecRelayInput) -> None:
+        super().merge_batch(other)
+        self.draft_input = None
+
+    def block_layout(
+        self, batch: ScheduleBatch, req_to_token: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Where the block verifies, [bs, block_size] each: its positions, from
+        the committed lengths onwards, and the KV slots reserved for them."""
+        bs, block_size = self.tokens.shape
+        prefix_lens = batch.seq_lens
+        positions = prefix_lens.unsqueeze(1) + _block_steps(
+            block_size, prefix_lens.device, torch.int64
+        )
+        cache_loc = assign_extend_cache_locs_func(
+            req_pool_indices=batch.req_pool_indices,
+            req_to_token=req_to_token,
+            start_offset=prefix_lens,
+            end_offset=prefix_lens + block_size,
+            batch_size=bs,
+            draft_token_num=block_size,
+            device=prefix_lens.device,
+        )
+        return positions, cache_loc.view(bs, block_size)
+
+    def prepare_for_verify(
+        self, batch: ScheduleBatch, target_worker: "TpModelWorker"
+    ) -> tuple["ForwardBatch", bool]:
+        """The verify forward of a stage that holds no draft."""
+        positions, cache_loc = self.block_layout(
+            batch, target_worker.model_runner.req_to_token_pool.req_to_token
+        )
+        batch.out_cache_loc = cache_loc.reshape(-1)
+        verify_input = DFlashVerifyInput(
+            draft_token=self.tokens.to(positions.device).reshape(-1),
+            positions=positions.reshape(-1),
+            draft_token_num=self.tokens.shape[1],
+            custom_mask=None,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+        return prepare_block_verify_forward(
+            batch, target_worker, verify_input, self.draft_input
         )

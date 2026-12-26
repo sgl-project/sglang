@@ -12,14 +12,18 @@ import json
 import logging
 import os
 import re
-from typing import Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import torch
 from torch import nn
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.layers.utils.common import PPMissingLayer
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -227,25 +231,69 @@ def load_draft_embedding_from_checkpoint(
             "this pipeline stage (https://github.com/sgl-project/sglang/issues/39634)."
         )
     param_name, param = found
-    if load_config.load_format == LoadFormat.DUMMY:
-        return param
+    _load_embedding_param(
+        param,
+        f"draft embedding {param_name}",
+        model_path,
+        revision=revision,
+        load_config=load_config,
+    )
+    return param
 
+
+def load_target_input_embedding(
+    model_config: ModelConfig, load_config: LoadConfig, *, dtype: torch.dtype
+) -> nn.Module:
+    """The target's input embedding as a module of its own, for a draft that
+    embeds with the target's table on a stage whose target does not hold it."""
+    embedding = VocabParallelEmbedding(
+        model_config.vocab_size,
+        model_config.hf_text_config.hidden_size,
+        params_dtype=dtype,
+    )
+    _load_embedding_param(
+        embedding.weight,
+        "the target's input embedding",
+        model_config.model_path,
+        revision=model_config.revision,
+        load_config=load_config,
+    )
+    return embedding
+
+
+def _load_embedding_param(
+    param: nn.Parameter,
+    what: str,
+    model_path: str,
+    *,
+    revision: Optional[str],
+    load_config: LoadConfig,
+) -> None:
+    if load_config.load_format == LoadFormat.DUMMY:
+        return
     folder, weight_files, use_safetensors = prepare_checkpoint_files(
         model_path, revision=revision, load_config=load_config
     )
     key, loaded = load_embedding_tensor(
         folder, weight_files, use_safetensors=use_safetensors
     )
+    # An FP8 table is floating point and full width, but needs its scale.
+    plain = loaded.is_floating_point() and loaded.element_size() > 1
+    if not plain or loaded.shape[-1] != param.shape[-1]:
+        raise ValueError(
+            f"Cannot load {what} from checkpoint key {key}: it is stored as "
+            f"{loaded.dtype} {tuple(loaded.shape)}, not a plain table of width "
+            f"{param.shape[-1]}. A quantized embedding is not supported here."
+        )
     weight_loader = getattr(param, "weight_loader", default_weight_loader)
     weight_loader(param, loaded)
     logger.info(
-        "Loaded draft embedding %s from checkpoint key %s %s for pipeline-parallel "
+        "Loaded %s from checkpoint key %s %s for pipeline-parallel "
         "speculative decoding.",
-        param_name,
+        what,
         key,
         tuple(loaded.shape),
     )
-    return param
 
 
 def resolve_draft_embed_and_head(

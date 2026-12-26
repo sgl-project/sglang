@@ -380,10 +380,15 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
             )
 
-    if cfg.pp_size != 1 and cfg.disaggregation_mode != "prefill":
+    if (
+        cfg.pp_size != 1
+        and cfg.disaggregation_mode != "prefill"
+        and not (envs.SGLANG_ENABLE_PP_SPEC.get() and cfg.disaggregation_mode == "null")
+    ):
         raise ValueError(
-            "DFLASH pipeline parallelism requires PD prefill; decode and "
-            "non-disaggregated serving require pp_size == 1."
+            "DFLASH pipeline parallelism requires PD prefill, or "
+            "SGLANG_ENABLE_PP_SPEC=1 for non-disaggregated serving; PD decode "
+            "requires pp_size == 1."
         )
 
     if cfg.speculative_draft_model_path is None:

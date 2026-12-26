@@ -38,7 +38,11 @@ from sglang.srt.layers.attention.vision import (
     VisionAttentionMetadata,
     prepare_vision_attention_metadata,
 )
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateList,
+    RelaysDFlashCaptures,
+    pp_relayed_aux_hidden_size,
+)
 from sglang.srt.layers.conv import Conv3dLayer
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -1392,7 +1396,7 @@ def check_not_image_generation_head(name: str) -> None:
     )
 
 
-class Qwen3VLForConditionalGeneration(nn.Module):
+class Qwen3VLForConditionalGeneration(nn.Module, RelaysDFlashCaptures):
     supports_cuda_vmm_feature_transport = True
     vision_weight_prefixes = ("visual.",)
     # Vision attention, position embedding and rotary are per temporal patch, so
@@ -1822,14 +1826,19 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             return hidden_states
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
-            return
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
-        self.capture_aux_hidden_states = True
+        # Every pipeline stage captures its own layers and relays them on; the
+        # last stage hands the whole set to the draft.
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
+        self.pp_proxy_dspark_hidden_size = pp_relayed_aux_hidden_size(
+            self.config.hidden_size,
+            self.model.layers_to_capture,
+            self.model.start_layer,
+        )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = VL_STACKED_MAPPING.mappings

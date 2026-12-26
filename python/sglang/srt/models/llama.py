@@ -30,7 +30,14 @@ from sglang.srt.distributed import (
     get_pp_indices,
 )
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateList,
+    RelaysDFlashCaptures,
+    adopt_pp_aux_hidden_states,
+    pp_relayed_aux_hidden_size,
+    relay_pp_aux_hidden_states,
+    relays_dflash_captures,
+)
 from sglang.srt.layers.dual_gemm import DualGemm
 from sglang.srt.layers.layer_boundary import (
     append_stages,
@@ -497,6 +504,7 @@ class LlamaModel(nn.Module):
             self.norm = PPMissingLayer(return_tuple=True)
         self.layers_to_capture = []
 
+    @relays_dflash_captures
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -518,6 +526,7 @@ class LlamaModel(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
+        adopt_pp_aux_hidden_states(aux_hidden_states, pp_proxy_tensors)
         for i in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[i](
                 positions,
@@ -529,7 +538,9 @@ class LlamaModel(nn.Module):
             )
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            return relay_pp_aux_hidden_states(
+                residual_batch.to_pp(hidden_states, forward_batch), aux_hidden_states
+            )
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm
         )
@@ -567,7 +578,7 @@ class LlamaModel(nn.Module):
         return self.embed_tokens
 
 
-class LlamaForCausalLM(nn.Module):
+class LlamaForCausalLM(nn.Module, RelaysDFlashCaptures):
     # Startup weight-loading overlap; a subclass does not inherit it.
     supports_startup_weight_overlap = True
 
@@ -926,16 +937,21 @@ class LlamaForCausalLM(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
-            return
-
         if layer_ids is None:
             raise ValueError(
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
 
-        self.capture_aux_hidden_states = True
+        # Every pipeline stage captures its own layers and relays them on; the
+        # last stage hands the whole set to the draft.
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        self.pp_proxy_dspark_hidden_size = pp_relayed_aux_hidden_size(
+            self.config.hidden_size,
+            self.model.layers_to_capture,
+            # A subclass's decoder without pipeline stages holds every layer.
+            getattr(self.model, "start_layer", 0),
+        )
 
 
 class Phi3ForCausalLM(LlamaForCausalLM):

@@ -2041,7 +2041,7 @@ class Envs:
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
-    # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
+    # (EAGLE/MTP, DFLASH). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
     SGLANG_ENABLE_PP_SPEC = EnvBool(False)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)

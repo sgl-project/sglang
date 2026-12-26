@@ -13,8 +13,10 @@ from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
+    DEFAULT_DRAFT_MODEL_DFLASH,
     DEFAULT_DRAFT_MODEL_EAGLE,
     DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST,
+    DEFAULT_TARGET_MODEL_DFLASH,
     DEFAULT_TARGET_MODEL_EAGLE,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -23,7 +25,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_cuda_ci(est_time=441, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=780, stage="extra-b", runner_config="4-gpu-h100")
 
 # topk=1 chains and a topk=2 tree: the relayed topology is constant for the
 # former and data-dependent for the latter, so both shapes are covered.
@@ -44,6 +46,9 @@ class TestPPSpecConsistency(CustomTestCase):
 
     model = DEFAULT_TARGET_MODEL_EAGLE
     max_tokens = 512
+    env = {}
+    # Extra server arguments of the pipeline-parallel run.
+    pp_args = []
 
     def _spec_args(self, shape: str):
         num_steps, topk, num_draft_tokens = SPEC_SHAPES[shape]
@@ -64,13 +69,14 @@ class TestPPSpecConsistency(CustomTestCase):
         other_args = self._spec_args(shape) + ["--mem-fraction-static", "0.7"]
         if pp_size > 1:
             other_args += ["--pp-size", str(pp_size), "--disable-overlap-schedule"]
+            other_args += self.pp_args
 
         process = popen_launch_server(
             self.model,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=other_args,
-            env={**os.environ, "SGLANG_ENABLE_PP_SPEC": "1"},
+            env={**os.environ, **self.env, "SGLANG_ENABLE_PP_SPEC": "1"},
         )
         try:
             metrics = run_eval(
@@ -158,6 +164,33 @@ class TestPPSpecHybridConsistency(TestPPSpecConsistency):
         self.skipTest("MTP drafts a chain")
 
 
+class TestPPSpecDFlashConsistency(TestPPSpecConsistency):
+    """DFLASH block draft: the draft conditions on hidden states captured on
+    every stage, and the last stage drafts the next round's block ahead."""
+
+    model = DEFAULT_TARGET_MODEL_DFLASH
+    # The DFlash draft derives a shorter context than the target.
+    env = {"SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1"}
+
+    def _spec_args(self, shape: str):
+        return [
+            "--trust-remote-code",
+            "--speculative-algorithm",
+            "DFLASH",
+            "--speculative-draft-model-path",
+            DEFAULT_DRAFT_MODEL_DFLASH,
+        ]
+
+    def test_pp_matches_non_pp_tree(self):
+        self.skipTest("DFLASH drafts a block")
+
+    def test_pp_matches_non_pp_with_async_batches(self):
+        # Rounds overlap in the pipeline, so a round's result outlives the
+        # buffers the last stage verified and drafted it in.
+        self.pp_args = ["--pp-async-batch-depth", "4"]
+        self._assert_matches("chain")
+
+
 class TestPPSpecGate(CustomTestCase):
     """The gate is off by default, and the combinations the relay cannot
     reproduce identically on every stage are rejected rather than silently
@@ -211,6 +244,13 @@ class TestPPSpecGate(CustomTestCase):
                 self._server_args(
                     speculative_algorithm="NGRAM", speculative_draft_model_path=None
                 ).check_server_args()
+            # DFLASH rides the same relay with its block.
+            self._server_args(
+                speculative_algorithm="DFLASH",
+                speculative_num_steps=None,
+                speculative_eagle_topk=None,
+                speculative_num_draft_tokens=None,
+            ).check_server_args()
             # PD prefill needs the RelayPayload draft fields the gated flow
             # does not carry.
             with self.assertRaises(AssertionError):

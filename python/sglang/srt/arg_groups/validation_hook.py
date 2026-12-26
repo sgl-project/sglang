@@ -332,7 +332,13 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     assert cfg.disable_overlap_schedule, (
         "Pipeline parallelism is not compatible with overlap schedule"
     )
-    if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
+    # DFLASH also decodes behind the gated relay, on a non-disaggregated server.
+    dflash_relay = (
+        cfg.speculative_algorithm == "DFLASH"
+        and envs.SGLANG_ENABLE_PP_SPEC.get()
+        and cfg.disaggregation_mode == "null"
+    )
+    if cfg.speculative_algorithm in ("DSPARK", "DFLASH") and not dflash_relay:
         assert cfg.disaggregation_mode == "prefill", (
             f"Pipeline parallel {cfg.speculative_algorithm} requires "
             "disaggregation-mode=prefill"
@@ -342,7 +348,7 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
             "PD prefill"
         )
     elif cfg.speculative_algorithm is not None:
-        assert (
+        assert dflash_relay or (
             cfg.speculative_algorithm.upper() == "EAGLE"
             and not cfg.enable_multi_layer_eagle
         ), (
@@ -350,8 +356,9 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
             "(non-multi-layer) speculative decoding"
         )
         if envs.SGLANG_ENABLE_PP_SPEC.get():
-            # The aggregate relay carries an EAGLE-shaped tree and only
-            # EAGLEWorkerV2 tail-drafts. PD prefill relays topk_p /
+            # The aggregate relay carries an EAGLE-shaped tree or a DFLASH
+            # block, drafted on the last stage for the next round by
+            # EAGLEWorkerV2 or DFlashWorkerV2. PD prefill relays topk_p /
             # topk_index / hidden states through RelayPayload; the gated
             # flow replaces that relay with its own and does not carry
             # those fields.
@@ -373,6 +380,12 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
             assert not cfg.enable_return_routed_experts, (
                 "SGLANG_ENABLE_PP_SPEC is not compatible with "
                 "--enable-return-routed-experts"
+            )
+            # The two-batch-overlap layer loop skips the target-layer captures
+            # the draft reads.
+            assert not (dflash_relay and cfg.enable_two_batch_overlap), (
+                "Pipeline parallel DFLASH is not compatible with "
+                "--enable-two-batch-overlap"
             )
         else:
             assert cfg.disaggregation_mode == "prefill", (

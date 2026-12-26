@@ -34,6 +34,10 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
 )
+from sglang.srt.layers.aux_hidden_states import (
+    PP_AUX_HIDDEN_STATES,
+    target_relays_dflash_captures,
+)
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.logits_processor import (
@@ -41,6 +45,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -99,7 +104,12 @@ from sglang.srt.speculative.dflash_draft_ring import (
 )
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_info_v2 import (
+    DFlashDraftInputV2,
+    DFlashPPRelayInput,
+    block_accept_index,
+    prepare_block_verify_forward,
+)
 from sglang.srt.speculative.dflash_sparse_verify import (
     DFlashSparseVerify,
     SparseSupport,
@@ -162,6 +172,7 @@ from sglang.srt.speculative.lilicorr_utils import (
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
+from sglang.srt.speculative.pp_draft_embedding import load_target_input_embedding
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
@@ -646,6 +657,16 @@ class _DominoDraftSampler:
         self.out[: bs * (self.block_size - 1)].copy_(proposals.reshape(-1))
 
 
+class _DraftedBlock(msgspec.Struct, frozen=True, kw_only=True):
+    """A block to verify. A block this worker drafted holds views of its step
+    buffers, which the next draft overwrites."""
+
+    tokens: torch.Tensor  # [bs, block_size], column 0 the bonus token
+    prefix_lens: torch.Tensor
+    window: VerifyWindow
+    ring_block_locs: Optional[torch.Tensor]
+
+
 class DFlashWorkerV2(BaseSpecWorker):
     """DFLASH speculative decoding worker (spec-v2).
 
@@ -654,6 +675,11 @@ class DFlashWorkerV2(BaseSpecWorker):
     """
 
     _hosts_draft: bool = True
+    # Decoding on the last pipeline stage: each round verifies the block the
+    # previous round drafted (`_forward_relayed_block`).
+    _drafts_ahead: bool = False
+    # The target's input embedding on a stage whose target does not hold it.
+    _pp_input_embedding: Optional[torch.nn.Module] = None
     # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
@@ -818,6 +844,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 getattr(self._target_worker.model_runner.model, "lm_head", None)
             )
             _validate_xpress_lm_head(target_head, self.xpress, self.draft_model.config)
+        self._drafts_ahead = (
+            get_parallel().pp_size > 1 and get_disagg().disaggregation_mode == "null"
+        )
+        if self._drafts_ahead:
+            self._load_pp_input_embedding()
         self.selector = self.draft_model.candidate_selector
         # Before the scheduler sizes the KV pools, so they account for the hot head copy.
         self._bind_hot_vocab()
@@ -965,15 +996,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             mask_token_id=self._mask_token_id_override,
         )
         target_model = self._target_worker.model_runner.model
-        self._noise_embed_scale = (
-            float(target_model.get_dflash_noise_embedding_scale())
-            if hasattr(target_model, "get_dflash_noise_embedding_scale")
-            else 1.0
-        )
+        self._noise_embed_scale = self._resolve_noise_embed_scale()
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
         if hasattr(self.draft_model, "configure_embed_dtype"):
-            emb = _resolve_dflash_embedding_module(self.draft_model, target_model)
+            emb = self._input_embedding_module()
             with draft_model_scope():
                 self.draft_model.configure_embed_dtype(unwrap_lora_layer(emb))
         if get_parallel().tp_rank == 0:
@@ -1354,6 +1381,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        if self._drafts_ahead:
+            self._check_drafts_ahead_support()
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1873,9 +1902,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
         """Call inside the draft TP scope: the sampler's collectives span that group."""
         target_model = self._target_worker.model_runner.model
-        embedding = unwrap_lora_layer(
-            _resolve_dflash_embedding_module(self.draft_model, target_model)
-        )
+        embedding = unwrap_lora_layer(self._input_embedding_module())
         if self._full_embed_gpu is not None:
             # As the noise embedding: a borrowed one may use target-wide collectives.
             embedding = functools.partial(
@@ -2248,6 +2275,87 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         return self.model_runner.token_to_kv_pool_allocator.full_to_swa_index_mapping
 
+    def _input_embedding_module(self):
+        """The table the draft embeds its block with."""
+        if self._pp_input_embedding is not None:
+            return self._pp_input_embedding
+        return _resolve_dflash_embedding_module(
+            self.draft_model, self._target_worker.model_runner.model
+        )
+
+    def _resolve_noise_embed_scale(self) -> float:
+        """What turns the embedding module's output into the raw table rows the
+        draft was trained on, for a target whose module scales them."""
+        target_model = self._target_worker.model_runner.model
+        if self._pp_input_embedding is not None or not hasattr(
+            target_model, "get_dflash_noise_embedding_scale"
+        ):
+            # This worker's own copy of the table returns the raw rows.
+            return 1.0
+        return float(target_model.get_dflash_noise_embedding_scale())
+
+    def _load_pp_input_embedding(self) -> None:
+        """The draft runs on the last pipeline stage and the target's input
+        embedding lives on the first, so a draft that embeds with the target's
+        table gets a copy of it here."""
+        target_runner = self._target_worker.model_runner
+        embedding = _resolve_dflash_embedding_module(
+            self.draft_model, target_runner.model
+        )
+        if isinstance(embedding, PPMissingLayer):
+            self._pp_input_embedding = load_target_input_embedding(
+                target_runner.model_config,
+                target_runner.load_config,
+                dtype=target_runner.dtype,
+            ).to(self.device)
+
+    def _check_drafts_ahead_support(self) -> None:
+        """A relayed block comes back after other microbatches' rounds, without
+        what its draft left on this worker for its own accept. An XPress draft
+        leaves nothing, but has not been run this way."""
+        unsupported = [
+            name
+            for name, used in (
+                ("a candidate selector", self.selector is not None),
+                (
+                    "a Domino or transformer-corrector draft",
+                    self._is_domino or self.corrector is not None,
+                ),
+                ("a LiLiCorr head", self.lilicorr is not None),
+                ("an XPress head", self.xpress is not None),
+                ("a DSpine draft", hasattr(self.draft_model, "prepare_refinement")),
+                ("a confidence-scheduled verify", self._verify_planner is not None),
+                ("a bound megakernel", self._megakernel_dflash_runtime is not None),
+            )
+            if used
+        ]
+        if unsupported:
+            raise ValueError(
+                "DFLASH decoding under pipeline parallelism does not support "
+                + ", ".join(unsupported)
+                + "."
+            )
+        target_model = self._target_worker.model_runner.model
+        if not target_relays_dflash_captures(target_model):
+            raise ValueError(
+                f"{type(target_model).__name__} does not relay the DFLASH target "
+                "layers of its earlier pipeline stages to the last one."
+            )
+
+    def _check_relayed_captures(self, pp_proxy_tensors) -> None:
+        """The earlier stages' captures arrive as wide as the target counted
+        them; anything else would hand the draft a part of its target layers."""
+        target_model = self._target_worker.model_runner.model
+        expected = target_model.get_pp_proxy_dspark_hidden_size()
+        relayed = pp_proxy_tensors.tensors.get(PP_AUX_HIDDEN_STATES)
+        width = 0 if relayed is None else relayed.shape[-1]
+        if width != expected:
+            raise RuntimeError(
+                f"{type(target_model).__name__} relayed DFLASH target layers "
+                f"{width} wide from its earlier pipeline stages; the draft "
+                f"needs {expected}."
+            )
+
     def _maybe_merge_trained_mask_embedding(self) -> None:
         """Merge a trained mask embedding (mask_embedding.pt) into the target table.
 
@@ -2280,7 +2388,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         target_model = self._target_worker.model_runner.model
-        embed_module = target_model.get_input_embeddings()
+        embed_module = (
+            self._pp_input_embedding
+            if self._pp_input_embedding is not None
+            else target_model.get_input_embeddings()
+        )
 
         if saved.get("per_position"):
             raise NotImplementedError(
@@ -2316,11 +2428,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _cache_full_embed_weight(self) -> None:
         if not get_parallel().attn_dp_enabled:
             return
-        embedding = unwrap_lora_layer(
-            _resolve_dflash_embedding_module(
-                self.draft_model, self._target_worker.model_runner.model
-            )
-        )
+        embedding = unwrap_lora_layer(self._input_embedding_module())
         # Reconstruct on the table's own group before DP ranks can go idle.
         self._full_embed_gpu = gather_draft_embedding(embedding)
 
@@ -3833,6 +3941,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._note_non_decode_step()
             self._wait_for_fused_hicache_load(batch)
+            if self._drafts_ahead:
+                self._check_relayed_captures(pp_proxy_tensors)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -3956,9 +4066,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
 
         draft_input = batch.spec_info
-        if not isinstance(draft_input, DFlashDraftInputV2):
+        if not isinstance(draft_input, (DFlashDraftInputV2, DFlashPPRelayInput)):
             raise RuntimeError(
-                "DFLASH spec-v2 expected DFlashDraftInputV2 state on the running batch."
+                "DFLASH spec-v2 expected DFlashDraftInputV2 or DFlashPPRelayInput "
+                "state on the running batch."
             )
 
         if batch.forward_mode.is_idle():
@@ -4028,15 +4139,147 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.get_device_module(self.device).current_stream()
         )
 
-        bs = len(batch.seq_lens)
-        device = self.device
         self._info_dumper.begin_step()
 
-        # --- 1) Draft a fixed block with the draft model.
-        target_model = self.target_worker.model_runner.model
-        embed_module = unwrap_lora_layer(
-            _resolve_dflash_embedding_module(self.draft_model, target_model)
+        if isinstance(draft_input, DFlashPPRelayInput):
+            return self._forward_relayed_block(
+                batch, draft_input, on_publish, pp_proxy_tensors
+            )
+        block = self._draft_block(
+            batch,
+            draft_input,
+            bonus_tokens=draft_input.bonus_tokens,
+            prefix_lens=batch.seq_lens,
+            prefix_lens_cpu=batch.seq_lens_cpu,
         )
+        return self._verify_block(batch, draft_input, block, on_publish=on_publish)
+
+    def _forward_relayed_block(
+        self,
+        batch: ScheduleBatch,
+        relay: DFlashPPRelayInput,
+        on_publish,
+        pp_proxy_tensors,
+    ) -> GenerationBatchResult:
+        """A decode round on the last pipeline stage. The earlier stages have
+        already run their layers over this round's block, so it is the one the
+        previous round drafted and relayed: verify it, then draft the next
+        round's block from the state just committed."""
+        draft_input = relay.draft_input
+        result = self._verify_block(
+            batch,
+            draft_input,
+            self._relayed_block(batch, relay),
+            on_publish=on_publish,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
+        if self._need_mamba_verify_commit:
+            # The earlier stages commit their recurrent state at the last
+            # accepted step, which they read from the accepted chain.
+            result.accept_index = block_accept_index(
+                result.accept_lens, int(self.block_size)
+            )
+        # The round's reservation covers this block too (`get_decode_ahead`),
+        # and bounds the committed lengths without reading them back.
+        ahead = self._draft_block(
+            batch,
+            draft_input,
+            bonus_tokens=result.next_draft_input.bonus_tokens,
+            prefix_lens=result.new_seq_lens,
+            prefix_lens_cpu=None,
+        )
+        # Copied: the next draft overwrites the block buffer. Column 0 is the
+        # bonus, so the chain alone roots the next round.
+        result.next_verify_chain = ahead.tokens.reshape(-1).clone()
+        self._detach_from_accept_buffers(result)
+        return result
+
+    def _detach_from_accept_buffers(self, result: GenerationBatchResult) -> None:
+        """Give ``result`` its own copies of what a verify leaves in this
+        worker's accept buffers. Those alternate between two rounds, and the
+        pipeline holds a round's result while later rounds run. The next draft
+        input is dropped: the relayed chain carries its bonus token."""
+        result.next_token_ids = result.next_token_ids.clone()
+        result.accept_lens = result.accept_lens.clone()
+        result.new_seq_lens = result.new_seq_lens.clone()
+        result.next_draft_input = None
+
+    def _relayed_block(
+        self, batch: ScheduleBatch, relay: DFlashPPRelayInput
+    ) -> _DraftedBlock:
+        """The block the previous round drafted, over this round's window."""
+        positions_2d, verify_out_cache_loc_2d = relay.block_layout(
+            batch, self.model_runner.req_to_token_pool.req_to_token
+        )
+        return _DraftedBlock(
+            tokens=relay.tokens.to(self.device),
+            prefix_lens=batch.seq_lens,
+            window=self._plan_block_window(
+                batch,
+                relay.draft_input,
+                prefix_lens=batch.seq_lens,
+                prefix_lens_cpu=batch.seq_lens_cpu,
+                positions_2d=positions_2d,
+                verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+            ),
+            ring_block_locs=(
+                None
+                if self.draft_kv_ring is None
+                else self.draft_kv_ring.block_locs(
+                    batch.req_pool_indices,
+                    positions_2d.reshape(-1),
+                    int(self.block_size),
+                )
+            ),
+        )
+
+    def _plan_block_window(
+        self,
+        batch: ScheduleBatch,
+        draft_input: DFlashDraftInputV2,
+        *,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: Optional[torch.Tensor],
+        positions_2d: torch.Tensor,
+        verify_out_cache_loc_2d: torch.Tensor,
+    ) -> VerifyWindow:
+        """The iteration's window -- the draft block, the verify and the
+        target-hidden KV writes all write it -- planned once."""
+        verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
+        return VerifyWindow(
+            positions_2d=positions_2d,
+            verify_cache_loc=verify_out_cache_loc,
+            verify_cache_loc_2d=verify_out_cache_loc_2d,
+            iteration_ids=self.target_worker.model_runner.runner_ids.plan(
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=prefix_lens,
+                seq_lens_cpu=(
+                    prefix_lens_cpu
+                    if prefix_lens_cpu is not None
+                    else draft_input.nxt_kv_lens_cpu
+                ),
+                write_virtual=verify_out_cache_loc,
+                read_extent=int(self.block_size),
+            ),
+        )
+
+    def _draft_block(
+        self,
+        batch: ScheduleBatch,
+        draft_input: DFlashDraftInputV2,
+        *,
+        bonus_tokens: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: Optional[torch.Tensor],
+    ) -> _DraftedBlock:
+        """Draft the block that follows ``bonus_tokens`` at ``prefix_lens``.
+        The backends plan from ``prefix_lens_cpu``, or without it from the
+        lengths ``draft_input`` reserved."""
+        bs = len(prefix_lens)
+        device = self.device
+
+        # --- 1) Draft a fixed block with the draft model.
+        embed_module = unwrap_lora_layer(self._input_embedding_module())
         lm_head = self._sampling_lm_head
         if lm_head is None or not (
             hasattr(lm_head, "weight")
@@ -4058,7 +4301,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         assert self._draft_seq_lens_cpu_buf is not None
 
         block_ids = self._draft_block_ids_buf[:bs]
-        prefix_lens = batch.seq_lens
         positions_2d = self._draft_block_positions_buf[:bs]
         verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
         ring_block_locs = None
@@ -4073,7 +4315,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         ring_block_locs
                     )
                 _prepare_dflash_draft_block_unchecked(
-                    bonus_tokens=draft_input.bonus_tokens.view(-1),
+                    bonus_tokens=bonus_tokens.view(-1),
                     prefix_lens=prefix_lens.view(-1),
                     req_pool_indices=batch.req_pool_indices.view(-1),
                     req_to_token=self.model_runner.req_to_token_pool.req_to_token,
@@ -4091,7 +4333,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     e,
                 )
                 block_ids.fill_(int(self._mask_token_id))
-                block_ids[:, 0].copy_(draft_input.bonus_tokens)
+                block_ids[:, 0].copy_(bonus_tokens)
                 torch.add(
                     prefix_lens.unsqueeze(1),
                     self._block_pos_offsets,
@@ -4110,7 +4352,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         else:
             block_ids.fill_(int(self._mask_token_id))
-            block_ids[:, 0].copy_(draft_input.bonus_tokens)
+            block_ids[:, 0].copy_(bonus_tokens)
             torch.add(
                 prefix_lens.unsqueeze(1),
                 self._block_pos_offsets,
@@ -4163,27 +4405,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
         positions = positions_2d.reshape(-1)
-        verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
-        # The iteration's window -- the draft block, the verify and the
-        # target-hidden KV writes all write it -- planned once.
-        iteration_ids = self.target_worker.model_runner.runner_ids.plan(
-            req_pool_indices=batch.req_pool_indices,
-            seq_lens=prefix_lens,
-            seq_lens_cpu=(
-                batch.seq_lens_cpu
-                if batch.seq_lens_cpu is not None
-                else draft_input.nxt_kv_lens_cpu
-            ),
-            write_virtual=verify_out_cache_loc,
-            read_extent=block_size,
+        window = self._plan_block_window(
+            batch,
+            draft_input,
+            prefix_lens=prefix_lens,
+            prefix_lens_cpu=prefix_lens_cpu,
+            positions_2d=positions_2d,
+            verify_out_cache_loc_2d=verify_out_cache_loc_2d,
         )
+        verify_out_cache_loc = window.verify_cache_loc
+        iteration_ids = window.iteration_ids
 
         seq_lens_cpu = self._draft_seq_lens_cpu_buf[:bs]
         if self.use_compact_draft_cache:
             # Rebuild the draft-local sliding-window view from committed target state.
             draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
             self._fill_compact_seq_lens_cpu_bound(
-                batch_seq_lens_cpu=batch.seq_lens_cpu,
+                batch_seq_lens_cpu=prefix_lens_cpu,
                 nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
                 out=seq_lens_cpu,
             )
@@ -4202,9 +4440,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Backend planning only needs a safe upper bound for the committed
             # prefix lengths, not the full allocator reservation length.
             draft_seq_lens = prefix_lens
-            if batch.seq_lens_cpu is not None:
+            if prefix_lens_cpu is not None:
                 # Host bound = committed prefix + one verify block.
-                seq_lens_cpu.copy_(batch.seq_lens_cpu)
+                seq_lens_cpu.copy_(prefix_lens_cpu)
                 seq_lens_cpu.add_(draft_block_size)
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
@@ -4491,6 +4729,36 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        return _DraftedBlock(
+            tokens=draft_tokens,
+            prefix_lens=prefix_lens,
+            window=window,
+            ring_block_locs=ring_block_locs,
+        )
+
+    def _verify_block(
+        self,
+        batch: ScheduleBatch,
+        draft_input: DFlashDraftInputV2,
+        block: _DraftedBlock,
+        *,
+        on_publish=None,
+        pp_proxy_tensors=None,
+    ) -> GenerationBatchResult:
+        """Verify ``block`` with the target, accept, and write the committed
+        rows' draft KV."""
+        bs = len(block.prefix_lens)
+        block_size = int(self.block_size)
+        draft_tokens = block.tokens
+        prefix_lens = block.prefix_lens
+        window = block.window
+        positions_2d = window.positions_2d
+        positions = positions_2d.reshape(-1)
+        verify_out_cache_loc = window.verify_cache_loc
+        verify_out_cache_loc_2d = window.verify_cache_loc_2d
+        iteration_ids = window.iteration_ids
+        ring_block_locs = block.ring_block_locs
+
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens, positions=positions_2d)
         )
@@ -4531,34 +4799,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch=batch,
                 layout=layout,
                 draft_tokens=draft_tokens,
-                verify_window=VerifyWindow(
-                    positions_2d=positions_2d,
-                    verify_cache_loc=verify_out_cache_loc,
-                    verify_cache_loc_2d=verify_out_cache_loc_2d,
-                    iteration_ids=iteration_ids,
-                ),
+                verify_window=window,
             )
             routed_experts_output = indexer_topk_output = None
             kv_weight_version_record = None
         else:
-            seq_lens_cpu_backup = batch.seq_lens_cpu
-            seq_lens_sum_backup = batch.seq_lens_sum
-            if seq_lens_cpu_backup is not None:
-                # Verify host bound = committed prefix + one verify block (matches draft).
-                verify_host_seq_lens = seq_lens_cpu_backup + block_size
-                batch.seq_lens_cpu = verify_host_seq_lens
-                batch.seq_lens_sum = int(verify_host_seq_lens.sum())
-            elif draft_input.nxt_kv_lens_cpu is not None:
-                batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
-                batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
-
-            verify_forward_batch, _ = verify_input.prepare_for_verify(
+            verify_forward_batch, _ = prepare_block_verify_forward(
                 batch,
                 self.target_worker,
+                verify_input,
+                draft_input,
                 defer_metadata_init=get_parallel().attn_dp_enabled,
             )
-            batch.seq_lens_cpu = seq_lens_cpu_backup
-            batch.seq_lens_sum = seq_lens_sum_backup
 
             # Mixed-round guard: an extend rank's raw counts disagree with the
             # verify batch's spec-scaled counts on the DP-gather layout; run
@@ -4566,11 +4818,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if get_parallel().attn_dp_enabled and batch.is_extend_in_batch:
                 verify_forward_batch.can_run_decode_cuda_graph = False
 
-            if not (_is_npu or get_parallel().attn_dp_enabled):
-                verify_forward_batch.mark_forward_metadata_ready()
             target_out = self.target_worker.forward_batch_generation(
                 batch=None,
                 forward_batch=verify_forward_batch,
+                pp_proxy_tensors=pp_proxy_tensors,
                 is_verify=True,
             )
             routed_experts_output = target_out.routed_experts_output
