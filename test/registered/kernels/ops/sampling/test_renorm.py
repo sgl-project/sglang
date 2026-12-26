@@ -184,6 +184,54 @@ def test_top_p_renorm_probs_support_and_sum(batch_size, vocab_size, scale, top_p
     assert torch.equal((renorm_prob > 0)[clear], expected[clear])
 
 
+def test_top_p_renorm_probs_triton_rounding_fallback():
+    """Rows whose rounded softmax sum falls below 1 - top_p still keep argmax."""
+    from sglang.kernels.ops.sampling.renorm_triton import top_p_renorm_probs_triton
+
+    torch.manual_seed(0)
+    probs_f32 = torch.softmax(
+        torch.randn(32, 32000, device="cuda:0", dtype=torch.float32), dim=-1
+    )
+    out_f32 = top_p_renorm_probs_triton(probs_f32, 1e-8)
+    torch.testing.assert_close(
+        out_f32.double().sum(dim=-1),
+        torch.ones(32, dtype=torch.float64, device="cuda:0"),
+        rtol=0,
+        atol=1e-5,
+    )
+    torch.multinomial(out_f32, 1)
+
+    probs_bf16 = torch.softmax(
+        torch.randn(32, 128256, device="cuda:0", dtype=torch.bfloat16) * 4.0, dim=-1
+    )
+    out_bf16 = top_p_renorm_probs_triton(probs_bf16, 5e-4)
+    torch.testing.assert_close(
+        out_bf16.double().sum(dim=-1),
+        torch.ones(32, dtype=torch.float64, device="cuda:0"),
+        rtol=0,
+        atol=1e-5,
+    )
+    torch.multinomial(out_bf16, 1)
+
+    probs_tie = torch.zeros(2, 4096, device="cuda:0", dtype=torch.float32)
+    probs_tie[0, [7, 42, 3000]] = 0.3
+    probs_tie[1, :] = 0.999 / 4096
+    out_tie = top_p_renorm_probs_triton(probs_tie, 1e-8)
+    torch.testing.assert_close(
+        out_tie[0, [7, 42, 3000]],
+        torch.full((3,), 1.0 / 3.0, device="cuda:0"),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert (out_tie[0] > 0).sum().item() == 3
+    torch.testing.assert_close(
+        out_tie.double().sum(dim=-1),
+        torch.ones(2, dtype=torch.float64, device="cuda:0"),
+        rtol=0,
+        atol=1e-5,
+    )
+
+
 def _flat_distribution(batch_size: int, vocab_size: int) -> torch.Tensor:
     """High-entropy rows: the regime where the float-atomic kernels return different bytes."""
     gen = torch.Generator(device="cuda:0").manual_seed(7)
