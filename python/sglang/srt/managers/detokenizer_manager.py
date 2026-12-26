@@ -250,7 +250,32 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             skip_list = [skip_list[i] for i in keep_idx]
             space_list = [space_list[i] for i in keep_idx]
 
-        if not getattr(self.tokenizer, "is_fast", False):
+        # Check the cheap, side-effect-free gates before touching the backend.
+        native_batch = (
+            getattr(self.tokenizer, "is_fast", False)
+            # This wrapper's _decode ignores spaces_between_special_tokens.
+            and type(self.tokenizer).__module__
+            == "transformers.tokenization_utils_tokenizers"
+            and type(self.tokenizer).__name__ == "TokenizersBackend"
+            and not getattr(self.tokenizer, "clean_up_tokenization_spaces", True)
+        )
+        if native_batch:
+            backend = getattr(self.tokenizer, "backend_tokenizer", None)
+            native_batch = type(backend).__module__.startswith(
+                "fastokens"
+            ) and callable(getattr(backend, "decode_batch", None))
+        if native_batch:
+            groups: Dict[bool, List[int]] = defaultdict(list)
+            for index, skip in enumerate(skip_list):
+                groups[skip].append(index)
+            decoded = [""] * len(ids_list)
+            for skip, indices in groups.items():
+                texts = backend.decode_batch(
+                    [ids_list[index] for index in indices], skip_special_tokens=skip
+                )
+                for index, text in zip(indices, texts):
+                    decoded[index] = text
+        elif not getattr(self.tokenizer, "is_fast", False):
             decoded = [
                 decode_without_hf_kwargs(self.tokenizer, ids, skip)
                 for ids, skip in zip(ids_list, skip_list)
