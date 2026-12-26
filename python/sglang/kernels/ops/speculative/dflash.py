@@ -17,7 +17,7 @@ def _prepare_dflash_mamba_commit_kernel(
     track_steps,
     prefix_stride: tl.constexpr,
     commit_stride: tl.constexpr,
-    batch_size: tl.constexpr,
+    batch_size,
     track_interval: tl.constexpr,
     HAS_TRACK: tl.constexpr,
     BLOCK: tl.constexpr,
