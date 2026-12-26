@@ -1,0 +1,2 @@
+M,model_dim,inter_dim,experts,topk,co_name
+64,7168,256,257,9,fmoe_dsr1_l64.co
