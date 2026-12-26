@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -57,7 +58,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION, is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_key_lens,
@@ -100,6 +101,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     next_power_of_2,
 )
+from sglang.srt.utils.nvtx_utils import profile_range
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
@@ -115,6 +117,49 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
+
+
+def _fia_mixed_split_enabled() -> bool:
+    if not envs.SGLANG_NPU_FIA_MIXED_SPLIT.get():
+        return False
+    try:
+        return torch_npu.npu.get_soc_version() == ASCEND_950_SOC_VERSION
+    except (AttributeError, RuntimeError):
+        logger.warning("Cannot identify the NPU, disabling FIA mixed split.")
+        return False
+
+
+def _mixed_fia(prefill_reqs: Optional[int], **kwargs):
+    """Run paged TND FIA on the prefill-first batch. This path does not request LSE."""
+    lengths = kwargs["actual_seq_lengths"]
+    if prefill_reqs is None or not 0 < prefill_reqs < len(lengths):
+        with profile_range("ascend.fia_mixed.single"):
+            return fused_infer_attention_score(**kwargs)
+
+    # Slice packed queries by token, but page tables and KV lengths by request.
+    n = prefill_reqs
+    end = int(lengths[n - 1])
+    query = kwargs.pop("query")
+    tables = kwargs.pop("block_table")
+    kv_lens = kwargs.pop("actual_seq_lengths_kv")
+    with profile_range("ascend.fia_mixed.split"):
+        with profile_range("ascend.fia_mixed.prefill"):
+            kwargs["actual_seq_lengths"] = lengths[:n]
+            prefill, _ = fused_infer_attention_score(
+                query=query[:end],
+                block_table=tables[:n],
+                actual_seq_lengths_kv=kv_lens[:n],
+                **kwargs,
+            )
+        with profile_range("ascend.fia_mixed.decode"):
+            kwargs["actual_seq_lengths"] = [int(x) - end for x in lengths[n:]]
+            decode, _ = fused_infer_attention_score(
+                query=query[end:],
+                block_table=tables[n:],
+                actual_seq_lengths_kv=kv_lens[n:],
+                **kwargs,
+            )
+        return torch.cat((prefill, decode)), None
 
 
 def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
@@ -584,6 +629,14 @@ class AscendAttnBackend(AttentionBackend):
         else:
             self.sparse_kv_manager = None
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
+        self.enable_fia_mixed_split = (
+            self.use_fia and not self.use_mla and _fia_mixed_split_enabled()
+        )
+        if speculative_step_id == 0:
+            logger.info(
+                "Ascend FIA mixed split is %s",
+                "enabled" if self.enable_fia_mixed_split else "disabled",
+            )
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -3154,7 +3207,24 @@ class AscendAttnBackend(AttentionBackend):
                             data[: forward_batch.global_num_token_non_padded_cpu]
                             for data in [q, k, v]
                         ]
-                    attn_output, _ = fused_infer_attention_score(
+                    fia = fused_infer_attention_score
+                    if forward_batch.forward_mode.is_mixed():
+                        split = (
+                            self.enable_fia_mixed_split
+                            and layer.attn_type == AttentionType.DECODER
+                            and not layer.is_cross_attention
+                            and (
+                                layer.sliding_window_size is None
+                                or layer.sliding_window_size < 0
+                            )
+                            and layer.tp_k_head_num > 0
+                            and layer.tp_q_head_num % layer.tp_k_head_num == 0
+                        )
+                        fia = partial(
+                            _mixed_fia,
+                            forward_batch.mixed_prefill_reqs if split else None,
+                        )
+                    attn_output, _ = fia(
                         query=q,
                         key=k_cache.view(
                             -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim

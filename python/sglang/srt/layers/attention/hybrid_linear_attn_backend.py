@@ -1866,6 +1866,9 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.extend_dummy_seqs_capped_by_req_pool = getattr(
             full_attn_backend, "extend_dummy_seqs_capped_by_req_pool", False
         ) or getattr(linear_attn_backend, "extend_dummy_seqs_capped_by_req_pool", False)
+        self.enable_fia_mixed_split = getattr(
+            full_attn_backend, "enable_fia_mixed_split", False
+        )
         # Breakable prefill CUDA graphs capture the linear extend when the linear
         # backend can run it on static tables (linear/kda_prefill_graph.py);
         # those tables follow the runner's captured-metadata contract.

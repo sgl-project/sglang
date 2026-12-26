@@ -1507,6 +1507,8 @@ class Envs:
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
+    # Opt in to separate prefill/decode FIA calls for mixed batches on supported SoCs.
+    SGLANG_NPU_FIA_MIXED_SPLIT = EnvBool(False)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).
