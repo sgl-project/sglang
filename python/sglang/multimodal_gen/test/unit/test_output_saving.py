@@ -517,3 +517,27 @@ def test_video_output_preserves_pinned_encoder(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda _: "/system/ffmpeg")
     monkeypatch.setattr(x264.imageio_ffmpeg, "get_ffmpeg_exe", lambda: "/pinned/ffmpeg")
     assert x264.resolve_ffmpeg_exe() == "/pinned/ffmpeg"
+
+
+def test_stored_png_reuses_only_block_layout(monkeypatch):
+    monkeypatch.setattr(png_encoder, "_stored_layout", (0, ()))
+    monkeypatch.setattr(png_encoder, "_thread_count", lambda: 4)
+    monkeypatch.setattr(
+        png_encoder.envs, "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG", False
+    )
+    rng = np.random.default_rng(43)
+    for _ in range(2):
+        frame = rng.integers(0, 256, size=(2048, 3072, 3), dtype=np.uint8)[:, ::-1]
+        data = png_encoder.encode_png(frame, None)
+        rows = np.zeros((2048, 1 + 3072 * 3), np.uint8)
+        rows[:, 1:] = frame.reshape(2048, -1)
+        assert data[41:-16] == zlib.compress(rows, 0)
+        np.testing.assert_array_equal(np.asarray(Image.open(io.BytesIO(data))), frame)
+        assert png_encoder._stored_layout[0] == rows.nbytes
+
+
+def test_stored_png_rejects_incompatible_layout():
+    payload = zlib.compress(bytes(4096), 0)
+    assert not png_encoder._stored_blocks(payload, 4095)
+    assert not png_encoder._stored_blocks(payload[:-1], 4096)
+    assert not png_encoder._stored_blocks(zlib.compress(bytes(4096)), 4096)
