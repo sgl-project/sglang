@@ -29,6 +29,7 @@ class SpeedBenchDataset(BaseDataset):
     category: Optional[str]
     output_len: int
     num_requests: int
+    use_raw_prompt: bool = False
 
     @classmethod
     def from_args(cls, args: Namespace) -> "SpeedBenchDataset":
@@ -42,6 +43,8 @@ class SpeedBenchDataset(BaseDataset):
             category=getattr(args, "speed_bench_category", None) or None,
             output_len=getattr(args, "speed_bench_output_len", 512),
             num_requests=args.num_prompts,
+            use_raw_prompt=getattr(args, "backend", None)
+            in ("sglang-oai-chat", "vllm-chat", "lmdeploy-chat"),
         )
 
     def load(
@@ -76,7 +79,11 @@ class SpeedBenchDataset(BaseDataset):
                     tokenize=True,
                     return_dict=False,
                 )
-                prompt = tokenizer.decode(prompt_ids)
+                # Chat endpoints apply their own template. Count its tokens here
+                # but send only the original user turn as message content.
+                prompt = (
+                    prompt_text if self.use_raw_prompt else tokenizer.decode(prompt_ids)
+                )
             except Exception:
                 prompt_ids = tokenizer.encode(prompt_text)
                 prompt = prompt_text

@@ -804,6 +804,33 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         for row in rows:
             self.assertIn(row.prompt_len, templated_lens)
 
+    def test_speed_bench_chat_backends_send_raw_turn(self):
+        dataset_path = self._write_speed_bench_jsonl()
+        with open(dataset_path) as f:
+            prompt = next(
+                row["turns"][0]
+                for row in map(json.loads, f)
+                if row["category"] == "mixed"
+            )
+        prompt_ids = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=False,
+        )
+        for backend in ("sglang-oai-chat", "vllm-chat", "lmdeploy-chat"):
+            with self.subTest(backend=backend):
+                args = make_args(
+                    dataset_name="speed-bench",
+                    dataset_path=dataset_path,
+                    backend=backend,
+                    speed_bench_category="mixed",
+                    num_prompts=1,
+                )
+                (row,) = get_dataset(args, self.tokenizer)
+                self.assertEqual(row.prompt, prompt)
+                self.assertEqual(row.prompt_len, len(prompt_ids))
+
     def test_speed_bench_category_filter(self):
         dataset_path = self._write_speed_bench_jsonl()
         args = make_args(
