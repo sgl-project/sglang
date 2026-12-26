@@ -29,7 +29,8 @@ use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
-    AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, RequestLog,
+    AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator,
+    RequestLogControl,
 };
 
 /// How long the listeners keep open connections after a drain's requests
@@ -50,8 +51,8 @@ pub(crate) struct CoreConfig {
     pub(crate) metadata: CoreMetadata,
     /// Request metrics, when `--enable-metrics` is on.
     pub(crate) metrics: Option<Arc<FrontendMetrics>>,
-    /// Request logging and crash-dump recording, when either is on.
-    pub(crate) request_log: Option<Arc<RequestLog>>,
+    /// Request logging, crash-dump recording and request dumps.
+    pub(crate) request_log: Option<Arc<RequestLogControl>>,
     /// The targets answering for the DP ranks this process does not host,
     /// which every multi-rank control operation fans out to alongside the
     /// local scheduler (see [`fanout`]). Empty means this process answers
@@ -189,7 +190,7 @@ pub(super) struct CoreInner {
     pub(super) instance_id: String,
     pub(super) generations: Generations,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
-    pub(super) request_log: Option<Arc<RequestLog>>,
+    pub(super) request_log: Option<Arc<RequestLogControl>>,
     /// The DP rank the local scheduler answers for, and the targets for the rest.
     pub(super) dp_rank: RankId,
     pub(super) peer_endpoints: Vec<Arc<dyn ControlTarget>>,

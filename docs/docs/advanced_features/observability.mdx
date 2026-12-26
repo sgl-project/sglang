@@ -32,9 +32,18 @@ To start dumping, use the following command to send a request to a server:
 ```bash Command
 python3 -m sglang.srt.managers.configure_logging --url http://localhost:30000 --dump-requests-folder /tmp/sglang_request_dump --dump-requests-threshold 100
 ```
-The server will dump the requests into a pickle file for every 100 requests.
+The server writes every 100 finished requests to a pickle file in the folder. Pass `--dump-requests-folder ""` to stop; requests short of the threshold are then not written.
 
-To replay the request dump, use `scripts/playground/replay_request_dump.py`.
+To replay the request dump, use `scripts/playground/replay_request_dump.py`:
+```bash Command
+python3 scripts/playground/replay_request_dump.py --host localhost --port 30000 --input-folder /tmp/sglang_request_dump --file-number 10
+```
+
+Both the Python server and the Rust server (`SGLANG_RUST_SERVER=1`) write these dumps. The Rust server's differ in three ways:
+
+- Images, videos and audio that a request names by URL or path are stored in the dump as the bytes the server fetched, so you can replay it where those URLs and paths do not resolve. The Python server stores the URL or path, as crash dumps of either server do.
+- A file is also written once its requests hold 1 GiB, whatever the threshold.
+- With `--attn-dp-size`, one command configures every rank, and each rank writes its own files to the folder. With `--dp-size`, each replica listens on its own port (`--port` plus its rank): send the command to each.
 
 ## Crash Dump and Replay
 Sometimes the server might crash, and you may want to debug the cause of the crash.

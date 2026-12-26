@@ -324,6 +324,9 @@ pub struct ServerArgs {
     pub metrics: Option<MetricsConfig>,
     /// Request logging (`--log-requests`); `None` logs no requests.
     pub request_log: Option<RequestLogConfig>,
+    /// What `/configure_logging` changes the request log and turns on the
+    /// request dumps from; `None` refuses those changes.
+    pub runtime_logging: Option<RuntimeLoggingConfig>,
     /// `--crash-dump-folder` is set: keep the requests a crash dump writes
     /// (Python owns the folder and the file; see `Server::crash_dump_snapshot`).
     pub crash_dump: bool,
@@ -409,6 +412,7 @@ impl ServerArgs {
         num_accelerators,
         metrics,
         request_log,
+        runtime_logging,
         crash_dump,
         server_added_custom_params,
     ))]
@@ -492,6 +496,7 @@ impl ServerArgs {
         num_accelerators: u32,
         metrics: Option<MetricsConfig>,
         request_log: Option<RequestLogConfig>,
+        runtime_logging: Option<RuntimeLoggingConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
     ) -> Self {
@@ -575,6 +580,7 @@ impl ServerArgs {
             num_accelerators,
             metrics,
             request_log,
+            runtime_logging,
             crash_dump,
             server_added_custom_params,
         }
@@ -662,6 +668,7 @@ impl Default for ServerArgs {
             num_accelerators: 0,
             metrics: None,
             request_log: None,
+            runtime_logging: None,
             crash_dump: false,
             server_added_custom_params: Vec::new(),
         }
@@ -1167,6 +1174,46 @@ impl RequestLogConfig {
             completion_fields,
             stdout,
             files,
+        }
+    }
+}
+
+/// What the request log and dump settings `/configure_logging` changes are
+/// built from. Python renders all of it at launch, so a change needs neither
+/// Python nor a scheduler that still answers.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct RuntimeLoggingConfig {
+    /// `--log-requests-level` and `--log-requests-format json`, which a change
+    /// that names neither keeps.
+    pub log_requests_level: i64,
+    pub json: bool,
+    /// Each `--log-requests-level`'s settings, in both formats.
+    pub modes: Vec<(i64, RequestLogConfig)>,
+    /// The module of the request class a dump holds, and the attributes of its
+    /// instances, each with its value as JSON in a normalized request that
+    /// sets none of them. The modes carry the rest of the class.
+    pub request_module: String,
+    pub request_defaults: Vec<(String, String)>,
+}
+
+#[pyo3::pymethods]
+impl RuntimeLoggingConfig {
+    #[new]
+    #[pyo3(signature = (*, log_requests_level, json, modes, request_module, request_defaults))]
+    fn py_new(
+        log_requests_level: i64,
+        json: bool,
+        modes: Vec<(i64, RequestLogConfig)>,
+        request_module: String,
+        request_defaults: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            log_requests_level,
+            json,
+            modes,
+            request_module,
+            request_defaults,
         }
     }
 }
