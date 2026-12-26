@@ -6,7 +6,10 @@ qwen2_action_expert.py. Both releases use the same 36-layer sparse action expert
 """
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import nn
@@ -22,6 +25,93 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from transformers.vision_utils import get_vision_position_ids
 
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+
+_prefix_runtime_ctx: ContextVar[tuple[Any, tuple[int, ...] | None]] = ContextVar(
+    "lingbot_vla_prefix_runtime_ctx", default=(None, None)
+)
+
+
+@contextmanager
+def lingbot_vla_prefix_runtime(
+    prefix_graph: Any = None, grid_thw_key: tuple[int, ...] | None = None
+):
+    token = _prefix_runtime_ctx.set((prefix_graph, grid_thw_key))
+    try:
+        yield
+    finally:
+        _prefix_runtime_ctx.reset(token)
+
+
+def is_sm100_or_sm103_device(device: torch.device | str | None) -> bool:
+    if device is None:
+        return False
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(dev)
+    return major == 10 and minor in (0, 3)
+
+
+def can_use_lingbot_vla_sm100_fast_path(
+    device: torch.device | str | None,
+    dtype: torch.dtype,
+    quality: str,
+    *,
+    is_robotwin: bool = False,
+) -> bool:
+    return (
+        not is_robotwin
+        and quality in ("lossless", "high")
+        and dtype == torch.bfloat16
+        and is_sm100_or_sm103_device(device)
+    )
+
+
+class _PackedKVCache(tuple):
+    """Tuple of per-layer (k, v) views backed by contiguous [L, B, S, HKV, D] buffers."""
+
+    k_all: torch.Tensor
+    v_all: torch.Tensor
+
+    def __new__(cls, k_all: torch.Tensor, v_all: torch.Tensor):
+        layers = int(k_all.shape[0])
+        obj = super().__new__(cls, ((k_all[i], v_all[i]) for i in range(layers)))
+        obj.k_all = k_all
+        obj.v_all = v_all
+        return obj
+
+
+def _pack_linears_zero_copy(
+    linears: tuple[nn.Linear, ...],
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Pack linear weights (and optional biases) into contiguous backing tensors and rebind views."""
+    w_packed = torch.cat([lin.weight.data for lin in linears], dim=0).contiguous()
+    offset = 0
+    for lin in linears:
+        rows = lin.weight.shape[0]
+        lin.weight.data = w_packed[offset : offset + rows]
+        offset += rows
+    if any(lin.bias is not None for lin in linears):
+        b_packed = torch.cat(
+            [
+                lin.bias.data
+                if lin.bias is not None
+                else torch.zeros(
+                    lin.weight.shape[0], device=w_packed.device, dtype=w_packed.dtype
+                )
+                for lin in linears
+            ],
+            dim=0,
+        ).contiguous()
+        offset = 0
+        for lin in linears:
+            rows = lin.weight.shape[0]
+            if lin.bias is not None:
+                lin.bias.data = b_packed[offset : offset + rows]
+            offset += rows
+    else:
+        b_packed = None
+    return w_packed, b_packed
 
 
 @dataclass(frozen=True)
@@ -81,7 +171,12 @@ class ReleaseVisionAttention(Qwen3VLVisionAttention):
             queries, keys, values = (
                 x.unflatten(0, (views, -1)).transpose(1, 2) for x in (q, k, v)
             )
-            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            backend = (
+                SDPBackend.CUDNN_ATTENTION
+                if getattr(self, "_sm100_cudnn_sdpa", False)
+                else SDPBackend.FLASH_ATTENTION
+            )
+            with sdpa_kernel(backend):
                 attended = F.scaled_dot_product_attention(queries, keys, values)
             attended = attended.transpose(1, 2).flatten(0, 1)
         else:
@@ -152,6 +247,10 @@ class PrefixModel(nn.Module):
             )
         self.current_shared_task_proj = nn.Linear(2 * width, width)
         self.future_shared_task_proj = nn.Linear(2 * width, width)
+        self._expert_config = expert
+        self._sm100_weights_packed = False
+        self._sm100_vision_cache: dict[tuple, tuple] = {}
+        self._sm100_boundary: torch.Tensor | None = None
 
     def _queries(self):
         def group(tokens):
@@ -174,6 +273,255 @@ class PrefixModel(nn.Module):
         )
         return torch.cat((current, future))[None]
 
+    def _ensure_sm100_packed_weights(self) -> None:
+        if self._sm100_weights_packed:
+            return
+        lm = self.qwen.language_model
+        for index, layer in enumerate(lm.layers):
+            a = layer.self_attn
+            w_qkv, _ = _pack_linears_zero_copy((a.q_proj, a.k_proj, a.v_proj))
+            a._sm100_qkv_w = w_qkv
+            if index + 1 < len(lm.layers):
+                w_gu, _ = _pack_linears_zero_copy(
+                    (layer.mlp.gate_proj, layer.mlp.up_proj)
+                )
+                layer.mlp._sm100_gu_w = w_gu
+        self._sm100_weights_packed = True
+
+    def _get_sm100_vision_meta(
+        self,
+        grid_thw_key: tuple[int, ...],
+        grids: torch.Tensor,
+        device: torch.device,
+        dtype: torch.dtype,
+    ):
+        cache_key = (grid_thw_key, device, dtype)
+        cached = self._sm100_vision_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        vision = self.qwen.visual
+        pos, (rope_cos, rope_sin) = _release_vision_positions(vision, grids)
+        grid_t, grid_h, grid_w = grid_thw_key[0], grid_thw_key[1], grid_thw_key[2]
+        merge = vision.spatial_merge_size
+        llm_t, llm_h, llm_w = grid_t, grid_h // merge, grid_w // merge
+        p_tokens = llm_t * llm_h * llm_w
+        cam_span = max(llm_t, llm_h, llm_w)
+        cam_advance = cam_span + 2
+        t_idx = (
+            torch.arange(llm_t, device=device)
+            .view(-1, 1, 1)
+            .expand(llm_t, llm_h, llm_w)
+            .reshape(-1)
+        )
+        h_idx = (
+            torch.arange(llm_h, device=device)
+            .view(1, -1, 1)
+            .expand(llm_t, llm_h, llm_w)
+            .reshape(-1)
+        )
+        w_idx = (
+            torch.arange(llm_w, device=device)
+            .view(1, 1, -1)
+            .expand(llm_t, llm_h, llm_w)
+            .reshape(-1)
+        )
+        cam_tpl = torch.empty((3, p_tokens + 2), device=device, dtype=torch.int64)
+        cam_tpl[:, 0] = 0
+        cam_tpl[0, 1:-1] = t_idx + 1
+        cam_tpl[1, 1:-1] = h_idx + 1
+        cam_tpl[2, 1:-1] = w_idx + 1
+        cam_tpl[:, -1] = cam_span + 1
+        num_views = len(grid_thw_key) // 3
+        longest = grid_t * grid_h * grid_w
+        cu_seqlens = (
+            torch.arange(num_views + 1, device=device, dtype=torch.int32) * longest
+        )
+        val = (
+            pos.contiguous(),
+            rope_cos.contiguous(),
+            rope_sin.contiguous(),
+            cu_seqlens,
+            longest,
+            cam_tpl,
+            cam_advance,
+            p_tokens,
+        )
+        self._sm100_vision_cache[cache_key] = val
+        return val
+
+    def _forward_sm100_graph_body(
+        self,
+        images: torch.Tensor,
+        img_masks: torch.Tensor,
+        lang_tokens: torch.Tensor,
+        lang_masks: torch.Tensor,
+        *,
+        pos: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        longest: int,
+        cam_tpl: torch.Tensor,
+        cam_advance: int,
+        p_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.diffusion import (
+            fused_linear_gelu_tanh,
+            lingbot_vla_add_rmsnorm,
+            lingbot_vla_prefix_causal_gqa,
+            lingbot_vla_qkv_qknorm_rope,
+            lingbot_vla_silu_mul,
+        )
+
+        vision = self.qwen.visual
+        x = vision.patch_embed(images.reshape(-1, images.shape[-1]))
+        x = x + pos
+        rope = (rope_cos, rope_sin)
+        deepstack = []
+        for i, block in enumerate(vision.blocks):
+            block.attn._sm100_cudnn_sdpa = True
+            try:
+                x = x + block.attn(
+                    block.norm1(x),
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=longest,
+                    position_embeddings=rope,
+                )
+            finally:
+                block.attn._sm100_cudnn_sdpa = False
+            h_mlp = fused_linear_gelu_tanh(
+                block.norm2(x),
+                block.mlp.linear_fc1.weight,
+                block.mlp.linear_fc1.bias,
+            )
+            x = x + block.mlp.linear_fc2(h_mlp)
+            if i in vision.deepstack_visual_indexes:
+                deepstack.append(vision.deepstack_merger_list[len(deepstack)](x))
+
+        image = vision.merger(x)
+        batch, cameras = img_masks.shape
+        image = image.reshape(batch, cameras, p_tokens, image.shape[-1])
+        config = self.qwen.config
+        lm = self.qwen.language_model
+        if (
+            self._sm100_boundary is None
+            or self._sm100_boundary.device != lang_tokens.device
+        ):
+            self._sm100_boundary = torch.tensor(
+                [config.vision_start_token_id, config.vision_end_token_id],
+                device=lang_tokens.device,
+                dtype=torch.int64,
+            )
+        start, end = (
+            lm.embed_tokens(self._sm100_boundary)
+            .reshape(2, 1, 1, 1, -1)
+            .expand(-1, batch, cameras, -1, -1)
+        )
+        framed = torch.cat((start, image, end), dim=2).flatten(1, 2)
+        image_mask = img_masks.repeat_interleave(p_tokens + 2, dim=1)
+        queries = self._queries().expand(batch, -1, -1)
+        n_queries = int(queries.shape[1])
+        q_mask = torch.ones(
+            (batch, n_queries), device=lang_masks.device, dtype=torch.bool
+        )
+        mask = torch.cat((image_mask, lang_masks, q_mask), dim=1)
+
+        # Pure-GPU 3D MRoPE index (bit-identical to Qwen3VLModel.get_rope_index)
+        prefix_cams = img_masks.long().cumsum(dim=1) - img_masks.long()
+        cam_base = prefix_cams * cam_advance
+        img_pos = (cam_base[None, :, :, None] + cam_tpl[:, None, None, :]).flatten(2, 3)
+        tail_base = img_masks.long().sum(dim=1, keepdim=True) * cam_advance
+        tail_mask = torch.cat((lang_masks, q_mask), dim=1)
+        tail_pos_1d = tail_base + (tail_mask.long().cumsum(dim=1) - 1)
+        position = torch.cat((img_pos, tail_pos_1d[None].expand(3, -1, -1)), dim=2)
+        position = position.masked_fill(~mask[None], 1)
+
+        hidden = torch.cat((framed, lm.embed_tokens(lang_tokens), queries), dim=1)
+        cos, sin = lm.rotary_emb(position.new_empty((), dtype=torch.float32), position)
+        seqlen = int(hidden.shape[1])
+        num_layers = len(lm.layers)
+        num_heads = int(config.text_config.num_attention_heads)
+        num_kv_heads = int(config.text_config.num_key_value_heads)
+        head_dim = int(config.text_config.head_dim)
+
+        k_all = torch.empty(
+            (num_layers, batch, seqlen, num_kv_heads, head_dim),
+            device=hidden.device,
+            dtype=hidden.dtype,
+        )
+        v_all = torch.empty(
+            (num_layers, batch, seqlen, num_kv_heads, head_dim),
+            device=hidden.device,
+            dtype=hidden.dtype,
+        )
+        q_buf = torch.empty(
+            (batch, seqlen, num_heads, head_dim),
+            device=hidden.device,
+            dtype=hidden.dtype,
+        )
+        attn_buf = torch.empty(
+            (batch, seqlen, num_heads * head_dim),
+            device=hidden.device,
+            dtype=hidden.dtype,
+        )
+
+        img_total = cameras * (p_tokens + 2)
+        img_mask_4d = img_masks[:, :, None, None]
+        x_norm = lm.layers[0].input_layernorm(hidden)
+        for index, layer in enumerate(lm.layers):
+            a = layer.self_attn
+            qkv = F.linear(x_norm, a._sm100_qkv_w)
+            lingbot_vla_qkv_qknorm_rope(
+                qkv,
+                a.q_norm.weight,
+                a.k_norm.weight,
+                cos,
+                sin,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                eps=a.q_norm.variance_epsilon,
+                q_out=q_buf,
+                k_out=k_all[index],
+                v_out=v_all[index],
+            )
+            if index + 1 < num_layers:
+                lingbot_vla_prefix_causal_gqa(
+                    q_buf, k_all[index], v_all[index], mask, out=attn_buf
+                )
+                o_out = a.o_proj(attn_buf)
+                hidden, mlp_in = lingbot_vla_add_rmsnorm(
+                    hidden,
+                    o_out,
+                    layer.post_attention_layernorm.weight,
+                    eps=layer.post_attention_layernorm.variance_epsilon,
+                )
+                gu = F.linear(mlp_in, layer.mlp._sm100_gu_w)
+                mlp_act = lingbot_vla_silu_mul(gu)
+                mlp_out = layer.mlp.down_proj(mlp_act)
+                if index < len(deepstack):
+                    hidden = hidden + mlp_out
+                    ds_view = deepstack[index].reshape(
+                        batch, cameras, p_tokens, hidden.shape[-1]
+                    )
+                    framed_view = hidden[:, :img_total].view(
+                        batch, cameras, p_tokens + 2, hidden.shape[-1]
+                    )
+                    framed_view[:, :, 1:-1, :] = (
+                        framed_view[:, :, 1:-1, :] + ds_view * img_mask_4d
+                    )
+                    x_norm = lm.layers[index + 1].input_layernorm(hidden)
+                else:
+                    hidden, x_norm = lingbot_vla_add_rmsnorm(
+                        hidden,
+                        mlp_out,
+                        lm.layers[index + 1].input_layernorm.weight,
+                        eps=lm.layers[index + 1].input_layernorm.variance_epsilon,
+                    )
+
+        offset = position.masked_fill(~mask[None], 0).amax(dim=(0, 2)) + 1
+        return k_all, v_all, mask, offset
+
     def forward(
         self,
         images,
@@ -184,6 +532,67 @@ class PrefixModel(nn.Module):
         *,
         quality: str = "lossless",
     ):
+        if (
+            can_use_lingbot_vla_sm100_fast_path(
+                images.device,
+                images.dtype,
+                quality,
+                is_robotwin=self._expert_config.is_robotwin,
+            )
+            and self.qwen.config.text_config.head_dim == 128
+            and self.qwen.config.vision_config.num_heads > 0
+        ):
+            prefix_graph, grid_thw_key = _prefix_runtime_ctx.get()
+            grids = image_grid_thw.reshape(-1, 3)
+            if grid_thw_key is None:
+                grid_thw_key = tuple(int(v) for v in grids.reshape(-1).tolist())
+            # Verify uniform camera grid across views
+            n_views = len(grid_thw_key) // 3
+            if n_views > 0 and all(
+                grid_thw_key[3 * i : 3 * i + 3] == grid_thw_key[:3]
+                for i in range(1, n_views)
+            ):
+                self._ensure_sm100_packed_weights()
+                (
+                    pos,
+                    rope_cos,
+                    rope_sin,
+                    cu_seqlens,
+                    longest,
+                    cam_tpl,
+                    cam_advance,
+                    p_tokens,
+                ) = self._get_sm100_vision_meta(
+                    grid_thw_key, grids, images.device, images.dtype
+                )
+
+                def _run(im, im_m, lt, lm_m):
+                    return self._forward_sm100_graph_body(
+                        im,
+                        im_m,
+                        lt,
+                        lm_m,
+                        pos=pos,
+                        rope_cos=rope_cos,
+                        rope_sin=rope_sin,
+                        cu_seqlens=cu_seqlens,
+                        longest=longest,
+                        cam_tpl=cam_tpl,
+                        cam_advance=cam_advance,
+                        p_tokens=p_tokens,
+                    )
+
+                if prefix_graph is not None:
+                    k_all, v_all, mask, offset = prefix_graph.run(
+                        _run,
+                        (images, img_masks, lang_tokens, lang_masks),
+                        key=(quality, grid_thw_key),
+                    )
+                else:
+                    k_all, v_all, mask, offset = _run(
+                        images, img_masks, lang_tokens, lang_masks
+                    )
+                return _PackedKVCache(k_all, v_all), mask, offset
         # All configured views, including masked ones, use the same grid.
         grids = image_grid_thw.reshape(-1, 3)
         vision = self.qwen.visual
@@ -453,8 +862,211 @@ class ActionModel(nn.Module):
         self.action_time_mlp_in = nn.Linear(2 * c.width, c.width)
         self.action_time_mlp_out = nn.Linear(c.width, c.width)
         self.action_out_proj = nn.Linear(c.width, c.action_dim)
+        self._expert_config = c
+        self._num_heads = int(config.text_config.num_attention_heads)
+        self._num_kv_heads = int(config.text_config.num_key_value_heads)
+        self._head_dim = int(config.text_config.head_dim)
+        self._sm100_weights_packed = False
+        self._sm100_time_cache: dict[tuple, tuple] = {}
+
+    def _ensure_sm100_packed_weights(self) -> None:
+        if self._sm100_weights_packed:
+            return
+        for layer in self.layers:
+            a = layer.self_attn
+            w_qkv, b_qkv = _pack_linears_zero_copy((a.q_proj, a.k_proj, a.v_proj))
+            a._sm100_qkv_w = w_qkv
+            a._sm100_qkv_b = b_qkv
+            sh = layer.mlp.shared_expert
+            w_sgu, _ = _pack_linears_zero_copy((sh.gate_proj, sh.up_proj))
+            sh._sm100_gu_w = w_sgu
+        self._sm100_weights_packed = True
+
+    def _get_sm100_time_cache(
+        self, num_steps: int, device: torch.device, dtype: torch.dtype
+    ):
+        key = (num_steps, device, dtype)
+        cached = self._sm100_time_cache.get(key)
+        if cached is not None:
+            return cached
+        width = self.state_proj.out_features
+        fraction = torch.linspace(0, 1, width // 2, device=device, dtype=torch.float32)
+        frequency = 1 / (0.004 * (4.0 / 0.004) ** fraction) * 2 * math.pi
+        dt = torch.full((), -1.0 / num_steps, device=device, dtype=dtype)
+        t = torch.ones((), device=device, dtype=dtype)
+        times = []
+        for _ in range(num_steps):
+            phase = t * frequency
+            times.append(torch.cat((phase.sin(), phase.cos())).to(dtype))
+            t = t + dt
+        time_bank = torch.stack(times, dim=0)  # [num_steps, width]
+
+        num_layers = len(self.layers)
+        g1 = torch.empty((num_steps, num_layers, width), device=device, dtype=dtype)
+        b1 = torch.empty((num_steps, num_layers, width), device=device, dtype=dtype)
+        g2 = torch.empty((num_steps, num_layers, width), device=device, dtype=dtype)
+        b2 = torch.empty((num_steps, num_layers, width), device=device, dtype=dtype)
+        for li, layer in enumerate(self.layers):
+            g1[:, li] = layer.input_layernorm.gamma(time_bank)
+            b1[:, li] = layer.input_layernorm.beta(time_bank)
+            g2[:, li] = layer.post_attention_layernorm.gamma(time_bank)
+            b2[:, li] = layer.post_attention_layernorm.beta(time_bank)
+
+        # Split action_time_mlp_in([action | time]) -> F.linear(action, w_act, time_bias[step])
+        w_in = self.action_time_mlp_in.weight
+        w_act = w_in[:, :width].contiguous()
+        w_time = w_in[:, width:].contiguous()
+        time_bias = F.linear(
+            time_bank, w_time, self.action_time_mlp_in.bias
+        ).contiguous()
+
+        val = (
+            g1.contiguous(),
+            b1.contiguous(),
+            g2.contiguous(),
+            b2.contiguous(),
+            w_act,
+            time_bias,
+            dt,
+        )
+        self._sm100_time_cache[key] = val
+        return val
+
+    def _forward_sm100(
+        self,
+        state: torch.Tensor,
+        noise: torch.Tensor,
+        k_all: torch.Tensor | tuple[torch.Tensor, ...],
+        v_all: torch.Tensor | tuple[torch.Tensor, ...],
+        valid: torch.Tensor,
+        offset: torch.Tensor,
+        num_steps: int,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.diffusion import (
+            lingbot_vla_action_rope_split_gqa_attn,
+            lingbot_vla_add_adaptive_rmsnorm,
+            lingbot_vla_routed_experts_sm100,
+            lingbot_vla_router_topk4,
+            lingbot_vla_silu_mul,
+        )
+
+        self._ensure_sm100_packed_weights()
+        g1, b1, g2, b2, w_act, time_bias, dt = self._get_sm100_time_cache(
+            num_steps, noise.device, noise.dtype
+        )
+        batch, horizon, _ = noise.shape
+        n = horizon + 1
+        positions = (offset.view(-1, 1) + torch.arange(n, device=noise.device)).expand(
+            3, batch, -1
+        )
+        cos, sin = self.rotary(positions.new_empty((), dtype=torch.float32), positions)
+        state_embedding = self.state_proj(state)[:, None]
+        num_heads = self._num_heads
+        num_kv_heads = self._num_kv_heads
+        head_dim = self._head_dim
+        route_scale = float(self._expert_config.route_scale)
+
+        for step in range(num_steps):
+            action = self.action_in_proj(noise)
+            action = self.action_time_mlp_out(
+                F.silu(F.linear(action, w_act, time_bias[step]))
+            )
+            hidden = torch.cat((state_embedding, action), dim=1)
+            num_layers = len(self.layers)
+            _, x_attn = lingbot_vla_add_adaptive_rmsnorm(
+                hidden,
+                None,
+                self.layers[0].input_layernorm.weight,
+                g1[step, 0],
+                b1[step, 0],
+            )
+            for li, layer in enumerate(self.layers):
+                a = layer.self_attn
+                qkv = F.linear(x_attn, a._sm100_qkv_w, a._sm100_qkv_b)
+                attn_out = lingbot_vla_action_rope_split_gqa_attn(
+                    qkv,
+                    k_all[li],
+                    v_all[li],
+                    valid,
+                    cos,
+                    sin,
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                )
+                o_out = a.o_proj(attn_out)
+                hidden, x_mlp = lingbot_vla_add_adaptive_rmsnorm(
+                    hidden,
+                    o_out,
+                    layer.post_attention_layernorm.weight,
+                    g2[step, li],
+                    b2[step, li],
+                )
+                mlp = layer.mlp
+                x_flat = x_mlp.flatten(0, 1)
+                choice, weights = lingbot_vla_router_topk4(
+                    x_flat,
+                    mlp.gate.weight,
+                    mlp.e_score_correction_bias,
+                    route_scale,
+                )
+                sh = mlp.shared_expert
+                sh_gu = F.linear(x_flat, sh._sm100_gu_w)
+                sh_out = sh.down_proj(lingbot_vla_silu_mul(sh_gu))
+                if li + 1 < num_layers:
+                    next_layer = self.layers[li + 1]
+                    h_flat, x_next_flat = lingbot_vla_routed_experts_sm100(
+                        x_flat,
+                        weights,
+                        choice,
+                        mlp.experts.gate_proj,
+                        mlp.experts.up_proj,
+                        mlp.experts.down_proj,
+                        shared_out=sh_out,
+                        residual=hidden.flatten(0, 1),
+                        next_norm_weight=next_layer.input_layernorm.weight,
+                        next_gamma=g1[step, li + 1],
+                        next_beta=b1[step, li + 1],
+                    )
+                    hidden = h_flat.view_as(hidden)
+                    x_attn = x_next_flat.view_as(hidden)
+                else:
+                    hidden = lingbot_vla_routed_experts_sm100(
+                        x_flat,
+                        weights,
+                        choice,
+                        mlp.experts.gate_proj,
+                        mlp.experts.up_proj,
+                        mlp.experts.down_proj,
+                        shared_out=sh_out,
+                        residual=hidden.flatten(0, 1),
+                    ).view_as(hidden)
+            velocity = self.action_out_proj(self.norm(hidden)[:, 1:])
+            noise = noise + dt * velocity
+        return noise
 
     def forward(self, state, noise, prefix, num_steps, quality: str):
+        kv, valid, offset = prefix
+        if (
+            can_use_lingbot_vla_sm100_fast_path(
+                noise.device,
+                noise.dtype,
+                quality,
+                is_robotwin=self._expert_config.is_robotwin,
+            )
+            and self._expert_config.release_cuda_experts
+            and self._expert_config.top_k == 4
+            and self._head_dim == 128
+        ):
+            if isinstance(kv, _PackedKVCache):
+                return self._forward_sm100(
+                    state, noise, kv.k_all, kv.v_all, valid, offset, num_steps
+                )
+            k_list = tuple(pair[0] for pair in kv)
+            v_list = tuple(pair[1] for pair in kv)
+            return self._forward_sm100(
+                state, noise, k_list, v_list, valid, offset, num_steps
+            )
         kv, valid, offset = prefix
         batch, horizon, _ = noise.shape
         n = horizon + 1
