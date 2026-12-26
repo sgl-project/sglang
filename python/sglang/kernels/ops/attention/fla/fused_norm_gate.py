@@ -224,6 +224,18 @@ def layer_norm_gated_fwd(
 ):
     if residual is not None:
         residual_dtype = residual.dtype
+    # The Triton kernels index x, residual, weight, bias, and y with packed
+    # strides (except g when G_STRIDED=True and D <= 512). Materialize before
+    # allocating y so out_dtype empty_like and in-place aliasing stay packed.
+    x = x.contiguous()
+    if g_strided is None:
+        g = g.contiguous()
+    if residual is not None:
+        residual = residual.contiguous()
+    if weight is not None:
+        weight = weight.contiguous()
+    if bias is not None:
+        bias = bias.contiguous()
     T, D = x.shape
     if residual is not None:
         assert residual.shape == (T, D)
@@ -301,7 +313,7 @@ def layer_norm_gated_fwd(
         )
     else:
         if g_strided is not None:
-            g = g.reshape(-1, D)
+            g = g.reshape(-1, D).contiguous()
         layer_norm_gated_fwd_kernel1[(T,)](
             x=x,
             g=g,
@@ -344,8 +356,9 @@ class LayerNormGatedFunction(torch.autograd.Function):
     ):
         x_shape_og = x.shape
         g_shape_og = g.shape
-        # reshape input data into 2D tensor
-        x = x.reshape(-1, x.shape[-1])
+        # The Triton kernels index x, residual, and the aliased output with a
+        # packed row stride; materialize non-contiguous views before launch.
+        x = x.reshape(-1, x.shape[-1]).contiguous()
         # A column slice of a fused projection can't be viewed as [rows, D];
         # pass its strides instead of copying.
         g_strided = None
@@ -363,7 +376,7 @@ class LayerNormGatedFunction(torch.autograd.Function):
             g = g.reshape(-1, g.shape[-1]).contiguous()
         if residual is not None:
             assert residual.shape == x_shape_og
-            residual = residual.reshape(-1, residual.shape[-1])
+            residual = residual.reshape(-1, residual.shape[-1]).contiguous()
         residual_dtype = (
             residual.dtype
             if residual is not None
