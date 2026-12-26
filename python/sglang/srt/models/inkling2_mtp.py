@@ -12,6 +12,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.vocab_gather import (
     make_vocab_gather,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
@@ -27,6 +28,7 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
+from sglang.srt.models.inkling2_mtp_fused_inject import fused_inject
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 
@@ -148,6 +150,8 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
     supports_pre_gather_target_hidden_projection = False
     supports_fused_context_kv = False
     folds_static_verify_commit = True
+    _fixi_plan = None  # the fused draft KV inject's plan
+    _fixi_off = None  # why the fused draft KV inject stays off
 
     def __init__(self, config, quant_config=None, prefix=""):
         if quant_config is not None:
@@ -350,6 +354,37 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
         if swa_loc is None and isinstance(pool, SWAKVPool):
             # Static verify capture can supply only full-space locations.
             swa_loc = pool.translate_loc_from_full_to_swa(cache_loc)
+        if (
+            envs.SGLANG_OPT_INKLING2_ROCM_FUSED_DRAFT_KV_INJECT.get()
+            and cache_loc_2d is not None
+            and commit_lens is not None
+        ):
+            if fused_inject(
+                self,
+                targets,
+                pool,
+                positions,
+                cache_loc,
+                cache_loc_2d,
+                commit_lens,
+                swa_loc,
+            ):
+                return
+        self._write_target_hidden_kv_layers(
+            targets, pool, positions, cache_loc, cache_loc_2d, commit_lens, swa_loc
+        )
+
+    def _write_target_hidden_kv_layers(
+        self,
+        targets,
+        pool,
+        positions,
+        cache_loc,
+        cache_loc_2d,
+        commit_lens,
+        swa_loc,
+        keep=None,
+    ):
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             context = self._mix_norm(targets, i, layer.dflare_norm)
@@ -359,6 +394,8 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
             k = attn.apply_k_rope(positions, k)
             k = k.view(-1, attn.num_kv_heads, attn.head_dim)
             v = v.view(-1, attn.num_kv_heads, attn.head_dim)
+            if keep is not None:  # the fused inject's first-call check
+                keep.append((context, kv, k, v))
             if cache_loc_2d is not None and commit_lens is not None:
                 pool.layer_router.layer(attn.attn.layer_id).store_prefix(
                     attn.attn,
