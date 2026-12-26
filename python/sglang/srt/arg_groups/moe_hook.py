@@ -103,14 +103,25 @@ def handle_moe_kernel_config(server_args: Any):
 
     view = resolved_view(server_args)
     if view.moe_runner_backend == "flashinfer_cutlass":
-        assert view.quantization in [
-            "modelopt_fp4",
-            "modelopt_fp8",
-            "modelopt_mixed",
-            None,
-        ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', or bfloat16 (None)."
-        )
+        # Hybrid checkpoints declare FP8 but use ModelOpt NVFP4 for routed experts.
+        platform = get_platform()
+        if (
+            view.quantization == "fp8"
+            and view.device == "cuda"
+            and platform.is_cuda
+            and not platform.is_sm100
+        ):
+            assert model_config_of(server_args).nvfp4_moe_meta is not None, (
+                "Invalid quantization 'fp8'. FlashInfer CUTLASS MoE requires "
+                "NVFP4 experts for FP8 checkpoints."
+            )
+        else:
+            supported = ("modelopt_fp4", "modelopt_fp8", "modelopt_mixed", None)
+            assert view.quantization in supported, (
+                f"Invalid quantization '{view.quantization}'. \n"
+                "FlashInfer Cutlass MOE supports only: 'modelopt_fp4', "
+                "'modelopt_fp8', 'modelopt_mixed', or bfloat16 (None)."
+            )
         assert view.ep_size in [
             1,
             cfg.tp_size,

@@ -3111,6 +3111,61 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
+class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
+    def _overrides(self, arch, *, hybrid=True, moe_runner_backend="auto"):
+        from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
+            _deepseek_v4_overrides,
+        )
+
+        server_args = SimpleNamespace(
+            device="cpu" if arch == "cpu" else "cuda",
+            swa_full_tokens_ratio=0.5,
+            moe_a2a_backend="none",
+            moe_runner_backend=moe_runner_backend,
+            _model_config=SimpleNamespace(
+                is_fp4_experts=True,
+                nvfp4_moe_meta={"group_size": 16} if hybrid else None,
+            ),
+        )
+        hf_config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+        with (
+            envs.SGLANG_DSV4_FP4_DEQUANT.override(False),
+            override_platform(
+                is_cuda=arch != "hip",
+                is_hip=arch == "hip",
+                is_sm90=arch == "sm90",
+                is_sm100=arch in ("sm100", "sm103"),
+                is_sm110=arch == "sm110",
+                is_sm120=arch in ("sm120", "sm121"),
+            ),
+        ):
+            return _deepseek_v4_overrides(server_args, hf_config)
+
+    def test_hybrid_runner_follows_the_architecture(self):
+        for arch, runner in (
+            ("sm90", "flashinfer_cutlass"),
+            ("sm100", "flashinfer_trtllm_routed"),
+            ("sm103", "flashinfer_trtllm_routed"),
+            ("sm110", "flashinfer_cutlass"),
+            ("sm120", "flashinfer_cutlass"),
+            ("sm121", "flashinfer_cutlass"),
+            ("hip", "flashinfer_trtllm_routed"),
+            ("cpu", "flashinfer_trtllm_routed"),
+        ):
+            with self.subTest(arch=arch):
+                self.assertEqual(self._overrides(arch)["moe_runner_backend"], runner)
+
+    def test_sm90_mxfp4_keeps_its_own_runner(self):
+        overrides = self._overrides("sm90", hybrid=False)
+        self.assertEqual(overrides["moe_runner_backend"], "flashinfer_mxfp4")
+
+    def test_explicit_backend_is_respected(self):
+        for arch in ("sm90", "sm120"):
+            with self.subTest(arch=arch):
+                overrides = self._overrides(arch, moe_runner_backend="marlin")
+                self.assertNotIn("moe_runner_backend", overrides)
+
+
 class TestErgoServingBundle(CustomTestCase):
     def test_defaults_and_explicit_overrides(self):
         from sglang.srt.server_args import ServerArgs
