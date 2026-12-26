@@ -506,6 +506,11 @@ class TestGdnContracts(CustomTestCase):
 
         upstream = ((128, 64, 4, 2), False)
         self.assertEqual(launch(True, g=g), ((64, 128, 2, 3), True))
+        # Caller-built static chunk tables may leave padded tail rows unwritten.
+        self.assertEqual(
+            launch(True, g=g, chunk_indices=torch.zeros((1, 2), dtype=torch.long)),
+            ((64, 128, 2, 3), False),
+        )
         # MI300 and other targets keep the upstream launch and zero-filled output.
         self.assertEqual(launch(False, g=g), upstream)
         self.assertEqual(launch(True, g=None), upstream)

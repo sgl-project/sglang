@@ -270,6 +270,7 @@ def chunk_fwd_o(
         BT = chunk_size
     else:
         BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
+    caller_chunk_indices = chunk_indices is not None
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
@@ -281,7 +282,12 @@ def chunk_fwd_o(
     # Measured on gfx950 only; other targets keep the upstream launch.
     use_hip_gdn_tuning = is_gfx95_supported() and g is not None and K == V == 128
     if out is None:
-        o = torch.empty_like(v) if use_hip_gdn_tuning else torch.zeros_like(v)
+        # Caller-built static chunk tables can leave padded tail rows unwritten.
+        o = (
+            torch.empty_like(v)
+            if use_hip_gdn_tuning and not caller_chunk_indices
+            else torch.zeros_like(v)
+        )
     else:
         o = out
     config = (64, 128, 2, 3) if use_hip_gdn_tuning else (128, 64, 4, 2)
