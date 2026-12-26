@@ -337,6 +337,13 @@ class CausalDMDDenoisingStage(DenoisingStage):
         batch: Req,
         server_args: ServerArgs,
     ) -> CausalDMDForwardContext:
+        if isinstance(getattr(self, "transformer", None), torch.nn.Module):
+            if not hasattr(self, "_mounted_quality"):
+                self._mounted_quality = None
+            if not hasattr(self, "transformer_2"):
+                self.transformer_2 = None
+            if getattr(batch, "sampling_params", None) is not None:
+                self._maybe_toggle_quality_fusions(batch)
         target_dtype = self._target_dtype()
         autocast_enabled = self._autocast_enabled(target_dtype, server_args)
         device = get_local_torch_device()
@@ -665,6 +672,9 @@ class CausalDMDDenoisingStage(DenoisingStage):
                 current_timestep=current_timestep,
                 attn_metadata=attn_metadata,
                 forward_batch=batch,
+                quality=getattr(
+                    getattr(batch, "sampling_params", None), "quality", "exact"
+                ),
             ),
         ):
             return self.transformer(
