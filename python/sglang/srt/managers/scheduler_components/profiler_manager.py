@@ -10,6 +10,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     List,
     Optional,
 )
@@ -95,6 +96,7 @@ class SchedulerProfilerManager:
         self.profile_in_progress: bool = False
         self.merge_profiles = False
         self.detailed_annotations: bool = False
+        self.profiler_kwargs: Optional[Dict[str, Any]] = None
 
         # For ROCM
         self.rpd_profiler = None
@@ -114,6 +116,7 @@ class SchedulerProfilerManager:
         profile_prefix: str = "",
         detailed_annotations: bool = False,
         profile_stages: Optional[List[str]] = None,
+        profiler_kwargs: Optional[Dict[str, Any]] = None,
     ) -> ProfileReqOutput:
         if uses_roctx_profiler(activities) and get_parallel().pp_size > 1:
             return ProfileReqOutput(
@@ -121,7 +124,20 @@ class SchedulerProfilerManager:
                 message="ROCTx profiling requires pipeline parallel size 1.",
             )
 
+        if profiler_kwargs is not None and not isinstance(profiler_kwargs, dict):
+            return ProfileReqOutput(
+                success=False,
+                message=f"profiler_kwargs must be a dict, got {type(profiler_kwargs).__name__}.",
+            )
+
         if envs.SGLANG_PROFILE_V2.get():
+            if profiler_kwargs:
+                # ProfileManager (V2) does not wire experimental_config or OOT
+                # startup errors; reject explicitly rather than ignoring options.
+                return ProfileReqOutput(
+                    success=False,
+                    message="profiler_kwargs is not supported with SGLANG_PROFILE_V2.",
+                )
             res = self._profile_manager.configure(
                 output_dir=output_dir,
                 start_step=start_step,
@@ -150,22 +166,50 @@ class SchedulerProfilerManager:
             output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
+        resolved_output_dir = Path(output_dir).expanduser()
 
         if err := validate_native_profiler_activities(activities, self.dp_tp_cpu_group):
             return ProfileReqOutput(success=False, message=err)
+
+        if profiler_kwargs is not None:
+            if (
+                not self._is_oot_torch_profiler()
+                or "RPD" in activities
+                or not self._resolve_torch_profiler_activities(activities)
+            ):
+                if profiler_kwargs:
+                    return ProfileReqOutput(
+                        success=False,
+                        message=(
+                            "profiler_kwargs is only supported on out-of-tree "
+                            "platforms using torch.profiler."
+                        ),
+                    )
+            else:
+                try:
+                    self._get_oot_experimental_config(
+                        profiler_kwargs=profiler_kwargs,
+                        activities=activities,
+                        output_dir=resolved_output_dir,
+                        profile_id=profile_id,
+                        profile_prefix=profile_prefix,
+                    )
+                except Exception as e:
+                    logger.error("Invalid profiler configuration: %s", e)
+                    return ProfileReqOutput(success=False, message=str(e))
 
         self.profile_by_stage = profile_by_stage
         # A window stopped early must not hold this rank out of the next start.
         self._dp_decode_end_step_id = None
         self.merge_profiles = merge_profiles
-
-        self.torch_profiler_output_dir = Path(output_dir).expanduser()
+        self.torch_profiler_output_dir = resolved_output_dir
         self.torch_profiler_with_stack = with_stack
         self.torch_profiler_record_shapes = record_shapes
         self.profiler_activities = activities
         self.profile_id = profile_id
         self.profile_prefix = profile_prefix
         self.detailed_annotations = detailed_annotations
+        self.profiler_kwargs = profiler_kwargs
 
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.get_forward_ct() + 1)
@@ -194,6 +238,53 @@ class SchedulerProfilerManager:
         # into the step span while a detailed-annotation profile is active.
         set_detailed_annotations_enabled(enabled)
 
+    @staticmethod
+    def _resolve_torch_profiler_activities(
+        activities: List[str],
+    ) -> List[torch.profiler.ProfilerActivity]:
+        activity_map = {
+            "CPU": torch.profiler.ProfilerActivity.CPU,
+            "GPU": torch.profiler.ProfilerActivity.CUDA,
+        }
+        if current_platform.is_out_of_tree():
+            activity_str = current_platform.get_torch_profiler_activity_str()
+            if hasattr(torch.profiler.ProfilerActivity, activity_str):
+                activity_map[activity_str] = (
+                    current_platform.get_torch_profiler_activity()
+                )
+        if hasattr(torch.profiler.ProfilerActivity, "XPU"):
+            activity_map["XPU"] = torch.profiler.ProfilerActivity.XPU
+        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
+            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
+        return [activity_map[a] for a in activities if a in activity_map]
+
+    @staticmethod
+    def _is_oot_torch_profiler() -> bool:
+        return not _is_npu and current_platform.is_out_of_tree()
+
+    def _get_oot_experimental_config(
+        self,
+        *,
+        profiler_kwargs: Optional[Dict[str, Any]],
+        activities: List[str],
+        output_dir: Path,
+        profile_id: Optional[str],
+        profile_prefix: str,
+        stage: Optional[ForwardMode] = None,
+    ) -> Any:
+        if not self._is_oot_torch_profiler():
+            return None
+        return current_platform.get_torch_profiler_experimental_config(
+            profiler_kwargs=(
+                dict(profiler_kwargs) if profiler_kwargs is not None else None
+            ),
+            with_cpu="CPU" in activities,
+            output_dir=str(output_dir),
+            profile_id=profile_id,
+            profile_prefix=profile_prefix,
+            stage=stage.name if stage else None,
+        )
+
     def _start_profile(
         self, stage: Optional[ForwardMode] = None
     ) -> ProfileReqOutput | None:
@@ -210,26 +301,7 @@ class SchedulerProfilerManager:
         with_stack = self.torch_profiler_with_stack
         record_shapes = self.torch_profiler_record_shapes
 
-        activity_map = {
-            "CPU": torch.profiler.ProfilerActivity.CPU,
-            "GPU": torch.profiler.ProfilerActivity.CUDA,
-        }
-
-        if current_platform.is_out_of_tree():
-            if hasattr(
-                torch.profiler.ProfilerActivity,
-                current_platform.get_torch_profiler_activity_str(),
-            ):
-                activity_map[current_platform.get_torch_profiler_activity_str()] = (
-                    current_platform.get_torch_profiler_activity()
-                )
-        if hasattr(torch.profiler.ProfilerActivity, "XPU"):
-            activity_map["XPU"] = torch.profiler.ProfilerActivity.XPU
-        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
-            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
-        torchprof_activities = [
-            activity_map[a] for a in activities if a in activity_map
-        ]
+        torchprof_activities = self._resolve_torch_profiler_activities(activities)
 
         use_rocprof = "ROCPROF" in activities
         use_cuda_profiler = "CUDA_PROFILER" in activities and not (
@@ -317,6 +389,14 @@ class SchedulerProfilerManager:
             self.profile_in_progress = True
         elif torchprof_activities:
             try:
+                oot_experimental_config = self._get_oot_experimental_config(
+                    profiler_kwargs=self.profiler_kwargs,
+                    activities=activities,
+                    output_dir=self.torch_profiler_output_dir,
+                    profile_id=self.profile_id,
+                    profile_prefix=self.profile_prefix,
+                    stage=stage,
+                )
                 profiler = torch.profiler.profile(
                     activities=torchprof_activities,
                     with_stack=with_stack if with_stack is not None else True,
@@ -329,7 +409,7 @@ class SchedulerProfilerManager:
                         else None
                     ),
                     experimental_config=(
-                        None
+                        oot_experimental_config
                         if not _is_npu
                         else torch_npu.profiler._ExperimentalConfig(
                             export_type=torch_npu.profiler.ExportType.Text,
@@ -369,6 +449,7 @@ class SchedulerProfilerManager:
                 self.profile_in_progress = False
                 self.profiler_start_forward_ct = None
                 self.profiler_target_forward_ct = None
+                self.profile_by_stage = False
                 logger.error("Failed to start Torch profiler: %s", torch_error)
                 return ProfileReqOutput(success=False, message=torch_error)
             self.profile_in_progress = True
@@ -654,6 +735,7 @@ class SchedulerProfilerManager:
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
                     recv_req.profile_stages,
+                    profiler_kwargs=recv_req.profiler_kwargs,
                 )
             else:
                 init_output = self._init_profile(
@@ -669,6 +751,7 @@ class SchedulerProfilerManager:
                     recv_req.profile_prefix,
                     recv_req.detailed_annotations,
                     recv_req.profile_stages,
+                    profiler_kwargs=recv_req.profiler_kwargs,
                 )
                 if not init_output.success:
                     return init_output
