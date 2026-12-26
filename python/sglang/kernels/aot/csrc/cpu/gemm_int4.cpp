@@ -814,6 +814,15 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const int64_t num_groups = weight_qzeros.size(1);
   const bool is_sym = weight_qzeros.size(2) == kInt4GroupMetaSymBytes;
   const int64_t KB = int4_w4a8_num_k_blocks(K_a);
+  const int64_t packed_nc_bytes = (K_a >> 1) * BLOCK_N + KB * BLOCK_N * static_cast<int64_t>(sizeof(int32_t));
+  TORCH_CHECK(
+      weight.numel() >= Nc * packed_nc_bytes,
+      "DA8W4: packed weight too small, expect at least ",
+      Nc * packed_nc_bytes,
+      " bytes for K=",
+      K_a,
+      ", got ",
+      weight.numel());
 
   const uint8_t* b_ptr = weight.data_ptr<uint8_t>();
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
