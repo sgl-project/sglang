@@ -395,6 +395,7 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
         cache.enable_storage_metrics = False
         cache.storage_metrics_collector = None
         cache.buffer_pipeline = None
+        cache.queued_backups = {}
         cache.linker = None
         cache.queued_backups = {}
         cache._all_reduce = MagicMock()
