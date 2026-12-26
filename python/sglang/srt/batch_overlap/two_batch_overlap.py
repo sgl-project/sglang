@@ -834,6 +834,7 @@ class TboForwardBatchPreparer:
                 tbo_parent_token_range=(start_token_index, end_token_index),
                 tbo_children=None,
                 original_global_num_tokens_cpu=None,
+                dp_all_num_tokens_cpu=None,
                 _original_batch_size=None,
                 _original_forward_mode=None,
                 _original_num_tokens=None,

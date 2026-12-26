@@ -58,6 +58,9 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
         prefill_mask = (
             self.dspark_draft_mask if phase == "draft" else self.dspark_prefill_mask
         )
+        # Preserve phase-scaled full-rank counts before local_only slicing so
+        # cross-rank guards (e.g. MegaMoE token budget) see every DP rank.
+        batch.dp_all_num_tokens = tokens
         # Local drafts and EP-only batches retain only this rank's counts.
         if local_only:
             tokens, logprobs = [tokens[rank]], [logprobs[rank]]
