@@ -77,8 +77,9 @@ class LTX23SamplingParams(LTX2SamplingParams):
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
-        # RL rollout uses the official CFG path (guidance_scale=1, no guider).
-        if self.rollout:
+        # Rollout and unguided requests (guidance_scale <= 1 or no negative
+        # prompt) skip the guider: its negative pass needs CFG embeddings.
+        if self.rollout or not self.should_use_classifier_free_guidance():
             return extra
         extra["ltx2_stage1_guider_params"] = {
             "video_cfg_scale": self.video_cfg_scale,
