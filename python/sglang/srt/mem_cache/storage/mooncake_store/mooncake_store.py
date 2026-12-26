@@ -478,6 +478,9 @@ class MooncakeBaseStore:
         self.store = None
         self.config = None
         self.hbm_segment = None
+        # The native client only holds addresses. Retain each allocation until
+        # its registration has been released, including on partial failures.
+        self._registered_buffers: dict[int, torch.Tensor] = {}
 
     def _import_mooncake_store(self):
         try:
@@ -535,6 +538,7 @@ class MooncakeBaseStore:
             raise RuntimeError(
                 f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
             )
+        self._registered_buffers[ptr] = tensor
 
     @cached_property
     def _has_request_context_support(self) -> bool:
@@ -1020,13 +1024,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.prefetch_bandwidth = []
             self.backup_bandwidth = []
 
-        except ValueError as e:
-            self.close()
-            logger.error("Configuration loading failed: %s", e)
-            raise
-        except Exception as exc:
-            self.close()
-            logger.error("An error occurred while loading the configuration: %s", exc)
+        except Exception:
+            # Some older clients do not provide close before a successful setup.
+            # Preserve the original setup failure in that case.
+            try:
+                self.close()
+            except Exception:
+                logger.exception(
+                    "Failed to clean up the Mooncake store after setup failed."
+                )
             raise
 
     def _validate_egm_store_pool(self, *, store_cls) -> None:
@@ -2231,12 +2237,31 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             store=self.store, size=size, protocol=self.config.protocol, device=device
         )
 
-    def close(self):
-        # MooncakeDistributedStore will automatically call the destructor, so
-        # it is unnecessary to close it manually.
+    def close(self) -> None:
+        """Release external registrations after workers stop, before freeing their pools."""
+        if self.store is None:
+            return
         if self.hbm_segment is not None:
             self.hbm_segment.close()
             self.hbm_segment = None
+
+        # An embedded client can share a transfer engine with PD. The engine
+        # can outlive this store, so unregister the host buffers explicitly.
+        # Standalone clients map one shared segment and unmap it at close.
+        if self.config is not None and not self.config.standalone_storage:
+            for ptr in list(self._registered_buffers):
+                result = self.store.unregister_buffer(ptr)
+                if result not in (0, None):
+                    raise RuntimeError(
+                        f"Mooncake buffer unregister failed with code {result}"
+                    )
+                del self._registered_buffers[ptr]
+
+        result = self.store.close()
+        if result not in (0, None):
+            raise RuntimeError(f"Mooncake store close failed with code {result}")
+        self.store = None
+        self._registered_buffers.clear()
 
     def clear(self) -> None:
         self.store.remove_all()
