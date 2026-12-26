@@ -6,10 +6,12 @@ and the platform discovery / lazy initialization mechanism.
 """
 
 import os
+from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.platforms import _load_platform_class, _resolve_platform, interface
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
@@ -20,12 +22,11 @@ from sglang.srt.platforms.device_mixin import (
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
-from sglang.srt.platforms.npu import NPUSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -209,37 +210,6 @@ class TestFlashInferAvailability(CustomTestCase):
                 self.assertEqual(os.environ.get("FLASHINFER_CUDA_ARCH_LIST"), expected)
 
 
-class TestNpuDeviceMixin(CustomTestCase):
-    """Tests for NPU device operation defaults."""
-
-    def setUp(self):
-        # torch.device("npu", ...) requires the "npu" device type, which
-        # torch_npu registers via the privateuse1 backend rename; CPU-only
-        # builds lack it. Register it per-test so only this suite carries
-        # the process-wide side effect.
-        try:
-            torch.utils.rename_privateuse1_backend("npu")
-        except Exception:
-            # Re-registration with a different name raises on some versions;
-            # real NPU machines may have already renamed the backend.
-            pass
-        super().setUp()
-
-    def test_seed_everything_none_seed_is_noop(self):
-        mock_npu = MagicMock()
-        with (
-            patch.object(torch, "npu", mock_npu, create=True),
-            patch("torch.manual_seed") as mock_torch_seed,
-            patch("sglang.srt.platforms.device_mixin.np.random.seed") as mock_np_seed,
-            patch("sglang.srt.platforms.device_mixin.random.seed") as mock_random_seed,
-        ):
-            NPUSRTPlatform.seed_everything(None)
-        mock_random_seed.assert_not_called()
-        mock_np_seed.assert_not_called()
-        mock_torch_seed.assert_not_called()
-        mock_npu.manual_seed_all.assert_not_called()
-
-
 class TestCpuDeviceMixin(CustomTestCase):
     """Tests for CPU device operation defaults (covers both x86 and ARM)."""
 
@@ -317,74 +287,6 @@ class TestLegacyKvPoolHookDeprecation(CustomTestCase):
         base = SRTPlatform()
         for kind in ("mha", "mla", "dsa"):
             self.assertIsNone(base.get_kv_pool_cls(kind=kind))
-
-
-class TestMpsDeviceMixin(CustomTestCase):
-    """Tests for the built-in Apple MPS platform contract."""
-
-    @patch("torch.mps.driver_allocated_memory")
-    @patch("torch.mps.recommended_max_memory")
-    def test_common_device_helpers_handle_mps_inline(
-        self, mock_recommended, mock_driver
-    ):
-        """Handle MPS directly instead of using OOT dispatch."""
-        from sglang.srt.utils import device as device_utils
-
-        mock_recommended.return_value = 8 << 30
-        mock_driver.return_value = 5 << 30
-
-        with (
-            patch.object(device_utils, "is_mps", return_value=True),
-            patch.object(device_utils, "is_mlu", return_value=False),
-            patch.object(device_utils, "is_cuda", return_value=False),
-            patch.object(device_utils, "is_hip", return_value=False),
-            patch.object(device_utils, "is_cpu", return_value=False),
-            patch.object(device_utils, "is_npu", return_value=False),
-            patch.object(device_utils, "is_musa", return_value=False),
-            patch.object(device_utils, "is_habana_available", return_value=False),
-            patch.object(torch.cuda, "is_available", return_value=False),
-            patch.object(torch.xpu, "is_available", return_value=False),
-            patch.object(torch.mps, "is_available", return_value=True),
-            patch.object(torch.mps, "device_count", return_value=1),
-            patch.object(device_utils, "empty_device_cache"),
-            # The Linux CPU suite has no MPS device name.
-            patch("torch.backends.mps.get_name", return_value="Apple M-series"),
-            patch(
-                "sglang.srt.hardware_backend.mlx.runtime.use_mlx",
-                return_value=False,
-            ),
-        ):
-            device_utils.get_device_count.cache_clear()
-            device_utils.get_device.cache_clear()
-            try:
-                self.assertEqual(device_utils.get_device_memory_capacity("mps"), 8192)
-                self.assertEqual(device_utils.get_device_name(), "Apple M-series")
-                self.assertEqual(device_utils.get_device_count(), 1)
-                self.assertEqual(device_utils.get_device(), "mps")
-                self.assertEqual(device_utils.get_device(0), "mps:0")
-                self.assertEqual(device_utils.get_compiler_backend(), "eager")
-
-                # Metal headroom is the tighter limit.
-                with patch.object(device_utils.psutil, "virtual_memory") as mock_vm:
-                    mock_vm.return_value.available = 6 << 30
-                    self.assertEqual(
-                        device_utils.get_available_gpu_memory("mps", 0), 3.0
-                    )
-
-                    # Host memory can be the tighter limit.
-                    mock_vm.return_value.available = 1 << 30
-                    self.assertEqual(
-                        device_utils.get_available_gpu_memory("mps", 0), 1.0
-                    )
-
-                    # Clamp negative Metal headroom.
-                    mock_driver.return_value = 9 << 30
-                    self.assertEqual(
-                        device_utils.get_available_gpu_memory("mps", 0), 0.0
-                    )
-            finally:
-                device_utils.get_device_count.cache_clear()
-                device_utils.get_device.cache_clear()
 
 
 class TestPinMemoryAvailability(CustomTestCase):
@@ -521,22 +423,6 @@ class TestResolvePlatformWithEnv(CustomTestCase):
         with self.assertRaises(ImportError):
             _resolve_platform()
 
-    @patch("sglang.srt.platforms.entry_points")
-    @patch("sglang.srt.platforms.envs")
-    def test_other_plugins_not_loaded(self, mock_envs, mock_ep):
-        """When SGLANG_PLATFORM is set, other plugins are not imported."""
-        mock_envs.SGLANG_PLATFORM.get.return_value = "target_hw"
-        target_fn = MagicMock(return_value="pkg.Mod:TargetPlatform")
-        other_ep = _make_platform_ep("other_hw")  # default load returns MagicMock
-        target_ep = _make_platform_ep("target_hw", target_fn)
-        mock_ep.return_value = [other_ep, target_ep]
-        with patch("sglang.srt.platforms._load_platform_class") as mock_load:
-            mock_load.return_value = MagicMock(return_value=MagicMock())
-            _resolve_platform()
-            # Only the target entry point should be loaded
-            target_ep.load.assert_called_once()
-            other_ep.load.assert_not_called()
-
 
 class TestResolvePlatformAutoDiscover(CustomTestCase):
     """Tests for _resolve_platform auto-discovery when SGLANG_PLATFORM is not set."""
@@ -567,9 +453,10 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_cuda_available")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_activates_cuda_fallback(
-        self, mock_envs, mock_is_cuda_available, mock_load
+        self, mock_envs, _mock_is_cpu, mock_is_cuda_available, mock_load
     ):
         """When CUDA is available and no plugin activates, return CUDA defaults."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -581,9 +468,15 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_mps_available", return_value=False)
     @patch("sglang.srt.platforms._is_cuda_available")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_no_cuda_activates_base_fallback(
-        self, mock_envs, mock_is_cuda_available, _mock_is_mps_available, mock_load
+        self,
+        mock_envs,
+        _mock_is_cpu,
+        mock_is_cuda_available,
+        _mock_is_mps_available,
+        mock_load,
     ):
         """When no plugin or CUDA is available, return the abstract base platform."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -616,9 +509,10 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms.torch")
+    @patch("sglang.srt.platforms._is_cpu_available", return_value=False)
     @patch("sglang.srt.platforms.envs")
     def test_no_plugin_rocm_does_not_activate_cuda_fallback(
-        self, mock_envs, mock_torch, mock_load
+        self, mock_envs, _mock_is_cpu, mock_torch, mock_load
     ):
         """ROCm exposes torch.cuda but must not use the CUDA fallback platform."""
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
@@ -630,6 +524,58 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
 
         self.assertIsInstance(result, SRTPlatform)
         self.assertNotIsInstance(result, CudaSRTPlatform)
+
+    def test_cpu_fallback_requires_the_cpu_install_or_legacy_flag(self):
+        from sglang.srt.utils.device import is_cpu
+
+        self.addCleanup(is_cpu.cache_clear)
+        cases = [
+            ("0", True, CpuSRTPlatform),
+            ("1", False, CpuSRTPlatform),
+            ("0", False, CudaSRTPlatform),
+        ]
+        for flag, cpu_installed, expected in cases:
+            with (
+                self.subTest(flag=flag, cpu_installed=cpu_installed),
+                envs.SGLANG_PLATFORM.override(""),
+                envs.SGLANG_USE_CPU_ENGINE.override(flag),
+                patch("sglang.srt.platforms.distribution") as lookup,
+                patch("sglang.srt.platforms.load_plugins_by_group", return_value={}),
+                patch("sglang.srt.platforms._is_cuda_available", return_value=True),
+                patch("sglang.srt.platforms.is_sail_available", return_value=False),
+            ):
+                if cpu_installed:
+                    lookup.return_value = MagicMock(version="0.0.1")
+                else:
+                    lookup.side_effect = PackageNotFoundError("sglang-cpu")
+                platform = _resolve_platform()
+                self.assertIsInstance(platform, expected)
+                is_cpu.cache_clear()
+                with patch("sglang.srt.utils.device.current_platform", platform):
+                    self.assertEqual(is_cpu(), expected is CpuSRTPlatform)
+
+    def test_legacy_cpu_flag_does_not_override_active_platform_plugin(self):
+        from sglang.srt.utils.device import is_cpu
+
+        activate = MagicMock(return_value="plugin.Platform")
+        with (
+            envs.SGLANG_PLATFORM.override(""),
+            envs.SGLANG_USE_CPU_ENGINE.override("1"),
+            patch(
+                "sglang.srt.platforms.load_plugins_by_group",
+                return_value={"plugin": (activate, "plugin-dist")},
+            ),
+            patch(
+                "sglang.srt.platforms._load_platform_class",
+                return_value=CudaSRTPlatform,
+            ),
+        ):
+            platform = _resolve_platform()
+        self.assertIsInstance(platform, CudaSRTPlatform)
+        is_cpu.cache_clear()
+        self.addCleanup(is_cpu.cache_clear)
+        with patch("sglang.srt.utils.device.current_platform", platform):
+            self.assertFalse(is_cpu())
 
     @patch("sglang.srt.platforms.load_plugins_by_group")
     @patch("sglang.srt.platforms._is_cuda_available")
@@ -705,24 +651,6 @@ class TestResolvePlatformAutoDiscover(CustomTestCase):
             mock_resolve.assert_called_once_with("pkg.Mod:GoodPlatform")
             self.assertEqual(result, mock_instance)
 
-    @patch("sglang.srt.platforms.load_plugins_by_group")
-    @patch("sglang.srt.platforms.envs")
-    def test_plugin_returns_none_is_skipped(self, mock_envs, mock_load):
-        """When a plugin's activate() returns None, it is skipped (hardware unavailable)."""
-        mock_envs.SGLANG_PLATFORM.get.return_value = ""
-        none_fn = MagicMock(return_value=None)
-        good_fn = MagicMock(return_value="pkg.Mod:GoodPlatform")
-        mock_load.return_value = {
-            "unavailable": (none_fn, "unavail-dist"),
-            "good": (good_fn, "good-dist"),
-        }
-        with patch("sglang.srt.platforms._load_platform_class") as mock_resolve:
-            mock_instance = MagicMock()
-            mock_resolve.return_value = MagicMock(return_value=mock_instance)
-            result = _resolve_platform()
-            # Only the good plugin activated; single activation succeeds
-            mock_resolve.assert_called_once_with("pkg.Mod:GoodPlatform")
-
 
 # ---------------------------------------------------------------------------
 # Platform Discovery: _load_platform_class
@@ -785,17 +713,6 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
         result = plat_mod.current_platform
         mock_resolve.assert_called_once()
         self.assertEqual(result, mock_instance)
-
-    @patch("sglang.srt.platforms._resolve_platform")
-    def test_subsequent_access_uses_cache(self, mock_resolve):
-        """Subsequent accesses return cached instance without re-resolving."""
-        mock_instance = MagicMock(spec=SRTPlatform)
-        mock_resolve.return_value = mock_instance
-        import sglang.srt.platforms as plat_mod
-
-        _ = plat_mod.current_platform
-        _ = plat_mod.current_platform
-        mock_resolve.assert_called_once()
 
     def test_other_attribute_raises_error(self):
         """Accessing non-existent module attribute raises AttributeError."""

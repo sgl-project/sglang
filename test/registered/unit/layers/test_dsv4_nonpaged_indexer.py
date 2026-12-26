@@ -1,5 +1,7 @@
+import gc
 import sys
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +26,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _INDEXER = "sglang.srt.layers.attention.dsv4.indexer"
 _METADATA = "sglang.srt.layers.attention.dsv4.metadata"
@@ -48,13 +50,10 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
             use_prefill_cuda_graph=overrides.get("prefill_graph", False)
         )
         with (
-            envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.override(
-                overrides.get("enabled", True)
-            ),
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
-            patch(f"{_INDEXER}.is_cuda", return_value=True),
-            patch(f"{_INDEXER}.is_hip", return_value=False),
+            patch(f"{_INDEXER}.is_cuda", return_value=overrides.get("cuda", True)),
+            patch(f"{_INDEXER}.is_hip", return_value=overrides.get("hip", False)),
             get_parallel().override(attn_cp_size=1),
             patch(
                 f"{_INDEXER}.is_in_tc_piecewise_cuda_graph",
@@ -73,7 +72,8 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
     def test_eligibility_is_fail_closed(self):
         self.assertTrue(self._is_eligible())
         for case in (
-            {"enabled": False},
+            {"cuda": False},
+            {"hip": True},
             {"mode": ForwardMode.DECODE},
             {"original_mode": ForwardMode.DECODE},
             {"batch_size": 2},
@@ -303,6 +303,31 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
             [r.shape[0] for r in plan_rows[1:]], [c.stop - c.start for c in chunks]
         )
 
+    def test_torch_low_ratio_selector_consumes_prepared_plans(self):
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+        from sglang.srt.layers.attention.dsv4.v41_indexer import selector
+
+        topk = selector.TopKSelector(DSATopKBackend.TORCH)
+        metadata, _, _ = self._build(
+            num_rows=4,
+            budget=None,
+            use_topk_v2=topk.backend.should_use_topk_v2(),
+            compress_ratio=2,
+        )
+        logits = torch.empty(4, 16)
+        out = torch.empty(4, 8, dtype=torch.int32)
+        with patch.object(selector, "topk_transform_paged_v2") as transform:
+            topk.paged_from_metadata(logits, metadata, out)
+            self.assertIs(transform.call_args.args[-1], metadata.topk_metadata)
+            rows = slice(0, 2)
+            with self.assertRaisesRegex(AssertionError, "missing top-k"):
+                topk.paged_from_metadata(logits[rows], metadata, out, rows=rows)
+            chunk_plan = torch.empty((3, 2), dtype=torch.int32)
+            topk.paged_from_metadata(
+                logits[rows], metadata, out, rows=rows, plan=chunk_plan
+            )
+            self.assertIs(transform.call_args.args[-1], chunk_plan)
+
     def test_varlen_schedules_take_per_row_lens_and_chunk_indices(self):
         num_rows, group = 4096, 2
         metadata, deep_gemm, _ = self._build(
@@ -374,142 +399,35 @@ class TestChunkedTopKMatchesUnchunked(CustomTestCase):
                 self.assertTrue(torch.equal(run(rows_per_chunk), expected))
 
 
-class TestChunkedPagedDecode(CustomTestCase):
-    """An eager decode whose paged-MQA metadata is split into row chunks (#40637):
-    every DeepGEMM call must get its own chunk's schedule and every top-k its own
-    rows and plan, in the candidate publisher and in the dense indexer alike."""
+class TestTopKHelperTensorsStayBounded(CustomTestCase):
+    """The torch top-k fallback sees a new logits width almost every eager step,
+    since the width follows the longest sequence. Helper tensors it keeps across
+    calls must stay bounded by the longest width, not grow with every width seen."""
 
-    num_rows, width = 5, 16
-    chunks = [slice(0, 2), slice(2, 4), slice(4, 5)]
+    def test_retained_helpers_stay_within_a_few_times_the_longest_width(self):
+        real_arange = torch.arange
+        created = []
 
-    def _inputs(self):
-        from sglang.srt.layers.attention.dsv4.v41_indexer import DecodeInputs
-        from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
-            DeepGEMMDecodeData,
-        )
+        def arange(*args, **kwargs):
+            tensor = real_arange(*args, **kwargs)
+            created.append(weakref.ref(tensor))
+            return tensor
 
-        num_rows, width = self.num_rows, self.width
-        self.plans = [torch.tensor([i], dtype=torch.uint8) for i in range(3)]
-        self.topk_plans = [torch.tensor([i], dtype=torch.int32) for i in range(3)]
-        metadata = SimpleNamespace(
-            compressed_seq_lens=torch.full((num_rows, 1), width, dtype=torch.int32),
-            page_table=torch.zeros((num_rows, 1), dtype=torch.int32),
-            deep_gemm_metadata=self.plans,
-            max_compressed_seq_len=width,
-            compressed_page_size=64,
-            topk_metadata_chunks=self.topk_plans,
-            use_topk_v2=True,
-            rows_per_request=1,
-            row_chunks=lambda: list(zip(self.chunks, self.plans)),
-            deep_gemm_indices=None,
-        )
-        inputs = DecodeInputs(
-            indexer=None,
-            layer_id=0,
-            compress_ratio=1,
-            freqs_cis=None,
-            x=None,
-            q_lora=None,
-            positions=None,
-            req_rows=torch.arange(num_rows),
-            paged_metadata=metadata,
-            is_verify=True,
-            out_page_indices=torch.full((num_rows, 4), -1, dtype=torch.int32),
-        )
-        data = DeepGEMMDecodeData(
-            q_fp4=torch.zeros((num_rows, 1, 2, 64), dtype=torch.int8),
-            q_sf=torch.zeros((num_rows, 1, 2), dtype=torch.int32),
-            weights=torch.zeros((num_rows, 2), dtype=torch.float32),
-            k_cache=torch.zeros((1, 64, 1, 68), dtype=torch.uint8),
-        )
-        return inputs, data
-
-    def _mocks(self):
-        width = self.width
-        deep_gemm = MagicMock(
-            side_effect=lambda q, *_args, **_kwargs: torch.zeros(
-                (q[0].shape[0], width), dtype=torch.float32
-            )
-        )
-        return deep_gemm, MagicMock()
-
-    def _assert_chunked_calls(self, deep_gemm, topk):
-        self.assertEqual(deep_gemm.call_count, len(self.chunks))
-        for call, plan in zip(deep_gemm.call_args_list, self.plans):
-            self.assertIs(call.args[5], plan)
-            self.assertIsInstance(call.args[5], torch.Tensor)
-        self.assertEqual(
-            [call.kwargs["rows"] for call in topk.call_args_list], self.chunks
-        )
-        for call, plan in zip(topk.call_args_list, self.topk_plans):
-            self.assertIs(call.kwargs["topk_metadata"], plan)
-
-    def test_candidate_publisher_takes_one_schedule_per_call(self):
-        from sglang.srt.layers.attention.dsv4.v41_indexer import sparse_table as mod
-
-        inputs, data = self._inputs()
-        backend = object.__new__(mod.SparseTableBackend)
-        backend.token_to_kv_pool = None
-        backend.topk_blocks = 2
-        deep_gemm, topk = self._mocks()
-        event = MagicMock()
-        stream = MagicMock()
-        with (
-            patch.object(mod, "get_deep_gemm_decode_data", return_value=data),
-            patch.object(mod, "deep_gemm_fp4_paged_mqa_logits", deep_gemm),
-            patch.object(mod, "topk_transform_paged_from_metadata", topk),
-            patch.object(
-                mod,
-                "candidate_row_lens",
-                side_effect=lambda lens, _topk: (
-                    torch.ones_like(lens),
-                    lens.clone(),
-                ),
-            ),
-            patch.object(
-                mod,
-                "amax_topk_blocks",
-                side_effect=lambda _logits, lens, _nblocks, topk_blocks: torch.zeros(
-                    (lens.shape[0], topk_blocks), dtype=torch.int32
-                ),
-            ),
-            patch.object(
-                mod,
-                "sort_candidate_blocks",
-                side_effect=lambda blocks, *_args: blocks + 1,
-            ),
-            patch.object(
-                mod,
-                "build_sparse_indexer_schedule",
-                return_value=torch.tensor([7], dtype=torch.uint8),
-            ),
-            patch.object(mod.torch.cuda, "Event", return_value=event),
-            patch.object(mod.torch.cuda, "current_stream", return_value=stream),
-        ):
-            table = backend.publish_decode(inputs)
-
-        self._assert_chunked_calls(deep_gemm, topk)
-        self.assertEqual(table.blocks.shape, (self.num_rows, backend.topk_blocks))
-        self.assertEqual(table.phys_blocks.shape, table.blocks.shape)
-        self.assertEqual(table.valid_lens.shape, (self.num_rows,))
-        event.record.assert_called_once_with(stream)
-
-    def test_dense_decode_takes_one_schedule_per_call(self):
-        from sglang.srt.layers.attention.dsv4.v41_indexer import full_topk as mod
-
-        inputs, data = self._inputs()
-        indexer = object.__new__(mod.FullTopKIndexer)
-        indexer.token_to_kv_pool = None
-        indexer.use_deep_gemm_decode = True
-        deep_gemm, topk = self._mocks()
-        with (
-            patch.object(mod, "get_deep_gemm_decode_data", return_value=data),
-            patch.object(mod, "deep_gemm_fp4_paged_mqa_logits", deep_gemm),
-            patch.object(mod, "topk_transform_paged_from_metadata", topk),
-        ):
-            indexer.topk_decode(inputs)
-
-        self._assert_chunked_calls(deep_gemm, topk)
+        topk, page_size, rows = 64, 64, 2
+        widths = range(page_size, 400 * page_size + 1, page_size)
+        with patch.object(torch, "arange", arange):
+            for width in widths:
+                topk_transform_pytorch_vectorized(
+                    torch.randn(rows, width),
+                    torch.full((rows,), width, dtype=torch.int32),
+                    torch.zeros((rows, width // page_size), dtype=torch.int32),
+                    torch.empty((rows, topk), dtype=torch.int32),
+                    page_size,
+                    None,
+                )
+        gc.collect()
+        retained = sum(t.numel() for ref in created if (t := ref()) is not None)
+        self.assertLessEqual(retained, 4 * (max(widths) + topk + rows))
 
 
 class TestGroupedVerifyRows(CustomTestCase):

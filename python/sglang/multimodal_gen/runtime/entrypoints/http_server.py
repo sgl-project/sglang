@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     StartProfileReq,
     StopProfileReq,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import request_media_scope
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, video_api
 from sglang.multimodal_gen.runtime.entrypoints.openai.media_privacy import (
     PRIVATE_CACHE_CONTROL,
@@ -53,28 +54,28 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training import (
     rollout_api,
     weights_api,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+    run_zeromq_broker,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     prepare_request,
     save_outputs,
 )
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     start_request_watchdog,
 )
-from sglang.multimodal_gen.runtime.observability.metrics import configure_metrics
-from sglang.multimodal_gen.runtime.scheduler_client import (
-    async_scheduler_client,
-    run_zeromq_broker,
+from sglang.multimodal_gen.runtime.observability.logging import (
+    globally_suppress_loggers,
 )
+from sglang.multimodal_gen.runtime.observability.metrics import configure_metrics
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
-from sglang.multimodal_gen.runtime.server_warmup import (
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.warmup.server import (
     run_async_client_warmup,
     should_run_synthetic_server_warmup,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    globally_suppress_loggers,
-    init_logger,
-)
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.media_budget import media_budget
@@ -114,14 +115,17 @@ async def _wait_until_http_live(server_args: ServerArgs) -> None:
     # on a malformed proxy env var, since httpx parses *_PROXY/NO_PROXY when the
     # client is constructed (raising httpx.InvalidURL before any request). See #28493.
     async with httpx.AsyncClient(trust_env=False) as client:
-        for _ in range(120):
+        # the first probe runs during the lifespan startup, before uvicorn
+        # listens; it is live a few milliseconds later, so poll often (still
+        # 120 s in all)
+        for _ in range(2400):
             try:
                 response = await client.get(liveness_url, timeout=5.0)
                 if response.status_code == 200:
                     return
             except httpx.HTTPError:
                 pass
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.05)
     raise RuntimeError(f"HTTP server did not become live at {liveness_url}")
 
 
@@ -146,7 +150,6 @@ async def _run_server_warmup_after_http_live(app: FastAPI) -> None:
         await run_async_client_warmup(
             server_args,
             async_scheduler_client.forward,
-            fail_open=server_args.warmup_resolutions is None,
             check_backend=check_backend,
         )
         # A worker can exit after replying, before the periodic monitor runs.
@@ -158,7 +161,7 @@ async def _run_server_warmup_after_http_live(app: FastAPI) -> None:
     except Exception as e:
         logger.error("Server warmup failed; aborting startup: %s", e, exc_info=True)
         if not async_scheduler_client.failure_reason:
-            async_scheduler_client.mark_failed(str(e))
+            async_scheduler_client.mark_failed(f"Server warmup failed: {e}")
         warmup_done.set()
         os.kill(os.getpid(), signal.SIGTERM)
 
@@ -484,7 +487,9 @@ async def start_profile(request: Request, obj: Optional[ProfileReqInput] = None)
             rank = 0
 
         # Lazy import to reduce import time (see issue #10492)
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         http_profiler = SGLDiffusionProfiler(
             request_id=profile_id,
@@ -703,6 +708,9 @@ class _ServingHTTPMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "websocket":
+            with request_media_scope():
+                return await self.app(scope, receive, send)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
@@ -726,6 +734,7 @@ class _ServingHTTPMiddleware:
             and warmup_done is not None
             and not warmup_done.is_set()
             and scope["path"] not in SERVER_WARMUP_BYPASS_PATHS
+            and not async_scheduler_client.failure_reason
         ):
             await warmup_done.wait()
             backend_failed = bool(async_scheduler_client.failure_reason)
@@ -734,7 +743,7 @@ class _ServingHTTPMiddleware:
                 {"error": "Inference backend unavailable"}, status_code=503
             )
             return await response(scope, receive, send_private)
-        with media_budget():
+        with media_budget(), request_media_scope():
             await self.app(scope, receive, send_private)
 
 

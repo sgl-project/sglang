@@ -22,7 +22,7 @@ from sglang.test.test_utils import (
 from sglang.utils import wait_for_server
 
 register_npu_ci(est_time=400, suite="nightly-test-2-npu-a3", nightly=True)
-register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3")
+register_npu_ci(est_time=400, suite="extra-b-test-2-npu-a3", nightly=True)
 
 
 # Keep the first 6 layers of the BF16 checkpoint. The first 6 V4-Flash
@@ -32,13 +32,10 @@ INDEX_TOPK = 512
 
 DEEPSEEK_V4_BF16_ENVS = {
     "SGLANG_OPT_FP8_WO_A_GEMM": "0",
-    "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
     "SGLANG_DSV4_FP4_EXPERTS": "False",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "torch",
     "SGLANG_OPT_USE_FUSED_HASH_TOPK": "False",
-    "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
     "SGLANG_ENABLE_WAR_BARRIER": "1",
     "SGLANG_FORCE_COARSE_WAR_BARRIER": "1",

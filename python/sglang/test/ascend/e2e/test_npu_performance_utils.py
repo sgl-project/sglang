@@ -28,8 +28,8 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
     kill_process_group,
 )
 from sglang.test.ascend.test_ascend_utils import maybe_start_hicache_storage_service
+from sglang.test.ascend.visible_device_utils import parse_visible_device_index
 from sglang.test.test_utils import (
-    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     dump_metric,
     popen_launch_server,
@@ -43,8 +43,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 AISBENCHMARK = "aisbench"
-BENCHSERVING = "bench-serving"
-BENCHMARK_TOOL_DEFAULT = BENCHSERVING
+SERVER_TRAFFIC = "server-traffic"
+BENCHMARK_TOOL_DEFAULT = SERVER_TRAFFIC
 AISBENCHMARK_DATASET_GSM8K = "gsm8k"
 AISBENCHMARK_DATASET_SHAREGPT = "sharegpt"
 AISBENCHMARK_DATASET_MM_CUSTOM_GEN = "mm-custom-gen"
@@ -162,6 +162,9 @@ GLM_5_1_W4A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.1-w
 GLM_5_2_W4A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.2-w4a8"
 GLM_5_2_W8A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.2-w8a8"
 GLM_5_3_W8A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.3-w8a8"
+GLM_5_3_FLASH_W8A8_MODEL_PATH = (
+    "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.3-Flash-w8a8"
+)
 MINIMAX_M2_5_W8A8_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Eco-Tech/MiniMax-M2.5-w8a8-QuaRot"
 )
@@ -180,6 +183,9 @@ DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH = (
 )
 DEEPSEEK_V4_PRO_0813_W4A8_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Eco-Tech/DeepSeek-V4-Pro-0813-w4a8"
+)
+DEEPSEEK_V4_1_FLASH_1017_W4A8_MODEL_PATH = (
+    "/root/.cache/modelscope/hub/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8"
 )
 # DeepSeek-V4-Flash default model for Ascend 950 testcase
 DEEPSEEK_V4_FLASH_DEFAULT_MODEL_PATH = (
@@ -241,6 +247,22 @@ def _get_spec_num_draft_tokens(other_args):
     return int(args[idx + 1])
 
 
+def _get_spec_num_draft_tokens_from_model_config(model_config):
+    """Read --speculative-num-draft-tokens from a multi-node ``model_config``.
+
+    Multi-node PD-separation cases describe their servers with per-node arg
+    lists (``prefill_args`` / ``decode_args``) instead of a flat ``other_args``;
+    speculative decoding runs on the decode side, with prefill as a fallback.
+    """
+    if not isinstance(model_config, dict):
+        return None
+    for key in ("decode_args", "prefill_args"):
+        value = _get_spec_num_draft_tokens(model_config.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 # Package filtering keywords
 PACKAGE_FILTER_KEYWORDS = [
     "sglang",
@@ -250,14 +272,19 @@ PACKAGE_FILTER_KEYWORDS = [
     "memfabric_hybrid",
 ]
 
-if os.environ.get("ASCEND_RT_VISIBLE_DEVICES"):
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0")[0]) * 100
+
+def _visible_device_index() -> int:
+    # ASCEND_RT_VISIBLE_DEVICES is a numeric CSV, but the offline cluster injects
+    # device names (e.g. "Ascend1980-10") into ASCEND_VISIBLE_DEVICES. Keep the
+    # historical first-character behaviour for numeric values and fall back to the
+    # trailing digits of a device name so the import never fails.
+    value = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get(
+        "ASCEND_VISIBLE_DEVICES", ""
     )
-else:
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_VISIBLE_DEVICES", "0")[0]) * 100
-    )
+    return parse_visible_device_index(value, first_char_for_numeric=True)
+
+
+DEFAULT_SERVER_PORT_FOR_TEST = 20000 + _visible_device_index() * 100
 DEFAULT_URL_FOR_TEST = f"http://127.0.0.1:{DEFAULT_SERVER_PORT_FOR_TEST + 66}"
 
 
@@ -366,7 +393,7 @@ def write_pkg_info_to_file(result_file):
         logger.error(f"Error getting packages: {e}")
 
 
-def run_bench_serving(
+def run_bench_server_traffic(
     host,
     port,
     model_path=None,
@@ -392,7 +419,7 @@ def run_bench_serving(
     cache_report=False,
     env=None,
 ):
-    """Run sglang.bench_serving against a live server and parse its metrics.
+    """Run sglang.benchmark.server_traffic against a live server and parse its metrics.
 
     With cache_report=True the returned metrics dict additionally carries
     the server's hierarchical KV hit rates:
@@ -408,7 +435,7 @@ def run_bench_serving(
     result_file = (
         "./bench_log.txt"
         if not metrics_path
-        else f"{metrics_path}/bench_serving_metrics.txt"
+        else f"{metrics_path}/server_traffic_metrics.txt"
     )
     logger.info(f"The metrics result file: {result_file}")
 
@@ -418,7 +445,7 @@ def run_bench_serving(
         cmd_args = [
             PYTHON_FOR_TEST_TOOL,
             "-m",
-            "sglang.benchmark.serving",
+            "sglang.benchmark.server_traffic",
             "--host",
             host,
             "--port",
@@ -473,7 +500,7 @@ def run_bench_serving(
         cmd_args = [
             PYTHON_FOR_TEST_TOOL,
             "-m",
-            "sglang.benchmark.serving",
+            "sglang.benchmark.server_traffic",
             "--host",
             host,
             "--port",
@@ -673,6 +700,7 @@ def run_aisbench(
     request_rate=None,
     repeat_rate=None,
     dp=None,
+    prefix_num=None,
     generation_kwargs=None,
 ):
 
@@ -777,6 +805,8 @@ def run_aisbench(
         cmd += f" --repeat_rate {repeat_rate}"
     if dp is not None:
         cmd += f" --dp {dp}"
+    if prefix_num is not None:
+        cmd += f" --prefix_num {prefix_num}"
     if generation_kwargs:
         cmd += f" --generation-kwargs '{generation_kwargs}'"
 
@@ -1039,6 +1069,10 @@ def assert_metrics(self, metrics):
     spec_num_draft_tokens = _get_spec_num_draft_tokens(
         getattr(self, "other_args", None)
     )
+    if spec_num_draft_tokens is None:
+        spec_num_draft_tokens = _get_spec_num_draft_tokens_from_model_config(
+            getattr(self, "model_config", None)
+        )
     # accept_rate = accept_length / --speculative-num-draft-tokens.
     # Dump only when all inputs are present; the mandatory checks below
     # decide pass/fail when the baseline is set.
@@ -1101,7 +1135,7 @@ def assert_metrics(self, metrics):
     if getattr(self, "accept_rate", None):
         self.assertIsNotNone(
             metrics.get("accept_length"),
-            "accept_length not found in bench_serving output "
+            "accept_length not found in server_traffic output "
             "while accept_rate baseline is set",
         )
         self.assertIsNotNone(
@@ -1165,7 +1199,7 @@ def assert_metrics(self, metrics):
                     )
                 self.assertIsNotNone(
                     metrics.get(hit_rate_keys[tier]),
-                    f"{tier} hit rate not found in bench_serving output "
+                    f"{tier} hit rate not found in server_traffic output "
                     f"while min_hit_rate_pcts['{tier}'] is set; {hint}",
                 )
             dump_metric(
@@ -1446,7 +1480,7 @@ class TestNpuPerformanceTestCaseBase(CustomTestCase):
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
                 bench_env = None
-            metrics = run_bench_serving(**bench_params, env=bench_env)
+            metrics = run_bench_server_traffic(**bench_params, env=bench_env)
             assert_metrics(self, metrics)
 
 
@@ -1537,7 +1571,7 @@ class TestNpuPerfMultiNodePdMixTestCaseBase(PdMixNodeMixin, CustomTestCase):
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
                 bench_env = None
-            metrics = run_bench_serving(**bench_params, env=bench_env)
+            metrics = run_bench_server_traffic(**bench_params, env=bench_env)
             assert_metrics(self, metrics)
 
 
@@ -1570,6 +1604,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
     request_throughput = None
 
     dp = None
+    prefix_num = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
 
@@ -1592,6 +1627,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
                 request_rate=self.request_rate,
                 repeat_rate=self.repeat_rate,
                 dp=self.dp,
+                prefix_num=self.prefix_num,
                 generation_kwargs=self.generation_kwargs,
             )
             assert_metrics(self, metrics)
@@ -1627,5 +1663,5 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
                 bench_env.pop("SGLANG_IS_IN_CI", None)
             else:
                 bench_env = None
-            metrics = run_bench_serving(**bench_params, env=bench_env)
+            metrics = run_bench_server_traffic(**bench_params, env=bench_env)
             assert_metrics(self, metrics)

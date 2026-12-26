@@ -2,7 +2,7 @@ import logging
 from typing import Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.layers.moe.utils import draft_model_build_scope
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.runtime_context import (
     get_device,
@@ -13,13 +13,13 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
 )
-from sglang.srt.speculative.base_spec_worker import (
-    BaseSpecWorker,
-    EagleDraftWorkerBase,
-)
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
-from sglang.srt.speculative.eagle_worker_common import check_draft_branch_tail_copy
+from sglang.srt.speculative.eagle_worker_common import (
+    EagleDraftWorkerBase,
+    check_draft_branch_tail_copy,
+)
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
@@ -64,14 +64,12 @@ class StandaloneDraftWorker(EagleDraftWorker):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only. The standalone draft is a real model
-        # whose MoE gates run during construction; the scope routes their
-        # fusion decision to the speculative leaf (it does not swap
-        # runner_backend — the draft's forwards run outside that context).
+        # Load draft model weights only, under the MoE backends its captures and
+        # forwards (inherited from EagleDraftWorker) run with.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
-            draft_model_build_scope(),
+            draft_model_scope(),
         ):
             self.draft_worker = TpModelWorker(
                 server_args=server_args,

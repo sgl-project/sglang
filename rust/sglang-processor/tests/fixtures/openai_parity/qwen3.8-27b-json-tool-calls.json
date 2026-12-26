@@ -1,0 +1,1034 @@
+{
+  "model": "Qwen/Qwen3.8-27B",
+  "revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+  "settings": {},
+  "cases": [
+    {
+      "name": "tools_required",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather in a city",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}]",
+          "output_ids": [
+            58, 4754, 591, 763, 328, 447, 67017, 487, 328, 13390, 763, 5046, 8656, 763, 328, 57590,
+            29958, 60, 248046
+          ],
+          "meta_info": {
+            "id": "synthetic",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 1,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 19,
+            "cached_tokens": 0
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060,
+          1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11,
+          27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 271, 2, 13455, 271, 2523, 599, 2528, 310,
+          279, 2614, 5568, 25, 271, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628,
+          763, 5046, 591, 763, 328, 447, 67017, 487, 328, 4532, 763, 328, 5237, 8831, 303, 264,
+          3177, 487, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 8656,
+          763, 5046, 1267, 763, 328, 889, 13933, 328, 13382, 763, 5046, 1267, 763, 328, 11326, 8934,
+          2069, 328, 6081, 763, 4241, 8656, 1293, 72964, 198, 510, 15449, 29, 271, 2592, 488, 4992,
+          310, 1562, 264, 709, 25835, 9559, 303, 279, 2614, 3443, 440, 5486, 19900, 25, 271, 248058,
+          198, 27, 1628, 28, 8422, 8901, 1224, 29, 198, 27, 15704, 28, 8422, 24109, 62, 16, 29, 198,
+          927, 62, 16, 198, 510, 15704, 29, 198, 27, 15704, 28, 8422, 24109, 62, 17, 29, 198, 1919,
+          369, 279, 869, 364, 279, 2018, 5555, 198, 8761, 628, 9111, 198, 34493, 4965, 198, 510,
+          15704, 29, 198, 510, 1628, 29, 198, 248059, 271, 27, 95328, 29, 198, 92065, 25, 198, 12,
+          5534, 6526, 26834, 1732, 279, 5024, 3443, 25, 449, 8906, 361, 1628, 28, 1076, 1419, 1628,
+          29, 2424, 1902, 381, 23283, 2785, 220, 248058, 248059, 11535, 9212, 198, 12, 12296, 4868,
+          26834, 381, 5024, 198, 12, 1394, 1189, 3300, 9801, 31626, 364, 678, 709, 1562, 303, 5629,
+          3992, 54588, 279, 709, 1562, 11, 694, 4045, 1238, 198, 12, 1368, 1017, 369, 874, 709,
+          1562, 2420, 11, 4087, 279, 3296, 1040, 4472, 440, 678, 1428, 6337, 321, 635, 524, 3184,
+          279, 1156, 883, 709, 6526, 198, 510, 95328, 29, 248046, 198, 248045, 846, 198, 28034, 303,
+          11751, 30, 248046, 198, 248045, 74455, 198, 248068, 198
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 50,
+          "skip_special_tokens": false,
+          "json_schema": "{\"type\": \"array\", \"minItems\": 1, \"items\": {\"type\": \"object\", \"anyOf\": [{\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_weather\"]}, \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}, \"required\": [\"name\", \"parameters\"]}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "synthetic",
+          "object": "chat.completion",
+          "created": 1796390057,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}]",
+                "reasoning_content": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1,
+            "total_tokens": 20,
+            "completion_tokens": 19,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {"weight_version": "default"}
+        }
+      }
+    },
+    {
+      "name": "tools_required_stream",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather in a city",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Local time in a city",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "parallel_tool_calls": false,
+        "stream": true
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "frames": [
+          {"text": "[{\"name\": \"get_weather\", ", "output_ids": [58, 4754, 591, 763, 328, 447, 67017, 487, 220], "meta_info": {"id": "synthetic", "finish_reason": null, "prompt_tokens": 1, "weight_version": "default", "reasoning_tokens": 0, "cached_tokens": 0, "completion_tokens": 9}},
+          {"text": "\"parameters\": {\"city\": ", "output_ids": [1, 13390, 763, 5046, 8656, 763, 220], "meta_info": {"completion_tokens": 16}},
+          {"text": "\"Paris\"}}]", "output_ids": [1, 57590, 29958, 60], "meta_info": {"completion_tokens": 20}},
+          {"text": "", "output_ids": [248046], "meta_info": {"finish_reason": {"type": "stop", "matched": 248046}, "completion_tokens": 21}}
+        ]
+      },
+      "generate": {
+        "input_ids": [
+          248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060,
+          1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11,
+          27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 271, 2, 13455, 271, 2523, 599, 2528, 310,
+          279, 2614, 5568, 25, 271, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628,
+          763, 5046, 591, 763, 328, 447, 67017, 487, 328, 4532, 763, 328, 5237, 8831, 303, 264,
+          3177, 487, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 8656,
+          763, 5046, 1267, 763, 328, 889, 13933, 328, 13382, 763, 5046, 1267, 763, 328, 11326, 8934,
+          2069, 328, 6081, 763, 4241, 8656, 1293, 72964, 198, 4754, 1267, 763, 328, 1628, 487, 328,
+          1628, 763, 5046, 591, 763, 328, 447, 2914, 487, 328, 4532, 763, 328, 7090, 854, 303, 264,
+          3177, 487, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 8656,
+          763, 5046, 1267, 763, 328, 889, 8934, 2069, 328, 6081, 763, 4241, 8656, 1293, 72964, 198,
+          510, 15449, 29, 271, 2592, 488, 4992, 310, 1562, 264, 709, 25835, 9559, 303, 279, 2614,
+          3443, 440, 5486, 19900, 25, 271, 248058, 198, 27, 1628, 28, 8422, 8901, 1224, 29, 198, 27,
+          15704, 28, 8422, 24109, 62, 16, 29, 198, 927, 62, 16, 198, 510, 15704, 29, 198, 27, 15704,
+          28, 8422, 24109, 62, 17, 29, 198, 1919, 369, 279, 869, 364, 279, 2018, 5555, 198, 8761,
+          628, 9111, 198, 34493, 4965, 198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059, 271,
+          27, 95328, 29, 198, 92065, 25, 198, 12, 5534, 6526, 26834, 1732, 279, 5024, 3443, 25, 449,
+          8906, 361, 1628, 28, 1076, 1419, 1628, 29, 2424, 1902, 381, 23283, 2785, 220, 248058,
+          248059, 11535, 9212, 198, 12, 12296, 4868, 26834, 381, 5024, 198, 12, 1394, 1189, 3300,
+          9801, 31626, 364, 678, 709, 1562, 303, 5629, 3992, 54588, 279, 709, 1562, 11, 694, 4045,
+          1238, 198, 12, 1368, 1017, 369, 874, 709, 1562, 2420, 11, 4087, 279, 3296, 1040, 4472,
+          440, 678, 1428, 6337, 321, 635, 524, 3184, 279, 1156, 883, 709, 6526, 198, 510, 95328, 29,
+          248046, 198, 248045, 846, 198, 28034, 303, 11751, 30, 248046, 198, 248045, 74455, 198,
+          248068, 198
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 50,
+          "skip_special_tokens": false,
+          "json_schema": "{\"type\": \"array\", \"minItems\": 1, \"items\": {\"type\": \"object\", \"anyOf\": [{\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_weather\"]}, \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}, \"required\": [\"name\", \"parameters\"]}, {\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_time\"]}, \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}, \"required\": [\"name\", \"parameters\"]}]}, \"maxItems\": 1}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "stream": true,
+        "modalities": []
+      },
+      "openai": {
+        "events": [
+          {"id": "synthetic", "object": "chat.completion.chunk", "created": 1796390057, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null, "role": "assistant", "content": ""}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "synthetic", "object": "chat.completion.chunk", "created": 1796390057, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": "[{\"name\": \"get_weather\", "}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "synthetic", "object": "chat.completion.chunk", "created": 1796390057, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": "\"parameters\": {\"city\": "}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "synthetic", "object": "chat.completion.chunk", "created": 1796390057, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": "\"Paris\"}}]"}, "logprobs": null, "finish_reason": null, "matched_stop": null}]},
+          {"id": "synthetic", "object": "chat.completion.chunk", "created": 1796390057, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null}, "logprobs": null, "finish_reason": "stop", "matched_stop": 248046}]},
+          "[DONE]"
+        ]
+      }
+    },
+    {
+      "name": "tools_named",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather in a city",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "description": "Local time in a city",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }
+          }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "get_time"}}
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "[{\"name\": \"get_time\", \"parameters\": {\"city\": \"Paris\"}}]",
+          "output_ids": [
+            58, 4754, 591, 763, 328, 447, 2914, 487, 328, 13390, 763, 5046, 8656, 763, 328, 57590,
+            29958, 60, 248046
+          ],
+          "meta_info": {
+            "id": "synthetic",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 1,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 19,
+            "cached_tokens": 0
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060,
+          1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11,
+          27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 271, 2, 13455, 271, 2523, 599, 2528, 310,
+          279, 2614, 5568, 25, 271, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628,
+          763, 5046, 591, 763, 328, 447, 2914, 487, 328, 4532, 763, 328, 7090, 854, 303, 264, 3177,
+          487, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 8656, 763,
+          5046, 1267, 763, 328, 889, 8934, 2069, 328, 6081, 763, 4241, 8656, 1293, 72964, 198, 510,
+          15449, 29, 271, 2592, 488, 4992, 310, 1562, 264, 709, 25835, 9559, 303, 279, 2614, 3443,
+          440, 5486, 19900, 25, 271, 248058, 198, 27, 1628, 28, 8422, 8901, 1224, 29, 198, 27,
+          15704, 28, 8422, 24109, 62, 16, 29, 198, 927, 62, 16, 198, 510, 15704, 29, 198, 27, 15704,
+          28, 8422, 24109, 62, 17, 29, 198, 1919, 369, 279, 869, 364, 279, 2018, 5555, 198, 8761,
+          628, 9111, 198, 34493, 4965, 198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059, 271,
+          27, 95328, 29, 198, 92065, 25, 198, 12, 5534, 6526, 26834, 1732, 279, 5024, 3443, 25, 449,
+          8906, 361, 1628, 28, 1076, 1419, 1628, 29, 2424, 1902, 381, 23283, 2785, 220, 248058,
+          248059, 11535, 9212, 198, 12, 12296, 4868, 26834, 381, 5024, 198, 12, 1394, 1189, 3300,
+          9801, 31626, 364, 678, 709, 1562, 303, 5629, 3992, 54588, 279, 709, 1562, 11, 694, 4045,
+          1238, 198, 12, 1368, 1017, 369, 874, 709, 1562, 2420, 11, 4087, 279, 3296, 1040, 4472,
+          440, 678, 1428, 6337, 321, 635, 524, 3184, 279, 1156, 883, 709, 6526, 198, 510, 95328, 29,
+          248046, 198, 248045, 846, 198, 28034, 303, 11751, 30, 248046, 198, 248045, 74455, 198,
+          248068, 198
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 50,
+          "skip_special_tokens": false,
+          "json_schema": "{\"type\": \"array\", \"minItems\": 1, \"items\": {\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_time\"]}, \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}, \"required\": [\"name\", \"parameters\"]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "synthetic",
+          "object": "chat.completion",
+          "created": 1796390057,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "[{\"name\": \"get_time\", \"parameters\": {\"city\": \"Paris\"}}]",
+                "reasoning_content": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1,
+            "total_tokens": 20,
+            "completion_tokens": 19,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {"weight_version": "default"}
+        }
+      }
+    },
+    {
+      "name": "tools_strict_auto",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather in a city",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"]
+              },
+              "strict": true
+            }
+          }
+        ]
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "It is sunny in Paris.",
+          "output_ids": [2064, 369, 38383, 303, 11751, 13, 248046],
+          "meta_info": {
+            "id": "synthetic",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 1,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 7,
+            "cached_tokens": 0
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060,
+          1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11,
+          27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 271, 2, 13455, 271, 2523, 599, 2528, 310,
+          279, 2614, 5568, 25, 271, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628,
+          763, 5046, 591, 763, 328, 447, 67017, 487, 328, 4532, 763, 328, 5237, 8831, 303, 264,
+          3177, 487, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 8656,
+          763, 5046, 1267, 763, 328, 889, 13933, 328, 13382, 763, 5046, 1267, 763, 328, 11326, 8934,
+          2069, 328, 6081, 763, 4241, 8656, 1293, 2069, 328, 6418, 763, 804, 3307, 198, 510, 15449,
+          29, 271, 2592, 488, 4992, 310, 1562, 264, 709, 25835, 9559, 303, 279, 2614, 3443, 440,
+          5486, 19900, 25, 271, 248058, 198, 27, 1628, 28, 8422, 8901, 1224, 29, 198, 27, 15704, 28,
+          8422, 24109, 62, 16, 29, 198, 927, 62, 16, 198, 510, 15704, 29, 198, 27, 15704, 28, 8422,
+          24109, 62, 17, 29, 198, 1919, 369, 279, 869, 364, 279, 2018, 5555, 198, 8761, 628, 9111,
+          198, 34493, 4965, 198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059, 271, 27, 95328,
+          29, 198, 92065, 25, 198, 12, 5534, 6526, 26834, 1732, 279, 5024, 3443, 25, 449, 8906, 361,
+          1628, 28, 1076, 1419, 1628, 29, 2424, 1902, 381, 23283, 2785, 220, 248058, 248059, 11535,
+          9212, 198, 12, 12296, 4868, 26834, 381, 5024, 198, 12, 1394, 1189, 3300, 9801, 31626, 364,
+          678, 709, 1562, 303, 5629, 3992, 54588, 279, 709, 1562, 11, 694, 4045, 1238, 198, 12,
+          1368, 1017, 369, 874, 709, 1562, 2420, 11, 4087, 279, 3296, 1040, 4472, 440, 678, 1428,
+          6337, 321, 635, 524, 3184, 279, 1156, 883, 709, 6526, 198, 510, 95328, 29, 248046, 198,
+          248045, 846, 198, 28034, 303, 11751, 30, 248046, 198, 248045, 74455, 198, 248068, 198
+        ],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 50, "skip_special_tokens": false},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "synthetic",
+          "object": "chat.completion",
+          "created": 1796390057,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "It is sunny in Paris.", "reasoning_content": null},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1,
+            "total_tokens": 8,
+            "completion_tokens": 7,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {"weight_version": "default"}
+        }
+      }
+    },
+    {
+      "name": "tools_required_defs",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "unit": {"$ref": "#/$defs/unit"}},
+                "required": ["city"],
+                "$defs": {"unit": {"type": "string", "enum": ["c", "f"]}}
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "unit": {"$ref": "#/$defs/unit"}},
+                "$defs": {"unit": {"type": "string", "enum": ["c", "f"]}}
+              }
+            }
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\", \"unit\": \"c\"}}]",
+          "output_ids": [
+            58, 4754, 591, 763, 328, 447, 67017, 487, 328, 13390, 763, 5046, 8656, 763, 328, 57590,
+            487, 328, 3715, 763, 328, 66, 29958, 60, 248046
+          ],
+          "meta_info": {
+            "id": "synthetic",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 1,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 25,
+            "cached_tokens": 0
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060,
+          1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11,
+          27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 271, 2, 13455, 271, 2523, 599, 2528, 310,
+          279, 2614, 5568, 25, 271, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628,
+          763, 5046, 591, 763, 328, 447, 67017, 487, 328, 13390, 763, 5046, 1267, 763, 328, 1640,
+          487, 328, 12811, 763, 5046, 8656, 763, 5046, 1267, 763, 328, 889, 13933, 328, 3715, 763,
+          5046, 3, 1062, 763, 5687, 10433, 46870, 75625, 8934, 2069, 328, 6081, 763, 4241, 8656,
+          7664, 5036, 46870, 763, 5046, 3715, 763, 5046, 1267, 763, 328, 889, 487, 328, 8746, 763,
+          4241, 66, 487, 328, 69, 1293, 3307, 2069, 328, 4532, 763, 819, 3307, 198, 4754, 1267, 763,
+          328, 1628, 487, 328, 1628, 763, 5046, 591, 763, 328, 447, 2914, 487, 328, 13390, 763,
+          5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 8656, 763, 5046, 1267, 763, 328,
+          889, 13933, 328, 3715, 763, 5046, 3, 1062, 763, 5687, 10433, 46870, 75625, 8934, 2069,
+          5036, 46870, 763, 5046, 3715, 763, 5046, 1267, 763, 328, 889, 487, 328, 8746, 763, 4241,
+          66, 487, 328, 69, 1293, 3307, 2069, 328, 4532, 763, 819, 3307, 198, 510, 15449, 29, 271,
+          2592, 488, 4992, 310, 1562, 264, 709, 25835, 9559, 303, 279, 2614, 3443, 440, 5486, 19900,
+          25, 271, 248058, 198, 27, 1628, 28, 8422, 8901, 1224, 29, 198, 27, 15704, 28, 8422, 24109,
+          62, 16, 29, 198, 927, 62, 16, 198, 510, 15704, 29, 198, 27, 15704, 28, 8422, 24109, 62,
+          17, 29, 198, 1919, 369, 279, 869, 364, 279, 2018, 5555, 198, 8761, 628, 9111, 198, 34493,
+          4965, 198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059, 271, 27, 95328, 29, 198,
+          92065, 25, 198, 12, 5534, 6526, 26834, 1732, 279, 5024, 3443, 25, 449, 8906, 361, 1628,
+          28, 1076, 1419, 1628, 29, 2424, 1902, 381, 23283, 2785, 220, 248058, 248059, 11535, 9212,
+          198, 12, 12296, 4868, 26834, 381, 5024, 198, 12, 1394, 1189, 3300, 9801, 31626, 364, 678,
+          709, 1562, 303, 5629, 3992, 54588, 279, 709, 1562, 11, 694, 4045, 1238, 198, 12, 1368,
+          1017, 369, 874, 709, 1562, 2420, 11, 4087, 279, 3296, 1040, 4472, 440, 678, 1428, 6337,
+          321, 635, 524, 3184, 279, 1156, 883, 709, 6526, 198, 510, 95328, 29, 248046, 198, 248045,
+          846, 198, 28034, 303, 11751, 30, 248046, 198, 248045, 74455, 198, 248068, 198
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 50,
+          "skip_special_tokens": false,
+          "json_schema": "{\"type\": \"array\", \"minItems\": 1, \"items\": {\"type\": \"object\", \"anyOf\": [{\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_weather\"]}, \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"$ref\": \"#/$defs/unit\"}}, \"required\": [\"city\"], \"$defs\": {\"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}}}, \"required\": [\"name\", \"parameters\"]}, {\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_time\"]}, \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"$ref\": \"#/$defs/unit\"}}, \"$defs\": {\"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}}}, \"required\": [\"name\", \"parameters\"]}]}, \"$defs\": {\"unit\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "synthetic",
+          "object": "chat.completion",
+          "created": 1796390057,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\", \"unit\": \"c\"}}]",
+                "reasoning_content": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1,
+            "total_tokens": 26,
+            "completion_tokens": 25,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {"weight_version": "default"}
+        }
+      }
+    },
+    {
+      "name": "tools_required_true_parameters",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {"name": "get_weather", "description": "Current weather in a city", "parameters": true}
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}]",
+          "output_ids": [
+            58, 4754, 591, 763, 328, 447, 67017, 487, 328, 13390, 763, 5046, 8656, 763, 328, 57590,
+            29958, 60, 248046
+          ],
+          "meta_info": {
+            "id": "synthetic",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 1,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 19,
+            "cached_tokens": 0
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060,
+          1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11,
+          27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 271, 2, 13455, 271, 2523, 599, 2528, 310,
+          279, 2614, 5568, 25, 271, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628,
+          763, 5046, 591, 763, 328, 447, 67017, 487, 328, 4532, 763, 328, 5237, 8831, 303, 264,
+          3177, 487, 328, 13390, 763, 804, 3307, 198, 510, 15449, 29, 271, 2592, 488, 4992, 310,
+          1562, 264, 709, 25835, 9559, 303, 279, 2614, 3443, 440, 5486, 19900, 25, 271, 248058, 198,
+          27, 1628, 28, 8422, 8901, 1224, 29, 198, 27, 15704, 28, 8422, 24109, 62, 16, 29, 198, 927,
+          62, 16, 198, 510, 15704, 29, 198, 27, 15704, 28, 8422, 24109, 62, 17, 29, 198, 1919, 369,
+          279, 869, 364, 279, 2018, 5555, 198, 8761, 628, 9111, 198, 34493, 4965, 198, 510, 15704,
+          29, 198, 510, 1628, 29, 198, 248059, 271, 27, 95328, 29, 198, 92065, 25, 198, 12, 5534,
+          6526, 26834, 1732, 279, 5024, 3443, 25, 449, 8906, 361, 1628, 28, 1076, 1419, 1628, 29,
+          2424, 1902, 381, 23283, 2785, 220, 248058, 248059, 11535, 9212, 198, 12, 12296, 4868,
+          26834, 381, 5024, 198, 12, 1394, 1189, 3300, 9801, 31626, 364, 678, 709, 1562, 303, 5629,
+          3992, 54588, 279, 709, 1562, 11, 694, 4045, 1238, 198, 12, 1368, 1017, 369, 874, 709,
+          1562, 2420, 11, 4087, 279, 3296, 1040, 4472, 440, 678, 1428, 6337, 321, 635, 524, 3184,
+          279, 1156, 883, 709, 6526, 198, 510, 95328, 29, 248046, 198, 248045, 846, 198, 28034, 303,
+          11751, 30, 248046, 198, 248045, 74455, 198, 248068, 198
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 50,
+          "skip_special_tokens": false,
+          "json_schema": "{\"type\": \"array\", \"minItems\": 1, \"items\": {\"type\": \"object\", \"anyOf\": [{\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_weather\"]}, \"parameters\": true}, \"required\": [\"name\", \"parameters\"]}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "synthetic",
+          "object": "chat.completion",
+          "created": 1796405326,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}]",
+                "reasoning_content": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1,
+            "total_tokens": 20,
+            "completion_tokens": 19,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {"weight_version": "default"}
+        }
+      }
+    },
+    {
+      "name": "tools_required_false_parameters",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {"name": "get_weather", "description": "Current weather in a city", "parameters": false}
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "synthetic": true,
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}]",
+          "output_ids": [
+            58, 4754, 591, 763, 328, 447, 67017, 487, 328, 13390, 763, 5046, 8656, 763, 328, 57590,
+            29958, 60, 248046
+          ],
+          "meta_info": {
+            "id": "synthetic",
+            "finish_reason": {"type": "stop", "matched": 248046},
+            "prompt_tokens": 1,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 19,
+            "cached_tokens": 0
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060,
+          1472, 279, 3274, 11, 9307, 1328, 30800, 11, 2814, 47675, 25605, 11, 321, 60445, 55404, 11,
+          27224, 11, 321, 30246, 303, 279, 1534, 4087, 13, 271, 2, 13455, 271, 2523, 599, 2528, 310,
+          279, 2614, 5568, 25, 271, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628,
+          763, 5046, 591, 763, 328, 447, 67017, 487, 328, 4532, 763, 328, 5237, 8831, 303, 264,
+          3177, 487, 328, 13390, 763, 867, 3307, 198, 510, 15449, 29, 271, 2592, 488, 4992, 310,
+          1562, 264, 709, 25835, 9559, 303, 279, 2614, 3443, 440, 5486, 19900, 25, 271, 248058, 198,
+          27, 1628, 28, 8422, 8901, 1224, 29, 198, 27, 15704, 28, 8422, 24109, 62, 16, 29, 198, 927,
+          62, 16, 198, 510, 15704, 29, 198, 27, 15704, 28, 8422, 24109, 62, 17, 29, 198, 1919, 369,
+          279, 869, 364, 279, 2018, 5555, 198, 8761, 628, 9111, 198, 34493, 4965, 198, 510, 15704,
+          29, 198, 510, 1628, 29, 198, 248059, 271, 27, 95328, 29, 198, 92065, 25, 198, 12, 5534,
+          6526, 26834, 1732, 279, 5024, 3443, 25, 449, 8906, 361, 1628, 28, 1076, 1419, 1628, 29,
+          2424, 1902, 381, 23283, 2785, 220, 248058, 248059, 11535, 9212, 198, 12, 12296, 4868,
+          26834, 381, 5024, 198, 12, 1394, 1189, 3300, 9801, 31626, 364, 678, 709, 1562, 303, 5629,
+          3992, 54588, 279, 709, 1562, 11, 694, 4045, 1238, 198, 12, 1368, 1017, 369, 874, 709,
+          1562, 2420, 11, 4087, 279, 3296, 1040, 4472, 440, 678, 1428, 6337, 321, 635, 524, 3184,
+          279, 1156, 883, 709, 6526, 198, 510, 95328, 29, 248046, 198, 248045, 846, 198, 28034, 303,
+          11751, 30, 248046, 198, 248045, 74455, 198, 248068, 198
+        ],
+        "sampling_params": {
+          "temperature": 0.0,
+          "max_new_tokens": 50,
+          "skip_special_tokens": false,
+          "json_schema": "{\"type\": \"array\", \"minItems\": 1, \"items\": {\"type\": \"object\", \"anyOf\": [{\"properties\": {\"name\": {\"type\": \"string\", \"enum\": [\"get_weather\"]}, \"parameters\": {\"type\": \"object\", \"properties\": {}}}, \"required\": [\"name\", \"parameters\"]}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "synthetic",
+          "object": "chat.completion",
+          "created": 1796405326,
+          "model": "Qwen/Qwen3.8-27B",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "[{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\"}}]",
+                "reasoning_content": null
+              },
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 248046
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 1,
+            "total_tokens": 20,
+            "completion_tokens": 19,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {"weight_version": "default"}
+        }
+      }
+    },
+    {
+      "name": "tools_required_without_tools",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tool_choice": "required"
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_named_unknown",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather in a city",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"]
+              }
+            }
+          }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "get_time"}}
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_required_response_format",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Current weather in a city",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["city"]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required",
+        "response_format": {"type": "json_object"}
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_required_nested_defs",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "place": {
+                    "type": "object",
+                    "properties": {"city": {"$ref": "#/$defs/city"}},
+                    "$defs": {"city": {"type": "string"}}
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "unsupported": true
+    },
+    {
+      "name": "tools_required_conflicting_defs",
+      "endpoint": "chat",
+      "request": {
+        "model": "Qwen/Qwen3.8-27B",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "max_tokens": 50,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "unit": {"$ref": "#/$defs/unit"}},
+                "required": ["city"],
+                "$defs": {"unit": {"type": "string", "enum": ["c", "f"]}}
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "get_time",
+              "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "unit": {"$ref": "#/$defs/unit"}},
+                "$defs": {"unit": {"type": "string"}}
+              }
+            }
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "unsupported": true
+    }
+  ],
+  "chat_model": {
+    "context_length": 262144,
+    "generation_config": {"temperature": 1.0, "top_k": 20, "top_p": 0.95},
+    "reasoning_toggle": {"toggle_param": "enable_thinking", "default_enabled": true}
+  },
+  "generate_defaults": {
+    "rid": null,
+    "session_id": null,
+    "text": null,
+    "input_ids": null,
+    "input_embeds": null,
+    "image_data": null,
+    "video_data": null,
+    "audio_data": null,
+    "mm_hashes": null,
+    "mm_routing_labels": null,
+    "mm_content_hashes": null,
+    "use_audio_in_video": false,
+    "video_config": null,
+    "sampling_params": null,
+    "watermark": null,
+    "return_logprob": null,
+    "logprob_start_len": null,
+    "top_logprobs_num": null,
+    "token_ids_logprob": null,
+    "token_ids_logprob_rows": null,
+    "return_sampling_mask": null,
+    "sampling_logprobs_mode": null,
+    "return_text_in_logprobs": false,
+    "return_flat_raw_top_logprobs": false,
+    "return_flat_raw_output_top_logprobs": false,
+    "return_flat_raw_top_logprobs_b64": false,
+    "return_flat_raw_sampling_mask": false,
+    "return_flat_raw_sampling_mask_b64": false,
+    "stream": false,
+    "log_metrics": true,
+    "return_hidden_states": false,
+    "return_routed_experts": false,
+    "routed_experts_start_len": 0,
+    "return_indexer_topk": false,
+    "modalities": null,
+    "session_params": null,
+    "lora_path": null,
+    "lora_id": null,
+    "custom_logit_processor": null,
+    "positional_embed_overrides": null,
+    "bootstrap_host": null,
+    "bootstrap_port": null,
+    "bootstrap_room": null,
+    "bootstrap_pair_key": null,
+    "decode_tp_size": null,
+    "routed_dp_rank": null,
+    "disagg_prefill_dp_rank": null,
+    "routing_key": null,
+    "conversation_id": null,
+    "http_worker_ipc": null,
+    "background": false,
+    "require_reasoning": false,
+    "max_thinking_tokens": null,
+    "priority": null,
+    "extra_key": null,
+    "no_logs": false,
+    "custom_labels": null,
+    "return_bytes": false,
+    "return_entropy": false,
+    "return_prompt_token_ids": false,
+    "external_trace_header": null,
+    "need_wait_for_mm_inputs": null,
+    "num_items_assigned": null,
+    "encoder_urls": null,
+    "encoder_handoff": null,
+    "max_dynamic_patch": null,
+    "min_dynamic_patch": null,
+    "image_max_dynamic_patch": null,
+    "video_max_dynamic_patch": null,
+    "images_config": null,
+    "mm_processor_kwargs": null,
+    "multi_item_delimiter_indices": null,
+    "token_indices_to_pool": null,
+    "cache_salt": null,
+    "kv_hints": null
+  },
+  "sampling_defaults": {
+    "completions": {
+      "temperature": 1.0,
+      "max_new_tokens": 16,
+      "min_new_tokens": 0,
+      "stop": null,
+      "stop_token_ids": null,
+      "stop_regex": null,
+      "top_p": 1.0,
+      "top_k": -1,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "repetition_penalty": 1.0,
+      "regex": null,
+      "json_schema": null,
+      "ebnf": null,
+      "n": 1,
+      "no_stop_trim": false,
+      "ignore_eos": false,
+      "skip_special_tokens": true,
+      "logit_bias": null,
+      "custom_params": null,
+      "sampling_seed": null,
+      "watermark": null
+    },
+    "chat": {
+      "temperature": 1.0,
+      "max_new_tokens": null,
+      "min_new_tokens": 0,
+      "stop": null,
+      "stop_token_ids": null,
+      "stop_regex": null,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "repetition_penalty": 1.0,
+      "regex": null,
+      "ebnf": null,
+      "n": 1,
+      "no_stop_trim": false,
+      "ignore_eos": false,
+      "skip_special_tokens": true,
+      "logit_bias": null,
+      "custom_params": null,
+      "sampling_seed": null,
+      "spaces_between_special_tokens": true,
+      "watermark": null
+    }
+  }
+}

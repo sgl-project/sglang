@@ -19,7 +19,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 @contextmanager
@@ -209,6 +209,44 @@ def test_run_eager_method_torch_compile():
     x = torch.ones(2)
     compiled = torch.compile(layer, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(x), layer(x))
+
+
+class _FakeSegmentGraph:
+    def __init__(self, source, keep_graph=False):
+        self.source = source
+        self.events = []
+
+    def capture_begin(self, pool, capture_error_mode):
+        self.events.append("begin")
+
+    def capture_end(self):
+        self.events.append("end")
+
+
+def _capture_two_segments(monkeypatch, cuda_graph, factory):
+    monkeypatch.setattr(bcg, "_install_wait_stream_hook", lambda: None)
+    monkeypatch.setattr(bcg, "_uninstall_wait_stream_hook", lambda: None)
+    monkeypatch.setattr(
+        bcg,
+        "get_device_module",
+        lambda: SimpleNamespace(current_stream=lambda device=None: None),
+    )
+    monkeypatch.setattr(
+        bcg,
+        "_device_graph_cls",
+        lambda: lambda **kw: _FakeSegmentGraph("default", **kw),
+    )
+    with bcg.BreakableCUDAGraphCapture(cuda_graph, segment_graph_factory=factory):
+        bcg.break_graph()
+    return cuda_graph._segments
+
+
+def test_segment_graph_factory_makes_every_segment(monkeypatch):
+    segments = _capture_two_segments(
+        monkeypatch, bcg.BreakableCUDAGraph(), lambda: _FakeSegmentGraph("factory")
+    )
+    assert [s.source for s in segments] == ["factory", "factory"]
+    assert all(s.events == ["begin", "end"] for s in segments)
 
 
 if __name__ == "__main__":

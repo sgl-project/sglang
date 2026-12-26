@@ -367,9 +367,9 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
 
         if self.free_group is None:
-            self._release_page_ids(torch.unique(free_index // self.page_size))
-        else:
-            self.free_group.append(self._copy_for_free_group(free_index))
+            return self.free_page_ids(torch.unique(free_index // self.page_size))
+
+        self.free_group.append(self._copy_for_free_group(free_index))
 
         if self.debug_mode:
             self._debug_check_no_duplicate_pages()
@@ -377,8 +377,13 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
         """Fixed-shape free(): page-aligned start plus contiguous per-page tokens
         make ``free_index[::page_size]`` hit each page once; no torch.unique sync."""
+        self.free_page_ids(self._segment_page_ids(free_index, start_pos=start_pos))
+
+    def _segment_page_ids(
+        self, free_index: torch.Tensor, *, start_pos: int
+    ) -> torch.Tensor:
         if free_index.numel() == 0:
-            return
+            return free_index
 
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
@@ -391,7 +396,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 torch.unique(free_index.cpu() // ps),
             )
 
-        self.free_page_ids(reps // ps)
+        return reps // ps
 
     def free_page_ids(self, page_ids: torch.Tensor):
         """Free exactly these pages; no page twice, no dedup."""
@@ -446,7 +451,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self._reuse_guard_event = None
         self._staged_guard_event = None
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(
             indices,
             mamba_indices=mamba_indices,

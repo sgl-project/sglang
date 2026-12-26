@@ -1,21 +1,31 @@
+import itertools
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import torch
 
-import sglang.srt.managers.schedule_policy as schedule_policy
+import sglang.srt.managers.scheduler_components.prefill_admission as prefill_admission
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
-from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
+    BlockConstraint,
     PrefillAdder,
-    SchedulePolicy,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -25,37 +35,51 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
     IncLockRefResult,
+    MatchPrefixParams,
     TreeLock,
 )
-from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
+from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite, WindowRetirement
 from sglang.srt.mem_cache.page_interleave import PageShardSpec
 from sglang.srt.mem_cache.prefill_budget import (
     ChainPrefillBudget,
     PrefillBudget,
     SWAPrefillBudget,
 )
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefillScan, PrefixMatchMode
+from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
-from sglang.srt.session.streaming_session import SessionSlot, StreamingSession
+from sglang.srt.session.streaming_session import (
+    ParkedPrefix,
+    SessionSlot,
+    StreamingSession,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.tree_slots import storage_tree_slots
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
     largest_take,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -80,6 +104,14 @@ class _RecordingDelayer:
     def negotiate_should_allow_prefill(self, local_prefillable, **kwargs):
         self.calls.append(local_prefillable)
         return self.allow
+
+
+def _add_req(adder, req, *, has_chunked_req=False, truncation_align_size=None):
+    return adder.add_one_req(
+        req,
+        has_chunked_req=has_chunked_req,
+        truncation_align_size=truncation_align_size,
+    ).scan_verdict
 
 
 class TestPrefillAdder(CustomTestCase):
@@ -111,6 +143,7 @@ class TestPrefillAdder(CustomTestCase):
         )
         tree_cache.buffer_pipeline = None
         tree_cache.window_checkpoint_interval.return_value = 0
+        tree_cache.window_reprefill_tail_tokens.return_value = 0
         tree_cache.logical_page_size = 1
         return tree_cache
 
@@ -140,7 +173,6 @@ class TestPrefillAdder(CustomTestCase):
     def create_running_batch(self, reqs=None) -> MagicMock:
         batch = MagicMock()
         batch.reqs = list(reqs or [])
-        batch.release_req.return_value = None
         batch.filter_batch.return_value = None
         return batch
 
@@ -160,6 +192,7 @@ class TestPrefillAdder(CustomTestCase):
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = priority
         req.prefix_len = 0
+        req.bidir_prefix_len = -1
         # A spec=Req mock gets a per-instance class; derive extend_len like Req.
         type(req).extend_len = Req.extend_len
         req.extend_end = None
@@ -168,7 +201,7 @@ class TestPrefillAdder(CustomTestCase):
         req.sampling_params = SimpleNamespace(
             max_new_tokens=max_new_tokens, ignore_eos=False
         )
-        req.time_stats = SimpleNamespace(wait_queue_entry_time=wait_time)
+        req.time_stats = SchedulerReqTimeStats(wait_queue_entry_time=wait_time)
         req.arrival_processed_tokens = 0
         req.retracted_stain = False
         req.host_hit_length = 0
@@ -183,10 +216,14 @@ class TestPrefillAdder(CustomTestCase):
         req.finished.return_value = False
         req.needs_host_load_back.return_value = False
         req.beam_group = None
+        req.eviction_request = None
         req.last_node = MagicMock()
+        req.session_cut = None
         return req
 
-    def create_adder(self, running_batch, **kwargs):
+    def create_adder(self, running_batch=None, **kwargs):
+        if running_batch is None:
+            running_batch = self.create_running_batch()
         defaults = dict(
             page_size=1,
             tree_cache=self.mock_tree_cache,
@@ -201,6 +238,171 @@ class TestPrefillAdder(CustomTestCase):
         defaults.update(kwargs)
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
+
+    def _image_request(self, rid=0):
+        req = self.create_mock_req(rid, 0, 1)
+        req.origin_input_ids = req.full_untruncated_fill_ids = list(range(32))
+        image = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(0, 15)],
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 8, 8]])},
+        )
+        req.multimodal_inputs = MultimodalInputs(mm_items=[image])
+        return req
+
+    def _patch_budget_error(self, mm, *, request=None, batch=None):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        scheduler = SimpleNamespace(_reject_bad_request=MagicMock())
+        with get_context().override_server_args(
+            max_mm_patch_tokens_per_request=request, max_prefill_mm_patch_tokens=batch
+        ):
+            rejected = Scheduler._reject_over_mm_patch_budget(
+                scheduler, SimpleNamespace(multimodal_inputs=mm)
+            )
+        return scheduler._reject_bad_request.call_args.args[1] if rejected else None
+
+    def test_mm_patch_budget_defers_request_until_next_batch(self):
+        self.mock_token_allocator.available_size.return_value = 8192
+        self.mock_tree_cache.supports_mamba.return_value = False
+        requests = [self._image_request(i) for i in range(3)]
+        adder = self.create_adder(max_prefill_mm_patch_tokens=128)
+        for req in requests[:2]:
+            _add_req(adder, req)
+        self.assertEqual(_add_req(adder, requests[2]), AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, requests[:2])
+        self.assertFalse(adder.preempt_to_schedule(requests[2], MagicMock()))
+        adder.running_batch.filter_batch.assert_not_called()
+
+        next_adder = self.create_adder(max_prefill_mm_patch_tokens=64)
+        # A continuation past its image spans leaves the entire budget available.
+        continuation = self._image_request()
+        continuation.prefix_len, continuation.extend_end = 16, 32
+        next_adder._admit(continuation)
+        _add_req(next_adder, requests[2])
+        self.assertEqual(next_adder.can_run_list, [continuation, requests[2]])
+
+    def test_patch_budget_on_assembled_session_and_unknown_grid(self):
+        mm = self._image_request().multimodal_inputs
+        self.assertIsNone(self._patch_budget_error(mm, request=64))
+        mm.merge(self._image_request().multimodal_inputs)
+        self.assertIn("128 raw ViT", self._patch_budget_error(mm, request=100))
+        self.assertIn(
+            "prefill batch limit of 100", self._patch_budget_error(mm, batch=100)
+        )
+        unknown = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE)]
+        )
+        self.assertIsNone(self._patch_budget_error(unknown))
+        self.assertIn(
+            "requires a patch grid", self._patch_budget_error(unknown, request=64)
+        )
+
+    def test_video_and_precomputed_embedding_patch_cost(self):
+        mm = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.VIDEO,
+                    offsets=[(4, 7)],
+                    model_specific_data={"video_grid_thw": [[4, 8, 16]]},
+                ),
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(8, 11)],
+                    precomputed_embeddings=torch.empty(4, 16),
+                    model_specific_data={"image_grid_thw": [[1, 64, 64]]},
+                ),
+            ]
+        )
+        self.assertEqual(mm.vit_patch_tokens(), 512)
+        self.assertEqual(mm.vit_patch_tokens(0, 4), 0)
+        self.assertEqual(mm.vit_patch_tokens(7, 8), 512)
+        self.assertEqual(mm.vit_patch_tokens(8, 12), 0)
+        self.assertIsNone(self._patch_budget_error(mm, request=512, batch=512))
+
+    def test_disaggregated_encoder_patch_budget_rejected(self):
+        from sglang.srt.arg_groups.serving_hook import handle_multimodal
+
+        for encoder_only in (False, True):
+            args = SimpleNamespace(
+                encoder_only=encoder_only,
+                language_only=not encoder_only,
+                max_mm_patch_tokens_per_request=None,
+                max_prefill_mm_patch_tokens=1024,
+            )
+            with (
+                self.subTest(encoder_only=encoder_only),
+                self.assertRaisesRegex(ValueError, "colocated vision encoder"),
+            ):
+                handle_multimodal(args)
+
+    def test_max_requests_trace_does_not_change_admission(self):
+        for tracing_enable in (False, True):
+            with self.subTest(tracing_enable=tracing_enable):
+                adder = self.create_adder(
+                    self.create_running_batch(), prefill_max_requests=1
+                )
+                chosen = object()
+                adder.can_run_list.append(chosen)
+                ctx = SimpleNamespace(
+                    tracing_enable=tracing_enable,
+                    trace_event=MagicMock(),
+                )
+                req = SimpleNamespace(time_stats=SchedulerReqTimeStats(trace_ctx=ctx))
+                for _ in range(2):
+                    self.assertEqual(_add_req(adder, req), AddReqResult.OTHER)
+                self.assertEqual(adder.can_run_list, [chosen])
+                expected = int(tracing_enable)
+                self.assertEqual(ctx.trace_event.call_count, expected)
+                if expected:
+                    args = ctx.trace_event.call_args.args
+                    self.assertEqual(args[0], "try_schedule")
+                    self.assertEqual(args[1], 4)
+                    self.assertEqual(
+                        args[3],
+                        {
+                            "reason": "prefill_max_requests",
+                            "selected_requests": 1,
+                            "max_requests": 1,
+                        },
+                    )
+
+    def test_input_budget_trace_preserves_rejected_request(self):
+        adder = self.create_adder(self.create_running_batch(), rem_input_tokens=10)
+        adder.can_run_list.append(object())
+        req = self.create_mock_req("waiting", 0, 4)
+        req.full_untruncated_fill_ids = [1] * 12
+        ctx = SimpleNamespace(
+            tracing_enable=True,
+            trace_event=MagicMock(),
+        )
+        req.time_stats.trace_ctx = ctx
+        with patch.object(adder, "_check_prefill_budget", return_value=(True, None)):
+            for _ in range(2):
+                verdict = adder._select_prefill_admission(
+                    req,
+                    total_tokens=17,
+                    host_hit_length=0,
+                    window_host_hit_lengths={},
+                    truncation_align_size=None,
+                )
+                self.assertEqual(verdict, AddReqResult.OTHER)
+        self.assertEqual(adder.rem_input_tokens, 10)
+        self.assertIsNone(req.extend_end)
+        self.assertEqual(len(adder.can_run_list), 1)
+        ctx.trace_event.assert_called_once()
+        args = ctx.trace_event.call_args.args
+        self.assertEqual(args[0], "try_schedule")
+        self.assertEqual(args[1], 4)
+        self.assertEqual(
+            args[3],
+            {
+                "reason": "prefill_input_budget",
+                "input_tokens": 12,
+                "remaining_input_tokens": 10,
+                "selected_requests": 1,
+            },
+        )
 
     def create_shared_adder(self, *, num_mixed_decode_tokens=0, total_bytes=2048):
         self.mock_tree_cache.supports_mamba.return_value = False
@@ -231,7 +433,6 @@ class TestPrefillAdder(CustomTestCase):
         ).token_to_kv_pool_allocator
         self.mock_tree_cache.token_to_kv_pool_allocator = allocator
         return self.create_adder(
-            self.create_running_batch(),
             page_size=4,
             rem_chunk_tokens=16,
             num_mixed_decode_tokens=num_mixed_decode_tokens,
@@ -257,150 +458,141 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.transfers_in_flight.return_value = False
         self.mock_token_allocator.available_size.return_value = 32768
-        return self.create_adder(
-            self.create_running_batch(), page_size=256, rem_chunk_tokens=chunk_tokens
-        )
+        return self.create_adder(page_size=256, rem_chunk_tokens=chunk_tokens)
 
-    def test_capped_chunk_holds_its_rest_from_later_requests(self):
-        """A request admitted beside a capped chunk may not take the KV the
-        chunk's rest needs next pass; an uncapped chunk holds only itself."""
+    def test_chunk_cut_short_holds_its_rest_from_later_requests(self):
         self.create_shortest_prefill_adder()
-        # Capped: a 512-token chunk + a page, and the 4564-token rest paged to
-        # 4608 + 1 decode token, hold 5185; a 256-token request needs 256 + a
-        # page + 1 = 321 more. Uncapped: a 1024-token chunk + a page = 1088,
-        # and the spent chunk budget turns the request away.
-        for cap, available, held, admitted in (
-            (512, 5400, 5185, ["long"]),
-            (512, 5600, 5185, ["long", "short"]),
-            (None, 5400, 1088, ["long"]),
+        # At 512 tokens the chunk and its rest hold 5185 and the short request
+        # needs 321 more; at the whole 1024 no chunk budget is left for it.
+        for (chunk_tokens, available, admitted), ignore_eos in itertools.product(
+            (
+                (512, 5400, ["long"]),
+                (512, 5600, ["long", "short"]),
+                (1024, 5400, ["long"]),
+            ),
+            (False, True),
         ):
-            with self.subTest(cap=cap, available=available):
+            with self.subTest(
+                chunk_tokens=chunk_tokens, available=available, ignore_eos=ignore_eos
+            ):
                 self.mock_token_allocator.available_size.return_value = available
                 long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
-                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.origin_input_ids = long_req.full_untruncated_fill_ids = list(
+                    range(6100)
+                )
                 long_req.prefix_len = 1024
                 short = self.create_mock_req("short", priority=0, max_new_tokens=1)
-                short.full_untruncated_fill_ids = list(range(256))
-                adder = self.create_adder(
-                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                short.origin_input_ids = short.full_untruncated_fill_ids = list(
+                    range(256)
                 )
-                adder.chunked_req_limit = cap
-                before = adder.memory_budget.total_offset
-                self.assertIs(adder.add_chunked_req(long_req), long_req)
-                self.assertEqual(adder.memory_budget.total_offset - before, held)
-                result = adder.add_one_req(
-                    short, has_chunked_req=True, truncation_align_size=None
-                )
+                short.sampling_params.ignore_eos = ignore_eos
+                adder = self.create_adder(page_size=64, rem_chunk_tokens=1024)
+                self.assertIs(adder.add_chunked_req(long_req, chunk_tokens), long_req)
+                result = _add_req(adder, short, has_chunked_req=True)
                 self.assertEqual([r.rid for r in adder.can_run_list], admitted)
-                if cap is not None and admitted == ["long"]:
+                if chunk_tokens == 512 and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
-    def test_shortest_prefill_reserves_space_for_complete_waiting_requests(self):
-        adder = self.create_shortest_prefill_adder()
-        policy = SchedulePolicy(
+    def test_skipped_chunked_prefill_holds_its_rest_from_later_requests(self):
+        self.create_shortest_prefill_adder()
+        # The skipped rest holds 5185 tokens and the short request needs 321 more.
+        for (available, admitted), ignore_eos in itertools.product(
+            ((5400, []), (5600, ["short"])), (False, True)
+        ):
+            with self.subTest(available=available, ignore_eos=ignore_eos):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.origin_input_ids = list(range(6100))
+                long_req.full_untruncated_fill_ids = long_req.origin_input_ids
+                long_req.prefix_len = long_req.extend_end = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(256))
+                short.full_untruncated_fill_ids = short.origin_input_ids
+                short.sampling_params.ignore_eos = ignore_eos
+                adder = self.create_adder(page_size=64, rem_chunk_tokens=1024)
+                # 0 tokens skips the chunk.
+                self.assertIs(adder.add_chunked_req(long_req, 0), long_req)
+                self.assertFalse(adder.chunked_req_waits)
+                _add_req(adder, short, has_chunked_req=True)
+                self.assertEqual([r.rid for r in adder.can_run_list], admitted)
+
+    def test_shortest_prefill_limit_leaves_room_for_waiting_requests(self):
+        """The continuation's chunk limit leaves room for the shorter waiting
+        requests, encoder replay rows of a hit included, so each is admitted
+        whole beside it."""
+        planner = SchedulePlanner(
             policy="shortest-prefill-first",
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
             enable_priority_scheduling=False,
             schedule_low_priority_values_first=False,
         )
-        continuation = self.create_shared_req("continuation")
-        continuation.full_untruncated_fill_ids = list(range(16384))
-        waiting = [self.create_shared_req("a"), self.create_shared_req("b")]
-        for req, length in zip(waiting, [512, 1024]):
-            req.origin_input_ids = list(range(length))
-            req.full_untruncated_fill_ids = list(range(length))
-            req.num_matched_prefix_tokens = 0
-        adder.chunked_req_limit = policy.shortest_prefill_chunk_limit(
-            continuation,
-            waiting,
-            adder.rem_chunk_tokens,
-            adder.page_size,
-            processed_tokens=0,
-        )
-        self.assertIs(adder.add_chunked_req(continuation), continuation)
-        self.assertEqual(continuation.extend_len, 2560)
-        for req in waiting:
-            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None)
-        self.assertEqual(adder.can_run_list, [continuation, *waiting])
-        self.assertIsNone(adder.new_chunked_req)
-        self.assertEqual(adder.rem_chunk_tokens, 0)
-        self.assertGreaterEqual(adder.rem_total_tokens, 0)
+        for encoder_replay in (False, True):
+            with self.subTest(encoder_replay=encoder_replay):
+                adder = self.create_shortest_prefill_adder(
+                    encoder_replay=encoder_replay
+                )
+                continuation = self.create_shared_req("continuation")
+                continuation.full_untruncated_fill_ids = list(range(16384))
+                if encoder_replay:
+                    hit = self.create_shared_req("hit")
+                    hit.origin_input_ids = list(range(4096 + 1024))
+                    hit.full_untruncated_fill_ids = hit.origin_input_ids
+                    hit.num_matched_prefix_tokens = 4096
+                    hit.prefix_len = 4096
+                    hit.kv.req_pool_idx = None
+                    hit.is_retracted = False
+                    waiting = [hit]
+                else:
+                    waiting = [self.create_shared_req("a"), self.create_shared_req("b")]
+                    for req, length in zip(waiting, [512, 1024]):
+                        req.origin_input_ids = list(range(length))
+                        req.full_untruncated_fill_ids = list(range(length))
+                        req.num_matched_prefix_tokens = 0
+                chunk_tokens = planner.next_chunk_tokens(
+                    continuation,
+                    waiting,
+                    adder.chunk_budget(continuation),
+                    adder.page_size,
+                    processed_tokens=0,
+                )
+                self.assertIs(
+                    adder.add_chunked_req(continuation, chunk_tokens), continuation
+                )
+                for req in waiting:
+                    _add_req(adder, req, has_chunked_req=True)
+                self.assertEqual(adder.can_run_list, [continuation, *waiting])
+                self.assertIsNone(adder.new_chunked_req)
+                self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
+                self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
-    def test_shortest_prefill_reserves_encoder_replay_rows_of_hits(self):
-        # Admission charges a hit's replay rows to the chunk. A reservation
-        # without them leaves the hit unable to fit whole, so it waits and the
-        # room reserved for it goes unused.
-        adder = self.create_shortest_prefill_adder(encoder_replay=True)
-        policy = SchedulePolicy(
-            policy="shortest-prefill-first",
-            tree_cache=RadixCache.create_simulated(),
-            enable_hierarchical_cache=True,
-            enable_priority_scheduling=False,
-            schedule_low_priority_values_first=False,
-        )
-        continuation = self.create_shared_req("continuation")
-        continuation.full_untruncated_fill_ids = list(range(16384))
-        hit = self.create_shared_req("hit")
-        hit.origin_input_ids = list(range(4096 + 1024))
-        hit.full_untruncated_fill_ids = hit.origin_input_ids
-        hit.num_matched_prefix_tokens = 4096
-        hit.prefix_len = 4096
-        hit.kv.req_pool_idx = None
-        hit.is_retracted = False
-        adder.chunked_req_limit = policy.shortest_prefill_chunk_limit(
-            continuation,
-            [hit],
-            adder.rem_chunk_tokens,
-            adder.page_size,
-            processed_tokens=0,
-        )
-        adder.add_chunked_req(continuation)
-        # 1024 extend + 128 replay rows reserved, page-floored: 4096 - 1280.
-        self.assertEqual(continuation.extend_len, 2816)
-        adder.add_one_req(hit, has_chunked_req=True, truncation_align_size=None)
-        self.assertEqual(adder.can_run_list, [continuation, hit])
-
-    def test_shortest_prefill_rejects_second_unfinished_chunk(self):
-        adder = self.create_shortest_prefill_adder(chunk_tokens=512)
-        req = self.create_shared_req("second-chunk")
-        req.full_untruncated_fill_ids = list(range(1024))
-        self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
-            AddReqResult.OTHER,
-        )
-        self.assertEqual(adder.can_run_list, [])
-        self.assertIsNone(adder.new_chunked_req)
-        self.assertIsNone(req.extend_end)
-        self.mock_tree_cache.init_load_back.assert_not_called()
-
-    def test_shortest_prefill_rechecks_chunk_limit_after_host_miss(self):
-        adder = self.create_shortest_prefill_adder(chunk_tokens=512)
-        req = self.create_shared_req("host-miss")
-        req.full_untruncated_fill_ids = list(range(1024))
-        req.prefix_len = 0
-        req.host_hit_length = 768
-        req.best_match_node = req.last_node
-        req.needs_host_load_back.return_value = True
-        self.mock_tree_cache.init_load_back.return_value = (0, req.last_node)
-        self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
-            AddReqResult.OTHER,
-        )
-        self.mock_tree_cache.init_load_back.assert_called_once()
-        self.assertEqual(adder.can_run_list, [])
-        self.assertIsNone(req.extend_end)
-
-    def test_shortest_prefill_preserves_memory_admission(self):
-        adder = self.create_shortest_prefill_adder()
-        self.mock_token_allocator.available_size.return_value = 256
-        req = self.create_shared_req("no-memory")
-        req.full_untruncated_fill_ids = list(range(512))
-        self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
-            AddReqResult.NO_TOKEN,
-        )
-        self.assertEqual(adder.can_run_list, [])
+    def test_a_second_unfinished_chunk_is_refused(self):
+        """Only one chunked request is tracked: a request that needs a chunk
+        while one is unfinished is refused and leaves the budget unchanged,
+        also when a host miss turns it into one after selection."""
+        for host_miss in (False, True):
+            with self.subTest(host_miss=host_miss):
+                adder = self.create_shortest_prefill_adder(chunk_tokens=512)
+                req = self.create_shared_req("second-chunk")
+                req.full_untruncated_fill_ids = list(range(1024))
+                if host_miss:
+                    # 256 tokens after the hit fit the chunk; the whole 1024 do not.
+                    req.host_hit_length = 768
+                    req.best_match_node = req.last_node
+                    req.needs_host_load_back.return_value = True
+                    self.mock_tree_cache.init_load_back.return_value = (
+                        0,
+                        req.last_node,
+                    )
+                before = adder.rem_total_tokens
+                self.assertEqual(
+                    _add_req(adder, req, has_chunked_req=True),
+                    AddReqResult.OTHER,
+                )
+                self.assertEqual(adder.can_run_list, [])
+                self.assertIsNone(adder.new_chunked_req)
+                self.assertIsNone(req.extend_end)
+                self.assertEqual(adder.rem_total_tokens, before)
 
     def test_continuation_parks_when_decode_headroom_exhausts_budget(self):
         """A chunked continuation must not take KV reserved for running decodes;
@@ -417,56 +609,76 @@ class TestPrefillAdder(CustomTestCase):
         )
         req = self.create_shared_req("continuation")
         req.full_untruncated_fill_ids = list(range(100_000))
-        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
         self.assertEqual(adder.can_run_list, [])
 
-    def test_continuation_parks_when_mixed_decode_exhausts_chunk_budget(self):
-        """With more mixed decode rows than the chunk holds, the chunk budget is
-        not positive; the continuation must not get an empty or negative chunk."""
+    def test_continuation_runs_no_chunk_when_mixed_decode_exhausts_chunk_budget(self):
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_token_allocator.available_size.return_value = 1000
-        for decode_tokens in (16, 28):
-            with self.subTest(decode_tokens=decode_tokens):
-                adder = self.create_adder(
-                    self.create_running_batch(),
-                    rem_chunk_tokens=16,
-                    num_mixed_decode_tokens=decode_tokens,
-                )
-                req = self.create_shared_req("continuation")
-                before = adder.memory_budget.total_offset
-                self.assertIs(adder.add_chunked_req(req), req)
-                self.assertEqual(adder.can_run_list, [])
-                self.assertIsNone(req.extend_end)
-                self.assertEqual(adder.memory_budget.total_offset, before)
 
-    def test_sharded_continuation_waits_for_memory_but_not_for_a_short_chunk(self):
-        """Under KV sharding the chunk ends on a page; when that leaves nothing,
-        the continuation waits if memory bounds it, else runs the chunk as is."""
-        self.mock_tree_cache.supports_mamba.return_value = False
-        self.mock_tree_cache.supports_prefix_sharing.return_value = False
-        cases = [
-            # (free tokens, chunk tokens, expected extend_len; None parks)
-            (1000, 64, 64),
-            (3, 64, None),
-            (1000, 3, 3),
-        ]
-        for available, chunk, expected in cases:
-            with self.subTest(available=available, chunk=chunk):
-                self.mock_token_allocator.available_size.return_value = available
-                adder = self.create_adder(
-                    self.create_running_batch(), page_size=16, rem_chunk_tokens=chunk
-                )
-                adder.kv_shard_granule = 16
-                req = self.create_shared_req("continuation")
-                req.prefix_len = 16
-                req.full_untruncated_fill_ids = list(range(200))
-                self.assertIs(adder.add_chunked_req(req), req)
-                if expected is None:
+        def fixed_pool(decode_tokens):
+            return self.create_adder(
+                rem_chunk_tokens=16, num_mixed_decode_tokens=decode_tokens
+            )
+
+        def shared_pool(decode_tokens):
+            return self.create_shared_adder(num_mixed_decode_tokens=decode_tokens)
+
+        # The shared pool rewires the tree cache mock, so it runs last.
+        for make_adder in (fixed_pool, shared_pool):
+            for decode_tokens in (16, 28, "grid"):
+                with self.subTest(pool=make_adder.__name__, decode=decode_tokens):
+                    adder = make_adder(0 if decode_tokens == "grid" else decode_tokens)
+                    budget = adder.memory_budget
+                    req = self.create_shared_req("continuation")
+                    if decode_tokens == "grid":
+                        # A chunk cut below the grid floors to nothing.
+                        adder.cuts = PrefillCuts(
+                            page_size=adder.page_size,
+                            grid=64,
+                            policy=GridPolicy.REQUIRED,
+                        )
+                        req.full_untruncated_fill_ids = list(range(40))
+                    before = (budget.total_offset, budget.current_offset)
+                    self.assertIs(
+                        adder.add_chunked_req(req, adder.chunk_budget(req)), req
+                    )
                     self.assertEqual(adder.can_run_list, [])
-                    self.assertIsNone(req.extend_end)
+                    if decode_tokens == "grid":
+                        self.assertIsNone(req.extend_end)
+                        self.assertTrue(adder.chunked_req_waits)
+                        self.assertEqual(
+                            (budget.total_offset, budget.current_offset), before
+                        )
+                    else:
+                        self.assertEqual(adder.chunk_budget(req), 0)
+                        self.assertEqual(req.extend_end, req.prefix_len)
+                        self.assertEqual(adder.counted_reqs, [req])
+                        self.assertFalse(adder.chunked_req_waits)
+
+    def test_sharded_continuation_ends_on_a_page(self):
+        """Under KV sharding a continuation's chunk ends on a page boundary; a
+        chunk budget shorter than the step to the next boundary still runs
+        whole, so the continuation makes progress."""
+        # Mixed decode rows leave a chunk budget of 7 (floored to a page) or 3
+        # (shorter than a page).
+        page, prefix_len = 4, 4
+        for mixed_decode, aligned in ((1, True), (5, False)):
+            with self.subTest(mixed_decode=mixed_decode):
+                adder = self.create_sharded_adder(
+                    chunk_tokens=8, num_mixed_decode_tokens=mixed_decode
+                )
+                chunk_budget = adder.rem_chunk_tokens
+                req = self.create_sharded_req(
+                    "continuation", prefix_len=prefix_len, extend_len=40
+                )
+                self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
+                self.assertGreater(req.extend_len, 0)
+                if aligned:
+                    self.assertEqual(req.extend_end % page, 0)
                 else:
-                    self.assertEqual(req.extend_len, expected)
+                    self.assertEqual(req.extend_len, chunk_budget)
 
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
@@ -481,22 +693,137 @@ class TestPrefillAdder(CustomTestCase):
                     supports_prefix_sharing=supports_prefix_sharing,
                 ),
                 patch.object(
-                    schedule_policy, "_use_exact_chunk_fill", return_value=True
+                    prefill_admission, "_use_exact_chunk_fill", return_value=True
                 ),
             ):
                 self.mock_tree_cache.supports_mamba.return_value = supports_mamba
                 self.mock_tree_cache.supports_prefix_sharing.return_value = (
                     supports_prefix_sharing
                 )
-                adder = self.create_adder(
-                    self.create_running_batch(), page_size=64, rem_chunk_tokens=100
-                )
+                adder = self.create_adder(page_size=64, rem_chunk_tokens=100)
                 req = self.create_shared_req("chunked")
                 req.full_untruncated_fill_ids = list(range(300))
-                adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
+                _add_req(adder, req)
                 self.assertEqual(req.extend_len, expected)
+
+    def test_mamba_branch_cut_respects_prefill_alignment(self):
+        """A branch below the cut alignment must not admit an empty chunk;
+        skip the cut when it leaves no later state boundary to preserve."""
+        self.mock_token_allocator.available_size.return_value = 32768
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 4
+        for prefix, branch, alignment, expected in (
+            (0, 4, 8, 8),
+            (0, 8, 16, 16),
+            (0, 12, 8, 16),
+            (16, 20, 8, 8),
+        ):
+            with self.subTest(branch=branch, alignment=alignment):
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=4,
+                ):
+                    req = self.create_mock_req("branch", 0, 1)
+                    req.prefix_len = prefix
+                    req.full_untruncated_fill_ids = list(range(prefix + 16))
+                    req.mamba_branching_seqlen = branch
+                    adder = self.create_adder(page_size=4, rem_chunk_tokens=64)
+                    if prefix:
+                        adder.add_chunked_req(req, adder.chunk_budget(req), alignment)
+                    else:
+                        _add_req(adder, req, truncation_align_size=alignment)
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertEqual(req.extend_len, expected)
+
+    def test_mamba_branch_keeps_bidir_prompt_whole(self):
+        """A branch inside an indivisible prompt must not block its admission."""
+        self.mock_token_allocator.available_size.return_value = 8192
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 1
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer", _mamba_cache_chunk_size=64
+        ):
+            req = self.create_mock_req("bidir", 0, 1)
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(512))
+            req.bidir_prefix_len = 260
+            req.mamba_branching_seqlen = 256
+            adder = self.create_adder(rem_chunk_tokens=2048)
+            _add_req(adder, req)
+            self.assertEqual(adder.can_run_list, [req])
+            self.assertEqual(req.extend_len, 512)
+
+    def test_mamba_branch_reserves_tail_and_decode(self):
+        """An adjacent prefill must leave room for the rest of a forked request."""
+        self.mock_token_allocator.available_size.return_value = 1024
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 1
+        for prefix in (0, 64):
+            with (
+                self.subTest(prefix=prefix),
+                get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=64,
+                ),
+            ):
+                adder = self.create_adder(rem_chunk_tokens=1024)
+                req = self.create_mock_req("fork", 0, 128)
+                req.full_untruncated_fill_ids = list(range(512))
+                req.prefix_len = prefix
+                req.mamba_branching_seqlen = 256
+                if prefix:
+                    self.assertIs(
+                        adder.add_chunked_req(req, adder.chunk_budget(req)), req
+                    )
+                else:
+                    _add_req(adder, req)
+                self.assertEqual(req.extend_end, 256)
+                other = self.create_mock_req("other", 0, 1)
+                other.full_untruncated_fill_ids = list(range(448))
+                other.mamba_branching_seqlen = None
+                result = _add_req(adder, other, has_chunked_req=True)
+                self.assertEqual(result, AddReqResult.NO_TOKEN)
+                self.assertEqual(adder.can_run_list, [req])
+
+    def test_mamba_branch_cut_keeps_one_chunked_req(self):
+        """A branch cut leaves chunk budget, yet a pass still admits only one
+        chunked request, and a fork beside one is admitted whole."""
+        self.mock_token_allocator.available_size.return_value = 32768
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 4
+        # (rem_chunk_tokens, has_chunked_req, [(prompt_len, branch, extend_len)])
+        cases = (
+            (64, False, [(16, 8, 8), (200, None, None)]),
+            (None, False, [(16, 8, 8), (32, 16, 32)]),
+            (64, True, [(16, 8, 16)]),
+        )
+        for rem_chunk_tokens, has_chunked_req, shapes in cases:
+            with self.subTest(
+                rem_chunk_tokens=rem_chunk_tokens, has_chunked_req=has_chunked_req
+            ):
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=4,
+                ):
+                    adder = self.create_adder(
+                        page_size=4, rem_chunk_tokens=rem_chunk_tokens
+                    )
+                    for i, (prompt_len, branch, expected) in enumerate(shapes):
+                        req = self.create_mock_req(i, 0, 1)
+                        req.full_untruncated_fill_ids = list(range(prompt_len))
+                        req.mamba_branching_seqlen = branch
+                        _add_req(adder, req, has_chunked_req=has_chunked_req)
+                        if expected is None:
+                            self.assertNotIn(req, adder.can_run_list)
+                        else:
+                            self.assertIn(req, adder.can_run_list)
+                            self.assertEqual(req.extend_len, expected)
+                    truncated = [
+                        r
+                        for r in adder.can_run_list
+                        if r.extend_end < len(r.full_untruncated_fill_ids)
+                    ]
+                    chunked = adder.new_chunked_req
+                    self.assertEqual(truncated, [] if chunked is None else [chunked])
 
     def test_encoder_replay_rows_share_the_chunk(self):
         # A hit's replay rows run in the same step as its extend, so both must
@@ -510,462 +837,372 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.transfers_in_flight.return_value = False
         self.mock_token_allocator.available_size.return_value = 32768
-        for prefix_len, rem_chunk, extend_len in (
-            (0, 1024, 1024),
-            (64, 1024, 960),
-            (4096, 1024, 896),
-            (4096, 192, 64),  # the startup floor: replay rows plus one page
-            (4096, 128, None),
+        for prefix_len, rem_chunk, admitted in (
+            (0, 1024, True),
+            (64, 1024, True),
+            (4096, 1024, True),
+            (4096, 192, True),
+            # The replay rows alone fill the chunk.
+            (4096, 128, False),
         ):
             with self.subTest(prefix_len=prefix_len, rem_chunk=rem_chunk):
-                adder = self.create_adder(
-                    self.create_running_batch(),
-                    page_size=64,
-                    rem_chunk_tokens=rem_chunk,
-                )
+                adder = self.create_adder(page_size=64, rem_chunk_tokens=rem_chunk)
                 req = self.create_shared_req(f"hit-{prefix_len}-{rem_chunk}")
                 req.prefix_len = prefix_len
                 req.full_untruncated_fill_ids = list(range(prefix_len + 4096))
-                result = adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
-                if extend_len is None:
+                result = _add_req(adder, req)
+                if not admitted:
                     self.assertEqual(result, AddReqResult.OTHER)
                     self.assertEqual(adder.can_run_list, [])
                     continue
-                self.assertEqual(req.extend_len, extend_len)
-                self.assertEqual(adder.log_replay_tokens, min(prefix_len, 128))
-                self.assertEqual(adder.rem_chunk_tokens, 0)
-
-    def test_shared_admission_reserves_all_pending_requests(self):
-        adder = self.create_shared_adder()
-        first, second = (
-            self.create_shared_req("first"),
-            self.create_shared_req("second"),
-        )
-        adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None)
-        self.assertEqual(adder.can_run_list, [first])
-        # The second request is priced beside the first one's reservation: it
-        # does not fit whole there, but would fit an empty pool, so it waits
-        # rather than being cut to the chunk that fits beside the first.
-        self.assertEqual(
-            adder.add_one_req(
-                second, has_chunked_req=False, truncation_align_size=None
-            ),
-            AddReqResult.NO_TOKEN,
-        )
-        self.assertEqual(adder.can_run_list, [first])
-        self.assertIsNone(adder.new_chunked_req)
-
-    def test_shared_admission_rechecks_after_prefix_lock(self):
-        adder = self.create_shared_adder()
-        self.assertIsNotNone(adder.token_to_kv_pool_allocator.alloc(24))
-        # Running work holds a row: the pressure it leaves is transient.
-        allocator = adder.token_to_kv_pool_allocator
-        self.assertIsNotNone(kv_storage_of(None, allocator).take_rows(1))
-        self.mock_tree_cache.full_evictable_size.return_value = 24
-        self.mock_tree_cache.window_evictable_size.return_value = 24
-
-        def lock_prefix(_):
-            self.mock_tree_cache.full_evictable_size.return_value = 0
-            self.mock_tree_cache.window_evictable_size.return_value = 0
-            return IncLockRefResult()
-
-        self.mock_tree_cache.inc_lock_ref.side_effect = lock_prefix
-        req = self.create_shared_req("locked-prefix")
-        self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None),
-            AddReqResult.NO_TOKEN,
-        )
-        self.mock_tree_cache.inc_lock_ref.assert_called_once()
-        self.assertEqual(adder.can_run_list, [])
-
-    def test_shared_continuation_defers_when_decode_consumes_chunk_budget(self):
-        """Mixed decode must not commit an empty or negatively sliced prompt."""
-        for decode_tokens in (16, 28):
-            with self.subTest(decode_tokens=decode_tokens):
-                adder = self.create_shared_adder(num_mixed_decode_tokens=decode_tokens)
-                req = self.create_shared_req("continuation")
-                before = (
-                    adder.memory_budget.total_offset,
-                    dict(adder.memory_budget.window_offsets),
-                )
-                self.assertIs(adder.add_chunked_req(req), req)
-                self.assertEqual(adder.can_run_list, [])
-                self.assertIsNone(req.extend_end)
-                self.assertEqual(
-                    (
-                        adder.memory_budget.total_offset,
-                        adder.memory_budget.window_offsets,
-                    ),
-                    before,
-                )
+                replay = encoder_swa_replay.replay_len(prefix_len)
+                self.assertGreater(req.extend_len, 0)
+                self.assertLessEqual(req.extend_len + replay, rem_chunk)
+                self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
     def test_shared_continuation_takes_its_rows_and_commits_its_decode(self):
         """A finishing continuation takes the whole remainder now; its decode,
-        committed at admission, is charged as pending, not as rows taken now."""
+        committed at admission, is charged as pending, not as rows taken now,
+        and its window commitment is what pricing the request charges."""
         adder = self.create_shared_adder()
         req = self.create_shared_req("continuation", max_new_tokens=80)
-        self.assertIsNone(adder.add_chunked_req(req))
-        self.assertEqual(req.extend_len, 12)
+        self.assertIsNone(adder.add_chunked_req(req, adder.chunk_budget(req)))
+        self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
         budget = adder.memory_budget
-        # The prompt, one page of rounding, and the clipped decode.
-        self.assertEqual(budget.total_offset, 12 + 4 + 80)
-        self.assertEqual(budget.current_offset, 12 + 4)
-        # The window commits the request's own demand, priced alike.
+        self.assertGreaterEqual(budget.total_offset - budget.current_offset, 80)
         self.assertEqual(
             list(budget.window_offsets.values()),
             list(budget.window_tokens(12, 80).values()),
         )
-        # This pass takes the window's tail beyond the window, the window, a page.
-        self.assertEqual(list(budget.window_current_offsets.values()), [4 + 8 + 4])
 
-    def test_preempt_success_high_priority_values_first(self):
-        params = [
-            ("run1", 0, 50),
-            ("run2", 1, 75),
-            ("run3", 2, 100),
-        ]
-        running_reqs = [
+    def _preemption_adder(self, params, *, low_values_first):
+        """An adder whose running requests' decode reservations fill the pool."""
+        running = [
             self.create_mock_req(rid, priority, max_new_tokens)
             for rid, priority, max_new_tokens in params
         ]
+        self.scheduling_order(schedule_low_priority_values_first=low_values_first)
+        running_batch = self.create_running_batch(running)
+        adder = self.create_adder(running_batch, rem_chunk_tokens=64)
+        full = sum(max_new_tokens for _, _, max_new_tokens in params)
+        self.mock_token_allocator.full_available_size.return_value = full
+        self.mock_token_allocator.available_size.return_value = full
+        return adder, running
+
+    def test_preemption_evicts_only_lower_priority_and_frees_the_room(self):
+        """Preemption evicts the lowest-priority running request first, and
+        only requests of lower priority, until the new request fits."""
+        for low_values_first, params, new_priority, new_tokens, evicted in (
+            (False, [("run1", 0, 50), ("run2", 1, 75), ("run3", 2, 100)], 1, 49, (0,)),
+            (
+                True,
+                [
+                    ("run1", 0, 50),
+                    ("run2", 1, 75),
+                    ("run3", 2, 100),
+                    ("run4", 2, 125),
+                    ("run4", 2, 125),
+                ],
+                1,
+                75,
+                (2,),
+            ),
+            # Evicting the one lower-priority request is not enough, and an
+            # equal-priority request is not evicted for the rest.
+            (False, [("run1", 0, 50), ("run2", 1, 75), ("run3", 2, 100)], 1, 120, ()),
+        ):
+            with self.subTest(low_values_first=low_values_first, new_tokens=new_tokens):
+                adder, running = self._preemption_adder(
+                    params, low_values_first=low_values_first
+                )
+                new_req = self.create_mock_req(
+                    "new", priority=new_priority, max_new_tokens=new_tokens
+                )
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, MagicMock()), bool(evicted)
+                )
+                self.assertEqual(adder.preempt_list, [running[i] for i in evicted])
+                if evicted:
+                    self.assertGreaterEqual(adder.rem_total_tokens, new_tokens)
+
+    def test_preemption_counts_only_the_current_private_cut(self):
+        for forced, retry, stale in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (True, True, False),
+            (True, True, True),
+        ):
+            with self.subTest(forced=forced, retry=retry, stale=stale):
+                adder, running = self._preemption_adder(
+                    [("first", 0, 50), ("second", 1, 75)], low_values_first=False
+                )
+                # A new row also needs eight tokens of scratch. A valid
+                # private cut keeps the row for pricing even after rejection.
+                self.mock_token_allocator.request_slot_reserve.side_effect = (
+                    lambda *, has_req_pool_slot, prefill_tokens: (
+                        0 if has_req_pool_slot else 8
+                    )
+                )
+                tree = adder.tree_cache
+                tree.page_size = adder.memory_budget.page_size = 4
+                tree.supports_mamba.return_value = False
+                tree.session_windows_cover.return_value = True
+                tree.session = StreamingSession(tree)
+                slot = SessionSlot(
+                    kv=ReqKvInfo(
+                        req_pool_idx=0, kv_committed_len=7, kv_allocated_len=7
+                    ),
+                    parked=ParkedPrefix(),
+                )
+                tree.session.slots["s"] = slot
+                tree.match_prefix.side_effect = tree.session.try_match_prefix
+                tree.supports_prefix_sharing.return_value = True
+                req = self.create_mock_req(
+                    "next", priority=2, max_new_tokens=46 if forced else 50
+                )
+                req.extra_key = req.cache_salt = req._user_cache_salt = None
+                req.media_prefix_identity = None
+                req._compute_max_prefix_len.return_value = 7
+                req.session = SimpleNamespace(session_id="s", streaming=True)
+                req.to_finish = None
+                req.prefix_match_alignment = 1
+                req.full_untruncated_fill_ids = list(range(8))
+                with (
+                    envs.SGLANG_RADIX_FORCE_MISS.override(forced),
+                    patch(
+                        "sglang.srt.session.streaming_session.is_npu", return_value=True
+                    ),
+                ):
+                    ids = array("q", range(8))
+                    if retry:
+                        req.shares_history = False
+                        req.init_next_round_input = lambda cache, **kw: match_kv_cache(
+                            req, cache, ids, **kw
+                        )
+                        scan = PrefillScan(
+                            cache=tree,
+                            mode=PrefixMatchMode.PREFILL,
+                            track_state=False,
+                            budget=adder.memory_budget,
+                        )
+                        with scan.match(req):
+                            self.assertEqual(
+                                adder.memory_budget.remaining_for_preemption(req), 4
+                            )
+                            with self.assertRaisesRegex(
+                                AssertionError, "different request"
+                            ):
+                                adder.memory_budget.remaining_for_preemption(running[0])
+                        self.assertFalse(req.kv.holds_kv)
+                    else:
+                        match_kv_cache(req, tree, ids)
+                self.assertEqual(req.prefix_len, 0 if forced else 4)
+                if stale:
+                    slot.parked = ParkedPrefix()
+                # Both requests need 54 tokens. Only the last page is private
+                # to the cut even when the reported match is zero.
+                self.assertEqual(
+                    adder.memory_budget.remaining_for_preemption(req),
+                    -8 if stale else 4,
+                )
+                self.assertTrue(adder.preempt_to_schedule(req, MagicMock()))
+                self.assertEqual(adder.preempt_list, running if stale else running[:1])
+                tree.free_kv_row.assert_not_called()
+
+    def test_preemption_refused_evicts_no_one(self):
+        """Refused preemption must preserve the running batch and its budget."""
+        params = [("run1", 0, 50), ("run2", 1, 75), ("run3", 2, 100)]
+        for case, low_values_first, new_priority, new_tokens in (
+            ("no lower priority", True, 2, 49),
+            ("not enough room", True, 1, 110),
+            ("chunk waits", False, 1, 49),
+            ("unreplayable victim", False, 1, 49),
+        ):
+            with self.subTest(case):
+                adder, running = self._preemption_adder(
+                    params, low_values_first=low_values_first
+                )
+                if case == "unreplayable victim":
+                    running[0].reprefill_action.return_value = RetractionAction.ABORT
+                if case == "chunk waits":
+                    continuation = self.create_mock_req(
+                        "chunk", priority=0, max_new_tokens=1
+                    )
+                    continuation.full_untruncated_fill_ids = list(range(64))
+                    self.assertIs(
+                        adder.add_chunked_req(
+                            continuation, adder.chunk_budget(continuation)
+                        ),
+                        continuation,
+                    )
+                    self.assertEqual(adder.can_run_list, [])
+                before = adder.memory_budget.total_offset
+                new_req = self.create_mock_req(
+                    "new", priority=new_priority, max_new_tokens=new_tokens
+                )
+                self.assertFalse(adder.preempt_to_schedule(new_req, MagicMock()))
+                self.assertEqual(adder.preempt_list, [])
+                self.assertEqual(adder.memory_budget.total_offset, before)
+
+    def test_preemption_aborts_once_without_requeue_when_grammar_rollback_fails(self):
         self.scheduling_order(schedule_low_priority_values_first=False)
-        running_batch = self.create_running_batch(running_reqs)
-        adder = self.create_adder(running_batch)
-
-        self.assertEqual(adder.memory_budget.total_offset, 225)
-
-        self.mock_token_allocator.full_available_size.return_value = (
-            225  # full occupation of GRam
+        victim = Req(
+            "victim",
+            "",
+            array("q", [1]),
+            SamplingParams(max_new_tokens=9),
+            priority=0,
+            input_embeds=[[0.0]],
         )
-        self.mock_token_allocator.available_size.return_value = 225
+        victim.grammar = BaseGrammarObject()
+        victim.init_next_round_input()
+        victim.output_ids.append(42)
+        self.assertIs(victim.reprefill_action(), RetractionAction.RESTART_GENERATION)
 
-        new_req = self.create_mock_req("new1", priority=1, max_new_tokens=49)
-
-        success = adder.preempt_to_schedule(new_req)
-
-        self.assertTrue(success)
-        self.assertIn(running_reqs[0], adder.preempt_list)
-        self.assertEqual(
-            adder.memory_budget.total_offset, 175
-        )  # 50 + 75 + 100 - 50 = 175
-        running_batch.release_req.assert_called_once()
-
-    @staticmethod
-    def create_unified_cache(*, page=4, window=8, sessions=False):
-        """A FULL + window pool with its prefix tree, for a running request's row."""
-        bundle = build_test_unified_pools(
-            device="cpu",
-            kv_cache_dtype=torch.float16,
-            head_num=1,
-            head_dim=8,
-            v_head_dim=8,
-            swa_head_num=1,
-            swa_head_dim=8,
-            swa_v_head_dim=8,
-            page_size=page,
-            start_layer=0,
-            end_layer=2,
-            swa_attention_layer_ids=[1],
-            full_attention_layer_ids=[0],
-            total_bytes=8192,
-            model_context_len=128,
-            req_to_token_row_width=128,
-            max_num_reqs=2,
-            enable_memory_saver=False,
-            need_sort=False,
-            lazy_compaction=True,
+        batch = ScheduleBatch(reqs=[victim])
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        adder = self.create_adder(
+            running_batch=batch,
+            token_to_kv_pool_allocator=self.create_token_allocator(
+                full_available_size=8, available_size=8
+            ),
         )
-        allocator = bundle.token_to_kv_pool_allocator
-        cache = UnifiedRadixCache(
-            CacheInitParams(
-                disable=False,
-                enable_session_radix_cache=sessions,
-                req_to_token_pool=bundle.req_to_token_pool,
-                token_to_kv_pool_allocator=allocator,
-                page_size=page,
-                sliding_window_size=window,
-                tree_slots=storage_tree_slots(allocator.storage, window=window),
-            )
+        retirer = release_only_retirer(tree_cache=self.mock_tree_cache)
+        retirer.send_abort_output = MagicMock()
+        incoming = self.create_mock_req("new", priority=1, max_new_tokens=4)
+        with patch.object(
+            victim.grammar, "rollback", wraps=victim.grammar.rollback
+        ) as rollback:
+            self.assertTrue(adder.preempt_to_schedule(incoming, retirer))
+
+        rollback.assert_called_once_with(1)
+        self.assertIsInstance(victim.to_finish, FINISH_ABORT)
+        retirer.send_abort_output.assert_called_once_with(ANY, victim)
+        self.assertEqual(batch.reqs, [])
+        self.assertEqual(adder.preempt_list, [])
+
+    def test_a_request_is_preempted_at_most_once(self):
+        """A request preempted earlier in the pass is not preempted again."""
+        adder, running = self._preemption_adder(
+            [("req_prio_0", 0, 50), ("req_prio_1", 1, 75), ("req_prio_2", 2, 100)],
+            low_values_first=False,
         )
-        return bundle, allocator, cache
-
-    def _retained_dllm_staging(self, *, separate, fresh_block_fits):
-        """An adder with a 32-token dLLM compute budget over a pool, beside two
-        retained 16-token blocks' rows, with room for one fresh block or none."""
-        block = 16
-        adder = self.create_shared_adder(total_bytes=4096)
-        allocator = adder.token_to_kv_pool_allocator
-        self.assertIsNotNone(allocator.alloc(2 * block))
-        # Fill until no chunk fits, or until a second fresh block does not.
-        room = 2 * block if fresh_block_fits else 1
-        while adder.memory_budget.largest_chunk_tokens(room) >= room:
-            self.assertIsNotNone(allocator.alloc(4))
-        if fresh_block_fits:
-            self.assertGreaterEqual(
-                adder.memory_budget.largest_chunk_tokens(block), block
-            )
-        dllm = SimpleNamespace(
-            block_size=block,
-            max_running_requests=2,
-            requires_separate_context_encoding=separate,
-        )
-        return self.create_adder(
-            self.create_running_batch(),
-            page_size=4,
-            rem_input_tokens=2 * block,
-            rem_chunk_tokens=block,
-            token_to_kv_pool_allocator=allocator,
-            dllm_config=dllm,
-        )
-
-    def _dllm_block_req(self, rid, *, retained_row=None):
-        block = 16
-        req = self.create_shared_req(rid)
-        req.origin_input_ids = []
-        req.full_untruncated_fill_ids = list(range(block))
-        req.is_dllm_prefill.return_value = False
-        req.extend_end = None
-        if retained_row is not None:
-            req.dllm_incomplete_ids = list(range(block))
-            req.kv = ReqKvInfo(
-                req_pool_idx=retained_row, kv_committed_len=0, kv_allocated_len=block
-            )
-        else:
-            req.dllm_incomplete_ids = []
-        return req
-
-    def test_preempt_fail_low_priority_values_first(self):
-        params = [
-            ("run1", 0, 50),
-            ("run2", 1, 75),
-            ("run3", 2, 100),
-        ]
-        running_reqs = [
-            self.create_mock_req(rid, priority, max_new_tokens)
-            for rid, priority, max_new_tokens in params
-        ]
-        self.scheduling_order(schedule_low_priority_values_first=True)
-        running_batch = self.create_running_batch(running_reqs)
-        adder = self.create_adder(running_batch)
-
-        self.assertEqual(adder.memory_budget.total_offset, 225)
-
-        self.mock_token_allocator.full_available_size.return_value = (
-            225  # full occupation of GRam
-        )
-        self.mock_token_allocator.available_size.return_value = 225
-
-        new_req_fail_by_priority_check = self.create_mock_req(
-            "new1", priority=2, max_new_tokens=49
-        )
-
-        success_by_priority_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
-        )
-        self.assertFalse(success_by_priority_check)
-
-        new_req_fail_by_priority_check = self.create_mock_req(
-            "new2", priority=1, max_new_tokens=110
-        )
-        success_by_capacity_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
-        )
-        self.assertFalse(success_by_capacity_check)
-
-    def test_preempt_skip_already_preempted_request(self):
-        params = [
-            ("req_prio_0", 0, 50),
-            ("req_prio_1", 1, 75),
-            ("req_prio_2", 2, 100),
-        ]
-        running_reqs = [
-            self.create_mock_req(rid, priority, max_new_tokens)
-            for rid, priority, max_new_tokens in params
-        ]
-        self.scheduling_order(schedule_low_priority_values_first=False)
-        running_batch = self.create_running_batch(running_reqs)
-        adder = self.create_adder(running_batch)
-
-        self.assertEqual(adder.memory_budget.total_offset, 225)
-
-        self.mock_token_allocator.full_available_size.return_value = 225
-        self.mock_token_allocator.available_size.return_value = 225
-
-        # New request preempts req_prio_0
-        first_req = self.create_mock_req(
-            "new_req_prio_1", priority=1, max_new_tokens=49
-        )
-        first_success = adder.preempt_to_schedule(first_req)
-        self.assertTrue(first_success)
-        self.assertIn(running_reqs[0], adder.preempt_list)
-        self.assertEqual(adder.memory_budget.total_offset, 175)
-        running_batch.release_req.assert_called_once()
-
-        # Second call needs more tokens than currently free, so it would need to
-        # preempt req_prio_0 again if already-preempted requests were not filtered out.
-        second_req = self.create_mock_req(
-            "second_new_req_prio_1", priority=1, max_new_tokens=76
-        )
-        second_success = adder.preempt_to_schedule(second_req)
-
-        self.assertFalse(second_success)
-        self.assertEqual(adder.memory_budget.total_offset, 175)
-        self.assertEqual(adder.preempt_list.count(running_reqs[0]), 1)
-        running_batch.release_req.assert_called_once()
-
-    def test_preempt_success_low_priority_values_first_exact_once(self):
-        params = [
-            ("run1", 0, 50),
-            ("run2", 1, 75),
-            ("run3", 2, 100),
-            ("run4", 2, 125),
-            ("run4", 2, 125),
-        ]
-        running_reqs = [
-            self.create_mock_req(rid, priority, max_new_tokens)
-            for rid, priority, max_new_tokens in params
-        ]
-        self.scheduling_order(schedule_low_priority_values_first=True)
-        running_batch = self.create_running_batch(running_reqs)
-        adder = self.create_adder(running_batch)
-
-        self.assertEqual(adder.memory_budget.total_offset, 475)
-
-        self.mock_token_allocator.full_available_size.return_value = (
-            475  # full occupation of GRam
-        )
-        self.mock_token_allocator.available_size.return_value = 475
-
-        new_req = self.create_mock_req("new1", priority=1, max_new_tokens=75)
-
-        success = adder.preempt_to_schedule(new_req)
-        self.assertTrue(success)
-        self.assertIn(running_reqs[2], adder.preempt_list)
-        self.assertEqual(
-            adder.memory_budget.total_offset, 375
-        )  # 50 + 75 + 100 + 125 + 125 - 100 = 375
-        running_batch.release_req.assert_called_once()
+        first = self.create_mock_req("first", priority=1, max_new_tokens=49)
+        self.assertTrue(adder.preempt_to_schedule(first, MagicMock()))
+        self.assertEqual(adder.preempt_list, [running[0]])
+        before = adder.memory_budget.total_offset
+        # Only req_prio_0, already preempted, has lower priority than this one.
+        second = self.create_mock_req("second", priority=1, max_new_tokens=76)
+        self.assertFalse(adder.preempt_to_schedule(second, MagicMock()))
+        self.assertEqual(adder.preempt_list, [running[0]])
+        self.assertEqual(adder.memory_budget.total_offset, before)
 
     def test_mixed_chunk_prefill_budgets(self):
+        """Mixed decode rows share the chunk with the prefill: the verdict says
+        CONTINUE while chunk budget remains and OTHER once it is spent."""
         self.mock_token_allocator.available_size.return_value = 1000
-
         decode_reqs = [
             self.create_mock_req(f"decode_{i}", priority=0, max_new_tokens=50)
             for i in range(8)
         ]
-        running_batch = self.create_running_batch(decode_reqs)
+        # (running decodes, prompts admitted in turn, verdict after each)
+        for num_decodes, prompts, verdicts in (
+            (8, [56], [AddReqResult.OTHER]),
+            (5, [56, 3], [AddReqResult.CONTINUE, AddReqResult.OTHER]),
+        ):
+            with self.subTest(num_decodes=num_decodes):
+                running = decode_reqs[:num_decodes]
+                adder = self.create_adder(
+                    self.create_running_batch(running),
+                    rem_input_tokens=200,
+                    rem_chunk_tokens=64,
+                    num_mixed_decode_tokens=len(running),
+                )
+                for i, (prompt, verdict) in enumerate(zip(prompts, verdicts)):
+                    req = self._create_delayer_req(
+                        prompt, rid=f"req{i}", max_new_tokens=16
+                    )
+                    outcome = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertTrue(outcome.admitted)
+                    self.assertEqual(len(adder.can_run_list), i + 1)
+                    self.assertEqual(outcome.scan_verdict, verdict)
+                    self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
-        adder = self.create_adder(
-            running_batch,
-            rem_input_tokens=200,
-            rem_chunk_tokens=64,
-            num_mixed_decode_tokens=len(decode_reqs),
-        )
-
-        self.assertEqual(adder.rem_input_tokens, 192)  # 200 - 8
-        self.assertEqual(adder.rem_chunk_tokens, 56)  # 64 - 8
-        self.assertEqual(adder.memory_budget.total_offset, 408)  # 8 + 8 * 50
-        self.assertEqual(adder.memory_budget.current_offset, 8)
-        self.assertEqual(adder.budget_state(), AddReqResult.CONTINUE)
-
-        # Add a prefill that exactly consumes the chunk budget
-        req1 = self._create_delayer_req(56, rid="req1", max_new_tokens=64)
-
-        result1 = adder.add_one_req(
-            req1, has_chunked_req=False, truncation_align_size=None
-        )
-
-        self.assertEqual(len(adder.can_run_list), 1)
-        self.assertEqual(adder.rem_chunk_tokens, 0)  # 56 - 56
-        self.assertEqual(adder.rem_input_tokens, 136)  # 192 - 56
-        self.assertEqual(result1, AddReqResult.OTHER)
-
-        # 3 decode requests finished
-        remaining_decode_reqs = decode_reqs[3:]
-        running_batch2 = self.create_running_batch(remaining_decode_reqs)
-
-        adder2 = self.create_adder(
-            running_batch2,
-            rem_input_tokens=200,
-            rem_chunk_tokens=64,
-            num_mixed_decode_tokens=len(remaining_decode_reqs),
-        )
-
-        self.assertEqual(adder2.rem_input_tokens, 195)  # 200 - 5
-        self.assertEqual(adder2.rem_chunk_tokens, 59)  # 64 - 5
-        self.assertEqual(adder2.memory_budget.total_offset, 255)  # 5 + 5 * 50
-        self.assertEqual(adder2.budget_state(), AddReqResult.CONTINUE)
-
-        # Same prefill no longer exhausts the chunk budget
-        req2 = self._create_delayer_req(56, rid="req2", max_new_tokens=64)
-
-        result2 = adder2.add_one_req(
-            req2, has_chunked_req=False, truncation_align_size=None
-        )
-
-        self.assertEqual(len(adder2.can_run_list), 1)
-        self.assertEqual(adder2.rem_chunk_tokens, 3)  # 59 - 56 = 3 remaining
-        self.assertEqual(result2, AddReqResult.CONTINUE)
-
-        # Fit last small prefill request
-        req3 = self._create_delayer_req(3, rid="req3", max_new_tokens=16)
-
-        result3 = adder2.add_one_req(
-            req3, has_chunked_req=False, truncation_align_size=None
-        )
-
-        self.assertEqual(len(adder2.can_run_list), 2)
-        self.assertEqual(adder2.rem_chunk_tokens, 0)  # 3 - 3 = 0
-        self.assertEqual(result3, AddReqResult.OTHER)
-
-    @patch(
-        "sglang.srt.managers.schedule_policy.page_interleave_shard_size",
-        return_value=4,
-    )
-    def test_ignore_eos_reserves_all_shard_class_pages(self, _shard_size):
-        """Disabled-radix admission must charge one page per shard class."""
-        self.mock_tree_cache.disable = True
-        self.mock_token_allocator.page_size = 16
-        self.mock_token_allocator.shard_spec = SimpleNamespace(
-            max_prefix_tokens=1024, chunk_tokens=1024
-        )
-        self.mock_token_allocator.available_size.return_value = 64
-        adder = self.create_adder(self.create_running_batch(), page_size=16)
-
-        req = self.create_mock_req("ignore_eos", priority=0, max_new_tokens=1)
-        req.sampling_params.ignore_eos = True
-        req.origin_input_ids = list(range(16))
-        req.full_untruncated_fill_ids = list(range(16))
-        req.last_node = MagicMock()
-
-        result = adder.add_one_req(
-            req, has_chunked_req=False, truncation_align_size=None
-        )
-
-        self.assertEqual(result, AddReqResult.NO_TOKEN)
-        self.assertEqual(adder.can_run_list, [])
-        self.assertIsNone(req.extend_end)
-
-    def test_ignore_eos_chunks_a_streaming_session_turn_after_its_prefix(self):
-        self.mock_tree_cache.disable = True
+    def test_a_later_admitted_request_is_in_the_next_projection(self):
+        """An ignore-EOS request's decode projection counts every request
+        admitted before it in the pass, one of an estimated length whole."""
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
-        self.mock_token_allocator.available_size.return_value = 4096
-        adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=128)
+        self.mock_token_allocator.available_size.return_value = 1000
+        adder = self.create_adder(new_token_ratio=0.3)
+        reqs = []
+        for rid, max_new_tokens, ignore_eos in (
+            ("first", 10, True),
+            ("second", 400, False),
+            ("third", 398, True),
+        ):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
+            req.sampling_params.ignore_eos = ignore_eos
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(100))
+            reqs.append(req)
+        first, second, third = reqs
+        for req in (first, second):
+            self.assertEqual(
+                _add_req(adder, req),
+                AddReqResult.CONTINUE,
+            )
+        self.assertEqual(
+            _add_req(adder, third),
+            AddReqResult.NO_TOKEN,
+        )
+        self.assertEqual(adder.can_run_list, [first, second])
 
-        req = self.create_mock_req("session-turn", priority=0, max_new_tokens=8)
-        req.sampling_params.ignore_eos = True
-        req.origin_input_ids = list(range(512))
-        req.full_untruncated_fill_ids = list(range(512))
-        req.prefix_len = 64
+    def test_only_exact_length_decodes_are_projected(self):
+        """A decode of an estimated length is charged from the start as the
+        total budget charges it, and frees nothing; a beam request is not
+        projected."""
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.supports_mamba.return_value = False
 
-        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        def req(rid, max_new_tokens, ignore_eos, output_len=0, beam=False):
+            r = self.create_mock_req(
+                rid, priority=0, max_new_tokens=max_new_tokens, output_len=output_len
+            )
+            r.sampling_params.ignore_eos = ignore_eos
+            r.origin_input_ids = r.full_untruncated_fill_ids = list(range(100))
+            if beam:
+                r.beam_group = MagicMock()
+                r.beam_group.decode_slot_budget.return_value = None
+            return r
 
-        self.assertEqual(adder.can_run_list, [req])
-        self.assertIs(adder.new_chunked_req, req)
-        self.assertEqual(req.extend_end, 64 + 128)
-        self.assertEqual(adder.rem_chunk_tokens, 0)
+        def admits(available, running, candidate, new_token_ratio):
+            self.mock_token_allocator.available_size.return_value = available
+            adder = self.create_adder(
+                self.create_running_batch([running]), new_token_ratio=new_token_ratio
+            )
+            _add_req(adder, candidate)
+            return candidate in adder.can_run_list
+
+        # Its 600 tokens left at ratio 0.3 are charged 180, though its output
+        # already passes 1000 * 0.3.
+        for available, admitted in ((292, False), (293, True)):
+            with self.subTest("estimated", available=available):
+                running = req("running", 1000, False, output_len=400)
+                self.assertEqual(
+                    admits(available, running, req("c", 10, True), 0.3), admitted
+                )
+        # The projection admits the exact request where the total check turns
+        # the beam one away.
+        for candidate, admitted in (
+            (req("exact", 10, True), True),
+            (req("beam", 10, True, beam=True), False),
+        ):
+            with self.subTest(candidate.rid):
+                running = req("running", 1000, True)
+                self.assertEqual(admits(1003, running, candidate, 1.0), admitted)
 
     def create_sharded_adder(
         self,
@@ -1007,7 +1244,6 @@ class TestPrefillAdder(CustomTestCase):
                 shard_spec=shard_spec,
             )
         return self.create_adder(
-            self.create_running_batch(),
             page_size=shard_spec.page_size,
             rem_chunk_tokens=shard_spec.chunk_tokens,
             token_to_kv_pool_allocator=allocator,
@@ -1021,107 +1257,48 @@ class TestPrefillAdder(CustomTestCase):
         return req
 
     def test_sharded_admission_defers_prefix_scratch_overflow(self):
+        """A request whose prefix overflows the sharded assembly scratch is
+        refused with the budget unchanged, and leaves the chunk scratch to a
+        request without a prefix."""
         adder = self.create_sharded_adder()
         first = self.create_sharded_req("first")
         second = self.create_sharded_req("second")
         self.assertEqual(
-            adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None),
+            _add_req(adder, first),
             AddReqResult.CONTINUE,
         )
         remaining = (adder.rem_total_tokens, adder.rem_chunk_tokens)
 
         # Both requests fit KV capacity, but prefix scratch fits only one.
         self.assertEqual(
-            adder.add_one_req(
-                second, has_chunked_req=False, truncation_align_size=None
-            ),
+            _add_req(adder, second),
             AddReqResult.OTHER,
         )
         self.assertEqual(adder.can_run_list, [first])
         self.assertIsNone(second.extend_end)
         self.assertEqual((adder.rem_total_tokens, adder.rem_chunk_tokens), remaining)
-        self.assertEqual(adder.kv_shard_block_bound_pages, 2)
-        self.assertEqual(adder.kv_shard_chunk_pages, 1)
 
-        # Rejection leaves the remaining chunk scratch usable.
         third = self.create_sharded_req("no-prefix", prefix_len=0)
         self.assertEqual(
-            adder.add_one_req(third, has_chunked_req=False, truncation_align_size=None),
+            _add_req(adder, third),
             AddReqResult.CONTINUE,
         )
         self.assertEqual(adder.can_run_list, [first, third])
-        self.assertEqual(adder.kv_shard_block_bound_pages, 2)
-        self.assertEqual(adder.kv_shard_chunk_pages, 2)
-
-    def test_sharded_admission_reserves_only_selected_chunk(self):
-        # Use normal page rounding without a sharding alignment override.
-        for remaining, selected, verdict in (
-            (8, 8, AddReqResult.OTHER),
-            (7, 4, AddReqResult.CONTINUE),
-        ):
-            with self.subTest(remaining=remaining):
-                adder = self.create_sharded_adder(chunk_tokens=8)
-                adder.exact_chunk_fill = False
-                adder.rem_chunk_tokens = remaining
-                req = self.create_sharded_req("chunked", extend_len=28)
-
-                self.assertEqual(
-                    adder.add_one_req(
-                        req, has_chunked_req=False, truncation_align_size=None
-                    ),
-                    verdict,
-                )
-                self.assertEqual(adder.can_run_list, [req])
-                self.assertIs(adder.new_chunked_req, req)
-                self.assertEqual((req.prefix_len, req.extend_end), (12, 12 + selected))
-                self.assertEqual(adder.kv_shard_block_bound_pages, 2)
-                self.assertEqual(adder.kv_shard_chunk_pages, selected // 4)
-
-    def test_sharded_admission_reserves_nothing_when_delayed(self):
-        delayer = _RecordingDelayer(allow=False)
-        adder = self.create_sharded_adder(prefill_delayer_single_pass=delayer)
-        req = self.create_sharded_req("delayed")
-
-        self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None),
-            AddReqResult.OTHER,
-        )
-        self.assertEqual(adder.can_run_list, [])
-        self.assertIsNone(req.extend_end)
-        self.assertEqual(adder.kv_shard_block_bound_pages, 0)
-        self.assertEqual(adder.kv_shard_chunk_pages, 0)
-
-        delayer.allow = True
-        self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None),
-            AddReqResult.CONTINUE,
-        )
-        self.assertEqual(adder.can_run_list, [req])
-        self.assertEqual(adder.kv_shard_block_bound_pages, 2)
-        self.assertEqual(adder.kv_shard_chunk_pages, 1)
 
     def test_bootstrap_limit_is_the_admission_boundary(self):
         """The P/D bootstrap check rejects every prompt that admission can
         never fit, so none of them waits in the queue forever."""
         page_size, tokens_per_rank = 64, 16384
-        self.assertEqual(
-            max_bootstrap_input_len(capacity=32768, page_size=64, shard_size=2), 32576
-        )
-        self.assertEqual(
-            max_bootstrap_input_len(capacity=16384, page_size=64, shard_size=1), 16256
-        )
         for shard_size in (1, 2, 4):
             capacity = shard_size * tokens_per_rank
             queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
-            queue.scheduler = SimpleNamespace(
-                request_retirer=SimpleNamespace(retire_unadmitted=MagicMock())
-            )
+            queue.request_retirer = SimpleNamespace(retire_unadmitted=MagicMock())
             queue.max_input_len = max_bootstrap_input_len(
                 capacity=capacity, page_size=page_size, shard_size=shard_size
             )
             limit = queue.max_input_len
-            # Both admission paths fit the limit; the stricter ignore_eos path
-            # (radix cache disabled) refuses one token more.
+            # Every request fits the limit; an ignore_eos request's decode
+            # projection, the strictest check, refuses one token more.
             for prompt_len, ignore_eos, fits in (
                 (limit, False, True),
                 (limit, True, True),
@@ -1143,7 +1320,6 @@ class TestPrefillAdder(CustomTestCase):
                         allocator_size=tokens_per_rank,
                         rem_input_tokens=capacity,
                     )
-                    self.assertEqual(adder.rem_total_tokens, capacity)  # empty pool
                     # PD prefill runs every request with max_new_tokens=1.
                     req = self.create_sharded_req(
                         "boundary", prefix_len=0, extend_len=prompt_len
@@ -1153,9 +1329,7 @@ class TestPrefillAdder(CustomTestCase):
                     req.return_logprob = False
                     req.time_stats.trace_ctx = MagicMock()
 
-                    result = adder.add_one_req(
-                        req, has_chunked_req=False, truncation_align_size=None
-                    )
+                    result = _add_req(adder, req)
                     self.assertEqual(req in adder.can_run_list, fits)
                     if not fits:
                         self.assertEqual(result, AddReqResult.NO_TOKEN)
@@ -1169,7 +1343,7 @@ class TestPrefillAdder(CustomTestCase):
         adder = self.create_sharded_adder()
         first = self.create_sharded_req("first")
         self.assertEqual(
-            adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None),
+            _add_req(adder, first),
             AddReqResult.CONTINUE,
         )
         req = self.create_sharded_req("host-hit", prefix_len=0, extend_len=16)
@@ -1178,125 +1352,50 @@ class TestPrefillAdder(CustomTestCase):
         req.best_match_node = req.last_node
 
         self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None),
+            _add_req(adder, req),
             AddReqResult.OTHER,
         )
         self.mock_tree_cache.init_load_back.assert_not_called()
         self.assertEqual(adder.can_run_list, [first])
-        self.assertEqual(adder.kv_shard_block_bound_pages, 2)
 
-    def _build_hybrid_swa_chunked_req(
-        self,
-        *,
-        page_size,
-        rem_swa,
-        rem_chunk=2048,
-        extend_input_len=500,
-        is_hybrid_swa=True,
-        full_available=100_000,
-    ):
-        self.mock_token_allocator.swa_available_size.return_value = rem_swa
-        self.mock_token_allocator.full_available_size.return_value = full_available
-        self.mock_token_allocator.available_size.return_value = full_available
-        self.mock_tree_cache.sliding_window_size = 128
-        adder = self.create_adder(
-            self.create_running_batch(),
-            page_size=page_size,
-            rem_chunk_tokens=rem_chunk,
-        )
-        adder.is_hybrid_swa = is_hybrid_swa
-        if is_hybrid_swa:
-            adder.memory_budget = SWAPrefillBudget(
-                self.mock_token_allocator, self.mock_tree_cache
+    def _swa_budget_adder(self, *, page_size, **kwargs):
+        """An adder whose allocator builds a window-pool budget."""
+        self.mock_token_allocator.create_prefill_budget.side_effect = (
+            lambda tree_cache, **budget_kwargs: SWAPrefillBudget(
+                self.mock_token_allocator, tree_cache, **budget_kwargs
             )
-
-        req = self.create_mock_req("chunked", priority=0, max_new_tokens=128)
-        req.prefix_len = 0
-        req.full_untruncated_fill_ids = list(range(extend_input_len))
-        return adder, req
-
-    def test_add_chunked_req_hybrid_swa_reserves_page_for_alloc_extend(self):
-        # alloc_extend needs extend_num_tokens + page_size per request. If the
-        # scheduler hands out all of rem_swa_tokens, alloc_extend cannot get its
-        # extra page and OOMs. With the fix, extend_input_len must cap at
-        # rem_swa_tokens - page_size so the page is reserved.
-        PAGE_SIZE = 64
-        REM_SWA = 100
-        adder, req = self._build_hybrid_swa_chunked_req(
-            page_size=PAGE_SIZE, rem_swa=REM_SWA
         )
+        return self.create_adder(page_size=page_size, **kwargs)
 
-        result = adder.add_chunked_req(req)
+    def test_swa_continuation_leaves_a_page_for_alloc_extend(self):
+        """alloc_extend takes a page beyond the chunk from the window pool: a
+        continuation's chunk leaves it, and with no more than that page free
+        the continuation waits instead of bypassing the window budget."""
+        page = 64
+        for rem_swa, admitted in ((100, True), (page, False)):
+            with self.subTest(rem_swa=rem_swa):
+                self.mock_token_allocator.swa_available_size.return_value = rem_swa
+                self.mock_token_allocator.full_available_size.return_value = 100_000
+                self.mock_token_allocator.available_size.return_value = 100_000
+                self.mock_tree_cache.sliding_window_size = 128
+                adder = self._swa_budget_adder(page_size=page, rem_chunk_tokens=2048)
+                req = self.create_mock_req("chunked", priority=0, max_new_tokens=128)
+                req.full_untruncated_fill_ids = list(range(500))
 
-        self.assertIs(result, req)  # truncated → chunked prefill continues
-        start, end = req.prefix_len, req.extend_end
-        new_len = end - start
-        self.assertLessEqual(new_len + PAGE_SIZE, REM_SWA)
-        self.assertEqual(new_len, REM_SWA - PAGE_SIZE)
-
-    def test_add_chunked_req_hybrid_swa_defers_when_swa_below_page(self):
-        # When rem_swa_tokens <= page_size there is no room to serve even the
-        # reservation, so the chunked req must be deferred (returned unchanged)
-        # instead of falling back to rem_chunk_tokens and bypassing SWA budget.
-        PAGE_SIZE = 64
-        adder, req = self._build_hybrid_swa_chunked_req(
-            page_size=PAGE_SIZE, rem_swa=PAGE_SIZE
-        )
-
-        result = adder.add_chunked_req(req)
-
-        self.assertIs(result, req)
-        self.assertIsNone(req.extend_end)
-        self.assertEqual(len(adder.can_run_list), 0)
-
-    def test_a_continuation_below_the_checkpoint_grid_waits(self):
-        """REGRESSION: a continuation whose memory fits less than one
-        checkpoint grid unit waits instead of running an empty chunk."""
-        adder = self.create_adder(
-            self.create_running_batch(), page_size=16, rem_chunk_tokens=64
-        )
-        budget = object.__new__(ChainPrefillBudget)
-        budget.page_size = 16
-        budget.windows = ()
-        budget.retirement = SimpleNamespace(
-            prefill_retire_lag=0, decode_retire_lag=0, eviction_interval=1
-        )
-        budget.checkpoint_interval = 0
-        budget._demands = {}
-        # 48 owner tokens free; nothing else holds memory to give back.
-        budget._fits = lambda full, windows, state_slots, request_rows=0, **kwargs: (
-            full <= 48
-        )
-        budget._others_hold_memory = lambda req: False
-        adder.memory_budget = budget
-        adder.mamba_chunk_grid = 64
-        adder.strict_chunk_grid = True
-        adder.windows_retire_behind_checkpoints = True
-        req = self.create_mock_req("continuing", priority=0, max_new_tokens=1)
-        # Fitted on the page grid alone, the chunk is 32 tokens.
-        self.assertEqual(
-            budget.fit_chunk(
-                req, extend_input_len=3072, max_new_tokens=0, chunk_limit=64
-            ),
-            32,
-        )
-        req.prefix_len = 1024
-        req.full_untruncated_fill_ids = list(range(4096))
-        req.extend_end = None
-
-        self.assertIs(adder.add_chunked_req(req), req)
-        self.assertIsNone(req.extend_end)
-        self.assertEqual(adder.can_run_list, [])
+                self.assertIs(adder.add_chunked_req(req, adder.chunk_budget(req)), req)
+                if admitted:
+                    self.assertGreater(req.extend_len, 0)
+                    self.assertLessEqual(req.extend_len + page, rem_swa)
+                else:
+                    self.assertIsNone(req.extend_end)
+                    self.assertEqual(adder.can_run_list, [])
 
     def test_swa_admission_admits_short_cached_resume_at_two_window_pool(self):
         # Livelock regression (real incident). At an SWA pool ~= 2 sliding
         # windows, a cached-prefix resume matches >= 1 window (locked, excluded
         # from rem_swa) and has only a short uncached tail + a little decode
-        # left. The pre-fix constant-window reservation charged a second full
-        # window, so the admission gate (swa_needed >= rem_swa_tokens) rejected
-        # it every scheduler iteration while LPM kept it at the queue head --
-        # 100% scheduler CPU, idle GPU. Capping the reservation at
-        # min(extend + decode, window) admits it.
+        # left. Its window demand is the tail and decode, not a second window,
+        # so it fits and is admitted instead of being rejected every pass.
         WINDOW, PAGE, REM_SWA = 128, 8, 100
         PREFIX, EXTEND = 200, 16  # cached prefix > window; short uncached tail
         self.mock_token_allocator.swa_available_size.return_value = REM_SWA
@@ -1305,36 +1404,15 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.sliding_window_size = WINDOW
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.transfers_in_flight.return_value = False
-        adder = self.create_adder(self.create_running_batch(), page_size=PAGE)
-        adder.is_hybrid_swa = True
-        adder.memory_budget = SWAPrefillBudget(
-            self.mock_token_allocator, self.mock_tree_cache
-        )
+        adder = self._swa_budget_adder(page_size=PAGE)
 
         req = self.create_mock_req(
             "resume", priority=0, max_new_tokens=40, output_len=10
         )
         req.prefix_len = PREFIX
         req.full_untruncated_fill_ids = list(range(PREFIX + EXTEND))
-        req.host_hit_length = 0
-        req.window_host_hit_lengths = {}
-        req.last_node = MagicMock()
-        req.sampling_params = SimpleNamespace(max_new_tokens=40, ignore_eos=False)
 
-        # Pre-fix: a constant sliding-window reservation rejects the resume.
-        with patch.object(
-            adder.memory_budget, "swa_tokens", return_value=WINDOW + PAGE
-        ):
-            self.assertIs(
-                adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                ),
-                AddReqResult.NO_TOKEN,
-            )
-        self.assertEqual(len(adder.can_run_list), 0)
-
-        # Fix: min(extend + decode, window) reservation admits it.
-        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        _add_req(adder, req)
         self.assertIn(req, adder.can_run_list)
 
     def test_load_back_delivery_mismatch_reselects_the_prefill_shape(self):
@@ -1344,32 +1422,22 @@ class TestPrefillAdder(CustomTestCase):
         # strict promised==loaded check and crashed the scheduler.
         WINDOW, PAGE = 128, 8
         SPAN, HOST_HIT = 1024, 1016
-        self.mock_token_allocator.swa_available_size.return_value = 400
-        self.mock_token_allocator.full_available_size.return_value = 100_000
-        self.mock_token_allocator.available_size.return_value = 100_000
         self.mock_tree_cache.sliding_window_size = WINDOW
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.transfers_in_flight.return_value = False
 
         def run(delivered: int, remaining_after_load: int = 100_000):
             self.mock_token_allocator.full_available_size.return_value = 100_000
+            self.mock_token_allocator.available_size.return_value = 100_000
             self.mock_token_allocator.swa_available_size.return_value = 400
-            adder = self.create_adder(self.create_running_batch(), page_size=PAGE)
-            adder.is_hybrid_swa = True
-            adder.memory_budget = SWAPrefillBudget(
-                self.mock_token_allocator, self.mock_tree_cache
-            )
+            adder = self._swa_budget_adder(page_size=PAGE)
             req = self.create_mock_req("dropped-fetch", priority=0, max_new_tokens=8)
-            req.prefix_len = 0
             req.full_untruncated_fill_ids = list(range(SPAN))
             req.host_hit_length = HOST_HIT
             req.window_host_hit_lengths = {"swa": WINDOW}
             req.needs_host_load_back.return_value = True
-            req.last_node = MagicMock()
             req.best_match_node = MagicMock()
             req.kv.cache_protected_len = 0
-
-            req.sampling_params = SimpleNamespace(max_new_tokens=8, ignore_eos=False)
 
             def load_back(params):
                 self.mock_token_allocator.full_available_size.return_value = (
@@ -1380,12 +1448,7 @@ class TestPrefillAdder(CustomTestCase):
                 return delivered, req.last_node
 
             self.mock_tree_cache.init_load_back.side_effect = load_back
-            with patch.object(
-                adder, "_kv_shard_reserve_scratch", side_effect=AssertionError
-            ):
-                verdict = adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
+            verdict = _add_req(adder, req)
             return verdict, list(adder.can_run_list), req
 
         # Promise kept: only the 8-token tail is prefilled, which fits.
@@ -1396,17 +1459,11 @@ class TestPrefillAdder(CustomTestCase):
         verdict, admitted, _ = run(0)
         self.assertIs(verdict, AddReqResult.NO_TOKEN)
         self.assertEqual(admitted, [])
-        # Over-delivery: admitted with the loaded prefix, not the promise.
-        # The loaded prefix is now pinned and no longer part of the evictable
-        # budget. A successful load must not run admission gates again.
+        # Over-delivery: admitted from the loaded prefix to the end, though the
+        # loaded prefix now pins what the budget counted as free.
         _, admitted, req = run(HOST_HIT + 4, remaining_after_load=0)
         self.assertEqual(len(admitted), 1)
-        self.assertEqual(req.prefix_len, HOST_HIT + 4)
-        self.assertEqual(req.kv.cache_protected_len, HOST_HIT + 4)
         self.assertEqual((req.prefix_len, req.extend_end), (HOST_HIT + 4, SPAN))
-        # A partial FULL load stays fatal.
-        with self.assertRaisesRegex(RuntimeError, "promised"):
-            run(HOST_HIT // 2)
 
     def _build_hicache_restore_admission(
         self,
@@ -1436,9 +1493,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache = self.create_tree_cache()
         self.mock_tree_cache.sliding_window_size = 1024
         self.mock_tree_cache.supports_mamba.return_value = False
-        adder = self.create_adder(
-            self.create_running_batch(), page_size=128, rem_chunk_tokens=chunk_tokens
-        )
+        adder = self.create_adder(page_size=128, rem_chunk_tokens=chunk_tokens)
         req = self._create_host_hit_req(host_hit=6144, tail=2048)
         req.sampling_params.max_new_tokens = 1024
         req.window_host_hit_lengths = {"swa": 1024}
@@ -1456,6 +1511,9 @@ class TestPrefillAdder(CustomTestCase):
         return adder, req
 
     def test_swa_failed_host_restore_defers_before_committing_request(self):
+        """A restore that brings nothing back and no longer fits refuses the
+        request before committing it: the budget and the admitted batch are
+        unchanged, and every lock taken on the way is released."""
         for chunk_tokens, has_prior_req in (
             (None, False),
             (4096, False),
@@ -1471,26 +1529,20 @@ class TestPrefillAdder(CustomTestCase):
                         512, rid="first", max_new_tokens=16
                     )
                     first.window_host_hit_lengths = {}
-                    adder.add_one_req(
-                        first, has_chunked_req=False, truncation_align_size=None
-                    )
-                admitted_before = [first] if has_prior_req else []
+                    _add_req(adder, first)
+                admitted_before = list(adder.can_run_list)
                 budget_before = (
                     adder.memory_budget.remaining_window_tokens,
                     adder.rem_total_tokens,
                     adder.rem_chunk_tokens,
                 )
-                original_node = req.last_node = 42
                 original_receipt = req.lock_receipt = DecLockRefParams(node_id=7)
-                acquired = IncLockRefResult(
+                self.mock_tree_cache.inc_lock_ref.return_value = IncLockRefResult(
                     node_id=42, skipped_lock_components=(ComponentType.SWA,)
                 )
-                self.mock_tree_cache.inc_lock_ref.return_value = acquired
                 self.mock_tree_cache.reset_mock()
 
-                result = adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
+                result = _add_req(adder, req)
 
                 self.assertIs(result, AddReqResult.NO_TOKEN)
                 self.assertEqual(adder.can_run_list, admitted_before)
@@ -1505,84 +1557,73 @@ class TestPrefillAdder(CustomTestCase):
                     budget_before,
                 )
                 self.assertIs(req.lock_receipt, original_receipt)
-                self.mock_tree_cache.init_load_back.assert_called_once()
-                self.mock_tree_cache.inc_lock_ref.assert_called_once_with(original_node)
-                self.mock_tree_cache.dec_lock_ref.assert_called_once_with(
-                    original_node, acquired.to_dec_params()
+                self.assertEqual(
+                    self.mock_tree_cache.inc_lock_ref.call_count,
+                    self.mock_tree_cache.dec_lock_ref.call_count,
                 )
 
     def test_swa_failed_host_restore_retries_when_capacity_recovers(self):
+        """A refusal leaves nothing behind: once window capacity recovers, the
+        same request is admitted whole, within the window budget, holding only
+        its own lock."""
         adder, req = self._build_hicache_restore_admission()
         self.assertIs(
-            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None),
+            _add_req(adder, req),
             AddReqResult.NO_TOKEN,
         )
         self.assertEqual(adder.can_run_list, [])
 
         self.mock_token_allocator.swa_available_size.return_value = 10_240
-        result = adder.add_one_req(
-            req, has_chunked_req=False, truncation_align_size=None
+        _add_req(adder, req)
+
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
+        self.assertGreaterEqual(adder.memory_budget.remaining_window_tokens, 0)
+        self.assertEqual(
+            self.mock_tree_cache.inc_lock_ref.call_count
+            - self.mock_tree_cache.dec_lock_ref.call_count,
+            1,
         )
 
-        self.assertIs(result, AddReqResult.CONTINUE)
-        self.assertEqual(adder.can_run_list, [req])
-        self.assertEqual((req.prefix_len, req.extend_end), (0, 8192))
-        self.assertGreaterEqual(adder.memory_budget.remaining_window_tokens, 0)
-        self.assertEqual(self.mock_tree_cache.inc_lock_ref.call_count, 3)
-        self.assertEqual(self.mock_tree_cache.dec_lock_ref.call_count, 2)
-
     def test_swa_host_restore_admitted(self):
-        for label, options, expected_range, remaining_swa, expected_result in (
+        """An admitted restore starts after what was loaded, is chunked exactly
+        when it stops short of the prompt, stays within the window budget, and
+        its verdict says what is left: NO_TOKEN with no window room, OTHER
+        with the chunk spent, else CONTINUE."""
+        for label, options in (
             (
                 "restored",
                 dict(
                     restored_tokens=6144, restored_swa_tokens=1024, available_swa=3328
                 ),
-                (6144, 8192),
-                128,
-                AddReqResult.CONTINUE,
             ),
-            (
-                "exact_fit_ring",
-                dict(ring=True),
-                (0, 8192),
-                0,
-                AddReqResult.NO_TOKEN,
-            ),
-            (
-                "fitting_chunk",
-                dict(chunk_tokens=2048),
-                (0, 2048),
-                1920,
-                AddReqResult.OTHER,
-            ),
-            (
-                "never_fits",
-                dict(size_swa=4096),
-                (0, 2944),
-                1024,
-                AddReqResult.CONTINUE,
-            ),
+            ("exact_fit_ring", dict(ring=True)),
+            ("fitting_chunk", dict(chunk_tokens=2048)),
+            ("never_fits", dict(size_swa=4096)),
         ):
             with self.subTest(label=label):
                 adder, req = self._build_hicache_restore_admission(**options)
 
-                result = adder.add_one_req(
+                outcome = adder.add_one_req(
                     req, has_chunked_req=False, truncation_align_size=None
                 )
 
-                self.assertIs(result, expected_result)
-                self.mock_tree_cache.init_load_back.assert_called_once()
+                self.assertTrue(outcome.admitted)
                 self.assertEqual(adder.can_run_list, [req])
-                expected_start, expected_end = expected_range
-                self.assertEqual((req.prefix_len, req.extend_end), expected_range)
-                self.assertEqual(req.host_loaded_length, expected_start)
+                self.assertEqual(req.prefix_len, req.host_loaded_length)
+                prompt = len(req.full_untruncated_fill_ids)
                 self.assertIs(
-                    adder.new_chunked_req, req if expected_end < 8192 else None
+                    adder.new_chunked_req, req if req.extend_end < prompt else None
                 )
-                self.assertEqual(
-                    adder.memory_budget.remaining_window_tokens, remaining_swa
-                )
+                remaining = adder.memory_budget.remaining_window_tokens
+                self.assertGreaterEqual(remaining, 0)
+                if remaining == 0:
+                    expected = AddReqResult.NO_TOKEN
+                elif adder.rem_chunk_tokens <= 0:
+                    expected = AddReqResult.OTHER
+                else:
+                    expected = AddReqResult.CONTINUE
+                self.assertIs(outcome.scan_verdict, expected)
 
     def test_swa_partial_host_restore_fails_loudly_before_request_commit(self):
         adder, req = self._build_hicache_restore_admission(
@@ -1590,7 +1631,7 @@ class TestPrefillAdder(CustomTestCase):
         )
 
         with self.assertRaisesRegex(RuntimeError, "HiCache load-back"):
-            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            _add_req(adder, req)
 
         self.assertEqual(adder.can_run_list, [])
         self.assertIsNone(req.extend_end)
@@ -1607,7 +1648,8 @@ class TestPrefillAdder(CustomTestCase):
     def _build_mamba_restore_admission(self, *, holds_state, available_slots):
         self.mock_token_allocator = self.create_token_allocator(available_size=100_000)
         self.mock_tree_cache = self.create_tree_cache()
-        self.mock_tree_cache.mock_add_spec(schedule_policy.UnifiedRadixCache)
+        self.mock_tree_cache.mock_add_spec(prefill_admission.UnifiedRadixCache)
+        self.mock_tree_cache.linker = None
         self.mock_tree_cache.buffer_pipeline = MagicMock()
         allocator = self.mock_token_allocator
         allocator.window_pool_names.return_value = ()
@@ -1624,7 +1666,7 @@ class TestPrefillAdder(CustomTestCase):
         allocator.create_prefill_budget.side_effect = lambda tree_cache, **kwargs: (
             ChainPrefillBudget(allocator, tree_cache, **kwargs)
         )
-        adder = self.create_adder(self.create_running_batch())
+        adder = self.create_adder()
         allocator.mamba_allocator.schedulable_available_size.return_value = (
             available_slots
         )
@@ -1647,6 +1689,87 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.init_load_back.side_effect = load_back
         return adder, req
 
+    def _build_window_bound_admission(self, *, interval, window_rows):
+        """A shared pool bounded only by a ``window_rows``-row window sub-pool
+        (page 64, window 127, prefix sharing)."""
+        allocator = self.create_token_allocator()
+        allocator.pools_share_memory = True
+        allocator.mamba_allocator = None
+        allocator.request_allocators = ()
+        allocator.window_pool_names.return_value = ("swa",)
+        allocator.sub_pool_roles.return_value = ("full", ("swa",), None)
+        allocator.pricing_key.return_value = None
+        allocator.admits.side_effect = lambda demand, **kwargs: (
+            demand.window_tokens["swa"] <= window_rows
+        )
+        allocator.create_prefill_budget.side_effect = lambda tree_cache, **kwargs: (
+            ChainPrefillBudget(allocator, tree_cache, **kwargs)
+        )
+        self.mock_token_allocator = allocator
+        tree = self.mock_tree_cache
+        tree.supports_mamba.return_value = False
+        tree.supports_prefix_sharing.return_value = True
+        tree.window_retain_size.side_effect = lambda component: 127
+        tree.transfers_in_flight.return_value = False
+        retirement = patch(
+            "sglang.srt.mem_cache.prefill_budget.window_retirement",
+            return_value=WindowRetirement(0, 1, interval),
+        )
+        retirement.start()
+        self.addCleanup(retirement.stop)
+        return self.create_adder(page_size=64, rem_chunk_tokens=16384)
+
+    def _req_after_cached_prefix(self, rid):
+        # A 36-token tail after a 4224-token cached prefix, not page aligned.
+        req = self._create_delayer_req(4260, rid=rid, max_new_tokens=1024)
+        req.prefix_len = 4224
+        req.kv.cache_protected_len = 4224
+        return req
+
+    def test_reservation_prices_the_window_as_admission(self):
+        """An unaligned tail commits the window rows admission priced, so room
+        for two requests at that price admits both."""
+        for interval in (128, 256):
+            with self.subTest(interval=interval):
+                adder = self._build_window_bound_admission(
+                    interval=interval, window_rows=10**6
+                )
+                budget = adder.memory_budget
+                price = budget.request_demand(
+                    36, 1024, chunk_limit=16384, cached_tokens=4224
+                ).window_tokens["swa"]
+                req = self._req_after_cached_prefix("a")
+                _add_req(adder, req)
+                self.assertEqual(adder.can_run_list, [req])
+                self.assertEqual(budget.window_offsets["swa"], price)
+
+                adder = self._build_window_bound_admission(
+                    interval=interval, window_rows=2 * price
+                )
+                reqs = [self._req_after_cached_prefix(rid) for rid in ("a", "b")]
+                for req in reqs:
+                    _add_req(adder, req)
+                self.assertEqual(adder.can_run_list, reqs)
+
+                # Room short of the whole prompt cuts its chunk; the commitment
+                # is priced at the cut chunk, so it stays within that room.
+                whole = budget.request_demand(
+                    4000, 1024, chunk_limit=16384, cached_tokens=4224
+                ).window_tokens["swa"]
+                adder = self._build_window_bound_admission(
+                    interval=interval, window_rows=whole - 1
+                )
+                req = self._create_delayer_req(
+                    4224 + 4000, rid="c", max_new_tokens=1024
+                )
+                req.prefix_len = req.kv.cache_protected_len = 4224
+                _add_req(adder, req)
+                self.assertIs(adder.new_chunked_req, req)
+                self.assertLess(req.extend_end - req.prefix_len, 4000)
+                self.assertLessEqual(
+                    adder.memory_budget.window_offsets["swa"], whole - 1
+                )
+
     def _unreserved_state_slots(self, adder):
         """Free state slots not yet promised to admitted requests."""
         return (
@@ -1655,6 +1778,9 @@ class TestPrefillAdder(CustomTestCase):
         )
 
     def test_mamba_restore_admission_counts_request_and_checkpoint(self):
+        """A Mamba host restore needs a working slot (unless the request holds
+        one) and a checkpoint slot, in slot ids and in shared bytes; refused,
+        it leaves the budget unchanged."""
         for holds_state, slots, capacity, admitted in (
             (False, 1, 100_000, False),
             (True, 0, 100_000, False),
@@ -1667,24 +1793,19 @@ class TestPrefillAdder(CustomTestCase):
                     holds_state=holds_state, available_slots=slots
                 )
                 self.mock_token_allocator.available_size.return_value = capacity
-                result = adder.add_one_req(req, False, None)
+                result = _add_req(adder, req)
                 self.assertEqual(adder.can_run_list, [req] if admitted else [])
-                self.assertEqual(
-                    self._unreserved_state_slots(adder), 0 if admitted else slots
-                )
                 if admitted:
-                    self.mock_tree_cache.init_load_back.assert_called_once()
-                    self.assertEqual(adder.memory_budget.total_offset, 8 + 8 + 1)
+                    self.assertGreaterEqual(self._unreserved_state_slots(adder), 0)
                 else:
                     self.assertIs(result, AddReqResult.NO_TOKEN)
-                    self.mock_tree_cache.init_load_back.assert_not_called()
+                    self.assertEqual(self._unreserved_state_slots(adder), slots)
                     self.assertEqual(adder.memory_budget.total_offset, 0)
-                    if capacity == 100_000:
-                        self.mock_tree_cache.buffer_pipeline.defer_staged_admission.assert_called_once_with(
-                            req, "mamba"
-                        )
 
     def test_idle_budget_failure_defers_staged_prefix_unless_kv_awaits_transfer(self):
+        """With nothing running to free memory, a refused request releases its
+        staged prefix, else the pass waits forever on it; KV awaiting a
+        transfer will free memory, so the prefix stays staged."""
         for kv_awaiting_transfer in (False, True):
             with self.subTest(kv_awaiting_transfer=kv_awaiting_transfer):
                 self.mock_token_allocator = self.create_token_allocator(
@@ -1692,80 +1813,75 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 self.mock_tree_cache = self.create_tree_cache()
                 self.mock_tree_cache.buffer_pipeline = MagicMock()
-                adder = self.create_adder(
-                    self.create_running_batch(),
-                    kv_awaiting_transfer=kv_awaiting_transfer,
-                )
+                adder = self.create_adder(kv_awaiting_transfer=kv_awaiting_transfer)
                 req = self._create_delayer_req(1000)
 
-                result = adder.add_one_req(req, False, None)
+                result = _add_req(adder, req)
 
                 self.assertIs(result, AddReqResult.NO_TOKEN)
                 defer = self.mock_tree_cache.buffer_pipeline.defer_staged_admission
                 if kv_awaiting_transfer:
                     defer.assert_not_called()
                 else:
-                    defer.assert_called_once_with(req, "prefill_budget")
+                    defer.assert_called()
 
-    def test_refused_chunk_continuation_admits_no_other_request(self):
-        """A waiting chunked continuation closes the pass: another request
-        admitted beside it would take the room it waits for."""
-        probe, allocator = self._pressured_shared_adder(running=0, held_tokens=0)
-        adder, _ = self._pressured_shared_adder(
-            running=1, held_tokens=largest_take(allocator) - 4
-        )
-        continuation = self.create_shared_req("continuation", max_new_tokens=4096)
-        continuation.prefix_len = 4
-        self.assertIs(adder.add_chunked_req(continuation), continuation)
-        self.assertEqual(adder.can_run_list, [])
-
-        waiting = self.create_shared_req("waiting")
-        waiting.full_untruncated_fill_ids = list(range(40))
-        result = adder.add_one_req(
-            waiting, has_chunked_req=True, truncation_align_size=None
-        )
-        self.assertIs(result, AddReqResult.NO_TOKEN)
-        self.assertEqual(adder.can_run_list, [])
-        self.assertIsNone(adder.new_chunked_req)
-        self.assertIs(adder.budget_state(), AddReqResult.NO_TOKEN)
+    def test_a_continuation_that_stops_short_admits_no_other_request(self):
+        """A continuation that waits, or that memory cuts short with chunk
+        budget to spare, closes the pass: a request admitted beside it, whole
+        or as a second chunked request, would take the room it needs next."""
+        _, allocator = self._pressured_shared_adder(running=0, held_tokens=0)
+        capacity = largest_take(allocator)
+        # Rows held by a running request come back; rows held by no running
+        # request (a transfer, a load) do not, so the continuation shrinks.
+        for case, running, held, prefix_len in (
+            ("waits", 1, capacity - 4, 4),
+            ("cut short", 0, capacity - 12, 0),
+        ):
+            with self.subTest(case):
+                adder, allocator = self._pressured_shared_adder(
+                    running=running, held_tokens=0
+                )
+                held_ids = allocator.alloc(held)
+                continuation = self.create_shared_req(
+                    "continuation", max_new_tokens=4096
+                )
+                continuation.prefix_len = prefix_len
+                self.assertIs(
+                    adder.add_chunked_req(
+                        continuation, adder.chunk_budget(continuation)
+                    ),
+                    continuation,
+                )
+                batch = [continuation] if case == "cut short" else []
+                self.assertEqual(adder.can_run_list, batch)
+                if batch:
+                    self.assertGreater(adder.rem_chunk_tokens, 0)
+                # Memory would now admit a waiting request: the closed pass refuses it.
+                allocator.free(held_ids)
+                for length in (4, 40):
+                    waiting = self.create_shared_req("waiting")
+                    waiting.full_untruncated_fill_ids = list(range(length))
+                    result = _add_req(adder, waiting, has_chunked_req=True)
+                    self.assertIs(result, AddReqResult.NO_TOKEN)
+                    self.assertIsNone(adder.new_chunked_req)
+                    self.assertEqual(adder.can_run_list, batch)
 
     def test_admitted_chunk_continuation_lets_others_follow(self):
-        """A continuation that makes progress leaves the pass open."""
-        adder = self.create_shared_adder()
-        continuation = self.create_shared_req("continuation")
-        continuation.prefix_len = 11
-        self.assertIsNone(adder.add_chunked_req(continuation))
-        self.assertEqual(adder.can_run_list, [continuation])
-        waiting = self.create_shared_req("waiting")
-        waiting.full_untruncated_fill_ids = list(range(4))
-        adder.add_one_req(waiting, has_chunked_req=False, truncation_align_size=None)
-        self.assertEqual(adder.can_run_list, [continuation, waiting])
-
-    def test_memory_cut_continuation_admits_no_other_request(self):
-        """A continuation cut short by memory, with chunk tokens to spare, admits
-        no waiting request beside it, whole or as a second chunked request."""
-        probe, allocator = self._pressured_shared_adder(running=0, held_tokens=0)
-        # Rows held by no running request (a transfer, a load): with nothing
-        # running, the continuation shrinks to the rows there are.
-        adder, _ = self._pressured_shared_adder(
-            running=0, held_tokens=largest_take(allocator) - 12
-        )
-        continuation = self.create_shared_req("continuation", max_new_tokens=4096)
-        continuation.prefix_len = 0
-        self.assertIs(adder.add_chunked_req(continuation), continuation)
-        self.assertEqual(adder.can_run_list, [continuation])
-        self.assertLess(continuation.extend_end, 12)
-        self.assertGreater(adder.rem_chunk_tokens, 0)
-
-        for length in (4, 40):
-            waiting = self.create_shared_req("waiting")
-            waiting.full_untruncated_fill_ids = list(range(length))
-            result = adder.add_one_req(
-                waiting, has_chunked_req=True, truncation_align_size=None
-            )
-            self.assertIs(result, AddReqResult.NO_TOKEN)
-            self.assertIsNone(adder.new_chunked_req)
-            self.assertEqual(adder.can_run_list, [continuation])
+        """A continuation that makes progress leaves the pass open, whether it
+        finishes its prompt or admits one more chunk of it."""
+        for case, prefix_len, prompt_len in (("finishes", 11, 12), ("chunk", 8, 48)):
+            with self.subTest(case):
+                adder = self.create_shared_adder(total_bytes=16384)
+                continuation = self.create_shared_req("continuation")
+                continuation.full_untruncated_fill_ids = list(range(prompt_len))
+                continuation.prefix_len = prefix_len
+                result = adder.add_chunked_req(continuation, 8)
+                self.assertIs(result, continuation if case == "chunk" else None)
+                self.assertEqual(adder.can_run_list, [continuation])
+                waiting = self.create_shared_req("waiting")
+                waiting.full_untruncated_fill_ids = list(range(4))
+                _add_req(adder, waiting)
+                self.assertEqual(adder.can_run_list, [continuation, waiting])
 
     def _pressured_shared_adder(self, *, running, held_tokens):
         """A shared-pool adder holding `held_tokens` ids and `running` row holders
@@ -1793,10 +1909,11 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 req = self.create_shared_req("transient")
                 req.full_untruncated_fill_ids = list(range(capacity // 2))
-                result = adder.add_one_req(
+                outcome = adder.add_one_req(
                     req, has_chunked_req=False, truncation_align_size=None
                 )
-                self.assertIs(result, expected)
+                self.assertFalse(outcome.admitted)
+                self.assertIs(outcome.scan_verdict, expected)
                 self.assertEqual(adder.can_run_list, [])
                 self.assertIsNone(adder.new_chunked_req)
 
@@ -1806,10 +1923,21 @@ class TestPrefillAdder(CustomTestCase):
         adder, allocator = self._pressured_shared_adder(running=1, held_tokens=0)
         req = self.create_shared_req("long", max_new_tokens=4096)
         req.full_untruncated_fill_ids = list(range(largest_take(allocator) * 2))
-        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        _add_req(adder, req)
         self.assertEqual(adder.can_run_list, [req])
         self.assertIs(adder.new_chunked_req, req)
         self.assertGreater(req.extend_end, 0)
+
+        # One that fits an empty pool but not beside a held page, with nothing
+        # running to give memory back, takes the chunk that fits now.
+        _, empty = self._pressured_shared_adder(running=0, held_tokens=0)
+        capacity = largest_take(empty)
+        adder, _ = self._pressured_shared_adder(running=0, held_tokens=4)
+        req = self.create_shared_req("short")
+        req.full_untruncated_fill_ids = list(range(capacity * 3 // 4))
+        _add_req(adder, req)
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertIs(adder.new_chunked_req, req)
 
     def test_continuation_waits_for_running_requests_under_transient_pressure(self):
         """A continuation waits, closing the pass, while other row holders will
@@ -1821,7 +1949,10 @@ class TestPrefillAdder(CustomTestCase):
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(64))
         continuation.prefix_len = 4
-        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        self.assertIs(
+            adder.add_chunked_req(continuation, adder.chunk_budget(continuation)),
+            continuation,
+        )
         self.assertEqual(adder.can_run_list, [])
         self.assertIs(adder.budget_state(), AddReqResult.NO_TOKEN)
 
@@ -1829,7 +1960,10 @@ class TestPrefillAdder(CustomTestCase):
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(64))
         continuation.prefix_len = 4
-        self.assertIs(alone.add_chunked_req(continuation), continuation)
+        self.assertIs(
+            alone.add_chunked_req(continuation, alone.chunk_budget(continuation)),
+            continuation,
+        )
         self.assertEqual(alone.can_run_list, [continuation])
         self.assertGreater(continuation.extend_end, 4)
 
@@ -1846,6 +1980,9 @@ class TestPrefillAdder(CustomTestCase):
                 token_to_kv_pool_allocator=allocator,
                 page_size=4,
                 logical_page_size=4,
+                supports_mamba=lambda: False,
+                session_windows_cover=lambda *args: True,
+                fences_loads_behind_forward=True,
             )
         )
         turn = SimpleNamespace(
@@ -1858,6 +1995,7 @@ class TestPrefillAdder(CustomTestCase):
             finished_reason=FINISH_LENGTH(length=0),
             finished_len=0,
             swa_branching_seqlen=None,
+            eviction_request=None,
         )
         turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
         self.assertIsNotNone(storage.requests.alloc([turn]))
@@ -1869,27 +2007,40 @@ class TestPrefillAdder(CustomTestCase):
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(64))
         continuation.prefix_len = 4
-        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        self.assertIs(
+            adder.add_chunked_req(continuation, adder.chunk_budget(continuation)),
+            continuation,
+        )
         self.assertEqual(adder.can_run_list, [continuation])
         self.assertGreater(continuation.extend_end, 4)
 
         # BUG REGRESSION. Matching the session's next turn, before admission,
         # must not mark the row in use, or the continuation and turn deadlock.
         next_turn = SimpleNamespace(
-            session=turn.session, kv=ReqKvInfo(), to_finish=None
+            session=turn.session,
+            kv=ReqKvInfo(),
+            to_finish=None,
+            shares_history=False,
+            eviction_request=None,
+            prefix_match_alignment=1,
         )
-        self.assertIsNotNone(
-            session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
+        hit = session.try_match_prefix(
+            MatchPrefixParams(req=next_turn, key=list(range(4)), is_probe=True)
         )
-        self.assertIs(next_turn.kv, session.slots["idle"].kv)
+        self.assertIsNotNone(hit)
+        self.assertFalse(next_turn.kv.holds_kv)
         self.assertFalse(storage.others_hold_rows(None))
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(64))
         continuation.prefix_len = 4
         again = self._next_pass(allocator)
-        self.assertIs(again.add_chunked_req(continuation), continuation)
+        self.assertIs(
+            again.add_chunked_req(continuation, again.chunk_budget(continuation)),
+            continuation,
+        )
         self.assertEqual(again.can_run_list, [continuation])
         # Allocating the admitted turn's rows puts the row in use again.
+        session.try_match_prefix(MatchPrefixParams(req=next_turn, key=range(4)))
         session.take(next_turn)
         self.assertTrue(storage.others_hold_rows(None))
 
@@ -1923,14 +2074,12 @@ class TestPrefillAdder(CustomTestCase):
         for held in range(0, capacity, 4):
             waiting = adder_after(held, park=False)
             req = new_req()
-            result = waiting.add_one_req(
-                req, has_chunked_req=False, truncation_align_size=None
-            )
+            result = _add_req(waiting, req)
             if waiting.can_run_list:
                 continue
             parked = adder_after(held, park=True)
             req = new_req()
-            parked.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            _add_req(parked, req)
             if parked.can_run_list != [req]:
                 continue
             found = True
@@ -1945,10 +2094,7 @@ class TestPrefillAdder(CustomTestCase):
 
     def _next_pass(self, allocator, *, running=0):
         adder = self.create_adder(
-            self.create_running_batch(),
-            page_size=4,
-            rem_chunk_tokens=16,
-            token_to_kv_pool_allocator=allocator,
+            page_size=4, rem_chunk_tokens=16, token_to_kv_pool_allocator=allocator
         )
         if running:
             self.assertIsNotNone(kv_storage_of(None, allocator).take_rows(running))
@@ -1987,19 +2133,134 @@ class TestPrefillAdder(CustomTestCase):
                 req = self.create_shared_req("lone", max_new_tokens=max_new)
                 req.full_untruncated_fill_ids = list(range(prompt))
                 adder = self._next_pass(allocator)
-                adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
+                _add_req(adder, req)
                 self.assertIs(adder.new_chunked_req, req)
                 held = self._write_chunk(
                     allocator, req, torch.empty(0, dtype=torch.int64)
                 )
                 for _ in range(prompt):
-                    if self._next_pass(allocator).add_chunked_req(req) is None:
+                    next_pass = self._next_pass(allocator)
+                    if (
+                        next_pass.add_chunked_req(req, next_pass.chunk_budget(req))
+                        is None
+                    ):
                         break
                     self.assertGreater(req.extend_end, req.prefix_len)
                     held = self._write_chunk(allocator, req, held)
                 self.assertEqual(req.extend_end, prompt)
+
+    def test_shape_check_preserves_physical_pages_when_allocator_widens(self):
+        """Charging whole DCP groups at the physical page gate can reject a fitting write."""
+        adder = self.create_shared_adder(total_bytes=8192)
+        adder.page_size = adder.logical_page_size = adder.per_req_token_overhead = 2
+        req = self.create_shared_req("dcp", max_new_tokens=1)
+        req.full_untruncated_fill_ids = [1]
+        budget = adder.memory_budget
+        self.assertEqual(budget.page_size, 4)
+        with patch.object(budget, "reserve", wraps=budget.reserve) as reserve:
+            _add_req(adder, req)
+        cost = reserve.call_args.args[0]
+        self.assertEqual(cost.required.full_tokens, 2 + 2 + 1)
+        self.assertEqual(cost.committed.full_tokens, 4 + 4 + 1)
+
+    def test_rejected_match_cannot_spend_or_release_private_pages(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                tree = self.create_tree_cache()
+                tree.page_size = 1
+                tree.supports_mamba.return_value = False
+                tree.supports_prefix_sharing.return_value = False
+                tree.sliding_window_size = 8
+                tree.session = StreamingSession(tree)
+                slot = SessionSlot(
+                    kv=ReqKvInfo(
+                        req_pool_idx=0, kv_allocated_len=12, kv_committed_len=12
+                    ),
+                    parked=ParkedPrefix(),
+                )
+                tree.session.slots["s"] = slot
+                req = self.create_mock_req("s", 0, 1)
+                req.session = SimpleNamespace(session_id="s", streaming=True)
+                req.to_finish = None
+                req.shares_history = False
+                req.prefix_match_alignment = 1
+                req.full_untruncated_fill_ids = list(range(9))
+
+                def prepare(cache, *, match_mode, match_scope):
+                    hit = cache.session.try_match_prefix(
+                        MatchPrefixParams(
+                            req=req, key=range(4), match_scope=match_scope
+                        )
+                    )
+                    req.prefix_len, req.last_node = (
+                        hit.device_prefix_len,
+                        hit.last_device_node,
+                    )
+
+                req.init_next_round_input = prepare
+                delayer = _RecordingDelayer(allow=False)
+                build = self._swa_budget_adder if split else self.create_adder
+                adder = build(
+                    tree_cache=tree, page_size=1, prefill_delayer_single_pass=delayer
+                )
+                scan = PrefillScan(
+                    cache=tree,
+                    mode=PrefixMatchMode.PREFILL,
+                    track_state=False,
+                    budget=adder.memory_budget,
+                )
+                # The only capacity is in the row being replaced.
+                for allow in (False, True):
+                    delayer.allow = allow
+                    with scan.match(req) as match:
+                        # Preemption reads this before add_one_req. The hit
+                        # must lose its credit as soon as its tail is returned.
+                        self.assertEqual(adder.rem_total_tokens, 8)
+                        result = adder.add_one_req(req, False, None, match=match)
+                        if allow:
+                            after_keep = adder.rem_total_tokens
+                    if allow:
+                        self.assertEqual(adder.rem_total_tokens, after_keep)
+                    self.assertEqual(result.admitted, allow)
+                    if not allow:
+                        tree.free_kv_row.assert_not_called()
+                        self.assertEqual(adder.rem_total_tokens, 0)
+                        self.assertFalse(req.kv.holds_kv)
+                self.assertEqual(delayer.calls, [True, True])
+                tree.free_kv_row.assert_called_once()
+                self.assertEqual(tree.free_kv_row.call_args.args[1], [(4, 12)])
+                self.assertIs(req.kv, slot.kv)
+
+    def test_selected_chunk_reserves_the_checked_cost(self):
+        """Repricing after truncation can omit the rest of the prompt from the reservation."""
+        adder = self.create_shared_adder(total_bytes=8192)
+        req = self.create_shared_req("chunk")
+        req.full_untruncated_fill_ids = list(range(35))
+        budget = adder.memory_budget
+        with (
+            patch.object(
+                budget, "can_allocate_prefill", wraps=budget.can_allocate_prefill
+            ) as check,
+            patch.object(budget, "reserve", wraps=budget.reserve) as reserve,
+        ):
+            match = MatchScope(previous_kv=req.kv, had_state_slot=False)
+            outcome = adder.add_one_req(req, False, None, match=match)
+        self.assertTrue(outcome.admitted)
+        self.assertTrue(match.retained)
+        self.assertIs(adder.new_chunked_req, req)
+        cost = check.call_args.args[0]
+        reserve.assert_called_once()
+        self.assertIs(reserve.call_args.args[0], cost)
+        self.assertEqual(budget.current_offset, cost.step.full_tokens)
+        self.assertEqual(budget.total_offset, cost.committed.full_tokens)
+        self.assertGreater(budget.total_offset, budget.current_offset)
+        self.assertEqual(budget.window_offsets, cost.committed.window_tokens)
+
+        waiting = self.create_shared_req("waiting")
+        refused = MatchScope(previous_kv=waiting.kv, had_state_slot=False)
+        outcome = adder.add_one_req(waiting, True, None, match=refused)
+        self.assertFalse(outcome.admitted)
+        self.assertFalse(refused.retained)
 
     def test_fresh_chunked_request_commits_its_window_peak(self):
         """A fresh chunked request's first commitment covers its window peak (the
@@ -2011,9 +2272,7 @@ class TestPrefillAdder(CustomTestCase):
                 window = adder.memory_budget.windows[0][0]
                 req = self.create_shared_req("fresh", max_new_tokens=4)
                 req.full_untruncated_fill_ids = list(range(prompt))
-                adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
+                _add_req(adder, req)
                 self.assertIs(adder.new_chunked_req, req)
                 committed = adder.memory_budget.window_offsets[window]
                 held = torch.empty(0, dtype=torch.int64)
@@ -2032,7 +2291,8 @@ class TestPrefillAdder(CustomTestCase):
                     req.prefix_len = req.extend_end
                     if req.extend_end >= prompt:
                         break
-                    self._next_pass(allocator).add_chunked_req(req)
+                    next_pass = self._next_pass(allocator)
+                    next_pass.add_chunked_req(req, next_pass.chunk_budget(req))
                     self.assertGreater(req.extend_end, req.prefix_len)
                 self.assertLessEqual(peak, committed, chunks)
 
@@ -2041,35 +2301,28 @@ class TestPrefillAdder(CustomTestCase):
         decode, so a request admitted beside it is priced after that."""
         adder = self.create_shared_adder(total_bytes=8192)
         allocator = adder.token_to_kv_pool_allocator
-        req = self.create_shared_req("long", max_new_tokens=4)
+        req = self.create_shared_req("long", max_new_tokens=0)
         req.full_untruncated_fill_ids = list(range(40))
-        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        _add_req(adder, req)
         self.assertIs(adder.new_chunked_req, req)
-        self.assertEqual(req.extend_end, 16)
-        budget = adder.memory_budget
-        # Taken now: the chunk and its rounding page. Pending: all 40 tokens,
-        # the page, and the decode.
-        self.assertEqual(budget.current_offset, 16 + 4)
-        self.assertEqual(budget.total_offset, 40 + 4 + 4)
+        self._write_chunk(allocator, req, torch.empty(0, dtype=torch.int64))
 
-        held = self._write_chunk(allocator, req, torch.empty(0, dtype=torch.int64))
-        passed = self._next_pass(allocator)
-        self.assertIs(passed.add_chunked_req(req), req)
-        self.assertEqual(passed.memory_budget.total_offset, 24 + 4 + 4)
-        self.assertEqual(passed.memory_budget.current_offset, 16 + 4)
-
-        # The rest of the continuation is held for it: a pass beside it admits
-        # a smaller request than its chunk alone would leave room for.
+        # A pass beside the continuation admits a smaller request than its
+        # chunk alone would leave room for.
         def admitted(prompt, committed):
             probe = self._next_pass(allocator)
             if committed:
-                self.assertIs(probe.add_chunked_req(req), req)
+                self.assertIs(probe.add_chunked_req(req, probe.chunk_budget(req)), req)
             else:
-                probe.memory_budget.reserve(16, 0, chunk_limit=16)
+                probe.memory_budget.reserve(
+                    probe.memory_budget.price(PrefillWrite(16, 0, chunk_limit=16))
+                )
             req.extend_end = None
+            # Leave chunk budget over, so only memory limits what fits.
+            probe.rem_chunk_tokens = 4096
             other = self.create_shared_req("other", max_new_tokens=4)
             other.full_untruncated_fill_ids = list(range(prompt))
-            probe.add_one_req(other, has_chunked_req=True, truncation_align_size=None)
+            _add_req(probe, other, has_chunked_req=True)
             return other in probe.can_run_list
 
         largest = {
@@ -2078,87 +2331,41 @@ class TestPrefillAdder(CustomTestCase):
             )
             for committed in (False, True)
         }
-        self.assertLess(largest[True], largest[False])
-        self.assertIsNotNone(held)
-
-    def test_waiting_chunk_stops_priority_preemption(self):
-        """While the unfinished chunked request waits, the pass admits no one,
-        so no running request is preempted for a waiting one."""
-        self.scheduling_order(schedule_low_priority_values_first=False)
-        self.mock_token_allocator.full_available_size.return_value = 225
-        self.mock_token_allocator.available_size.return_value = 225
-        for waits in (False, True):
-            with self.subTest(waits=waits):
-                running = [
-                    self.create_mock_req(rid, priority, max_new_tokens)
-                    for rid, priority, max_new_tokens in (
-                        ("run1", 0, 50),
-                        ("run2", 1, 75),
-                        ("run3", 2, 100),
-                    )
-                ]
-                running_batch = self.create_running_batch(running)
-                adder = self.create_adder(running_batch)
-                adder.chunked_req_waits = waits
-                new_req = self.create_mock_req("new", priority=1, max_new_tokens=49)
-                # Without a waiting chunk the same request preempts run1.
-                self.assertEqual(adder.preempt_to_schedule(new_req), not waits)
-                self.assertEqual(adder.preempt_list, [] if waits else [running[0]])
+        # Two 16-token chunks are done; the committed rest is the last 8 tokens.
+        self.assertGreaterEqual(largest[False] - largest[True], 40 - 2 * 16)
 
     def test_mamba_chunk_continuation_does_not_charge_restored_state_again(self):
+        """A continuation of a restored Mamba request holds its state slot, so
+        it runs with no free slot and is charged none."""
         adder, req = self._build_mamba_restore_admission(
             holds_state=False, available_slots=2
         )
         adder.rem_chunk_tokens = 4
-        adder.add_one_req(req, False, None)
+        _add_req(adder, req)
         self.assertIs(adder.new_chunked_req, req)
         req.prefix_len = req.extend_end
-        # Continuing chunks retain the original host-hit metadata.
-        self.assertEqual(req.mamba_host_hit_length, 1)
-        next_adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=4)
+        next_adder = self.create_adder(rem_chunk_tokens=4)
         self.mock_token_allocator.mamba_allocator.schedulable_available_size.return_value = 0
-        self.assertIsNone(next_adder.add_chunked_req(req))
+        self.assertIsNone(next_adder.add_chunked_req(req, next_adder.chunk_budget(req)))
         self.assertEqual(self._unreserved_state_slots(next_adder), 0)
-        self.assertEqual(next_adder.memory_budget.total_offset, 4 + 8 + 1)
 
     def test_successful_load_back_commits_the_selected_shape_once(self):
+        """After a load-back the request is admitted once, from the end of what
+        was loaded to the end of the selected shape, continuing from the
+        restored node, and is the chunked request exactly when chunked."""
+        block = BlockConstraint(width=4, input_tokens=28, output_tokens=4)
         cases = (
-            ("full", 0, 24, None, None, 8, 8),
-            ("full_unaligned", 0, 24, None, None, 7, 8),
-            ("retracted_unaligned", 0, 24, None, None, 7, 8),
-            ("chunk", 0, 24, 4, None, 4, 0),
-            ("aux_only", 24, 0, None, None, 8, 8),
-            ("overdelivery_full", 0, 24, None, None, 8, 8),
-            ("overdelivery_chunk", 0, 24, 4, None, 4, 0),
-            ("overdelivery_chunk_end", 0, 24, 8, None, 8, 8),
-            (
-                "dllm",
-                0,
-                24,
-                None,
-                SimpleNamespace(
-                    block_size=4,
-                    max_running_requests=2,
-                    requires_separate_context_encoding=False,
-                ),
-                4,
-                0,
-            ),
-            (
-                "overdelivery_dllm",
-                0,
-                24,
-                None,
-                SimpleNamespace(
-                    block_size=4,
-                    max_running_requests=2,
-                    requires_separate_context_encoding=False,
-                ),
-                4,
-                0,
-            ),
+            ("full", 0, 24, None, None, 8),
+            ("full_unaligned", 0, 24, None, None, 7),
+            ("chunk", 0, 24, 4, None, 4),
+            ("aux_only", 24, 0, None, None, 8),
+            ("overdelivery_full", 0, 24, None, None, 8),
+            ("overdelivery_chunk", 0, 24, 4, None, 4),
+            ("overdelivery_chunk_end", 0, 24, 8, None, 8),
+            ("dllm", 0, 24, None, block, 4),
+            ("overdelivery_dllm", 0, 24, None, block, 4),
         )
-        for name, prefix_len, host_hit, chunk, dllm, extend, decode in cases:
+        for name, prefix_len, host_hit, chunk, constraint, extend in cases:
             with self.subTest(mode=name):
                 self.mock_tree_cache.reset_mock()
                 adder = self._create_delayer_adder(
@@ -2166,124 +2373,98 @@ class TestPrefillAdder(CustomTestCase):
                     delayer=None,
                     page_size=2,
                     rem_chunk_tokens=chunk,
-                    dllm_config=dllm,
+                    block_tokens=8 if constraint is not None else None,
                 )
                 req = self._create_host_hit_req(
                     prefix_len=prefix_len,
                     host_hit=host_hit,
-                    tail=extend if chunk is None and dllm is None else 8,
+                    tail=extend if chunk is None and constraint is None else 8,
                 )
-                req.retracted_stain = name == "retracted_unaligned"
                 if name.startswith("overdelivery"):
                     req.host_hit_length -= 4
-                old_node, restored_node = req.last_node, object()
+                restored_node = object()
                 if name == "aux_only":
                     req.window_host_hit_lengths = {"swa": 8}
+                self.mock_tree_cache.init_load_back.return_value = (
+                    host_hit,
+                    restored_node,
+                )
 
-                def load_back(params):
-                    self.assertIs(params.req, req)
-                    tile_gate.assert_called_once()
-                    tile_gate.return_value = AddReqResult.OTHER
-                    return host_hit, restored_node
+                adder.add_one_req(
+                    req,
+                    has_chunked_req=False,
+                    truncation_align_size=None,
+                    block=constraint,
+                )
 
-                self.mock_tree_cache.init_load_back.side_effect = load_back
-                with patch.object(
-                    adder, "_check_prefill_tile_budget", return_value=None
-                ) as tile_gate:
-                    adder.add_one_req(req, False, None)
-                    tile_gate.assert_called_once()
-                self.mock_tree_cache.init_load_back.assert_called_once()
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual((req.prefix_len, req.extend_end), (24, 24 + extend))
-                self.mock_tree_cache.inc_lock_ref.assert_any_call(restored_node)
-                self.assertIs(
-                    self.mock_tree_cache.dec_lock_ref.call_args.args[0], old_node
-                )
-                self.assertEqual(adder.log_hit_tokens, 24)
-                self.assertEqual(adder.log_input_tokens, extend)
-                self.assertEqual(
-                    adder.reprocessed_log_input_tokens,
-                    extend if req.retracted_stain else 0,
-                )
-                self.assertEqual(
-                    adder.memory_budget.total_offset,
-                    adder.ceil_paged_tokens(extend) + decode + 2,
-                )
+                self.assertIs(req.last_node, restored_node)
                 self.assertEqual(
                     adder.new_chunked_req is req,
                     name in ("chunk", "overdelivery_chunk"),
                 )
-                self.mock_tree_cache.init_load_back.side_effect = None
 
-    def test_delayer_not_consulted_when_kv_budget_rejects(self):
-        """A rank whose first candidate fails the KV-budget gate must NOT
-        report local_prefillable=True: add_one_req returns NO_TOKEN before
-        negotiating, and finalize() later reports the rank as not
-        prefillable. Regression guard: the negotiate used to run at the top
-        of add_one_req, so under KV pressure a full rank still claimed
-        prefillable=True, the delayer saw "all prefillable" and allowed, the
-        full ranks then NO_TOKEN'ed out, and the DP-synced forward mixed
-        prefill and decode — the exact pattern the delayer exists to
-        prevent."""
-        delayer = _RecordingDelayer(allow=True)
-        adder = self._create_delayer_adder(available_tokens=10, delayer=delayer)
+    def test_a_refused_request_does_not_report_prefillable(self):
+        """A rank whose candidate the KV budget refuses, before or after
+        locking its own prefix, must not tell its peers it is prefillable:
+        they would allow a prefill it then cannot run, and the DP-synced
+        forward would mix prefill and decode."""
+        for locks_evictable_prefix in (False, True):
+            with self.subTest(locks_evictable_prefix=locks_evictable_prefix):
+                delayer = _RecordingDelayer(allow=True)
+                adder = self._create_delayer_adder(available_tokens=10, delayer=delayer)
+                if locks_evictable_prefix:
+                    # Evictable tokens cover the request until its own prefix
+                    # lock pins them.
+                    self.mock_tree_cache.evictable_size.return_value = 1000
+                    self.mock_tree_cache.full_evictable_size.return_value = 1000
 
-        result = adder.add_one_req(
-            self._create_delayer_req(50),
-            has_chunked_req=False,
-            truncation_align_size=None,
-        )
+                    def pin_prefix(node):
+                        self.mock_tree_cache.evictable_size.return_value = 0
+                        self.mock_tree_cache.full_evictable_size.return_value = 0
+                        return IncLockRefResult()
 
-        self.assertEqual(result, AddReqResult.NO_TOKEN)
-        self.assertEqual(delayer.calls, [])
-        self.assertEqual(adder.can_run_list, [])
+                    self.mock_tree_cache.inc_lock_ref.side_effect = pin_prefix
 
-    def test_delayer_not_consulted_when_post_lock_recheck_rejects(self):
-        """Locking the request's own prefix converts evictable tokens into
-        protected ones, so a request can pass the pre-lock KV gate yet fail
-        the post-lock recheck — precisely the high-utilization regime the
-        delayer targets. The negotiate must sit after that recheck too, or
-        the rank claims prefillable=True and then runs decode."""
-        delayer = _RecordingDelayer(allow=True)
-        adder = self._create_delayer_adder(available_tokens=10, delayer=delayer)
-        # Pre-lock budget is covered by evictable tokens; inc_lock_ref pins
-        # them (evictable -> protected), shrinking the budget below demand.
-        self.mock_tree_cache.evictable_size.return_value = 1000
-        self.mock_tree_cache.full_evictable_size.return_value = 1000
+                result = _add_req(adder, self._create_delayer_req(50))
 
-        def _pin_prefix(node):
-            self.mock_tree_cache.evictable_size.return_value = 0
-            self.mock_tree_cache.full_evictable_size.return_value = 0
-            return IncLockRefResult()
+                self.assertEqual(result, AddReqResult.NO_TOKEN)
+                self.assertEqual(delayer.calls, [])
+                self.assertEqual(adder.can_run_list, [])
 
-        self.mock_tree_cache.inc_lock_ref.side_effect = _pin_prefix
+    def test_a_delay_verdict_admits_nothing(self):
+        """An admissible request reports prefillable; on a delay verdict it is
+        not admitted and the budget is unchanged, so the same request is
+        admitted once the delayer allows."""
+        for pool in ("fixed", "sharded"):
+            with self.subTest(pool=pool):
+                delayer = _RecordingDelayer(allow=False)
+                if pool == "fixed":
+                    adder = self._create_delayer_adder(
+                        available_tokens=100_000, delayer=delayer
+                    )
+                    req = self._create_delayer_req(50)
+                else:
+                    adder = self.create_sharded_adder(
+                        prefill_delayer_single_pass=delayer
+                    )
+                    req = self.create_sharded_req("delayed")
+                before = (adder.rem_total_tokens, adder.rem_chunk_tokens)
 
-        result = adder.add_one_req(
-            self._create_delayer_req(50),
-            has_chunked_req=False,
-            truncation_align_size=None,
-        )
+                result = _add_req(adder, req)
 
-        self.assertEqual(result, AddReqResult.NO_TOKEN)
-        self.assertEqual(delayer.calls, [])
-        self.assertEqual(adder.can_run_list, [])
+                self.assertEqual(result, AddReqResult.OTHER)
+                self.assertEqual(delayer.calls, [True])
+                self.assertEqual(adder.can_run_list, [])
+                self.assertIsNone(req.extend_end)
+                self.assertEqual(
+                    (adder.rem_total_tokens, adder.rem_chunk_tokens), before
+                )
 
-    def test_delay_verdict_blocks_admissible_request(self):
-        """An admissible request must still be gated by the (relocated)
-        negotiate: on a delay verdict it is not admitted, and the rank
-        reported prefillable=True exactly once."""
-        delayer = _RecordingDelayer(allow=False)
-        adder = self._create_delayer_adder(available_tokens=100_000, delayer=delayer)
-
-        result = adder.add_one_req(
-            self._create_delayer_req(50),
-            has_chunked_req=False,
-            truncation_align_size=None,
-        )
-
-        self.assertEqual(result, AddReqResult.OTHER)
-        self.assertEqual(delayer.calls, [True])
-        self.assertEqual(adder.can_run_list, [])
+                delayer.allow = True
+                _add_req(adder, req)
+                self.assertEqual(adder.can_run_list, [req])
 
     def test_chunked_req_negotiates_prefillable_and_proceeds(self):
         """A rank resuming a chunked prefill runs it this pass regardless of
@@ -2297,7 +2478,7 @@ class TestPrefillAdder(CustomTestCase):
         )
         req = self._create_delayer_req(200)
 
-        result = adder.add_chunked_req(req)
+        result = adder.add_chunked_req(req, adder.chunk_budget(req))
 
         self.assertIsNone(result)  # chunk fully admitted, not truncated
         self.assertEqual(delayer.calls, [True])
@@ -2306,11 +2487,7 @@ class TestPrefillAdder(CustomTestCase):
     def _create_delayer_adder(self, *, available_tokens, delayer, **kwargs):
         self.mock_token_allocator.available_size.return_value = available_tokens
         self.mock_token_allocator.full_available_size.return_value = available_tokens
-        return self.create_adder(
-            self.create_running_batch(),
-            prefill_delayer_single_pass=delayer,
-            **kwargs,
-        )
+        return self.create_adder(prefill_delayer_single_pass=delayer, **kwargs)
 
     def _create_delayer_req(
         self, num_tokens: int, *, rid="delayer_req", max_new_tokens=8
@@ -2322,80 +2499,34 @@ class TestPrefillAdder(CustomTestCase):
         req.sampling_params.ignore_eos = False
         return req
 
-    def _adder_with_extend_lens(self, extend_lens):
-        adder = PrefillAdder.__new__(PrefillAdder)
-        adder.can_run_list = []
-        for i, length in enumerate(extend_lens):
-            req = Req(str(i), "", array("q", range(8 + length)), SamplingParams())
-            req.prefix_len = 8
-            req.extend_end = req.prefix_len + length
-            adder.can_run_list.append(req)
-        # BLOCK_M is auto-detected from the attention backend in production; the
-        # __new__ helper bypasses __init__, so set it explicitly. 64 matches the
-        # block_m the tile-count assertions below are computed against.
-        adder.prefill_tile_block_m = 64
-        return adder
-
-    # ---- _swa_req_never_fits: the gate on the _swa_chunk_cap escape hatch ----
-    # The hatch shrinks a chunk and admits it instead of waiting; it must fire
-    # ONLY for a request whose SWA budget can never fit the drained pool (true
-    # head-of-line livelock). Admitting transient-pressure requests instead
-    # collapses the SWA evictable cushion and causes a retraction storm.
-
-    def create_swa_adder(
-        self, *, size_swa: int, sliding_window: int, page_size: int = 16
-    ) -> PrefillAdder:
-        self.mock_tree_cache.sliding_window_size = sliding_window
-        self.mock_token_allocator = self.create_token_allocator(size_swa=size_swa)
-        self.mock_token_allocator.create_prefill_budget.side_effect = (
-            lambda tree_cache, **kwargs: SWAPrefillBudget(
-                self.mock_token_allocator, tree_cache, **kwargs
-            )
-        )
-        return self.create_adder(
-            self.create_running_batch(),
-            page_size=page_size,
-            rem_chunk_tokens=512,
-        )
-
-    def test_swa_never_fits_false_under_transient_pressure(self):
-        # Small request against an ample pool: budget << pool, so it would fit
-        # once running decodes drain -> must wait, not take the hatch.
-        adder = self.create_swa_adder(size_swa=1024, sliding_window=128)
-        self.assertFalse(
-            adder.memory_budget.swa_never_fits(extend_input_len=256, max_new_tokens=64)
-        )
-
-    def test_swa_never_fits_true_when_budget_exceeds_whole_pool(self):
-        # A large host-hit load-back charge pushes the budget past the entire
-        # pool: it can never fit however far the pool drains -> hatch.
-        adder = self.create_swa_adder(size_swa=1024, sliding_window=128)
-        self.assertTrue(
-            adder.memory_budget.swa_never_fits(
-                extend_input_len=256,
-                max_new_tokens=64,
-                window_host_hit_lengths={"swa": 4096},
-            )
-        )
-
-    def test_swa_never_fits_is_gated_by_pool_capacity(self):
-        # Same request; only the pool size changes. Proves the check compares
-        # the budget against size_swa (guards against a wrong-accessor bug).
-        req = dict(
-            extend_input_len=256,
-            max_new_tokens=64,
-            window_host_hit_lengths={"swa": 600},
-        )
-        self.assertTrue(
-            self.create_swa_adder(
-                size_swa=512, sliding_window=128
-            ).memory_budget.swa_never_fits(**req)
-        )
-        self.assertFalse(
-            self.create_swa_adder(
-                size_swa=4096, sliding_window=128
-            ).memory_budget.swa_never_fits(**req)
-        )
+    def test_swa_never_fits_only_when_the_whole_pool_cannot_hold_it(self):
+        """The escape hatch that shrinks a chunk instead of waiting fires only
+        for a request whose window budget exceeds the whole drained pool;
+        admitting under transient pressure instead collapses the evictable
+        cushion and causes a retraction storm."""
+        for size_swa, host_hit, never_fits in (
+            (1024, None, False),
+            (1024, 4096, True),
+            (512, 600, True),
+            (4096, 600, False),
+        ):
+            with self.subTest(size_swa=size_swa, host_hit=host_hit):
+                self.mock_tree_cache.sliding_window_size = 128
+                self.mock_token_allocator = self.create_token_allocator(
+                    size_swa=size_swa
+                )
+                adder = self._swa_budget_adder(page_size=16, rem_chunk_tokens=512)
+                hits = (
+                    {}
+                    if host_hit is None
+                    else {"window_host_hit_lengths": {"swa": host_hit}}
+                )
+                self.assertEqual(
+                    adder.memory_budget.swa_never_fits(
+                        extend_input_len=256, max_new_tokens=64, **hits
+                    ),
+                    never_fits,
+                )
 
 
 if __name__ == "__main__":

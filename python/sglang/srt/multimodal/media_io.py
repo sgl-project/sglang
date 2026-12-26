@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import socket
+import ssl
 import stat
 import threading
 import time
@@ -39,16 +40,19 @@ import pybase64
 import requests
 import torch
 import urllib3
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 from typing_extensions import Literal
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from sglang.srt.multimodal.media_budget import (
+    MAX_DECODED_BYTES,
+    MediaBudgetExceeded,
     charge_base64,
     charge_media_buffer,
     charge_media_bytes,
+    check_decoded_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
@@ -85,6 +89,7 @@ _media_url_timeout: Optional[float] = None
 
 
 _allow_local_media_files = True
+_allowed_local_media_paths: Optional[frozenset[str]] = None
 
 
 # Client-supplied media URLs that resolve to private, loopback, link-local,
@@ -135,6 +140,7 @@ def configure_media_url_security(
     timeout: Optional[float] = None,
     allow_local_files: bool = True,
     allow_private_media_hosts: bool = False,
+    allowed_local_media_paths: Optional[Sequence[str]] = None,
 ) -> list[str]:
     """Configure process-wide safeguards for client-supplied media URLs.
 
@@ -153,17 +159,31 @@ def configure_media_url_security(
     if timeout is not None and timeout <= 0:
         raise ValueError("media_url_timeout must be positive")
 
+    if allowed_local_media_paths is not None and any(
+        not isinstance(path, str) or not path.strip()
+        for path in allowed_local_media_paths
+    ):
+        raise ValueError("allowed_local_media_paths entries must be non-empty paths")
+
     normalized_domains = sorted(
         {_normalize_media_domain(domain) for domain in allowed_media_domains or []}
     )
     global _allowed_media_domains, _media_url_max_file_size_bytes
     global _media_url_timeout, _allow_local_media_files
-    global _allow_private_media_hosts
+    global _allow_private_media_hosts, _allowed_local_media_paths
     _allowed_media_domains = frozenset(normalized_domains)
     _media_url_max_file_size_bytes = max_file_size_mb * 1024 * 1024
     _media_url_timeout = timeout
     _allow_local_media_files = allow_local_files
     _allow_private_media_hosts = allow_private_media_hosts
+    _allowed_local_media_paths = (
+        None
+        if allowed_local_media_paths is None
+        else frozenset(
+            os.path.realpath(os.path.expanduser(path))
+            for path in allowed_local_media_paths
+        )
+    )
     return normalized_domains
 
 
@@ -174,18 +194,22 @@ def configure_worker_media_policy(config):
         config.media_url_timeout,
         config.allow_local_media_files,
         config.allow_private_media_hosts,
+        allowed_local_media_paths=config.allowed_local_media_paths,
     )
 
 
 def media_url_security_config() -> tuple:
     """The configured policy, as ``configure_media_url_security`` arguments."""
-    return (
+    config = (
         sorted(_allowed_media_domains),
         _media_url_max_file_size_bytes // (1024 * 1024),
         _media_url_timeout,
         _allow_local_media_files,
         _allow_private_media_hosts,
     )
+    if _allowed_local_media_paths is None:
+        return config
+    return (*config, sorted(_allowed_local_media_paths))
 
 
 def _resolve_host_ips(
@@ -283,13 +307,46 @@ class _MediaHTTPSConnection(_MediaConnection, HTTPSConnection):
     pass
 
 
+class _MediaProxyHTTPSConnection(_MediaHTTPSConnection):
+    _new_conn = HTTPSConnection._new_conn
+    media_origin_ip = None
+
+    def _remaining_timeout(self):
+        remaining = self.media_deadline - time.monotonic()
+        if remaining <= 0:
+            raise ConnectTimeoutError("Media proxy connection timed out")
+        return remaining
+
+    def _tunnel(self):
+        origin = self._tunnel_host
+        headers = self._tunnel_headers
+        address = self.media_origin_ip
+        authority = f"[{address}]" if address.version == 6 else str(address)
+
+        self._tunnel_host = authority
+        self._tunnel_headers = {
+            name: value for name, value in headers.items() if name.lower() != "host"
+        }
+        self._tunnel_headers["Host"] = f"{authority}:{self._tunnel_port}"
+        try:
+            self.sock.settimeout(self._remaining_timeout())
+            super()._tunnel()
+            self.sock.settimeout(self._remaining_timeout())
+        finally:
+            self._tunnel_host = origin
+            self._tunnel_headers = headers
+
+
 class _MediaPool:
+    def _origin_ip(self, connection):
+        return ipaddress.ip_address(connection.sock.getpeername()[0])
+
     def _get_conn(self, timeout=None):
         connection = super()._get_conn(timeout)
         if connection.sock is not None:
             # Reuse only while this peer is still an approved address for this origin.
             try:
-                peer = ipaddress.ip_address(connection.sock.getpeername()[0])
+                peer = self._origin_ip(connection)
                 if peer not in approved_media_addresses(self.host):
                     connection.close()
             except OSError:
@@ -309,6 +366,30 @@ class _MediaHTTPSPool(_MediaPool, HTTPSConnectionPool):
     ConnectionCls = _MediaHTTPSConnection
 
 
+class _MediaProxyHTTPSPool(_MediaHTTPSPool):
+    ConnectionCls = _MediaProxyHTTPSConnection
+
+    def _prepare_proxy(self, conn):
+        # Share the remaining download budget across proxy dials, CONNECT and TLS.
+        conn.media_deadline = time.monotonic() + conn.timeout
+        addresses = approved_media_addresses(self.host)
+        for index, address in enumerate(addresses):
+            conn.timeout = conn._remaining_timeout()
+            conn.media_origin_ip = address
+            try:
+                return super()._prepare_proxy(conn)
+            except ssl.SSLError:
+                raise
+            except (OSError, ConnectTimeoutError):
+                if index + 1 == len(addresses):
+                    raise
+                # A failed CONNECT may have closed the socket and cleared the tunnel.
+                conn.close()
+
+    def _origin_ip(self, connection):
+        return connection.media_origin_ip
+
+
 class _MediaAdapter(requests.adapters.HTTPAdapter):
     def init_poolmanager(self, *args, **kwargs):
         super().init_poolmanager(*args, **kwargs)
@@ -321,6 +402,15 @@ class _MediaAdapter(requests.adapters.HTTPAdapter):
         raise ValueError(
             "Pinned media connections require a direct route; configure NO_PROXY for the media origin"
         )
+
+
+class _MediaHTTPSAdapter(_MediaAdapter):
+    def proxy_manager_for(self, proxy, **kwargs):
+        if urlparse(proxy).scheme != "http":
+            return super().proxy_manager_for(proxy, **kwargs)
+        manager = requests.adapters.HTTPAdapter.proxy_manager_for(self, proxy, **kwargs)
+        manager.pool_classes_by_scheme = {"https": _MediaProxyHTTPSPool}
+        return manager
 
 
 def check_remote_media_url(url: str) -> str:
@@ -565,9 +655,8 @@ def get_mm_http_session() -> requests.Session:
     session = getattr(_mm_http_session, "session", None)
     if session is None or getattr(_mm_http_session, "pid", None) != pid:
         session = requests.Session()
-        adapter = _MediaAdapter()
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
+        session.mount("http://", _MediaAdapter())
+        session.mount("https://", _MediaHTTPSAdapter())
         _mm_http_session.session = session
         _mm_http_session.pid = pid
     return session
@@ -603,12 +692,47 @@ def shorten_media_source(value: str) -> str:
     return value if len(value) <= 100 else value[:100] + "..."
 
 
+def _open_allowlisted_path(path: str, flags: int) -> int:
+    # Walk the already-authorized canonical path relative to open directories.
+    # A replaced component must never redirect the read to a different tree.
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = path.split(os.sep)[1:]
+    parent = os.open(os.sep, directory_flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(
+            parts[-1] or ".", flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent
+        )
+    finally:
+        os.close(parent)
+
+
 def _open_local_media_file(path: str) -> BinaryIO:
     if not _allow_local_media_files:
         raise ValueError("Local media files are not allowed")
+    if _allowed_local_media_paths is not None:
+        real_path = os.path.realpath(os.path.expanduser(path))
+        if not any(
+            real_path == allowed or os.path.commonpath([real_path, allowed]) == allowed
+            for allowed in _allowed_local_media_paths
+        ):
+            raise ValueError(f"Local media path is not within allowed paths: {path!r}")
+        path = real_path
+    elif _allowed_media_domains:
+        raise ValueError(
+            "Local media access is disabled when allowed_media_domains is configured"
+        )
     try:
         # A FIFO opens at once instead of waiting for a writer; fstat rejects it.
-        f = open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK))
+        if _allowed_local_media_paths is not None:
+            f = open(path, "rb", opener=_open_allowlisted_path)
+        else:
+            f = open(
+                path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)
+            )
     except OSError as e:
         if e.errno not in _CLIENT_PATH_ERRNOS:
             raise
@@ -636,6 +760,13 @@ def check_local_media_file(path: str) -> str:
     with _open_local_media_file(path) as f:
         charge_media_bytes(os.fstat(f.fileno()).st_size)
     return path
+
+
+def local_media_decoder_source(path: str) -> Union[str, bytes]:
+    """Give codecs a snapshot of an allowlisted file, or a vetted ordinary path."""
+    if _allowed_local_media_paths is not None:
+        return read_local_media_file(path)
+    return check_local_media_file(path)
 
 
 def read_local_media_file(path: str) -> bytes:
@@ -693,9 +824,9 @@ def load_audio(
         timeout = media_url_timeout(5)
         source = download_remote_media(audio_file, timeout=timeout)
     elif isinstance(audio_file, str) and audio_file.startswith("file://"):
-        source = check_local_media_file(unquote(urlparse(audio_file).path))
+        source = local_media_decoder_source(unquote(urlparse(audio_file).path))
     elif isinstance(audio_file, str):
-        source = check_local_media_file(audio_file)
+        source = local_media_decoder_source(audio_file)
     else:
         raise ValueError(f"Invalid audio format: {audio_file}")
 
@@ -726,10 +857,20 @@ def load_audio(
                 sample_rate=sr,
                 num_channels=1 if mono else None,
             )
-            samples = decoder.get_all_samples()
+            channels = 1 if mono else decoder.metadata.num_channels
+            if not channels or channels < 1:
+                raise ValueError("Audio channel count is unavailable")
+            start = decoder.metadata.begin_stream_seconds or 0.0
+            max_frames = MAX_DECODED_BYTES // (channels * 4)
+            samples = decoder.get_samples_played_in_range(
+                start_seconds=start, stop_seconds=start + (max_frames + 1) / sr
+            )
+            check_decoded_bytes(samples.data.nbytes)
             if mono:
                 return samples.data.squeeze(0).numpy()
             return samples.data.T.numpy()
+        except MediaBudgetExceeded:
+            raise
         except Exception as e:
             # torchcodec's bytes-buffer IO can fail on WAV files that carry
             # large trailing metadata chunks. Fall back to soundfile, which reads the PCM payload directly.
@@ -743,10 +884,14 @@ def load_audio(
     import torchaudio
 
     try:
-        if isinstance(source, bytes):
-            audio, original_sr = sf.read(BytesIO(source))
-        else:
-            audio, original_sr = sf.read(source)
+        with sf.SoundFile(
+            BytesIO(source) if isinstance(source, bytes) else source
+        ) as stream:
+            original_sr = stream.samplerate
+            check_decoded_bytes(stream.frames * stream.channels * 8)
+            resampled_frames = (stream.frames * sr + original_sr - 1) // original_sr
+            check_decoded_bytes(resampled_frames * (1 if mono else stream.channels) * 4)
+            audio = stream.read(frames=stream.frames)
     except sf.LibsndfileError as e:
         raise ValueError(f"Could not decode audio: {e}") from e
 
@@ -818,7 +963,6 @@ def smart_to_rgb(
     if not isinstance(image, Image.Image):
         return image
 
-    image = ImageOps.exif_transpose(image)
     if image.mode in ("RGBA", "LA") or "transparency" in image.info:
         image = image.convert("RGBA")
         width, height = image.size
@@ -876,10 +1020,19 @@ def _warn_fancy_jpeg_fallback(error: str) -> None:
     )
 
 
+@lru_cache(maxsize=16)
+def _warn_gpu_jpeg_fallback(error: str) -> None:
+    logger.warning(
+        "Failed to decode JPEG on GPU with torchcodec, falling back to PIL. Error: %s",
+        error,
+    )
+
+
 def _load_image(
     image_bytes: bytes = b"",
     image_file: str = "",
     gpu_image_decode: GPUImageDecodeMode = True,
+    apply_exif_orientation: bool = True,
 ) -> Union[torch.Tensor, Image.Image]:
     """
     Try device JPEG decoding and return a torch device tensor,
@@ -896,21 +1049,17 @@ def _load_image(
                 )
 
                 return decode_jpeg_with_fancy_upsampling(image_bytes)
-            from torchvision.io import ImageReadMode, decode_jpeg  # lazy: torch._dynamo
+            # torchcodec always applies the EXIF orientation, so opting out of
+            # it means decoding with PIL.
+            if apply_exif_orientation:
+                from torchcodec.decoders import decode_jpeg
 
-            encoded_image = torch.frombuffer(image_bytes, dtype=torch.uint8)
-            image_tensor = decode_jpeg(
-                encoded_image, mode=ImageReadMode.RGB, device="cuda"
-            )
-            return image_tensor
+                return decode_jpeg(image_bytes, mode="RGB", device="cuda")
         except Exception as e:
             if gpu_image_decode == "nvjpeg_fancy":
                 _warn_fancy_jpeg_fallback(f"{type(e).__name__}: {e}")
             else:
-                logger.warning(
-                    "Failed to decode JPEG on GPU, falling back to CPU. Error: %s",
-                    e,
-                )
+                _warn_gpu_jpeg_fallback(f"{type(e).__name__}: {e}")
     elif is_npu() and gpu_image_decode is True:
         # DVPP supports ordinary decoding; models requesting "nvjpeg_fancy" use PIL.
         from sglang.srt.hardware_backend.npu.jpeg import (
@@ -924,7 +1073,8 @@ def _load_image(
         image = Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
         raise ImageDecodeError(f"Could not decode image: {e}") from e
-    return _fully_load_pil_image(image)
+    image = _fully_load_pil_image(image)
+    return _apply_exif_orientation(image) if apply_exif_orientation else image
 
 
 class ImageDecodeError(ValueError):
@@ -940,13 +1090,31 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
     return image
 
 
+def _apply_exif_orientation(image: Image.Image) -> Image.Image:
+    """Return ``image`` rotated/flipped upright per its EXIF Orientation tag.
+
+    Returns ``image`` itself when no transform is needed. Malformed EXIF is
+    treated as no rotation rather than failing an otherwise decodable image.
+    """
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+        if orientation not in (2, 3, 4, 5, 6, 7, 8):
+            return image
+        return ImageOps.exif_transpose(image)
+    except Exception:
+        return image
+
+
 def load_image(
     image_file: Union[Image.Image, str, ImageData, bytes],
     gpu_image_decode: GPUImageDecodeMode = True,
+    apply_exif_orientation: bool = True,
 ) -> tuple[Union[torch.Tensor, Image.Image], Optional[tuple[int, int]]]:
     """
     Load image from multiple input formats, including:
     ImageData, PIL Image, bytes, URL, file path, or base64 string.
+    With ``apply_exif_orientation=False``, images keep their stored orientation
+    and the EXIF Orientation tag is ignored.
     """
     if isinstance(image_file, ImageData):
         image_file = image_file.url
@@ -955,27 +1123,24 @@ def load_image(
     image_size: Optional[tuple[int, int]] = None
     if isinstance(image_file, Image.Image):
         image = _fully_load_pil_image(image_file)
+        if apply_exif_orientation:
+            image = _apply_exif_orientation(image)
         image_size = (image.width, image.height)
     elif isinstance(image_file, bytes):
         charge_media_buffer(image_file)
-        image = _load_image(image_bytes=image_file, gpu_image_decode=gpu_image_decode)
-    elif isinstance(image_file, str) and image_file.startswith(("http://", "https://")):
-        image = _load_image(image_file=image_file, gpu_image_decode=gpu_image_decode)
-    elif isinstance(image_file, str) and image_file.startswith("file://"):
         image = _load_image(
-            image_file=unquote(urlparse(image_file).path),
+            image_bytes=image_file,
             gpu_image_decode=gpu_image_decode,
+            apply_exif_orientation=apply_exif_orientation,
         )
-    elif isinstance(image_file, str) and image_file.lower().endswith(
-        image_extension_names
-    ):
-        image = _load_image(image_file=image_file, gpu_image_decode=gpu_image_decode)
-    elif isinstance(image_file, str) and image_file.startswith("data:"):
-        image = _load_image(image_file=image_file, gpu_image_decode=gpu_image_decode)
-    elif isinstance(
-        image_file, str
-    ):  # Other formats, try to decode as base64 by default
-        image = _load_image(image_file=image_file, gpu_image_decode=gpu_image_decode)
+    elif isinstance(image_file, str):
+        if image_file.startswith("file://"):
+            image_file = unquote(urlparse(image_file).path)
+        image = _load_image(
+            image_file=image_file,
+            gpu_image_decode=gpu_image_decode,
+            apply_exif_orientation=apply_exif_orientation,
+        )
     else:
         raise ValueError(f"Invalid image: {image_file}")
     if image_size is not None and isinstance(image, Image.Image):
@@ -1033,7 +1198,7 @@ def _normalize_video_input(
         return (
             read_local_media_file(path)
             if read_local_bytes
-            else check_local_media_file(path)
+            else local_media_decoder_source(path)
         )
     else:
         return None

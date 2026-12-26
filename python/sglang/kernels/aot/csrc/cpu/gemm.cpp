@@ -247,17 +247,7 @@ struct brgemm {
       int64_t lda,
       int64_t ldb,
       int64_t ldc) {
-    constexpr int BLOCK_N = block_size_n();
-    at::native::cpublas::brgemm(M, N, K, lda, ldb, BLOCK_N, /* add_C */ false, A, B, Ctmp);
-
-    // copy from Ctmp to C
-    for (int64_t m = 0; m < M; ++m) {
-      if constexpr (has_bias) {
-        copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
-      } else {
-        copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
-      }
-    }
+    brgemm_with_post_op<scalar_t, PostOpScale::None, has_bias>(A, B, C, Ctmp, nullptr, bias, M, N, K, lda, ldb, ldc);
   }
   static inline void apply(
       const float* __restrict__ A,
