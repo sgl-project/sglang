@@ -1101,12 +1101,23 @@ class DeepseekV2MoE(nn.Module):
                 and shared_gate_up_weight.dtype == torch.float8_e4m3fn
             )
             if self.shared_experts_is_fp8 and not _is_npu:
+                from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
                 if (
+                    isinstance(
+                        self.shared_experts.gate_up_proj.quant_method,
+                        W8A8Fp8LinearMethod,
+                    )
+                    and isinstance(
+                        self.shared_experts.down_proj.quant_method,
+                        W8A8Fp8LinearMethod,
+                    )
+                ) or (
                     _use_aiter
                     and config.quantization_config.get("quant_method")
                     == "compressed-tensors"
                 ):
-                    # For compressed-tensors ptpc model, don't need to check the weight_block_size
+                    # Per-channel FP8 has no block size; it uses the linear methods.
                     pass
                 else:
                     assert (
