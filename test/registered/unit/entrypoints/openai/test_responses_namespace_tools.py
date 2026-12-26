@@ -3,9 +3,7 @@ import json
 import unittest
 
 from transformers.utils.chat_template_utils import _compile_jinja_template
-from utils import (
-    make_serving,
-)
+from utils import engine_chunk, make_serving
 
 from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -77,7 +75,7 @@ class NamespaceToolChatToolsTestCase(CustomTestCase):
 
 
 class NamespaceToolTemplateTestCase(CustomTestCase):
-    def _template_tools(self, request, tool_call_parser="muse"):
+    def _template_serving(self, tool_call_parser="muse"):
         serving = make_serving()
         serving.tool_call_parser = tool_call_parser
         serving.template_manager.chat_template_name = None
@@ -89,10 +87,53 @@ class NamespaceToolTemplateTestCase(CustomTestCase):
             template.render(messages=messages, **kwargs)
         )
         tokenizer.encode.side_effect = lambda text, **kwargs: list(text.encode("utf-8"))
+
+        async def generate(adapted, raw_request):
+            yield engine_chunk(
+                ' to=browser.search<|message|><atem:invoke name="browser.search">'
+                "</atem:invoke>",
+                finish=True,
+            )
+
+        serving.tokenizer_manager.generate_request = generate
+        return serving
+
+    def _template_tools(self, request, tool_call_parser="muse"):
+        serving = self._template_serving(tool_call_parser)
+        tokenizer = serving.tokenizer_manager.tokenizer
         _, _, _, processed = asyncio.run(
             serving._make_request(request, None, tokenizer)
         )
         return json.loads(bytes(processed.prompt_ids).decode("utf-8"))
+
+    def test_namespace_tool_choice(self):
+        choice = {"type": "function", "namespace": "browser", "name": "search"}
+        for selection, tools in (
+            ("required", [BROWSER]),
+            (choice, [BROWSER]),
+            (choice, [BROWSER, {"type": "function", "name": "search"}]),
+        ):
+            with self.subTest(selection=selection, tools=tools):
+                serving = self._template_serving()
+                request = _request(tools=tools, tool_choice=selection)
+                response = asyncio.run(serving.create_responses(request))
+                self.assertFalse(hasattr(response, "status_code"), response)
+                self.assertEqual(response.tool_choice, selection)
+                (call,) = response.output
+                self.assertEqual((call.namespace, call.name), ("browser", "search"))
+                if selection == choice:
+                    rendered = serving.tokenizer_manager.tokenizer.apply_chat_template
+                    (tool,) = rendered.call_args.kwargs["tools"]
+                    self.assertEqual(tool["function"]["name"], "browser.search")
+
+    def test_unknown_namespace_cannot_select_a_top_level_tool(self):
+        request = _request(
+            tool_choice={"type": "function", "namespace": "missing", "name": "lookup"}
+        )
+        serving = self._template_serving()
+        response = asyncio.run(serving.create_responses(request))
+        self.assertEqual(getattr(response, "status_code", 200), 400)
+        self.assertIn(b"tool_choice", response.body)
 
     def test_requests_without_namespaces_keep_the_flattened_tools(self):
         (tool,) = self._template_tools(_request(tools=[LOOKUP]))

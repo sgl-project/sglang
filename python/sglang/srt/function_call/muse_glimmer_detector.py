@@ -3,7 +3,7 @@ import logging
 import re
 from typing import Dict, List, Optional, Set
 
-from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
@@ -62,24 +62,28 @@ def _normalize_name(emitted: str, registered: Set[str]) -> str:
     head, _, tail = emitted.partition(".")
     if head == tail and head in registered:
         return head
-    leaf = emitted.rsplit(".", 1)[-1]
-    matches = [n for n in registered if n.rsplit(".", 1)[-1] == leaf]
-    if len(matches) == 1:
-        return matches[0]
+    # Matching the last component alone can route a call to another namespace.
     return emitted
 
 
 class MuseGlimmerDetector(BaseFormatDetector):
     """Format detector for Muse Glimmer's ATEM tool-call blocks."""
 
-    def __init__(self):
+    def __init__(self, required_name: Optional[str] = None):
         super().__init__()
+        self._required_name = required_name
         # Streaming channel state.
         self._recipient: Optional[str] = None
         self._in_body = False
         self._at_stream_start = True
         # Name of the invoke whose arguments are still arriving, if any.
         self._open_invoke: Optional[str] = None
+
+    def get_required_tool_parser(self, tool_choice):
+        # Named calls use native ATEM without a grammar to enforce the name.
+        if isinstance(tool_choice, ToolChoice):
+            return MuseGlimmerDetector(required_name=tool_choice.function.name)
+        return None
 
     def has_tool_call(self, text: str) -> bool:
         return has_atem_markers(text)
@@ -92,6 +96,9 @@ class MuseGlimmerDetector(BaseFormatDetector):
     ) -> Optional[ToolCallItem]:
         """Build one ToolCallItem, honoring the unknown-tool policy."""
         name = _normalize_name(name, registered)
+        if self._required_name is not None and name != self._required_name:
+            logger.warning("Skipping function %s outside the named tool choice", name)
+            return None
         if name not in registered:
             logger.warning("Model attempted to call undefined function: %s", name)
             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():

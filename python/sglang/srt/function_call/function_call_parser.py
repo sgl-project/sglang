@@ -278,7 +278,12 @@ class FunctionCallParser:
                 and not any(tool.function.strict for tool in tools)
             )
         if isinstance(tool_choice, dict):
-            tool_choice = ToolChoice(function={"name": tool_choice["name"]})
+            name = tool_choice["name"]
+            if isinstance(detector, MuseGlimmerDetector) and tool_choice.get(
+                "namespace"
+            ):
+                name = f"{tool_choice['namespace']}.{name}"
+            tool_choice = ToolChoice(function={"name": name})
         self._required_tool_parser = detector.get_required_tool_parser(tool_choice)
         self.detector = self._required_tool_parser or detector
 

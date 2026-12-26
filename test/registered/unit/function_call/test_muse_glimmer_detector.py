@@ -9,7 +9,8 @@ must never become a real tool call.
 
 import json
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.entrypoints.openai.protocol import Function, Tool, ToolChoice
+from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
 from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -82,6 +83,43 @@ class TestMuseGlimmerDetector(CustomTestCase):
 
     # ---- tool extraction --------------------------------------------------
 
+    def test_named_choice_skips_other_calls_before_assigning_indices(self):
+        tools = self.tools + [Tool(type="function", function=Function(name="cancel"))]
+        text = (
+            f" to=cancel<|message|>{atem('cancel')}<|eom|>"
+            f"<|start|>assistant to=get_weather<|message|>{atem('get_weather', city='X')}"
+        )
+        for choice in (
+            ToolChoice(function={"name": "get_weather"}),
+            {"type": "function", "name": "get_weather"},
+        ):
+            with self.subTest(choice=choice):
+                parser = FunctionCallParser(tools, "muse", tool_choice=choice)
+                content, calls = parser.parse_non_stream(text)
+                self.assertEqual(content, "")
+                self.assertEqual([c.name for c in calls], ["get_weather"])
+                self.assertEqual(calls[0].tool_index, 0)
+
+                parser = FunctionCallParser(tools, "muse", tool_choice=choice)
+                streamed = [
+                    call for ch in text for call in parser.parse_stream_chunk(ch)[1]
+                ]
+                streamed.extend(parser.parse_stream_end()[1])
+                self.assertEqual(streamed, calls)
+
+    def test_named_choice_keeps_namespace(self):
+        tools = self.tools + [Tool(function=Function(name="api.get_weather"))]
+        parser = FunctionCallParser(
+            tools,
+            "muse",
+            tool_choice={"type": "function", "namespace": "api", "name": "get_weather"},
+        )
+        _, calls = parser.parse_non_stream(
+            f" to=get_weather<|message|>{atem('get_weather')}<|eom|>"
+            f"<|start|>assistant to=api.get_weather<|message|>{atem('api.get_weather')}"
+        )
+        self.assertEqual([c.name for c in calls], ["api.get_weather"])
+
     def test_single_tool_call(self):
         text = (
             f" to=self<|message|>Need weather.<|eom|>"
@@ -135,6 +173,21 @@ class TestMuseGlimmerDetector(CustomTestCase):
         )
         result = MuseGlimmerDetector().detect_and_parse(text, tools)
         self.assertEqual([c.name for c in result.calls], ["weather.get"])
+
+    def test_unknown_namespace_does_not_select_a_different_tool(self):
+        name = "calendar.search"
+        text = f" to={name}<|message|>{atem(name, query='Paris')}"
+        for registered in ("browser.search", "search"):
+            with self.subTest(registered=registered):
+                self.tools[0].function.name = registered
+                with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(False):
+                    self.assertEqual(self.parse(text), ("", []))
+                    self.assert_streaming_matches(text)
+                with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(True):
+                    self.assertEqual(
+                        self.parse(text), ("", [(name, {"query": "Paris"})])
+                    )
+                    self.assert_streaming_matches(text)
 
     def test_parameter_value_typing(self):
         """``allow_non_json: True`` — JSON literals decode, bare strings do not."""
