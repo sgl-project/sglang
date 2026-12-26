@@ -317,6 +317,14 @@ class SchedulerLogprobResultProcessor:
                 Some of input logprob operation should only happen at the last
                 prefill (e.g., computing input token logprobs).
         """
+        if req.logprob.input_token_logprobs_val is not None:
+            # The input logprob was already computed before a retract. Return
+            # before creating req.input_token_logprobs: an empty list would make
+            # add_logprob_return_values treat this row as needing input logprobs
+            # in a later mixed prefill batch, where output.input_token_logprobs
+            # may be None.
+            return
+
         assert output.input_token_logprobs is not None
         if req.input_token_logprobs is None:
             req.input_token_logprobs = []
@@ -330,13 +338,6 @@ class SchedulerLogprobResultProcessor:
             req.temp_input_token_ids_logprobs_val = []
         if req.temp_input_token_ids_logprobs_idx is None:
             req.temp_input_token_ids_logprobs_idx = []
-
-        if req.logprob.input_token_logprobs_val is not None:
-            # The input logprob has been already computed. It only happens
-            # upon retract.
-            if req.logprob.top_logprobs_num > 0:
-                assert req.logprob.input_token_logprobs_val is not None
-            return
 
         # Important for the performance.
         assert isinstance(output.input_token_logprobs, tuple)
