@@ -230,7 +230,13 @@ class MuseGlimmerProcessor(ProcessorMixin):
         **kwargs,
     ):
         self.image_token = "<|patch|>"
+        self.image_start_token = "<|image_start|>"
+        self.image_end_token = "<|image_end|>"
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        self.image_start_token_id = tokenizer.convert_tokens_to_ids(
+            self.image_start_token
+        )
+        self.image_end_token_id = tokenizer.convert_tokens_to_ids(self.image_end_token)
 
         super().__init__(
             image_processor=image_processor,
@@ -264,7 +270,11 @@ class MuseGlimmerProcessor(ProcessorMixin):
         num_image_tokens = (
             image_inputs["image_grid_thw"][image_idx].prod() // merge_length
         )
-        return self.image_token * num_image_tokens
+        return (
+            self.image_start_token
+            + self.image_token * num_image_tokens
+            + self.image_end_token
+        )
 
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         """Placeholder counts per image, without running the image processor."""
