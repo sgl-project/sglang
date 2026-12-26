@@ -31,7 +31,7 @@ def test_pipeline_mask_forwarding(
     pipeline_expected,
     fused,
 ):
-    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 7)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "7")
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: capability)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -128,7 +128,7 @@ def test_missing_mask_only_errors_for_sparse(sparse_enabled):
 
 
 def test_usp_declines_sm90_sage_fp8(monkeypatch):
-    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 2)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "2")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (9, 0))
     attention = SimpleNamespace(
         backend=AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
@@ -142,7 +142,7 @@ def test_usp_declines_sm90_sage_fp8(monkeypatch):
 
 
 def test_usp_declines_quantize_before_a2a(monkeypatch):
-    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 2)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "2")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (12, 0))
     attention = SimpleNamespace(
         backend=AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
