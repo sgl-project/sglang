@@ -167,14 +167,42 @@ def test_store_cache_asymmetric(k_dim: int, v_dim: int, dtype: torch.dtype) -> N
 
 
 def test_can_use_store_cache() -> None:
+    assert can_use_store_cache(64)
     assert can_use_store_cache(128)
     assert can_use_store_cache(256)
     assert can_use_store_cache(1024)
     assert can_use_store_cache(2048)
-    # asymmetric widths, and the documented default (v falls back to k)
     assert can_use_store_cache(384, 256)
     assert can_use_store_cache(256, 384)
     assert can_use_store_cache(1024, 0) == can_use_store_cache(1024)
+
+
+@pytest.mark.parametrize(
+    "k_bytes,v_bytes",
+    [(16, 16), (64, 64), (128, 128), (256, 256), (128, 64), (64, 128)],
+)
+@pytest.mark.parametrize("batch_size", [1, 5, 17])
+def test_store_cache_subwarp(k_bytes: int, v_bytes: int, batch_size: int) -> None:
+    k = torch.randint(0, 255, (batch_size, k_bytes), dtype=torch.uint8, device=DEVICE)
+    v = torch.randint(0, 255, (batch_size, v_bytes), dtype=torch.uint8, device=DEVICE)
+    k_cache = torch.zeros((SMALL_CACHE, k_bytes), dtype=torch.uint8, device=DEVICE)
+    v_cache = torch.zeros((SMALL_CACHE, v_bytes), dtype=torch.uint8, device=DEVICE)
+    indices = (
+        torch.randperm(SMALL_CACHE - 1, device=DEVICE, dtype=torch.int32)[:batch_size]
+        + 1
+    )
+    if batch_size > 1:
+        indices[0] = 0
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        store_cache(k, v, k_cache, v_cache, indices)
+    g.replay()
+    active = indices != 0
+    assert torch.equal(k_cache[indices[active].long()], k[active])
+    assert torch.equal(v_cache[indices[active].long()], v[active])
+    if batch_size > 1:
+        assert torch.all(k_cache[0] == 0)
+        assert torch.all(v_cache[0] == 0)
 
 
 if __name__ == "__main__":
