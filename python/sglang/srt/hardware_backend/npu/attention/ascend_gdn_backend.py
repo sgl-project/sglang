@@ -3,6 +3,7 @@ from typing import Optional, Tuple, Union
 import torch
 from sgl_kernel_npu.operators.attention.gdn import (
     chunk_gated_delta_rule,
+    chunk_gated_delta_rule_npu,
     fused_gdn_gating,
     fused_gdn_gating_without_sigmoid,
     recurrent_gated_delta_rule,
@@ -14,6 +15,7 @@ from sgl_kernel_npu.operators.norm import l2norm_fwd
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.attention.linear.utils import bound_linear_attn_backends
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -25,8 +27,11 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
+    _is_npu_arch22: bool = False
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
+        self._is_npu_arch22 = is_npu_arch22()
         self.conv_states_shape = torch.Size(
             (
                 *model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape[
@@ -343,13 +348,39 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         g = g.to(torch.float32)  # [T, Nv]
         scale = k.shape[-1] ** -0.5
 
+        if (
+            self._is_npu_arch22
+            and initial_state is not None
+            and initial_state.dtype == torch.float32
+        ):
+            # AscendC chunk_gated_delta_rule rejects fp32 initial_state on arch22;
+            # fall back to the Triton pipeline, which uses [N, H, K, V] state layout.
+            core_attn_out, last_recurrent_state, h = chunk_gated_delta_rule_npu(
+                q.unsqueeze(0),
+                k.unsqueeze(0),
+                v.unsqueeze(0),
+                g.unsqueeze(0),
+                beta.unsqueeze(0),
+                scale=scale,
+                initial_state=initial_state.transpose(-1, -2).contiguous(),
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+            )
+            return (
+                core_attn_out.squeeze(0),
+                last_recurrent_state.transpose(-1, -2),
+                h.squeeze(0).transpose(-1, -2),
+            )
+
         chunk_size = 64
         chunk_indices = (
             prepare_chunk_indices(cu_seqlens, chunk_size)
             if cu_seqlens is not None
             else None
         )
-        h = k.new_empty(
+        # The kernel requires chunk_state to match initial_state's dtype.
+        state_ref = initial_state if initial_state is not None else k
+        h = state_ref.new_empty(
             len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
         )  # [NT, NH, DV, Dk]
 
