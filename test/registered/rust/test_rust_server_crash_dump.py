@@ -90,6 +90,7 @@ def _server_args(ext, port: int):
             default_sampling_params=ext.DefaultSamplingParams(),
             model_type=None,
             architectures=None,
+            media_settings=None,
         ),
         preferred_sampling_params=None,
         default_max_new_tokens=128,
