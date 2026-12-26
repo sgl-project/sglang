@@ -21,6 +21,7 @@ from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 from sglang.kernels.ops.gemm.fused_a_gemm import fused_a_gemm_weight_eligible
 from sglang.kernels.ops.quantization import awq_dequantize as awq_dequantize_jit
 from sglang.kernels.ops.quantization.awq_triton import awq_dequantize_decomposition
+from sglang.srt.layers.quantization import fp8_utils, w8a8_fp8
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
     CompressedTensorsLinearMethod,
@@ -33,6 +34,10 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensor
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
+)
+from sglang.srt.layers.quantization.w8a8_fp8 import (
+    W8A8Fp8Config,
+    W8A8Fp8LinearMethod,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _unsupported_derived_weight_cache_error,
@@ -515,6 +520,114 @@ class TestGlm47FlashW4A16Config(CustomTestCase):
                     dict(_GLM47_FLASH_W4A16, ignore=ignore)
                 )
                 self.assertEqual(config.can_fuse_shared_expert(), can_fuse)
+
+
+class TestPostLoadChannelwiseFp8KvBProj(CustomTestCase):
+    def setUp(self):
+        # Exercise tensor layout/quantization on CPU, without a CUDA kernel.
+        patcher = mock.patch.object(fp8_utils, "_is_cuda", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _layer(self, rows, cols, serialized=True):
+        method = W8A8Fp8LinearMethod(W8A8Fp8Config(serialized))
+        layer = torch.nn.Module()
+        layer.quant_method = method
+        method.create_weights(layer, cols, [rows], cols, rows, torch.bfloat16)
+        values = (torch.arange(rows * cols).reshape(rows, cols) % 31 - 15).float()
+        with torch.no_grad():
+            layer.weight.copy_(values)
+            if serialized:
+                layer.weight_scale.copy_(
+                    torch.arange(1, rows + 1).float().view(rows, 1) / rows
+                )
+        return layer
+
+    def _absorb(self, layer):
+        attn = SimpleNamespace(
+            kv_b_proj=layer,
+            qk_nope_head_dim=2,
+            v_head_dim=4,
+            w_kc=None,
+            w_vc=None,
+            w_scale=None,
+        )
+        model = SimpleNamespace(
+            config=SimpleNamespace(num_hidden_layers=1, architectures=["X"]),
+            quant_config=None,
+            model=SimpleNamespace(
+                start_layer=0,
+                end_layer=1,
+                layers=[SimpleNamespace(self_attn=attn)],
+            ),
+        )
+        DeepseekV2WeightLoaderMixin.post_load_weights(model)
+        return model, attn
+
+    def _assert_absorbed(self, attn, weight, scale):
+        expected, expected_scale = fp8_utils.channel_quant_to_tensor_quant(
+            weight, scale
+        )
+        kc, vc = expected.unflatten(0, (-1, 6)).split([2, 4], dim=1)
+        torch.testing.assert_close(attn.w_kc.float(), kc.float(), rtol=0, atol=0)
+        torch.testing.assert_close(
+            attn.w_vc.float(), vc.transpose(1, 2).float(), rtol=0, atol=0
+        )
+        torch.testing.assert_close(attn.w_scale, expected_scale, rtol=0, atol=0)
+
+    def test_absorption_is_unchanged_after_channelwise_fp8_postprocessing(self):
+        """Rebinding must preserve absorbed weights across linear postprocessing,
+        even for square weights whose transposition cannot be detected by shape.
+        """
+        for cols in (8, 12):
+            with self.subTest(cols=cols):
+                layer = self._layer(12, cols)
+                checkpoint = layer.weight.detach().clone()
+                scale = layer.weight_scale.detach().clone()
+                expected_weight, expected_scale = checkpoint, scale
+                if w8a8_fp8._is_fp8_fnuz:
+                    # ROCm preserves dequantized values by halving the raw FP8
+                    # values and doubling their scales.
+                    expected_weight, expected_scale, _ = (
+                        fp8_utils.normalize_e4m3fn_to_e4m3fnuz(
+                            checkpoint.clone(), scale.clone()
+                        )
+                    )
+                _, attn = self._absorb(layer)
+                self._assert_absorbed(attn, checkpoint, scale)
+                layer.quant_method.process_weights_after_loading(layer)
+                kernel_weight = layer.weight
+                model, attn = self._absorb(layer)
+                self._assert_absorbed(attn, checkpoint, scale)
+                # Repeated rebinding and contiguous kernel storage must not
+                # change which axis the channelwise scales describe.
+                layer.weight.data = layer.weight.contiguous()
+                DeepseekV2WeightLoaderMixin.post_load_weights(model)
+                self._assert_absorbed(attn, checkpoint, scale)
+                self.assertIs(layer.weight, kernel_weight)
+                torch.testing.assert_close(
+                    layer.weight.float(), expected_weight.t().float(), rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    layer.weight_scale, expected_scale, rtol=0, atol=0
+                )
+
+    def test_absorption_accepts_online_fp8_postprocessed_weights(self):
+        """A BF16 projection quantized during postprocessing must still yield
+        MLA tensors in the logical output-channel order.
+        """
+        layer = self._layer(12, 8, serialized=False)
+        dense = layer.weight.detach().clone()
+        _, attn = self._absorb(layer)
+        kc, vc = dense.unflatten(0, (-1, 6)).split([2, 4], dim=1)
+        torch.testing.assert_close(attn.w_kc, kc, rtol=0, atol=0)
+        torch.testing.assert_close(attn.w_vc, vc.transpose(1, 2), rtol=0, atol=0)
+        # The CPU fallback quantizes online weights with one tensor scale.
+        layer.quant_method.cutlass_fp8_supported = False
+        expected, scale = fp8_utils.input_to_float8(dense)
+        layer.quant_method.process_weights_after_loading(layer)
+        _, attn = self._absorb(layer)
+        self._assert_absorbed(attn, expected, scale)
 
 
 if __name__ == "__main__":
