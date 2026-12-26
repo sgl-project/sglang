@@ -1386,6 +1386,39 @@ class CommonKVManager(BaseKVManager):
             return None
         return self.deferred_bootstrap.fail(bootstrap_room)
 
+    def fail_duplicate_room_if_in_flight(
+        self, bootstrap_room: int, reason: str
+    ) -> bool:
+        """Fail-closed an ambiguous in-flight duplicate room collision without
+        clobbering a room that has already reached Success or concluded."""
+        with self._status_lock:
+            current = self.request_status.get(bootstrap_room)
+            concluded = (
+                self.deferred_bootstrap is not None
+                and self.deferred_bootstrap.awaits_release(bootstrap_room)
+            )
+            if concluded or current == KVPoll.Success:
+                return False
+            if current != KVPoll.Failed:
+                with self.failure_lock:
+                    recorded_reason = self.failure_records.setdefault(
+                        bootstrap_room, reason
+                    )
+                if current is not None and isinstance(
+                    self.request_status, PPConsensusStore
+                ):
+                    self.request_status[_pp_abort_key(bootstrap_room)] = int(
+                        is_abort_failure_reason(recorded_reason)
+                    )
+            if current is not None:
+                notification = self._update_status_locked(bootstrap_room, KVPoll.Failed)
+            elif self.deferred_bootstrap is not None:
+                notification = self.deferred_bootstrap.fail(bootstrap_room)
+            else:
+                notification = None
+        self._notify_bootstrap(bootstrap_room, notification)
+        return True
+
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
         thread); a queued send carries the record it was counted in."""
@@ -3120,6 +3153,8 @@ class CommonKVManager(BaseKVManager):
 
 class CommonKVSender(BaseKVSender):
     _speculative_zero_prefix: bool = False
+    _owns_bootstrap_room: bool = True
+    _local_failure_reason: Optional[str] = None
 
     def __init__(
         self,
@@ -3155,11 +3190,19 @@ class CommonKVSender(BaseKVSender):
         self._readiness_time: Optional[float] = None
         self._speculative_zero_prefix = False
         self._owns_bootstrap_room = True
+        self._local_failure_reason: Optional[str] = None
         if mgr.deferred_bootstrap is not None:
             room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
             self._owns_bootstrap_room = room_state is not None
+            if not self._owns_bootstrap_room:
+                self._local_failure_reason = "Duplicate bootstrap room"
+                mgr.fail_duplicate_room_if_in_flight(
+                    bootstrap_room, self._local_failure_reason
+                )
+                self.conclude_state = KVPoll.Failed
+                return
             mgr.update_status(bootstrap_room, KVPoll.Bootstrapping)
-            if room_state is None or room_state.failed:
+            if room_state.failed:
                 mgr.record_failure(
                     bootstrap_room, "Duplicate or cancelled bootstrap room"
                 )
@@ -3540,9 +3583,14 @@ class CommonKVSender(BaseKVSender):
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
-        with self.kv_mgr.failure_lock:
-            failure_reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
-        self.clear()
+        if not self._owns_bootstrap_room:
+            failure_reason = self._local_failure_reason
+        else:
+            with self.kv_mgr.failure_lock:
+                failure_reason = self.kv_mgr.failure_records.pop(
+                    self.bootstrap_room, None
+                )
+            self.clear()
         self.trace_ctx.trace_req_finish()
         raise KVTransferError(
             self.bootstrap_room,
@@ -3556,6 +3604,8 @@ class CommonKVSender(BaseKVSender):
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
     def failed_by_requested_abort(self) -> bool:
+        if not self._owns_bootstrap_room:
+            return False
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
             return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
         with self.kv_mgr.failure_lock:
@@ -3603,6 +3653,7 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
+    _local_failure_reason: Optional[str] = None
     # generation of the bound rows (written only by _setup_bootstrap_infos);
     # send_metadata's arguments, for _rebind
     _prefill_generation: Optional[int] = None
@@ -3634,12 +3685,15 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
+        self._local_failure_reason: Optional[str] = None
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
         )
         if not self._owns_bootstrap_room:
-            mgr.record_failure(bootstrap_room, "Duplicate decode bootstrap room")
-            mgr.update_status(bootstrap_room, KVPoll.Failed)
+            self._local_failure_reason = "Duplicate decode bootstrap room"
+            mgr.fail_duplicate_room_if_in_flight(
+                bootstrap_room, self._local_failure_reason
+            )
             self.conclude_state = KVPoll.Failed
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
@@ -4175,9 +4229,15 @@ class CommonKVReceiver(BaseKVReceiver):
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
-        self.clear()
-        with self.kv_mgr.failure_lock:
-            failure_reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
+        with self._lifecycle_lock:
+            if not self._owns_bootstrap_room:
+                failure_reason = self._local_failure_reason
+            else:
+                self.clear()
+                with self.kv_mgr.failure_lock:
+                    failure_reason = self.kv_mgr.failure_records.pop(
+                        self.bootstrap_room, None
+                    )
         raise KVTransferError(
             self.bootstrap_room,
             failure_reason or "Failed due to an unknown reason from another rank",
