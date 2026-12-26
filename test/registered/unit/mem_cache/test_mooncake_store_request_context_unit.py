@@ -117,6 +117,7 @@ def _make_mooncake_store(binding):
     st.enable_storage_metrics = False
     st.unified_suffixes = None
     st.unified_chunk_spans = None
+    st.unified_sidecar_chunks = {}
     return st
 
 

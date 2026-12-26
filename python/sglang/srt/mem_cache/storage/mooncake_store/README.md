@@ -118,8 +118,16 @@ share the cache across attention-TP and PP splits when they set the same
 that every local shard tiles the shared chunk grid. The scheme pins
 `--hicache-mem-layout page_unified` and `--hicache-io-backend kernel`, and a
 page is a hit only when all of its chunks are present. It supports a single
-MHA or MLA KV pool; composite caches, speculative decoding, and DCP are not
-supported.
+MHA or MLA KV pool, and the sliding-window (SWA) sidecar of hybrid MHA models
+such as GPT-OSS without pipeline parallelism. Hybrid chunks carry a `full` or `swa` tag
+because their layer coordinates are local to that pool.
+Speculative decoding drafts are stored too: packed draft layers (NextN MTP) and
+draft sidecar pools (EAGLE, EAGLE3, DSPARK) get `draft` chunks keyed by the
+draft model. Other composite caches, fused drafts, and DCP are not supported.
+
+When each rank stores one chunk per pool and page, combining K and V halves
+the object count compared with rank-suffix keys. Finer head or layer partitions
+create more objects. Each object costs the Mooncake master about 1.5 KB of metadata.
 
 ## Install Mooncake
 
