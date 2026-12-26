@@ -453,7 +453,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` | Plan the next step on a separate stream to overlap with the current step (Overlap Spec V2). | `false` |
-| `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND` | Skip draft_extend while adaptive spec is at steps=0; saves a draft forward but the draft KV goes stale. | `false` |
+| `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_FORWARD` | Skip the draft forward while adaptive spec is at steps=0: decode draft_extend, and prefill when DP attention is off and the server is not a PD prefill server. Saves draft compute, but the draft KV of those tokens is never written, so later drafts on them (including radix-cached prefixes) accept less. Those KV slots keep whatever they held before, possibly NaN bit patterns; verify stays exact. The old name `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND` still works but is deprecated. | `false` |
 | `SGLANG_SANITIZE_NAN_LOGITS` | Sanitize NaN logits before sampling kernels and emit a throttled warning. | `false` |
 
 ## EPLB (Expert Parallel Load Balancing)

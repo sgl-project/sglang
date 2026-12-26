@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.managers.scheduler_components.dp_attn import _update_gather_batch
@@ -21,6 +20,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 WORKER_MODULE = "sglang.srt.speculative.eagle_worker_v2"
+
+
+def _bare_eagle_worker_v2():
+    """An EAGLEWorkerV2 without __init__; each test sets only the fields it reads."""
+    return object.__new__(EAGLEWorkerV2)
 
 
 def make_plan():
@@ -279,9 +283,10 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     self.assertEqual(layout.local_dp, bool(rank % 2))
                     return contextlib.nullcontext()
 
-                worker = object.__new__(EAGLEWorkerV2)
+                worker = _bare_eagle_worker_v2()
                 worker.device = "cpu"
                 worker.topk = 1
+                worker.skip_zero_step_draft_prefill = False
                 worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
                 worker._target_worker = SimpleNamespace(forward_batch_generation=target)
                 worker._draft_worker = SimpleNamespace(
@@ -343,6 +348,95 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                 if is_prefill:
                     self.assertIn(idle, result.extra_keep_alive_refs)
                     idle.prepare_for_idle.assert_called_once()
+
+    def test_zero_step_draft_prefill_skip_conditions(self):
+        """DP ranks would diverge on the draft forward's collectives if one skipped,
+        and a PD prefill server would hand decode a prompt without draft KV."""
+        with envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_FORWARD.override(True):
+            for attn_dp_size, mode, expected in (
+                (1, "null", True),
+                (2, "null", False),
+                (1, "prefill", False),
+                (1, "decode", True),
+            ):
+                with (
+                    self.subTest(attn_dp_size=attn_dp_size, mode=mode),
+                    patch(
+                        f"{WORKER_MODULE}.get_parallel",
+                        return_value=SimpleNamespace(attn_dp_size=attn_dp_size),
+                    ),
+                    patch(
+                        f"{WORKER_MODULE}.get_disagg",
+                        return_value=SimpleNamespace(disaggregation_mode=mode),
+                    ),
+                ):
+                    self.assertEqual(
+                        EAGLEWorkerV2._can_skip_zero_step_draft_prefill(), expected
+                    )
+
+    def test_zero_step_prefill_skip_returns_mergeable_draft_input(self):
+        """The skipped prefill still hands the next round a full-shape draft input.
+        Under rejection sampling that includes the proposal distribution: without
+        it the first verify after an upshift has no q for the stub token."""
+        for rejection_sampling in (False, True):
+            with self.subTest(rejection_sampling=rejection_sampling):
+                self._check_skipped_prefill(rejection_sampling)
+
+    def _check_skipped_prefill(self, rejection_sampling):
+        bs, vocab_size = 3, 11
+        next_token_ids = torch.tensor([5, 6, 7])
+        result = SimpleNamespace(
+            new_seq_lens=None,
+            next_token_ids=next_token_ids,
+            iteration_ids=None,
+        )
+        worker = _bare_eagle_worker_v2()
+        worker.device = "cpu"
+        worker.topk = 1
+        worker.speculative_num_steps = 0
+        worker.skip_zero_step_draft_prefill = True
+        worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
+        worker._target_worker = SimpleNamespace(
+            forward_batch_generation=lambda batch, **kwargs: result
+        )
+        extend = MagicMock()
+        worker._draft_worker = SimpleNamespace(
+            draft_runner=SimpleNamespace(),
+            seed_dsa_topk_from_draft_extend=False,
+            draft_probs_vocab_size=vocab_size,
+            draft_runtime=MagicMock(),
+            _draft_extend_for_prefill=extend,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, seq_lens=torch.tensor([9, 10, 11])
+        )
+        with (
+            patch(
+                f"{WORKER_MODULE}.get_draft_recurrent_hidden_state_spec",
+                return_value=(16, torch.float32),
+            ),
+            patch(
+                f"{WORKER_MODULE}.get_spec",
+                return_value=SimpleNamespace(
+                    speculative_use_rejection_sampling=rejection_sampling
+                ),
+            ),
+        ):
+            out = worker._forward_prefill_batch(batch)
+        extend.assert_not_called()
+        draft_input = out.next_draft_input
+        self.assertIs(draft_input.bonus_tokens, next_token_ids)
+        self.assertEqual(draft_input.topk_p.shape, (bs, 1))
+        self.assertEqual(draft_input.topk_index.shape, (bs, 1))
+        self.assertEqual(draft_input.hidden_states.shape, (bs, 16))
+        # A megakernel must not take its last served extend for this input.
+        worker._draft_worker.draft_runtime.note_draft_extend.assert_called_once()
+        if rejection_sampling:
+            expected = torch.zeros(bs, vocab_size)
+            expected[:, 0] = 1
+            torch.testing.assert_close(draft_input.draft_probs, expected)
+        else:
+            self.assertIsNone(draft_input.draft_probs)
 
 
 if __name__ == "__main__":

@@ -76,6 +76,7 @@ from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
+from sglang.srt.speculative.eagle_disaggregation import pd_first_draft_proposal
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
@@ -1726,6 +1727,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._async_copy_disagg_draft_to_cpu = (
             self._should_async_copy_disagg_draft_to_cpu()
         )
+        self.skip_zero_step_draft_prefill = self._can_skip_zero_step_draft_prefill()
 
         # Only the last PP stage runs the draft; other EAGLEWorkerV2 instances
         # return proxies so scheduler dispatch remains rank-uniform.
@@ -1926,7 +1928,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 on_publish(batch_output.new_seq_lens)
             if (
                 self.speculative_num_steps == 0
-                and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
+                and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_FORWARD.get()
             ):
                 self._stub_skipped_draft_extend(batch, batch_output)
             else:
@@ -2021,6 +2023,19 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     or self.draft_worker.parallel_layout.local_dp
                 ),
             )
+
+        if (
+            self.skip_zero_step_draft_prefill
+            and self.speculative_num_steps == 0
+            and not batch.forward_mode.is_idle()
+        ):
+            # Beyond the draft KV, the prefill below yields only the next draft
+            # input. Its DSA top-k seed stays None, so the first round after an
+            # upshift runs eagerly and computes its own.
+            batch_output.next_draft_input = self._skipped_prefill_draft_input(
+                batch=batch, bonus_tokens=batch_output.next_token_ids
+            )
+            return batch_output
 
         # Draft prefill
         with (
@@ -2187,23 +2202,76 @@ class EAGLEWorkerV2(BaseSpecWorker):
         state (cold recovery), which is the documented cost of this experimental flag.
         """
         next_draft_input: EagleDraftInput = batch_output.next_draft_input
-        bs = batch.seq_lens.shape[0]
+        self.draft_worker.draft_runtime.note_draft_extend()
+        topk_p, topk_index, hidden_states, draft_probs = self._zero_draft_state(
+            batch.seq_lens.shape[0]
+        )
+        next_draft_input.topk_p = topk_p
+        next_draft_input.topk_index = topk_index
+        next_draft_input.draft_probs = draft_probs
+        if hidden_states is not None:
+            next_draft_input.hidden_states = hidden_states
+
+    @staticmethod
+    def _can_skip_zero_step_draft_prefill() -> bool:
+        # DP ranks pick steps from their local batch size and idle ranks still
+        # run the draft forward with its collectives, so they cannot skip alone.
+        # A PD prefill server fills the draft KV its decode server drafts from,
+        # at that server's own steps.
+        return (
+            envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_FORWARD.get()
+            and get_parallel().attn_dp_size == 1
+            and get_disagg().disaggregation_mode != "prefill"
+        )
+
+    def _skipped_prefill_draft_input(
+        self, batch: ScheduleBatch, bonus_tokens: torch.Tensor
+    ) -> EagleDraftInput:
+        # The prompt's draft KV is never written, and a radix hit on it later
+        # drafts from that hole even at steps>0; verify stays exact. The hole
+        # can hold any bytes (a pool backed after graph capture is not zeroed), so
+        # draft logits may be NaN: the top-1 kernel still picks a valid token, and
+        # rejection sampling reads a NaN q as 0 and samples from the target.
+        self.draft_worker.draft_runtime.note_draft_extend()
+        topk_p, topk_index, hidden_states, draft_probs = self._zero_draft_state(
+            batch.seq_lens.shape[0]
+        )
+        return EagleDraftInput(
+            topk_p=topk_p,
+            topk_index=topk_index,
+            draft_probs=draft_probs,
+            hidden_states=hidden_states,
+            bonus_tokens=bonus_tokens,
+            num_tokens_per_req=1,
+            num_tokens_for_logprob_per_req=1,
+            cuda_graph_compatible=not self.draft_worker.seed_dsa_topk_from_draft_extend,
+        )
+
+    def _zero_draft_state(
+        self, bs: int
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]
+    ]:
         device = self.device
-        next_draft_input.topk_p = torch.zeros(
-            (bs, self.topk), dtype=torch.float32, device=device
-        )
-        next_draft_input.topk_index = torch.zeros(
-            (bs, self.topk), dtype=torch.int64, device=device
-        )
+        topk_p = torch.zeros((bs, self.topk), dtype=torch.float32, device=device)
+        topk_index = torch.zeros((bs, self.topk), dtype=torch.int64, device=device)
         hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
             self.draft_worker.draft_runner
         )
-        if hidden_size is not None:
-            next_draft_input.hidden_states = torch.zeros(
-                (bs, hidden_size),
-                dtype=hidden_dtype,
-                device=device,
-            )
+        hidden_states = (
+            None
+            if hidden_size is None
+            else torch.zeros((bs, hidden_size), dtype=hidden_dtype, device=device)
+        )
+        # Rejection sampling needs the distribution token 0 was "drawn" from.
+        draft_probs = (
+            pd_first_draft_proposal(
+                topk_index, self.draft_worker.draft_probs_vocab_size
+            )[:, 0]
+            if get_spec().speculative_use_rejection_sampling
+            else None
+        )
+        return topk_p, topk_index, hidden_states, draft_probs
 
     def on_verify_complete_cpu(
         self, num_correct_drafts_per_req: list[int], batch_size: int = 0
