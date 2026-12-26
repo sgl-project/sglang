@@ -206,6 +206,8 @@ pub(crate) enum RelayedEffect {
     /// Hold the listener for the update while the scheduler runs it
     /// (see [`FrontendState::hold_for_update`]).
     WeightUpdate,
+    /// Apply the logging settings to this listener's own requests.
+    ConfigureLogging,
 }
 
 impl RelayedEffect {
@@ -224,6 +226,7 @@ impl RelayedEffect {
             | "BeginWeightUpdateReqInput"
             | "EndWeightUpdateReqInput"
             | "PluginWeightUpdateReqInput" => Self::WeightUpdate,
+            "ConfigureLoggingReq" => Self::ConfigureLogging,
             _ => Self::None,
         }
     }

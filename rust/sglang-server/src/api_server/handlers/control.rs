@@ -18,7 +18,7 @@ use crate::message::io_struct::{
 use crate::message::request::RequestKind;
 use crate::message::response::ResponseItem;
 use crate::message::types::ForwardedControlReq;
-use crate::utils::environ;
+use crate::utils::{environ, logging};
 
 use super::frontend_state::RelayedEffect;
 use super::generate::AbortEnding;
@@ -418,38 +418,16 @@ impl CoreHandle {
         self.inner.frontend.set_paused(paused);
     }
 
-    /// `/configure_logging`: set every scheduler rank's log level, as
-    /// Python's `TokenizerManager.configure_logging` relays it. The other
-    /// fields configure the Python frontend's own request logging and dumps;
-    /// the Rust frontend's are fixed at launch, so they are logged and
-    /// dropped. An unknown level is refused before any rank, as Python's
-    /// `logging.setLevel` refuses it.
+    /// `/configure_logging`, as Python's `TokenizerManager.configure_logging`:
+    /// `log_level` sets every scheduler rank's log level and the listeners'
+    /// own; the rest changes the request log and the request dumps of every
+    /// DP rank's listener, for the requests that arrive from now on. A setting
+    /// this listener cannot apply is refused before any rank changes; one that
+    /// only a peer cannot (a folder missing on its node) fails the call with
+    /// the ranks that could already changed.
     pub(crate) async fn configure_logging(&self, config: LoggingConfig) -> Result<(), CoreError> {
-        if let Some(level) = &config.log_level
-            && !PYTHON_LOG_LEVELS
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(level))
-        {
-            return Err(CoreError::InvalidArgument(format!(
-                "Unknown level: '{}'",
-                level.to_uppercase()
-            )));
-        }
-        if config.log_requests.is_some()
-            || config.log_requests_level.is_some()
-            || config.log_requests_format.is_some()
-            || config.dump_requests_folder.is_some()
-            || config.dump_requests_threshold.is_some()
-            || config.crash_dump_folder.is_some()
-            || config.dump_requests_exclude_meta_keys.is_some()
-        {
-            tracing::warn!(
-                ?config,
-                "configure_logging: request logging and dump settings are fixed at launch on the \
-                 Rust frontend; only log_level is applied"
-            );
-        }
-        if config.log_level.is_none() {
+        self.apply_logging(config.clone()).await?;
+        if config.log_level.is_none() && self.inner.peer_endpoints.is_empty() {
             return Ok(());
         }
         self.ack("configure-logging", &|| {
@@ -459,6 +437,32 @@ impl CoreHandle {
             ))
         })
         .await
+    }
+
+    /// This listener's share of a [`Self::configure_logging`]. An unknown level
+    /// is refused as Python's `logging.setLevel` refuses it.
+    async fn apply_logging(&self, config: LoggingConfig) -> Result<(), CoreError> {
+        let level = match &config.log_level {
+            None => None,
+            Some(name) => Some(logging::python_level(name).ok_or_else(|| {
+                CoreError::InvalidArgument(format!("Unknown level: '{}'", name.to_uppercase()))
+            })?),
+        };
+        if config.changes_request_log() {
+            let control = self.inner.request_log.clone().ok_or_else(|| {
+                CoreError::InvalidArgument("this server has no request log".into())
+            })?;
+            let changed = config.clone();
+            tokio::task::spawn_blocking(move || control.configure(&changed))
+                .await
+                .map_err(|error| CoreError::Internal(format!("configure logging: {error}")))?
+                .map_err(CoreError::InvalidArgument)?;
+        }
+        if let Some(level) = level {
+            logging::set_level(level);
+        }
+        tracing::info!(?config, "configured logging");
+        Ok(())
     }
 
     /// `/dumper/{method}`: run the debug dumper's control method on every
@@ -588,6 +592,12 @@ impl CoreHandle {
         let effect = RelayedEffect::for_tag(&forwarded.tag);
         let committed_role_switch = forwarded.tag == "PdRoleSwitchReqInput"
             && forwarded_role_switch_is_commit(&forwarded.header);
+        if let RelayedEffect::ConfigureLogging = effect {
+            // First, as on the origin: a refusal reaches the origin's client.
+            let config = ConfigureLoggingReq::decode(&forwarded.header)
+                .map_err(|error| CoreError::InvalidArgument(error.to_string()))?;
+            self.apply_logging(config).await?;
+        }
         // A weight update holds this listener too while its scheduler runs
         // it (the origin holds its own), released once the reply is in.
         let hold = match effect {
@@ -599,7 +609,8 @@ impl CoreHandle {
             .await;
         drop(hold);
         match effect {
-            RelayedEffect::None | RelayedEffect::WeightUpdate => {}
+            RelayedEffect::None | RelayedEffect::WeightUpdate | RelayedEffect::ConfigureLogging => {
+            }
             // Set regardless of the reply, as the origin did before fanning out.
             RelayedEffect::SetPaused(paused) => self.inner.frontend.set_paused(paused),
             RelayedEffect::Invalidate => {
@@ -761,12 +772,6 @@ pub(crate) struct ProfileOutcome {
     #[serde(default)]
     pub(crate) message: String,
 }
-
-/// Python's `logging` level names, which `logging.setLevel` accepts after
-/// upper-casing.
-const PYTHON_LOG_LEVELS: [&str; 8] = [
-    "CRITICAL", "FATAL", "ERROR", "WARN", "WARNING", "INFO", "DEBUG", "NOTSET",
-];
 
 /// The scheduler's `DumperControlReqOutput`.
 #[derive(Debug, serde::Deserialize)]
@@ -1470,6 +1475,44 @@ mod tests {
         );
     }
 
+    /// A change made at one DP rank's listener reaches the others: each applies
+    /// the relayed message to its own requests, and one that cannot refuses it
+    /// before its scheduler sees it.
+    #[tokio::test]
+    async fn relayed_logging_applies_to_this_listener() {
+        let harness = Harness::unbounded(8);
+        let folder = std::env::temp_dir().join(format!("dumps-{}", uuid::Uuid::new_v4()));
+        let relayed = |threshold| {
+            let config = LoggingConfig {
+                log_level: Some("info".into()),
+                dump_requests_folder: Some(folder.to_string_lossy().into_owned()),
+                dump_requests_threshold: Some(threshold),
+                ..Default::default()
+            };
+            ControlRequest::ConfigureLoggingReq(ConfigureLoggingReq::new("peer".into(), config))
+                .encode()
+                .unwrap()
+        };
+        let refused = harness.handle.forward_control_req(relayed(0)).await;
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("at least 1, got 0")
+        );
+        assert!(harness.intake_rx.try_recv().is_err());
+
+        let bare =
+            Bytes::from(rmp_serde::to_vec_named(&serde_json::json!({"success": true})).unwrap());
+        let (reply, ()) = tokio::join!(
+            harness.handle.forward_control_req(relayed(1)),
+            answer_local_control(&harness.intake_rx, bare)
+        );
+        reply.unwrap();
+        assert!(folder.is_dir());
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
     /// Abort-mode pause is frontend-only: it cancels the in-flight generates
     /// and returns once they are gone, never asking a scheduler.
     #[tokio::test]
@@ -1679,31 +1722,36 @@ mod tests {
         drop(parked);
     }
 
-    /// `configure_logging` relays only a log level, refuses an unknown one
-    /// before any rank, and sends nothing when none is given; the dumper
-    /// flattens every rank's responses and collects the failures.
+    /// `configure_logging` applies the request-log settings to this listener,
+    /// asking the scheduler only for a log level, and refuses an unusable
+    /// setting before anything; the dumper flattens every rank's responses
+    /// and collects the failures.
     #[tokio::test]
     async fn logging_and_dumper_controls_follow_python() {
         use crate::api_server::core::CoreErrorKind;
-        use crate::message::io_struct::LoggingConfig;
         let harness = Harness::unbounded(8);
-        let error = harness
-            .handle
-            .configure_logging(LoggingConfig {
+        let folder = std::env::temp_dir().join(format!("dumps-{}", uuid::Uuid::new_v4()));
+        let dumps = LoggingConfig {
+            dump_requests_folder: Some(folder.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        for refused in [
+            LoggingConfig {
                 log_level: Some("loud".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
-        harness
-            .handle
-            .configure_logging(LoggingConfig {
-                dump_requests_folder: Some("/dumps".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+                ..dumps.clone()
+            },
+            LoggingConfig {
+                dump_requests_threshold: Some(0),
+                ..dumps.clone()
+            },
+        ] {
+            let error = harness.handle.configure_logging(refused).await.unwrap_err();
+            assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
+            assert!(!folder.exists());
+        }
+        harness.handle.configure_logging(dumps).await.unwrap();
+        assert!(folder.is_dir());
+        std::fs::remove_dir(&folder).unwrap();
         assert!(
             harness.intake_rx.try_recv().is_err(),
             "no level, no message"

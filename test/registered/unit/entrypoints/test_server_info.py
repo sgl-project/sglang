@@ -328,6 +328,8 @@ class TestModelInfoTransportParity(CustomTestCase):
             PlaintextListenerRoutes=SimpleNamespace(All="all", Probe="probe"),
             ModelConfig=MagicMock(),
             DefaultSamplingParams=MagicMock(),
+            RequestLogConfig=MagicMock(),
+            RuntimeLoggingConfig=MagicMock(),
             ServerArgs=MagicMock(),
         )
         scheduler = SimpleNamespace(

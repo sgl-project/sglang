@@ -92,4 +92,4 @@ if __name__ == "__main__":
             else {}
         ),
     )
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text

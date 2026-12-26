@@ -2,6 +2,7 @@ use super::*;
 use crate::api_server::handlers::health_probe_request;
 use crate::message::finish_reason::{AbortReason, FinishKind, FinishReason};
 use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
+use crate::message::io_struct::LoggingConfig;
 use crate::message::request::{GenerationPolicy, into_requests};
 use crate::message::response::ChunkEvent;
 use sglang_api_types::api::v1 as api;
@@ -395,10 +396,11 @@ fn out_reports_the_flat_top_logprob_keys() {
 fn incremental_stream_logs_last_delta() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
     let log = Arc::new(RequestLog {
-        logger: Some(
+        logger: Some(Arc::new(
             RequestLogger::new(config(&fixture, "3"), LogSink::Memory(Mutex::default())).unwrap(),
-        ),
+        )),
         recorder: None,
+        dumper: None,
         server_added_custom_params: Vec::new(),
         default_priority: None,
         weight_version: Some(Arc::from("default")),
@@ -1015,4 +1017,344 @@ fn a_full_buffer_waits_until_the_sink_drains() {
     assert_eq!(dropped, 0);
     let expected: Vec<String> = (0..count).map(|i| format!("{i}\n")).collect();
     assert_eq!(written, expected);
+}
+
+/// A converted request's sampling params are ones `/generate` takes back: its
+/// stops kept, under the client's names.
+#[test]
+fn typed_sampling_params_can_be_sent_again() {
+    let sent = serde_json::json!({"stop": "END", "stop_regex": ["a+"], "temperature": 0.0});
+    let mut params: SamplingParams = serde_json::from_value(sent).unwrap();
+    params.normalize(false, 1000).unwrap();
+    let dict = sampling_params_dict(&params);
+    assert_eq!(dict["stop"], serde_json::json!(["END"]));
+    let mut again: SamplingParams = serde_json::from_value(dict).unwrap();
+    again.normalize(false, 1000).unwrap();
+    assert_eq!(again, params);
+}
+
+/// A server launched with request logging off, writing its log lines to
+/// `log_file`, whose request logging and dumps can be changed.
+fn changeable(log_file: &std::path::Path, crash_dump: bool) -> Arc<RequestLogControl> {
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    let modes = ["text", "json"]
+        .into_iter()
+        .flat_map(|format| (0..4).map(move |level: i64| (format, level)));
+    RequestLogControl::from_server_args(&ServerArgs {
+        crash_dump,
+        runtime_logging: Some(crate::message::config::RuntimeLoggingConfig {
+            log_requests_level: 2,
+            json: false,
+            modes: modes
+                .map(|(format, level)| {
+                    let config = RequestLogConfig {
+                        stdout: false,
+                        files: vec![log_file.to_string_lossy().into_owned()],
+                        ..config_in(&fixture, format, &level.to_string())
+                    };
+                    (level, config)
+                })
+                .collect(),
+            request_module: "sglang.srt.managers.io_struct".into(),
+            request_defaults: ["rid", "text", "input_ids", "image_data"]
+                .map(|name| (name.to_owned(), "null".to_owned()))
+                .to_vec(),
+        }),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// Send one request through `control`'s log, and finish it.
+fn serve_one(control: &RequestLogControl, rid: &str) {
+    if let Some(mut record) = arrive(control, rid) {
+        finish(&mut record);
+    }
+}
+
+fn arrive(control: &RequestLogControl, rid: &str) -> Option<RequestRecord> {
+    let body = serde_json::json!({"rid": rid, "text": "hi"});
+    let log = control.current()?;
+    receive_body(&log, &body, &http::HeaderMap::new()).pop()
+}
+
+fn finish(record: &mut RequestRecord) {
+    let rid = Rid::from_client(&record.rid);
+    let stop = FinishReason::from(FinishKind::stop(None));
+    record.observe(&ResponseItem::Done(chunk(&rid, "z", &[3], Some(stop))));
+}
+
+fn waiting_dumps(control: &RequestLogControl) -> Vec<usize> {
+    control
+        .dumper()
+        .unwrap()
+        .waiting()
+        .try_iter()
+        .map(|dump| dump.len())
+        .collect()
+}
+
+fn scratch_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("request-log-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+/// Logging turned on while the server runs logs each request that arrives from
+/// then on, at the level and in the format asked for, and keeps what a change
+/// does not name.
+#[test]
+fn logging_changes_while_the_server_runs() {
+    let dir = scratch_dir();
+    let path = dir.join("host_0.log");
+    let control = changeable(&path, false);
+    let change = |change: LoggingConfig| control.configure(&change).unwrap();
+    assert!(control.current().is_none(), "nothing on, nothing kept");
+    serve_one(&control, "before");
+    change(LoggingConfig {
+        log_requests: Some(true),
+        ..Default::default()
+    });
+    serve_one(&control, "launch-level");
+    let mut across = arrive(&control, "across").unwrap();
+    change(LoggingConfig {
+        log_requests_level: Some(0),
+        log_requests_format: Some("json".into()),
+        ..Default::default()
+    });
+    serve_one(&control, "level-0");
+    change(LoggingConfig {
+        log_requests: Some(false),
+        ..Default::default()
+    });
+    assert!(control.current().is_none());
+    serve_one(&control, "after");
+    finish(&mut across);
+    flush_request_log();
+
+    let lines = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = lines
+        .lines()
+        .map(|line| line.split_once("] ").unwrap().1)
+        .collect();
+    let starts = |i: usize, start: &str| assert!(lines[i].starts_with(start), "{}", lines[i]);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    starts(
+        0,
+        "Receive: obj=GenerateReqInput(rid='launch-level', session_id=None, text='hi'",
+    );
+    starts(1, "Finish: obj=GenerateReqInput(rid='launch-level', ");
+    starts(2, "Receive: obj=GenerateReqInput(rid='across', ");
+    let received: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(received["event"], "request.received");
+    assert_eq!(received["rid"], "level-0");
+    assert_eq!(
+        received["obj"].get("text"),
+        None,
+        "level 0 leaves the prompt out"
+    );
+    assert!(lines[4].contains("request.finished"), "{}", lines[4]);
+    // A request ends in the log it started in.
+    starts(5, "Finish: obj=GenerateReqInput(rid='across', ");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A dump is due at every `dump_requests_threshold` finished requests, over
+/// changes of the folder or threshold; stopping writes nothing more, not even
+/// for a request still running.
+#[test]
+fn requests_are_dumped_at_the_threshold() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), false);
+    let change = |change: LoggingConfig| control.configure(&change).unwrap();
+    let folder = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
+    change(LoggingConfig {
+        dump_requests_folder: folder("a/b"),
+        dump_requests_threshold: Some(2),
+        ..Default::default()
+    });
+    assert!(dir.join("a/b").is_dir(), "created when asked for");
+    for rid in ["1", "2", "3"] {
+        serve_one(&control, rid);
+    }
+    assert_eq!(waiting_dumps(&control), [2]);
+    change(LoggingConfig {
+        dump_requests_folder: folder("c"),
+        dump_requests_threshold: Some(1),
+        ..Default::default()
+    });
+    serve_one(&control, "4");
+    let dump = control.dumper().unwrap().waiting().try_recv().unwrap();
+    assert_eq!(
+        (dump.folder().to_owned(), dump.len()),
+        (folder("c").unwrap(), 2)
+    );
+
+    let mut running = arrive(&control, "5").unwrap();
+    change(LoggingConfig {
+        dump_requests_folder: Some(String::new()),
+        ..Default::default()
+    });
+    assert!(control.current().is_none());
+    finish(&mut running);
+    assert!(waiting_dumps(&control).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Dumps no one writes do not pile up in the serving process.
+#[test]
+fn dumps_past_the_waiting_ones_are_dropped() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), false);
+    control
+        .configure(&LoggingConfig {
+            dump_requests_folder: Some(dir.to_string_lossy().into_owned()),
+            dump_requests_threshold: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let logs = crate::utils::logging::capture_logs();
+    for i in 0..6 {
+        serve_one(&control, &i.to_string());
+    }
+    assert_eq!(waiting_dumps(&control), [1; 4]);
+    assert_eq!(logs.text().matches("request dump dropped").count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The crash dump keeps recording through a change, and a health probe is in
+/// no dump.
+#[test]
+fn a_change_keeps_the_crash_dump_history() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), true);
+    serve_one(&control, "before");
+    control
+        .configure(&LoggingConfig {
+            dump_requests_folder: Some(dir.to_string_lossy().into_owned()),
+            dump_requests_threshold: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    serve_one(&control, "after");
+    let log = control.current().unwrap();
+    let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
+    assert_eq!(snapshot["finished"][0]["rid"], "before");
+    assert_eq!(snapshot["finished"][1]["rid"], "after");
+    assert_eq!(waiting_dumps(&control), [1]);
+
+    let probe = health_probe_request(Rid::from(format!("{HEALTH_CHECK_RID_PREFIX}1")), false);
+    let mut records = log.receive(&[probe], ReceivedAs::without_headers(), false, false);
+    finish(&mut records[0]);
+    assert!(waiting_dumps(&control).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The dumps hold a chat request's prompt: its text until it is encoded, then
+/// the ids alone, which are what ran.
+#[test]
+fn dumps_hold_the_chat_prompt() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), true);
+    control
+        .configure(&LoggingConfig {
+            dump_requests_folder: Some(dir.to_string_lossy().into_owned()),
+            dump_requests_threshold: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut request = GenerateRequest {
+        rid: "chat".into(),
+        chat_prompt: Some(Box::new(crate::message::request::RenderedChat {
+            prompt: sglang_processor::dynamo_renderer::RenderedPrompt::text("<user>hi".into()),
+            continuation: " there".into(),
+            ids: None,
+        })),
+        ..Default::default()
+    };
+    let log = control.current().unwrap();
+    let received = ReceivedAs::without_headers();
+    let mut record = log
+        .receive(std::slice::from_ref(&request), received, false, true)
+        .pop()
+        .unwrap();
+    let crash_dump_body = || {
+        let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
+        let (_, body) = snapshot["bodies"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        (body["text"].clone(), body["input_ids"].clone())
+    };
+    assert_eq!(crash_dump_body(), ("<user>hi there".into(), Value::Null));
+
+    record.keep_inputs(&mut request);
+    let encoded = request.chat_prompt_ids.unwrap();
+    encoded.set([7, 8].into()).unwrap();
+    let ids = serde_json::json!([7, 8]);
+    assert_eq!(crash_dump_body(), (Value::Null, ids.clone()));
+    finish(&mut record);
+    let dump = control.dumper().unwrap().waiting().try_recv().unwrap();
+    let dumped = dump.attributes();
+    assert_eq!(dumped[0].get("text"), None);
+    assert_eq!(dumped[0]["input_ids"], ids);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A setting that cannot be applied is refused, and nothing changes.
+#[test]
+fn unusable_logging_settings_are_refused() {
+    let dir = scratch_dir();
+    let file = dir.join("file");
+    std::fs::write(&file, "").unwrap();
+    let under_a_file = file.join("dumps").to_string_lossy().into_owned();
+    let control = changeable(&dir.join("host_0.log"), false);
+    let on = LoggingConfig {
+        log_requests: Some(true),
+        ..Default::default()
+    };
+    for (change, refusal) in [
+        (
+            LoggingConfig {
+                log_requests_level: Some(4),
+                ..on.clone()
+            },
+            "invalid log_requests_level: 4",
+        ),
+        (
+            LoggingConfig {
+                log_requests_format: Some("xml".into()),
+                ..on.clone()
+            },
+            "invalid log_requests_format: \"xml\"",
+        ),
+        (
+            LoggingConfig {
+                dump_requests_threshold: Some(0),
+                ..on.clone()
+            },
+            "dump_requests_threshold must be at least 1, got 0",
+        ),
+        (
+            LoggingConfig {
+                dump_requests_folder: Some(under_a_file),
+                ..on.clone()
+            },
+            "cannot write to dump_requests_folder",
+        ),
+        (
+            LoggingConfig {
+                crash_dump_folder: Some("/crash".into()),
+                ..on.clone()
+            },
+            "crash_dump_folder is fixed at launch",
+        ),
+    ] {
+        let error = control.configure(&change).unwrap_err();
+        assert!(error.starts_with(refusal), "{error}");
+        assert!(control.current().is_none(), "{refusal}: applied in part");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
