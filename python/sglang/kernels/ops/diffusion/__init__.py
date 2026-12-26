@@ -226,6 +226,10 @@ _EXPORTS: dict[str, str] = {
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
+    "can_use_gated_residual_layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
+    "gated_residual_add": "norm.gated_residual_layernorm_modulate_triton",
+    "gated_residual_layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
+    "layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
@@ -497,6 +501,11 @@ for _symbol in (
 _register("rmsnorm_scale", KernelBackend.TRITON)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
+_register("layernorm_modulate", KernelBackend.TRITON, spec.HIP_ONLY)
+_register("gated_residual_layernorm_modulate", KernelBackend.TRITON, spec.HIP_ONLY)
+_register(
+    "gated_residual_add", KernelBackend.TRITON, spec.HIP_ONLY, op="residual_gate_add"
+)
 _register("residual_gate_add", KernelBackend.KDA)
 _register("residual_gate_add2", KernelBackend.JIT)
 for _op, _symbol in (
@@ -567,11 +576,15 @@ for _op, _symbol in (
     ("helios_qk_rope", "fused_inplace_helios_qk_rope"),
 ):
     _register(_symbol, KernelBackend.JIT, op=_op)
-_register("fused_complex_rope", KernelBackend.TRITON, op="complex_rope")
+_register(
+    "fused_complex_rope", KernelBackend.TRITON, spec.CUDA_OR_HIP, op="complex_rope"
+)
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON)
 _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
-_register("fused_silu_mul_bitexact", KernelBackend.TRITON, op="silu_mul")
+_register(
+    "fused_silu_mul_bitexact", KernelBackend.TRITON, spec.CUDA_OR_HIP, op="silu_mul"
+)
 _register("fused_silu_temporal_pad", KernelBackend.KDA, op="silu_temporal_pad")
 _register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM10X)
 _register(
