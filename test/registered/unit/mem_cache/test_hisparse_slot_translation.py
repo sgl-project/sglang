@@ -69,36 +69,48 @@ class TestHiSparseSlotTranslation(CustomTestCase):
         )
         torch.testing.assert_close(pool.index_key_cache[0], torch.arange(12))
 
-    def test_pool_translation_selects_fused_kernel_for_gpu_slot_lists(self):
+    def test_pool_translation_selects_fused_kernel_for_gpu_tensors(self):
         pool = self.make_pool(HiSparseDSATokenToKVPool)
         mapping = torch.arange(32, dtype=torch.int64) + 100
         pool.register_mapping(mapping)
         storage = torch.tensor([17, 0, -1, 0, 18, 0])
-        locations = storage[::2]
-        expected = torch.tensor([117, -1, 118])
-        with (
-            patch.object(
-                torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
-            ),
-            patch.object(
-                hisparse_memory_pool,
-                "translate_padded_hisparse_locations",
-                return_value=expected,
-            ) as fused,
-        ):
-            self.assertIs(pool.translate_loc_to_hisparse_device(locations), expected)
-            self.assertIs(fused.call_args.args[0], mapping)
-            self.assertIs(fused.call_args.args[1], locations)
-            fused.assert_called_once()
+        locations_1d = storage[::2]
+        locations_2d = torch.tensor([[17, -1], [18, 0]], dtype=torch.int32)
+        for locations, out_dtype in ((locations_1d, None), (locations_2d, torch.int32)):
+            expected = torch.zeros_like(locations, dtype=out_dtype or torch.int64)
+            with (
+                self.subTest(shape=locations.shape, out_dtype=out_dtype),
+                patch.object(
+                    torch.Tensor,
+                    "is_cuda",
+                    new_callable=PropertyMock,
+                    return_value=True,
+                ),
+                patch.object(
+                    hisparse_memory_pool,
+                    "translate_padded_hisparse_locations",
+                    return_value=expected,
+                ) as fused,
+            ):
+                self.assertIs(
+                    pool.translate_loc_to_hisparse_device(
+                        locations, out_dtype=out_dtype
+                    ),
+                    expected,
+                )
+                self.assertIs(fused.call_args.args[0], mapping)
+                self.assertIs(fused.call_args.args[1], locations)
+                self.assertEqual(fused.call_args.kwargs.get("out_dtype"), out_dtype)
+                fused.assert_called_once()
         torch.testing.assert_close(storage, torch.tensor([17, 0, -1, 0, 18, 0]))
 
-    def test_pool_translation_keeps_gather_for_page_tables_and_other_devices(self):
+    def test_pool_translation_keeps_gather_for_cpu_and_scalar(self):
         pool = self.make_pool(HiSparseDSATokenToKVPool)
         mapping = torch.arange(32, dtype=torch.int64) + 100
         pool.register_mapping(mapping)
         for gpu, locations in (
             (False, torch.tensor([17, -1, 18])),
-            (True, torch.tensor([[17, -1], [18, 0]])),
+            (False, torch.tensor([[17, -1], [18, 0]])),
             (True, torch.tensor(17)),
         ):
             with (
@@ -110,9 +122,12 @@ class TestHiSparseSlotTranslation(CustomTestCase):
                     hisparse_memory_pool, "translate_padded_hisparse_locations"
                 ) as fused,
             ):
-                actual = pool.translate_loc_to_hisparse_device(locations)
-                torch.testing.assert_close(actual, mapping[locations])
+                actual = pool.translate_loc_to_hisparse_device(
+                    locations, out_dtype=torch.int32
+                )
+                torch.testing.assert_close(actual, mapping[locations].to(torch.int32))
                 self.assertEqual(actual.shape, locations.shape)
+                self.assertEqual(actual.dtype, torch.int32)
                 fused.assert_not_called()
 
 

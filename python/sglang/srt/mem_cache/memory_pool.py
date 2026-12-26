@@ -5078,16 +5078,35 @@ class HybridLinearKVPool(KVCache):
     def register_mapping(self, mapping: torch.Tensor) -> None:
         self.full_kv_pool.register_mapping(mapping)
 
-    def _translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
-        return self.full_kv_pool._translate_loc_to_hisparse_device(indices)
+    def _translate_loc_to_hisparse_device(
+        self,
+        indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        return self.full_kv_pool._translate_loc_to_hisparse_device(
+            indices, out_dtype=out_dtype
+        )
 
-    def translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
-        return self.full_kv_pool.translate_loc_to_hisparse_device(indices)
+    def translate_loc_to_hisparse_device(
+        self,
+        indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        return self.full_kv_pool.translate_loc_to_hisparse_device(
+            indices, out_dtype=out_dtype
+        )
 
     def translate_loc_from_full_to_hisparse_device(
-        self, indices: torch.Tensor
+        self,
+        indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> torch.Tensor:
-        return self.full_kv_pool.translate_loc_from_full_to_hisparse_device(indices)
+        return self.full_kv_pool.translate_loc_from_full_to_hisparse_device(
+            indices, out_dtype=out_dtype
+        )
 
     def translate_loc_from_full_to_compressed(
         self, indices: torch.Tensor
@@ -7477,19 +7496,38 @@ class MiniMaxSparseKVPool(KVCache):
         assert self._enable_hisparse
         self.main_pool.register_mapping(mapping)
 
-    def _translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
-        assert self._enable_hisparse
-        return self.main_pool._translate_loc_to_hisparse_device(indices)
-
-    def translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
-        assert self._enable_hisparse
-        return self.main_pool.translate_loc_to_hisparse_device(indices)
-
-    def translate_loc_from_full_to_hisparse_device(
-        self, indices: torch.Tensor
+    def _translate_loc_to_hisparse_device(
+        self,
+        indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> torch.Tensor:
         assert self._enable_hisparse
-        return self.main_pool.translate_loc_from_full_to_hisparse_device(indices)
+        return self.main_pool._translate_loc_to_hisparse_device(
+            indices, out_dtype=out_dtype
+        )
+
+    def translate_loc_to_hisparse_device(
+        self,
+        indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        assert self._enable_hisparse
+        return self.main_pool.translate_loc_to_hisparse_device(
+            indices, out_dtype=out_dtype
+        )
+
+    def translate_loc_from_full_to_hisparse_device(
+        self,
+        indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        assert self._enable_hisparse
+        return self.main_pool.translate_loc_from_full_to_hisparse_device(
+            indices, out_dtype=out_dtype
+        )
 
     def translate_loc_from_full_to_compressed(
         self, indices: torch.Tensor
