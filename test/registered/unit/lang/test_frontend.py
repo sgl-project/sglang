@@ -1,5 +1,6 @@
 """Regression tests for the sglang.lang frontend, run against stub backends."""
 
+import asyncio
 import contextlib
 import copy
 import json
@@ -19,6 +20,7 @@ import httpx
 import sglang as sgl
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
+from sglang.lang.backend.base_backend import BaseBackend
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
 from sglang.lang.interpreter import StreamExecutor
 from sglang.lang.ir import SglSamplingParams
@@ -226,6 +228,55 @@ class TestOpenAIBackendAccounting(_OpenAIBackendTestCase):
         state = program.bind(question="q").run(backend=backend, use_thread=False)
 
         self.assertEqual(state["v"], "yes")
+
+
+class TestNamedStream(CustomTestCase):
+    def test_read_after_generation(self):
+        """A reader starting or resuming after the worker finishes must see the tail."""
+        resume = threading.Event()
+
+        class Backend(BaseBackend):
+            def generate_stream(self, s, sampling_params):
+                yield "4", {"index": 0}
+                if not resume.wait(timeout=5):
+                    raise TimeoutError("reader did not resume generation")
+                yield "2", {"index": 1}
+
+        @sgl.function
+        def program(s):
+            s += "q" + sgl.gen("answer", max_tokens=4)
+
+        state = program.run(backend=Backend(), stream=True)
+        reader = state.text_iter("answer")
+        try:
+            self.assertEqual(next(reader), "4")
+        finally:
+            resume.set()
+        worker = state.stream_executor.worker
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(state.error())
+        self.assertEqual(state["answer"], "42")
+
+        async def collect(with_meta):
+            return [
+                part
+                async for part in state.text_async_iter(
+                    "answer", return_meta_data=with_meta
+                )
+            ]
+
+        with self.subTest("resumed reader"):
+            self.assertEqual(list(reader), ["2"])
+        with self.subTest("late reader"):
+            self.assertEqual(list(state.text_iter("answer")), ["42"])
+        with self.subTest("late async reader"):
+            self.assertEqual(asyncio.run(collect(False)), ["42"])
+        with self.subTest("late async reader with metadata"):
+            self.assertEqual(asyncio.run(collect(True)), [("42", {"index": 1})])
+        self.assertEqual(list(state.text_iter("missing")), [""])
+        state.set_var("local", "other")
+        self.assertEqual(list(state.text_iter("local")), [""])
 
 
 class _FakeAnthropicMessages:
