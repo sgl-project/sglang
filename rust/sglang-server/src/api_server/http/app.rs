@@ -238,11 +238,13 @@ pub async fn serve(
     // No body limit, matching the Python server.
     let core = state.core.clone();
     let processing = super::multimodal_processing::MultimodalProcessing(state.clone());
-    let responses_state = state.clone();
-    let mut app = router
-        .with_state(state)
+    let app = router
+        .with_state(state.clone())
         .merge(hicache::routes(hicache_manager))
         .layer(axum::extract::DefaultBodyLimit::disable());
+    // Mount before HttpLayer so it wraps the final JSON or SSE response once.
+    // The internal chat dispatch uses the router captured by `mount`.
+    let mut app = responses::mount(app, state);
     if let Some(http_layer) = http_layer {
         app = pre_generate::apply(app, &http_layer, core.clone(), processing);
     }
@@ -255,9 +257,6 @@ pub async fn serve(
     // rewrite the request and send it back through everything above, so a
     // wrapped generate is relayed and parsed like a direct one.
     app = wrappers::apply(app);
-    // `POST /v1/responses` plans a chat request and sends it back through
-    // the chat route, so the served model's own chat path answers it.
-    app = responses::mount(app, responses_state);
     // Outside the extension layer, so its routes are keyed too. The bootstrap
     // registry below stays open, as Python serves it on its own server. Auth
     // runs before decompression, so an unauthenticated body is never inflated.
