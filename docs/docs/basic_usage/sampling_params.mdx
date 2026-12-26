@@ -199,7 +199,7 @@ sglang serve --model-path <MODEL> --sampling-defaults openai
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>min_p</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`float (model default; fallback 0.0)`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>[Min-p](https://github.com/huggingface/transformers/issues/27670) samples from tokens with probability larger than `min_p * highest_token_probability`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>[Min-p](https://github.com/huggingface/transformers/issues/27670) samples from tokens with probability larger than `min_p * highest_token_probability`. Min-p is described in [Nguyen et al. (2024)](https://arxiv.org/abs/2407.01082). A re-analysis, [Schaeffer et al. (NeurIPS 2026 Reproducibility Track)](https://openreview.net/forum?id=rCupWGkP6W), found that min-p did not outperform baseline samplers such as top-p in quality, nor in diversity, nor in the tradeoff between quality and diversity.</td>
     </tr>
   </tbody>
 </table>
