@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC
 from enum import Enum
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 import torch
 
@@ -126,6 +126,10 @@ class AttentionBackend(ABC):
     def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
         """The full-attention backend that serves a forward in this mode."""
         return self
+
+    # Optional device-side state commit for the resolved target-verify backend.
+    # Called after acceptance with req_pool_indices, prefix_lens and commit_lens.
+    commit_verify_state: Callable[..., None] | None = None
 
     # Whether target verify runs correctly under decode context parallelism:
     # each rank reads its shard of the DCP-widened pages with the global causal

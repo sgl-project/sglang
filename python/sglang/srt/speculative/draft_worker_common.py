@@ -171,11 +171,13 @@ def make_draft_block_spec_info(
     *,
     draft_token_num: int,
     device: torch.device,
+    draft_context_window_size: Optional[int] = None,
 ) -> DFlashVerifyInput:
     return DFlashVerifyInput(
         draft_token=torch.empty((0,), dtype=torch.long, device=device),
         positions=torch.empty((0,), dtype=torch.int64, device=device),
         draft_token_num=int(draft_token_num),
+        draft_context_window_size=draft_context_window_size,
         custom_mask=None,
         capture_hidden_mode=CaptureHiddenMode.NULL,
     )

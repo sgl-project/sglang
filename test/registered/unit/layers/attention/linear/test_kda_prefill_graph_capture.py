@@ -170,6 +170,26 @@ class TestKDABackendPrefillUnderCompile(CustomTestCase):
             for value in _output_nodes(gm):
                 self.assertIsInstance(value.meta["example_value"], torch.Tensor)
 
+    def test_verify_trims_strided_gate_on_token_axis(self):
+        # Two requests with six verify tokens each, plus four MoE padding rows.
+        padded, heads, dim = 16, 16, 128
+        d = heads * dim
+        projection = torch.randn(padded, 5 * d, dtype=torch.bfloat16)
+        qkv, gate, _ = projection.split((3 * d, d, d), dim=-1)
+        beta = torch.randn(1, padded, heads, dtype=torch.bfloat16)
+        for tokens in (0, 12, padded):
+            for raw in (gate, gate.unsqueeze(0), gate.view(1, padded, heads, dim)):
+                with self.subTest(tokens=tokens, shape=raw.shape):
+                    q, a, b = _trim_kda_token_padding(qkv, raw, beta, tokens)
+                    torch.testing.assert_close(q, qkv[:tokens])
+                    torch.testing.assert_close(b, beta[:, :tokens])
+                    actual = a.view(1, tokens, heads, dim)
+                    expected = gate[:tokens].view(1, tokens, heads, dim)
+                    torch.testing.assert_close(actual, expected)
+                    if tokens:
+                        self.assertEqual(actual.data_ptr(), gate.data_ptr())
+                        self.assertEqual(actual.stride(1), projection.stride(0))
+
     def test_token_padding_accepts_a_data_dependent_logical_size(self):
         def round_trip_padding(
             mixed_qkv: torch.Tensor,
