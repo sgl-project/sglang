@@ -32,22 +32,26 @@ def _quantize_k_cache_ref(
     result_k_rope_part[:] = input_k_cache[..., dv:]
 
     for tile_idx in range(0, num_tiles):
-        cur_scale_factors_inv = (
-            torch.abs(
-                input_k_cache[..., tile_idx * tile_size : (tile_idx + 1) * tile_size]
-            )
-            .max(dim=-1)
-            .values
-            / 448.0
-        )  # [num_blocks, block_size]
+        # Match the kernel: reduce in FP32 so tiny BF16 absmax / 448 does not
+        # underflow the stored scale to zero.
+        tile = input_k_cache[
+            ..., tile_idx * tile_size : (tile_idx + 1) * tile_size
+        ].float()
+        cur_scale_factors_inv = tile.abs().max(dim=-1).values / 448.0
         result_k_scale_factor[:, :, tile_idx] = cur_scale_factors_inv
 
-        cur_scale_factors_inv.unsqueeze_(-1)  # [num_blocks, block_size, 1]
-        cur_quantized_nope = (
-            input_k_cache[
-                ..., tile_idx * tile_size : (tile_idx + 1) * tile_size
-            ].float()
-            / cur_scale_factors_inv.float()
+        cur_scale_factors_inv = cur_scale_factors_inv.unsqueeze(-1)
+        # All-zero tiles have scale 0; define 0/0 as 0 instead of NaN so the
+        # packed FP8 payload stays finite and dequantizes back to zeros.
+        safe_scale = torch.where(
+            cur_scale_factors_inv > 0,
+            cur_scale_factors_inv,
+            torch.ones_like(cur_scale_factors_inv),
+        )
+        cur_quantized_nope = torch.where(
+            cur_scale_factors_inv > 0,
+            tile / safe_scale,
+            torch.zeros_like(tile),
         ).to(torch.float8_e4m3fn)
         result_k_nope_part[..., tile_idx * tile_size : (tile_idx + 1) * tile_size] = (
             cur_quantized_nope
