@@ -58,6 +58,54 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         # Initialize attributes that were missing in the original PR
         self.current_func_name: Optional[str] = None
+        self.continued_tool_call = False
+        self._string_open = False
+        self._properties: dict = {}
+        self._parameters: dict = {}
+
+    @property
+    def incomplete_tool_call_indices(self) -> set[int]:
+        if self.continued_tool_call and self.current_func_name is not None:
+            return {self.current_tool_id}
+        return set()
+
+    def restore_streaming_stop(
+        self, delta: str, matched: str, *, stop_was_regex: bool = False
+    ) -> str:
+        # Only </function> can terminate an open parameter. A regex stop may
+        # already have streamed part of that tag into the detector's buffer.
+        if matched != self.function_end_token:
+            return delta
+        partial_len = self._ends_with_partial_token(self._buffer, matched)
+        # A lone "<" is ambiguous. Treat it as argument text when stop
+        # trimming removed the rest of the closer, but keep it as a prefix
+        # when the remaining closer is still present in this delta.
+        if partial_len == 1 and not delta and stop_was_regex:
+            partial_len = 0
+        missing = matched[partial_len:]
+        if delta == missing:
+            return missing
+        if not delta:
+            return matched if stop_was_regex else missing
+        return delta + matched
+
+    def _parameter_boundary(self, value: str, start: int = 0) -> tuple[int, int, bool]:
+        """Return the safe end offset, consumed tag length, and whether it ended."""
+        tags = (
+            self.parameter_end_token,
+            self.parameter_prefix,
+            self.function_end_token,
+        )
+        ends = [(i, t) for t in tags if (i := value.find(t, start)) >= 0]
+        if ends:
+            end, tag = min(ends)
+            return end, len(tag) if tag == self.parameter_end_token else 0, True
+        # Keep only a possible partial end tag, and the optional framing newline.
+        end = len(value)
+        tag_start = value.rfind("<", max(start, end - max(map(len, tags))))
+        if tag_start != -1 and any(t.startswith(value[tag_start:]) for t in tags):
+            end = tag_start
+        return end - int(end > start and value[end - 1] == "\n"), 0, False
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
@@ -205,6 +253,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 # Find function calls
                 funcs = self.tool_call_function_regex.findall(tool_content)
                 for func_match in funcs:
+                    if self.continued_tool_call and not func_match[0]:
+                        continue
                     func_body = func_match[0] or func_match[1]
                     if ">" not in func_body:
                         continue
@@ -278,6 +328,26 @@ class Qwen3CoderDetector(BaseFormatDetector):
             if not current_slice:
                 break
 
+            if self._string_open:
+                end, tag_length, closed = self._parameter_boundary(current_slice)
+                value = current_slice[:end]
+                if closed:
+                    value = value.removesuffix("\n")
+                fragment = json.dumps(value, ensure_ascii=False)[1:-1]
+                if fragment or closed:
+                    calls.append(
+                        ToolCallItem(
+                            tool_index=self.current_tool_id,
+                            parameters=fragment + ('"' if closed else ""),
+                        )
+                    )
+                self.parsed_pos += end + tag_length
+                if not closed:
+                    break
+                self._string_open = False
+                self.current_tool_param_count += 1
+                continue
+
             # -------------------------------------------------------
             # 1. Priority detection: check if it's the start of Tool Call
             # -------------------------------------------------------
@@ -299,6 +369,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     self.current_tool_param_count = 0
                     self.json_started = False
                     self.current_func_name = func_name
+                    self._properties, self._parameters = self._get_arguments_config(
+                        func_name, tools
+                    )
 
                     calls.append(
                         ToolCallItem(
@@ -321,36 +394,41 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 name_end = current_slice.find(">")
                 if name_end != -1:
                     value_start_idx = name_end + 1
-                    rest_of_slice = current_slice[value_start_idx:]
-
-                    # A parameter can end in multiple ways:
-                    # 1. [Normal] Encounter </parameter>
-                    # 2. [Abnormal] Encounter next <parameter=
-                    # 3. [Abnormal] Encounter </function>
-                    # So we need to find the smallest one as the parameter end position.
-                    cand_end_param = rest_of_slice.find(self.parameter_end_token)
-                    cand_next_param = rest_of_slice.find(self.parameter_prefix)
-                    cand_end_func = rest_of_slice.find(self.function_end_token)
-
-                    candidates = []
-                    if cand_end_param != -1:
-                        candidates.append(
-                            (cand_end_param, len(self.parameter_end_token))
+                    end_pos, end_token_len, closed = self._parameter_boundary(
+                        current_slice, value_start_idx
+                    )
+                    param_name = current_slice[len(self.parameter_prefix) : name_end]
+                    if not closed:
+                        if not self.continued_tool_call or self.current_tool_id != 0:
+                            break
+                        schema = self._properties.get(param_name)
+                        # Mixed unions may become objects or arrays.
+                        if (
+                            not isinstance(schema, dict)
+                            or schema.get("type") != "string"
+                            or "oneOf" in schema
+                            or "anyOf" in schema
+                        ):
+                            break
+                        if current_slice.startswith("\n", value_start_idx):
+                            value_start_idx += 1
+                        # Even string parameters convert a literal null to None.
+                        if end_pos - value_start_idx <= 4 and "null".startswith(
+                            current_slice[value_start_idx:end_pos].lower()
+                        ):
+                            break
+                        prefix = ", " if self.current_tool_param_count else "{"
+                        calls.append(
+                            ToolCallItem(
+                                tool_index=self.current_tool_id,
+                                parameters=f'{prefix}{json.dumps(param_name)}: "',
+                            )
                         )
-                    if cand_next_param != -1:
-                        candidates.append((cand_next_param, 0))
-                    if cand_end_func != -1:
-                        candidates.append((cand_end_func, 0))
-
-                    if candidates:
-                        best_cand = min(candidates, key=lambda x: x[0])
-                        end_pos = best_cand[0]
-                        end_token_len = best_cand[1]
-
-                        param_name = current_slice[
-                            len(self.parameter_prefix) : name_end
-                        ]
-                        raw_value = rest_of_slice[:end_pos]
+                        self.json_started = self._string_open = True
+                        self.parsed_pos += value_start_idx
+                        continue
+                    else:
+                        raw_value = current_slice[value_start_idx:end_pos]
 
                         # Cleanup value
                         if raw_value.startswith("\n"):
@@ -367,15 +445,12 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             )
                             self.json_started = True
 
-                        param_config, parameters = self._get_arguments_config(
-                            self.current_func_name, tools
-                        )
                         converted_val = self._convert_param_value(
                             raw_value,
                             param_name,
-                            param_config,
+                            self._properties,
                             self.current_func_name,
-                            parameters,
+                            self._parameters,
                         )
 
                         # Construct JSON fragment: "key": value
@@ -395,7 +470,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                         self.current_tool_param_count += 1
 
                         # Advance cursor
-                        total_len = (name_end + 1) + end_pos + end_token_len
+                        total_len = end_pos + end_token_len
                         self.parsed_pos += total_len
                         continue
 

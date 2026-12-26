@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -133,6 +134,7 @@ from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
+from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
 from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
     hoist_json_schema_defs,
@@ -189,6 +191,7 @@ from sglang.srt.parser.template_detection import (
 )
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_OFF,
+    SamplingParams,
     set_request_answer_frame,
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
@@ -215,6 +218,7 @@ _TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES = 256
 _TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES = 64 << 20
 _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
+_QWEN_TOOL_CLOSERS = ("</tool_call>", "\n</tool_call>", "</function>")
 
 
 class _WebSearchUsage(msgspec.Struct):
@@ -3311,6 +3315,14 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
+                if self._continued_tool_call(request):
+                    parser.validate_tool_call_prefill(
+                        request,
+                        output_constrained=output_constrained
+                        or answer_json_schema is not None,
+                    )
+                    if request.stop_regex and not request.no_stop_trim:
+                        self._validate_tool_stop_regex(request)
                 if self.tool_call_parser == "hunyuan" and self.reasoning_parser is None:
                     # Both tool-only and answer-or-tools grammars must close an open span.
                     xgrammar_reasoning = self._prompt_ends_with(
@@ -4706,6 +4718,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         encoding_output = self._encoding_output()
+        opening = self._continued_tool_call(request)
         for idx, ret_item in enumerate(ret):
             # Process logprobs
             choice_logprobs = None
@@ -4737,6 +4750,8 @@ class OpenAIServingChat(OpenAIServingBase):
                         finish_reason=finish_reason,
                     )
                 )
+            elif opening:
+                text = self._restore_tool_call_stop(text, finish_reason, request)
             elif self.reasoning_parser and request.separate_reasoning:
                 force_reasoning = (
                     self.template_manager.force_reasoning
@@ -4796,6 +4811,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             self.reasoning_parser == "kimi_k3"
                             and request.separate_reasoning
                         ),
+                        continued_tool_call=opening,
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -5021,6 +5037,7 @@ class OpenAIServingChat(OpenAIServingBase):
         stop_token_ids: Sequence[int] | None = None,
         answer_or_tools: bool = False,
         strip_answer_framing: bool = True,
+        continued_tool_call: str = "",
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -5040,6 +5057,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 answer_or_tools=answer_or_tools,
                 strip_answer_framing=strip_answer_framing,
             )
+            if continued_tool_call:
+                parser.detector.continued_tool_call = True
+                text = continued_tool_call + text
             detector_owns_format = parser.owns_tool_format()
             should_try_parser = not is_required or detector_owns_format
             if should_try_parser and parser.has_tool_call(text):
@@ -5177,13 +5197,16 @@ class OpenAIServingChat(OpenAIServingBase):
         self,
         index: int,
         delta: str,
-        reasoning_parser_dict: dict[int, ReasoningParser],
+        reasoning_parser_dict: dict[int, ReasoningParser | None],
         content: dict[str, Any],
         request: ChatCompletionRequest,
         finish_reason_type: str | None = None,
     ) -> tuple[str | None, str]:
         """Process reasoning content in streaming response"""
         if index not in reasoning_parser_dict:
+            if self._continued_tool_call(request):
+                reasoning_parser_dict[index] = None
+                return None, delta
             is_force_reasoning = (
                 self.template_manager.force_reasoning
                 or self._get_reasoning_from_request(request)
@@ -5197,6 +5220,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_call_parser_active=self._tool_call_parsing_active(request),
             )
         reasoning_parser = reasoning_parser_dict[index]
+        if reasoning_parser is None:
+            return None, delta
         reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(delta)
         if finish_reason_type is not None and finish_reason_type != "abort":
             end_reasoning_text, end_normal_text = reasoning_parser.parse_stream_end()
@@ -5536,6 +5561,95 @@ class OpenAIServingChat(OpenAIServingBase):
             and request.chat_template_kwargs.get(config.toggle_param) is True
         )
 
+    def _continued_tool_call(self, request: ChatCompletionRequest) -> str:
+        """Recover a native opening, not a quoted example or an earlier turn."""
+        if (
+            self.tool_call_parser not in ("qwen", "qwen3_coder")
+            or not request.continue_final_message
+            or not request.messages
+            or request.messages[-1].role != "assistant"
+            or request.tool_choice not in (None, "auto")
+        ):
+            return ""
+        prefix = request.continuation_prefix()
+        # Only trusted structure at the start of the continued assistant turn.
+        # The incomplete JSON value is intentional; no generated content is replayed.
+        if self.tool_call_parser == "qwen":
+            opening = re.fullmatch(
+                r'<tool_call>\n\s*\{\s*"name"\s*:\s*"([\w.-]+)"\s*,\s*'
+                r'"arguments"\s*:\s*\{\s*"[\w.-]+"\s*:\s*"',
+                prefix,
+            )
+        else:
+            opening = re.fullmatch(
+                r"<tool_call>\s*<function=([\w.-]+)>\s*<parameter=[\w.-]+>\s*",
+                prefix,
+            )
+        if opening and any(
+            tool.function.name == opening[1] for tool in self._effective_tools(request)
+        ):
+            return prefix
+        return ""
+
+    @staticmethod
+    def _tool_stop_literal(pattern: str) -> str:
+        return (
+            pattern.removeprefix("^")
+            .removesuffix("$")
+            .removesuffix(r"\Z")
+            .replace(r"\n", "\n")
+        )
+
+    def _validate_tool_stop_regex(self, request: ChatCompletionRequest) -> None:
+        # Apply the normal regex cost limits before testing user patterns.
+        params = SamplingParams(stop_regex=request.stop_regex)
+        try:
+            params.normalize(self.tokenizer_manager.tokenizer)
+        except re.error as exc:
+            raise ValueError(f"Invalid stop_regex: {exc}") from exc
+        stops = [request.stop] if isinstance(request.stop, str) else request.stop or []
+        for pattern in params.stop_regex_strs:
+            literal = self._tool_stop_literal(pattern)
+            if literal in _QWEN_TOOL_CLOSERS and (
+                pattern == literal or pattern not in stops
+            ):
+                continue
+            # Detokenization reports the pattern, not which alternative matched.
+            if any(re.fullmatch(pattern, tag) for tag in _QWEN_TOOL_CLOSERS):
+                raise ValueError(
+                    "Cannot restore an ambiguous stop_regex on a prefilled tool call. "
+                    "Use a literal closing tag or no_stop_trim=True."
+                )
+
+    def _restore_tool_call_stop(
+        self,
+        text: str,
+        finish_reason: dict[str, Any],
+        request: ChatCompletionRequest,
+        *,
+        stream_parser: FunctionCallParser | None = None,
+    ) -> str:
+        matched = finish_reason.get("matched")
+        if finish_reason.get("type") != "stop" or request.no_stop_trim:
+            return text
+        raw_matched = matched
+        patterns = request.stop_regex
+        if patterns and (
+            matched == patterns or isinstance(patterns, list) and matched in patterns
+        ):
+            matched = self._tool_stop_literal(matched)
+        if matched in _QWEN_TOOL_CLOSERS and not text.endswith(matched):
+            if stream_parser is not None and isinstance(
+                stream_parser.detector, Qwen3CoderDetector
+            ):
+                return stream_parser.detector.restore_streaming_stop(
+                    text,
+                    matched,
+                    stop_was_regex=raw_matched != matched,
+                )
+            return text + matched
+        return text
+
     async def _process_tool_call_stream(
         self,
         index: int,
@@ -5601,6 +5715,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         and request.separate_reasoning
                     ),
                 )
+                if opening := self._continued_tool_call(request):
+                    parser_dict[index].detector.continued_tool_call = True
+                    delta = opening + delta
 
         parser = parser_dict[index]
 
@@ -5612,6 +5729,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 results.append(parser.finish(effective_tools))
             segments = [(result.normal_text, result.calls) for result in results]
         else:
+            if flush and finish_reason and self._continued_tool_call(request):
+                delta = self._restore_tool_call_stop(
+                    delta, finish_reason, request, stream_parser=parser
+                )
             segments = parser.parse_stream_segments(
                 delta,
                 finished=flush,

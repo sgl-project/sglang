@@ -1,3 +1,4 @@
+import codecs
 import functools
 import json
 import unittest
@@ -1946,6 +1947,97 @@ class TestQwen3CoderDetector(unittest.TestCase):
 
         self.assertEqual(result.normal_text, text)
         self.assertEqual(len(result.calls), 0)
+
+    def test_partial_string_arguments_are_released_without_changing_the_call(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>\n"
+        ending = "\n</parameter><parameter=days>4</parameter></function></tool_call>"
+        for value in ['你好 "S\\F"\n<param not a tag', "NULL", "nullify", ""]:
+            full = opening + value + ending
+            expected = self.detector.detect_and_parse(full, self.tools).calls[0]
+            detector = Qwen3CoderDetector()
+            detector.continued_tool_call = True
+            emitted = []
+            for pos, ch in enumerate(full):
+                piece = detector.parse_streaming_increment(ch, self.tools)
+                self.assertEqual(piece.normal_text, "")
+                emitted.extend(piece.calls)
+                if pos + 1 == len(opening) + len(value):
+                    partial = "".join(call.parameters for call in emitted)
+                    if value.startswith("你好"):
+                        self.assertIn("你好", partial)
+                    elif value == "nullify":
+                        self.assertIn(value, partial)
+                    else:
+                        self.assertEqual(partial, "")
+            self.assertEqual(
+                [call.name for call in emitted if call.name], [expected.name]
+            )
+            self.assertEqual(
+                json.loads("".join(call.parameters for call in emitted)),
+                json.loads(expected.parameters),
+            )
+
+    def test_only_continued_call_streams_partial_strings(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>"
+        ending = "</parameter></function></tool_call>"
+        for continued in (False, True):
+            detector = Qwen3CoderDetector()
+            if continued:
+                detector.continued_tool_call = True
+                detector.parse_streaming_increment(
+                    opening + "Paris" + ending, self.tools
+                )
+            detector.parse_streaming_increment(opening, self.tools)
+            self.assertEqual(
+                detector.parse_streaming_increment("Bos", self.tools).calls, []
+            )
+            result = detector.parse_streaming_increment("ton" + ending, self.tools)
+            self.assertEqual(
+                json.loads("".join(call.parameters for call in result.calls)),
+                {"location": "Boston"},
+            )
+
+    def test_restore_stop_preserves_literal_less_than_in_continued_argument(self):
+        opening = "<tool_call><function=get_current_weather><parameter=location>"
+        detector = Qwen3CoderDetector()
+        detector.continued_tool_call = True
+        streamed = detector.parse_streaming_increment(opening + "Paris<", self.tools)
+        self.assertEqual(
+            "".join(call.parameters for call in streamed.calls),
+            '{"location": "Paris',
+        )
+
+        restored = detector.restore_streaming_stop(
+            "", "</function>", stop_was_regex=True
+        )
+        self.assertEqual(restored, "</function>")
+        completed = detector.parse_streaming_increment(
+            restored + "</tool_call>", self.tools
+        )
+        self.assertEqual(
+            json.loads(
+                "".join(call.parameters for call in [*streamed.calls, *completed.calls])
+            ),
+            {"location": "Paris<"},
+        )
+
+    def test_continued_array_waits_for_parameter_end(self):
+        self.detector.continued_tool_call = True
+        self.detector.parse_streaming_increment(
+            "<tool_call><function=TodoWrite><parameter=todos>\n", self.tools
+        )
+        todos = [{"content": "check", "status": "pending"}]
+        for part in (json.dumps(todos), "\n</param"):
+            self.assertEqual(
+                self.detector.parse_streaming_increment(part, self.tools).calls, []
+            )
+        result = self.detector.parse_streaming_increment(
+            "eter></function></tool_call>", self.tools
+        )
+        self.assertEqual(
+            json.loads("".join(call.parameters for call in result.calls)),
+            {"todos": todos},
+        )
 
     def test_single_tool_call_with_text_prefix(self):
         """
@@ -5043,6 +5135,27 @@ class TestQwen25Detector(unittest.TestCase):
         self.assertIn("let me check", result.normal_text)
 
     # -- Streaming tests --
+
+    def test_continued_arguments_at_utf8_boundaries(self):
+        self.detector.continued_tool_call = True
+        opening = '<tool_call>\n{"name":"get_current_weather","arguments":{"city":"'
+        city = '北京 "Beijing" ☺'
+        payload = json.dumps(city, ensure_ascii=False)[1:-1].encode()
+        chars = codecs.iterdecode((bytes([b]) for b in payload), "utf-8")
+        text, calls, _ = _collect_indexed_stream(
+            self.detector, self.tools, [opening, *chars]
+        )
+        self.assertEqual(text, "")
+        self.assertEqual(calls[0]["name"], "get_current_weather")
+        partial = calls[0]["parameters"]
+        self.assertIn("北京", partial)
+        tail = '","state":"BJ","unit":"celsius"}}\n</tool_call>'
+        text, rest, _ = _collect_indexed_stream(self.detector, self.tools, tail)
+        self.assertEqual(text, "")
+        self.assertEqual(
+            json.loads(partial + rest[0]["parameters"]),
+            {"city": city, "state": "BJ", "unit": "celsius"},
+        )
 
     def test_streaming_multiple_tool_calls(self):
         """Core regression test: multiple tool calls must all be parsed in streaming mode."""

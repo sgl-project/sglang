@@ -1730,7 +1730,7 @@ class ServingChatTestCase(CustomTestCase):
                 adapted, _ = self._convert_rendered_as(prompt, request)
                 self.assertIn("structural_tag", adapted.sampling_params)
 
-    def _chat_outcome(self, adapted, request, output):
+    def _chat_outcome(self, adapted, request, output, *more_chunks):
         """(calls, reasoning, content, finish reasons) as a client reconstructs them."""
         if not request.stream:
             choice = self.chat._build_chat_response(request, [output], 0).choices[0]
@@ -1747,6 +1747,8 @@ class ServingChatTestCase(CustomTestCase):
 
         async def generate():
             yield output
+            for chunk in more_chunks:
+                yield chunk
 
         self.tm.generate_request = Mock(return_value=generate())
         choices = [
@@ -3279,6 +3281,168 @@ class ServingChatTestCase(CustomTestCase):
                     )
                     self.assertEqual(order, expected_order)
                     self.assertEqual(arguments, expected_args)
+
+    def test_continued_qwen_tool_call_after_thinking(self):
+        self._setup_fallback("qwen3")
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        expected = ("", "", [("get_weather", {"city": "Paris"})])
+        for parser, opening, body, closer in (
+            (
+                "qwen3_coder",
+                "<tool_call>\n<function=get_weather>\n<parameter=city>\n",
+                "Paris\n</parameter>\n",
+                "</function>",
+            ),
+            (
+                "qwen",
+                '<tool_call>\n{"name":"get_weather","arguments":{"city":"',
+                'Paris"}}\n',
+                "</tool_call>",
+            ),
+        ):
+            self.chat.tool_call_parser = parser
+            fields = dict(
+                messages=[
+                    {"role": "user", "content": "Weather?"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": opening}],
+                    },
+                ],
+                tools=[_WEATHER_TOOL],
+                continue_final_message=True,
+            )
+            anchored = closer + "$"
+            with self.assertRaisesRegex(ValueError, "stop_regex"):
+                self._convert_rendered_as(
+                    "", stop_regex=r"</(tool_call|function)>$", **fields
+                )
+            for stream in (False, True):
+                self.chat.reasoning_parser = "qwen3-thinking" if stream else "qwen3"
+                with self.subTest(parser=parser, stream=stream):
+                    self.assertEqual(
+                        self._served(
+                            self._stopped_on_token(body, anchored),
+                            stream,
+                            stop_regex=anchored,
+                            **fields,
+                        ),
+                        expected,
+                    )
+            stop = "\n" + closer if parser == "qwen" else closer
+            for trim in (True, False):
+                text = (body + closer).removesuffix(stop) if trim else body + closer
+                self.assertEqual(
+                    self._served(
+                        self._stopped_on_token(text, stop),
+                        True,
+                        incremental=False,
+                        stop=[stop],
+                        stop_regex=r"END\d+",
+                        no_stop_trim=not trim,
+                        response_format={"type": "text"},
+                        **fields,
+                    ),
+                    expected,
+                )
+            with self.assertRaisesRegex(ValueError, "Cannot continue"):
+                self._convert_rendered_as(
+                    "", response_format={"type": "json_object"}, **fields
+                )
+            strict = copy.deepcopy(_WEATHER_TOOL)
+            strict["function"]["strict"] = True
+            fields["tools"] = [strict]
+            with self.assertRaisesRegex(ValueError, "strict"):
+                self._convert_rendered_as("", **fields)
+
+    def test_continued_qwen_stream_stop_boundaries(self):
+        self.chat.tool_call_parser = "qwen3_coder"
+        opening = "<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+        closer = "</function>"
+        adapted, request = self._convert_rendered_as(
+            "",
+            messages=[{"role": "assistant", "content": opening}],
+            tools=[_WEATHER_TOOL],
+            continue_final_message=True,
+            stream=True,
+            stop_regex=[closer, closer + "$", r"END\d+"],
+            stop=["</tool_call>"],
+        )
+        with get_context().override_server_args(incremental_streaming_output=True):
+            for split in range(len(closer)):
+                first = self._stopped_on_token("Paris" + closer[:split], None)
+                first["meta_info"]["finish_reason"] = None
+                last = ">" if split == len(closer) - 1 else ""
+                final = self._stopped_on_token(last, closer + "$" if last else closer)
+                calls, reasoning, content, finishes = self._chat_outcome(
+                    adapted, request, first, final
+                )
+                self.assertEqual(
+                    (reasoning, content, finishes), ("", "", ["tool_calls"])
+                )
+                self.assertEqual(
+                    [(name, json.loads(args)) for name, args in calls],
+                    [("get_weather", {"city": "Paris"})],
+                )
+
+            first = self._stopped_on_token("Paris<", None)
+            final = self._stopped_on_token("", closer + "$")
+            calls, reasoning, content, finishes = self._chat_outcome(
+                adapted, request, first, final
+            )
+            self.assertEqual((reasoning, content, finishes), ("", "", ["tool_calls"]))
+            self.assertEqual(
+                [(name, json.loads(args)) for name, args in calls],
+                [("get_weather", {"city": "Paris<"})],
+            )
+
+    def test_continued_qwen_newline_stop_regex_is_not_ambiguous(self):
+        self.chat.tool_call_parser = "qwen"
+        self._convert_rendered_as(
+            "",
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": '<tool_call>\n{"name":"get_weather","arguments":{"city":"',
+                }
+            ],
+            tools=[_WEATHER_TOOL],
+            continue_final_message=True,
+            stop_regex=r"\n",
+        )
+
+    def test_continued_qwen_stream_does_not_complete_truncated_arguments(self):
+        for parser, opening, stop in (
+            ("qwen", '<tool_call>\n{"name":"get_weather","arguments":{"city":"', "!"),
+            (
+                "qwen3_coder",
+                "<tool_call>\n<function=get_weather>\n<parameter=city>\n",
+                "</tool_call>",
+            ),
+        ):
+            self.chat.tool_call_parser = parser
+            adapted, request = self._convert_rendered_as(
+                "",
+                messages=[{"role": "assistant", "content": opening}],
+                tools=[_WEATHER_TOOL],
+                continue_final_message=True,
+                stream=True,
+                stop=[stop],
+            )
+            first = self._stopped_on_token("Par", None)
+            second = self._stopped_on_token("is", None)
+            for chunk in (first, second):
+                chunk["meta_info"]["finish_reason"] = None
+            with get_context().override_server_args(incremental_streaming_output=True):
+                calls, reasoning, content, finishes = self._chat_outcome(
+                    adapted, request, first, second, self._stopped_on_token("", stop)
+                )
+            self.assertEqual((reasoning, content, finishes), ("", "", ["stop"]))
+            # The JSON parser holds back the last fragment until it is stable.
+            partial = "Par" if parser == "qwen" else "Paris"
+            self.assertEqual(calls, [("get_weather", '{"city": "' + partial)])
 
     def test_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
