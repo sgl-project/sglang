@@ -115,6 +115,13 @@ _EXPORTS: dict[str, str] = {
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
+    "bias_unpatchify_ndhwc_to_ncdhw": "norm.ltx2_vae_ndhwc_triton",
+    "can_use_pad3d_ndhwc": "norm.ltx2_vae_ndhwc_triton",
+    "pad3d_ndhwc_replicate_reflect": "norm.ltx2_vae_ndhwc_triton",
+    "can_use_pixel_norm_silu_pad3d_ndhwc": "norm.ltx2_vae_ndhwc_triton",
+    "pixel_norm_silu_pad3d_ndhwc": "norm.ltx2_vae_ndhwc_triton",
+    "can_use_upsample3d_residual_ndhwc": "norm.ltx2_vae_ndhwc_triton",
+    "upsample3d_residual_ndhwc": "norm.ltx2_vae_ndhwc_triton",
     "can_use_fused_rmsnorm_modulation": "norm.rmsnorm_scale_shift_bitexact",
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
@@ -612,6 +619,10 @@ _register(
 _register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
 _register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
 _register("pixel_norm_silu", KernelBackend.TRITON)
+_register("bias_unpatchify_ndhwc_to_ncdhw", KernelBackend.TRITON)
+_register("pad3d_ndhwc_replicate_reflect", KernelBackend.TRITON)
+_register("pixel_norm_silu_pad3d_ndhwc", KernelBackend.TRITON)
+_register("upsample3d_residual_ndhwc", KernelBackend.TRITON)
 _register("vdn_delta_factors", KernelBackend.JIT)
 for _symbol in (
     "vdn_temporal_conv_act",
