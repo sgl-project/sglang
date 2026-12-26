@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_schedule,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
@@ -513,6 +514,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Per engram layer, the rows the scheduler staged (EngramRowStager).
     engram_staged_rows: Optional[StagedRows] = None
     encoder_swa_reset: Optional[List[bool]] = None
+    # Per request: first prefix position whose SWA rows the worker rebuilds
+    # before this extend, or None.
+    swa_recompute_starts: Optional[List[Optional[int]]] = None
 
     req_pool_indices: torch.Tensor = None  # shape: [b], int64
     seq_lens: torch.Tensor = None  # shape: [b], int64
@@ -917,6 +921,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
+        if get_exec().features.enable_swa_recompute and any(
+            r.swa_recompute is not None for r in reqs
+        ):
+            self.swa_recompute_starts = [
+                None if r.swa_recompute is None else r.swa_recompute.take_start()
+                for r in reqs
+            ]
         cow_rows = reused_cow_rows(reqs)
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
@@ -1344,6 +1355,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.input_embeds = None
         self.replace_embeds = None
         self.replace_positions = None
+        # The replay belongs to the prefill this batch just ran.
+        self.swa_recompute_starts = None
 
         self.pending_state_init = PendingStateInit()
 

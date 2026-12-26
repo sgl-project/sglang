@@ -421,6 +421,9 @@ class MatchResult(NamedTuple):
     mamba_branching_seqlen: Optional[int] = None
     cache_protected_len: Optional[int] = None
     full_kv_hit_length: int = 0
+    # Device FULL tokens past the SWA boundary that a trailing-window replay
+    # makes reusable.
+    swa_recompute_hit_length: int = 0
     # Actions the Controller applies: CacheActions itself, ComponentActions routed to the owning component.
     cache_actions: Sequence[CacheAction | ComponentAction] = ()
     # Deepest non-root node visited, including nodes rejected by validators.
@@ -465,6 +468,7 @@ def zero_match_result(
         swa_branching_seqlen=None,
         mamba_host_hit_length=0,
         full_kv_hit_length=0,
+        swa_recompute_hit_length=0,
         last_visited_node_id=None,
         full_device_match_len=None,
     )
@@ -517,6 +521,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
     supports_media_prefix = False
+    swa_recompute_len: Optional[int] = None
     # Whether every write into a newly allocated KV slot is ordered behind the
     # forward stream; release then frees a slot the in-flight forward still writes.
     fences_loads_behind_forward = True
@@ -872,6 +877,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
     def window_protected_size(self, sub_pool: str) -> int:
         """Locked tokens of one window sub-pool."""
+        return 0
+
+    def window_replay_held_size(self, sub_pool: str) -> int:
+        """Window rows an SWA recompute replay holds between its launch and result."""
         return 0
 
     def total_size(self):

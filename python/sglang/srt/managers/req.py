@@ -580,6 +580,12 @@ class Req(ReqDllmMixin):
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
+        # Device FULL tokens past prefix_len that an SWA replay makes
+        # reusable, and the key they were matched with.
+        self.swa_recompute_hit_length = 0
+        self.swa_recompute_key = None
+        # Replay owed by this request's next forward (SWARecompute), or None.
+        self.swa_recompute = None
         # See LOAD_BACK_REFUSAL_LIMIT; a load or a retraction starts it over.
         self.load_back_refusals = 0
         # PP external linker: the prefix PP0 found restorable on every stage,
@@ -1175,6 +1181,17 @@ class Req(ReqDllmMixin):
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
+    def prefix_match_limit(self, input_len: int) -> Optional[int]:
+        """Return the raw-token cap, or None when the cache key must be empty."""
+        # Token IDs do not identify override embeddings. Repeatedly refused
+        # host loads also fall back to ordinary prefill.
+        if (
+            self.positional_embed_overrides is not None
+            or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
+        ):
+            return None
+        return self._compute_max_prefix_len(input_len)
+
     def _save_grammar_for_retry(self) -> None:
         if self._initial_grammar is not None or not isinstance(
             self.grammar, BaseGrammarObject
@@ -1201,8 +1218,6 @@ class Req(ReqDllmMixin):
         else:
             self.refresh_fill_ids()
 
-        input_len = len(self.full_untruncated_fill_ids)
-
         # Streaming sessions reuse committed KV from the session slot, so
         # custom logprob_start_len is not supported — override to -1.
         if (
@@ -1219,22 +1234,13 @@ class Req(ReqDllmMixin):
             )
             self.logprob_start_len = -1
 
-        # Pass the full array with a raw-token cap (limit) instead of slicing,
-        # avoiding an O(context) copy per prefill-batch build.
-        token_ids_to_match = self.full_untruncated_fill_ids
-        key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
-
-        # Disable prefix caching when embed overrides are present: same token IDs
-        # with different override vectors must not share cached KV values. A
-        # request whose host load-back keeps being refused recomputes instead.
-        if (
-            self.positional_embed_overrides is not None
-            or self.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
-        ):
-            token_ids_to_match = array("q")
-            key_limit = None
-
         if tree_cache is not None:
+            # Pass the full array with a raw-token cap (limit) instead of slicing,
+            # avoiding an O(context) copy per prefill-batch build.
+            token_ids_to_match = self.full_untruncated_fill_ids
+            key_limit = self.prefix_match_limit(len(token_ids_to_match))
+            if key_limit is None:
+                token_ids_to_match = array("q")
             result = match_kv_cache(
                 self,
                 tree_cache,
@@ -1805,6 +1811,8 @@ class Req(ReqDllmMixin):
         self.external_hit_end = None
         self.lock = None
         self.swa_branching_seqlen = None
+        self.swa_recompute_hit_length = 0
+        self.swa_recompute_key = None
         self.extend_end = None
         self.is_retracted = True
         self.retracted_stain = True

@@ -66,6 +66,11 @@ from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingReques
 from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
+from sglang.srt.mem_cache.unified_cache.swa_recompute import (
+    init_swa_recompute,
+    replay_window_host_hits,
+    swa_recompute_fits_chunk,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.observability.req_time_stats import RequestStage
@@ -585,6 +590,12 @@ class PrefillAdder:
             self.reprocessed_log_hit_tokens += prefix_len
             self.reprocessed_log_input_tokens += extend_input_len
 
+    @staticmethod
+    def _replay_len(req: Req, prefix_len: int, tree_cache: BasePrefixCache) -> int:
+        if req.swa_recompute_hit_length:
+            return tree_cache.swa_recompute_len
+        return prefill_replay_len(req, prefix_len)
+
     def _account_prefill_cache_admission(self, req: Req, prefix_len: int) -> None:
         if req.retracted_stain:
             # Retraction attribution is intentionally omitted for now; discard
@@ -960,15 +971,18 @@ class PrefillAdder:
             )
         return requests
 
-    def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
+    def _nothing_releases_capacity(self) -> bool:
         # Running work, counted prefills (including continuing chunks) and KV
-        # awaiting a decode transfer can release capacity. Only idle budget
-        # failures should force recomputation.
-        if (
+        # awaiting a decode transfer can release capacity.
+        return not (
             self.counted_reqs
             or (self.running_batch is not None and self.running_batch.reqs)
             or self.kv_awaiting_transfer
-        ):
+        )
+
+    def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
+        # Only idle budget failures should force recomputation.
+        if not self._nothing_releases_capacity():
             return
         if self.tree_cache.buffer_pipeline is not None:
             self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
@@ -1018,19 +1032,52 @@ class PrefillAdder:
             self.memory_budget.defer_for_state_slots(req)
             return _REJECTED[AddReqResult.NO_TOKEN]
 
+        if (
+            req.swa_recompute_hit_length
+            and not self.can_run_list
+            and not swa_recompute_fits_chunk(
+                self.rem_chunk_tokens, self.tree_cache.swa_recompute_len, self.page_size
+            )
+        ):
+            # Even a fresh chunk cannot hold the replay; prefill the prefix instead.
+            req.swa_recompute_hit_length = 0
+            req.swa_recompute_key = None
+
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
         with self._lock_node(req.last_node):
+            # A replay reuses resident FULL like a host hit and needs window
+            # rows for the whole replayed span.
             admission = self._select_prefill_admission(
                 req,
                 block=block,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
-                host_hit_length=req.host_hit_length,
-                window_host_hit_lengths=req.window_host_hit_lengths,
+                host_hit_length=req.host_hit_length + req.swa_recompute_hit_length,
+                window_host_hit_lengths=(
+                    replay_window_host_hits(
+                        self.tree_cache, req.window_host_hit_lengths
+                    )
+                    if req.swa_recompute_hit_length
+                    else req.window_host_hit_lengths
+                ),
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
             )
+            if (
+                req.swa_recompute_hit_length
+                and admission in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE)
+                and self._nothing_releases_capacity()
+            ):
+                # Nothing will free window rows, so the replay never fits.
+                admission = self._select_without_swa_recompute(
+                    req,
+                    block=block,
+                    total_tokens=total_tokens,
+                    state_slots=state_slots,
+                    truncation_align_size=truncation_align_size,
+                    has_chunked_req=has_chunked_req,
+                )
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
@@ -1148,7 +1195,7 @@ class PrefillAdder:
                         extend_len=extend_len,
                         max_new_tokens=max_new_tokens,
                         is_chunked=is_chunked,
-                        replay_len=prefill_replay_len(req, prefix_len),
+                        replay_len=self._replay_len(req, prefix_len, self.tree_cache),
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
@@ -1199,6 +1246,29 @@ class PrefillAdder:
                 ):
                     return _REJECTED[AddReqResult.OTHER]
 
+            # Bind last: the published window holds no data until this batch runs.
+            if req.swa_recompute_hit_length:
+                recomputed = init_swa_recompute(
+                    self.tree_cache, req, req.swa_recompute_key
+                )
+                if recomputed is None:
+                    admission = self._select_without_swa_recompute(
+                        req,
+                        block=block,
+                        total_tokens=total_tokens,
+                        state_slots=state_slots,
+                        truncation_align_size=truncation_align_size,
+                        has_chunked_req=has_chunked_req,
+                    )
+                    if isinstance(admission, AddReqResult):
+                        return _REJECTED[admission]
+                else:
+                    req.swa_recompute_hit_length = 0
+                    req.swa_recompute_key = None
+                    gained_len, req.last_node, req.swa_recompute = recomputed
+                    req.prefix_len += gained_len
+                    req.kv.protect_prefix(req.prefix_len)
+
             self._commit_prefill_admission(req, admission)
 
         if match is not None:
@@ -1223,6 +1293,16 @@ class PrefillAdder:
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self.memory_budget.state_slots_with_load_back(req)
 
+    def _select_without_swa_recompute(
+        self, req: Req, **kwargs
+    ) -> _PrefillAdmission | AddReqResult:
+        """Forget the replay and select the prefill as an ordinary miss."""
+        req.swa_recompute_hit_length = 0
+        req.swa_recompute_key = None
+        return self._select_prefill_admission(
+            req, host_hit_length=0, window_host_hit_lengths={}, **kwargs
+        )
+
     def _select_prefill_admission(
         self,
         req: Req,
@@ -1243,7 +1323,7 @@ class PrefillAdder:
         # exact-chunk-fill, so a request whose ceiled length would spill is
         # not needlessly split into a second chunk.
         chunk_fit_tokens = extend_len if self.cuts.exact_fill else input_tokens
-        replay_len = prefill_replay_len(req, prefix_len)
+        replay_len = self._replay_len(req, prefix_len, self.tree_cache)
         chunk_limit = self.rem_chunk_tokens
         if block is not None and block.end is not None:
             # A bounded input can split even when ordinary chunking is off.
@@ -1288,7 +1368,7 @@ class PrefillAdder:
         if (
             not self.has_chunk_budget
             and self.can_run_list
-            and input_tokens >= self.rem_input_tokens
+            and input_tokens + replay_len >= self.rem_input_tokens
         ):
             req.time_stats.record_admission_wait(
                 "prefill_input_budget",

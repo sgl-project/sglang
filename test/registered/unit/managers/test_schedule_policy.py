@@ -7,6 +7,7 @@ from unittest.mock import DEFAULT, patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.mm_cache_proof import MM_PAGE_PROOF_NAMESPACE
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
@@ -21,7 +22,7 @@ from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixPara
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.common import ceil_div
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -312,6 +313,32 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         queue = self.planner.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
 
+    def test_shared_prefix_only_defers_followers_that_can_reuse_it(self):
+        """A prompt that needs logprobs from the start can lead a shared
+        prefix, but waiting for another request cannot save it any work."""
+        self.planner.tree_cache.swa_recompute_len = 5632
+        leader = _make_req("leader", "", list(range(512)), return_logprob=True)
+        follower = _make_req("follower", "", list(range(512)), return_logprob=True)
+        miss = _make_req("miss", "", [999] * 4096)
+        for page_size, limit, deferred in (
+            (1, 0, False),
+            (1, 31, False),
+            (1, 32, True),
+            (256, 0, False),
+            (256, 255, False),
+            (256, 256, True),
+        ):
+            with self.subTest(page_size=page_size, limit=limit):
+                self.planner.tree_cache.page_size = page_size
+                follower.logprob_start_len = limit
+                expected = (
+                    ["leader", "miss", "follower"]
+                    if deferred
+                    else ["leader", "follower", "miss"]
+                )
+                order = self.planner.calc_priority([leader, follower, miss])
+                self.assertEqual([req.rid for req in order], expected)
+
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
             "shortest-prefill-first", shortest_prefill_aging_factor=0.5
@@ -368,6 +395,84 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
                 limit([fresh_short], 4096, planner=aging, processed_tokens=40000),
                 4096,
             )
+
+    def test_recompute_ranks_as_a_miss_until_replay_and_one_page_fit(self):
+        """A fresh chunk too small for replay forces ordinary prefill."""
+        self.planner.tree_cache.page_size = 256
+        self.planner.tree_cache.swa_recompute_len = 5632
+        hit = self.make_req("hit", 12289)
+        hit.swa_recompute_hit_length = 12288
+        miss = self.make_req("miss", 6144)
+        for chunk in (4096, 5887, 5888, 0, -1, None):
+            with (
+                self.subTest(chunk=chunk),
+                get_schedule().override(chunked_prefill_size=chunk),
+            ):
+                expected = ["miss", "hit"] if chunk in (4096, 5887) else ["hit", "miss"]
+                self.assertEqual(self.rank([hit, miss]), expected)
+
+    def _planner_with_evicted_window(self, token_ids):
+        tree = RadixCache.create_simulated(page_size=256)
+        tree.swa_recompute_len = 5632
+        tree.insert(InsertParams(key=RadixKey(token_ids)))
+        match = tree.match_prefix
+
+        def evicted_window(params):
+            result = match(params)
+            return result._replace(
+                device_prefix_len=0, swa_recompute_hit_length=result.device_prefix_len
+            )
+
+        tree.match_prefix = evicted_window
+        return _make_planner("shortest-prefill-first", tree_cache=tree)
+
+    def test_override_embeddings_rank_as_full_prefill_despite_matching_ids(self):
+        """Token IDs alone cannot recover KV computed with different embeddings."""
+        scoring = _make_req(
+            "score",
+            "",
+            list(range(12289)),
+            positional_embed_overrides=PositionalEmbeds(
+                embeds=torch.ones(1, 4), positions=[0]
+            ),
+        )
+        planner = self._planner_with_evicted_window(scoring.origin_input_ids[:-1])
+        # A shared first page must not defer either request as a duplicate.
+        miss = _make_req("miss", "", list(range(256)) + [12345] * (6144 - 256))
+        longer = _make_req("longer", "", [23456] * 16384)
+        order = planner.calc_priority([scoring, miss, longer])
+        self.assertEqual([req.rid for req in order], ["miss", "score", "longer"])
+        self.assertIsNone(scoring.swa_recompute_key)
+
+    def test_full_prompt_recompute_reserves_the_last_page_and_replay(self):
+        """A full hit loses the final page at admission, but the preceding
+        pages are still recoverable by replay."""
+        page, replay = 256, 5632
+        hit = self.make_req("hit", 12288)
+        planner = self._planner_with_evicted_window(hit.origin_input_ids)
+        planner.calc_priority([hit])
+        cap = planner.next_chunk_tokens(
+            self.make_req("continuation", 16384), [hit], 8192, page, processed_tokens=0
+        )
+        self.assertEqual(cap, 8192 - page - replay)
+
+    def test_chunk_limit_reserves_a_recompute_hit_as_its_suffix_and_replay(self):
+        """A recompute hit ranks by the suffix past its recoverable prefix plus one
+        replay, and reserves the page-rounded suffix plus the replay, as admission does."""
+        page, replay = 256, 5632
+        continuation = self.make_req("continuation", 16384)
+        hit = self.make_req("hit", 12288 + 1)
+        hit.swa_recompute_hit_length = 12288
+        self.planner.tree_cache.swa_recompute_len = replay
+
+        def limit(continuation):
+            return self.planner.next_chunk_tokens(
+                continuation, [hit], 8192, page, processed_tokens=0
+            )
+
+        self.assertEqual(limit(continuation), 8192 - page - replay)
+        # Ranked by suffix plus replay, it does not cap a shorter continuation.
+        self.assertEqual(limit(self.make_req("short_continuation", 4096)), 8192)
 
 
 class TestForcedChunkSkip(_ServerArgsTestCase):

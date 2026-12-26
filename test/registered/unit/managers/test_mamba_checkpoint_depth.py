@@ -422,6 +422,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 num_matched_prefix_tokens=0,
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
+                swa_recompute_hit_length=0,
             )
             chunk_tokens = planner.next_chunk_tokens(
                 chunked, [arrival], 64, 16, processed_tokens=0

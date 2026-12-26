@@ -30,8 +30,8 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.model_executor.encoder_swa_replay import (
-    _build_replay_batch,
     _fold_batch,
+    build_replay_batch,
     drop_folded_rows,
     folded_replay_rows,
 )
@@ -462,6 +462,7 @@ def _extend_batch(fx):
         encoder_swa_replay=False,
         encoder_swa_row_floor=fx.folded.row_floor,
         encoder_swa_compress_rows=fx.folded.keep_rows,
+        swa_recompute=False,
     )
 
 
@@ -692,7 +693,7 @@ class TestFoldMlpSync(CustomTestCase):
             **vars(fx.runner),
             model=SimpleNamespace(model=SimpleNamespace(engram_hasher=None)),
         )
-        replay = _build_replay_batch(
+        replay = build_replay_batch(
             batch=batch, runner=runner, rows=[(0, 384, 512), (1, 512, 640)]
         )
         fb = self._forward_batch(replay)

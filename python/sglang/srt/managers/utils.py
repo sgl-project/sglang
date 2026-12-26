@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+    from sglang.srt.model_executor.swa_recompute import SWARecomputeOutput
     from sglang.srt.observability.forward_pass_metrics import (
         FpmTiming,
         ScheduledRequestMetrics,
@@ -214,6 +215,9 @@ class GenerationBatchResult:
     # Host stop bits are sufficient for scheduling a continuing canvas.
     dllm_decision_ready: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
+    # Replays that rebuilt cached SWA rows before this forward; a draft worker
+    # that keeps per-token state rebuilds its own rows from them.
+    swa_recompute_outputs: Optional[List[SWARecomputeOutput]] = None
 
     # PP: no output came over the ring and next_token_ids are placeholder zeros.
     # A regular prefill result must never consume them; a PD prefill stage off

@@ -413,8 +413,13 @@ class SchedulerInvariantChecker:
 
         full_leak, full_msg = self._check_full_pool(ps, uncached=full_uncached)
 
+        # Only busy: an idle pool with replay-held rows left is a leak.
         window_checks = [
-            self._check_window_pool(window, uncached=window_uncached[window.sub_pool])
+            self._check_window_pool(
+                window,
+                uncached=window_uncached[window.sub_pool]
+                + self.tree_cache.window_replay_held_size(window.sub_pool),
+            )
             for window in ps.windows
         ]
         window_leaks = [msg for leak, msg in window_checks if leak]

@@ -49,6 +49,7 @@ class FakeReq:
         self.origin_input_ids = [first] + list(range(1, prompt_len))
         self.output_ids = []
         self.num_matched_prefix_tokens = cached
+        self.swa_recompute_hit_length = 0
         self.prefix_len = cached
         self.time_stats = FakeTimeStats(arrival)
         self.arrival_processed_tokens = arrival_tokens
@@ -65,6 +66,8 @@ class FakeReq:
 
 
 class FakeTreeCache:
+    swa_recompute_len = None
+
     def __init__(self, disable=True):
         self.disable = disable
 

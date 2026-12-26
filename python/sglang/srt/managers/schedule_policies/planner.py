@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import random
+from array import array
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 from sglang.srt.environ import envs
@@ -415,15 +416,21 @@ class SchedulePlanner:
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
+        recompute = self.tree_cache.swa_recompute_len is not None
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
-            self._match_for_ranking(r, prefix_ids)
+            key_limit = self._match_for_ranking(r, prefix_ids)
+            if recompute and key_limit is None:
+                # Nothing can share a prefix that is never cached.
+                continue
             if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                if is_mm_page_proof_namespace(r.cache_salt):
-                    # Require an entire cache page before counting a media match.
+                if recompute or is_mm_page_proof_namespace(r.cache_salt):
+                    # Require an entire cache page before counting a recompute or media match.
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
+                # A request can populate a prefix even when it cannot reuse it.
+                can_follow = not recompute or key_limit >= threshold
+                candidates.append((r, prefix_ids[:threshold], threshold, can_follow))
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
@@ -431,30 +438,47 @@ class SchedulePlanner:
 
         force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
         seen_in_batch_prefixes: Set[tuple] = set()
-        for r, key_ids, threshold in candidates:
+        for r, key_ids, threshold, can_follow in candidates:
             if threshold <= 0:
                 temporary_deprioritized.add(r.rid)
             elif not force_miss and len(key_ids) >= threshold:
                 in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
                 if in_batch_key in seen_in_batch_prefixes:
-                    temporary_deprioritized.add(r.rid)
+                    if can_follow:
+                        temporary_deprioritized.add(r.rid)
                 else:
                     seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
-    def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+    def _match_for_ranking(self, r: Req, token_ids=None) -> Optional[int]:
+        """Return the SWA recompute match limit; None when off or uncacheable."""
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
-        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        key_limit = None
+        if self.tree_cache.swa_recompute_len is not None:
+            # A full match can hide a shorter replayable prefix at admission's limit.
+            key_limit = r.prefix_match_limit(
+                len(r.origin_input_ids) + len(r.output_ids)
+            )
+            if key_limit is None:
+                token_ids = array("q")
+        match_kv_cache(
+            r,
+            self.tree_cache,
+            token_ids,
+            max_prefix_len=key_limit,
+            probe_external=probe,
+        )
         if not self.tree_cache.probes_external_store():
-            return
+            return key_limit
         if probe:
             r.external_hit_end = r.num_matched_prefix_tokens
         else:
             r.num_matched_prefix_tokens = max(
                 r.num_matched_prefix_tokens, r.external_hit_end
             )
+        return key_limit
 
     def _match_head_window(
         self,
@@ -534,12 +558,14 @@ class SchedulePlanner:
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
+            # Recompute work already includes any feasible replay, which is page-aligned.
             charge = ceil_div(work, page_size) * page_size
-            # Admission also charges the chunk a hit's encoder replay rows. It
-            # re-matches the prefix, but a longer page-aligned match adds at most
-            # as many replay rows as it drops extend tokens, so this still fits.
-            cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += prefill_replay_len(req, cached)
+            if not req.swa_recompute_hit_length:
+                # Admission also charges the chunk a hit's encoder replay rows. It
+                # re-matches the prefix, but a longer page-aligned match adds at most
+                # as many replay rows as it drops extend tokens, so this still fits.
+                cached = len(req.origin_input_ids) + len(req.output_ids) - work
+                charge += prefill_replay_len(req, cached)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size
