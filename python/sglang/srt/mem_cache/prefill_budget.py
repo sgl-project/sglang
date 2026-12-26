@@ -455,15 +455,12 @@ class PrefillBudget:
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
-        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         """Return admission feasibility and a memory bound on the requested
         chunk. ``host_hit_tokens`` are the prompt tokens a host hit restores,
         which ``total_tokens`` charges and ``extend_input_len`` leaves out.
         ``decode_projection`` is given, under `projects_decodes`, for a
-        request that decodes an exact length (`_future_fits`). Without
-        ``allow_smaller_chunk``, a request that does not fit now at
-        ``chunk_limit`` is refused, not admitted at a smaller one."""
+        request that decodes an exact length (`_future_fits`)."""
         return (
             (True, chunk_limit)
             if self._future_fits(total_tokens, state_slots, decode_projection)
@@ -558,6 +555,12 @@ class PrefillBudget:
         self.current_offset += cost.step.full_tokens
         self.pending_state_slots += cost.step.state_slots
         self.pending_request_rows += cost.step.request_rows
+
+    def unreserve(self, cost: PrefillCost) -> None:
+        self.total_offset -= cost.committed.full_tokens
+        self.current_offset -= cost.step.full_tokens
+        self.pending_state_slots -= cost.step.state_slots
+        self.pending_request_rows -= cost.step.request_rows
 
     def block_release_pending(self) -> bool:
         """Whether a forward or cache transfer could release rows before a retry."""
@@ -708,7 +711,6 @@ class SWAPrefillBudget(PrefillBudget):
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
-        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         self.block_unschedulable = False
         if not self._future_fits(total_tokens, state_slots, decode_projection):
@@ -732,8 +734,6 @@ class SWAPrefillBudget(PrefillBudget):
         )
         if fits:
             return True, chunk_limit
-        if not allow_smaller_chunk:
-            return False, None
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
         # so a new prefill does not consume running decodes' window headroom.
         cap = 0
@@ -851,6 +851,10 @@ class SWAPrefillBudget(PrefillBudget):
     def reserve(self, cost: PrefillCost) -> None:
         super().reserve(cost)
         self.swa_offset += _single_window_tokens(cost.committed.window_tokens)
+
+    def unreserve(self, cost: PrefillCost) -> None:
+        super().unreserve(cost)
+        self.swa_offset -= _single_window_tokens(cost.committed.window_tokens)
 
 
 class ChainPrefillBudget(PrefillBudget):
@@ -1298,7 +1302,6 @@ class ChainPrefillBudget(PrefillBudget):
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
-        allow_smaller_chunk: bool = True,
     ) -> tuple[bool, int | None]:
         """Admit the whole request if it fits; otherwise, with chunking, at the
         largest chunk limit at which all of it fits an empty pool, if it fits now.
@@ -1370,8 +1373,6 @@ class ChainPrefillBudget(PrefillBudget):
         demand = demand_at(chunk_limit)
         if self._admits(demand):
             return admit(chunk_limit)
-        if not allow_smaller_chunk:
-            return False, None
         if chunk_limit is None:
             return self._refuse()
         ceiling = (
@@ -1579,6 +1580,12 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += cost.committed.window_tokens[name]
             self.window_current_offsets[name] += cost.step.window_tokens[name]
+
+    def unreserve(self, cost: PrefillCost) -> None:
+        super().unreserve(cost)
+        for name, _ in self.windows:
+            self.window_offsets[name] -= cost.committed.window_tokens[name]
+            self.window_current_offsets[name] -= cost.step.window_tokens[name]
 
     def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
         for name in window_tokens:

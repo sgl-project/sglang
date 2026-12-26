@@ -91,9 +91,6 @@ class _Adder(PrefillAdder):
     def budget_state(self):
         return AddReqResult.CONTINUE
 
-    def committed_chunk_probe(self, chunked_req):
-        return lambda req: True
-
     def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
         match.keep()
         self._admit(req)
@@ -101,16 +98,23 @@ class _Adder(PrefillAdder):
 
 
 class _SharingAdder(_Adder):
-    """The chunked request runs a mid-prefill chunk that leaves 1024 tokens of the
-    pass; as in PrefillAdder, a request that would start a second chunked prefill
-    beside it ends admission."""
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.rem_chunk_tokens = 1024
+        self.rem_chunk_tokens = 2048
+        self._held = None
+        self.expanded_tokens = None
 
-    def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+    def hold_chunked_req(self, req, floor_tokens, truncation_align_size=None):
         self._admit(req)
+        self._held = (req, floor_tokens)
+        self.rem_chunk_tokens -= floor_tokens
+        return req
+
+    def expand_chunked_req(self, truncation_align_size=None):
+        req, floor_tokens = self._held
+        self._held = None
+        self.expanded_tokens = floor_tokens + self.rem_chunk_tokens
+        self.rem_chunk_tokens = 0
         return req
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
@@ -145,7 +149,7 @@ class TestHeldRowAdmission(CustomTestCase):
             admission_candidates=lambda waiting: iter(waiting),
         )
         s.schedule_planner.next_chunk_tokens.return_value = 8192
-        s.schedule_planner.fits_shared_chunk.return_value = True
+        s.schedule_planner.chunk_share_plan.return_value = None
         s.schedule_planner.needs_consensus_clock = False
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
@@ -187,11 +191,17 @@ class TestHeldRowAdmission(CustomTestCase):
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
 
-    def _shared_pass(self, waiting, *, adder_class=_SharingAdder, page_size=1):
-        """Run one pass beside a continuing chunk under chunk sharing; return the
-        chunk, the batch built, and a spy on the join check."""
-        running = [_Req(holds_row=True), _Req(holds_row=True)]
-        chunk = _Req(holds_row=True)
+    def _shared_pass(
+        self,
+        waiting,
+        *,
+        adder_class=_SharingAdder,
+        page_size=1,
+        num_running=2,
+        share_min_tokens=1024,
+    ):
+        running = [_Req(holds_row=True) for _ in range(num_running)]
+        chunk = _Req(holds_row=True, input_len=300000)
         s = self._scheduler(running, chunk, waiting, adder_class)
         s.page_size = page_size
         s.schedule_planner = SchedulePlanner(
@@ -200,12 +210,35 @@ class TestHeldRowAdmission(CustomTestCase):
             False,
             False,
             False,
-            prefill_chunk_share_min_tokens=1024,
+            prefill_chunk_share_min_tokens=share_min_tokens,
         )
         s.schedule_planner.calc_priority = lambda waiting, *args, **kwargs: list(
             waiting
         )
-        s.schedule_planner.next_chunk_tokens = Mock(return_value=3072)
+        s.schedule_planner._match_for_ranking = lambda req: None
+        adders = []
+        base_adder = adder_class
+
+        def make_adder(*args, **kwargs):
+            a = base_adder(*args, **kwargs)
+            adders.append(a)
+            return a
+
+        s.get_prefill_adder_class = lambda: make_adder
+        orig_plan = s.schedule_planner.chunk_share_plan
+        allows_calls = []
+
+        def wrapped_plan(*args, **kwargs):
+            plan = orig_plan(*args, **kwargs)
+            if plan is None:
+                return None
+            orig_allows = plan.allows
+
+            def spy_allows(*a, **kw):
+                allows_calls.append(a[0])
+                return orig_allows(*a, **kw)
+
+            return SimpleNamespace(floor_tokens=plan.floor_tokens, allows=spy_allows)
 
         def capture(can_run_list, *args, **kwargs):
             raise _BatchBuilt(list(can_run_list))
@@ -216,98 +249,82 @@ class TestHeldRowAdmission(CustomTestCase):
             patch("sglang.srt.managers.scheduler.set_time_batch"),
             patch.object(
                 s.schedule_planner,
-                "fits_shared_chunk",
-                wraps=s.schedule_planner.fits_shared_chunk,
-            ) as fits,
+                "chunk_share_plan",
+                side_effect=wrapped_plan,
+            ),
         ):
             with self.assertRaises(_BatchBuilt) as built:
                 s._get_new_batch_prefill_raw(
                     prefill_delayer_single_pass=None,
                     running_batch=ScheduleBatch(reqs=running),
                 )
-        return s, chunk, built.exception.args[0], fits
+        return s, chunk, built.exception.args[0], adders[0], allows_calls
 
     def test_chunk_share_passes_over_a_request_too_long_to_join(self):
-        """Under chunk sharing, a request too long for what the continuing chunk
-        leaves keeps its queue place and no longer blocks a shorter one behind it."""
         cold = _Req(holds_row=False, input_len=200000)
         turn = _Req(holds_row=False, input_len=500)
-        s, chunk, built, _ = self._shared_pass([cold, turn])
+        s, chunk, built, adder, _ = self._shared_pass([cold, turn])
         self.assertEqual(built, [chunk, turn])
+        self.assertEqual(adder.expanded_tokens, 2048 - 500)
         self.assertEqual(list(s.waiting_queue), [cold])
 
     def test_chunk_share_pass_over_is_bounded(self):
-        """The pass-over ends where no later request can join: under a page left
-        in the pass, or past the requests the chunk cap reserved room for, so a
-        capped pass does not walk a long waiting queue."""
-
         class _UnderAPageAdder(_SharingAdder):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                self.rem_chunk_tokens = 32
+                self.rem_chunk_tokens = 1568
 
         def cold():
             return _Req(holds_row=False, input_len=200000)
 
+        short = _Req(holds_row=False, input_len=512)
         turn = _Req(holds_row=False, input_len=500)
         window = WAITING_QUEUE_PREFIX_MATCH_MAX
-        for name, waiting, kwargs, checks in [
+        for name, waiting, kwargs, expected_admitted, checks in [
             (
                 "past the scan window",
                 [*(cold() for _ in range(window)), turn],
                 {},
+                [],
                 window,
             ),
             (
                 "under a page left",
-                [cold(), cold(), turn],
+                [short, cold(), cold(), turn],
                 dict(adder_class=_UnderAPageAdder, page_size=64),
-                1,
+                [short],
+                2,
             ),
         ]:
             with self.subTest(name):
-                s, chunk, built, fits = self._shared_pass(waiting, **kwargs)
-                self.assertEqual(built, [chunk])
-                self.assertEqual(fits.call_count, checks)
-                self.assertEqual(list(s.waiting_queue), waiting)
-
-    def test_chunk_cap_counts_only_requests_that_can_join(self):
-        """The continuing chunk is capped for at most as many waiting requests
-        as admission can still add: none once the rows are full or the KV budget
-        admits no one, so such a pass is not capped for nothing."""
-
-        class _NoTokenAdder(_Adder):
-            def budget_state(self):
-                return AddReqResult.NO_TOKEN
-
-        for num_running, adder_class, expected in [
-            (2, _Adder, 1),
-            (3, _Adder, 0),
-            (2, _NoTokenAdder, 0),
-        ]:
-            with self.subTest(running=num_running, adder=adder_class.__name__):
-                running = [_Req(holds_row=True) for _ in range(num_running)]
-                s = self._scheduler(
-                    running, _Req(holds_row=True), [_Req(False)], adder_class
+                s, chunk, built, adder, allows_calls = self._shared_pass(
+                    waiting, **kwargs
                 )
-                with (
-                    get_context().override_server_args(
-                        pp_max_micro_batch_size=NUM_ROWS
-                    ),
-                    patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
-                    patch("sglang.srt.managers.scheduler.set_time_batch"),
-                ):
-                    try:
-                        s._get_new_batch_prefill_raw(
-                            prefill_delayer_single_pass=None,
-                            running_batch=ScheduleBatch(reqs=running),
-                        )
-                    except _BatchBuilt:
-                        pass
-                kwargs = s.schedule_planner.next_chunk_tokens.call_args.kwargs
-                self.assertEqual(kwargs["join_slots"], expected)
-                # The KV check is the adder's, bound to the continuing chunk.
-                self.assertTrue(kwargs["kv_admits"](_Req(holds_row=False)))
+                self.assertEqual(built, [chunk, *expected_admitted])
+                self.assertEqual(len(allows_calls), checks)
+                self.assertEqual(
+                    list(s.waiting_queue),
+                    [r for r in waiting if r not in expected_admitted],
+                )
+
+    def test_chunk_share_expands_to_full_pass_when_no_waiter_can_join(self):
+        class _NoTokenAdder(_SharingAdder):
+            def add_one_req(
+                self, req, has_chunked_req, truncation_align_size, *, match
+            ):
+                return PrefillOutcome(
+                    admitted=False, scan_verdict=AddReqResult.NO_TOKEN
+                )
+
+        turn = _Req(holds_row=False, input_len=500)
+        for name, kwargs in [
+            ("rows full", dict(num_running=3)),
+            ("kv refuses", dict(adder_class=_NoTokenAdder)),
+        ]:
+            with self.subTest(name):
+                _, chunk, built, adder, _ = self._shared_pass([turn], **kwargs)
+                self.assertEqual(built, [chunk])
+                self.assertEqual(adder.expanded_tokens, 2048)
 
     def test_prefill_keeps_input_embeds_separate_from_token_ids(self):
         for first_embeds, bidir_len, resumed in (

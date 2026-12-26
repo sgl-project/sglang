@@ -6057,8 +6057,6 @@ class TestPrefillChunkShareArgs(CustomTestCase):
         return resolving_view(args)
 
     def test_rejected_before_the_scheduler_starts(self):
-        """The engine checks the flag up front, not after each scheduler has
-        loaded the model and built its schedule policy."""
         for kwargs in (
             dict(prefill_chunk_share_min_tokens=-1),
             dict(
@@ -6071,7 +6069,6 @@ class TestPrefillChunkShareArgs(CustomTestCase):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 self.check(**kwargs)
         self.check(prefill_chunk_share_min_tokens=1024)
-        # With the small class or age caps it is the chunked prompt's floor.
         for tiers in (
             dict(shortest_prefill_small_bypass_tokens=16384),
             dict(shortest_prefill_age_cap_s=120.0),
@@ -6084,9 +6081,6 @@ class TestPrefillChunkShareArgs(CustomTestCase):
                 )
 
     def test_age_cap_defaults_on_only_under_shortest_prefill_first(self):
-        """Unset, the soft age cap bounds every wait under shortest-prefill-first,
-        within a hard cap set alone; it stays off where the caps would be
-        rejected, so a default setup never fails validation."""
         spf = dict(schedule_policy="shortest-prefill-first")
         for kwargs, cap in [
             (spf, 240.0),

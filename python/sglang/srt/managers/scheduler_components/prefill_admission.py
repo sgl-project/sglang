@@ -40,12 +40,10 @@ from enum import Enum, auto
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
-    Callable,
     Dict,
     List,
     Mapping,
     Optional,
-    Sequence,
     Tuple,
     Union,
 )
@@ -151,25 +149,14 @@ class AddReqResult(Enum):
     UNSCHEDULABLE = auto()
 
 
-class _CommittedChunkCharge(msgspec.Struct, frozen=True):
-    """What a committed chunk and the requests beside it charge the memory check."""
-
-    extend: int
-    total: int
-    new_tokens: int
-    input_tokens: int
-    state_slots: int
-    request_rows: int
-
-    def plus(self, other: _CommittedChunkCharge) -> _CommittedChunkCharge:
-        return _CommittedChunkCharge(
-            extend=self.extend + other.extend,
-            total=self.total + other.total,
-            new_tokens=self.new_tokens + other.new_tokens,
-            input_tokens=self.input_tokens + other.input_tokens,
-            state_slots=self.state_slots + other.state_slots,
-            request_rows=self.request_rows + other.request_rows,
-        )
+class _ChunkedHold(msgspec.Struct, frozen=True, kw_only=True):
+    req: Req
+    new_len: int
+    compute_charge: int
+    cost: PrefillCost
+    shard_block_pages: int
+    shard_chunk_pages: int
+    mm_patches: int = 0
 
 
 class PrefillOutcome(msgspec.Struct, frozen=True, kw_only=True):
@@ -284,6 +271,7 @@ class PrefillAdder:
         self._running_decode_tokens: Optional[float] = None
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
+        self._chunked_hold: Optional[_ChunkedHold] = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted. A
         # skipped one does not wait.
@@ -575,6 +563,13 @@ class PrefillAdder:
             )
         )
 
+    def _compute_charge(self, extend_input_len: int, replay_len: int = 0) -> int:
+        return (
+            extend_input_len
+            if self.cuts.exact_fill
+            else self.ceil_paged_tokens(extend_input_len)
+        ) + replay_len
+
     def _update_prefill_budget(
         self,
         prefix_len: int,
@@ -585,11 +580,7 @@ class PrefillAdder:
     ) -> None:
         """Reserve the selected KV write. Replay needs compute alone, as
         does a block whose fixed-pool rows are already resident."""
-        compute_charge = (
-            extend_input_len
-            if self.cuts.exact_fill
-            else self.ceil_paged_tokens(extend_input_len)
-        ) + replay_len
+        compute_charge = self._compute_charge(extend_input_len, replay_len)
         if cost is not None:
             self.memory_budget.reserve(cost)
         self.rem_input_tokens -= compute_charge
@@ -737,15 +728,121 @@ class PrefillAdder:
         """Add the unfinished chunked request's next chunk; returns it while it is
         unfinished. A 0-token chunk is a skip: it runs nothing and holds its rest;
         a chunk that finds no room waits and closes this pass."""
+        committed = self._commit_chunked_req(req, chunk_tokens, truncation_align_size)
+        if committed is None:
+            self.chunked_req_waits = True
+            return req
+        rest, _ = committed
+        return req if rest else None
+
+    @capacity_decision
+    def hold_chunked_req(
+        self,
+        req: Req,
+        floor_tokens: int,
+        truncation_align_size: Optional[int] = None,
+    ) -> Optional[Req]:
+        """Reserve unfinished KV and floor before scanning waiters; pair with expand_chunked_req."""
+        assert floor_tokens > 0
+        committed = self._commit_chunked_req(req, floor_tokens, truncation_align_size)
+        if committed is None:
+            self.chunked_req_waits = True
+            return req
+        rest, hold = committed
+        if rest:
+            self._chunked_hold = hold
+            return req
+        return None
+
+    @capacity_decision
+    def expand_chunked_req(
+        self,
+        truncation_align_size: Optional[int] = None,
+    ) -> Optional[Req]:
+        hold = self._chunked_hold
+        if hold is None:
+            return None
+        self._chunked_hold = None
+        req = hold.req
+        if self.chunk_budget(req) <= 0:
+            return req
+
+        self.memory_budget.unreserve(hold.cost)
+        self.rem_input_tokens += hold.compute_charge
+        if self.rem_block_tokens is not None:
+            self.rem_block_tokens += hold.compute_charge
+        elif self.has_chunk_budget:
+            self.rem_chunk_tokens += hold.compute_charge
+        self.log_input_tokens -= hold.new_len
+        if req.retracted_stain:
+            self.reprocessed_log_input_tokens -= hold.new_len
+        self.kv_shard_block_bound_pages -= hold.shard_block_pages
+        self.kv_shard_chunk_pages -= hold.shard_chunk_pages
+        if self.remaining_mm_patches is not None:
+            self.remaining_mm_patches += hold.mm_patches
+        self.can_run_list.remove(req)
+        self.counted_reqs.remove(req)
+
+        target = max(hold.new_len, self.chunk_budget(req))
+        committed = self._commit_chunked_req(
+            req,
+            target,
+            truncation_align_size,
+            min_new_len=hold.new_len,
+        )
+        if committed is None:
+            # Restore the floor directly: DecodeProjection waiters can leave
+            # remaining_total below hold.new_len, or MM/tile/scratch limits can reject expand.
+            self.memory_budget.reserve(hold.cost)
+            self.rem_input_tokens -= hold.compute_charge
+            if self.rem_block_tokens is not None:
+                self.rem_block_tokens -= hold.compute_charge
+            elif self.has_chunk_budget:
+                self.rem_chunk_tokens -= hold.compute_charge
+            self.log_input_tokens += hold.new_len
+            if req.retracted_stain:
+                self.reprocessed_log_input_tokens += hold.new_len
+            self.kv_shard_block_bound_pages += hold.shard_block_pages
+            self.kv_shard_chunk_pages += hold.shard_chunk_pages
+            if self.remaining_mm_patches is not None:
+                self.remaining_mm_patches -= hold.mm_patches
+            req.extend_end = req.prefix_len + hold.new_len
+            self.can_run_list.insert(0, req)
+            self.counted_reqs.insert(0, req)
+            return req
+        rest, _ = committed
+        return req if rest else None
+
+    def _commit_chunked_req(
+        self,
+        req: Req,
+        chunk_tokens: int,
+        truncation_align_size: Optional[int],
+        *,
+        min_new_len: int = 0,
+    ) -> Optional[Tuple[int, _ChunkedHold]]:
+        expanding = min_new_len > 0
         if chunk_tokens == 0:
             # Its rest is priced at the chunks later passes will cut it into.
             new_len, chunk_limit = 0, self.chunk_budget(req)
         else:
-            fit = self._fit_next_chunk(req, chunk_tokens, truncation_align_size)
+            fit = self._fit_next_chunk(
+                req,
+                chunk_tokens,
+                truncation_align_size,
+                negotiate_delayer=not expanding,
+            )
             if fit is None:
-                self.chunked_req_waits = True
-                return req
+                return None
             new_len, chunk_limit = fit
+            if expanding and (
+                new_len <= min_new_len
+                or not self.mm_patches_fit(
+                    req, req.prefix_len, req.prefix_len + new_len
+                )
+                or self._check_prefill_tile_budget(new_len) is not None
+            ):
+                return None
         rest = len(req.full_untruncated_fill_ids) - req.prefix_len - new_len
         slot_reserve = self.memory_budget.request_slot_reserve(
             req, extend_input_len=new_len
@@ -768,27 +865,57 @@ class PrefillAdder:
             and slot_reserve
             and not self.memory_budget.can_allocate_prefill(cost)
         ):
-            self.chunked_req_waits = True
-            return req
-        req.extend_end = req.prefix_len + new_len
+            return None
+        block_before = self.kv_shard_block_bound_pages
+        chunk_before = self.kv_shard_chunk_pages
         if new_len:
-            # The continuing chunk must fit. Keep reservation outside assert for -O.
             reserved = self._kv_shard_reserve_scratch(
                 prefix_len=req.prefix_len, extend_len=new_len
             )
             if not reserved:
+                if expanding:
+                    return None
                 raise RuntimeError(
                     "chunked request exceeds the sharded assembly scratch"
                 )
-            self._admit(req)
+        req.extend_end = req.prefix_len + new_len
+        mm_patches = (
+            req.multimodal_inputs.vit_patch_tokens(req.prefix_len, req.extend_end)
+            if new_len
+            and self.remaining_mm_patches is not None
+            and req.multimodal_inputs is not None
+            else 0
+        )
+        if new_len:
+            if expanding:
+                if self.remaining_mm_patches is not None:
+                    self.remaining_mm_patches -= mm_patches
+                self.can_run_list.insert(0, req)
+                self.counted_reqs.insert(0, req)
+            else:
+                self._admit(req)
         else:
             self.counted_reqs.append(req)
         # Earlier chunks have already counted this prefix as a cache hit.
         self._update_prefill_budget(0, new_len, cost, req.retracted_stain)
-        return req if rest else None
+        hold = _ChunkedHold(
+            req=req,
+            new_len=new_len,
+            compute_charge=self._compute_charge(new_len),
+            cost=cost,
+            shard_block_pages=self.kv_shard_block_bound_pages - block_before,
+            shard_chunk_pages=self.kv_shard_chunk_pages - chunk_before,
+            mm_patches=mm_patches,
+        )
+        return rest, hold
 
     def _fit_next_chunk(
-        self, req: Req, chunk_tokens: int, truncation_align_size: Optional[int]
+        self,
+        req: Req,
+        chunk_tokens: int,
+        truncation_align_size: Optional[int],
+        *,
+        negotiate_delayer: bool = True,
     ) -> Optional[Tuple[int, int]]:
         """The next chunk's length and the limit admission chose for it; None
         when it finds no room this pass. Past the first memory check it
@@ -812,7 +939,7 @@ class PrefillAdder:
 
         # A mid-chunk rank prefills this pass regardless of the delayer
         # verdict, so report prefillable=True and ignore the result.
-        if self.prefill_delayer_single_pass is not None:
+        if negotiate_delayer and self.prefill_delayer_single_pass is not None:
             self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
                 local_prefillable=True,
                 running_batch=self.running_batch.batch_size(),
@@ -1245,89 +1372,6 @@ class PrefillAdder:
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self.memory_budget.state_slots_with_load_back(req)
-
-    @capacity_decision
-    def admits_beside_committed_chunk(
-        self, chunked_req: Req, joiners: Sequence[Req]
-    ) -> bool:
-        """Whether `joiners` would still pass the memory check once
-        `chunked_req`'s whole rest and decode are committed, as a capped
-        continuing chunk commits them. Each is priced as `_prefill_charge` and
-        `_check_prefill_budget` price it, state slots and request rows included,
-        but in one check, so it estimates admission's one-by-one checks."""
-        charge = self._committed_chunk_charge(chunked_req)
-        for req in joiners:
-            charge = charge.plus(self._joiner_charge(req))
-        return self._admits_charge(charge)
-
-    def committed_chunk_probe(self, chunked_req: Req) -> Callable[[Req], bool]:
-        """`probe(req)` is `admits_beside_committed_chunk` for req and the
-        requests the probe admitted before it; it prices each request once."""
-        admitted = self._committed_chunk_charge(chunked_req)
-
-        @capacity_decision
-        def probe(req: Req) -> bool:
-            nonlocal admitted
-            charge = admitted.plus(self._joiner_charge(req))
-            if not self._admits_charge(charge):
-                return False
-            admitted = charge
-            return True
-
-        return probe
-
-    def _committed_chunk_charge(self, chunked_req: Req) -> _CommittedChunkCharge:
-        input_tokens = len(chunked_req.full_untruncated_fill_ids)
-        rest = input_tokens - chunked_req.prefix_len
-        decode = self._remaining_decode_tokens(chunked_req)
-        chunk_total, state_slots = self._prefill_charge(
-            chunked_req, input_tokens, decode
-        )
-        # The commit pages the rest.
-        extend = self.ceil_paged_tokens(rest)
-        return _CommittedChunkCharge(
-            extend=extend,
-            total=chunk_total - rest + extend,
-            new_tokens=decode,
-            input_tokens=input_tokens,
-            state_slots=state_slots,
-            request_rows=self.memory_budget.request_rows(chunked_req),
-        )
-
-    def _joiner_charge(self, req: Req) -> _CommittedChunkCharge:
-        # A waiting request's fill ids are built only when admission reaches it.
-        prompt = len(req.origin_input_ids) + len(req.output_ids)
-        uncached = prompt - req.prefix_len
-        new_tokens = self._remaining_decode_tokens(req)
-        return _CommittedChunkCharge(
-            extend=uncached,
-            total=uncached
-            + new_tokens
-            + self.per_req_token_overhead
-            + self.memory_budget.request_slot_reserve(req, extend_input_len=uncached),
-            new_tokens=new_tokens,
-            input_tokens=prompt,
-            state_slots=self.memory_budget.state_slots_with_load_back(req),
-            request_rows=self.memory_budget.request_rows(req),
-        )
-
-    def _admits_charge(self, charge: _CommittedChunkCharge) -> bool:
-        # A refusal records its verdict on the budget; a probe must not.
-        unschedulable = self.memory_budget.unschedulable
-        # At the pass's chunk limit, as the commit prices the rest's window rows;
-        # admitting at a smaller limit would cut a joiner, so it is a refusal.
-        admitted, _ = self.memory_budget.check_prefill(
-            extend_input_len=charge.extend,
-            total_tokens=charge.total,
-            max_new_tokens=charge.new_tokens,
-            input_tokens=charge.input_tokens,
-            chunk_limit=self.rem_chunk_tokens,
-            state_slots=charge.state_slots,
-            request_rows=charge.request_rows,
-            allow_smaller_chunk=False,
-        )
-        self.memory_budget.unschedulable = unschedulable
-        return admitted
 
     def _select_prefill_admission(
         self,

@@ -287,9 +287,14 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policies.planner import (
     WAITING_QUEUE_PREFIX_MATCH_MAX,
+    ChunkSharePlan,
     SchedulePlanner,
 )
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
+from sglang.srt.managers.schedule_policies.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+    consensus_wall_time,
+)
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -384,10 +389,6 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
-from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
-    ShortestPrefillTiers,
-    consensus_wall_time,
-)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
@@ -4877,8 +4878,6 @@ class Scheduler(
                 return
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
-            # A retracted request's age caps count from its return, not its first stay.
-            req.prefill_queue_clock = None
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -5556,28 +5555,6 @@ class Scheduler(
 
         return res
 
-    def _continuing_chunk_join_slots(
-        self, *, running_batch: ScheduleBatch, adder: PrefillAdder, chunked_req: Req
-    ) -> int:
-        """How many waiting requests admission could add beside the continuing
-        chunk this pass, before any is priced: 0 when no request slot is free or
-        the KV budget admits none, so a pass no one can share is not capped."""
-        if self.enable_priority_preemption:
-            # Preemption can free slots and KV, so any waiting request may join.
-            return len(self.waiting_queue)
-        if running_batch.batch_is_full or adder.budget_state() == AddReqResult.NO_TOKEN:
-            return 0
-        admitted = [*adder.counted_reqs, chunked_req]
-        slots = self.get_num_allocatable_reqs(
-            len(running_batch.reqs),
-            running_batch=running_batch,
-            num_held_rows=sum(r.kv.holds_kv for r in admitted),
-            admitted_reqs=admitted,
-        ) - len(admitted)
-        if (cap := get_schedule().prefill_max_requests) is not None:
-            slots = min(slots, cap - len(admitted))
-        return max(slots, 0)
-
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
@@ -5707,6 +5684,11 @@ class Scheduler(
         self._ack_waiting_health_checks()
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
+        consensus_now = (
+            consensus_wall_time((self.attn_tp_cpu_group, self.attn_cp_cpu_group))
+            if self.schedule_planner.needs_consensus_clock and self.waiting_queue
+            else None
+        )
         self.waiting_queue.reorder(
             self.schedule_planner.calc_priority(
                 self.waiting_queue,
@@ -5717,13 +5699,7 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
-                consensus_now=(
-                    consensus_wall_time(
-                        (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
-                    )
-                    if self.schedule_planner.needs_consensus_clock
-                    else None
-                ),
+                consensus_now=consensus_now,
             )
         )
 
@@ -5749,6 +5725,7 @@ class Scheduler(
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        chunk_share_plan = None
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
@@ -5759,14 +5736,29 @@ class Scheduler(
                     chunk_tokens,
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
-                    join_slots=self._continuing_chunk_join_slots(
-                        running_batch=running_batch,
-                        adder=adder,
-                        chunked_req=resumed_req,
-                    ),
-                    kv_admits=adder.committed_chunk_probe(resumed_req),
                 )
-            if (
+                if chunk_tokens > 0:
+                    chunk_share_plan = self.schedule_planner.chunk_share_plan(
+                        resumed_req,
+                        self.waiting_queue,
+                        chunk_tokens,
+                        self.page_size,
+                        now=consensus_now,
+                    )
+            if chunk_share_plan is not None:
+                if (
+                    adder.hold_chunked_req(
+                        resumed_req,
+                        chunk_share_plan.floor_tokens,
+                        self.truncation_align_size,
+                    )
+                    is None
+                ):
+                    move([resumed_req], self.prefill_launched_reqs)
+                    chunk_share_plan = None
+                elif adder.chunked_req_waits:
+                    chunk_share_plan = None
+            elif (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size
                 )
@@ -5789,7 +5781,14 @@ class Scheduler(
                 scan=scan,
                 waiting_held_rows=waiting_held_rows,
                 running_loras=running_loras,
+                chunk_share_plan=chunk_share_plan,
             )
+
+        if (
+            chunk_share_plan is not None
+            and adder.expand_chunked_req(self.truncation_align_size) is None
+        ):
+            move([resumed_req], self.prefill_launched_reqs)
 
         return self._finish_prefill_batch(
             adder=adder,
@@ -5934,6 +5933,7 @@ class Scheduler(
         scan: PrefillScan,
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
+        chunk_share_plan: Optional[ChunkSharePlan] = None,
     ) -> None:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
@@ -5976,17 +5976,12 @@ class Scheduler(
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
-            # Chunk sharing passes over a request too long for what the continuing
-            # chunk left this pass, instead of ending admission at it.
-            if (
-                self.chunked_req is not None
-                and not self.schedule_planner.fits_shared_chunk(
-                    req, adder.rem_chunk_tokens, self.page_size
-                )
+            if chunk_share_plan is not None and not chunk_share_plan.allows(
+                req, adder.rem_chunk_tokens, self.page_size
             ):
                 passed_over += 1
-                # Under a page left, no request fits; and the cap reserved room
-                # only within the sharer's scan window, so the walk ends there.
+                # Under a page left, no request fits; and pass-over stays within
+                # the prefix-match scan window.
                 if (
                     adder.rem_chunk_tokens < self.page_size
                     or passed_over >= WAITING_QUEUE_PREFIX_MATCH_MAX

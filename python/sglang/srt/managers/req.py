@@ -1811,6 +1811,8 @@ class Req(ReqDllmMixin):
         self.extend_end = None
         self.is_retracted = True
         self.retracted_stain = True
+        # A retracted request's age caps count from its return, not its first stay.
+        self.prefill_queue_clock = None
         self.input_token_logprobs = None
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None

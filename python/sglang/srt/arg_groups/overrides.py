@@ -2398,8 +2398,6 @@ DEFAULT_SHORTEST_PREFILL_AGE_CAP_S = 240.0
 
 @register_post_process
 def _shortest_prefill_age_cap_default(view: Any) -> dict:
-    """Cap waits under shortest-prefill-first unless the user set the cap, or
-    the aging factor bounds them, or the caps do not support the setup."""
     if view.shortest_prefill_age_cap_s is not None:
         return {}
     if (

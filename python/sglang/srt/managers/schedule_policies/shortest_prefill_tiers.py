@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence
 
 import msgspec
 import torch
@@ -16,11 +16,6 @@ REST = 3
 
 
 class ShortestPrefillTiers(msgspec.Struct, frozen=True, kw_only=True):
-    """Shortest-prefill-first with a small class and age caps. Admission order:
-    requests that waited `hard_age_s`, oldest first; then requests with at most
-    `small_tokens` uncached tokens, shortest first; then requests that waited
-    `soft_age_s`, oldest first; then the rest, shortest uncached first."""
-
     small_tokens: int = 0
     soft_age_s: float = 0.0
     hard_age_s: float = math.inf
@@ -30,9 +25,10 @@ class ShortestPrefillTiers(msgspec.Struct, frozen=True, kw_only=True):
         cls,
         *,
         small_tokens: int,
-        soft_age_s: float,
+        soft_age_s: Optional[float],
         hard_age_s: Optional[float],
     ) -> Optional[ShortestPrefillTiers]:
+        soft_age_s = soft_age_s or 0.0
         if not small_tokens and not soft_age_s:
             return None
         if not soft_age_s:
@@ -52,9 +48,7 @@ class ShortestPrefillTiers(msgspec.Struct, frozen=True, kw_only=True):
 
     def rank(
         self, *, work: int, entered: Optional[float], now: Optional[float]
-    ) -> Tuple[int, float]:
-        """(class, key) for uncached `work` tokens; lower goes first. Aged classes
-        key on the queue-entry clock, the others on the work."""
+    ) -> tuple[int, float]:
         waited = 0.0
         if self.uses_clock and entered is not None and now is not None:
             waited = now - entered
@@ -67,12 +61,10 @@ class ShortestPrefillTiers(msgspec.Struct, frozen=True, kw_only=True):
         return (REST, work)
 
 
-def consensus_wall_time(groups: Sequence[dist.ProcessGroup]) -> float:
-    """The max of time.time() over the ranks of `groups`, so every rank that
-    shares a waiting queue sees the same age and builds the same batch. Every
-    rank must call this in the same scheduling pass."""
+def consensus_wall_time(groups: Sequence[Optional[dist.ProcessGroup]]) -> float:
+    """Max wall clock across groups; every rank must call in the same scheduling pass."""
     now = torch.tensor([time.time()], dtype=torch.float64)
     for group in groups:
-        if dist.get_world_size(group) > 1:
+        if group is not None and dist.get_world_size(group) > 1:
             dist.all_reduce(now, op=dist.ReduceOp.MAX, group=group)
     return float(now.item())
