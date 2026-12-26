@@ -2569,6 +2569,64 @@ class TestGptOssDetector(unittest.TestCase):
     def test_get_model_structural_tag(self):
         _check_structural_tags(self, "search")
 
+    def test_dotted_tool_name_is_kept_whole(self):
+        """Only the leading "functions." is stripped; a dotted name never resolves to its last part."""
+        args = '{"city":"Paris"}'
+        cases = [
+            ("functions.weather.get", ["weather.get", "get"], "weather.get"),
+            # Only "get" is offered, so the call to weather.get must not reach it.
+            ("functions.weather.get", ["get"], None),
+            ("weather.get", ["weather.get"], "weather.get"),
+        ]
+        for recipient, tool_names, expected_name in cases:
+            tools = [
+                function_tool(
+                    name=name,
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                )
+                for name in tool_names
+            ]
+            header = (
+                "<|start|>assistant<|channel|>commentary to="
+                f"{recipient} <|constrain|>json<|message|>"
+            )
+            expected = (
+                [] if expected_name is None else [(0, expected_name, {"city": "Paris"})]
+            )
+            # Cut inside the tool name and the arguments; special tokens stay whole.
+            name_cut = header.index("to=") + 3 + len(recipient) // 2
+            chunks = [
+                "<|channel|>analysis<|message|>Need a tool.<|end|>",
+                header[:name_cut],
+                header[name_cut:],
+                args[:5],
+                args[5:],
+                "<|call|>",
+            ]
+
+            with self.subTest(recipient=recipient, tools=tool_names, stream=False):
+                result = GptOssDetector().detect_and_parse("".join(chunks), tools)
+                self.assertEqual(
+                    [
+                        (c.tool_index, c.name, json.loads(c.parameters))
+                        for c in result.calls
+                    ],
+                    expected,
+                )
+
+            with self.subTest(recipient=recipient, tools=tool_names, stream=True):
+                _, calls, _ = _collect_indexed_stream(GptOssDetector(), tools, chunks)
+                self.assertEqual(
+                    [
+                        (index, call["name"], json.loads(call["parameters"]))
+                        for index, call in sorted(calls.items())
+                    ],
+                    expected,
+                )
+
 
 def _glm_weather_tool():
     return function_tool(
