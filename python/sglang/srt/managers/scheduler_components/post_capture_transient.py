@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -54,11 +54,28 @@ class _ProbeTreeCache(SimpleNamespace):
         pass
 
 
-def _backed_prefix_ctx(model_runner, num_tokens: int):
-    pool = getattr(model_runner, "token_to_kv_pool", None)
-    if pool is not None and getattr(pool, "post_capture_active", False):
-        return pool.backed_prefix_view(num_tokens)
-    return nullcontext()
+def _all_runners(scheduler: Scheduler) -> list:
+    runners = [scheduler.tp_worker.model_runner]
+    if scheduler.draft_worker is not None:
+        runners.extend(scheduler.draft_worker.draft_model_runners())
+    return runners
+
+
+def _post_capture_kv_pools(runners) -> list:
+    pools = {}
+    for runner in runners:
+        pool = runner.token_to_kv_pool
+        if pool is not None and pool.post_capture_active:
+            pools.setdefault(id(pool.backing_owner), pool)
+    return list(pools.values())
+
+
+@contextmanager
+def _backed_prefix_ctx(runners, num_tokens: int):
+    with ExitStack() as stack:
+        for pool in _post_capture_kv_pools(runners):
+            stack.enter_context(pool.backed_prefix_view(num_tokens))
+        yield
 
 
 def _back_used_slots(
@@ -75,12 +92,9 @@ def _back_used_slots(
         new_pages = len(batch.reqs) * -(-ahead // page_size)
     rows = batch.req_to_token_pool.req_to_token[batch.req_pool_indices]
     num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
-    runners = [scheduler.tp_worker.model_runner]
-    if scheduler.draft_worker is not None:
-        runners += list(scheduler.draft_worker.draft_kv_runners())
-    for runner in runners:
-        if runner.token_to_kv_pool.post_capture_active:
-            runner.token_to_kv_pool.ensure_backed_tokens(num_tokens)
+    runners = _all_runners(scheduler)
+    for pool in _post_capture_kv_pools(runners):
+        pool.ensure_backed_tokens(num_tokens)
     seen_backings = set()
     for runner in runners:
         req_pool = getattr(runner, "req_to_token_pool", None)
@@ -114,12 +128,7 @@ def _backed_slots_ctx(
     scheduler: Scheduler, batch: ScheduleBatch, decode_step: bool = False
 ):
     num_tokens = _back_used_slots(scheduler, batch, decode_step=decode_step)
-    runners = [scheduler.tp_worker.model_runner]
-    if scheduler.draft_worker is not None:
-        runners += list(scheduler.draft_worker.draft_kv_runners())
-    with ExitStack() as stack:
-        for runner in runners:
-            stack.enter_context(_backed_prefix_ctx(runner, num_tokens))
+    with _backed_prefix_ctx(_all_runners(scheduler), num_tokens):
         yield
 
 
@@ -256,7 +265,7 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
         else None
     )
     page_size = getattr(getattr(model_runner, "token_to_kv_pool", None), "page_size", 1)
-    with _backed_prefix_ctx(model_runner, page_size):
+    with _backed_prefix_ctx((model_runner,), page_size):
         prefill = _peak_growth(
             lambda: model_runner.replay_post_capture_shape("prefill")
         )
@@ -270,7 +279,7 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
         # the 1-token-extend view: grammar, logprobs, speculative decoding, a2a
         # MoE, SSM state) makes every rank run that step eagerly, so the eager
         # chunk is a served shape too.
-        with _backed_prefix_ctx(model_runner, page_size):
+        with _backed_prefix_ctx((model_runner,), page_size):
             eager_prefill = _peak_growth(
                 lambda: model_runner.replay_post_capture_shape(
                     "prefill", replay_graph=False
