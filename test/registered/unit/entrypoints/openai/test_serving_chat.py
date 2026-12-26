@@ -18,7 +18,9 @@ import json
 import sys
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
+from threading import Barrier
 from typing import Optional
 from unittest.mock import Mock, patch
 
@@ -357,9 +359,109 @@ class TestChatTemplateCache(CustomTestCase):
             "template_kwargs": {"enable_thinking": False},
             "encode_kwargs": {"add_special_tokens": False},
             "use_cache": True,
+            "segment_cache": self.chat._qwen4_segments,
         }
         kwargs.update(overrides)
         return self.chat._render_and_encode_chat_template(**kwargs)
+
+    def _qwen4_chat(self):
+        class Qwen4Tokenizer:
+            __module__ = "tokenization_qwen4"
+            chat_template = None
+            model = object()
+
+            def __init__(self):
+                self.calls = []
+
+            def tokenize_segment(self, text, *, allow_special=False):
+                self.calls.append((text, allow_special))
+                return [99] if allow_special else list(text.encode())
+
+            def apply_chat_template(self, messages, **kwargs):
+                ids = self.tokenize_segment("<tool_call>", allow_special=True)
+                for message in messages:
+                    ids.extend(self.tokenize_segment(message["content"]))
+                return ids
+
+        tokenizer = Qwen4Tokenizer()
+        self.tokenizer_manager.tokenizer = tokenizer
+        self.chat = OpenAIServingChat(self.tokenizer_manager, _MockTemplateManager())
+        return tokenizer
+
+    def test_qwen4_reuses_history_without_confusing_control_tokens(self):
+        tokenizer = self._qwen4_chat()
+        history = [{"role": "user", "content": "<tool_call>"}]
+        ids, _ = self._render(messages=history, use_cache=False)
+        self.assertEqual(ids, [99, *b"<tool_call>"])
+        ids.append(42)
+        history.append({"role": "user", "content": "next"})
+        ids, _ = self._render(messages=history, use_cache=False)
+        self.assertEqual(ids, [99, *b"<tool_call>next"])
+        self.assertEqual(
+            tokenizer.calls,
+            [("<tool_call>", True), ("<tool_call>", False), ("next", False)],
+        )
+        self.assertNotIn("tokenize_segment", vars(tokenizer))
+        self._render(messages=history, use_cache=False, segment_cache=None)
+        self.assertEqual(len(tokenizer.calls), 6)
+        tokenizer.model = object()
+        self._render(messages=history, use_cache=False)
+        self.assertEqual(len(tokenizer.calls), 9)
+
+    def test_qwen4_salted_requests_skip_segment_cache(self):
+        tokenizer = self._qwen4_chat()
+        for _ in range(2):
+            request = ChatCompletionRequest(
+                model="dummy",
+                messages=[{"role": "user", "content": "private"}],
+                cache_salt="tenant",
+            )
+            self.chat._apply_jinja_template(request, tools=None, is_multimodal=False)
+        self.assertEqual(tokenizer.calls.count(("private", False)), 2)
+        self.assertFalse(self.chat._qwen4_segments.cache)
+
+    def test_qwen4_segment_cache_opt_out(self):
+        with envs.SGLANG_PARALLEL_PROMPT_ENCODE.override(False):
+            tokenizer = self._qwen4_chat()
+            for _ in range(2):
+                self._render(use_cache=False)
+        self.assertEqual(len(tokenizer.calls), 4)
+
+    def test_qwen4_segment_cache_eviction_and_oversized_bypass(self):
+        tokenizer = self._qwen4_chat()
+        encode = self.chat._qwen4_segments.for_request(tokenizer).tokenize_segment
+        module = "sglang.srt.entrypoints.openai.parallel_prompt_encode"
+        with (
+            patch(module + "._SEGMENT_CACHE_MAX_TOKENS", 4),
+            patch(module + "._SEGMENT_CACHE_MAX_ENTRY_TOKENS", 2),
+        ):
+            for text in ("aa", "bb", "aa", "cc", "bb", "long", "long"):
+                self.assertEqual(encode(text), list(text.encode()))
+        self.assertEqual(
+            [text for text, _ in tokenizer.calls],
+            ["aa", "bb", "cc", "bb", "long", "long"],
+        )
+
+    def test_qwen4_concurrent_miss_counts_one_entry(self):
+        tokenizer = self._qwen4_chat()
+        barrier = Barrier(2)
+        original = tokenizer.tokenize_segment
+
+        def encode(text, *, allow_special):
+            barrier.wait(timeout=10)
+            return original(text, allow_special=allow_special)
+
+        cache = self.chat._qwen4_segments
+        with (
+            patch.object(tokenizer, "tokenize_segment", encode),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            results = list(
+                pool.map(cache.for_request(tokenizer).tokenize_segment, ["same"] * 2)
+            )
+        self.assertEqual(results, [list(b"same")] * 2)
+        self.assertEqual(cache.cached_tokens, 4)
+        self.assertEqual(cache.cached_chars, 4)
 
     def test_cache_hit_reuses_render_encode_and_returns_an_owned_id_list(self):
         first = self._render()
