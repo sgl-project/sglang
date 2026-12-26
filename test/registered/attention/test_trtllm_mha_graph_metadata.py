@@ -664,6 +664,7 @@ def test_dcp_decode_returns_lse_and_merges_base2(make_xqa_backend, monkeypatch):
     backend.decode_seq_len_splits = 8
     kernel_calls = []
     merge_calls = []
+    events = []
 
     def fake_decode(**kwargs):
         kernel_calls.append(kwargs)
@@ -673,7 +674,11 @@ def test_dcp_decode_returns_lse_and_merges_base2(make_xqa_backend, monkeypatch):
             torch.zeros(query.shape[:2], dtype=torch.float32),
         )
 
+    def fake_fixup(out, lse, kv_lens, cum_seq_lens, max_q_len):
+        events.append(("fixup", out, lse, kv_lens, cum_seq_lens, max_q_len))
+
     def fake_merge(out, lse, group, **kwargs):
+        events.append(("merge", out, lse))
         merge_calls.append((lse, group, kwargs))
         return out[:, : out.shape[1] // group.world_size]
 
@@ -686,14 +691,21 @@ def test_dcp_decode_returns_lse_and_merges_base2(make_xqa_backend, monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(trtllm_mha_backend, "cp_lse_ag_out_rs_mha", fake_merge)
+    monkeypatch.setattr(trtllm_mha_backend, "fixup_zero_kv_rows", fake_fixup)
 
     batch_size, num_heads, head_dim = 2, 16, 256
+    # Rank 1 owns no key of a one-token request: its rows must be neutralised
+    # before the cross-rank merge.
+    local_lens = torch.tensor([0, 513], dtype=torch.int32)
+    backend.forward_metadata = SimpleNamespace(
+        cu_seqlens_q=torch.arange(batch_size + 1, dtype=torch.int32)
+    )
     query = torch.zeros(batch_size, num_heads, head_dim, dtype=torch.bfloat16)
     output = backend._run_fixed_q_len_decode(
         query,
         (torch.empty(0), torch.empty(0)),
         torch.zeros(batch_size, 1, dtype=torch.int32),
-        torch.tensor([257, 513], dtype=torch.int32),
+        local_lens,
         bmm1_scale=0.125,
         bmm2_scale=1.0,
         window_left=-1,
@@ -708,6 +720,11 @@ def test_dcp_decode_returns_lse_and_merges_base2(make_xqa_backend, monkeypatch):
     assert call["return_lse"] is True
     assert len(merge_calls) == 1
     assert merge_calls[0][2] == {"is_lse_base_on_e": False}
+    (fixup, merge) = events
+    assert fixup[0] == "fixup" and merge[0] == "merge"
+    assert fixup[1] is merge[1] and fixup[2] is merge[2]
+    assert fixup[3] is local_lens and fixup[5] == 1
+    assert fixup[4] is backend.forward_metadata.cu_seqlens_q
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])
@@ -782,6 +799,8 @@ def test_dcp_decode_uses_graph_out_buffers_only_when_rows_fit(
         "cp_lse_ag_out_rs_mha",
         lambda out, lse, group, **kwargs: out[:, : out.shape[1] // group.world_size],
     )
+    monkeypatch.setattr(trtllm_mha_backend, "fixup_zero_kv_rows", lambda *args: None)
+    backend.forward_metadata = SimpleNamespace(cu_seqlens_q=None)
 
     def decode():
         return backend._run_fixed_q_len_decode(

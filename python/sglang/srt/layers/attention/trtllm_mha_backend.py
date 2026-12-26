@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
     Q_MODE_STRIDED,
@@ -2161,6 +2162,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if self.dcp_size == 1:
                 return result
             local_out, local_lse = result
+            # A request shorter than dcp_size leaves some ranks no keys; give those
+            # rows a neutral (out=0, lse=-inf) state so the merge ignores them.
+            fixup_zero_kv_rows(
+                local_out,
+                local_lse,
+                group_seq_lens,
+                self.forward_metadata.cu_seqlens_q,
+                1,
+            )
             return cp_lse_ag_out_rs_mha(
                 local_out,
                 local_lse,
