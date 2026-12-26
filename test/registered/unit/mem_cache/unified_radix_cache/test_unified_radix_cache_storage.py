@@ -694,6 +694,98 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 self.assertEqual(hit, len(shared))
 
     @requires_hicache
+    @requires_swa
+    def test_buffer_only_unpublished_tree_points_defer_their_backup(self):
+        """SGLANG_SWA_UNPUBLISHED_TREE_POINTS: the unpublished chunk's tree
+        insert queues no L3 write; the publishing insert's backup chain stores
+        the interior points' windows, so a cold engine restores a fork there."""
+        page = self.cfg.page_size
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        wp = sw_pages * page
+        prompt_pages = 7 * sw_pages
+        if 2 * prompt_pages * page > self.cfg.kv_size:
+            self.skipTest("prompt does not fit the device pool")
+        interval = 2 * wp
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        cache.tree_core.write_through_threshold = 1
+        prompt = self._make_seq(1, prompt_pages)
+        with (
+            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
+            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+        ):
+            req, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            req.extend_end = 5 * wp
+            cache.advance_unpublished_req(req)
+            self.assertEqual(req.kv.cache_protected_len, 2 * interval)
+            self.assertFalse(cache.buffer_pipeline.pending_write_queue)
+            self.assertFalse(cache.buffer_pipeline.inflight_backup_pools)
+            req.extend_end = len(prompt)
+            finish_req(cache, req, len(prompt))
+            self._drain_buffer_writes(cache)
+            cache.sanity_check()
+
+            cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+            forked = prompt[: interval + wp // 2] + self._make_seq(90_000, 1)
+            handle = CacheRequestHandle("cold", 0)
+            cold.prefetch_from_storage(
+                handle, cold.root_node_handle(), array("q", forked), None, None
+            )
+            self._run_prefetch_to_completion(cold, handle)
+            cold.sanity_check()
+            self.assertGreaterEqual(
+                match_prefix(cold, forked).device_prefix_len, interval
+            )
+
+    @requires_hicache
+    @requires_swa
+    def test_buffer_only_unpublished_tree_points_unaligned_prompt_reaches_l3(self):
+        page = self.cfg.page_size
+        if page == 1:
+            self.skipTest("needs a partial last page")
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        wp = sw_pages * page
+        interval = 2 * wp
+        aligned = 2 * interval
+        if 2 * (aligned + page) > self.cfg.kv_size:
+            self.skipTest("prompt does not fit the device pool")
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        cache.tree_core.write_through_threshold = 1
+        prompt = self._make_seq(1, aligned // page) + [90_001]
+        with (
+            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
+            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+        ):
+            req, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            req.extend_end = len(prompt)
+            cache.advance_unpublished_req(req)
+            finish_req(cache, req, len(prompt))
+            self._drain_buffer_writes(cache)
+            cache.sanity_check()
+
+            cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+            handle = CacheRequestHandle("cold", 0)
+            cold.prefetch_from_storage(
+                handle, cold.root_node_handle(), array("q", prompt), None, None
+            )
+            self._run_prefetch_to_completion(cold, handle)
+            cold.sanity_check()
+            self.assertEqual(match_prefix(cold, prompt).device_prefix_len, aligned)
+
+    @requires_hicache
     def test_buffer_only_write_path_roundtrip(self):
         """Write path end to end: admission -> D2H staging -> storage write
         -> free. Staging and locks fully released, pages stored under every

@@ -314,7 +314,10 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         for pipeline, write_back in cases:
             with self.subTest(pipeline=pipeline is not None, write_back=write_back):
                 cache = mock.MagicMock(
-                    linker=None, buffer_pipeline=pipeline, is_write_back=write_back
+                    linker=None,
+                    buffer_pipeline=pipeline,
+                    is_write_back=write_back,
+                    _defer_backups=False,
                 )
                 UnifiedRadixCache._apply_cache_action(cache, action)
                 queue = pipeline is None and not write_back

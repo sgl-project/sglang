@@ -820,8 +820,17 @@ class TreeComponent(ABC):
         pass
 
     def free_out_of_window_slots(
-        self, req: Req, pre_len: int, insert_params: InsertParams
+        self,
+        req: Req,
+        pre_len: int,
+        insert_params: InsertParams,
+        *,
+        retain_from: Optional[int] = None,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
+        """Free the request's window rows behind ``pre_len``. ``retain_from``
+        keeps every row at or past it, ``retain_ranges`` keeps only those
+        ranges (window components only)."""
         pass
 
     def free_host_values(self, host_values: list[torch.Tensor]) -> None:
