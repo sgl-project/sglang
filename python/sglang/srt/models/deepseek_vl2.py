@@ -275,7 +275,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
         vision: nn.Module,
         projector: nn.Module,
         image_newline: torch.Tensor,
-        view_seperator: torch.Tensor,
+        view_separator: torch.Tensor,
         global_view_pos: str,
     ) -> torch.Tensor:
         """Build the final image features expected by the language model."""
@@ -353,7 +353,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
                     global_local_features = torch.cat(
                         [
                             global_features,
-                            view_seperator[None, :],
+                            view_separator[None, :],
                             local_features,
                         ]
                     )
@@ -361,7 +361,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
                     global_local_features = torch.cat(
                         [
                             local_features,
-                            view_seperator[None, :],
+                            view_separator[None, :],
                             global_features,
                         ]
                     )
@@ -383,7 +383,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
             vision=self.vision,
             projector=self.projector,
             image_newline=self.image_newline,
-            view_seperator=self.view_seperator,
+            view_separator=self.view_seperator,
             global_view_pos=self.global_view_pos,
         )
 
