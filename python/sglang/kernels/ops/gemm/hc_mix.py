@@ -1,10 +1,8 @@
 """Fused HC low-rank mix for decode-size batches.
 
-One persistent kernel replaces the five-kernel `GatedResidual._mix_compute` chain.
-One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
-the last CTA to finish resets the barrier counters,
-so a captured CUDA graph replays with them in their initial state.
-Row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
+Qwen4 BF16 on SM90 uses a fixed split-K reduction for up to 32 rows.
+Other decode shapes use the persistent kernel with one CTA per SM.
+The last CTA resets its counters for the next CUDA graph replay.
 """
 
 from __future__ import annotations
@@ -12,13 +10,94 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
 
 _FUSED_MIX_MAX_ROWS = 16
+
+
+_SM90_MIX_MAX_ROWS = 32
+
+
+def _sm90_mix_supported(x: torch.Tensor, down: torch.Tensor, up: torch.Tensor) -> bool:
+    return (
+        x.dtype == torch.bfloat16
+        and x.shape[0] <= _SM90_MIX_MAX_ROWS
+        and x.shape[1] == 8192
+        and down.shape == (256, 8192)
+        and up.shape == (8192, 256)
+        and current_arch().is_sm(9, 0)
+    )
+
+
+@triton.jit
+def _sm90_mix_down(x, down, parts, rows, M: tl.constexpr, N: tl.constexpr):
+    # Each K slice owns its output. No FP32 atomic accumulation or grid barrier.
+    chunk = tl.program_id(0)
+    block = tl.program_id(1)
+    m = tl.arange(0, M)
+    n = tl.arange(0, N) + block * N
+    k = tl.arange(0, 256) + chunk * 256
+    a = tl.load(x + m[:, None] * 8192 + k[None, :], mask=m[:, None] < rows, other=0.0)
+    b = tl.load(down + n[:, None] * 8192 + k[None, :])
+    acc = tl.dot(a, tl.trans(b))
+    tl.store(parts + (chunk * M + m[:, None]) * 256 + n[None, :], acc)
+
+
+@triton.jit
+def _sm90_mix_activate(parts, hidden, M: tl.constexpr):
+    # Keep the order of the 32 partials independent of row count and scheduling.
+    c = tl.program_id(0) * 64 + tl.arange(0, 64)
+    s = tl.arange(0, 32)
+    raw = tl.load(parts + s[:, None] * (M * 256) + c[None, :])
+    v = tl.sum(raw, axis=0) * 0.25
+    tl.store(hidden + c, v * tl.sigmoid(v))
+
+
+@triton.jit
+def _sm90_mix_up(hidden, up, x, out, rows, M: tl.constexpr):
+    j = tl.program_id(0) * 32 + tl.arange(0, 32)
+    g = tl.arange(0, 4)
+    m = tl.arange(0, M)
+    n = tl.reshape(g[:, None] * 2048 + j[None, :], (128,))
+    acc = tl.zeros((M, 128), tl.float32)
+    for start in tl.static_range(0, 256, 128):
+        r = start + tl.arange(0, 128)
+        a = tl.load(hidden + m[:, None] * 256 + r[None, :])
+        b = tl.load(up + n[:, None] * 256 + r[None, :])
+        acc = tl.dot(a, tl.trans(b), acc)
+    gate = tl.sigmoid(tl.reshape(acc, (M, 4, 32)))
+    values = tl.load(
+        x + m[:, None, None] * 8192 + g[None, :, None] * 2048 + j[None, None, :],
+        mask=m[:, None, None] < rows,
+        other=0.0,
+    ).to(tl.float32)
+    mixed = tl.sum(gate * values, axis=1) * 0.25
+    tl.store(out + m[:, None] * 2048 + j[None, :], mixed, mask=m[:, None] < rows)
+
+
+def _sm90_mix(
+    x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = x.shape[0]
+    m = 16 if rows <= 16 else 32
+    n = 32 if m == 16 else 64
+    parts = torch.empty((32, m, 256), device=x.device, dtype=torch.float32)
+    hidden = x.new_empty((m, 256))
+    out = x.new_empty((rows, 2048))
+    _sm90_mix_down[(32, 256 // n)](x, down, parts, rows, m, n, num_warps=m // 8)
+    _sm90_mix_activate[(m * 4,)](parts, hidden, m, num_warps=8)
+    _sm90_mix_up[(64,)](hidden, up, x, out, rows, m, num_warps=8)
+    # Launch replay must rebind both scratch buffers on every call.
+    return out, parts, hidden
+
+
+_sm90_mix_other_stream = replay_launches(_sm90_mix)
 
 
 @triton.jit
@@ -42,6 +121,7 @@ def _hc_mix_persistent_kernel(
     num_rows,
     num_ctas,
     inv_hc,
+    FIXED: tl.constexpr,
     ROWS: tl.constexpr,
     HC: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -53,12 +133,13 @@ def _hc_mix_persistent_kernel(
     offs_m = tl.arange(0, ROWS)
     mask_m = offs_m < num_rows
 
-    zero_span = ROWS * LOWRANK
-    offs_z = tl.arange(0, 256)
-    for z0 in range(pid * 256, zero_span, num_ctas * 256):
-        idx = z0 + offs_z
-        tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
-    _grid_barrier(counters_ptr + 0, num_ctas)
+    if not FIXED:
+        zero_span = ROWS * LOWRANK
+        offs_z = tl.arange(0, 256)
+        for z0 in range(pid * 256, zero_span, num_ctas * 256):
+            idx = z0 + offs_z
+            tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
+        _grid_barrier(counters_ptr + 0, num_ctas)
 
     offs_k = tl.arange(0, BLOCK_K)
     offs_n = tl.arange(0, BLOCK_N)
@@ -81,13 +162,35 @@ def _hc_mix_persistent_kernel(
             other=0.0,
         )
         acc = tl.dot(xt, tl.trans(w))
-        tl.atomic_add(
-            t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
-            acc,
-            mask=mask_n[None, :],
-            sem="relaxed",
-            scope="gpu",
-        )
+        if FIXED:
+            # One owner per (K chunk, row, column). Each K chunk has
+            # 256 elements and the Qwen4 8192-wide input has 32 chunks.
+            tl.store(
+                t_raw_ptr + (kc * ROWS + offs_m[:, None]) * LOWRANK + n[None, :],
+                acc,
+                mask=mask_n[None, :],
+            )
+        else:
+            tl.atomic_add(
+                t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
+                acc,
+                mask=mask_n[None, :],
+                sem="relaxed",
+                scope="gpu",
+            )
+    if FIXED:
+        _grid_barrier(counters_ptr + 0, num_ctas)
+        # Disjoint output slices. Reduce the 32 FP32 partials in a fixed
+        # tree, reusing slice zero only after reading all its partials.
+        for tile in range(pid, tl.cdiv(ROWS * LOWRANK, 64), num_ctas):
+            col = tile * 64 + tl.arange(0, 64)
+            parts = tl.load(
+                t_raw_ptr + tl.arange(0, 32)[:, None] * (ROWS * LOWRANK) + col[None, :],
+                mask=col[None, :] < ROWS * LOWRANK,
+                other=0.0,
+            )
+            total = tl.sum(parts, axis=0)
+            tl.store(t_raw_ptr + col, total, mask=col < ROWS * LOWRANK)
     _grid_barrier(counters_ptr + 1, num_ctas)
 
     offs_j = tl.arange(0, BLOCK_J)
@@ -143,6 +246,7 @@ def _hc_mix_persistent_kernel(
 
 
 _counters_cache = {}
+_sm90_eager_owner = {}
 
 
 def _get_counters(device: torch.device) -> torch.Tensor:
@@ -164,10 +268,14 @@ def _deterministic_inference() -> bool:
 
 
 def fused_hc_mix_supported(
-    hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    *,
+    hc: int | None = None,
+    hs: int | None = None,
 ) -> bool:
-    # The persistent kernel accumulates the down projection with
-    # device-scope atomics, so summation order varies across replays.
+    # Preserve the existing deterministic-mode fallback for all shapes.
     if _deterministic_inference():
         return False
     return (
@@ -176,12 +284,19 @@ def fused_hc_mix_supported(
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
         and w_down.dtype == hyper_input_normed.dtype
         and w_up.dtype == hyper_input_normed.dtype
-        and hyper_input_normed.shape[0] <= _FUSED_MIX_MAX_ROWS
         and hyper_input_normed.dim() == 2
         and hyper_input_normed.shape[1] % 2048 == 0
         and hyper_input_normed.is_contiguous()
         and w_down.is_contiguous()
         and w_up.is_contiguous()
+        and (
+            hyper_input_normed.shape[0] <= _FUSED_MIX_MAX_ROWS
+            or (
+                hc == 4
+                and hs == 2048
+                and _sm90_mix_supported(hyper_input_normed, w_down, w_up)
+            )
+        )
     )
 
 
@@ -193,6 +308,34 @@ def fused_hc_mix(
     hs: int,
 ) -> torch.Tensor:
     rows, k = hyper_input_normed.shape
+    if (
+        rows > 0
+        and hc == 4
+        and hs == 2048
+        and _sm90_mix_supported(hyper_input_normed, w_down, w_up)
+    ):
+        # Captured work and non-owner streams use per-call scratch. Only
+        # one stream may run the persistent kernel with these grid barriers.
+        if torch.cuda.is_current_stream_capturing():
+            return _sm90_mix(hyper_input_normed, w_down, w_up)[0]
+        device = hyper_input_normed.device
+        owner = _sm90_eager_owner.get(device)
+        if owner is None:
+            stream = torch.cuda.current_stream(device)
+            # Keep a private counter buffer on a single stream for the lifetime
+            # of the specialization, even if two host threads initialize it.
+            owner = _sm90_eager_owner.setdefault(
+                device,
+                (
+                    stream,
+                    torch.zeros(3, dtype=torch.int32, device=device),
+                    driver.active.get_current_stream,
+                ),
+            )
+        owner_stream, counters, current_stream = owner
+        if current_stream(device.index) != owner_stream.cuda_stream:
+            return _sm90_mix_other_stream(hyper_input_normed, w_down, w_up)[0]
+        return _sm90_eager(hyper_input_normed, w_down, w_up, counters)[0]
     lowrank = w_down.shape[0]
     rows_pad = 16
     device = hyper_input_normed.device
@@ -214,6 +357,7 @@ def fused_hc_mix(
         rows,
         num_ctas,
         1.0 / hc,
+        FIXED=False,
         ROWS=rows_pad,
         HC=hc,
         BLOCK_N=32,
@@ -223,3 +367,36 @@ def fused_hc_mix(
         num_warps=8,
     )
     return out
+
+
+@replay_launches
+def _sm90_eager(x, down, up, counters):
+    # Return scratch as well: the launcher records every tensor argument.
+    rows = x.shape[0]
+    pad = 16 if rows <= 16 else 32
+    partial = x.new_empty((32, pad, 256), dtype=torch.float32)
+    out = x.new_empty((rows, 2048))
+    ctas = current_arch().num_sms
+    _hc_mix_persistent_kernel[(ctas,)](
+        x,
+        down,
+        up,
+        partial,
+        out,
+        counters,
+        8192,
+        256,
+        2048,
+        rows,
+        ctas,
+        0.25,
+        FIXED=True,
+        ROWS=pad,
+        HC=4,
+        BLOCK_N=32,
+        BLOCK_K=256,
+        BLOCK_J=32,
+        BLOCK_R=64,
+        num_warps=8,
+    )
+    return out, partial
