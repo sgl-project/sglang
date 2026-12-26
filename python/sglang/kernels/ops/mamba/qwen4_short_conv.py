@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.kernels.ops.attention.fla.utils import has_packed_slots
 
 _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
 
@@ -16,6 +17,7 @@ def _qwen4_short_conv_state_kernel(
     x_ptr,
     conv_input_ptr,
     num_tokens,
+    state_slot_stride,
     CHANNELS: tl.constexpr,
     STATE_LEN: tl.constexpr,
     BLOCK_CHANNELS: tl.constexpr,
@@ -27,7 +29,8 @@ def _qwen4_short_conv_state_kernel(
     channel_mask = (token < num_tokens) & (channel < CHANNELS)
     state_mask = channel_mask & (state_col < STATE_LEN)
     state_index = tl.load(state_indices_ptr + token, mask=token < num_tokens, other=0)
-    state_base = state_index * CHANNELS * STATE_LEN
+    # int64: a slot times the slot stride can pass 2**31.
+    state_base = state_index.to(tl.int64) * state_slot_stride
     state_offset = state_base + channel * STATE_LEN + state_col
     output_base = token * CHANNELS * (STATE_LEN + 1)
     output_offset = output_base + channel * (STATE_LEN + 1) + state_col
@@ -69,7 +72,7 @@ def can_fuse_qwen4_short_conv_state(
         state.is_cuda
         and state.dtype in (torch.bfloat16, torch.float16)
         and state.dim() == 3
-        and state.is_contiguous()
+        and has_packed_slots(state)
         and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
         and state_indices.is_cuda
         and state_indices.dtype == torch.long
@@ -109,6 +112,7 @@ def fused_qwen4_short_conv_state(
             x,
             conv_input,
             x.shape[0],
+            state.stride(0),
             CHANNELS=state.shape[1],
             STATE_LEN=state_len,
             BLOCK_CHANNELS=block_channels,
@@ -129,6 +133,7 @@ def _qwen4_varlen_conv_kernel(
     token_offsets_ptr,
     output_ptr,
     num_tokens,
+    state_slot_stride,
     CHANNELS: tl.constexpr,
     KERNEL_SIZE: tl.constexpr,
     DILATION: tl.constexpr,
@@ -142,6 +147,8 @@ def _qwen4_varlen_conv_kernel(
     token_offset = tl.load(token_offsets_ptr + token, mask=token < num_tokens, other=0)
     seq_start = tl.load(query_start_loc_ptr + req, mask=token < num_tokens, other=0)
     state_index = tl.load(state_indices_ptr + req, mask=token < num_tokens, other=0)
+    # int64: a slot times the slot stride can pass 2**31.
+    state_base = state_index.to(tl.int64) * state_slot_stride
     acc = tl.zeros((BLOCK_CHANNELS,), dtype=tl.float32)
     for weight_col in tl.static_range(0, KERNEL_SIZE):
         source_col = token_offset - (KERNEL_SIZE - 1 - weight_col) * DILATION
@@ -152,11 +159,7 @@ def _qwen4_varlen_conv_kernel(
             other=0.0,
         ).to(tl.float32)
         state_value = tl.load(
-            state_ptr
-            + state_index * CHANNELS * STATE_LEN
-            + channel * STATE_LEN
-            + STATE_LEN
-            + source_col,
+            state_ptr + state_base + channel * STATE_LEN + STATE_LEN + source_col,
             mask=mask & ~from_tokens,
             other=0.0,
         ).to(x_ptr.dtype.element_ty)
@@ -178,6 +181,7 @@ def _qwen4_varlen_state_writeback_kernel(
     query_start_loc_ptr,
     track_indices_ptr,
     track_offsets_ptr,
+    state_slot_stride,
     CHANNELS: tl.constexpr,
     STATE_LEN: tl.constexpr,
     HAS_TRACK: tl.constexpr,
@@ -194,7 +198,8 @@ def _qwen4_varlen_state_writeback_kernel(
     state_index = tl.load(state_indices_ptr + req)
     seq_start = tl.load(query_start_loc_ptr + req)
     length = tl.load(query_start_loc_ptr + req + 1) - seq_start
-    state_base = state_index * CHANNELS * STATE_LEN
+    # int64: a slot times the slot stride can pass 2**31.
+    state_base = state_index.to(tl.int64) * state_slot_stride
 
     # A row can shift by less than STATE_LEN, so every old value must be
     # materialized before this program starts overwriting the in-place slot.
@@ -224,7 +229,7 @@ def _qwen4_varlen_state_writeback_kernel(
     if HAS_TRACK:
         track_index = tl.load(track_indices_ptr + req)
         track_offset = tl.load(track_offsets_ptr + req)
-        track_base = track_index * CHANNELS * STATE_LEN
+        track_base = track_index.to(tl.int64) * state_slot_stride
         for output_col in tl.static_range(0, STATE_LEN):
             source_col = track_offset - STATE_LEN + output_col
             old_col = STATE_LEN + source_col
@@ -270,7 +275,7 @@ def can_fuse_qwen4_varlen_conv(
         and state.ndim == 3
         and state.shape[1] == x.shape[1]
         and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
-        and state.is_contiguous()
+        and has_packed_slots(state)
         and isinstance(dilation, int)
         and dilation > 0
         and state.shape[2] == (weight.shape[2] - 1) * dilation
@@ -365,6 +370,7 @@ def fused_qwen4_varlen_conv(
             token_offsets,
             output,
             x.shape[0],
+            state.stride(0),
             CHANNELS=x.shape[1],
             KERNEL_SIZE=weight.shape[2],
             DILATION=dilation,
@@ -384,6 +390,7 @@ def fused_qwen4_varlen_conv(
             query_start_loc,
             track_indices if has_track else state_indices,
             track_offsets if has_track else state_indices,
+            state.stride(0),
             CHANNELS=x.shape[1],
             STATE_LEN=state.shape[2],
             HAS_TRACK=has_track,

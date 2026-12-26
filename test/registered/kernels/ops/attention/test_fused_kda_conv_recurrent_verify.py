@@ -281,6 +281,40 @@ def test_matches_unfused_reference(case):
     _compare_case(case, num_warps=4)
 
 
+def _slots_a_pitch_apart(pool: torch.Tensor) -> torch.Tensor:
+    """``pool``'s values with its slots in a NaN-padded arena, as unified memory
+    lays out state slots inside wider entries."""
+    slot_numel = pool[0].numel()
+    arena = torch.full(
+        (pool.shape[0], slot_numel + 64),
+        float("nan"),
+        dtype=pool.dtype,
+        device=pool.device,
+    )
+    view = arena[:, :slot_numel].view(pool.shape)
+    view.copy_(pool)
+    return view
+
+
+def test_strided_state_slots_match_packed_slots():
+    """The kernel steps ssm slots and conv lines by their strides: the same
+    states a pitch apart give the packed result bit for bit."""
+    # Three requests at slots 2..4, none padded, so every output row is written.
+    B, T, H, HV, K, V, W, has_bias, lower_bound, neg_slot, seed = _CASES[3]
+    inp = _make_inputs(B, T, H, HV, K, V, W, has_bias, neg_slot, seed)
+    packed = _fused_args(inp, B, T, H, HV, K, V, lower_bound, num_warps=4)
+    strided = _fused_args(inp, B, T, H, HV, K, V, lower_bound, num_warps=4)
+    strided["ssm_states"] = _slots_a_pitch_apart(inp["ssm"])
+    strided["conv_state"] = _slots_a_pitch_apart(inp["conv_pool"]).transpose(-1, -2)
+    assert not strided["ssm_states"].is_contiguous()
+
+    o_packed = fused_kda_conv_gating_verify(**packed)
+    o_strided = fused_kda_conv_gating_verify(**strided)
+    assert torch.equal(o_strided, o_packed)
+    for name in ("intermediate_states_buffer", "intermediate_conv_window"):
+        assert torch.equal(strided[name], packed[name]), name
+
+
 @pytest.mark.parametrize("case_index", [8, 9])
 def test_glm_fp32_weights_match_unfused_reference(case_index):
     _compare_case(_CASES[case_index], weight_dtype=torch.float32)

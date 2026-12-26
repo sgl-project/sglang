@@ -37,6 +37,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl, is_hip_runtime
+from sglang.kernels.ops.attention.fla.utils import has_packed_slots
 from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
     kda_verify_gfx950,
     kda_verify_gfx950_supported,
@@ -91,7 +92,7 @@ def fused_kda_conv_gating_verify_kernel(
     lower_bound,
     softplus_beta,
     softplus_threshold,
-    h0_source,  # [slots, HV, V, K] fp32 ssm states
+    h0_source,  # [slots, HV, V, K] fp32 ssm states, slots stride_h0_slot apart
     h0_indices,  # [B]
     inter_states,  # [lines, cache_steps, HV, V, K] fp32
     o,  # [seq_len, HV, V]
@@ -107,6 +108,7 @@ def fused_kda_conv_gating_verify_kernel(
     stride_iw_win,
     stride_a_tok,
     stride_b_tok,
+    stride_h0_slot,
     T: tl.constexpr,
     W: tl.constexpr,
     H: tl.constexpr,
@@ -214,7 +216,7 @@ def fused_kda_conv_gating_verify_kernel(
     if h0_idx >= 0:
         p_h0 = (
             h0_source
-            + h0_idx.to(tl.int64) * HV * K * V
+            + h0_idx.to(tl.int64) * stride_h0_slot
             + i_hv * K * V
             + o_v[None, :] * K
             + o_k[:, None]
@@ -494,7 +496,7 @@ def fused_kda_conv_gating_verify(
     assert seq_len == B * T
     assert conv_state.stride(1) == 1, "conv_state must be dim-contiguous"
     assert conv_weight.stride(1) == 1
-    assert ssm_states.is_contiguous()
+    assert has_packed_slots(ssm_states), "each ssm state slot must be contiguous"
     BK = triton.next_power_of_2(K)
     assert BK == K, "K must be a power of two (NK==1)"
     # Smaller V tiles keep winning on this latency-bound grid (serial T-step
@@ -686,6 +688,7 @@ def fused_kda_conv_gating_verify(
         stride_iw_win=s_iw_win,
         stride_a_tok=a2.stride(0),
         stride_b_tok=b2.stride(0),
+        stride_h0_slot=ssm_states.stride(0),
         T=T,
         W=W,
         H=H,

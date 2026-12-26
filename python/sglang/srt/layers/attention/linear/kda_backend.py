@@ -8,6 +8,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention import kda_fused_decode
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.kda import _compiled_chunk_index_capacity
+from sglang.kernels.ops.attention.fla.utils import has_packed_slots
 from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
     kda_verify_gfx950_supported,
 )
@@ -2088,12 +2089,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
             or intermediate_state_cache.dtype != torch.float32
         ):
             return False
+        # The fused kernel steps conv lines and state slots by their strides.
         if (
             mixed_qkv.stride(-1) != 1
             or a.stride(-1) != 1
             or b.stride(-1) != 1
-            or not conv_states.is_contiguous()
-            or not ssm_states.is_contiguous()
+            or conv_states.stride(-1) != 1
+            or not has_packed_slots(ssm_states)
             or (not replayssm_on and not intermediate_state_cache.is_contiguous())
         ):
             return False
