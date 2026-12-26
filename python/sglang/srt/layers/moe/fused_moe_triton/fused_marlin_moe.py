@@ -289,6 +289,17 @@ def swiglu_limit_func(
     output.copy_(F.silu(gate) * up)
 
 
+def silu_clamp_mul_func(
+    output: torch.Tensor,
+    input: torch.Tensor,  # first half is gate, second half is up
+    clamp_limit: float,
+) -> None:
+    d = input.shape[1] // 2
+    gate = F.silu(input[:, :d]).clamp(max=clamp_limit)
+    up = input[:, d:].clamp(min=-clamp_limit, max=clamp_limit)
+    torch.mul(gate, up, out=output)
+
+
 def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
     """Qwen models on SM120 serving one request: its 2..8 speculative verify tokens."""
     from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
@@ -338,6 +349,8 @@ def _fake_fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[torch.Tensor] = None,
+    silu_clamp_limit: Optional[float] = None,
 ) -> torch.Tensor:
     if no_combine:
         return hidden_states.new_empty(
@@ -382,6 +395,7 @@ def fused_marlin_moe(
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
     paged_expert_info: Optional[torch.Tensor] = None,
+    silu_clamp_limit: Optional[float] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -417,6 +431,8 @@ def fused_marlin_moe(
     - apply_router_weight_on_input (bool): Weight each expert's input by its
         router weight instead of its output, for any top-k. Not supported with
         a w1 bias.
+    - silu_clamp_limit (Optional[float]): Alpha-free SwiGLU clamp limit applied
+        after SiLU: ``silu(gate).clamp(max=L) * up.clamp(-L, L)``.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -504,6 +520,7 @@ def fused_marlin_moe(
         and is_gated
         and gemm1_alpha is None
         and clamp_limit is None
+        and silu_clamp_limit is None
         and not no_combine
         and routed_scaling_factor in (None, 1.0)
     ):
@@ -696,6 +713,12 @@ def fused_marlin_moe(
             1.0,
             clamp_limit,
             out=intermediate_cache2,
+        )
+    elif activation == "silu" and is_gated and silu_clamp_limit is not None:
+        silu_clamp_mul_func(
+            intermediate_cache2,
+            intermediate_cache1.view(-1, gemm1_n),
+            silu_clamp_limit,
         )
     elif activation == "silu" and is_gated and clamp_limit is not None:
         swiglu_limit_func(
