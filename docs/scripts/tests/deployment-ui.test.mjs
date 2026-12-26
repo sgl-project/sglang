@@ -1357,4 +1357,9 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\/cookbook\/autoregressive\/ThinkingMachines\/Inkling/);
   assert.match(customJs, /BEGIN GENERATED: provider-mark-urls/);
   assert.match(customJs, /prebufferProviderMarks/);
+  assert.match(customJs, /DIFFUSION_LOGO_PAIR/);
+  assert.match(customJs, /#navbar button, #sidebar button, #mobile-nav button/);
+  const diffusionLogoSrc = readFileSync(new URL("src/snippets/diffusion/logo.jsx", root), "utf8");
+  assert.match(diffusionLogoSrc, /aspectRatio:\s*"800 \/ 190"/);
+  assert.match(diffusionLogoSrc, /decoding="sync"/);
 });

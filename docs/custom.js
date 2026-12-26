@@ -150,10 +150,24 @@
     /* END GENERATED: provider-mark-urls */
   ;
 
-  // Prebuffer and decode cookbook provider marks during idle time so overview shelves paint all
-  // icons together on first visit without staggered loading.
+  const DIFFUSION_LOGO_PAIR = [
+    "https://raw.githubusercontent.com/sgl-project/sglang/main/assets/sglang-diffusion/logo.svg",
+    "https://raw.githubusercontent.com/sgl-project/sglang/main/assets/sglang-diffusion/logo-dark.svg",
+  ];
+
+  // Prebuffer and decode the SGLang Diffusion logo and cookbook provider marks during idle time
+  // so AR and Diffusion overviews paint all logos together on first visit without staggered loading.
   const preloadedMarks = (window.__sgPreloadedMarks = window.__sgPreloadedMarks || new Map());
   let markPreloadStarted = false;
+  let rawOriginPreconnected = false;
+  const preconnectRawOrigin = () => {
+    if (rawOriginPreconnected || !document.head) return;
+    rawOriginPreconnected = true;
+    const link = document.createElement("link");
+    link.rel = "preconnect";
+    link.href = "https://raw.githubusercontent.com";
+    document.head.appendChild(link);
+  };
   const decodeMarkUrl = (url) => {
     if (!url) return Promise.resolve();
     const existing = preloadedMarks.get(url);
@@ -188,10 +202,11 @@
       return;
     }
     markPreloadStarted = true;
+    preconnectRawOrigin();
     const root = document.documentElement;
     const dark = root.classList.contains("dark") || root.getAttribute("data-theme") === "dark";
-    const primary = [];
-    const secondary = [];
+    const primary = [dark ? DIFFUSION_LOGO_PAIR[1] : DIFFUSION_LOGO_PAIR[0]];
+    const secondary = [dark ? DIFFUSION_LOGO_PAIR[0] : DIFFUSION_LOGO_PAIR[1]];
     for (const pair of PROVIDER_MARKS) {
       const lightUrl = pair[0];
       const darkUrl = pair[1] || null;
@@ -205,18 +220,21 @@
   };
 
   const scheduleMarkPrebuffer = () => {
+    preconnectRawOrigin();
     if (typeof window.requestIdleCallback === "function") {
-      window.requestIdleCallback(() => prebufferProviderMarks(false), { timeout: 1200 });
+      window.requestIdleCallback(() => prebufferProviderMarks(false), { timeout: 600 });
     } else {
-      setTimeout(() => prebufferProviderMarks(false), 350);
+      setTimeout(() => prebufferProviderMarks(false), 150);
     }
   };
   if (document.readyState === "complete") scheduleMarkPrebuffer();
   else window.addEventListener("load", scheduleMarkPrebuffer, { once: true });
 
   const warmOnCookbookIntent = (event) => {
-    const link = event.target && event.target.closest ? event.target.closest('a[href*="/cookbook/"]') : null;
-    if (link) prebufferProviderMarks(true);
+    const target = event.target && event.target.closest
+      ? event.target.closest('a[href*="/cookbook/"], a[href*="/docs/sglang-diffusion"], #navbar button, #sidebar button, #mobile-nav button')
+      : null;
+    if (target) prebufferProviderMarks(true);
   };
   document.addEventListener("pointerover", warmOnCookbookIntent, { passive: true, capture: true });
   document.addEventListener("touchstart", warmOnCookbookIntent, { passive: true, capture: true });
