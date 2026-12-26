@@ -468,15 +468,17 @@ class AscendAttnBackend(AttentionBackend):
                 flash_attn_metadata,
             )
 
-            self.cann_flash_attn = flash_attn
-            self.cann_flash_attn_metadata = flash_attn_metadata
-            self.cann_fa_num_heads = model_runner.model_config.get_num_attention_heads(
-                get_parallel().attn_tp_size
+            self.unquantized_flash_attn = flash_attn
+            self.unquantized_flash_attn_metadata = flash_attn_metadata
+            self.unquantized_fa_num_heads = (
+                model_runner.model_config.get_num_attention_heads(
+                    get_parallel().attn_tp_size
+                )
             )
-            self.cann_fa_num_kv_heads = model_runner.model_config.get_num_kv_heads(
-                get_parallel().attn_tp_size
+            self.unquantized_fa_num_kv_heads = (
+                model_runner.model_config.get_num_kv_heads(get_parallel().attn_tp_size)
             )
-            self.cann_fa_head_dim = model_runner.model_config.head_dim
+            self.unquantized_fa_head_dim = model_runner.model_config.head_dim
         # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
         # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
@@ -938,7 +940,7 @@ class AscendAttnBackend(AttentionBackend):
         # QFA uses device lengths even when the hybrid linear backend needs a CPU mirror.
         # For CANN FlashAttn prefill, seqused_kv bounds accesses to the page table.
         # Use its full width to avoid reading a device scalar for a Python slice.
-        use_full_cann_block_table = (
+        use_full_flash_attn_block_table = (
             metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN
             and forward_batch.forward_mode == ForwardMode.EXTEND
         )
@@ -946,7 +948,7 @@ class AscendAttnBackend(AttentionBackend):
             forward_batch.seq_lens_cpu is not None
             and not dense_mla_dcp_partial
             and metadata.attention_path is not _AttentionPath.QUANT_FLASH_ATTN
-            and not use_full_cann_block_table
+            and not use_full_flash_attn_block_table
         ):
             if forward_batch.forward_mode.is_target_verify():
                 if (
@@ -1362,10 +1364,10 @@ class AscendAttnBackend(AttentionBackend):
                 **schedule_args,
             )
         else:
-            schedule = self.cann_flash_attn_metadata(
-                self.cann_fa_num_heads,
-                self.cann_fa_num_kv_heads,
-                self.cann_fa_head_dim,
+            schedule = self.unquantized_flash_attn_metadata(
+                self.unquantized_fa_num_heads,
+                self.unquantized_fa_num_kv_heads,
+                self.unquantized_fa_head_dim,
                 win_left=-1,
                 win_right=-1,
                 **schedule_args,
@@ -2021,7 +2023,9 @@ class AscendAttnBackend(AttentionBackend):
                     **attn_args,
                 )
             else:
-                attn_output, _ = self.cann_flash_attn(query, key, value, **attn_args)
+                attn_output, _ = self.unquantized_flash_attn(
+                    query, key, value, **attn_args
+                )
 
         attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if pad_to_num_tokens is not None and attn_output.shape[0] != pad_to_num_tokens:

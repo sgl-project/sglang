@@ -1160,10 +1160,10 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
     def _backend(self, **overrides):
         attrs = dict(
             device="cpu",
-            cann_fa_num_heads=4,
-            cann_fa_num_kv_heads=2,
-            cann_fa_head_dim=128,
-            cann_flash_attn_metadata=MagicMock(
+            unquantized_fa_num_heads=4,
+            unquantized_fa_num_kv_heads=2,
+            unquantized_fa_head_dim=128,
+            unquantized_flash_attn_metadata=MagicMock(
                 return_value=torch.zeros(4, dtype=torch.int32)
             ),
             fa_num_heads=4,
@@ -1270,9 +1270,11 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
                 self.assertIs(metadata.fa_metadata, buffers[2])
                 if quant:
                     self.assertEqual(backend.quant_flash_attn_metadata.call_count, 2)
-                    backend.cann_flash_attn_metadata.assert_not_called()
+                    backend.unquantized_flash_attn_metadata.assert_not_called()
                 else:
-                    self.assertEqual(backend.cann_flash_attn_metadata.call_count, 2)
+                    self.assertEqual(
+                        backend.unquantized_flash_attn_metadata.call_count, 2
+                    )
                     backend.quant_flash_attn_metadata.assert_not_called()
 
 
@@ -1315,15 +1317,21 @@ class TestForwardPagedFlashAttn(CustomTestCase):
                 backend = _bare(
                     page_size=4,
                     forward_metadata=metadata,
-                    cann_flash_attn=MagicMock(side_effect=kernel_output),
+                    unquantized_flash_attn=MagicMock(side_effect=kernel_output),
                     quant_flash_attn=MagicMock(side_effect=kernel_output),
                     token_to_kv_pool=SimpleNamespace(
                         get_kv_scale_buffer=lambda layer_id: (scale, scale)
                     ),
                 )
-                active = backend.quant_flash_attn if quant else backend.cann_flash_attn
+                active = (
+                    backend.quant_flash_attn
+                    if quant
+                    else backend.unquantized_flash_attn
+                )
                 inactive = (
-                    backend.cann_flash_attn if quant else backend.quant_flash_attn
+                    backend.unquantized_flash_attn
+                    if quant
+                    else backend.quant_flash_attn
                 )
 
                 output = backend._forward_paged_flash_attn(
