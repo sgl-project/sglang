@@ -237,8 +237,10 @@ def canvas_clip(
     tile_h: int = TILE_SIZE[0],
     tile_w: int = TILE_SIZE[1],
     device: torch.device | str = "cpu",
+    *,
+    history: bool = False,
 ) -> torch.Tensor:
-    """``(1, 3, T, tile_h, 3 * tile_w)`` float32 canvas in [0, 255] of view stacks with the same ``T``.
+    """``(1, 3, T, tile_h, 3 * tile_w)`` canvas in [0, 255], float32 by default or uint8 for history.
 
     Each view goes through the fit rule of training (:func:`fit_row_sizes`); a view that does not fit the
     checkpoint tile raises, because only 16:10 views are covered.
@@ -261,7 +263,9 @@ def canvas_clip(
         _trim(_resize(f, *size), tile_h, tile_w)
         for f, size in zip(frames, resize, strict=True)
     ]
-    canvas = torch.cat(tiles, dim=-1).float()
+    canvas = torch.cat(tiles, dim=-1)
+    if not history:
+        canvas = canvas.float()
     return canvas.permute(1, 0, 2, 3).unsqueeze(0).to(device)
 
 
@@ -452,7 +456,12 @@ class BimanualSession:
         if any(s.shape[0] < need + 1 for s in stacks.values()):
             self.restart()
             return
-        clip = self._clip({v: s[-(need + 1) : -1] for v, s in stacks.items()})
+        clip = canvas_clip(
+            {v: s[-(need + 1) : -1] for v, s in stacks.items()},
+            *self.tile_size,
+            self.device,
+            history=True,
+        )
         self.stream.append_executed(clip, pose16_history(obs, need))
 
     def _window_poses(self, *, depth: int, pose16: np.ndarray) -> np.ndarray:
