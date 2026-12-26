@@ -531,8 +531,11 @@ class HunyuanDetector(BaseFormatDetector):
             av_end = text.find(self.arg_value_end_token, value_start)
             if av_end != -1 and av_end < end:
                 return end
+            # Only a marker after the candidate call-closing tag signals
+            # structure resuming past an omitted value-closing tag; a marker
+            # before it is literal content of a value that closes later.
             markers = [
-                text.find(token, value_start)
+                text.find(token, end)
                 for token in (self.arg_key_start_token, self.tool_call_start_token)
             ]
             markers = [m for m in markers if m != -1]
@@ -769,17 +772,21 @@ class HunyuanDetector(BaseFormatDetector):
                     # key/call marker is ambiguous: literal content, or
                     # structure after an omitted value-closing tag. Hold the
                     # tail back until _find_call_end resolves the ambiguity
-                    # so it never leaks into the streamed JSON string.
-                    cut = len(partial_value)
-                    for token in (
-                        self.tool_call_end_token,
-                        self.arg_key_start_token,
-                        self.tool_call_start_token,
-                    ):
-                        p = partial_value.find(token)
-                        if p != -1:
-                            cut = min(cut, p)
-                    partial_value = partial_value[:cut]
+                    # so it never leaks into the streamed JSON string. Once
+                    # the call end is resolved the tail is final content;
+                    # cutting it could shrink the JSON below what was already
+                    # streamed and leave the string unterminated.
+                    if not is_complete:
+                        cut = len(partial_value)
+                        for token in (
+                            self.tool_call_end_token,
+                            self.arg_key_start_token,
+                            self.tool_call_start_token,
+                        ):
+                            p = partial_value.find(token)
+                            if p != -1:
+                                cut = min(cut, p)
+                        partial_value = partial_value[:cut]
 
         # Avoid emitting a lone "{" before any arg content is knowable.
         if not is_complete and not self._completed_args and partial_value is None:
