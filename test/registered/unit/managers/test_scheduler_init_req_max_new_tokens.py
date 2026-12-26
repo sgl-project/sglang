@@ -469,6 +469,56 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             req.sampling_params.max_new_tokens, scheduler.max_req_len - input_len
         )
 
+    def test_pd_decode_prices_no_prefill_retire_lag(self):
+        """A PD decode binding only window tails receives the prompt's KV and
+        never runs its prefill, so a prefill retire lag that leaves no room for
+        the prompt elsewhere does not cut its decode."""
+        for mode, tails, expected in (
+            ("decode", True, 32),
+            ("decode", False, 0),
+            ("null", True, 0),
+        ):
+            with self.subTest(mode=mode, binds_window_tails=tails):
+                scheduler = self._new_unified_scheduler()
+                size_full = scheduler.token_to_kv_pool_allocator.size_full
+                scheduler.max_total_num_tokens = size_full
+                scheduler.max_req_len = size_full
+                get_context().override("test", disaggregation_mode=mode)
+                req = self._new_req(max_new_tokens=32, input_len=size_full // 2 + 60)
+                req.set_finish_with_abort = lambda msg: None
+                with (
+                    patch(
+                        "sglang.srt.managers.scheduler.window_retirement",
+                        return_value=WindowRetirement(size_full, 0, 1),
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler.binds_window_tails",
+                        return_value=tails,
+                    ),
+                ):
+                    scheduler.init_req_max_new_tokens(req)
+                self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_pd_decode_prices_growth_per_candidate_budget(self):
+        """A tail-binding PD decode prices each window's decode growth by the
+        budget it tries: a request asking past the clip and past what fits is
+        cut to what fits rather than refused."""
+        scheduler = self._new_unified_scheduler()
+        size_full = scheduler.token_to_kv_pool_allocator.size_full
+        scheduler.max_total_num_tokens = size_full
+        scheduler.max_req_len = 4 * size_full
+        get_context().override("test", disaggregation_mode="decode")
+        req = self._new_req(max_new_tokens=8192, input_len=size_full // 2)
+        aborts = []
+        req.set_finish_with_abort = aborts.append
+        with patch(
+            "sglang.srt.managers.scheduler.binds_window_tails", return_value=True
+        ):
+            scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(aborts, [])
+        self.assertGreater(req.sampling_params.max_new_tokens, 0)
+        self.assertLess(req.sampling_params.max_new_tokens, 8192)
+
     def test_pd_prefill_forces_one_handoff_token(self):
         """Bug regression: a PD-prefill request whose memory budget clamps to
         0 became is_prefill_only, so the prefill node shipped a dummy token 0

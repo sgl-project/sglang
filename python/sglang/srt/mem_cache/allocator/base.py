@@ -175,14 +175,15 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
         prompt_alignment: int | None = None,
+        window_growth_clip: int | None = None,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.
 
         token_capacity is the scheduler's configured capacity, including its
         distributed token scaling. Shared pools use their physical byte layout.
-        The window retirement inputs (`demand.window_retirement`, and the
-        cache's `window_checkpoint_interval`) matter only to pools that keep
-        windows.
+        The window retirement inputs (`demand.window_retirement`, the
+        cache's `window_checkpoint_interval`, and ``window_growth_clip``)
+        matter only to pools that keep windows.
         """
         # Block admission charges the exact prompt plus the entire output
         # span. The guard page already covers a partial prompt page. Rounding
