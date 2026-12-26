@@ -18,7 +18,6 @@ import torch
 
 import sglang.srt.server_args as server_args_module
 from sglang.srt.arg_groups import (
-    kv_cache_hook,
     parallel_hook,
     pd_disaggregation_hook,
     serving_hook,
@@ -44,15 +43,12 @@ from sglang.srt.arg_groups.hicache_hook import (
     handle_hicache_ratio_default,
 )
 from sglang.srt.arg_groups.hisparse_hook import (
-    _hisparse_allowed_backends,
-    _hisparse_default_backend,
     validate_hisparse,
     validate_hisparse_dsa_backend,
     validate_hisparse_kv_cache_dtype,
 )
 from sglang.srt.arg_groups.kv_cache_hook import (
     handle_cache_compatibility,
-    handle_int8_kv_cache_compatibility,
     handle_kv4_compatibility,
     handle_mxfp8_kv_cache_compatibility,
     handle_nvfp4_prefill_kv_dequant_dtype,
@@ -74,12 +70,12 @@ from sglang.srt.arg_groups.memory_hook import (
     adjust_mem_fraction_for_vlm,
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
+    reserve_for_graph_mb,
 )
 from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
     handle_a2a_moe,
     handle_moe_kernel_config,
-    resolve_ascend_ops_speculative_draft,
     validate_deepep_v2_dispatch_token_budget,
     validate_deepep_v2_speculative_draft,
 )
@@ -94,6 +90,7 @@ from sglang.srt.arg_groups.parallel_hook import (
     handle_eplb_and_dispatch,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
+from sglang.srt.arg_groups.platform_hook import handle_xpu_backends
 from sglang.srt.arg_groups.serving_hook import (
     handle_admin_api_key_env,
     handle_crash_dump_env,
@@ -110,7 +107,6 @@ from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.arg_groups.validation_hook import (
     check_pipeline_parallel_compat,
     check_two_batch_overlap,
-    validate_device_lora_backend,
 )
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.entrypoints.sidecar import (
@@ -126,7 +122,6 @@ from sglang.srt.layers.moe.utils import (
     FlashinferA2ADispatchType,
     get_flashinfer_a2a_dispatch_type,
 )
-from sglang.srt.lora.backend.lora_registry import LORA_SUPPORTED_BACKENDS
 from sglang.srt.mem_cache import platform_kv_cache_dtype
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -134,6 +129,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     PhaseConfig,
 )
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.runtime_context import (
     describe_kv_events_publisher,
     get_context,
@@ -170,15 +166,24 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (526, "paged_experts_num_resident"),
             (527, "enable_megakernel"),
             (528, "enable_megamoe_for_layernorm_sp"),
+            (590, "prefill_delayer_mode"),
+            (601, "training_free_loop"),
+            (602, "shared_experts_dwdp_size"),
+            (603, "max_running_requests_cap"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
-        positional = [getattr(defaults, field.name) for field in fields[:525]]
+        default_values = msgspec.structs.asdict(defaults)
+        positional = [default_values[field.name] for field in fields[:604]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
         positional[524] = 123.0
+        positional[590] = "coalesce"
+        positional[601] = True
+        positional[602] = 2
+        positional[603] = 32
 
         args = ServerArgs(*positional)
 
@@ -187,6 +192,14 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.grpc_response_timeout_secs, 123.0)
         self.assertFalse(args.enable_megamoe_for_layernorm_sp)
+        self.assertEqual(args.prefill_delayer_mode, "coalesce")
+        self.assertTrue(args.training_free_loop)
+        self.assertEqual(args.shared_experts_dwdp_size, 2)
+        self.assertEqual(args.max_running_requests_cap, 32)
+        self.assertEqual(
+            args.speculative_clover_accept_rule,
+            defaults.speculative_clover_accept_rule,
+        )
 
     def test_builtin_fields_have_explicit_positional_slots(self):
         """New namespace fields cannot shift previously appended built-in options."""
@@ -389,6 +402,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 json.dumps({"quantization": quant})
             )
 
+    @patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
         """Omitted flags must reach later validators for both ModelOpt formats."""
         for platform in ("blackwell", "hopper"):
@@ -782,100 +796,6 @@ class TestPrepareServerArgs(CustomTestCase):
                     chunked_prefill_size=-1,
                 ).check_server_args()
 
-    @staticmethod
-    def _check_with_custom_mem_pool(device: str, pool: str) -> None:
-        with patch.dict(os.environ, {"SGLANG_CUSTOM_MEM_POOL": pool}):
-            ServerArgs(
-                model_path="dummy",
-                served_model_name="dummy",
-                device=device,
-                chunked_prefill_size=-1,
-            ).check_server_args()
-
-    def test_mooncake_custom_mem_pool_rejected_on_xpu(self):
-        """XPU has no CUDA allocator for Mooncake's pools; fail at startup."""
-        for pool in ("INTRA_NODE_NVLINK", "NVLINK"):
-            with (
-                self.subTest(pool=pool),
-                self.assertRaisesRegex(
-                    ValueError, "SGLANG_CUSTOM_MEM_POOL is not supported"
-                ),
-            ):
-                self._check_with_custom_mem_pool("xpu", pool)
-
-    def test_mooncake_custom_mem_pool_check_is_xpu_only(self):
-        """Other devices keep their behaviour, and a disabling value passes on XPU."""
-        for device, pool in (
-            ("cuda", "INTRA_NODE_NVLINK"),
-            ("npu", "INTRA_NODE_NVLINK"),
-            ("xpu", "False"),
-        ):
-            with self.subTest(device=device, pool=pool):
-                self._check_with_custom_mem_pool(device, pool)
-
-    def test_mlu_disables_custom_all_reduce_by_default(self):
-        """MLU must not enable unsupported Custom AllReduce by default."""
-        from sglang.srt.environ import envs
-        from sglang.srt.platforms.cuda import CudaSRTPlatform
-        from sglang.srt.platforms.mlu import MluSRTPlatform
-        from sglang.srt.runtime_context import get_exec, publish, reset_context
-
-        self.addCleanup(reset_context)
-        with (
-            tempfile.TemporaryDirectory() as model_path,
-            patch.dict(os.environ),
-            envs.SGLANG_USE_HND_KVCACHE.override(None),
-            patch(
-                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
-                return_value=None,
-            ),
-        ):
-            envs.SGLANG_USE_HND_KVCACHE.clear()
-            Path(model_path, "config.json").write_text(
-                json.dumps(
-                    {"model_type": "llama", "architectures": ["LlamaForCausalLM"]}
-                )
-            )
-            cases = (
-                (
-                    "mlu",
-                    True,
-                    {
-                        "is_mlu": True,
-                        "is_cuda": False,
-                        "is_hip": False,
-                        "is_sail": False,
-                    },
-                    MluSRTPlatform(),
-                ),
-                (
-                    "cuda",
-                    False,
-                    {
-                        "is_mlu": False,
-                        "is_cuda": True,
-                        "is_hip": False,
-                        "is_sail": False,
-                    },
-                    CudaSRTPlatform(),
-                ),
-            )
-            for device, disabled, platform_facts, platform_obj in cases:
-                with (
-                    self.subTest(device=device),
-                    override_platform(**platform_facts),
-                    patch(
-                        "sglang.srt.arg_groups.model_override_base.current_platform",
-                        platform_obj,
-                    ),
-                    patch("sglang.srt.platforms.current_platform", platform_obj),
-                ):
-                    args = ServerArgs(
-                        model_path=model_path, device=device, random_seed=42
-                    )
-                    publish(args, role="scheduler")
-                    self.assertIs(get_exec().comm.disable_custom_all_reduce, disabled)
-
     def test_enable_w4a4_mxfp4_megamoe_preserves_legacy_deepgemm_env(self):
         deepgemm_env = {
             "DG_USE_FP4_ACTS": "0",
@@ -1205,6 +1125,28 @@ class TestPrepareServerArgs(CustomTestCase):
             ),
         ):
             ServerArgs(model_path="dummy").resolve_once()
+
+    def test_lean_attention_cli(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        merger = ConfigArgumentMerger(parser)
+        for config, flags, expected in (
+            ({}, [], None),
+            ({}, ["--enable-lean-attention"], True),
+            ({}, ["--no-enable-lean-attention"], False),
+            ({"enable-lean-attention": False}, [], None),
+            ({"enable-lean-attention": True}, [], True),
+            ({"enable-lean-attention": True}, ["--no-enable-lean-attention"], False),
+            ({"no-enable-lean-attention": True}, [], False),
+            ({"no-enable-lean-attention": False}, [], None),
+            ({"no-enable-lean-attention": True}, ["--enable-lean-attention"], True),
+        ):
+            with self.subTest(config=config, flags=flags):
+                flags = merger._convert_config_to_args(config) + flags
+                args = ServerArgs.from_cli_args(
+                    parser.parse_args(["--model-path", "dummy", *flags])
+                )
+                self.assertIs(args.enable_lean_attention, expected)
 
     def test_dsv4_prefill_backend_cli_choices(self):
         parser = server_args_module.argparse.ArgumentParser()
@@ -2499,45 +2441,6 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
         validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
         validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
 
-    @override_platform(is_hip=True)
-    def test_hisparse_defaults_to_tilelang_on_rocm(self):
-        resolved = self._resolve("bfloat16")
-
-        self.assertEqual(resolved["dsa_prefill_backend"], "tilelang")
-        self.assertEqual(resolved["dsa_decode_backend"], "tilelang")
-
-    @override_platform(is_hip=True)
-    def test_hisparse_preserves_rocm_user_backend_and_defaults_missing_side(self):
-        resolved = self._resolve("bfloat16", dsa_prefill_backend="tilelang")
-
-        self.assertEqual(resolved["dsa_prefill_backend"], "tilelang")
-        self.assertEqual(resolved["dsa_decode_backend"], "tilelang")
-
-    @override_platform(is_hip=True)
-    def test_hisparse_accepts_aiter_backend_on_rocm(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            enable_hisparse=True,
-            kv_cache_dtype="bfloat16",
-            dsa_prefill_backend="aiter",
-            dsa_decode_backend="aiter",
-        )
-
-        validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
-        validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
-
-    @override_platform(is_hip=True)
-    def test_hisparse_rejects_cuda_backend_on_rocm(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            enable_hisparse=True,
-            kv_cache_dtype="bfloat16",
-            dsa_prefill_backend="flashmla_sparse",
-        )
-
-        with self.assertRaisesRegex(ValueError, "tilelang"):
-            validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
-
     @override_platform(is_hip=False, is_xpu=False)
     def test_hisparse_rejects_rocm_backend_on_cuda(self):
         server_args = ServerArgs(
@@ -2549,66 +2452,6 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "flashmla_sparse"):
             validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
-
-    @override_platform(is_hip=False, is_xpu=True)
-    def test_hisparse_accepts_intel_xpu_backend_on_xpu(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            enable_hisparse=True,
-            kv_cache_dtype="bfloat16",
-            dsa_prefill_backend="intel_xpu",
-            dsa_decode_backend="intel_xpu",
-        )
-
-        validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
-        validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
-
-    @override_platform(is_hip=False, is_xpu=True)
-    def test_hisparse_default_backend_is_allowed_on_xpu(self):
-        self.assertIn(
-            _hisparse_default_backend("bfloat16"),
-            _hisparse_allowed_backends("bfloat16"),
-        )
-
-    @override_platform(is_hip=False, is_xpu=True)
-    def test_hisparse_rejects_fp8_kv_cache_on_xpu(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            enable_hisparse=True,
-            kv_cache_dtype="fp8_e4m3",
-            dsa_decode_backend="intel_xpu",
-        )
-        # The message must name the dtype to switch to: the allow-set is empty
-        # here, so "use one of []" and "omit the option" are both dead ends.
-        with self.assertRaisesRegex(ValueError, r"fp8_e4m3.*--kv-cache-dtype=bfloat16"):
-            validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
-
-    @override_platform(is_hip=False, is_xpu=True)
-    def test_hisparse_rejects_cuda_backend_on_xpu(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            enable_hisparse=True,
-            kv_cache_dtype="bfloat16",
-            dsa_decode_backend="flashmla_sparse",
-        )
-        with self.assertRaisesRegex(ValueError, "intel_xpu"):
-            validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
-
-    def test_intel_xpu_is_a_dsa_backend_cli_choice(self):
-        parser = server_args_module.argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        args = parser.parse_args(
-            [
-                "--model-path",
-                "dummy",
-                "--dsa-prefill-backend",
-                "intel_xpu",
-                "--dsa-decode-backend",
-                "intel_xpu",
-            ]
-        )
-        self.assertEqual(args.dsa_prefill_backend, "intel_xpu")
-        self.assertEqual(args.dsa_decode_backend, "intel_xpu")
 
     def test_hisparse_accepts_bfloat16_kv_cache_dtype(self):
         server_args = ServerArgs(
@@ -3450,6 +3293,83 @@ class TestSSLArgs(unittest.TestCase):
                         )
 
     @patch("os.path.isfile", return_value=True)
+    def test_ssl_port_is_the_rust_frontends_tls_listener(self, _mock_isfile):
+        https = dict(
+            ssl_keyfile="server.pem", ssl_certfile="server.pem", ssl_port=31000
+        )
+        mtls = dict(
+            https,
+            ssl_client_auth="required",
+            ssl_ca_certs="ca.pem",
+            ssl_allowed_client_identities=["spiffe://example.org/router"],
+        )
+        with envs.SGLANG_RUST_SERVER.override(False):
+            for kwargs in (https, mtls):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, "Rust frontend only for now"),
+                ):
+                    self._validate_ssl(**kwargs)
+        with envs.SGLANG_RUST_SERVER.override(True):
+            # The plaintext --port stays the server's own URL.
+            server_args = self._validate_ssl(
+                **mtls,
+                plaintext_listener_routes="probe",
+                enable_ssl_refresh=True,
+                enable_http2=True,
+            )
+            self.assertEqual(server_args.url(), "http://127.0.0.1:30000")
+            # --ssl-client-auth none (the default): HTTPS without a client CA.
+            self._validate_ssl(**https)
+            # '*' alone: any client certificate from --ssl-ca-certs.
+            self._validate_ssl(**{**mtls, "ssl_allowed_client_identities": ["*"]})
+            for kwargs, error in (
+                ({**mtls, "ssl_ca_certs": None}, "needs --ssl-ca-certs"),
+                (
+                    {**mtls, "ssl_allowed_client_identities": None},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {**mtls, "ssl_allowed_client_identities": []},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {
+                        **mtls,
+                        "ssl_allowed_client_identities": [
+                            "*",
+                            "spiffe://example.org/router",
+                        ],
+                    },
+                    "must be its only entry",
+                ),
+                # Identities, a client CA or probe mode without client auth.
+                (
+                    {**https, "ssl_allowed_client_identities": ["x"]},
+                    "requires --ssl-client-auth required",
+                ),
+                ({**https, "ssl_ca_certs": "ca.pem"}, "would ignore it"),
+                (
+                    {**https, "plaintext_listener_routes": "probe"},
+                    "requires --ssl-port with --ssl-client-auth required",
+                ),
+                ({**mtls, "ssl_port": 30000}, "must differ from --port"),
+                # The encoder server would serve plaintext only.
+                ({**https, "encoder_only": True}, "not supported with --encoder-only"),
+                (
+                    {"ssl_keyfile": "server.pem", "ssl_certfile": "server.pem"},
+                    "serves TLS only on --ssl-port",
+                ),
+                ({"ssl_client_auth": "required"}, "requires --ssl-port"),
+                ({"plaintext_listener_routes": "probe"}, "requires --ssl-port"),
+            ):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self._validate_ssl(**kwargs)
+
+    @patch("os.path.isfile", return_value=True)
     def test_enable_ssl_refresh_with_ssl_accepted(self, _mock_isfile):
         server_args = self._validate_ssl(
             ssl_keyfile="key.pem",
@@ -3885,6 +3805,7 @@ class TestHiCacheArgs(CustomTestCase):
         handle_cache_compatibility(args)
 
 
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestNgramExternalSamArgs(CustomTestCase):
     def _make_dummy_ngram_args(self, **overrides):
         args = ServerArgs(model_path="dummy")
@@ -3965,6 +3886,7 @@ class TestDecoupledSpecArgs(CustomTestCase):
             )
 
 
+@patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
 class TestAdaptiveSpecArgs(CustomTestCase):
     def test_adaptive_defaults_to_config_step_when_spec_params_omitted(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
@@ -3996,51 +3918,6 @@ class TestAdaptiveSpecArgs(CustomTestCase):
         self.assertEqual(resolution_result(args, "speculative_eagle_topk"), 1)
         self.assertEqual(resolution_result(args, "speculative_num_steps"), 3)
         self.assertEqual(resolution_result(args, "speculative_num_draft_tokens"), 4)
-
-
-class TestAscendOpsArgs(CustomTestCase):
-    def test_ascend_ops_rejected_by_waterfill_without_config(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            moe_a2a_backend="ascend_ops",
-            enable_waterfill=True,
-        )
-        with self.assertRaisesRegex(ValueError, "incompatible.*ascend_ops"):
-            handle_a2a_moe(server_args)
-
-    def test_ascend_ops_speculative_draft_requires_npu(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            moe_a2a_backend="deepep",
-            speculative_moe_a2a_backend="ascend_ops",
-        )
-        with self.assertRaisesRegex(ValueError, "only supported on NPU"):
-            handle_a2a_moe(server_args)
-
-    # Protects the target/draft backend invariant required by the shared
-    # Ascend Ops configuration and communication groups.
-    @override_platform(is_npu=True, is_cuda=False, is_hip=False, is_xpu=False)
-    def test_ascend_ops_requires_matching_target_and_draft_backend(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            moe_a2a_backend="ascend_ops",
-            speculative_moe_a2a_backend="deepep",
-        )
-        self.assertEqual(
-            resolve_ascend_ops_speculative_draft(server_args),
-            {"speculative_moe_a2a_backend": "ascend_ops"},
-        )
-
-    # Protects the inverse invariant: a non-Ascend main backend cannot use
-    # Ascend Ops only for the speculative draft model.
-    def test_non_ascend_ops_rejects_ascend_ops_draft_backend(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            moe_a2a_backend="deepep",
-            speculative_moe_a2a_backend="ascend_ops",
-        )
-        with self.assertRaisesRegex(AssertionError, "cannot be ascend_ops"):
-            resolve_ascend_ops_speculative_draft(server_args)
 
 
 class TestWaterfillArgs(CustomTestCase):
@@ -4104,116 +3981,6 @@ class TestWaterfillArgs(CustomTestCase):
         self.assertEqual(resolution_result(server_args, "deepep_mode"), "low_latency")
         self.assertFalse(resolution_result(server_args, "disable_cuda_graph"))
         self.assertTrue(resolution_result(server_args, "enforce_shared_experts_fusion"))
-
-
-class TestInt8KvCacheCompatibility(CustomTestCase):
-    """--kv-cache-dtype int8 is the packed DSA MLA record on Ascend; anything
-    else would take it as a plain one-byte cache."""
-
-    _MLA_PREPROCESS = "sglang.srt.hardware_backend.npu.attention.mla_preprocess"
-
-    def setUp(self):
-        super().setUp()
-        # Both env readers are cached per process; patch them, not the env.
-        for name in ("is_fia_nz", "is_mla_preprocess_enabled"):
-            p = patch(f"{self._MLA_PREPROCESS}.{name}", return_value=False)
-            p.start()
-            self.addCleanup(p.stop)
-
-    def _check(
-        self,
-        arch="GlmMoeDsaForCausalLM",
-        qk_rope_head_dim=64,
-        dtype=torch.bfloat16,
-        **kwargs,
-    ):
-        server_args = ServerArgs(model_path="dummy", kv_cache_dtype="int8", **kwargs)
-        hf_config = SimpleNamespace(architectures=[arch], index_topk=2048)
-        model_config = SimpleNamespace(
-            hf_config=hf_config, qk_rope_head_dim=qk_rope_head_dim, dtype=dtype
-        )
-        with patch.object(kv_cache_hook, "model_config_of", return_value=model_config):
-            handle_int8_kv_cache_compatibility(server_args)
-
-    def test_the_launcher_pipeline_runs_the_check(self):
-        model_dir = tempfile.mkdtemp(prefix="int8_kv_cache_")
-        self.addCleanup(shutil.rmtree, model_dir, ignore_errors=True)
-        with open(os.path.join(model_dir, "config.json"), "w") as handle:
-            json.dump(
-                {
-                    "architectures": ["LlamaForCausalLM"],
-                    "model_type": "llama",
-                    "hidden_size": 64,
-                    "intermediate_size": 128,
-                    "num_attention_heads": 4,
-                    "num_key_value_heads": 4,
-                    "num_hidden_layers": 2,
-                    "vocab_size": 128,
-                    "max_position_embeddings": 2048,
-                },
-                handle,
-            )
-        server_args = ServerArgs(
-            model_path=model_dir, device="cuda", random_seed=42, kv_cache_dtype="int8"
-        )
-        with self.assertRaisesRegex(ValueError, "Ascend NPUs only"):
-            server_args.resolve_once()
-
-    def test_hisparse_rejects_int8(self):
-        server_args = ServerArgs(
-            model_path="dummy", enable_hisparse=True, kv_cache_dtype="int8"
-        )
-        with self.assertRaisesRegex(ValueError, "int8"):
-            validate_hisparse_kv_cache_dtype(server_args)
-
-    def test_only_dsa_models_on_npu_are_accepted(self):
-        with override_platform(is_cuda=True, is_npu=False):
-            with self.assertRaisesRegex(ValueError, "Ascend NPUs only"):
-                self._check()
-        with override_platform(is_npu=True):
-            with self.assertRaisesRegex(ValueError, "not a DSA model"):
-                self._check(arch="Qwen3ForCausalLM")
-            self._check()
-
-    def test_the_reader_rope_width_and_compute_dtype_are_required(self):
-        """The packed readers accept RoPE0 and RoPE64 with a BF16 query."""
-        with override_platform(is_npu=True), envs.SGLANG_NPU_USE_MLAPO.override(False):
-            self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
-            with self.assertRaisesRegex(ValueError, "qk_rope_head_dim=32"):
-                self._check(qk_rope_head_dim=32)
-            with self.assertRaisesRegex(ValueError, "bfloat16 model dtype"):
-                self._check(dtype=torch.float16)
-
-    def test_rope0_requires_the_regular_int8_kv_writer(self):
-        with override_platform(is_npu=True), envs.SGLANG_NPU_USE_MLAPO.override(True):
-            self._check()
-            with self.assertRaisesRegex(ValueError, "SGLANG_NPU_USE_MLAPO"):
-                self._check(arch="Glm5NextForConditionalGeneration", qk_rope_head_dim=0)
-
-    def test_mlapo_is_accepted(self):
-        """MLAProlog writes the INT8 record; it checks the projection weights
-        itself once they are loaded, as it does for the FP8 record."""
-        with (
-            override_platform(is_npu=True),
-            patch(
-                f"{self._MLA_PREPROCESS}.is_mla_preprocess_enabled",
-                return_value=True,
-            ),
-        ):
-            self._check()
-
-    def test_features_the_fp8_record_supports_are_accepted(self):
-        """FIA NZ, prefill CP and the host KV pools handle the packed record
-        the same way for FP8 and INT8, so int8 adds no rejection for them."""
-        with (
-            override_platform(is_npu=True),
-            patch(f"{self._MLA_PREPROCESS}.is_fia_nz", return_value=True),
-        ):
-            self._check(
-                attn_cp_size=2,
-                enable_hierarchical_cache=True,
-                disaggregation_decode_retraction_backup="host_pool",
-            )
 
 
 class TestPrefillOnlyDisableKvCache(unittest.TestCase):
@@ -4704,6 +4471,143 @@ class TestCudaGraphDisaggregationRoles(CustomTestCase):
         self.assertIn((Phase.DECODE, "backend"), args._cuda_graph_config_locked)
 
 
+class TestXpuCudaGraphDefaults(CustomTestCase):
+    def _handled_args(
+        self,
+        *,
+        arch="LlamaForCausalLM",
+        is_encoder_decoder=False,
+        handle_pd=False,
+        **overrides,
+    ):
+        args = ServerArgs(model_path="dummy", device="xpu", **overrides)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[arch]),
+            hf_text_config=None,
+            is_encoder_decoder=is_encoder_decoder,
+            attention_arch=None,
+            has_attention_sinks=False,
+            head_dim=128,
+            v_head_dim=128,
+            attention_chunk_size=None,
+            get_num_kv_heads=lambda *_args: 4,
+            get_max_num_attention_heads=lambda: 8,
+            is_piecewise_cuda_graph_disabled_model=False,
+            is_multimodal=False,
+            is_multimodal_piecewise_cuda_graph_supported=False,
+        )
+        with (
+            patch("sglang.srt.utils.is_cuda", return_value=False),
+            override_platform(
+                is_xpu=True,
+                is_cuda=False,
+                is_hip=False,
+                has_flashinfer=False,
+            ),
+            patch(
+                "sglang.srt.arg_groups.overrides.xpu_has_xmx_support",
+                return_value=True,
+            ),
+        ):
+            if handle_pd:
+                handle_pd_disaggregation(args)
+            handle_cuda_graph_config(args)
+            handle_xpu_backends(args)
+            handle_attention_backend_compatibility(args)
+        return args
+
+    def test_decode_full_graph_is_enabled_by_default(self):
+        args = self._handled_args()
+        graph_config = resolution_result(args, "cuda_graph_config")
+
+        self.assertEqual(graph_config.decode.backend, Backend.FULL)
+        self.assertEqual(graph_config.prefill.backend, Backend.DISABLED)
+        self.assertEqual(resolution_result(args, "attention_backend"), "triton")
+
+    def test_explicit_decode_disable_is_preserved(self):
+        for overrides in (
+            {"cuda_graph_backend_decode": Backend.DISABLED},
+            {"disable_decode_cuda_graph": True},
+        ):
+            with self.subTest(overrides=overrides):
+                args = self._handled_args(**overrides)
+                self.assertEqual(
+                    resolution_result(args, "cuda_graph_config").decode.backend,
+                    Backend.DISABLED,
+                )
+
+    def test_pd_prefill_keeps_decode_graph_disabled_unless_locked(self):
+        args = self._handled_args(
+            disaggregation_mode="prefill",
+            handle_pd=True,
+        )
+        config = resolution_result(args, "cuda_graph_config")
+
+        self.assertEqual(config.decode.backend, Backend.DISABLED)
+        self.assertEqual(reserve_for_graph_mb(args), 0.0)
+
+        locked_full = self._handled_args(
+            disaggregation_mode="prefill",
+            cuda_graph_backend_decode=Backend.FULL,
+            handle_pd=True,
+        )
+        self.assertEqual(
+            resolution_result(locked_full, "cuda_graph_config").decode.backend,
+            Backend.FULL,
+        )
+
+    def test_intel_xpu_eager_only_configs_fallback_to_disabled(self):
+        cases = (
+            ("dcp", {"dcp_size": 2, "tp_size": 2, "attention_backend": "intel_xpu"}),
+            (
+                "encoder-decoder",
+                {
+                    "arch": "WhisperForConditionalGeneration",
+                    "is_encoder_decoder": True,
+                    "attention_backend": "intel_xpu",
+                },
+            ),
+            ("page-size-one", {"page_size": 1, "attention_backend": "intel_xpu"}),
+            (
+                "mamba-no-buffer",
+                {
+                    "arch": "Lfm2ForCausalLM",
+                    "mamba_radix_cache_strategy": "no_buffer",
+                    "attention_backend": "intel_xpu",
+                },
+            ),
+            (
+                "split-backend-page-size-one",
+                {
+                    "prefill_attention_backend": "intel_xpu",
+                    "decode_attention_backend": "triton",
+                    "page_size": 1,
+                },
+            ),
+        )
+        for case, kwargs in cases:
+            for locked in (False, True):
+                with self.subTest(case=case, locked=locked):
+                    options = dict(kwargs)
+                    if locked:
+                        options["cuda_graph_backend_decode"] = Backend.FULL
+                    args = self._handled_args(**options)
+                    expected = Backend.FULL if locked else Backend.DISABLED
+                    self.assertEqual(
+                        resolution_result(args, "cuda_graph_config").decode.backend,
+                        expected,
+                    )
+
+        triton_page_one = self._handled_args(
+            attention_backend="triton",
+            page_size=1,
+        )
+        self.assertEqual(
+            resolution_result(triton_page_one, "cuda_graph_config").decode.backend,
+            Backend.FULL,
+        )
+
+
 class TestPrefillCudaGraphLoRACompatibility(CustomTestCase):
     """LoRA no longer auto-disables the breakable prefill CUDA graph; guards
     test_bcg_with_lora.py against a rule re-disabling it (vacuous pass)."""
@@ -4885,6 +4789,7 @@ class TestDeepEPv2Args(CustomTestCase):
             "DeepseekV3ForCausalLM",
             "DeepseekV4ForCausalLM",
             "Qwen3MoeForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
             "Glm5NextForConditionalGeneration",
             "MiMoV2ForCausalLM",
             "MiMoV2FlashForCausalLM",
@@ -5520,6 +5425,16 @@ class TestGrpcServerArgs(CustomTestCase):
         with self.assertRaises(ValueError):
             handle_grpc_args(sa)
 
+    def test_native_grpc_rejects_a_probe_only_plaintext_listener(self):
+        # The gRPC listener has no TLS; SGLANG_GRPC_PORT counts as --grpc-port.
+        sa = self._args(plaintext_listener_routes="probe")
+        with (
+            envs.SGLANG_GRPC_PORT.override(45000),
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "--plaintext-listener-routes probe"),
+        ):
+            handle_grpc_args(sa)
+
     def test_native_grpc_rejects_admin_key_from_env(self):
         sa = self._args(grpc_port=40000)
         with envs.SGLANG_ADMIN_API_KEY.override("secret"):
@@ -5584,24 +5499,6 @@ class TestTwoBatchOverlapBackend(CustomTestCase):
         # require dp-attention there.
         args = self._args(moe_a2a_backend="deepep")
         check_two_batch_overlap(args)
-
-
-class TestIntelXpuLoRABackend(CustomTestCase):
-    def test_registered_backend_is_selectable_from_cli(self):
-        self.assertIn("intel_xpu", LORA_SUPPORTED_BACKENDS)
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        args = parser.parse_args(
-            ["--model-path", "dummy-model", "--lora-backend", "intel_xpu"]
-        )
-        self.assertEqual(args.lora_backend, "intel_xpu")
-
-    def test_rejected_off_xpu(self):
-        with self.assertRaisesRegex(ValueError, "requires --device xpu"):
-            validate_device_lora_backend(lora_backend="intel_xpu", device="cuda")
-
-    def test_accepted_on_xpu(self):
-        validate_device_lora_backend(lora_backend="intel_xpu", device="xpu")
 
 
 class TestKvCacheShardingCompatibility(CustomTestCase):
@@ -6522,13 +6419,6 @@ class TestDcpCommBackendDefault(CustomTestCase):
     def test_no_dcp_is_ag_rs(self):
         self.assertEqual(self._resolved(dcp_size=1), "ag_rs")
 
-    @override_platform(is_npu=True, is_cuda=False, is_hip=False, is_xpu=False)
-    def test_npu_supports_dcp(self):
-        with patch(
-            "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
-        ):
-            self.assertEqual(self._resolved(dcp_size=2), "a2a")
-
     @override_platform(is_cuda=True, is_hip=False)
     def test_fi_a2a_where_supported(self):
         with patch(
@@ -6549,13 +6439,6 @@ class TestDcpCommBackendDefault(CustomTestCase):
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
             self.assertEqual(self._resolved(dcp_size=4), "ag_rs")
-
-    @override_platform(is_xpu=True, is_cuda=False, is_hip=False)
-    def test_a2a_on_xpu(self):
-        with patch(
-            "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
-        ):
-            self.assertEqual(self._resolved(dcp_size=2), "a2a")
 
     @override_platform(is_cuda=True, is_hip=False)
     def test_explicit_value_wins(self):
@@ -6637,11 +6520,7 @@ class TestLazyReexports(CustomTestCase):
 class TestRustServerUnsupportedArgs(CustomTestCase):
     # A non-default CLI setting for every refused argument.
     REFUSED = {
-        "ssl_keyfile": ["--ssl-keyfile", "key.pem"],
-        "ssl_certfile": ["--ssl-certfile", "cert.pem"],
-        "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
-        "enable_ssl_refresh": ["--enable-ssl-refresh"],
         "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],

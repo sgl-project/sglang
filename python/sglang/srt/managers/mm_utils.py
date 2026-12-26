@@ -3,6 +3,7 @@ Multi-modality utils
 """
 
 import copy
+import errno
 import hashlib
 import logging
 import mmap
@@ -12,7 +13,7 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import msgspec
 import numpy as np
@@ -46,6 +47,14 @@ from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.host_copy import (
     MIN_STAGED_H2D_BYTES,
     track_shm_mapping,
+)
+from sglang.srt.multimodal.transport.paired_shm_cache import (
+    FIELD_FEATURE,
+    FIELD_PRECOMPUTED_EMBEDDINGS,
+    CachedShmFeatureRef,
+    ShmFeatureSenderCache,
+    get_mm_shm_receiver_cache,
+    make_feature_cache_key,
 )
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -1021,6 +1030,8 @@ def _identity_data(value):
     if isinstance(value, ShmPointerMMData):
         # Reading must not consume the handle needed by the encoder later.
         return value.tensor
+    if isinstance(value, CachedShmFeatureRef):
+        raise RuntimeError("Multimodal identity must be computed before SHM caching")
     if isinstance(value, CudaIpcTensorTransportProxy):
         raise RuntimeError("Multimodal identity must be computed before CUDA transport")
     if isinstance(value, list):
@@ -1463,6 +1474,8 @@ class ShmPointerMMData:
         self,
         tensor: torch.Tensor,
         precomputed_hash: Optional[int] = None,
+        *,
+        use_pwrite: bool = False,
     ):
         self._shm_handle = None
         self.tensor = None
@@ -1476,7 +1489,10 @@ class ShmPointerMMData:
         self.precomputed_hash = precomputed_hash
         nbytes = tensor.numel() * tensor.element_size()
         if shared_memory._USE_POSIX:
-            self._create_posix_segment(tensor, nbytes)
+            if use_pwrite and sys.platform == "linux":
+                self._pwrite_posix_segment(tensor, nbytes)
+            else:
+                self._create_posix_segment(tensor, nbytes)
             return
         shm = shared_memory.SharedMemory(
             create=True, size=nbytes, name=make_shm_name("mm")
@@ -1540,6 +1556,42 @@ class ShmPointerMMData:
                     )
             if fd >= 0:
                 os.close(fd)
+
+    def _pwrite_posix_segment(self, tensor: torch.Tensor, nbytes: int) -> None:
+        """Write the segment with pwrite, for callers off the main thread.
+
+        A torch copy there starts an OpenMP pool per calling thread. pwrite needs
+        no mapping, so a full /dev/shm raises ENOSPC instead of SIGBUS.
+        """
+        if nbytes <= 0:
+            raise ValueError("Shared memory features must not be empty")
+        self.shm_name = make_shm_name("mm")
+        name = f"/{self.shm_name}"
+        resource_tracker.ensure_running()
+        fd = shared_memory._posixshmem.shm_open(
+            name, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o600
+        )
+        registered = False
+        try:
+            resource_tracker.register(name, "shared_memory")
+            registered = True
+            source = memoryview(tensor.detach().reshape(-1).view(torch.uint8).numpy())
+            offset = 0
+            while offset < nbytes:
+                written = os.pwrite(fd, source[offset:], offset)
+                if written <= 0:
+                    raise OSError(errno.EIO, "Short pwrite to shared memory segment")
+                offset += written
+        except BaseException:
+            try:
+                shared_memory._posixshmem.shm_unlink(name)
+            except FileNotFoundError:
+                pass
+            if registered:
+                resource_tracker.unregister(name, "shared_memory")
+            raise
+        finally:
+            os.close(fd)
 
     def __getstate__(self):
         return {
@@ -1675,6 +1727,9 @@ def _get_is_default_transport():
     return _is_default_tensor_transport
 
 
+_ANY_SHM_HANDLE_TYPES = (ShmPointerMMData, CachedShmFeatureRef)
+
+
 def _model_specific_shm_values(item):
     """Yield the ``model_specific_data`` entries that are SHM pointers."""
     data = item.model_specific_data
@@ -1734,10 +1789,13 @@ def try_wrap_shm(
     *,
     precomputed_hash: Optional[int] = None,
     pending_handles: Optional[list] = None,
+    use_pwrite: bool = False,
 ) -> Optional[ShmPointerMMData]:
     """The tensor's segment, or None when shared memory cannot be allocated."""
     try:
-        pointer = ShmPointerMMData(tensor, precomputed_hash=precomputed_hash)
+        pointer = ShmPointerMMData(
+            tensor, precomputed_hash=precomputed_hash, use_pwrite=use_pwrite
+        )
     except OSError as e:
         print_warning_once(
             f"Failed to allocate shared memory for multimodal feature transport "
@@ -1843,10 +1901,142 @@ def _uses_shm_transport() -> bool:
 
 
 def _wraps_model_specific_data(mm_inputs) -> bool:
-    return bool(
-        mm_inputs.shm_model_specific_data
-        and envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.get()
+    return bool(mm_inputs.shm_model_specific_data)
+
+
+def _unique_mm_items(mm_inputs):
+    # The write plan and in-place wrapping must visit each object once, even
+    # when a failed SHM allocation leaves a CPU tensor on the item.
+    seen = set()
+    for item in mm_inputs.mm_items:
+        if id(item) not in seen:
+            seen.add(id(item))
+            yield item
+
+
+def _iter_cpu_field_tensors(val):
+    if isinstance(val, torch.Tensor) and val.is_cpu:
+        yield -1, val
+    elif isinstance(val, (list, tuple)):
+        for i, t in enumerate(val):
+            if isinstance(t, torch.Tensor) and t.is_cpu:
+                yield i, t
+
+
+def _iter_shm_feature_candidates(
+    obj, *, include_model_data: bool = True
+) -> list[tuple[Optional[bytes], int]]:
+    """Return ``(cache_key_or_None, nbytes)`` for every CPU tensor ``wrap_shm_features`` writes."""
+    if not obj.mm_inputs or not _uses_shm_transport():
+        return []
+    out: list[tuple[Optional[bytes], int]] = []
+    wrap_md = include_model_data and _wraps_model_specific_data(obj.mm_inputs)
+    for item in _unique_mm_items(obj.mm_inputs):
+        ident = item.identity
+        for tag, val in (
+            (FIELD_FEATURE, item.feature),
+            (FIELD_PRECOMPUTED_EMBEDDINGS, item.precomputed_embeddings),
+        ):
+            for idx, t in _iter_cpu_field_tensors(val):
+                key = (
+                    make_feature_cache_key(ident, tag, t.shape, t.dtype, elem_index=idx)
+                    if ident is not None
+                    else None
+                )
+                out.append((key, t.numel() * t.element_size()))
+        if wrap_md:
+            for _k, val, is_ph in _model_data_to_wrap(item):
+                if not is_ph:
+                    out.append((None, val.numel() * val.element_size()))
+    return out
+
+
+def plan_shm_feature_bytes(
+    obj,
+    *,
+    shm_cache_sender: Optional[ShmFeatureSenderCache] = None,
+    shm_cache_generation: Optional[int] = None,
+    assumed_promoted: Optional[dict[bytes, int]] = None,
+    assumed_seen: Optional[set[bytes]] = None,
+) -> int:
+    """Estimate new /dev/shm bytes needed for ``obj`` without mutating it or the cache."""
+    cands = _iter_shm_feature_candidates(obj)
+    if not cands:
+        return 0
+    if shm_cache_sender is None:
+        return sum(nb for _, nb in cands)
+    return shm_cache_sender.plan_bytes(
+        cands,
+        expected_generation=shm_cache_generation,
+        assumed_promoted=assumed_promoted,
+        assumed_seen=assumed_seen,
     )
+
+
+def wrap_cached_shm_features(
+    obj,
+    *,
+    shm_cache_sender: Optional[ShmFeatureSenderCache],
+    shm_cache_leases: Optional[list],
+    shm_cache_generation: Optional[int] = None,
+    allow_promote: bool = True,
+    budget_lease=None,
+    budget_handles: Optional[list] = None,
+) -> None:
+    """Replace eligible CPU feature tensors with CachedShmFeatureRef in place."""
+    if (
+        not obj.mm_inputs
+        or not _uses_shm_transport()
+        or shm_cache_sender is None
+        or shm_cache_leases is None
+        or not shm_cache_sender.enabled
+    ):
+        return
+    admit = False
+    if allow_promote:
+        cands = _iter_shm_feature_candidates(obj, include_model_data=False)
+        admit = shm_cache_sender.begin_request(
+            [k for k, _ in cands if k is not None],
+            expected_generation=shm_cache_generation,
+        )
+
+    def try_one(
+        ident: bytes, tag: int, t: torch.Tensor, h: Optional[int], idx: int = -1
+    ):
+        key = make_feature_cache_key(ident, tag, t.shape, t.dtype, elem_index=idx)
+        ref = shm_cache_sender.try_wrap_tensor(
+            cache_key=key,
+            tensor=t,
+            precomputed_hash=h,
+            admit_new=admit,
+            leases=shm_cache_leases,
+            expected_generation=shm_cache_generation,
+            budget_lease=budget_lease,
+            budget_handles=budget_handles,
+        )
+        return t if ref is None else ref
+
+    for item in _unique_mm_items(obj.mm_inputs):
+        if item.identity is None:
+            continue
+        for tag in (FIELD_FEATURE, FIELD_PRECOMPUTED_EMBEDDINGS):
+            val = item.feature if tag == FIELD_FEATURE else item.precomputed_embeddings
+            if isinstance(val, torch.Tensor) and val.is_cpu:
+                w = try_one(item.identity, tag, val, item.hash)
+            elif isinstance(val, (list, tuple)):
+                seq = [
+                    try_one(item.identity, tag, e, None, i)
+                    if isinstance(e, torch.Tensor) and e.is_cpu
+                    else e
+                    for i, e in enumerate(val)
+                ]
+                w = type(val)(seq) if isinstance(val, tuple) else seq
+            else:
+                continue
+            if tag == FIELD_FEATURE:
+                item.feature = w
+            else:
+                item.precomputed_embeddings = w
 
 
 def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
@@ -1860,14 +2050,7 @@ def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
         writes.append((tensor, precomputed_hash))
 
     wrap_model_data = _wraps_model_specific_data(obj.mm_inputs)
-    # wrap_shm_features mutates each item in place, so a duplicated item object
-    # is only wrapped on its first visit; skip repeats here to match its count.
-    seen_items = set()
-    for item in obj.mm_inputs.mm_items:
-        item_id = id(item)
-        if item_id in seen_items:
-            continue
-        seen_items.add(item_id)
+    for item in _unique_mm_items(obj.mm_inputs):
         for value in (item.feature, item.precomputed_embeddings):
             if value is not None:
                 _wrap_tensor_or_list(value, record, item.hash)
@@ -1882,19 +2065,35 @@ def wrap_shm_features(
     obj,
     *,
     pending_handles: Optional[list] = None,
+    written: Optional[Iterator] = None,
     force_inline: bool = False,
+    shm_cache_sender: Optional[ShmFeatureSenderCache] = None,
+    shm_cache_leases: Optional[list] = None,
+    shm_cache_generation: Optional[int] = None,
 ):
     """
     Wrap multimodal features in SHM pointers, or compact inline CPU storage.
 
-    ``force_inline`` skips shared memory allocation and compacts CPU features
-    for inline transport while preserving crop-free placeholder compaction.
+    ``written`` yields, in ``shm_feature_writes`` order, the results of
+    ``try_wrap_shm`` already run for this request's tensors. ``force_inline``
+    skips shared memory allocation and compacts CPU features for inline
+    transport while preserving crop-free placeholder compaction.
     """
     use_shm = not force_inline and _uses_shm_transport()
+    if use_shm and shm_cache_sender is not None and shm_cache_leases is not None:
+        wrap_cached_shm_features(
+            obj,
+            shm_cache_sender=shm_cache_sender,
+            shm_cache_leases=shm_cache_leases,
+            shm_cache_generation=shm_cache_generation,
+        )
 
     def wrap_one(tensor, precomputed_hash):
         if force_inline:
             return _compact_inline_tensors(tensor)
+        if written is not None:
+            pointer = next(written)
+            return _compact_inline_tensors(tensor) if pointer is None else pointer
         return _wrap_shm_or_inline(
             tensor, precomputed_hash=precomputed_hash, pending_handles=pending_handles
         )
@@ -1904,7 +2103,7 @@ def wrap_shm_features(
         wrap_model_data = _uses_shm_transport() and _wraps_model_specific_data(
             obj.mm_inputs
         )
-        for item in obj.mm_inputs.mm_items:
+        for item in _unique_mm_items(obj.mm_inputs):
             item_hash = item.hash
             if item.feature is not None:
                 item.feature = (
@@ -1932,34 +2131,48 @@ def wrap_shm_features(
     return obj
 
 
-def _feature_has_shm(feat) -> bool:
-    """Check whether a single feature (tensor, ShmPointer, or list) contains ShmPointerMMData."""
-    if isinstance(feat, ShmPointerMMData):
-        return True
-    if isinstance(feat, (list, tuple)):
-        return any(isinstance(t, ShmPointerMMData) for t in feat)
-    return False
+def _classify_field_shm(feat) -> tuple[bool, bool]:
+    vals = feat if isinstance(feat, (list, tuple)) else (feat,)
+    has_any = False
+    for t in vals:
+        if isinstance(t, ShmPointerMMData):
+            return True, True
+        if isinstance(t, CachedShmFeatureRef):
+            has_any = True
+    return has_any, False
 
 
-def has_shm_features(recv_reqs):
-    """Return True if any request in the list contains ShmPointerMMData."""
+def classify_shm_features(recv_reqs, *, stop_on_any: bool = False) -> tuple[bool, bool]:
+    """Return ``(has_any_shm, has_oneshot_shm)`` in a single pass over ``recv_reqs``."""
+    has_any = False
     for req in recv_reqs:
         if isinstance(req, BaseBatchReq):
-            if has_shm_features(req.batch):
-                return True
+            sub_any, sub_one = classify_shm_features(req.batch, stop_on_any=stop_on_any)
+            if sub_one or (stop_on_any and sub_any):
+                return True, sub_one
+            has_any = has_any or sub_any
         elif isinstance(
             req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
         ) and isinstance(req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
             for item in req.mm_inputs.mm_items:
-                if _feature_has_shm(item.feature):
-                    return True
-                if _feature_has_shm(item.precomputed_embeddings):
-                    return True
-                # Without this the scheduler skips the materialization barrier
-                # and hands the model a pointer where it expects a tensor.
                 if next(_model_specific_shm_values(item), None) is not None:
-                    return True
-    return False
+                    return True, True
+                for val in (item.feature, item.precomputed_embeddings):
+                    f_any, f_one = _classify_field_shm(val)
+                    if f_one or (stop_on_any and f_any):
+                        return True, f_one
+                    has_any = has_any or f_any
+    return has_any, False
+
+
+def has_shm_features(recv_reqs):
+    """Return True if any request in the list contains an SHM feature handle."""
+    return classify_shm_features(recv_reqs, stop_on_any=True)[0]
+
+
+def has_oneshot_shm_features(recv_reqs) -> bool:
+    """Return True if any request contains a one-shot ShmPointerMMData that unlinks on materialize."""
+    return classify_shm_features(recv_reqs)[1]
 
 
 def _discard_tensor_or_list(value) -> None:
@@ -1987,7 +2200,8 @@ def discard_shm_features(obj) -> None:
         _discard_tensor_or_list(item.feature)
         _discard_tensor_or_list(item.precomputed_embeddings)
         # Rejecting a request must release its crop segments too, or each one
-        # leaks a multi-megabyte /dev/shm allocation.
+        # leaks a multi-megabyte /dev/shm allocation. Cached SHM refs are
+        # sender-owned and are never unlinked by receivers.
         for _key, value in _model_specific_shm_values(item):
             value.close_and_unlink()
 
@@ -2022,21 +2236,49 @@ def _strip_mm_features(req):
     return msgspec.structs.replace(req, mm_inputs=stripped_mm_inputs)
 
 
-def _unwrap_tensor_or_list(value):
-    """Restore ShmPointerMMData wrappers back into standard torch.Tensors."""
-    if isinstance(value, ShmPointerMMData):
-        return value.materialize()
-    elif isinstance(value, (list, tuple)):
-        unwrapped = [
-            t.materialize() if isinstance(t, ShmPointerMMData) else t for t in value
-        ]
-        return type(value)(unwrapped) if isinstance(value, tuple) else unwrapped
+def _iter_cached_refs(mm_inputs):
+    for item in _unique_mm_items(mm_inputs):
+        for f in (item.feature, item.precomputed_embeddings):
+            vals = f if isinstance(f, (list, tuple)) else (f,)
+            for x in vals:
+                if isinstance(x, CachedShmFeatureRef):
+                    yield x
+
+
+def _collect_cached_ref_keys(mm_inputs) -> set[tuple[str, bytes]]:
+    return {(x.sender_id, x.cache_key) for x in _iter_cached_refs(mm_inputs)}
+
+
+def refresh_cached_shm_refs(obj, shm_cache_sender: ShmFeatureSenderCache) -> None:
+    """Re-stamp sequence metadata on cached refs after an async one-shot write."""
+    if obj.mm_inputs:
+        for ref in _iter_cached_refs(obj.mm_inputs):
+            shm_cache_sender.refresh_ref_seq(ref)
+
+
+def _unwrap_tensor_or_list(
+    value, *, protected_keys: Optional[set[tuple[str, bytes]]] = None
+):
+    """Restore ShmPointerMMData and CachedShmFeatureRef wrappers back into tensors."""
+
+    def mat(x):
+        if isinstance(x, ShmPointerMMData):
+            return x.materialize()
+        if isinstance(x, CachedShmFeatureRef):
+            return get_mm_shm_receiver_cache().resolve(x, protected_keys=protected_keys)
+        return x
+
+    if isinstance(value, _ANY_SHM_HANDLE_TYPES):
+        return mat(value)
+    if isinstance(value, (list, tuple)):
+        seq = [mat(t) if isinstance(t, _ANY_SHM_HANDLE_TYPES) else t for t in value]
+        return type(value)(seq) if isinstance(value, tuple) else seq
     return value
 
 
 def unwrap_shm_features(obj):
     """
-    Restore ShmPointerMMData wrappers back into standard torch.Tensors.
+    Restore ShmPointerMMData and CachedShmFeatureRef wrappers back into tensors.
     Handles both single requests and batch requests.
     """
     if _get_is_default_transport() or get_serving().skip_tokenizer_init:
@@ -2055,19 +2297,20 @@ def unwrap_shm_features(obj):
 
 
 def unwrap_shm_mm_inputs(mm_inputs):
-    """Restore the ShmPointerMMData wrappers of one request's processed
-    multimodal inputs into tensors: ``unwrap_shm_features``'s step for a
-    generate request, and the whole of it for a request type of a caller's
-    own that carries such inputs (an in-process multimodal processing's
-    result, which rides no generate request)."""
+    """Restore the SHM handles of one request's processed multimodal inputs into
+    tensors: ``unwrap_shm_features``'s step for a generate request, and the
+    whole of it for a request type of a caller's own that carries such inputs."""
     if _get_is_default_transport() or get_serving().skip_tokenizer_init:
         return mm_inputs
+    protected_keys = _collect_cached_ref_keys(mm_inputs)
     for item in mm_inputs.mm_items:
         if item.feature is not None:
-            item.feature = _unwrap_tensor_or_list(item.feature)
+            item.feature = _unwrap_tensor_or_list(
+                item.feature, protected_keys=protected_keys
+            )
         if item.precomputed_embeddings is not None:
             item.precomputed_embeddings = _unwrap_tensor_or_list(
-                item.precomputed_embeddings
+                item.precomputed_embeddings, protected_keys=protected_keys
             )
         # Fresh dict, for the same copy.copy aliasing reason as the wrap.
         unwrapped = None

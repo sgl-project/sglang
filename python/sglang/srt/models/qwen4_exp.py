@@ -326,7 +326,6 @@ def _prepare_ple_batch(
     if mode.is_idle():
         return None
     is_decode = mode.is_decode()
-    use_decode_fast_path = is_decode and envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
 
     if input_ids.dim() > 1:
         input_ids = input_ids.reshape(-1)
@@ -434,7 +433,7 @@ def _prepare_ple_batch(
     ngram_context = None
     if ngram_size is not None:
         assert ngram_eos_token_id is not None
-        if use_decode_fast_path:
+        if is_decode:
             # One token per decode row:
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
@@ -462,7 +461,7 @@ def _prepare_ple_batch(
 
     return _PLEBatch(
         mode=mode,
-        use_decode_fast_path=use_decode_fast_path,
+        use_decode_fast_path=is_decode,
         physical_tokens=physical_tokens,
         processed_tokens=processed_tokens,
         lengths=lengths,
@@ -628,8 +627,7 @@ def _use_qwen4_varlen_prefill(
     dilation: int,
 ) -> bool:
     if (
-        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
-        or not is_cuda()
+        not is_cuda()
         or mode
         not in (
             ForwardMode.EXTEND,
@@ -753,7 +751,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         self.head_dim_per_ngram = self.ngram_embed_dim // self.ngram_heads
         self.eos_token_id = int(config.eos_token_id)
-        self.enable_ple_fusion = envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
 
         self.register_buffer(
             "layer_multipliers",
@@ -926,7 +923,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, contexts: torch.Tensor, *, decode_sized: bool = False
     ) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if decode_sized:
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
@@ -1640,7 +1637,9 @@ class Qwen4ExpPLELayer(nn.Module):
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
     ) -> torch.Tensor:
-        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
+        sp_active = layernorm_sp.runs_sp(
+            _get_ple_forward_mode(forward_batch), batch.physical_tokens
+        )
         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
         hidden_states = hidden_states[:hidden_rows]
         if self._prefetch_state is not None:
@@ -1672,8 +1671,7 @@ class Qwen4ExpPLELayer(nn.Module):
         )
 
         fused_gate_reduce = (
-            self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
+            batch.mode.is_target_verify()
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
@@ -1698,11 +1696,7 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        if (
-            not _is_npu
-            and self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-        ):
+        if not _is_npu and batch.mode.is_target_verify():
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
                 can_fuse_qwen4_verify_conv,
                 fused_qwen4_verify_conv,
@@ -2335,8 +2329,16 @@ class Qwen4ExpAttentionDecoderLayer(
             output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
             return output
         if self.kv_fp4_quant:
-            k = _kv_fp4_round_trip(k, self.head_dim)
-            v = _kv_fp4_round_trip(v, self.head_dim)
+            if _is_npu:
+                from sgl_kernel_npu.operators.quant import (
+                    fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
+                )
+
+                # One launch, with independent E4M3 scales for K and V.
+                k, v = npu_fake_quant_compressed_kv(k, v)
+            else:
+                k = _kv_fp4_round_trip(k, self.head_dim)
+                v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2359,7 +2361,12 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
-        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+        if (
+            gate is not None
+            and "topk_indices" in attention_kwargs
+            and not _is_npu
+            and q.is_cuda
+        ):
             attention_kwargs["output_gate"] = gate
             gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
@@ -2633,7 +2640,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> Optional[torch.Tensor]:
-        if not layernorm_sp.runs_sp(forward_batch.forward_mode):
+        if not layernorm_sp.runs_sp(forward_batch.forward_mode, input_ids.shape[0]):
             return hidden_states
         capture = forward_batch.capture_hidden_mode
         if capture is None or not capture.need_capture():
@@ -2709,6 +2716,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
     capture_hc_with_aux = False
+    supported_lora_modules = Qwen3_5ForCausalLM.supported_lora_modules
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        return self.model.get_hidden_dim(module_name, layer_idx)
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
