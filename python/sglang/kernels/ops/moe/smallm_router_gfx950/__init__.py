@@ -1,4 +1,5 @@
-"""One-launch MoE routers. Qwen3.5 (gfx950/gfx942) for 1..8 tokens: gate GEMV (routed logits rounded to bf16, as
+"""One-launch MoE routers. Qwen3.5 (hidden 4096, gfx950/gfx942) and Qwen3.8-Flash-Next (hidden 2560, gfx950)
+for 1..8 tokens: gate GEMV (routed logits rounded to bf16, as
 today) + softmax top-10 + renormalize + fused shared-expert slot, written as the [M, 11] int32 ids / fp32 weights
 that smallm_moe_gfx950 consumes; GLM-5.x (gfx950; sigmoid noaux_tc top-8 + shared slot, [M, 9]) for 1..16 tokens.
 A build/load failure disables both."""
@@ -15,9 +16,16 @@ from sglang.kernels.jit.utils.hipcc import HipKernel, build_hip_module
 from sglang.srt.environ import envs
 
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smallm_router.hip")
-MAX_TOK = 8  # MAX_TOK in smallm_router.hip; from 9 tokens the unfused path is faster
+MAX_TOK = 16  # largest MAX_TOK instance in smallm_router.hip (logits workspace rows)
 # gfx942 builds the same source with the bf16 dot product as two FMAs (no dot12-insts there).
 _ARCHS = ("gfx950", "gfx942")
+# hidden size -> (kernel name prefix, threads per block, archs, max tokens); past the token cap the unfused path
+# is faster. The 2560 instance is measured on MI355X only.
+_HIDDEN = {
+    4096: ("smallm_router", 256, _ARCHS, 8),
+    2560: ("smallm_router_h2560", 320, ("gfx950",), 16),
+}
+SMALLM_ROUTER_HIDDEN = tuple(_HIDDEN)
 GLM_MAX_TOK = 16  # G_MAX_TOK in smallm_router.hip
 GLM_E, GLM_TOPK = 288, 8
 _GLM_ARCHS = ("gfx950",)  # measured on MI355X only
@@ -64,8 +72,9 @@ def _load() -> bool:
         mod = build_hip_module(
             _SRC, "sglang_smallm_router_", current_arch().hip.gcn_arch
         )
-        for r in (1, 2):
-            _kernels[r] = HipKernel(mod, f"smallm_router_r{r}")
+        for hidden, (name, *_) in _HIDDEN.items():
+            for r in (1, 2):
+                _kernels[(hidden, r)] = HipKernel(mod, f"{name}_r{r}")
         for v in _GLM_VARIANTS:
             _kernels[("glm", v)] = HipKernel(mod, "smallm_router_glm_r%d_t%d_w%d" % v)
     except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
@@ -77,16 +86,22 @@ def _load() -> bool:
 
 
 def smallm_router_supported(
-    x: torch.Tensor, max_tok: int = MAX_TOK, archs: tuple = _ARCHS
+    x: torch.Tensor, max_tok: int | None = None, archs: tuple = _ARCHS
 ) -> bool:
+    """max_tok=None selects the Qwen router's per-hidden token cap and archs; an explicit max_tok (the GLM router)
+    keeps hidden 4096, which is the only size the GLM kernels are built for."""
     hip = current_arch().hip
+    if max_tok is None:
+        _, _, hidden_archs, max_tok = _HIDDEN.get(x.shape[1], (None, None, (), 0))
+    else:
+        hidden_archs = archs if x.shape[1] == 4096 else ()
     return (
         not _disabled
         and hip is not None
         and hip.gcn_arch in archs
+        and hip.gcn_arch in hidden_archs
         and 1 <= x.shape[0] <= max_tok
         and x.dtype == torch.bfloat16
-        and x.shape[1] == 4096
         and x.stride(1) == 1
         and x.stride(0) % 8 == 0
         and x.data_ptr() % 16 == 0
@@ -113,7 +128,8 @@ def smallm_router(x, gate_weight, shared_gate_weight, scale=1.0):
     args = Args(*(t.data_ptr() for t in ptrs), tok, x.stride(0), float(scale), 0)
     rows = 2 if tok <= 2 else 1
     stream = torch.cuda.current_stream().cuda_stream
-    _kernels[rows].launch(512 // rows + 1, args, stream)
+    block = _HIDDEN[x.shape[1]][1]
+    _kernels[(x.shape[1], rows)].launch(512 // rows + 1, args, stream, block=block)
     return wts, ids
 
 
