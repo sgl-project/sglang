@@ -31,6 +31,8 @@ class VideoProgressTracker:
 
     def _locate(self, request_id: str) -> tuple[str, range | list[int]] | None:
         """The video job of a request and the outputs it computes."""
+        if not isinstance(request_id, str):
+            return None
         if request_id in self._jobs:
             return request_id, range(len(self._jobs[request_id]))
         # a job with n outputs may run as n requests, see expand_request_outputs
@@ -47,7 +49,11 @@ class VideoProgressTracker:
     ) -> tuple[str, int] | None:
         """(job_id, output index) of output ``output_index`` of a request."""
         located = self._locate(request_id)
-        if located is None or output_index >= len(located[1]):
+        if (
+            located is None
+            or type(output_index) is not int
+            or not 0 <= output_index < len(located[1])
+        ):
             return None
         return located[0], located[1][output_index]
 
@@ -76,17 +82,33 @@ async def apply_progress(job_id: str, progress: int) -> None:
 
 async def apply_preview(header: dict, payload: bytes) -> None:
     """Keep the latest preview of a running job's output."""
-    located = VIDEO_PROGRESS.locate_output(
-        header["request_id"], int(header["output_index"])
-    )
+    if not isinstance(header, dict):
+        raise ValueError("Invalid preview header")
+    request_id = header.get("request_id")
+    output_index = header.get("output_index")
+    step = header.get("step")
+    total = header.get("total")
+    mime = header.get("mime")
+    if (
+        not isinstance(request_id, str)
+        or type(output_index) is not int
+        or output_index < 0
+        or type(step) is not int
+        or step < 0
+        or type(total) is not int
+        or total <= 0
+        or not isinstance(mime, str)
+    ):
+        raise ValueError("Invalid preview header")
+    located = VIDEO_PROGRESS.locate_output(request_id, output_index)
     if located is None:
         return
     await VIDEO_STORE.record_scheduler_preview(
         located[0],
         located[1],
-        step=int(header["step"]),
-        total=int(header["total"]),
-        mime=str(header["mime"]),
+        step=step,
+        total=total,
+        mime=mime,
         payload=payload,
     )
 

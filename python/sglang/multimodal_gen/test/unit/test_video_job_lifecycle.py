@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shutil
 import tempfile
@@ -593,6 +594,84 @@ def test_progress_listener_updates_store(monkeypatch, invalid_message):
                     break
                 await asyncio.sleep(0.01)
             assert await store.get("job") == {"status": "in_progress", "progress": 50}
+            assert not listener.done()
+        finally:
+            context.destroy(linger=0)
+            listener.cancel()
+            with suppress(asyncio.CancelledError):
+                await listener
+
+    asyncio.run(run_test())
+    assert not os.path.exists(endpoint.removeprefix("ipc://"))
+
+
+def test_progress_listener_ignores_malformed_previews(monkeypatch):
+    store = VideoJobStore()
+    tracker = video_progress.VideoProgressTracker()
+    monkeypatch.setattr(video_progress, "VIDEO_STORE", store)
+    monkeypatch.setattr(video_progress, "VIDEO_PROGRESS", tracker)
+    endpoint = f"ipc:///tmp/sglang-progress-test-{uuid.uuid4().hex[:8]}"
+
+    async def run_test():
+        await store.upsert("job", {"id": "job", "status": "in_progress", "progress": 0})
+        tracker.register("job", num_outputs=2)
+        listener = asyncio.create_task(video_progress.run_progress_listener(endpoint))
+        context = zmq.asyncio.Context()
+        push = context.socket(zmq.PUSH)
+        push.connect(endpoint)
+        try:
+            malformed_headers = [
+                b"[]",
+                json.dumps(
+                    {
+                        "request_id": 123,
+                        "output_index": 0,
+                        "step": 1,
+                        "total": 2,
+                        "mime": "video/mp4",
+                    }
+                ).encode(),
+                json.dumps(
+                    {
+                        "request_id": "job",
+                        "output_index": -1,
+                        "step": 1,
+                        "total": 2,
+                        "mime": "video/mp4",
+                    }
+                ).encode(),
+                json.dumps(
+                    {
+                        "request_id": "job",
+                        "output_index": 0,
+                        "step": 1,
+                        "total": 0,
+                        "mime": "video/mp4",
+                    }
+                ).encode(),
+            ]
+            for header in malformed_headers:
+                await push.send_multipart(
+                    [progress_reporter.PREVIEW_MESSAGE, header, b"bad"]
+                )
+            valid_header = json.dumps(
+                {
+                    "request_id": "job",
+                    "output_index": 0,
+                    "step": 2,
+                    "total": 3,
+                    "mime": "video/mp4",
+                }
+            ).encode()
+            await push.send_multipart(
+                [progress_reporter.PREVIEW_MESSAGE, valid_header, b"ok"]
+            )
+            for _ in range(200):
+                if await store.get_preview("job", 0) == ("video/mp4", b"ok"):
+                    break
+                await asyncio.sleep(0.01)
+            assert await store.get_preview("job", 0) == ("video/mp4", b"ok")
+            assert await store.get_preview("job", 1) is None
             assert not listener.done()
         finally:
             context.destroy(linger=0)
