@@ -61,7 +61,7 @@ from sglang.srt.models.gemma4_mm import (
 )
 from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import flatten_nested_list, is_sm100_supported
 
 logger = logging.getLogger(__name__)
@@ -434,6 +434,26 @@ class DiffusionGemmaModel(nn.Module):
         return hidden_states
 
 
+class _RenoiseLogitsProcessor(LogitsProcessor):
+    """Exchange in the head dtype. Convert to FP32 while restoring vocab order."""
+
+    shard_renoise_rows = True
+
+    def __init__(self, config):
+        super().__init__(
+            config.text_config, return_full_logits=True, skip_all_gather=True
+        )
+        # At the tail of a batch two all-to-alls cost more than one gather.
+        self.gather_limit = 8 * getattr(config, "canvas_length", 256)
+
+    def _finish_logits(self, logits, logits_metadata, use_logits_buffer):
+        if logits.shape[0] <= self.gather_limit:
+            return self._gather_softcap_fused(
+                logits, logits_metadata, use_logits_buffer
+            )
+        return logits
+
+
 class DiffusionGemmaForBlockDiffusion(PreTrainedModel):
     base_model_prefix = "model"
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
@@ -491,9 +511,22 @@ class DiffusionGemmaForBlockDiffusion(PreTrainedModel):
                 prefix=add_prefix("embed_vision", prefix),
             )
         self.lm_head = self.model.embed_tokens
-        # Gather the tied vocabulary shards before applying the renoise sampler.
-        self.logits_processor = LogitsProcessor(
-            self.text_config, return_full_logits=True
+        # Only use a row exchange when all ranks own the same requests and
+        # the embedding vocabulary has equal, unpadded shards.
+        shard_rows = (
+            get_exec().dllm.dllm_algorithm == "Gemma4Renoise"
+            and get_exec().dllm.dllm_fdfo
+            and get_platform().is_cuda
+            and self.lm_head.tp_size > 1
+            and get_parallel().attn_dp_size == 1
+            and self.lm_head.tp_size == get_parallel().tp_group.world_size
+            and self.lm_head.weight.shape[0] * self.lm_head.tp_size
+            == self.text_config.vocab_size
+        )
+        self.logits_processor = (
+            _RenoiseLogitsProcessor(config)
+            if shard_rows
+            else LogitsProcessor(self.text_config, return_full_logits=True)
         )
         self.post_init()
 
