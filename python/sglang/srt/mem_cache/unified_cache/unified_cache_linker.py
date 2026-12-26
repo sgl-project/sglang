@@ -452,6 +452,7 @@ class _ExternalCachePrefetch:
     discard: bool = False
     # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
     stop_reason: str = ""
+    lookup_probes: bool = True
 
 
 class _PendingOffload(NamedTuple):
@@ -629,9 +630,20 @@ class UnifiedCacheLinkerWrapper:
             return result
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
+        probes = self._probes_external_lookup()
+        try:
+            restorable = (
+                self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
+                if probes
+                else []
+            )
+        except Exception:
+            logger.warning("External linker lookup failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("lookup")
+            restorable = []
         hit_pages, longest_pages = self._sync_restorable_prefix(
-            restorable, num_pages=len(tail_hashes), device_hit_pages=0
+            restorable, num_pages=len(tail_hashes), device_hit_pages=0, probes=probes
         )
         if 0 < hit_pages < longest_pages:
             hit_pages = self._sync_leased_prefix(
@@ -726,7 +738,7 @@ class UnifiedCacheLinkerWrapper:
         if not plans:
             return
         # With uniform keys only the leader probes; the others pass all-ones.
-        probes = not self.cache_linker.uniform_attn_keys or self._is_attn_leader()
+        probes = self._probes_external_lookup()
         if probes:
             results = self.cache_linker.lookup_many(
                 [(plan.req.rid, plan.transfers) for plan in plans]
@@ -767,10 +779,15 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def _is_attn_leader(self) -> bool:
-        return all(
-            group is None or torch.distributed.get_rank(group) == 0
-            for group in (self.cache.attn_cp_group, self.cache.attn_tp_group)
-        )
+        dist = torch.distributed
+        group = self.cache.attn_tp_group
+        if group is None or dist.get_world_size(group) <= 1:
+            group = self.cache.tp_group
+        return group is None or dist.get_rank(group) == 0
+
+    def _probes_external_lookup(self) -> bool:
+        # Like ingress batching, this relies on mirrored requests and cache state.
+        return not self.cache_linker.uniform_attn_keys or self._is_attn_leader()
 
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
@@ -803,6 +820,7 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(t is None for t in lookups):
             return
+        probes = self._probes_external_lookup()
         anchor_node_id = req.last_node
         lookup_future = None
         pages = 0
@@ -815,7 +833,10 @@ class UnifiedCacheLinkerWrapper:
                     if self.cache_linker.supports_peer_hint
                     else None
                 )
-                if isinstance(peer_hint, str):
+                if not probes:
+                    lookup_future = Future()
+                    lookup_future.set_result([])
+                elif isinstance(peer_hint, str):
                     lookup_future = self.cache_linker.submit_lookup(
                         req.rid, lookups, peer_hint=peer_hint
                     )
@@ -835,14 +856,14 @@ class UnifiedCacheLinkerWrapper:
                 return
         else:
             try:
-                restorable = self.cache_linker.lookup(req.rid, lookups)
+                if probes:
+                    restorable = self.cache_linker.lookup(req.rid, lookups)
             except Exception:
                 logger.warning("External linker prefetch lookup failed", exc_info=True)
                 if self.metrics is not None:
                     self.metrics.increment_linker_failures("lookup")
-                restorable = []
             pages, submit = self._select_prefetch_plan(
-                len(hashes), restorable, req=req, device_hit_len=start
+                len(hashes), restorable, req=req, device_hit_len=start, probes=probes
             )
             if not pages:
                 return
@@ -856,6 +877,7 @@ class UnifiedCacheLinkerWrapper:
             req=req,
             lookup_future=lookup_future,
             component_transfers=[],
+            lookup_probes=probes,
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
         )
@@ -1021,16 +1043,15 @@ class UnifiedCacheLinkerWrapper:
             return
         future = state.lookup_future
         assert future.done()
+        veto = state.discard or future.cancelled()
         try:
             restorable: PrefetchLookupResult = (
-                [] if future.cancelled() else future.result()
+                future.result() if state.lookup_probes and not veto else []
             )
         except Exception:
             logger.warning("External linker prefetch lookup failed", exc_info=True)
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("lookup")
-            restorable = []
-        if state.discard:
             restorable = []
 
         pages, submit = self._select_prefetch_plan(
@@ -1038,6 +1059,7 @@ class UnifiedCacheLinkerWrapper:
             restorable,
             req=state.req,
             device_hit_len=state.device_hit_len,
+            probes=state.lookup_probes or veto,
         )
         if not pages:
             self._finish_prefetch(request, publish=False)
@@ -1053,6 +1075,7 @@ class UnifiedCacheLinkerWrapper:
         *,
         req: Req,
         device_hit_len: int,
+        probes: bool = True,
     ) -> tuple[int, PrefetchSubmitFn | None]:
         plan = self.cache_linker.select_prefetch_path(
             restorable,
@@ -1063,7 +1086,7 @@ class UnifiedCacheLinkerWrapper:
         if plan is None:
             assert isinstance(restorable, list)
             pages, _ = self._sync_restorable_prefix(
-                restorable, num_pages=num_pages, device_hit_pages=0
+                restorable, num_pages=num_pages, device_hit_pages=0, probes=probes
             )
             submit: PrefetchSubmitFn | None = None
         else:
@@ -1205,7 +1228,12 @@ class UnifiedCacheLinkerWrapper:
             self.metrics.increment_linker_lookup_tokens(lookup_tokens, hit_tokens)
 
     def _sync_restorable_prefix(
-        self, restorable: list[int], *, num_pages: int, device_hit_pages: int
+        self,
+        restorable: list[int],
+        *,
+        num_pages: int,
+        device_hit_pages: int,
+        probes: bool = True,
     ) -> tuple[int, int]:
         """Intersect the per-rank sets of restorable prefix lengths and return the
         longest one, or 0 when the ranks share none beyond the device prefix,
@@ -1215,14 +1243,14 @@ class UnifiedCacheLinkerWrapper:
         length that only some ranks can restore. On a 0/1 mask MIN is AND, which
         makes the reduction an intersection.
         """
-        mask = torch.zeros(num_pages + 2, dtype=torch.int)
+        mask = (torch.zeros if probes else torch.ones)(num_pages + 2, dtype=torch.int)
         # A lookup reports up to one candidate per page; a per-element tensor
         # store costs microseconds each on the scheduler's critical path.
         valid = [pages for pages in restorable if device_hit_pages < pages <= num_pages]
         if valid:
             mask[torch.tensor(valid, dtype=torch.long)] = 1
         # The trailing slot carries num_pages minus this rank's longest prefix.
-        mask[-1] = num_pages - max(valid, default=0)
+        mask[-1] = num_pages - max(valid, default=0) if probes else num_pages
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
         longest_pages = num_pages - int(mask[-1].item())
         common = mask[:-1].nonzero()
@@ -1257,7 +1285,13 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(transfer is None for transfer in lookups):
             return False
-        return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
+        try:
+            return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
+        except Exception:
+            logger.warning("External linker lookup lease renewal failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("lookup")
+            return False
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int
