@@ -1387,7 +1387,7 @@ class TestFusedHostCopyTriton(CustomTestCase):
         self.x = torch.randn(4, hidden, device="cuda", dtype=torch.bfloat16)
 
     def _paged_expert_info(self, state):
-        # What PagedExpertsMoEMethod._fuse_host_copy puts on the layer's runner config.
+        # What PagedExpertsMoEMethod._set_paged_expert_info puts on the layer's runner config.
         w13, w2 = (
             dict(
                 host_table=self.layer.store.host[n],
@@ -1536,6 +1536,9 @@ class TestFusedHostCopyMarlin(CustomTestCase):
     rtol 0."""
 
     FORMAT = "nvfp4"
+    HIDDEN, INTER = 256, 128
+    # A launch's paged weights and their scales, as the format's loader names them.
+    WEIGHT, SCALES = "{}_weight", "{}_weight_scale"
 
     def setUp(self):
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
@@ -1549,7 +1552,12 @@ class TestFusedHostCopyMarlin(CustomTestCase):
         )
 
         torch.manual_seed(0)
-        H, I, dtype = 256, 128, torch.bfloat16
+        H, I, dtype = self.HIDDEN, self.INTER, torch.bfloat16
+        self.x = torch.randn(4, H, device="cuda", dtype=dtype) / 10
+        self.workspace = lambda: marlin_make_workspace(self.x.device, 4)
+        if self.FORMAT in ("int4", "int8"):
+            self.layer = _Layer(self._integer_experts(dtype))
+            return
 
         def experts(n, k):
             if self.FORMAT == "mxfp4":
@@ -1598,48 +1606,76 @@ class TestFusedHostCopyMarlin(CustomTestCase):
         self.layer = _Layer(
             {n: getattr(ns, n).data for n in names if getattr(ns, n) is not None}
         )
-        self.x = torch.randn(4, H, device="cuda", dtype=dtype) / 10
-        self.workspace = lambda: marlin_make_workspace(self.x.device, 4)
+
+    def _integer_experts(self, dtype):
+        """Symmetric 4-bit or 8-bit integer experts with a scale per GROUP columns, in Marlin's
+        layout: the paged tensors by name. Weights / 10 like the NVFP4 ones."""
+        from sgl_kernel.scalar_type import scalar_types
+
+        from sglang.test.test_marlin_utils import marlin_quantize
+
+        quant_type = (
+            scalar_types.uint4b8 if self.FORMAT == "int4" else scalar_types.uint8b128
+        )
+
+        def experts(n, k):
+            w = torch.randn(E, n, k, device="cuda", dtype=dtype) / 10
+            parts = [
+                marlin_quantize(w[e].T, quant_type, self.GROUP, False) for e in range(E)
+            ]
+            return (
+                torch.stack([p[1] for p in parts]).contiguous(),
+                torch.stack([p[2] for p in parts]).contiguous(),
+                torch.stack([p[0].T for p in parts]),
+            )
+
+        q13, s13, self.ref13 = experts(2 * self.INTER, self.HIDDEN)
+        q2, s2, self.ref2 = experts(self.HIDDEN, self.INTER)
+        return {
+            self.WEIGHT.format("w13"): q13,
+            self.WEIGHT.format("w2"): q2,
+            self.SCALES.format("w13"): s13,
+            self.SCALES.format("w2"): s2,
+        }
 
     def _paged_expert_info(self, state):
-        # What PagedExpertsMoEMethod._fuse_host_copy puts on the layer's runner config.
-        ptr = lambda n: paged_experts_host_device_pointer(self.layer.store.host[n])
-        w13, w2 = (
-            dict(
-                host_weight_address=ptr(w),
-                host_scales_address=ptr(f"{w}_scale"),
-                host_global_scale_address=(
-                    ptr(f"{w}_scale_2") if f"{w}_scale_2" in self.layer.slots else 0
-                ),
-                expert_slot=state.expert_slot,
-                missing_expert_count=state.count,
-            )
-            for w in ("w13_weight", "w2_weight")
-        )
-        paged_expert_info = torch.empty(0, device="cuda")
-        paged_expert_info.info = (w13, w2)
-        return paged_expert_info
+        from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
+        from sglang.srt.layers.moe.paged_experts.runners import MARLIN
 
-    def _run(self, ids, weights, paged_expert_info):
+        method = PagedExpertsMoEMethod(None, None, E, K)
+        method.store = self.layer.store
+        method.contract = MARLIN
+        method.runner = SimpleNamespace(config=SimpleNamespace())
+        # _set_paged_expert_info reads --enable-torch-compile from the exec config, which kernel
+        # tests do not publish.
+        with patch(f"{PagedExpertsMoEMethod.__module__}.get_exec") as get_exec:
+            get_exec.return_value.graph.enable_torch_compile = False
+            method._set_paged_expert_info(
+                layer=SimpleNamespace(**self.layer.slots), residency=state
+            )
+        return method.runner.config.paged_expert_info
+
+    def _run(self, ids, weights, paged_expert_info, x=None):
         from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
             fused_marlin_moe,
         )
 
         s = self.layer.slots
+        x = self.x if x is None else x
         return fused_marlin_moe(
-            self.x,
-            s["w13_weight"],
-            s["w2_weight"],
-            s["w13_weight_scale"],
-            s["w2_weight_scale"],
-            torch.empty(self.x.shape[0], 1, device="cuda"),
+            x,
+            s[self.WEIGHT.format("w13")],
+            s[self.WEIGHT.format("w2")],
+            s[self.SCALES.format("w13")],
+            s[self.SCALES.format("w2")],
+            torch.empty(x.shape[0], 1, device="cuda"),
             weights,
             ids,
             global_num_experts=K,
             w1_global_scale=s.get("w13_weight_scale_2"),
             w2_global_scale=s.get("w2_weight_scale_2"),
             workspace=self.workspace(),
-            num_bits=4,
+            num_bits=8 if self.FORMAT == "int8" else 4,
             is_k_full=True,
             activation="silu",
             is_gated=True,
@@ -1665,11 +1701,64 @@ class TestFusedHostCopyMarlin(CustomTestCase):
                 torch.testing.assert_close(fused_out, ref, atol=5e-2, rtol=0)
                 self.layer.assert_slots_hold(self, fused)
 
+    def test_many_tokens_on_one_paged_in_expert(self):
+        """128 tokens share expert 50 (missing) and take the kernel's 64-column tile, where a
+        scale group of 128 columns covers two tiles. More entries than the decide kernel takes
+        (K), so the residency is set by hand: expert 50 replaces expert 15 in slot 15."""
+        state = _State()
+        state.slot_expert[15] = 50
+        state.expert_slot[15], state.expert_slot[50] = -1, 15
+        state.src[0], state.dst[0], state.count[0] = 50, 15, 1
+        resident = torch.tensor(
+            [t % 8 for t in range(128)], dtype=torch.int32, device="cuda"
+        )
+        experts = torch.stack([torch.full_like(resident, 50), resident], dim=1)
+        fused_ids = torch.stack([torch.full_like(resident, K + 50), resident], dim=1)
+        weights = torch.rand(128, 2, device="cuda")
+        x = torch.randn(128, self.HIDDEN, device="cuda", dtype=torch.bfloat16) / 10
+        ref = _torch_moe(x, self.ref13, self.ref2, experts, weights)
+
+        self.layer.reset()
+        out = self._run(fused_ids, weights, self._paged_expert_info(state), x=x)
+        torch.testing.assert_close(out, ref, atol=5e-2, rtol=0)
+        self.layer.assert_slots_hold(self, state)
+
 
 class TestFusedHostCopyMarlinMXFP4(TestFusedHostCopyMarlin):
     """The same with MXFP4 experts: power-of-two scales per group of 32, no global scale."""
 
     FORMAT = "mxfp4"
+
+
+class TestFusedHostCopyMarlinGPTQ(TestFusedHostCopyMarlin):
+    """The same with symmetric 4-bit integer experts under GPTQ's tensor names, with a scale per
+    group of 128 columns."""
+
+    FORMAT, GROUP = "int4", 128
+    INTER = 256  # two scale groups in the down projection as well
+    WEIGHT, SCALES = "{}_qweight", "{}_scales"
+
+
+class TestFusedHostCopyMarlinCompressedTensors(TestFusedHostCopyMarlin):
+    """The same with symmetric 4-bit integer experts under compressed-tensors' tensor names,
+    with a scale per group of 32 columns."""
+
+    FORMAT, GROUP = "int4", 32
+    WEIGHT, SCALES = "{}_weight_packed", "{}_weight_scale"
+
+
+class TestFusedHostCopyMarlinGPTQ8Bit(TestFusedHostCopyMarlinGPTQ):
+    """The same with symmetric 8-bit integer experts."""
+
+    FORMAT = "int8"
+
+
+class TestFusedHostCopyMarlinCompressedTensors8Bit(
+    TestFusedHostCopyMarlinCompressedTensors
+):
+    """The same with symmetric 8-bit integer experts."""
+
+    FORMAT = "int8"
 
 
 if __name__ == "__main__":

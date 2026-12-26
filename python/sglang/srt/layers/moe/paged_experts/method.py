@@ -352,7 +352,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             device=getattr(layer, next(iter(self.store.host))).device,
         )
         try:
-            self._fuse_host_copy(layer=layer, residency=residency)
+            self._set_paged_expert_info(layer=layer, residency=residency)
             fused_host_copy = True
         except _FusedHostCopyUnsupported as unsupported:
             fused_host_copy = False
@@ -385,7 +385,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         )
         self.executor.fused_host_copy = fused_host_copy
 
-    def _fuse_host_copy(self, layer, residency) -> None:
+    def _set_paged_expert_info(self, layer, residency) -> None:
         """Put the extra arguments of the layer's MoE kernel launches on its runner config, so that
         the kernels page experts in themselves in this layer's device-planned steps."""
         from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
@@ -414,7 +414,9 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         if self.contract is TRITON:
             w13, w2 = self._fuse_host_copy_triton(layer=layer, residency=residency)
         else:
-            w13, w2 = self._fuse_host_copy_marlin(layer=layer, residency=residency)
+            w13, w2 = self._build_paged_expert_info_marlin(
+                layer=layer, residency=residency
+            )
         # Information of host expert locations and expert slots is stored as a Python attribute,
         # which may be incompatible with torch.compile.
         paged_expert_info = torch.empty(0, device=residency.expert_slot.device)
@@ -457,32 +459,59 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             for name in weights
         )
 
-    def _fuse_host_copy_marlin(self, layer, residency) -> tuple:
+    def _build_paged_expert_info_marlin(self, layer, residency) -> tuple:
         """For w13 and for w2, the launch arguments of ``moe_wna16_marlin_gemm``."""
         from sglang.kernels.ops.moe.paged_experts import (
             paged_experts_host_device_pointer,
         )
 
-        host = self.store.host
-        weights = ("w13_weight", "w2_weight")
-        tables = {w: (f"{w}_scale", f"{w}_scale_2") for w in weights}
-        known = {n for w, (s, g) in tables.items() for n in (w, s, g)}
-        # The dtype of the block scales tells the two supported formats apart.
-        scale_dtypes = {torch.float8_e4m3fn: "NVFP4", torch.float8_e8m0fnu: "MXFP4"}
+        # Skip empty tensors. Loaders register them for features the checkpoint does not use
+        # (e.g. act order).
+        host = {name: t for name, t in self.store.host.items() if t[0].numel()}
         biases = _expert_biases(host)
-        if (
-            not set(host) - set(biases) <= known
-            or not all(w in host and tables[w][0] in host for w in weights)
-            or host[tables[weights[0]][0]].dtype not in scale_dtypes
+        # Tensor name suffixes of the weights, the scales and the global scale (NVFP4 only) for
+        # 4-bit float, GPTQ and compressed-tensors experts, in that order.
+        for weight, scales, global_scale in (
+            ("weight", "weight_scale", "weight_scale_2"),
+            ("qweight", "scales", None),
+            ("weight_packed", "weight_scale", None),
         ):
-            supported = " and ".join(
-                f"{fmt} experts (scales of {dtype})"
-                for dtype, fmt in scale_dtypes.items()
+            tables = {
+                f"{w}_{weight}": (
+                    f"{w}_{scales}",
+                    global_scale and f"{w}_{global_scale}",
+                )
+                for w in ("w13", "w2")
+            }
+            if all(w in host and s in host for w, (s, _) in tables.items()):
+                break
+        else:
+            tables = {}
+        known = {n for w, (s, g) in tables.items() for n in (w, s, g)}
+        covered = bool(tables) and set(host) - set(biases) <= known
+        if covered and weight == "weight":
+            # The dtype of the block scales tells NVFP4 and MXFP4 apart from other experts.
+            covered = host["w13_weight_scale"].dtype in (
+                torch.float8_e4m3fn,
+                torch.float8_e8m0fnu,
             )
-            paged = ", ".join(f"{name} ({host[name].dtype})" for name in sorted(host))
+        elif covered:
+            # Symmetric integer experts: the packed weight tensor is 2x (4-bit) or 4x (8-bit) as wide
+            # as the scale tensor. More than one scale group is required, because a single group
+            # means per-column scales, which the fused kernel does not support.
+            covered = all(
+                host[w].shape[2] in (2 * host[s].shape[2], 4 * host[s].shape[2])
+                and host[s].shape[1] > 1
+                for w, (s, _) in tables.items()
+            )
+        if not covered:
+            paged = ", ".join(
+                f"{name} ({host[name].dtype}, {tuple(host[name].shape[1:])})"
+                for name in sorted(host)
+            )
             raise _FusedHostCopyUnsupported(
-                f"experts other than {supported} on the Marlin MoE runner (this layer pages "
-                f"{paged})"
+                "experts other than NVFP4, MXFP4 and symmetric 4-bit or 8-bit integer with a scale "
+                f"per group of columns on the Marlin MoE runner (this layer pages {paged})"
             )
         _reject_expert_biases(biases)
 
