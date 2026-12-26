@@ -21,11 +21,19 @@ from torch import nn
 from torch.nn import functional as F
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.attention.flash_attention import (
+    flash_attn_varlen_func,
+    flash_attn_with_kvcache,
+)
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_use_rmsnorm_4096_bitexact,
     can_use_rmsnorm_mean_square,
+    residual_add_rmsnorm_4096_bitexact,
+    rmsnorm_4096_bitexact,
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_mean_square_bitexact,
+    tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.vaes.nomas import NomasVAEConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -34,12 +42,23 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.layers import nomas_ops
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    register_vae_fast_path_gate,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 _QK_MROPE_FUSION = BitExactFusionGate("Nomas VAE Q/K norm + MRoPE", per_signature=True)
+_QK_MROPE_ONEPASS_FUSION = BitExactFusionGate(
+    "Nomas VAE single-pass Q/K norm + MRoPE", per_signature=True
+)
 _TOKEN_NORM_FUSION = BitExactFusionGate("Nomas VAE token RMSNorm", per_signature=True)
+_RES_NORM_FUSION = BitExactFusionGate(
+    "Nomas VAE residual + token RMSNorm", per_signature=True
+)
 _MEAN_SQUARE_FUSION = BitExactFusionGate("Nomas VAE mean-square", per_signature=True)
+_HOPPER_FA3_PAGE_SIZE = 16
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
 LATENT_CHANNELS = 32
@@ -240,6 +259,136 @@ def _flex_attention(
     )
 
 
+@dataclass(frozen=True)
+class _HopperPagedFA3Plan:
+    """Zero-copy paged FA3 schedule for PixelUMM sliding-tile local attention."""
+
+    perm: torch.Tensor
+    inverse: torch.Tensor
+    cu_seqlens_q: torch.Tensor
+    max_seqlen_q: int
+    cache_seqlens: torch.Tensor
+    page_table: torch.Tensor
+    page_size: int
+
+
+def _can_use_hopper_fa3(device: torch.device) -> bool:
+    return (
+        device.type == "cuda"
+        and torch.version.hip is None
+        and current_arch().is_sm(9, 0)
+    )
+
+
+@lru_cache(maxsize=8)
+def _cached_paged_fa3_plan(
+    grid: tuple[int, int, int], tile: int, device: str
+) -> _HopperPagedFA3Plan | None:
+    """Build a zero-copy paged FA3 plan where each tile is an exact multiple of page_size.
+
+    Orders tokens by ``(center_h, center_w, tile_h, tile_w, t, h % tile, w % tile)``
+    so every query neighborhood group ``(center_h, center_w)`` is contiguous in Q
+    and every spatial tile ``(tile_h, tile_w)`` is contiguous in KV. Returns None
+    if any tile's token count is not divisible by ``_HOPPER_FA3_PAGE_SIZE`` or if
+    the plane is small enough to use full attention.
+    """
+    frames, height, width = grid
+    tiles_h, tiles_w = -(-height // tile), -(-width // tile)
+    if tiles_h <= 3 and tiles_w <= 3:
+        return None
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return None
+
+    t, h, w = torch.meshgrid(
+        *(torch.arange(n, device=dev) for n in grid), indexing="ij"
+    )
+    th, tw = (h // tile).flatten(), (w // tile).flatten()
+    ch = th.clamp(1, max(tiles_h - 2, 1))
+    cw = tw.clamp(1, max(tiles_w - 2, 1))
+    order = (
+        ((((ch * tiles_w + cw) * tiles_h + th) * tiles_w + tw) * frames + t.flatten())
+        * tile
+        + (h % tile).flatten()
+    ) * tile + (w % tile).flatten()
+    perm = torch.argsort(order)
+    inverse = torch.argsort(perm)
+
+    tile_h_sizes = [min(tile, height - i * tile) for i in range(tiles_h)]
+    tile_w_sizes = [min(tile, width - j * tile) for j in range(tiles_w)]
+    page_size = _HOPPER_FA3_PAGE_SIZE
+    tile_spans: dict[tuple[int, int], tuple[int, int]] = {}
+    q_groups: list[tuple[int, int, int, int]] = []
+    offset = 0
+    for gch in range(1, max(tiles_h - 2, 1) + 1):
+        th_list = [i for i in range(tiles_h) if max(1, min(tiles_h - 2, i)) == gch]
+        for gcw in range(1, max(tiles_w - 2, 1) + 1):
+            tw_list = [j for j in range(tiles_w) if max(1, min(tiles_w - 2, j)) == gcw]
+            group_start = offset
+            for i in th_list:
+                for j in tw_list:
+                    tlen = frames * tile_h_sizes[i] * tile_w_sizes[j]
+                    if tlen % page_size != 0:
+                        return None
+                    tile_spans[(i, j)] = (offset, offset + tlen)
+                    offset += tlen
+            if offset > group_start:
+                q_groups.append((gch, gcw, group_start, offset))
+
+    cu_q = [0] + [qe for _, _, _, qe in q_groups]
+    max_seqlen_q = max(qe - qs for _, _, qs, qe in q_groups)
+    pt_rows: list[list[int]] = []
+    cache_seqlens: list[int] = []
+    for gch, gcw, _, _ in q_groups:
+        pages: list[int] = []
+        for nth in range(max(0, gch - 1), min(tiles_h, gch + 2)):
+            for ntw in range(max(0, gcw - 1), min(tiles_w, gcw + 2)):
+                s, e = tile_spans[(nth, ntw)]
+                pages.extend(range(s // page_size, e // page_size))
+        pt_rows.append(pages)
+        cache_seqlens.append(len(pages) * page_size)
+
+    max_pages = max(len(r) for r in pt_rows)
+    pt_cpu = torch.zeros((len(pt_rows), max_pages), dtype=torch.int32)
+    for row_idx, row in enumerate(pt_rows):
+        pt_cpu[row_idx, : len(row)] = torch.tensor(row, dtype=torch.int32)
+
+    return _HopperPagedFA3Plan(
+        perm=perm,
+        inverse=inverse,
+        cu_seqlens_q=torch.tensor(cu_q, device=dev, dtype=torch.int32),
+        max_seqlen_q=max_seqlen_q,
+        cache_seqlens=torch.tensor(cache_seqlens, device=dev, dtype=torch.int32),
+        page_table=pt_cpu.to(dev),
+        page_size=page_size,
+    )
+
+
+def _residual_add_norm(
+    x: torch.Tensor, delta: torch.Tensor, norm: RMSNorm
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``(res, norm(res))`` with ``res = x + delta``, fusing bit-exactly on SM90."""
+    if (
+        nomas_ops.can_fuse(x)
+        and current_arch().is_sm(9, 0)
+        and can_use_rmsnorm_4096_bitexact(x, norm.weight, norm.eps, delta)
+    ):
+
+        def reference():
+            res = x + delta
+            return res, norm(res)
+
+        return _RES_NORM_FUSION.run(
+            lambda: residual_add_rmsnorm_4096_bitexact(x, delta, norm.weight, norm.eps),
+            reference,
+            sig=(x.shape, x.device, norm.eps),
+            equal=tensors_equal,
+            logger=logger,
+        )
+    res = x + delta
+    return res, norm(res)
+
+
 class RMSNorm(nn.Module):
     """Qwen3RMSNorm: normalize in fp32, cast back to the input dtype, then scale."""
 
@@ -260,6 +409,15 @@ class RMSNorm(nn.Module):
                 x, _mean_square(x), self.eps, self.weight, dtype
             )
 
+        if current_arch().is_sm(9, 0) and can_use_rmsnorm_4096_bitexact(
+            x, self.weight, self.eps
+        ):
+            return _TOKEN_NORM_FUSION.run(
+                lambda: rmsnorm_4096_bitexact(x, self.weight, self.eps),
+                reference,
+                sig=("sm90", x.shape, x.device, self.eps),
+                logger=logger,
+            )
         if (
             x.shape[-1] == 4096
             and current_arch().is_sm(12, 0)
@@ -310,27 +468,15 @@ class GenAttention(nn.Module):
         normalized = self._split_norm(x.float(), norm_t, norm_hw)
         return apply_mrope(normalized, cos, sin, self.arch.rope_sections).to(dtype)
 
-    def _prepare_qk_fused(self, x, cos, sin, norm_t, norm_hw, dtype):
-        """Keep ATen's reduction order and the compiled reference's FP32 rounding."""
+    def _prepare_qk_chunked(self, x, cos, sin, norm_t, norm_hw, dtype, *, use_fused):
         half = x.shape[-1] // 2
-        result = torch.empty_like(x, dtype=dtype)
-        use_fused = (
-            x.dtype
-            == dtype
-            == norm_t.weight.dtype
-            == norm_hw.weight.dtype
-            == torch.bfloat16
-            and self.arch.rope_sections == (64, 32, 32)
-            and x.stride(-1) == 1
-            and current_arch().is_sm_at_least(10)
-        )
         if use_fused:
             from sglang.kernels.ops.diffusion import fused_nomas_qk_norm_mrope
-
         # First-use verification and unsupported layouts materialize FP32 squares.
         chunk = max(
             1, _QK_FUSED_CHUNK_BYTES // (x.shape[0] * x.shape[2] * x.shape[3] * 4)
         )
+        result = None if chunk >= x.shape[1] else torch.empty_like(x, dtype=dtype)
         for first in range(0, x.shape[1], chunk):
             part = x[:, first : first + chunk]
             args = (
@@ -343,9 +489,12 @@ class GenAttention(nn.Module):
                 cos[:, first : first + chunk],
                 sin[:, first : first + chunk],
             )
-            reference = lambda: nomas_ops.compiled_exact(_qk_norm_mrope)(
-                *args, self.arch.rope_sections, dtype
-            )
+
+            def reference():
+                return nomas_ops.compiled_exact(_qk_norm_mrope)(
+                    *args, self.arch.rope_sections, dtype
+                )
+
             if use_fused:
                 output = _QK_MROPE_FUSION.run(
                     lambda: fused_nomas_qk_norm_mrope(*args),
@@ -356,11 +505,65 @@ class GenAttention(nn.Module):
                 )
             else:
                 output = reference()
+            if result is None:
+                return output
             result[:, first : first + chunk] = output
         return result
 
+    def _prepare_qk_fused(self, x, cos, sin, norm_t, norm_hw, dtype):
+        """Keep ATen's reduction order and the compiled reference's FP32 rounding."""
+        bf16_128 = (
+            x.dtype
+            == dtype
+            == norm_t.weight.dtype
+            == norm_hw.weight.dtype
+            == torch.bfloat16
+            and self.arch.rope_sections == (64, 32, 32)
+            and x.stride(-1) == 1
+            and torch.version.hip is None
+        )
+        if (
+            bf16_128
+            and current_arch().is_sm(9, 0)
+            and 16 <= x.shape[0] * x.shape[1] * x.shape[2]
+            and x.numel() < 2**29
+            and norm_t.weight.is_contiguous()
+            and norm_hw.weight.is_contiguous()
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+        ):
+            from sglang.kernels.ops.diffusion import fused_nomas_qk_norm_mrope_onepass
+
+            return _QK_MROPE_ONEPASS_FUSION.run(
+                lambda: fused_nomas_qk_norm_mrope_onepass(
+                    x, norm_t.eps, norm_t.weight, norm_hw.weight, cos, sin
+                ),
+                lambda: self._prepare_qk_chunked(
+                    x, cos, sin, norm_t, norm_hw, dtype, use_fused=False
+                ),
+                sig=(x.device, x.shape, x.stride(), norm_t.eps),
+                logger=logger,
+                reraise=(ValueError,),
+            )
+        return self._prepare_qk_chunked(
+            x,
+            cos,
+            sin,
+            norm_t,
+            norm_hw,
+            dtype,
+            use_fused=bf16_128 and current_arch().is_sm_at_least(10),
+        )
+
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, block_mask=None
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        block_mask=None,
+        *,
+        paged_plan: _HopperPagedFA3Plan | None = None,
+        use_hopper_full_fa3: bool = False,
     ) -> torch.Tensor:
         arch = self.arch
         batch, count, _ = x.shape
@@ -370,9 +573,39 @@ class GenAttention(nn.Module):
         # PixelUMM's generation path keeps q/k in fp32 through QK-norm and RoPE.
         q = self._prepare_qk(q, cos, sin, self.q_norm_t, self.q_norm_hw, v.dtype)
         k = self._prepare_qk(k, cos, sin, self.k_norm_t, self.k_norm_hw, v.dtype)
+        if paged_plan is not None:
+            page_size = paged_plan.page_size
+            out = flash_attn_with_kvcache(
+                q[0].contiguous(),
+                k[0].contiguous().view(-1, page_size, arch.num_kv_heads, arch.head_dim),
+                v[0].contiguous().view(-1, page_size, arch.num_kv_heads, arch.head_dim),
+                cache_seqlens=paged_plan.cache_seqlens,
+                page_table=paged_plan.page_table,
+                cu_seqlens_q=paged_plan.cu_seqlens_q,
+                max_seqlen_q=paged_plan.max_seqlen_q,
+                pack_gqa=True,
+            )
+            return self.o_proj(
+                out.reshape(batch, count, arch.num_heads * arch.head_dim)
+            )
         if block_mask is not None:
             out = _flex_attention(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), block_mask
+            )
+        elif use_hopper_full_fa3:
+            cu = torch.tensor((0, count), device=q.device, dtype=torch.int32)
+            out = flash_attn_varlen_func(
+                q[0].contiguous(),
+                k[0].contiguous(),
+                v[0].contiguous(),
+                cu_seqlens_q=cu,
+                cu_seqlens_k=cu,
+                max_seqlen_q=count,
+                max_seqlen_k=count,
+                pack_gqa=True,
+            )
+            return self.o_proj(
+                out.reshape(batch, count, arch.num_heads * arch.head_dim)
             )
         else:
             repeat = arch.num_heads // arch.num_kv_heads
@@ -416,10 +649,25 @@ class GenLayer(nn.Module):
         self.mlp = GenMLP(arch)
 
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, block_mask=None
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        block_mask=None,
+        *,
+        paged_plan: _HopperPagedFA3Plan | None = None,
+        use_hopper_full_fa3: bool = False,
     ) -> torch.Tensor:
-        x = x + self.attn(self.input_norm(x), cos, sin, block_mask)
-        return x + self.mlp(self.post_attn_norm(x))
+        attn_out = self.attn(
+            self.input_norm(x),
+            cos,
+            sin,
+            block_mask,
+            paged_plan=paged_plan,
+            use_hopper_full_fa3=use_hopper_full_fa3,
+        )
+        x, mlp_in = _residual_add_norm(x, attn_out, self.post_attn_norm)
+        return x + self.mlp(mlp_in)
 
 
 class PixelHead(nn.Module):
@@ -438,11 +686,16 @@ class DCAEVPixelUMMDecoder(nn.Module):
     """``forward(latent [B,32,L,h,w], xt [B,3,4L,32h,32w]) -> x0 prediction``."""
 
     def __init__(
-        self, arch: GenExpertArch = QWEN3_8B_GEN, *, local_attention_tile: int = 0
+        self,
+        arch: GenExpertArch = QWEN3_8B_GEN,
+        *,
+        local_attention_tile: int = 0,
+        fast_path_gate: VaeFastPathGate | None = None,
     ):
         super().__init__()
         self.arch = arch
         self.local_attention_tile = int(local_attention_tile)
+        self._fast_path_gate = fast_path_gate
         hidden = arch.hidden_size
         self.embed = nn.Linear(TUBE_DIM, hidden)
         self.cond_proj = nn.Linear(LATENT_CHANNELS, LATENT_TOKEN_GRID**2 * hidden)
@@ -477,26 +730,75 @@ class DCAEVPixelUMMDecoder(nn.Module):
             if dtype in (torch.bfloat16, torch.float16)
             else nullcontext()
         )
-        _, _, frames, height, width = latent.shape
+        batch, _, frames, height, width = latent.shape
         grid = (frames, height * LATENT_TOKEN_GRID, width * LATENT_TOKEN_GRID)
+        hopper_fa3_allowed = (
+            self._fast_path_gate is not None
+            and self._fast_path_gate.enabled
+            and batch == 1
+            and dtype == torch.bfloat16
+            and self.arch.head_dim == 128
+            and _can_use_hopper_fa3(latent.device)
+        )
         with context:
             tokens = self.embed(patchify(xt.to(dtype))) + self._condition_tokens(
                 latent.to(dtype)
             )
             cos, sin = mrope_tables(self.arch, grid, latent.device)
-            layout = (
-                local_attention_layout(grid, self.local_attention_tile, latent.device)
-                if self.local_attention_tile
-                else None
-            )
+            paged_plan = None
             block_mask = None
-            if layout is not None:
-                perm, inverse, block_mask = layout
-                tokens, cos, sin = tokens[:, perm], cos[:, perm], sin[:, perm]
-            for layer in self.layers:
-                tokens = layer(tokens, cos, sin, block_mask)
-            tokens = self.final_norm(tokens)
-            if layout is not None:
+            inverse = None
+            use_hopper_full_fa3 = False
+            if self.local_attention_tile:
+                if hopper_fa3_allowed:
+                    paged_plan = _cached_paged_fa3_plan(
+                        grid, self.local_attention_tile, str(latent.device)
+                    )
+                if paged_plan is not None:
+                    perm, inverse = paged_plan.perm, paged_plan.inverse
+                    tokens, cos, sin = tokens[:, perm], cos[:, perm], sin[:, perm]
+                else:
+                    layout = local_attention_layout(
+                        grid, self.local_attention_tile, latent.device
+                    )
+                    if layout is not None:
+                        perm, inverse, block_mask = layout
+                        tokens, cos, sin = tokens[:, perm], cos[:, perm], sin[:, perm]
+                    elif hopper_fa3_allowed:
+                        use_hopper_full_fa3 = True
+            elif hopper_fa3_allowed:
+                use_hopper_full_fa3 = True
+
+            if self.layers:
+                normed = self.layers[0].input_norm(tokens)
+                last = len(self.layers) - 1
+                for idx, layer in enumerate(self.layers):
+                    attn_out = layer.attn(
+                        normed,
+                        cos,
+                        sin,
+                        block_mask,
+                        paged_plan=paged_plan,
+                        use_hopper_full_fa3=use_hopper_full_fa3,
+                    )
+                    del normed
+                    tokens, mlp_in = _residual_add_norm(
+                        tokens, attn_out, layer.post_attn_norm
+                    )
+                    del attn_out
+                    mlp_out = layer.mlp(mlp_in)
+                    del mlp_in
+                    next_norm = (
+                        self.layers[idx + 1].input_norm
+                        if idx < last
+                        else self.final_norm
+                    )
+                    tokens, normed = _residual_add_norm(tokens, mlp_out, next_norm)
+                    del mlp_out
+                tokens = normed
+            else:
+                tokens = self.final_norm(tokens)
+            if inverse is not None:
                 tokens = tokens[:, inverse]
         # The source runs the head after leaving autocast (forward_features returns first).
         return unpatchify(self.head(tokens), grid)
@@ -726,11 +1028,14 @@ class NomasPixelUMMDecoder(nn.Module):
         super().__init__()
         self.config = config
         arch = config.arch_config
+        self._fast_path_gate = VaeFastPathGate()
+        register_vae_fast_path_gate(self, self._fast_path_gate)
         self.decoder = DCAEVPixelUMMDecoder(
             GenExpertArch(
                 **{f.name: getattr(arch, f.name) for f in fields(GenExpertArch)}
             ),
             local_attention_tile=arch.local_attention_tile,
+            fast_path_gate=self._fast_path_gate,
         )
         # Absolute latent index of the first decoded frame. Streaming decodes
         # slices of a session timeline whose noise follows that index.
