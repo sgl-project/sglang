@@ -1371,7 +1371,7 @@ class ExecOffload(msgspec.Struct):
     engram_config: A[
         Optional[Dict[str, Any]],
         Arg(
-            help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
+            help="Where the Engram tables of DeepSeek-V4.1 and Hy4-flash live, as JSON: "
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
@@ -1384,6 +1384,8 @@ class ExecOffload(msgspec.Struct):
             "discovers contributors. Omit 'pool' to use a node-local pool. "
             "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
             "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
+            "Hy4-flash accepts only 'placement' (gpu, or cpu on CUDA: each TP "
+            "rank keeps its table shard in registered host memory). "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),
