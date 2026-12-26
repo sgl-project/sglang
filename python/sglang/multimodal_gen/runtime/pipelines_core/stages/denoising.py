@@ -178,6 +178,9 @@ from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
     rollout_step_kwargs,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.cpu_compile import (
+    DiffusionCPUCompileManager,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_context as precision_autocast_context,
@@ -400,6 +403,7 @@ class DenoisingStage(PipelineStage):
         # The quality level whose request-scoped fusions are mounted.
         self._mounted_quality = "exact"
         self._torch_compile_registry = CompiledModuleRegistry()
+        self._cpu_compile = DiffusionCPUCompileManager()
         # Breakable CUDA graph runners, lazily created per (module, quality
         # level); see _maybe_get_bcg_runner for why the level is in the key.
         self._bcg_runners: dict[tuple[int, str], Any] = {}
@@ -519,6 +523,8 @@ class DenoisingStage(PipelineStage):
         Layerwise-offload the DiT so the compile warmup autotunes each layer
         with only itself resident; forward() restores it after the warmup.
         """
+        if current_platform.is_cpu():
+            return
         args = self.server_args
         if (
             not args.enable_torch_compile
@@ -580,6 +586,8 @@ class DenoisingStage(PipelineStage):
         if self.server_args.enable_breakable_cuda_graph:
             # BCG captures the eager kernel stream itself; compiling first
             # would capture inductor's own cudagraph trees / guards.
+            return
+        if current_platform.is_cpu():
             return
         if not getattr(
             self.server_args, "enable_torch_compile", False
@@ -2855,11 +2863,14 @@ class DenoisingStage(PipelineStage):
             **guidance_kwargs,
             **kwargs,
         )
-        runner = self._maybe_get_bcg_runner(current_model)
-        if runner is not None:
-            model_output = self._bcg_run(runner, call_kwargs, current_model)
+        if current_platform.is_cpu() and self.server_args.enable_torch_compile:
+            model_output = self._cpu_compile.run(self, current_model, call_kwargs)
         else:
-            model_output = current_model(**call_kwargs)
+            runner = self._maybe_get_bcg_runner(current_model)
+            if runner is not None:
+                model_output = self._bcg_run(runner, call_kwargs, current_model)
+            else:
+                model_output = current_model(**call_kwargs)
         return _ensure_tensor_model_output(model_output)
 
     def _bcg_run(self, runner, call_kwargs: dict, current_model):
@@ -2925,6 +2936,7 @@ class DenoisingStage(PipelineStage):
 
     def drop_breakable_cuda_graphs(self, reason: str) -> None:
         """Disable graphs whose weights changed after capture; serving never re-captures."""
+        self._cpu_compile.reset(disabled_reason=reason)
         dropped = sum(len(runner.entries) for runner in self._bcg_runners.values())
         for runner in self._bcg_runners.values():
             runner.reset(disabled_reason=reason)
