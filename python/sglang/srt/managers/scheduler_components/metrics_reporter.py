@@ -46,7 +46,6 @@ from sglang.srt.runtime_context import (
     get_spec,
     logs_expert_balancedness_to_server_log,
 )
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.device_timer import DeviceTimer
 from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
@@ -1038,7 +1037,7 @@ class SchedulerMetricsReporter:
             if spec_block_accept_length > 0:
                 msg += f"block accept len: {spec_block_accept_length:.2f}, "
             draft_worker = self.scheduler.draft_worker
-            if isinstance(draft_worker, BaseSpecWorker):
+            if draft_worker is not None:
                 spec_suffix = draft_worker.spec_metrics_log_suffix()
                 if spec_suffix:
                     msg += f"{spec_suffix}, "

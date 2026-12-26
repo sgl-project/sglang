@@ -19,7 +19,6 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
 if TYPE_CHECKING:
@@ -141,7 +140,7 @@ class SchedulerInternalStateController:
         accept_length = self._average_accept_length()
         if accept_length is not None:
             state["avg_spec_accept_length"] = accept_length
-        if isinstance(scheduler.draft_worker, BaseSpecWorker):
+        if scheduler.draft_worker is not None:
             state.update(scheduler.draft_worker.extra_internal_state())
 
     def _add_lora(self, state: Dict[str, Any]) -> None:
