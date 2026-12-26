@@ -664,15 +664,18 @@ def _validate_flashinfer_sparse_mla_backend(
     selected = {prefill_impl, decode_impl}
     uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
     is_glm_sm12_fp8 = (
-        model_arch in _GLM_DSA_MODEL_ARCHS
+        (
+            model_arch in _GLM_DSA_MODEL_ARCHS
+            or model_arch == "HYV4FlashForConditionalGeneration"
+        )
         and device_sm_major == 12
         and kv_cache_dtype == torch.float8_e4m3fn
         and not _is_hip
     )
     if uses_flashinfer_sparse_mla and not is_glm_sm12_fp8:
         raise ValueError(
-            "flashinfer_sparse_mla supports only GLM DSA with FP8 KV cache "
-            "on NVIDIA SM120/SM121; "
+            "flashinfer_sparse_mla supports only GLM DSA or HYV4Flash with FP8 "
+            "KV cache on NVIDIA SM120/SM121; "
             f"got model_arch={model_arch!r}, sm_major={device_sm_major}, "
             f"kv_cache_dtype={kv_cache_dtype}, prefill_impl={prefill_impl!r}, "
             f"decode_impl={decode_impl!r}."
@@ -710,6 +713,7 @@ def flashinfer_sparse_mla_forward(
     qk_rope_head_dim: int,
     sm_scale: float,
     skip_softmax_threshold_scale_factor: float | None,
+    attn_sink: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run FlashInfer's SM120 sparse MLA kernel on SGLang's packed DSA cache."""
     from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
@@ -730,6 +734,7 @@ def flashinfer_sparse_mla_forward(
         sparse_mla_top_k=topk,
         bmm1_scale=float(sm_scale),
         bmm2_scale=1.0,
+        sinks=[attn_sink] if attn_sink is not None else None,
         kv_scale_format="arbitrary_fp32",
         skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
     )
