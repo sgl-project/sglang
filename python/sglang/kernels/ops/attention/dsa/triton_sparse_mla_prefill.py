@@ -66,6 +66,8 @@ def _sparse_mla_prefill_kernel(
     D_V: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IDX64: tl.constexpr,
+    sink_ptr=None,
+    HAS_SINK: tl.constexpr = False,
 ):
     t = tl.program_id(0)
     # Token offsets in int64: at h=128 the q offset t*H*D_QK passes 2^31 from
@@ -91,7 +93,7 @@ def _sparse_mla_prefill_kernel(
     acc = tl.zeros([BLOCK_H, D_V], tl.float32)
 
     n = tl.arange(0, BLOCK_N)
-    k_len = tl.load(len_ptr + t)
+    k_len = tl.minimum(tl.maximum(tl.load(len_ptr + t), 0), topk)
     for k0 in tl.range(0, k_len, BLOCK_N):
         idx = tl.load(idx_ptr + t64 * topk + k0 + n, mask=(k0 + n) < k_len, other=-1)
         valid = idx >= 0
@@ -115,8 +117,14 @@ def _sparse_mla_prefill_kernel(
         acc = acc * alpha[:, None] + tl.dot(p.to(kv_main.dtype), kv_main)
         m_i = m_new
 
-    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
-    acc = acc * (1.0 / l_safe[:, None])
+    if HAS_SINK:
+        sink = tl.load(sink_ptr + h, mask=hmask, other=-float("inf"))
+        m_safe_fin = tl.where(l_i > 0.0, m_i, 0.0)
+        inv_denom = 1.0 / (l_i + tl.exp(sink - m_safe_fin))
+        acc = tl.where(l_i[:, None] > 0.0, acc * inv_denom[:, None], 0.0)
+    else:
+        l_safe = tl.where(l_i == 0.0, 1.0, l_i)
+        acc = acc * (1.0 / l_safe[:, None])
     tl.store(
         o_ptr + t64 * H * D_V + h[:, None] * D_V + dv[None, :],
         acc.to(o_ptr.dtype.element_ty),
@@ -220,6 +228,8 @@ def _sparse_mla_prefill_union_kernel(
     D_QK: tl.constexpr,
     D_V: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    sink_ptr=None,
+    HAS_SINK: tl.constexpr = False,
 ):
     g = tl.program_id(0)
     D_TAIL: tl.constexpr = D_QK - D_V
@@ -266,8 +276,14 @@ def _sparse_mla_prefill_union_kernel(
         acc = acc * alpha[:, None] + tl.dot(p.to(kv_main.dtype), kv_main)
         m_i = m_new
 
-    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
-    acc = acc / l_safe[:, None]
+    if HAS_SINK:
+        sink = tl.load(sink_ptr + (r % H))
+        m_safe_fin = tl.where(l_i > 0.0, m_i, 0.0)
+        inv_denom = 1.0 / (l_i + tl.exp(sink - m_safe_fin))
+        acc = tl.where(l_i[:, None] > 0.0, acc * inv_denom[:, None], 0.0)
+    else:
+        l_safe = tl.where(l_i == 0.0, 1.0, l_i)
+        acc = acc / l_safe[:, None]
     tl.store(
         o_ptr + g.to(tl.int64) * GH * D_V + r[:, None] * D_V + dv[None, :],
         acc.to(o_ptr.dtype.element_ty),
@@ -275,21 +291,41 @@ def _sparse_mla_prefill_union_kernel(
 
 
 # Returns True if handled; the T % G tail rows go through the per-token path.
-def _union_path(*, q, kv, indices, sm_scale, d_v, out, G, union_config):
+def _union_path(
+    *,
+    q,
+    kv,
+    indices,
+    sm_scale,
+    d_v,
+    out,
+    G,
+    union_config,
+    topk_length,
+    attn_sink=None,
+    max_union_rows=32,
+    lengths_tail_invalid=True,
+):
     T, h, d_qk = q.shape
     K = indices.shape[-1]
     rows = G * h
     # tl.arange needs a power of two and tl.dot needs M >= 16; the tuned tiles
     # stop at 32 rows. The backend validator rejects the same shapes at startup.
-    if G < 2 or rows < 16 or rows > 32 or rows & (rows - 1):
+    # Callers may opt in to the 64-row tile, which is tuned on H20 (SM90).
+    if G < 2 or rows < 16 or rows > max_union_rows or rows & (rows - 1):
         return False
-    if K & (K - 1):  # the dedup kernel tiles each token's list with tl.arange(0, K)
+    if K == 0 or (K & (K - 1)):  # dedup tiles each token's list with tl.arange(0, K)
         return False
     T_main = (T // G) * G
     if T_main == 0:
         return False
     NG = T_main // G
-    uidx, ubits, ulen = _union_dedup(idx_main=indices[:T_main], G=G)
+    idx_main = indices[:T_main]
+    if topk_length is not None and not lengths_tail_invalid:
+        # Sorting removes the original column order, so mask before dedup.
+        columns = torch.arange(K, device=indices.device, dtype=torch.int32)
+        idx_main = idx_main.masked_fill(columns >= topk_length[:T_main, None], -1)
+    uidx, ubits, ulen = _union_dedup(idx_main=idx_main, G=G)
     U_STRIDE = G * K
     if union_config is not None:
         bn, warps, stages = union_config
@@ -297,6 +333,9 @@ def _union_path(*, q, kv, indices, sm_scale, d_v, out, G, union_config):
         # SM120 sweeps on real indices: (64,4,3) at G=2. At G=4 the 32-row Q
         # tile makes BN=64 exceed the 100 KB budget; (32,4,2) beats every neighbour.
         bn, warps, stages = (64, 4, 3) if G == 2 else (32, 4, 2)
+    elif rows == 64:
+        # H20-3e sweep at H=16, G=4, K=512 (64-row WGMMA tile).
+        bn, warps, stages = (64, 8, 2)
     else:
         bn, warps, stages = (64, 4, 2) if G == 4 else (64, 8, 2)
     # The union Q tile is G*H rows, so its shared-memory footprint grows with
@@ -318,6 +357,8 @@ def _union_path(*, q, kv, indices, sm_scale, d_v, out, G, union_config):
                 D_QK=d_qk,
                 D_V=d_v,
                 BLOCK_N=bn_try,
+                sink_ptr=attn_sink,
+                HAS_SINK=attn_sink is not None,
                 num_warps=warps,
                 num_stages=ns_try,
             )
@@ -334,8 +375,10 @@ def _union_path(*, q, kv, indices, sm_scale, d_v, out, G, union_config):
             indices[T_main:],
             sm_scale,
             d_v,
+            topk_length=None if topk_length is None else topk_length[T_main:],
             out=out[T_main:],
             union=0,
+            attn_sink=attn_sink,
         )
     return True
 
@@ -417,6 +460,9 @@ def sparse_mla_prefill(
     config=None,
     union_config=None,
     int64_indexing=None,
+    attn_sink=None,
+    max_union_rows=32,
+    lengths_tail_invalid=True,
 ):
     """Fused sparse-MLA prefill. Returns ``out`` ``[T, H, d_v]`` bf16.
 
@@ -429,12 +475,20 @@ def sparse_mla_prefill(
             row of ``kv``: the kernels make no upper-bound check.
         sm_scale: softmax scale.
         d_v: value head dim (512 for DSA).
-        topk_length: optional ``[T]`` int32 per-row valid count. Computed from
-            ``indices`` when omitted; pass it to skip that reduction.
+        topk_length: optional ``[T]`` int32 exclusive upper bound on the index
+            columns for each row. When omitted, all nonnegative indices are
+            eligible.
+        lengths_tail_invalid: True requires ``-1`` after each ``topk_length``
+            bound, so union skips masking the index table. False masks entries
+            past the bound before union dedup.
         out: optional preallocated ``[T, H, d_v]`` bf16 output.
         union: 0 (off), 2 or 4: share one gathered union index set across ``G``
             adjacent query tokens. Exact, not an approximation: an ownership
             bitmask restores each token's own softmax support.
+        attn_sink: optional ``[H]`` fp32 per-head sink logits (natural-log
+            units, like the scaled scores) added to the softmax denominator.
+        max_union_rows: largest ``union * H`` tile the union path may use. 64
+            is tuned for H20 (SM90); other callers keep the default 32.
         config / union_config: optional tile overrides
             ``(BLOCK_N, num_warps, num_stages)``. Defaults are the per-arch
             tuned entries in ``_PINNED``.
@@ -448,6 +502,14 @@ def sparse_mla_prefill(
     T, h, d_qk = q.shape
     topk = indices.shape[-1]
     q, kv, indices = q.contiguous(), kv.contiguous(), indices.contiguous()
+    if topk_length is not None:
+        topk_length = topk_length.contiguous()
+    if attn_sink is not None:
+        if attn_sink.shape != (h,) or attn_sink.dtype != torch.float32:
+            raise ValueError("attn_sink must be an [H] fp32 tensor.")
+        attn_sink = attn_sink.contiguous()
+    if max_union_rows not in (32, 64):
+        raise ValueError(f"max_union_rows must be 32 or 64, got {max_union_rows}.")
     if kv.dtype != torch.bfloat16:
         # An FP8 pool that reaches this entry (the PAGED transform leaves it
         # packed) would otherwise fail in Triton compile or read fp8 bytes at a
@@ -468,6 +530,10 @@ def sparse_mla_prefill(
         out=out,
         G=union,
         union_config=union_config,
+        topk_length=topk_length,
+        attn_sink=attn_sink,
+        max_union_rows=max_union_rows,
+        lengths_tail_invalid=lengths_tail_invalid,
     ):
         return out
 
@@ -502,6 +568,8 @@ def sparse_mla_prefill(
                 num_warps=warps,
                 num_stages=ns_try,
                 IDX64=idx64,
+                sink_ptr=attn_sink,
+                HAS_SINK=attn_sink is not None,
             )
         except triton.runtime.errors.OutOfResources:
             # A larger head count (BLOCK_H) or a smaller smem budget can push the
