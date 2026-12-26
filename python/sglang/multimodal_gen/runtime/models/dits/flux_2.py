@@ -50,7 +50,6 @@ from sglang.multimodal_gen.configs.models.dits.flux import FluxConfig
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
-    get_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
@@ -92,12 +91,14 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    dense_cudnn_capture_mode,
+    get_qkv_projections,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
-from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -629,28 +630,6 @@ class Flux2FeedForward(nn.Module):
         return x
 
 
-def _flux2_capture_dense_attention(capability, quant_config):
-    if (
-        quant_config is not None
-        or capability is None
-        or (capability.major, capability.minor) != (10, 0)
-        or get_world_size() != 1
-    ):
-        return False
-    try:
-        args = get_global_server_args()
-    except ValueError:
-        return False
-    if (
-        args.enable_breakable_cuda_graph
-        and args.lora_path is None
-        and not args.dit_cpu_offload
-        and not args.dit_layerwise_offload
-    ):
-        return "cudnn"
-    return False
-
-
 class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
     def __init__(
         self,
@@ -810,8 +789,8 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             )
 
         self.attn = USPAttention(
-            capture_dense_attention=_flux2_capture_dense_attention(
-                capability, quant_config
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
             ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
@@ -1076,8 +1055,8 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self._enable_nvfp4_token_cat = True
 
         self.attn = USPAttention(
-            capture_dense_attention=_flux2_capture_dense_attention(
-                capability, quant_config
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
             ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
