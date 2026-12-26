@@ -150,6 +150,18 @@ class HashTopK(nn.Module):
     def _forward_torch(
         self, router_logits: torch.Tensor, input_ids: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # tid2eid[input_ids] raises for ids >= vocab_size but silently wraps
+        # negative ids to the last rows; reject both so a bad token id fails
+        # loudly instead of routing to the wrong experts. (The fused CUDA /
+        # Triton kernels guard on-device instead, avoiding this sync.)
+        if input_ids.numel() > 0:
+            lo, hi = torch.aminmax(input_ids)
+            if int(lo) < 0 or int(hi) >= self.tid2eid.shape[0]:
+                raise ValueError(
+                    f"hash_topk: input_ids out of range "
+                    f"[{int(lo)}, {int(hi)}] for tid2eid with "
+                    f"{self.tid2eid.shape[0]} rows"
+                )
         if self.score_func == "softmax":
             scores = router_logits.softmax(dim=-1)
         elif self.score_func == "sigmoid":
