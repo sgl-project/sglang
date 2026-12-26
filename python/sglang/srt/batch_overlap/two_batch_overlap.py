@@ -841,6 +841,7 @@ class TboForwardBatchPreparer:
                 global_num_tokens_cpu=None,
                 # Children publish no per-rank list of their own; the parent
                 # published the gather sizes before it was split.
+                _dp_prefill_padding_checked=False,
                 global_num_tokens_padded_cpu=None,
                 global_late_layer_num_tokens_cpu=None,
                 global_late_layer_tail_graph_compatible=False,
