@@ -42,6 +42,7 @@ class HYV4FlashDFlyLayer(DFlyDecoderLayer):
         index: int,
         target_layer_id: int,
         quant_config,
+        rope_store=None,
     ):
         super().__init__()
         self.prefix = f"{CHECKPOINT_PREFIX}{index}"
@@ -49,13 +50,15 @@ class HYV4FlashDFlyLayer(DFlyDecoderLayer):
         self.hidden_size = config.hidden_size
         self.hidden_act = config.hidden_act
         self.indexer = DFlyExternalIndexer()
-        # The target layer id makes RadixAttention address that layer's KV pages.
+        # The target layer id makes RadixAttention address that layer's KV pages;
+        # rope_store activates _FlashMRotaryEmbedding for delta-shifted verify RoPE.
         self.self_attn = HYV4FlashAttention(
             config,
             target_layer_id,
             quant_config,
             f"{self.prefix}.self_attn",
             alt_stream=None,
+            rope_store=rope_store,
             external_indexer=self.indexer,
         )
         self._init_norms(config)
@@ -124,11 +127,14 @@ class HYV4FlashDFly(DFlyDraftModel):
         config: HYV4FlashTextConfig,
         dfly_config: HYV4FlashDFlyConfig,
         quant_config=None,
+        rope_store=None,
     ):
         super().__init__()
         self.dfly_config = dfly_config
         self.layers = nn.ModuleList(
-            HYV4FlashDFlyLayer(config, i, target_layer, quant_config)
+            HYV4FlashDFlyLayer(
+                config, i, target_layer, quant_config, rope_store=rope_store
+            )
             for i, target_layer in enumerate(dfly_config.target_kv_layers)
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

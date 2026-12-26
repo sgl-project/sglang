@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
@@ -376,6 +377,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.enable_lora = enable_lora
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_streaming_session = enable_streaming_session
+        self.enable_metrics_device_timer = envs.SGLANG_ENABLE_METRICS_DEVICE_TIMER.get()
         self.last_log_time = time.perf_counter()
         self._known_priorities: Set[int] = set()
         # Window pool series carry the window's name (`window_<length>`); a
@@ -709,9 +711,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # Utilization
         # =================================================================
         self.utilization = recent_gauge("sglang:utilization", "The utilization.")
-        self.fwd_occupancy = recent_gauge(
-            "sglang:fwd_occupancy", "Forward pass GPU occupancy percentage."
-        )
+        if self.enable_metrics_device_timer:
+            self.fwd_occupancy = recent_gauge(
+                "sglang:fwd_occupancy", "Forward pass GPU occupancy percentage."
+            )
 
         # =================================================================
         # Scheduler policy
@@ -1761,7 +1764,8 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # Utilization
         self._log_gauge(self.utilization, stats.utilization)
         self._log_gauge(self.max_running_requests_under_SLO, stats.max_running_requests)
-        self._log_gauge(self.fwd_occupancy, stats.fwd_occupancy)
+        if self.enable_metrics_device_timer:
+            self._log_gauge(self.fwd_occupancy, stats.fwd_occupancy)
 
         # Scheduler policy
         self._log_gauge(self.new_token_ratio, stats.new_token_ratio)

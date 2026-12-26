@@ -1696,6 +1696,72 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
+def test_text_only_vlm_responses_and_empty_prompt_guard():
+    from types import SimpleNamespace
+
+    from sglang.srt.managers.io_struct import GenerateReqInput
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    try:
+        tm = MockTokenizerManager()
+        tm.model_config.is_multimodal = True
+        tm.model_config.hf_config.architectures = ["Qwen2_5_VLForConditionalGeneration"]
+        tm.tokenizer.encode = Mock(
+            side_effect=lambda s, **_: [] if s == "" else [11, 22, 33]
+        )
+        tm.tokenizer.apply_chat_template = Mock(return_value="rendered prompt")
+        tm.tokenizer.decode = Mock(return_value="decoded")
+        tpl = MockTemplateManager()
+        tpl.chat_template_name = None
+        srv = OpenAIServingResponses(tm, tpl)
+        srv._prompt_text_round_trip_is_lossy = srv._tokenizer_auto_adds_specials = False
+        tm.tokenizer.decode.reset_mock()
+        _, _, prompts, proc = asyncio.run(
+            srv._make_request(
+                ResponsesRequest(model="x", input="hi"), None, tm.tokenizer
+            )
+        )
+        assert (proc.prompt, proc.prompt_ids, prompts) == (
+            "",
+            [11, 22, 33],
+            [[11, 22, 33]],
+        )
+        tm.tokenizer.decode.assert_not_called()
+
+        class _TM(TokenizerManager):
+            def __init__(self):
+                self.model_config = SimpleNamespace(
+                    is_encoder_decoder=False, joint_head_config=None, pointer_head=None
+                )
+                self.is_single_token_read = self.validate_total_tokens = (
+                    self.allow_auto_truncate
+                ) = False
+                self.max_req_input_len, self.max_req_len, self.num_reserved_tokens = (
+                    4096,
+                    4096,
+                    0,
+                )
+
+        vtm = _TM()
+        with pytest.raises(ValueError, match="empty"):
+            vtm._validate_one_request(GenerateReqInput(text="", sampling_params={}), [])
+        vtm._validate_one_request(
+            GenerateReqInput(input_embeds=[[0.1, 0.2]], sampling_params={}), []
+        )
+        vtm._validate_one_request(
+            GenerateReqInput(text="", need_wait_for_mm_inputs=True, sampling_params={}),
+            [],
+            is_multimodal=True,
+        )
+        vtm._validate_one_request(
+            GenerateReqInput(text="", session_params={"id": "s1"}, sampling_params={}),
+            [],
+        )
+    finally:
+        reset_context()
+
+
 class _FakeBrowserTool(Tool):
     """Records the browser calls a response actually dispatched."""
 
