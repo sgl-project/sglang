@@ -167,6 +167,12 @@ class BailingHybridConfig(PretrainedConfig):
             **kwargs,
         )
 
+    def supports_mxfp4_humming(self) -> bool:
+        from sglang.srt.configs.ling import resolve_ling_sparse_config
+
+        sparse = resolve_ling_sparse_config(self)
+        return sparse is not None and sparse.is_csa
+
     @property
     def layers_block_type(self):
         if self.for_nextn_model:
@@ -244,6 +250,7 @@ def _resolve_vl_token_id(value, text_config, legacy_name: str, default: int) -> 
 
 class BailingMoeV3VLConfig(PretrainedConfig):
     model_type = "bailing_moe_v3_vl"
+    attribute_map = {"llm_config": "text_config"}
     ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
 
     def __init__(
@@ -269,6 +276,9 @@ class BailingMoeV3VLConfig(PretrainedConfig):
         elif vision_config is None:
             vision_config = Qwen3VLMoeVisionConfig(deepstack_visual_indexes=[])
 
+        llm_config = kwargs.pop("llm_config", None)
+        if text_config is None:
+            text_config = llm_config
         if isinstance(text_config, dict):
             text_config = BailingHybridConfig(**text_config)
         elif text_config is None:
@@ -294,21 +304,58 @@ class BailingMoeV3VLConfig(PretrainedConfig):
 
         if mrope_section is None:
             mrope_section = getattr(text_config, "mrope_section", None)
+        rope = text_config.rope_parameters
         if mrope_section is None:
-            mrope_section = text_config.rope_parameters.get(
-                "mrope_section", [8, 12, 12]
+            mrope_section = rope.get("mrope_section")
+        if getattr(text_config, "index_compress_ratio", 1) > 1:
+            from sglang.srt.configs.ling import normalize_csa_vl_rope
+
+            text_config.rope_parameters = normalize_csa_vl_rope(
+                text_config, kwargs, mrope_section
             )
+        else:
+            if mrope_section is None:
+                mrope_section = [8, 12, 12]
+            rope.setdefault("rope_type", "default")
+            rope.update(mrope_section=mrope_section, video_rope=True)
         self.mrope_section = mrope_section
-        text_config.rope_parameters.setdefault("rope_type", "default")
-        text_config.rope_parameters.update(
-            mrope_section=mrope_section,
-            video_rope=True,
-        )
 
         if self.text_config.architectures is None:
             self.text_config.architectures = ["BailingMoeV3ForCausalLM"]
 
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+
+    def normalize_rope_after_override(self, overrides):
+        """Revalidate the effective VL layout after HF updates the nested config."""
+        from sglang.srt.configs.ling import (
+            normalize_ling_rope_scaling,
+            prepare_ling_rope_scaling,
+            validate_ling_mrope_scaling,
+        )
+
+        text = self.text_config
+        if not isinstance(text, PretrainedConfig):
+            raise ValueError("Ling text_config or llm_config must be an object")
+        if not isinstance(text.rope_parameters, dict):
+            raise ValueError("Ling VL overrides require a RoPE parameter dictionary")
+        rope = normalize_ling_rope_scaling(text.rope_parameters)
+        if "mrope_section" in overrides:
+            rope["mrope_section"] = overrides["mrope_section"]
+        # A nested replacement must specify its own layout. Inferring the
+        # missing axes here could silently turn a VL checkpoint into 1D RoPE.
+        validate_ling_mrope_scaling(
+            rope,
+            text.qk_rope_head_dim,
+            require_explicit=getattr(text, "index_compress_ratio", 1) > 1,
+        )
+        if (
+            rope["rope_type"] in ("yarn", "deepseek_yarn")
+            and getattr(text, "full_attention_type", "mla") != "mla"
+        ):
+            raise ValueError("Ling YaRN VideoRoPE requires full_attention_type='mla'")
+        rope.setdefault("rope_theta", text.rope_theta)
+        text.rope_parameters = prepare_ling_rope_scaling(rope)
+        self.mrope_section = text.rope_parameters["mrope_section"]
 
     def get_nextn_config(self):
         config = copy.deepcopy(self.text_config)

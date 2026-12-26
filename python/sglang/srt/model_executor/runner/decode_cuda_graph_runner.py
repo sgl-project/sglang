@@ -2298,6 +2298,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 draft_token=None,
                 positions=None,
                 draft_token_num=self.captured_req_width,
+                draft_context_window_size=(
+                    getattr(self.model_runner.model, "draft_context_window_size", None)
+                    if self.model_runner.is_draft_worker
+                    else None
+                ),
                 custom_mask=(
                     None
                     if (self.model_runner.is_draft_worker or not build_custom_mask)

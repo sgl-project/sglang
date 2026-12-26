@@ -41,6 +41,7 @@ from sglang.srt.configs.ernie55 import (
 )
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.ling import LingSparseConfig, resolve_ling_sparse_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
@@ -1813,6 +1814,11 @@ class ModelConfig:
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
+
+    @cached_property
+    def ling_sparse_config(self) -> Optional[LingSparseConfig]:
+        # Each runner owns the final config after CLI overrides and draft conversion.
+        return resolve_ling_sparse_config(self.hf_config)
 
     @cached_property
     def bailing_has_linear_layers(self) -> bool:

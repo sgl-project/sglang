@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.numerics import silu_approx_f32
 from sglang.kernels.ops.moe.fused_moe_triton_host_copy import (
@@ -390,6 +391,7 @@ def fused_moe_kernel(
     b_host_ptr=None,
     expert_slot_ptr=None,
     missing_expert_count_ptr=None,
+    STATIC_LAYOUT: tl.constexpr = None,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -418,6 +420,9 @@ def fused_moe_kernel(
     BLOCK_SIZE_M, which is necessary to maintain consistency in block matrix
     multiplication across different blocks processed by the same expert.
     """
+    if STATIC_LAYOUT is not None:
+        N, K, stride_am, stride_bn, stride_be, stride_asm = STATIC_LAYOUT
+
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
         if GDC_EARLY:
@@ -928,7 +933,14 @@ def invoke_fused_moe_kernel(
         assert compute_type == tl.bfloat16
 
     if use_fp8_w8a8:
-        swap_ab = should_enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
+        # Tuned Blackwell tiles may need a transposed dot to retain native FP8 MMA.
+        if "SWAP_AB" in config:
+            config = config.copy()
+            swap_ab = config.pop("SWAP_AB")
+        else:
+            swap_ab = should_enable_swap_ab(
+                config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
+            )
     else:
         swap_ab = False
 
@@ -1127,6 +1139,26 @@ def invoke_fused_moe_kernel(
             paged_expert_kwargs = paged_expert_kernel_kwargs(
                 B=B, paged_expert_info=paged_expert_info
             )
+        # The three-block FP8 down projection has a half-width final block.
+        # Specialize its address arithmetic without padding the weights.
+        layout = None
+        if (
+            use_fp8_w8a8
+            and B.shape == (513, 4096, 320)
+            and topk_ids.shape[0] >= 16
+            and block_shape is not None
+            and tuple(block_shape) == (128, 128)
+            and A_scale.ndim == 2
+            and current_arch().is_sm(10, 3)
+        ):
+            layout = (
+                B.shape[1],
+                K,
+                A.stride(0),
+                B.stride(1),
+                B.stride(0),
+                A_scale.stride(0),
+            )
         fused_moe_kernel[grid](
             A,
             a_desc,
@@ -1182,6 +1214,7 @@ def invoke_fused_moe_kernel(
             SWIGLU_ALPHA=float(swiglu_alpha or 0.0),
             SWIGLU_LIMIT=float(swiglu_limit or 0.0),
             HAS_SWIGLU_ALPHA=swiglu_alpha is not None,
+            STATIC_LAYOUT=layout,
             **paged_expert_kwargs,
             **pdl_kwargs,
             **config,

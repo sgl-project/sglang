@@ -14,9 +14,11 @@ import torch
 import torch.nn.functional as F
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
     silu_and_mul_block_quant_two_group,
+    silu_and_mul_quant_320,
 )
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     act_and_mul_triton,
@@ -805,6 +807,16 @@ def _fused_moe_kernel_sequence(
         and N == 1024
         and 8192 <= num_tokens * topk <= 294912
     )
+    fuse_320 = (
+        N == 640
+        and _is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and gemm1_limit is None
+        and not filter_expert
+        and not down_moe_use_tma
+        and w2.shape == (513, 4096, 320)
+        and current_arch().is_sm(10, 3)
+    )
     use_native_fused_fp8_tail = (
         not is_batch_invariant_mode_enabled()
         and not fuse_swiglu_interleaved
@@ -820,7 +832,7 @@ def _fused_moe_kernel_sequence(
         and a2_scale is None
         and swiglu_limit is None
         and hooks is None
-        and 128 < N // 2 < 256
+        and (128 < N // 2 < 256 or fuse_320)
         and (N // 2) % 16 == 0
     )
     if not fuse_swiglu_interleaved:
@@ -896,6 +908,10 @@ def _fused_moe_kernel_sequence(
                 swiglu_limit=swiglu_limit,
                 round_to_bf16=True,
                 rows_per_cta=4,
+            )
+        elif use_native_fused_fp8_tail and fuse_320:
+            intermediate_cache2, a2_scale = silu_and_mul_quant_320(
+                intermediate_cache1.view(-1, N)
             )
         elif use_native_fused_fp8_tail:
             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(

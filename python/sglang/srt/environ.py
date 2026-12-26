@@ -2742,6 +2742,38 @@ class Envs:
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
 
     # ===================================================================
+    # Compressed sparse attention (CSA)
+    # ===================================================================
+    # Reserve this many MiB when sizing the KV pool and use the same budget
+    # to chunk indexer scoring and block selection.
+    SGLANG_LING_CSA_WORKSPACE_MB = EnvInt(128)
+    # Score compressed keys directly from the paged cache without gathering them.
+    SGLANG_LING_CSA_PAGED_DECODE = EnvBool(True)
+    # Additional logits limit in MiB for decode that gathers keys before scoring.
+    SGLANG_LING_CSA_DECODE_LOGITS_BUDGET_MB = EnvInt(1024)
+
+    # Split prefill indexer scoring across attention-TP ranks, then gather
+    # their selections.
+    SGLANG_ENABLE_LING_CSA_INDEXER_ROW_SPLIT = EnvBool(False)
+    # Minimum estimated work to split, summed over requests as query rows
+    # times the number of complete compressed blocks in each request.
+    SGLANG_LING_CSA_INDEXER_ROW_SPLIT_MIN_BLOCKS = EnvInt(2_000_000)
+    # Gather block IDs instead of expanded token IDs when row splitting and
+    # fused selection are available. Each rank expands the blocks locally.
+    SGLANG_ENABLE_LING_CSA_BLOCK_ID_GATHER = EnvBool(False)
+
+    # Enable fused block selection and token expansion on CUDA.
+    # TopK V2 takes priority. Block ID gathering also requires this flag.
+    SGLANG_LING_CSA_FUSE_SELECT = EnvBool(True)
+    # On long prefills, shortlist candidates per tile in the non-V2 fused selector.
+    SGLANG_ENABLE_LING_CSA_TILE_SHORTLIST = EnvBool(False)
+    # Resolve ties deterministically in TopK V2 and sort selected blocks by
+    # logical ID to stabilize the attention reduction order.
+    SGLANG_LING_CSA_SORT_TOPK = EnvBool(False)
+    # Fuse the mapping from logical token IDs to paged or ragged KV offsets.
+    SGLANG_ENABLE_LING_CSA_FUSED_ID_MAP = EnvBool(False)
+
+    # ===================================================================
     # ERNIE 5.5
     # ===================================================================
     # Fusions not bit-exact with the eager ops: the input RMSNorm into mhc_pre,

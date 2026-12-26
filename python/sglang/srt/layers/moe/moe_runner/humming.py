@@ -165,6 +165,26 @@ def humming_moe_runner_core_run(
         raise ValueError(f"Unknown gemm type: {gemm_type}")
 
 
+def pad_input_scale_to_padded_k(
+    scale: torch.Tensor | None, padded_k: int, group_size: int
+) -> torch.Tensor | None:
+    """Match row-major W2 group scales to the padded weight K.
+
+    Humming quantizes the logical activation width but checks FP32 scales
+    against the padded width. Packed E8M0 stores four groups per int32 and
+    uses its own layout.
+    """
+    if (
+        scale is None
+        or group_size <= 0
+        or scale.ndim != 2
+        or scale.dtype == torch.int32
+    ):
+        return scale
+    missing = (padded_k + group_size - 1) // group_size - scale.size(1)
+    return torch.nn.functional.pad(scale, (0, missing)) if missing > 0 else scale
+
+
 class HummingRunnerCore(MoeRunnerCore):
     runner_cores: WeakValueDictionary = WeakValueDictionary()
 
@@ -176,6 +196,16 @@ class HummingRunnerCore(MoeRunnerCore):
         self.global_num_experts = config.num_experts
         self.activation = config.activation
         self.swiglu_limit = config.swiglu_limit
+        # For standard SwiGLU, gemm1_clamp_limit caps SiLU(gate).
+        # swiglu_limit caps the gate before SiLU.
+        self.post_silu_clamp_limit = (
+            config.gemm1_clamp_limit
+            if config.is_gated
+            and config.activation == "silu"
+            and config.gemm1_alpha is None
+            and config.swiglu_limit is None
+            else None
+        )
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
         HummingRunnerCore.runner_cores[id(self)] = self
@@ -234,7 +264,12 @@ class HummingRunnerCore(MoeRunnerCore):
         gemm_type: HummingGemmType,
     ):
         num_experts = self.num_experts
-        N = self.layer.intermediate_size_per_partition
+        # Size buffers for the padded gate/up halves and W2 input.
+        N = getattr(
+            self.layer,
+            "humming_padded_intermediate_size",
+            self.layer.intermediate_size_per_partition,
+        )
         K = self.layer.hidden_size
         assert isinstance(num_experts, int)
         assert isinstance(N, int)
@@ -362,6 +397,13 @@ class HummingRunnerCore(MoeRunnerCore):
         return buffers
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        limit = self.post_silu_clamp_limit
+        if limit is not None:
+            gate, up = inputs.chunk(2, dim=-1)
+            gate = torch.nn.functional.silu(gate).clamp(max=limit)
+            up = up.clamp(min=-limit, max=limit)
+            torch.mul(gate, up, out=outputs)
+            return
         if self.activation == "silu" and self.swiglu_limit is not None:
             from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
                 act_and_mul_triton,
@@ -425,6 +467,14 @@ class HummingRunnerCore(MoeRunnerCore):
             m_major_scale=False,
             sublayer_name=sublayer_name,
         )
+        if (
+            sublayer_name == "w2"
+            and quant_mode.has_group_scale
+            and hasattr(self.layer, "humming_padded_intermediate_size")
+        ):
+            group_scales = pad_input_scale_to_padded_k(
+                group_scales, meta.shape_k, meta.input_scale_group_size
+            )
         input_scale = group_scales if quant_mode.has_group_scale else token_scales
         input_scale_2 = token_scales if quant_mode.has_secondary_scale else None
         return inputs, input_scale, input_scale_2
@@ -452,6 +502,7 @@ class HummingRunnerCore(MoeRunnerCore):
             and w2_meta.input_scale_group_size == 128
             and self._get_hadamard_block_size("w2") <= 1
             and self.activation == "silu"
+            and self.post_silu_clamp_limit is None
             and gate_up.dtype == torch.bfloat16
             and intermediate % 256 == 0
             and num_threads <= 1024

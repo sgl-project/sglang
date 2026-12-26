@@ -280,6 +280,23 @@ def handle_model_specific_adjustments(server_args: Any):
             ),
         )
 
+    if model_arch in (
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3VLForConditionalGeneration",
+    ):
+        from sglang.srt.configs.ling import ling_sparse_config_of
+
+        if ling_sparse_config_of(model_config) is not None:
+            # The CSA compression plan depends on host chunk lengths. Keep
+            # decode capture enabled and run ordinary/chunked prefill eagerly.
+            declare_resolution(
+                server_args,
+                "_handle_model_specific_adjustments",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
+
     # Collect the declarative model overrides (registry) on the
     # pristine config and stash them for publish-time flags resolution;
     # server_args is never mutated — mid-resolution readers see the

@@ -266,8 +266,14 @@ def _get_quantization_config(
             quant_config.configure_kv_cache_quantization(requested_dtype)
         from sglang.srt.layers.quantization.fp8 import Fp8Config
 
-        if isinstance(quant_config, Fp8Config):
+        if isinstance(quant_config, Fp8Config) or quant_config.get_name() == "humming":
+            from sglang.srt.configs.ling import is_ling_csa_mxfp4
+
             quant_config.is_fp4_experts = model_config.is_fp4_experts
+            quant_config.is_ling_mxfp4 = is_ling_csa_mxfp4(model_config)
+            quant_config.requires_aligned_moe_intermediate = quant_config.is_ling_mxfp4
+
+        if isinstance(quant_config, Fp8Config):
             from sglang.srt.configs.model_config import is_deepseek_v4
 
             quant_config.is_dsv4_fp4_experts = is_deepseek_v4(model_config.hf_config)
@@ -294,8 +300,6 @@ def _get_quantization_config(
                 quant_config = HybridFp8NvFp4Config(
                     fp8_config=quant_config, nvfp4_config=nvfp4_config
                 )
-        elif quant_config.get_name() == "humming":
-            quant_config.is_fp4_experts = model_config.is_fp4_experts
         if not _is_npu:
             major, minor = get_device_capability()
 

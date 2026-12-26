@@ -2504,6 +2504,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    ling_csa_cache = None
 
     def __init__(
         self,
@@ -2531,6 +2532,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             get_disagg().disaggregation_decode_host_receive_threshold < 1
         )
         self.tree_cache = tree_cache
+        self.ling_csa_cache = getattr(
+            tree_cache.token_to_kv_pool_allocator.get_kvcache(), "ling_csa_cache", None
+        )
         self.spec_algorithm = scheduler.spec_algorithm
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
@@ -2675,6 +2679,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        if self.ling_csa_cache is not None:
+            slot = decode_req.req.kv.req_pool_idx
+            if _is_fake_transfer(decode_req.req):
+                # Warmup has no sender. Never reuse another request's projections.
+                length = len(decode_req.req.origin_input_ids)
+                count = length % self.ling_csa_cache.compress_ratio
+                for pending in self.ling_csa_cache.pending.values():
+                    pending.raw_key[slot].zero_()
+                    if pending.raw_gate is not None:
+                        pending.raw_gate[slot].zero_()
+                    pending.block_start_position[slot] = length - count
+                    pending.valid_count[slot] = count
+                    pending.expected_prefix[slot] = length
+            self.ling_csa_cache.bind_received_tail(slot)
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
