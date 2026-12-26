@@ -159,7 +159,10 @@ class LoRAAdapter(nn.Module):
                 model_path, revision=revision, fall_back_to_pt=True
             )
         ):
-            self._process_weight(name, loaded_weight, normalized_target_modules)
+            # Retained CPU tensors must not own a mapping of the adapter file.
+            self._process_weight(
+                name, loaded_weight, normalized_target_modules, copy_to_cpu=True
+            )
 
         self._normalize_weights()
 
@@ -177,6 +180,8 @@ class LoRAAdapter(nn.Module):
         name: str,
         loaded_weight: torch.Tensor,
         normalized_target_modules: set[str],
+        *,
+        copy_to_cpu: bool = False,
     ):
         # Remap PEFT "unembed_tokens" key to "lm_head" so the weight is
         # recognized and loaded into the correct buffer.
@@ -189,7 +194,9 @@ class LoRAAdapter(nn.Module):
 
         layer_id = get_layer_id(name)
         if layer_id is not None:
-            self.layers[layer_id].weights[name] = loaded_weight.cpu()
+            self.layers[layer_id].weights[name] = loaded_weight.to(
+                device="cpu", copy=copy_to_cpu
+            )
         elif "embed_tokens" in name or "lm_head" in name:
             # Check if this module is declared in target_modules before loading.
             # When normalized_target_modules is {"all"} (e.g. target_modules was
@@ -200,14 +207,18 @@ class LoRAAdapter(nn.Module):
                 "all" in normalized_target_modules
                 or module_name in normalized_target_modules
             ):
-                self.embedding_layers[name] = loaded_weight.cpu()
+                self.embedding_layers[name] = loaded_weight.to(
+                    device="cpu", copy=copy_to_cpu
+                )
             else:
                 logger.debug(
                     f"Skipping {name} as '{module_name}' is not in adapter's target_modules: {self.config.target_modules}"
                 )
         elif "input_embeddings" in name or "output_embeddings" in name:
             # added/extra token emb
-            self.added_tokens_embeddings[name] = loaded_weight.cpu()
+            self.added_tokens_embeddings[name] = loaded_weight.to(
+                device="cpu", copy=copy_to_cpu
+            )
             assert loaded_weight.shape[0] == self.config.lora_added_tokens_size, (
                 f"LoRA adapter {self.uid} has lora_added_tokens_size {self.config.lora_added_tokens_size} specified in the config, "
                 f"but the loaded weight '{name}' has shape {loaded_weight.shape[0]} in first dimension"
