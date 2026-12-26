@@ -64,7 +64,9 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
         ),
     )
 
-    def _flashinfer_fixture(self, *, is_dllm=True, decode_graphs=True):
+    def _flashinfer_fixture(
+        self, *, is_dllm=True, decode_graphs=True, dtype=torch.bfloat16
+    ):
         case = DenseAttentionCase(
             name="diffusion_graph_replan",
             backend="flashinfer",
@@ -83,31 +85,39 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
                 head_dim=128,
                 hidden_size=256,
                 max_context_len=128,
-                dtype=torch.bfloat16,
+                dtype=dtype,
                 disable_cuda_graph=not decode_graphs,
             )
 
     def test_mis_packed_kv_and_pool_replanning(self):
         """Direct pages must ignore stale pool rows and not leak into generation."""
-        fixture = self._flashinfer_fixture(is_dllm=False, decode_graphs=False)
+        for architecture in ("Qwen3ForCausalLM", "Qwen3ForSequenceClassification"):
+            for dtype in (torch.bfloat16, torch.float16):
+                with self.subTest(architecture=architecture, dtype=dtype):
+                    self._check_mis_pages(architecture, dtype)
+
+    def _check_mis_pages(self, architecture, dtype):
+        fixture = self._flashinfer_fixture(
+            is_dllm=False, decode_graphs=False, dtype=dtype
+        )
         batch = fixture.forward_batch
         layer = fixture.actual_module.attn
         with (
             patch.object(
                 fixture.runner.model_config.hf_config,
                 "architectures",
-                ["Qwen3ForCausalLM"],
+                [architecture],
             ),
             get_exec().features.override(enable_mis=True),
             get_memory().override(disable_radix_cache=True),
         ):
             backend = FlashInferAttnBackend(fixture.runner)
             with get_memory().override(disable_radix_cache=False):
-                self.assertFalse(backend._supports_direct_mis_kv(torch.bfloat16))
+                self.assertFalse(backend._supports_direct_mis_kv(dtype))
         batch.multi_item_delimiter_indices = [
             torch.tensor([i, 16, 31]) for i in (2, 3, 4, 5)
         ]
-        q, k, v = torch.randn(128, 8, 128, device="cuda", dtype=torch.bfloat16).split(
+        q, k, v = torch.randn(128, 8, 128, device="cuda", dtype=dtype).split(
             [4, 2, 2], dim=1
         )
         k_pool, v_pool = backend.kv_layers.read(layer.layer_id).kv()

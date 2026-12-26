@@ -676,14 +676,16 @@ class FlashInferAttnBackend(AttentionBackend):
         parallel = get_parallel()
         return (
             type(self) is FlashInferAttnBackend
-            and self._model_config.hf_config.architectures == ["Qwen3ForCausalLM"]
+            and self._model_config.hf_config.architectures
+            in (["Qwen3ForCausalLM"], ["Qwen3ForSequenceClassification"])
             and self._model_config.head_dim == self._model_config.v_head_dim == 128
             and self._model_config.quantization is None
             and get_platform().is_sm90
             and self.prefill_backend == "fa2"
             and self.dispatch_reason is None
             and self.page_size == 1
-            and dtype == self.flashinfer_kv_cache_dtype == torch.bfloat16
+            and dtype == self.flashinfer_kv_cache_dtype
+            and dtype in (torch.bfloat16, torch.float16)
             and not self.prefill_uses_dequant_workspace
             and not self.enable_deterministic
             and get_exec().deterministic.rl_on_policy_target is None
