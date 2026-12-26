@@ -45,13 +45,17 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Generic,
     Protocol,
     Sequence,
     Tuple,
+    TypeVar,
 )
 
 import msgspec
 import torch
+
+from sglang.srt.configs.loop_plan import LoopPlan
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -59,6 +63,51 @@ if TYPE_CHECKING:
 # Runs the window's layers once, in order, from ``hidden_states`` (under the
 # residual stream as it stands) and returns the last layer's output.
 RunPass = Callable[[torch.Tensor], torch.Tensor]
+
+
+_State = TypeVar("_State")
+RunLoopPass = Callable[[_State, int], _State]
+
+
+class LoopExecution(Protocol[_State]):
+    """Control one forward's repeated core. The stack owns the prelude and coda.
+
+    Call run_pass(state, pass_idx) with a planned zero-based pass index.
+    Keep intermediate state local to execute. The policy is shared by forwards.
+    Custom schedules must respect the model's KV dependencies and captures.
+    """
+
+    def execute(
+        self,
+        *,
+        plan: LoopPlan,
+        state: _State,
+        forward_batch: ForwardBatch,
+        run_pass: RunLoopPass[_State],
+    ) -> _State: ...
+
+
+class SequentialLoopExecution(Generic[_State]):
+    """Run every pass once, optionally transforming the state between passes."""
+
+    def __init__(
+        self, between_passes: Callable[[_State, ForwardBatch], _State] | None = None
+    ):
+        self.between_passes = between_passes
+
+    def execute(
+        self,
+        *,
+        plan: LoopPlan,
+        state: _State,
+        forward_batch: ForwardBatch,
+        run_pass: RunLoopPass[_State],
+    ) -> _State:
+        for pass_idx in range(plan.num_passes):
+            if pass_idx and self.between_passes is not None:
+                state = self.between_passes(state, forward_batch)
+            state = run_pass(state, pass_idx)
+        return state
 
 
 class LoopWindow(msgspec.Struct, frozen=True, kw_only=True):
@@ -374,6 +423,9 @@ class LayerCallSite:
 __all__ = [
     "LayerCallContract",
     "LayerCallSite",
+    "LoopExecution",
+    "RunLoopPass",
+    "SequentialLoopExecution",
     "LoopRule",
     "LoopWindow",
     "LoopedLayerList",

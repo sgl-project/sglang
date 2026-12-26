@@ -37,6 +37,10 @@ class LoopPlan(msgspec.Struct, frozen=True):
     layer_ids_by_slot: tuple[int, ...]
 
     @property
+    def num_passes(self) -> int:
+        return len(self.passes)
+
+    @property
     def num_visits(self) -> int:
         return len(self.layer_ids_by_slot)
 
