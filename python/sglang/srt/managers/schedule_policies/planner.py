@@ -4,6 +4,8 @@ import logging
 import math
 import os
 import random
+import sys
+from itertools import islice
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 from sglang.srt.environ import envs
@@ -377,8 +379,14 @@ class SchedulePlanner:
         if not refresh:
             return
         # Bootstrap-queued requests run after the waiting queue, so touch them first.
-        for r in reversed(list(bootstrap_queue)[:bootstrap_max]):
-            touch_waiting_prefix(r, self.tree_cache)
+        if bootstrap_max:
+            if 0 < bootstrap_max <= sys.maxsize:
+                bootstrap_head = list(islice(bootstrap_queue, bootstrap_max))
+            else:
+                # Preserve slice bounds that islice cannot represent.
+                bootstrap_head = list(bootstrap_queue)[:bootstrap_max]
+            for r in reversed(bootstrap_head):
+                touch_waiting_prefix(r, self.tree_cache)
         for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
             touch_waiting_prefix(r, self.tree_cache)
 

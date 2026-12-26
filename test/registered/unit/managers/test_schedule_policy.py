@@ -393,6 +393,54 @@ class TestForcedChunkSkip(_ServerArgsTestCase):
                 self.assertLessEqual(max(runs), FORCED_SKIP_MAX_IN_A_ROW)
 
 
+class TestWaitingPrefixRefresh(_ServerArgsTestCase):
+    def test_bootstrap_refresh_respects_request_limit(self):
+        """Refresh only the selected bootstrap requests in reverse queue order."""
+        for limit, bootstrap_ids, touched_ids in (
+            (2, (1, 2, 3), (2, 1)),
+            (0, (1, 2, 3), ()),
+            (2, (), ()),
+            (-1, (1, 2, 3), (2, 1)),
+        ):
+            with (
+                self.subTest(limit=limit, bootstrap_ids=bootstrap_ids),
+                envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.override(limit),
+            ):
+                cache = RadixCache.create_simulated()
+                planner = _make_planner("fcfs", tree_cache=cache)
+                nodes = {}
+                for token_id in (*bootstrap_ids, 4):
+                    key = RadixKey(token_ids=array("q", [token_id]))
+                    cache.insert(InsertParams(key=key))
+                    nodes[token_id] = cache.match_prefix(
+                        MatchPrefixParams(key=key)
+                    ).last_device_node
+                before = {token: node.last_access_time for token, node in nodes.items()}
+                consumed = []
+
+                def bootstrap():
+                    for token_id in bootstrap_ids:
+                        consumed.append(token_id)
+                        yield _make_req(str(token_id), "", [token_id])
+
+                planner._touch_waiting_prefixes(
+                    [_make_req("waiting", "", [4])], bootstrap()
+                )
+
+                expected_consumed = (
+                    bootstrap_ids if limit < 0 else bootstrap_ids[:limit]
+                )
+                self.assertEqual(consumed, list(expected_consumed))
+                refreshed = {
+                    token: node.last_access_time
+                    for token, node in nodes.items()
+                    if node.last_access_time > before[token]
+                }
+                self.assertEqual(
+                    sorted(refreshed, key=refreshed.__getitem__), [*touched_ids, 4]
+                )
+
+
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):
     PREFIX = list(range(64))
 
