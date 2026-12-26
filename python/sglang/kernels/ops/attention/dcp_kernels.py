@@ -668,7 +668,11 @@ def _dcp_lse_combine_kernel(
             + d_offsets * recv_output_stride_D
         )
         partial_out = tl.load(recv_output_ptr + o_offsets).to(tl.float32)
-        acc += partial_out * w
+        # Empty/invalid shards sanitize to lse=-inf with w=0, but their
+        # partial output may hold NaN/inf garbage; NaN * 0 would poison acc.
+        # Guard on validity (not w == 0) so a valid shard whose weight
+        # underflows to 0 still propagates its NaN.
+        acc += tl.where(lse_i != -float("inf"), partial_out * w, 0.0)
 
     acc = acc / tl.maximum(weight_sum, 1.0)
 
