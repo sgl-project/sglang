@@ -37,7 +37,8 @@ def _tokens(rows):
 PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_H67_PREFETCH", "0").strip() not in ("", "0")
 WARPS = int(os.environ.get("SGLANG_OPT_H67_WARPS", "8"))
 MAX_ROWS = 32
-HEADS, DIM, VDIM = 16, 512, 256
+HEADS, DIM, VDIM = 16, 512, 256  # HEADS: the most heads per rank (TP4); TP8 runs 8
+_HEADS_OK = (8, 16)
 LOG2E = 1.0 / math.log(2.0)
 
 # The deferred merge: set by forward_absorb_core around attn_mqa when the W_UV bmm that follows is the plain BF16
@@ -86,8 +87,8 @@ def _buffers(device, cols):
 def eligible(q, kv_cache, page_table, lens, kv_cache_dim, num_heads, kernel_heads, qk_rope_head_dim):
     return (
         ENABLED
-        and num_heads == HEADS
-        and kernel_heads == HEADS
+        and num_heads in _HEADS_OK
+        and kernel_heads == num_heads
         and qk_rope_head_dim == 0
         and kv_cache_dim == DIM
         and lens is not None
@@ -110,6 +111,7 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
     if _PENDING[0] is not None:
         raise RuntimeError("H67: a deferred sparse MLA merge was not consumed by the W_UV projection")
     rows, cols = q.shape[0], page_table.shape[1]
+    nh = q.shape[-2]
     partial, stats, _ = _buffers(q.device, cols)
     tok = _tokens(rows)
     splits = -(-cols // tok)
@@ -121,7 +123,7 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
             if t is not None and t.is_cuda and t.is_contiguous():
                 pf[2 * i], pf[2 * i + 1] = t.data_ptr(), t.numel() * t.element_size()
     mod.run(
-        q.reshape(rows, HEADS * DIM).view(torch.uint8),
+        q.reshape(rows, nh * DIM).view(torch.uint8),
         kv_cache.view(torch.uint8).reshape(-1),
         page_table,
         lens[:rows],
@@ -135,14 +137,14 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
         0,
         *pf,
     )
-    out = torch.empty((rows, 1, HEADS, DIM), dtype=torch.bfloat16, device=q.device)
+    out = torch.empty((rows, 1, nh, DIM), dtype=torch.bfloat16, device=q.device)
     if MVC and DEFER[0]:
         _PENDING[0] = (out.data_ptr(), rows, splits, float(bmm2_scale), sl, partial, stats)
         if not _LOGGED[1]:
             _LOGGED[1] = True
             logger.info("H67 sparse MLA: merge deferred to W_UV (h67_mvc) in use")
         return out
-    mod.merge(partial, stats, out.view(rows, HEADS * DIM), rows, splits, float(bmm2_scale), sl, FLAGS)
+    mod.merge(partial, stats, out.view(rows, nh * DIM), rows, splits, float(bmm2_scale), sl, FLAGS)
     if not _LOGGED[0]:
         _LOGGED[0] = True
         logger.info(f"H67 sparse MLA core in use (tokens {tok} at {rows} rows, auto={TOKENS == 0}, warps {WARPS}, flags {FLAGS}, p_scale {P_SCALE})")
@@ -166,8 +168,8 @@ def consume(attn_output, w_vc, out):
 def mvc_eligible(w_vc, num_local_heads, v_head_dim, kv_lora_rank):
     if not MVC or w_vc is None or w_vc.dtype != torch.bfloat16:
         return False
-    if num_local_heads != HEADS or v_head_dim != VDIM or kv_lora_rank != DIM or w_vc.dim() != 3:
+    if num_local_heads not in _HEADS_OK or v_head_dim != VDIM or kv_lora_rank != DIM or w_vc.dim() != 3:
         return False
-    if tuple(w_vc.shape) != (HEADS, DIM, VDIM) or w_vc.stride(0) != DIM * VDIM:
+    if tuple(w_vc.shape) != (num_local_heads, DIM, VDIM) or w_vc.stride(0) != DIM * VDIM:
         return False
     return (w_vc.stride(2) == 1 and w_vc.stride(1) == VDIM) or (w_vc.stride(1) == 1 and w_vc.stride(2) == DIM)
