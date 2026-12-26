@@ -251,6 +251,8 @@ _EXPORTS: dict[str, str] = {
     "get_block_map": "attention.sparse_linear_attn_triton",
     "can_use_vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
     "vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
+    "can_use_vsa_block_sparse_sm120": "attention.vsa_block_sparse_sm120_jit",
+    "vsa_block_sparse_sm120": "attention.vsa_block_sparse_sm120_jit",
     # MoE routing
     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
     "group_limited_topk": "routing.group_limited_topk_triton",
@@ -526,6 +528,11 @@ _register(
     "vsa_block_sparse_sm100",
     KernelBackend.JIT,
     spec.CUDA_SM100_TO_SM103,
+)
+_register(
+    "vsa_block_sparse_sm120",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
 _register("h3_vae_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("h3_vae_scale_add_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
