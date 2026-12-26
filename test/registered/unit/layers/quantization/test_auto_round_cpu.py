@@ -64,6 +64,19 @@ def _make_mixed_config(**overrides):
 
 
 class TestAutoRoundMixedConfig(CustomTestCase):
+    def test_block_selection_respects_module_boundaries(self):
+        """Selecting layer 1 preserves the separate precision rules for layers 10–19."""
+        layer = torch.nn.Module()
+        for blocks in ("model.layers.1", ["model.layers.1"], "model.layers.1."):
+            with self.subTest(blocks=blocks):
+                config = _make_mixed_config(
+                    block_name_to_quantize=blocks,
+                    extra_config={"model.layers.11.mlp.down_proj": {"bits": 8}},
+                )
+                for index, bits in ((1, 4), (10, 16), (11, 8), (19, 16)):
+                    name = f"model.language_model.layers.{index}.mlp.down_proj"
+                    self.assertEqual(config.get_layer_config(layer, name)[0], bits)
+
     def test_mixed_checkpoint_resolves_per_layer_bits(self):
         quant_config = _make_mixed_config()
         layer = torch.nn.Module()
