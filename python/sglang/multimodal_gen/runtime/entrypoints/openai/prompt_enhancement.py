@@ -360,17 +360,22 @@ def _ideogram_aspect(width, height):
 
 
 def _ideogram_reference(path):
-    with Image.open(path) as source:
-        image = source.convert("RGB")
-        ratio = _ideogram_aspect(*image.size)
-        if max(image.size) > 1024:
-            image.thumbnail((1024, 1024))
-            jpeg = io.BytesIO()
-            image.save(jpeg, format="JPEG", quality=90)
-            jpeg.seek(0)
-            image = Image.open(jpeg)
-        encoded = io.BytesIO()
-        image.save(encoded, format="PNG")
+    try:
+        with Image.open(path) as source:
+            image = source.convert("RGB")
+            ratio = _ideogram_aspect(*image.size)
+            if max(image.size) > 1024:
+                image.thumbnail((1024, 1024))
+                jpeg = io.BytesIO()
+                image.save(jpeg, format="JPEG", quality=90)
+                jpeg.seek(0)
+                image = Image.open(jpeg)
+            encoded = io.BytesIO()
+            image.save(encoded, format="PNG")
+    except (OSError, ValueError) as e:
+        raise HTTPException(
+            400, "Cannot read reference image for prompt enhancement"
+        ) from e
     return "data:image/png;base64," + base64.b64encode(
         encoded.getvalue()
     ).decode(), ratio
