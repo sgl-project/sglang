@@ -7,7 +7,9 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
+    get_rocm_wave_size,
     is_arch_support_pdl,
+    is_hip_runtime,
     load_jit,
     make_cpp_args,
 )
@@ -17,6 +19,14 @@ if TYPE_CHECKING:
 
 
 _GATHER_BLOCK_SIZE = 64
+
+
+def _wave_cflags() -> list[str]:
+    # HiSparse partitions work on physical waves; pass the target width because
+    # hipcc's host pass cannot infer it from __AMDGCN_WAVEFRONT_SIZE__.
+    if not is_hip_runtime():
+        return []
+    return [f"-DSGL_HISPARSE_WAVE_SIZE={get_rocm_wave_size()}"]
 
 
 class HiSparseSpecState(NamedTuple):
@@ -71,6 +81,7 @@ def _jit_spec_module(
                 f"load_cache_to_device_buffer_spec<{template_args}>",
             )
         ],
+        extra_cuda_cflags=_wave_cflags(),
     )
 
 
@@ -274,6 +285,7 @@ def _jit_sparse_module(
                 f"load_cache_to_device_buffer<{template_args}>",
             )
         ],
+        extra_cuda_cflags=_wave_cflags(),
     )
 
 
@@ -298,6 +310,7 @@ def _jit_copy_planned_module(
                 f"copy_cache_planned<{template_args}>",
             )
         ],
+        extra_cuda_cflags=_wave_cflags(),
     )
 
 
@@ -314,6 +327,7 @@ def _jit_dsv4_transfer_module(block_size: int) -> Module:
                 f"transfer_cache_dsv4_mla<{template_args}>",
             )
         ],
+        extra_cuda_cflags=_wave_cflags(),
     )
 
 
