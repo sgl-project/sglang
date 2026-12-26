@@ -285,10 +285,11 @@ class LinearBase(torch.nn.Module):
         raise NotImplementedError
 
     def _scale_block_size(self) -> list[int]:
-        # A mixed-precision compressed-tensors config publishes no config-wide
-        # block size; its block-FP8 scheme records this layer's own.
+        # The matched block-FP8 scheme can differ from the Linear default.
+        # Use the same block size that the layer used to allocate its scales.
         return (
-            self.quant_method.quant_config.weight_block_size or self.weight_block_size
+            getattr(self, "weight_block_size", None)
+            or self.quant_method.quant_config.weight_block_size
         )
 
 
@@ -1255,21 +1256,25 @@ class QKVParallelLinear(ColumnParallelLinear):
         block_n, _ = self._scale_block_size()
         q_size = self.total_num_heads * self.head_size // block_n
         k_size = self.total_num_kv_heads * self.head_size // block_n
-        v_size = self.total_num_kv_heads * self.v_head_size // block_n
+        # Without TP the last projection may end in a partial block.
+        v_size = (self.total_num_kv_heads * self.v_head_size + block_n - 1) // block_n
         shard_offsets = [
             # (shard_id, shard_offset, shard_size)
             ("q", 0, q_size),
             ("k", q_size, k_size),
             ("v", q_size + k_size, v_size),
         ]
-        kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
+        kv_tp_rank, kv_tp_size = get_group_rank_size(self.kv_tp_group)
         tp_rank, _ = get_group_rank_size(self.tp_group)
         for shard_id, shard_offset, shard_size in shard_offsets:
             loaded_weight_shard = loaded_weight.narrow(
                 param.output_dim, shard_offset, shard_size
             )
             rank_shard_offset = self._get_shard_offset_mapping(shard_id) // block_n
-            rank_shard_size = self._get_shard_size_mapping(shard_id) // block_n
+            if shard_id == "v" and kv_tp_size == 1:
+                rank_shard_size = v_size
+            else:
+                rank_shard_size = self._get_shard_size_mapping(shard_id) // block_n
             param.load_qkv_weight(
                 loaded_weight=loaded_weight_shard,
                 num_heads=self.num_kv_head_replicas,
