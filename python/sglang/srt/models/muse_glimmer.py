@@ -44,7 +44,9 @@ from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -55,7 +57,10 @@ from sglang.srt.managers.mm_utils import (
     require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    PPProxyTensors,
+)
 from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -378,30 +383,33 @@ class MuseGlimmerModel(nn.Module):
     ):
         super().__init__()
         self.config = config
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=add_prefix("embed_tokens", prefix),
-        )
+        self.pp_group = get_parallel().pp_group
+        if self.pp_group.is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("embed_tokens", prefix),
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
         self.embed_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps, has_weight=False)
             if config.normalize_tok_embeddings
             else None
         )
-        self.layers = nn.ModuleList(
-            [
-                MuseGlimmerDecoderLayer(
-                    config,
-                    i,
-                    quant_config=quant_config,
-                    prefix=add_prefix(f"layers.{i}", prefix),
-                )
-                for i in range(config.num_hidden_layers)
-            ]
+        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: MuseGlimmerDecoderLayer(
+                config, idx, quant_config=quant_config, prefix=prefix
+            ),
+            prefix=add_prefix("layers", prefix),
         )
         # Reference MuseGlimmerFinalRMSNorm: weight is the scale, not an offset.
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if self.pp_group.is_last_rank:
+            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        else:
+            self.norm = PPMissingLayer(return_tuple=True)
 
         self.layers_to_capture: List[int] = []
 
@@ -414,19 +422,25 @@ class MuseGlimmerModel(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
-        hidden_states = (
-            self.embed_tokens(input_ids) if input_embeds is None else input_embeds
-        )
-        if self.embed_norm is not None:
-            hidden_states = self.embed_norm(hidden_states)
+        if self.pp_group.is_first_rank:
+            hidden_states = (
+                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            )
+            if self.embed_norm is not None:
+                hidden_states = self.embed_norm(hidden_states)
+        else:
+            hidden_states = pp_proxy_tensors["hidden_states"]
 
         aux_hidden_states = []
-        for i, layer in enumerate(self.layers):
+        for i in range(self.start_layer, self.end_layer):
             if i in self.layers_to_capture:
                 aux_hidden_states.append(hidden_states)
-            hidden_states = layer(positions, hidden_states, forward_batch)
+            hidden_states = self.layers[i](positions, hidden_states, forward_batch)
 
+        if not self.pp_group.is_last_rank:
+            return PPProxyTensors({"hidden_states": hidden_states})
         hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
@@ -821,6 +835,7 @@ class MuseGlimmerForCausalLM(nn.Module):
     ):
         super().__init__()
         self.config = config
+        self.pp_group = get_parallel().pp_group
         self.quant_config = quant_config
         self.checkpoint_norms_are_absolute = (
             quant_config is not None and quant_config.get_name() == "gguf"
@@ -858,8 +873,13 @@ class MuseGlimmerForCausalLM(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
-        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        hidden_states = self.model(
+            input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+        )
+        if not self.pp_group.is_last_rank:
+            return hidden_states
 
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
@@ -868,6 +888,14 @@ class MuseGlimmerForCausalLM(nn.Module):
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+
+    @property
+    def start_layer(self):
+        return self.model.start_layer
+
+    @property
+    def end_layer(self):
+        return self.model.end_layer
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
         if layer_ids is None:
@@ -957,7 +985,8 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     ):
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         self.language_model_only = bool(config.language_model_only)
-        if should_skip_vision_tower(config):
+        # Images are encoded and embedded on the first pipeline stage only.
+        if should_skip_vision_tower(config) or not self.pp_group.is_first_rank:
             self.builds_vision_tower = False
             self.vision_tower = None
             self.vision_adapter = None
@@ -1012,15 +1041,18 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
         if self.language_model_only:
             # Embed here: prefill BCG captures input_embeds.
-            if input_embeds is None:
+            if input_embeds is None and self.pp_group.is_first_rank:
                 input_embeds = self.get_input_embeddings()(input_ids)
                 if forward_batch.input_embeds is not None:
                     forward_batch.input_embeds.copy_(input_embeds)
                     input_embeds = forward_batch.input_embeds
-            hidden_states = self.model(None, positions, forward_batch, input_embeds)
+            hidden_states = self.model(
+                None, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
         else:
             hidden_states = general_mm_embed_routine(
                 input_ids=input_ids,
@@ -1028,7 +1060,10 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 language_model=self.model,
                 multimodal_model=self,
                 positions=positions,
+                pp_proxy_tensors=pp_proxy_tensors,
             )
+        if not self.pp_group.is_last_rank:
+            return hidden_states
 
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
