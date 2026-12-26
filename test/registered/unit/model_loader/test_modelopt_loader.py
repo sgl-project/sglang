@@ -26,6 +26,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import initialize_moe_config
 from sglang.srt.layers.quantization.fp8 import (
     Fp8Config,
     Fp8LinearMethod,
@@ -41,6 +42,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
 from sglang.srt.layers.quantization.nvfp4_online import (
     ModelOptNvFp4OnlineFusedMoEMethod,
 )
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
@@ -56,7 +58,7 @@ from sglang.srt.models.minimax_m3 import MiniMaxM3SparseForCausalLM
 from sglang.srt.models.muse_glimmer import MuseGlimmerForConditionalGeneration
 from sglang.srt.models.nano_nemotron_vl import NemotronH_Omni_Reasoning_V3
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 # Note: PYTHONPATH=python should be set when running tests
 
@@ -681,6 +683,49 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
         self.assertEqual(config.quantized_layers, layer_map)
         self.assertIsNone(config.kv_cache_quant_algo)
         self.assertEqual(config.packed_modules_mapping, packed_modules_mapping)
+
+    def test_unsupported_layer_algo_is_rejected(self):
+        # A layer whose quant_algo has no SGLang method must not be built
+        # unquantized: its stored FP8 codes would be read as plain values.
+        quant_config = ModelOptMixedPrecisionConfig.from_config(
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.self_attn.o_proj": {
+                        "quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"
+                    },
+                    "model.layers.1.mlp.experts": {
+                        "quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"
+                    },
+                    "model.layers.0.mlp.down_proj": {
+                        "quant_algo": "NVFP4",
+                        "group_size": 16,
+                    },
+                },
+                "packed_modules_mapping": {},
+            }
+        )
+        linear = ReplicatedLinear(16, 16)
+        with published_topology():
+            initialize_moe_config()
+            moe = FusedMoE(
+                num_experts=2, hidden_size=16, intermediate_size=16, layer_id=0
+            )
+        with self.assertRaisesRegex(ValueError, "FP8_PER_CHANNEL_PER_TOKEN"):
+            quant_config.get_quant_method(linear, "model.layers.0.self_attn.o_proj")
+        with self.assertRaisesRegex(ValueError, "FP8_PER_CHANNEL_PER_TOKEN"):
+            quant_config.get_quant_method(moe, "model.layers.1.mlp.experts")
+
+        # Supported layers, and layers the checkpoint does not list, are built
+        # as before.
+        self.assertIsInstance(
+            quant_config.get_quant_method(linear, "model.layers.0.mlp.down_proj"),
+            ModelOptFp4LinearMethod,
+        )
+        self.assertIsInstance(
+            quant_config.get_quant_method(linear, "model.layers.0.self_attn.q_proj"),
+            UnquantizedLinearMethod,
+        )
 
     def test_incomplete_inline_config_falls_back_to_hf_quant_config_file(self):
         packed_modules_mapping = {
