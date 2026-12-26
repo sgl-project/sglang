@@ -2198,10 +2198,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
+        session_params = (
+            obj.session_params if isinstance(obj, GenerateReqInput) else None
+        )
         validate_nonempty_input(
             input_ids,
             input_embeds=obj.input_embeds,
-            session_params=getattr(obj, "session_params", None),
+            session_params=session_params,
         )
         if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
             validate_packed_decision_request(

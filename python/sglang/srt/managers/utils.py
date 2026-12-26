@@ -515,11 +515,6 @@ def validate_nonempty_input(
     input_embeds: Optional[List[List[float]]] = None,
     session_params: Optional[dict] = None,
 ) -> None:
-    """Reject a prompt with no tokens before it reaches the scheduler.
-
-    A session may intentionally leave the entire prompt to its history, and an
-    input-embeds request has no token IDs but is still non-empty.
-    """
     if input_ids:
         return
     if input_embeds is not None and len(input_embeds) > 0:
