@@ -1212,6 +1212,7 @@ class TransferBackend(Enum):
     MORI = "mori"
     NIXL = "nixl"
     ASCEND = "ascend"
+    SHM = "shm"
     FAKE = "fake"
 
 
@@ -1309,6 +1310,20 @@ def get_kv_class(
             KVClassType.SENDER: NixlKVSender,
             KVClassType.RECEIVER: NixlKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
+        }
+    elif transfer_backend == TransferBackend.SHM:
+        from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
+        from sglang.srt.disaggregation.shm.conn import (
+            ShmKVManager,
+            ShmKVReceiver,
+            ShmKVSender,
+        )
+
+        class_mapping = {
+            KVClassType.MANAGER: ShmKVManager,
+            KVClassType.SENDER: ShmKVSender,
+            KVClassType.RECEIVER: ShmKVReceiver,
+            KVClassType.BOOTSTRAP_SERVER: CommonKVBootstrapServer,
         }
     elif transfer_backend == TransferBackend.FAKE:
         from sglang.srt.disaggregation.fake import (
