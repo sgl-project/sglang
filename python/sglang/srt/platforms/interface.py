@@ -137,6 +137,14 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
+    def on_weights_updated(self, model: torch.nn.Module) -> None:
+        """Refresh platform-owned state after online weight writes and postprocessing.
+
+        A partial update can change some parameters even when it reports an error.
+        Implementations must preserve any buffers already used by captured graphs.
+        """
+        pass
+
     # ------------------------------------------------------------------
     # Subsystem factory methods
     # ------------------------------------------------------------------
