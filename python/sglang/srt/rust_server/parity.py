@@ -68,6 +68,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "SGLANG_USE_IPC_POOL_HANDLE_CACHE": "Python's CUDA IPC feature transport; Rust pipelines pick their own.",
     "mm_feature_transport": "Python's feature transport; Rust pipelines pick their own.",
     "mm_feature_shm_budget_mb": "Python's /dev/shm feature transport budget; Rust pipelines pick their own.",
+    "video_decoder_backend": "Selects Python's video decoder; the Rust MM workers decode video themselves.",
     "SGLANG_DETOKENIZER_MAX_STATES": "Bounds Python's detokenizer state LRU; Rust keeps a request's state for its life.",
     "disable_tokenizer_batch_decode": "Python detokenizer batching.",
     "enable_tokenizer_batch_encode": "Python tokenizer batching.",

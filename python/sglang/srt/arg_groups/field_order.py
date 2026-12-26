@@ -637,5 +637,6 @@ POSITIONAL_FIELD_ORDER = (
     "ssl_allowed_client_identities",
     "plaintext_listener_routes",
     "ssl_client_auth",
+    "video_decoder_backend",
 )
 # fmt: on
