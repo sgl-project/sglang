@@ -33,7 +33,10 @@ class DualGemm:
         self.tp_size = get_parallel().tp_size
         self.max_tokens = 0
         # None turns DualGemm off.
-        self.mode: Optional[Union[DualGemmQuantMode, str]] = (
+        self.mode: Optional[Union[DualGemmQuantMode, str]] = None
+        if gate_up_proj.bias is not None:
+            return  # The fused kernels take only the weight.
+        self.mode = (
             QUACK_SWIGLU
             if self._use_quack_swiglu_gemm(gate_up_proj)
             else self._select_mode(gate_up_proj, hidden_size)

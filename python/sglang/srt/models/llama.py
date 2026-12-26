@@ -98,12 +98,13 @@ class LlamaMLP(nn.Module):
         reduce_results: bool = True,
         parallel_group: LinearParallelGroup = "tp",
         use_dp_attention_reduce: bool = False,
+        bias: bool = False,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
-            bias=False,
+            bias=bias,
             quant_config=quant_config,
             prefix=add_prefix("gate_up_proj", prefix),
             parallel_group=parallel_group,
@@ -111,7 +112,7 @@ class LlamaMLP(nn.Module):
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
-            bias=False,
+            bias=bias,
             quant_config=quant_config,
             prefix=add_prefix("down_proj", prefix),
             reduce_results=reduce_results,
@@ -381,6 +382,7 @@ class LlamaDecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("mlp", prefix),
             reduce_results=not stage_boundaries,
+            bias=getattr(config, "mlp_bias", False),
         )
         maybe_enable_silu_fp4_quant_fusion(self.mlp)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
