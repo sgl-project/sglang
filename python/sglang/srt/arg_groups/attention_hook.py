@@ -283,6 +283,21 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 
+    prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
+    if (
+        cfg.dcp_size > 1
+        and use_mla_backend(server_args)
+        and "triton" in (prefill_backend, decode_backend)
+    ):
+        raise ValueError(
+            "--dcp-size > 1 is not supported with the triton attention backend "
+            "for MLA models: TritonAttnBackend does not implement DCP-aware "
+            "MLATokenToKVPool writes or MLA DCP attention. Use an MLA backend "
+            "with DCP support (e.g. fa3, flashmla, trtllm_mla, cutedsl_mla, "
+            "or aiter on ROCm) or remove --dcp-size / "
+            "--decode-context-parallel-size."
+        )
+
 
 def ssm_state_dtype(server_args: Any) -> str:
     """The SSM state dtype the model's linear-attention pool is built with:

@@ -2646,6 +2646,66 @@ class TestTrtllmMhaDcpStartupCheck(CustomTestCase):
             self._check()
 
 
+class TestTritonMlaDcpStartupCheck(CustomTestCase):
+    """TritonAttnBackend has no MLA DCP path; reject it during arg resolution."""
+
+    @staticmethod
+    def _args(
+        *,
+        is_mla=True,
+        dcp_size=2,
+        attention_backend=None,
+        prefill=None,
+        decode=None,
+    ):
+        from sglang.srt.configs.model_config import AttentionArch
+
+        args = ServerArgs(
+            model_path="dummy",
+            tp_size=max(2, dcp_size),
+            dcp_size=dcp_size,
+            attention_backend=attention_backend,
+            prefill_attention_backend=prefill,
+            decode_attention_backend=decode,
+        )
+        model_config = MagicMock()
+        model_config.attention_arch = (
+            AttentionArch.MLA if is_mla else AttentionArch.MHA
+        )
+        model_config.is_encoder_decoder = False
+        model_config.hf_config.architectures = ["DeepseekV2ForCausalLM"]
+        args._model_config = model_config
+        return args
+
+    @override_platform(is_cuda=True, is_sm90=True)
+    def test_rejects_triton_with_dcp_on_mla_models(self):
+        cases = {
+            "combined triton": dict(attention_backend="triton"),
+            "triton decode": dict(prefill="fa3", decode="triton"),
+            "triton prefill": dict(prefill="triton", decode="fa3"),
+        }
+        for name, kwargs in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(
+                    ValueError, "triton attention backend for MLA models"
+                ),
+            ):
+                handle_attention_backend_compatibility(self._args(**kwargs))
+
+    @override_platform(is_cuda=True, is_sm90=True)
+    def test_allows_triton_without_dcp_and_non_mla_with_dcp(self):
+        handle_attention_backend_compatibility(
+            self._args(is_mla=True, dcp_size=1, attention_backend="triton")
+        )
+        handle_attention_backend_compatibility(
+            self._args(is_mla=False, dcp_size=2, attention_backend="triton")
+        )
+        handle_attention_backend_compatibility(
+            self._args(is_mla=True, dcp_size=2, attention_backend="fa3")
+        )
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
