@@ -650,12 +650,19 @@ void apply_rotary_emb_cpu(
 
   const RopeParams p{query, key, rotary_dim};
   const float* freqs_ptr = freqs_cis.const_data_ptr<float>();
+  const int64_t num_cache_rows = freqs_cis.size(0);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input_dtype, "apply_rotary_emb_cpu", [&] {
     scalar_t* q_ptr = query.data_ptr<scalar_t>();
     scalar_t* k_ptr = key.has_value() ? key->data_ptr<scalar_t>() : nullptr;
     AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "apply_rotary_emb_cpu_index", [&] {
       const index_t* pos_ptr = positions.const_data_ptr<index_t>();
+      for (int64_t token = 0; token < batch_size; ++token) {
+        const int64_t pos = static_cast<int64_t>(pos_ptr[token]);
+        TORCH_CHECK(
+            pos >= 0 && pos < num_cache_rows,
+            "position ", pos, " out of range for freqs_cis with ", num_cache_rows, " rows");
+      }
       auto cache_pos = [=](int64_t token) -> SplitCosSinRow<float> {
         const float* freqs_row = freqs_ptr + pos_ptr[token] * rotary_dim;
         return {freqs_row, freqs_row + 1, 2, 2, inverse};
