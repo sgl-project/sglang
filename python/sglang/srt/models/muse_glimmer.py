@@ -13,6 +13,7 @@
 # ==============================================================================
 
 import logging
+import math
 from array import array
 from typing import Iterable, List, Optional, Tuple
 
@@ -42,6 +43,10 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fractional_q4 import (
+    FractionalQ4Config,
+    dequantize_ptq_vision_weights,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -114,6 +119,10 @@ _VENDOR_TO_SGLANG = WeightsMapper(
         "self_attn.gate_proj": "self_attn.output_gate_proj",
     },
 )
+
+
+def _is_vision_weight(name: str) -> bool:
+    return name.removeprefix("model.").startswith(_VISION_WEIGHT_PREFIXES)
 
 
 def _vendor_weight_name(name: str) -> str:
@@ -194,16 +203,31 @@ class MuseGlimmerAttention(nn.Module):
         self.use_qk_norm = config.use_qk_norm
         self.use_output_gate = config.use_attn_output_gate
 
-        # Split q/k/v; one module holds one quant format.
-        self.unfused_qkv = quant_config is not None
-        if self.unfused_qkv:
-            if self.total_num_kv_heads < tp_size:
-                raise ValueError(
-                    "Muse Glimmer unfused q/k/v needs num_key_value_heads >= tp_size "
-                    f"(got {self.total_num_kv_heads} kv heads, tp_size={tp_size}); "
-                    "the KV-head replication QKVParallelLinear does is not "
-                    "reproduced here."
-                )
+        # Split q/k/v; one module holds one quant format. fractional_q4 uses one
+        # format for all of them, so q/k/v and the output gate run as one GEMM.
+        self.merged_qkv_gate = isinstance(quant_config, FractionalQ4Config)
+        self.unfused_qkv = quant_config is not None and not self.merged_qkv_gate
+        if quant_config is not None and self.total_num_kv_heads < tp_size:
+            raise ValueError(
+                "Muse Glimmer quantized q/k/v needs num_key_value_heads >= tp_size "
+                f"(got {self.total_num_kv_heads} kv heads, tp_size={tp_size}); "
+                "the KV-head replication QKVParallelLinear does is not "
+                "reproduced here."
+            )
+        if self.merged_qkv_gate:
+            num_gates = 1 if self.use_output_gate else 0
+            self.qkv_gate_split = [self.q_size, self.kv_size, self.kv_size]
+            self.qkv_gate_split += [self.q_size] * num_gates
+            q_total = self.total_num_heads * self.head_dim
+            kv_total = self.total_num_kv_heads * self.head_dim
+            self.qkv_gate_proj = MergedColumnParallelLinear(
+                config.hidden_size,
+                [q_total, kv_total, kv_total] + [q_total] * num_gates,
+                bias=False,
+                quant_config=quant_config,
+                prefix=add_prefix("qkv_gate_proj", prefix),
+            )
+        elif self.unfused_qkv:
             self.q_proj = ColumnParallelLinear(
                 config.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -242,7 +266,7 @@ class MuseGlimmerAttention(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("o_proj", prefix),
         )
-        if self.use_output_gate:
+        if self.use_output_gate and not self.merged_qkv_gate:
             self.output_gate_proj = ColumnParallelLinear(
                 config.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -293,7 +317,12 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if self.unfused_qkv:
+        gate = None
+        if self.merged_qkv_gate:
+            qkv_gate, _ = self.qkv_gate_proj(hidden_states)
+            q, k, v, *gate_part = qkv_gate.split(self.qkv_gate_split, dim=-1)
+            gate = gate_part[0] if gate_part else None
+        elif self.unfused_qkv:
             q, _ = self.q_proj(hidden_states)
             k, _ = self.k_proj(hidden_states)
             v, _ = self.v_proj(hidden_states)
@@ -316,7 +345,8 @@ class MuseGlimmerAttention(nn.Module):
         attn_out = self.attn(q, k, v, forward_batch)
 
         if self.use_output_gate:
-            gate, _ = self.output_gate_proj(hidden_states)
+            if gate is None:
+                gate, _ = self.output_gate_proj(hidden_states)
             if _is_cuda or _is_cpu:
                 attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
             else:
@@ -434,7 +464,9 @@ class MuseGlimmerModel(nn.Module):
 
 
 def muse_glimmer_bilinear_pos_embed_lookup(
-    grid_thw: torch.Tensor, num_grid_per_side: int
+    grid_thw: torch.Tensor,
+    num_grid_per_side: int,
+    use_ij_pos_encoding: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Bilinear resample of the position-embedding grid; returns (indices, weights) to gather-and-sum."""
     side = num_grid_per_side
@@ -443,9 +475,12 @@ def muse_glimmer_bilinear_pos_embed_lookup(
     weight_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
 
     for t, h, w in grid_thw.tolist():
-        # Matches the trainer reference, which samples the position grid with
-        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
-        t, h, w = int(t), int(w), int(h)
+        # 1.0 samples the position grid with `meshgrid(pos_h, pos_w, indexing="xy")`
+        # (height and width swap roles); 1.5+ (`use_ij_pos_encoding=True`) uses `indexing="ij"`.
+        if use_ij_pos_encoding:
+            t, h, w = int(t), int(h), int(w)
+        else:
+            t, h, w = int(t), int(w), int(h)
         h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
         w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
 
@@ -515,6 +550,7 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ):
         super().__init__()
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
         self.patch_embedding = ReplicatedLinear(
             config.patch_temporal * 3 * config.patch_size**2,
             config.hidden_size,
@@ -531,7 +567,9 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ) -> torch.Tensor:
         embeddings, _ = self.patch_embedding(pixel_values)
         indices, weights = muse_glimmer_bilinear_pos_embed_lookup(
-            grid_thw, self.num_grid_per_side
+            grid_thw,
+            self.num_grid_per_side,
+            use_ij_pos_encoding=self.use_ij_pos_encoding,
         )
         indices = indices.to(embeddings.device)
         weights = weights.to(device=embeddings.device, dtype=torch.float32)
@@ -641,6 +679,10 @@ class MuseGlimmerVisionModel(nn.Module):
         self.config = config
         self.merge_size = config.merge_size
         self.patch_size = config.patch_size
+        self.video_compression_ratio = int(
+            getattr(config, "video_compression_ratio", 1)
+        )
+        self.video_pool_factor = math.isqrt(self.video_compression_ratio)
         # Square position grid; the window is the full extent of that grid.
         self.window_size = config.pos_emb_height * config.patch_size
         self.attention_types = config.attention_types
@@ -712,8 +754,50 @@ class MuseGlimmerVisionModel(nn.Module):
 
         return torch.cat(outputs, dim=0)
 
-    def forward(
-        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
+    def _pool_video_features(
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Average contiguous ``pool_factor x pool_factor`` blocks before pixel shuffle."""
+        dim = hidden_states.shape[-1]
+        pooled_chunks = []
+        offset = 0
+        for frames, height, width in grid_thw.tolist():
+            frames, height, width = int(frames), int(height), int(width)
+            if height % pool_factor != 0 or width % pool_factor != 0:
+                raise ValueError(
+                    f"Video patch grid ({height}, {width}) must be divisible by "
+                    f"pool_factor={pool_factor}."
+                )
+            n = frames * height * width
+            chunk = hidden_states[offset : offset + n]
+            chunk = (
+                chunk.view(
+                    frames,
+                    height // pool_factor,
+                    pool_factor,
+                    width // pool_factor,
+                    pool_factor,
+                    dim,
+                )
+                .float()
+                .mean(dim=(2, 4))
+                .to(hidden_states.dtype)
+                .reshape(-1, dim)
+            )
+            pooled_chunks.append(chunk)
+            offset += n
+        pooled_grid_thw = torch.stack(
+            [
+                grid_thw[:, 0],
+                grid_thw[:, 1] // pool_factor,
+                grid_thw[:, 2] // pool_factor,
+            ],
+            dim=-1,
+        )
+        return torch.cat(pooled_chunks, dim=0), pooled_grid_thw
+
+    def _forward_chunk(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int = 1
     ) -> torch.Tensor:
         pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
         hidden_states = self.patch_embedder(pixel_values, grid_thw)
@@ -766,7 +850,43 @@ class MuseGlimmerVisionModel(nn.Module):
 
         hidden_states = hidden_states[permute_inv(window_index)]
         hidden_states = self.ln_post(hidden_states)
+        if pool_factor > 1:
+            hidden_states, grid_thw = self._pool_video_features(
+                hidden_states, grid_thw, pool_factor
+            )
         return self.pixel_shuffle(hidden_states, grid_thw)
+
+    def forward(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int = 1
+    ) -> torch.Tensor:
+        max_patches_per_chunk = 16384
+        total_patches = int(pixel_values.shape[0])
+        if total_patches <= max_patches_per_chunk:
+            return self._forward_chunk(pixel_values, grid_thw, pool_factor=pool_factor)
+
+        # Each temporal group attends only to itself; chunk along temporal-group
+        # boundaries to bound peak VRAM on long videos without altering math.
+        outputs = []
+        offset = 0
+        for t, h, w in grid_thw.tolist():
+            t, h, w = int(t), int(h), int(w)
+            patches_per_group = h * w
+            groups_per_chunk = max(1, max_patches_per_chunk // patches_per_group)
+            rem = t
+            while rem > 0:
+                g = min(rem, groups_per_chunk)
+                n = g * patches_per_group
+                chunk_grid = torch.tensor([[g, h, w]], dtype=grid_thw.dtype)
+                outputs.append(
+                    self._forward_chunk(
+                        pixel_values[offset : offset + n],
+                        chunk_grid,
+                        pool_factor=pool_factor,
+                    )
+                )
+                offset += n
+                rem -= g
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 
 class MuseGlimmerVisionAdapter(nn.Module):
@@ -806,6 +926,7 @@ class MuseGlimmerVisionAdapter(nn.Module):
 class MuseGlimmerForCausalLM(nn.Module):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "qkv_gate_proj": ["q_proj", "k_proj", "v_proj", "output_gate_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
@@ -885,17 +1006,29 @@ class MuseGlimmerForCausalLM(nn.Module):
         self.model.layers_to_capture = list(layer_ids)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
+        stacked_params_mapping = list(STANDARD_STACKED_MAPPING.mappings) + [
+            ("qkv_gate_proj", "q_proj", 0),
+            ("qkv_gate_proj", "k_proj", 1),
+            ("qkv_gate_proj", "v_proj", 2),
+            ("qkv_gate_proj", "output_gate_proj", 3),
+        ]
         params_dict = dict(self.named_parameters())
         loaded = 0
+
+        if self.builds_vision_tower and isinstance(
+            self.quant_config, FractionalQ4Config
+        ):
+            weights = dequantize_ptq_vision_weights(
+                weights,
+                is_vision_weight=_is_vision_weight,
+                dtype=self.vision_tower.dtype,
+            )
 
         for name, loaded_weight in weights:
             # SGLang derives RoPE itself; the checkpoint ships a cached freqs buffer.
             if "rotary_emb.freqs" in name or "rotary_emb.inv_freq" in name:
                 continue
-            if not self.builds_vision_tower and name.removeprefix("model.").startswith(
-                _VISION_WEIGHT_PREFIXES
-            ):
+            if not self.builds_vision_tower and _is_vision_weight(name):
                 continue
 
             if self.checkpoint_uses_vendor_names:
@@ -917,7 +1050,7 @@ class MuseGlimmerForCausalLM(nn.Module):
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
-                if "output_gate_proj" in name:
+                if weight_name == "gate_proj" and "output_gate_proj" in name:
                     continue
                 mapped = name.replace(weight_name, param_name)
                 if mapped not in params_dict:
@@ -969,21 +1102,26 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 "MuseGlimmerForConditionalGeneration needs a vision_config; a checkpoint "
                 "with no vision tower should declare MuseGlimmerForCausalLM instead."
             )
+        # fractional_q4 covers the language model only; load_weights
+        # dequantizes the vision encoder's own PTQ formats to bf16.
+        vision_quant_config = (
+            None if isinstance(quant_config, FractionalQ4Config) else quant_config
+        )
         self.vision_tower = MuseGlimmerVisionModel(
             config.vision_config,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_tower", prefix),
         )
         self.vision_adapter = MuseGlimmerVisionAdapter(
             config,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_adapter", prefix),
         )
         self.vision_projection = ReplicatedLinear(
             config.projector_hidden_size,
             config.hidden_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=vision_quant_config,
             prefix=add_prefix("vision_projection", prefix),
         )
         self.perception_emb_norm = RMSNorm(
@@ -1001,6 +1139,21 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
         features = vision_tower(pixel_values, image_grid_thw)
+        features = self.vision_adapter(features)
+        features, _ = self.vision_projection(features)
+        return self.perception_emb_norm(features)
+
+    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        pixel_values = torch.cat([item.feature for item in items], dim=0)
+        video_grid_thw = torch.cat([item.video_grid_thw for item in items], dim=0).cpu()
+        assert pixel_values.dim() == 2, pixel_values.dim()
+        assert video_grid_thw.dim() == 2, video_grid_thw.dim()
+
+        features = self.vision_tower(
+            pixel_values,
+            video_grid_thw,
+            pool_factor=self.vision_tower.video_pool_factor,
+        )
         features = self.vision_adapter(features)
         features, _ = self.vision_projection(features)
         return self.perception_emb_norm(features)

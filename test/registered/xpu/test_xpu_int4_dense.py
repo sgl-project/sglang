@@ -354,5 +354,108 @@ class TestXPUCompressedTensorsWNA16Kernel(CustomTestCase):
                     XPUCompressedTensorsWNA16(**kwargs)
 
 
+@unittest.skipIf(not is_xpu(), "XPU int4 dense UT requires an Intel XPU")
+class TestXPUFractionalQ4Kernel(CustomTestCase):
+    """fractional_q4 (fp16 scale + fractional zero point) vs an fp32 dequant."""
+
+    def test_fractional_q4_numeric(self):
+        for m in M_VALUES:
+            for k, n in ((512, 256), (1536, 384)):
+                with self.subTest(M=m, K=k, N=n):
+                    self._run(m, k, n, group_size=256)
+
+    def test_fractional_q4_bias(self):
+        for k, n in ((512, 256), (1536, 384)):
+            with self.subTest(K=k, N=n):
+                self._run(8, k, n, group_size=256, with_bias=True)
+
+    def test_fractional_q4_rejects_float16(self):
+        from sglang.srt.hardware_backend.xpu.quantization.fractional_q4_kernels import (
+            FractionalQ4XPULinearKernel,
+        )
+
+        k, n, group_size = 512, 256, 256
+        ng = k // group_size
+        layer = _make_layer()
+        layer.fractional_q4_dtype = torch.float16
+        layer.register_parameter(
+            "weight_packed",
+            torch.nn.Parameter(
+                torch.zeros(n, k // 2, dtype=torch.uint8, device=DEV),
+                requires_grad=False,
+            ),
+        )
+        layer.register_parameter(
+            "weight_scale",
+            torch.nn.Parameter(
+                torch.ones(n, ng, dtype=torch.float16, device=DEV),
+                requires_grad=False,
+            ),
+        )
+        layer.register_parameter(
+            "weight_offset",
+            torch.nn.Parameter(
+                torch.zeros(n, ng, dtype=torch.float16, device=DEV),
+                requires_grad=False,
+            ),
+        )
+        kernel = FractionalQ4XPULinearKernel(group_size)
+        with self.assertRaisesRegex(ValueError, "bfloat16"):
+            kernel.process_weights_after_loading(layer)
+
+        layer.fractional_q4_dtype = torch.bfloat16
+        kernel.process_weights_after_loading(layer)
+        with self.assertRaisesRegex(ValueError, "bfloat16"):
+            kernel.apply(layer, torch.randn(4, k, dtype=torch.float16, device=DEV))
+
+    def _run(self, m, k, n, group_size, with_bias=False):
+        from sglang.srt.hardware_backend.xpu.quantization.fractional_q4_kernels import (
+            FractionalQ4XPULinearKernel,
+        )
+
+        torch.manual_seed(0)
+        ng = k // group_size
+        codes = torch.randint(0, 16, (n, k), dtype=torch.uint8)
+        scale = (torch.rand(n, ng) * 0.01 + 0.001).half()
+        # Fractional zero points as exported: offset = fp16(low / scale) in [-15, 0].
+        offset = (-torch.rand(n, ng) * 15).half()
+        w_ref = (
+            (codes.float().view(n, ng, group_size) + offset.float()[..., None])
+            * scale.float()[..., None]
+        ).view(n, k)
+        x = torch.randn(m, k, dtype=torch.bfloat16)
+        bias = torch.randn(n, dtype=torch.bfloat16) if with_bias else None
+        ref = x.float() @ w_ref.t()
+        if bias is not None:
+            ref = ref + bias.float()
+
+        layer = _make_layer()
+        layer.fractional_q4_dtype = torch.bfloat16
+        for name, value in (
+            ("weight_packed", (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()),
+            ("weight_scale", scale),
+            ("weight_offset", offset),
+        ):
+            layer.register_parameter(
+                name, torch.nn.Parameter(value.to(DEV), requires_grad=False)
+            )
+        kernel = FractionalQ4XPULinearKernel(group_size)
+        kernel.process_weights_after_loading(layer)
+        out = (
+            kernel.apply(
+                layer,
+                x.to(DEV),
+                bias.to(DEV) if bias is not None else None,
+            )
+            .float()
+            .cpu()
+        )
+
+        self.assertEqual(tuple(out.shape), (m, n))
+        # bf16 activations and the op's bf16 scales bound the error.
+        rel = (out - ref).abs().max().item() / ref.abs().max().item()
+        self.assertLess(rel, REL_TOL[torch.bfloat16], f"rel={rel:.2e}")
+
+
 if __name__ == "__main__":
     unittest.main()

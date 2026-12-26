@@ -28,6 +28,7 @@ from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -379,6 +380,8 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "DFLASH with dp attention requires "
                 "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
             )
+
+    _disable_overlap_schedule_for_cpu(server_args)
 
     if cfg.pp_size != 1 and cfg.disaggregation_mode != "prefill":
         raise ValueError(
@@ -1226,6 +1229,8 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
             return current_platform.supports_speculative_draft_attention_backend(
                 "DFLASH", backend
             )
+        if backend == "intel_amx" and not cpu_has_amx_support():
+            return False
         if backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
             # trtllm_mla has no bidirectional mask: taken only when named.
             if (
@@ -1257,6 +1262,13 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
+        if is_cpu():
+            if cpu_has_amx_support():
+                return "intel_amx"
+            raise ValueError(
+                "DFLASH draft worker on CPU requires Intel AMX support "
+                "(intel_amx attention backend)."
+            )
         # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
         return (
             "triton"

@@ -19,6 +19,7 @@ from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fractional_q4 import FractionalQ4Config
 from sglang.srt.layers.quantization.gguf import GGUFConfig
 from sglang.srt.layers.quantization.gptq import (
     CPUGPTQConfig,
@@ -111,6 +112,14 @@ if is_cpu() or is_cuda() or _is_gfx95_supported or is_xpu():
     )
 
 
+if is_cpu() or is_xpu():
+    BASE_QUANTIZATION_METHODS.update(
+        {
+            "fractional_q4": FractionalQ4Config,
+        }
+    )
+
+
 if is_npu():
     BASE_QUANTIZATION_METHODS.update(
         {
@@ -169,6 +178,7 @@ CPU_QUANTIZATION_METHODS = {
     "gptq": CPUGPTQConfig,
     "mxfp4": Mxfp4Config,
     "auto-round": AutoRoundConfig,
+    "fractional_q4": FractionalQ4Config,
 }
 
 QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}

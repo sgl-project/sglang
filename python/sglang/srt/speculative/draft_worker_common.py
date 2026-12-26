@@ -19,6 +19,7 @@ from sglang.srt.runtime_context import attention_backends, get_platform, get_spe
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -42,15 +43,32 @@ def select_draft_worker_attention_backend(
     algo_label: Optional[str] = None,
     is_xpu: bool,
     is_hip: bool,
+    is_cpu: bool = False,
+    has_amx: bool = False,
 ) -> str:
-    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
-    platform_fallback = "triton" if (is_xpu or is_hip) else "flashinfer"
+    def _platform_fallback() -> str:
+        # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm,
+        # and to intel_amx on AMX-capable CPU.
+        if is_cpu:
+            if has_amx:
+                return "intel_amx"
+            raise ValueError(
+                "Draft worker on CPU requires Intel AMX support "
+                "(intel_amx attention backend)."
+            )
+        if is_xpu or is_hip:
+            return "triton"
+        return "flashinfer"
+
     selected = draft_backend if draft_backend is not None else fallback_backend
     if selected is None:
-        return platform_fallback
+        return _platform_fallback()
     if algo_label == "DFLASH" and selected in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
         return selected
-    if selected not in DRAFT_ATTENTION_BACKEND_CHOICES:
+    if selected not in DRAFT_ATTENTION_BACKEND_CHOICES or (
+        selected == "intel_amx" and not has_amx
+    ):
+        fallback = _platform_fallback()
         if algo_label is not None:
             logger.warning(
                 "%s draft worker only supports attention_backend in %s for now, "
@@ -58,9 +76,9 @@ def select_draft_worker_attention_backend(
                 algo_label,
                 DRAFT_ATTENTION_BACKEND_CHOICES,
                 selected,
-                platform_fallback,
+                fallback,
             )
-        return platform_fallback
+        return fallback
     return selected
 
 
@@ -78,12 +96,19 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     prefill_backend = None
     if draft_backend is None:
         prefill_backend, _ = attention_backends()
+    selected = draft_backend if draft_backend is not None else prefill_backend
+    is_cpu_platform = is_cpu()
+    has_amx = (
+        cpu_has_amx_support() if (is_cpu_platform or selected == "intel_amx") else False
+    )
     return select_draft_worker_attention_backend(
         draft_backend=draft_backend,
         fallback_backend=prefill_backend,
         algo_label=algo_label,
         is_xpu=get_platform().is_xpu,
         is_hip=bool(torch.version.hip),
+        is_cpu=is_cpu_platform,
+        has_amx=has_amx,
     )
 
 
