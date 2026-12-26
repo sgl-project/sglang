@@ -18,7 +18,7 @@ _WIDTH = 6
 _PROJECTED_WIDTH = 3
 
 
-def _runner(*, capture_bs=(1, 2, 4, 8), with_corrector=True):
+def _runner(*, capture_bs=(1, 2, 4, 8), with_corrector=True, is_mrope=False):
     runner = DFlashAuxGraphRunner(
         lambda *args: None,
         capture_bs=capture_bs,
@@ -27,18 +27,20 @@ def _runner(*, capture_bs=(1, 2, 4, 8), with_corrector=True):
         hidden_dtype=torch.float32,
         with_corrector=with_corrector,
         device=torch.device("cpu"),
+        is_mrope=is_mrope,
     )
     runner.graphs = {bs: f"graph{bs}" for bs in runner.capture_bs}
     return runner
 
 
-def _batch(bs, *, seed, with_corrector=True):
+def _batch(bs, *, seed, with_corrector=True, is_mrope=False):
     gen = torch.Generator().manual_seed(seed)
     rows = bs * _BLOCK
+    pos_shape = (3, rows) if is_mrope else (rows,)
     return dict(
         target_hidden=torch.randn((rows, _WIDTH), generator=gen),
         cache_loc=torch.randint(1, 1000, (rows,), generator=gen),
-        positions=torch.randint(0, 1000, (rows,), generator=gen),
+        positions=torch.randint(0, 1000, pos_shape, generator=gen),
         commit_lens=torch.randint(1, _BLOCK + 1, (bs,), generator=gen).int(),
         corrector_locs=(
             torch.randint(1, 1000, (rows,), generator=gen) if with_corrector else None
@@ -85,10 +87,53 @@ class TestDFlashAuxGraphRunner(CustomTestCase):
                     )
                     self.assertFalse(runner.corrector_locs[rows:padded_rows].any())
 
+    def test_mrope_positions_buffer_and_strided_copy(self):
+        seen_pos = []
+        runner = DFlashAuxGraphRunner(
+            lambda _h, _loc, pos, _loc2d, _cl, _corr: seen_pos.append(pos.clone()),
+            capture_bs=(1, 2, 4, 8),
+            block_size=_BLOCK,
+            hidden_width=_WIDTH,
+            hidden_dtype=torch.float32,
+            with_corrector=False,
+            device=torch.device("cpu"),
+            is_mrope=True,
+        )
+        runner.graphs = {bs: f"graph{bs}" for bs in runner.capture_bs}
+        self.assertEqual(tuple(runner.positions.shape), (3, 8 * _BLOCK))
+
+        small = _batch(3, seed=7, with_corrector=False, is_mrope=True)
+        rows = 3 * _BLOCK
+        self.assertTrue(
+            runner.can_run_graph(
+                3, small["target_hidden"], positions=small["positions"]
+            )
+        )
+        self.assertFalse(
+            runner.can_run_graph(
+                3,
+                small["target_hidden"],
+                positions=torch.zeros((rows,), dtype=torch.int64),
+            )
+        )
+        graph = runner.load_batch(**small)
+        self.assertEqual(graph, "graph4")
+        self.assertTrue(torch.equal(runner.positions[:, :rows], small["positions"]))
+        runner._run(3)
+        self.assertEqual(len(seen_pos), 1)
+        self.assertEqual(tuple(seen_pos[0].shape), (3, rows))
+        self.assertTrue(torch.equal(seen_pos[0], small["positions"]))
+
 
 class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
     def _worker(
-        self, *, decode_bs, max_running_requests, projected=False, window=False
+        self,
+        *,
+        decode_bs,
+        max_running_requests,
+        projected=False,
+        window=False,
+        is_mrope=False,
     ):
         worker = dw.DFlashWorkerV2.__new__(dw.DFlashWorkerV2)
         # One draft layer; a window draft's layer writes a non-owner sub-pool.
@@ -109,6 +154,7 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         worker.draft_model = SimpleNamespace(
             target_hidden_width=_WIDTH,
             fc_tp_columns=(0, _PROJECTED_WIDTH) if projected else None,
+            is_mrope_enabled=is_mrope,
             # Like serving: runs under inference mode and returns a new tensor.
             project_target_hidden=lambda h: h[:, :_PROJECTED_WIDTH] * 2,
             layers=[
@@ -253,6 +299,65 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         self.assertEqual(len(eager), 4)
         self.assertEqual(len(logs.records), 1)
         self.assertIn("Logged once per worker", logs.records[0].getMessage())
+
+    def test_mrope_flag_follows_draft_model(self):
+        for is_mrope in (False, True):
+            with self.subTest(is_mrope=is_mrope):
+                worker = self._worker(
+                    decode_bs=[1, 2], max_running_requests=2, is_mrope=is_mrope
+                )
+                self._init(worker)
+                runner = worker._aux_graph_runner
+                expected = (3, 2 * _BLOCK) if is_mrope else (2 * _BLOCK,)
+                self.assertEqual(runner.is_mrope, is_mrope)
+                self.assertEqual(tuple(runner.positions.shape), expected)
+
+    def test_append_accepts_3xN_mrope_and_rejects_bad_shapes(self):
+        worker = self._worker(decode_bs=[1, 2], max_running_requests=2, is_mrope=True)
+        worker.model_runner = SimpleNamespace(device=torch.device("cpu"))
+        worker.draft_model_runner.token_to_kv_pool = SimpleNamespace()
+        worker.draft_model.supports_fused_context_kv = False
+        worker.draft_model.fc_tp_columns = None
+        worker.draft_parallel_layout = SimpleNamespace(tp_group=None)
+        worker.corrector = None
+        worker.lilicorr = None
+        worker._use_fused_kv_materialize = False
+        worker._fused_kv_helper = None
+        worker._logged_padding_trim = True
+        captured_positions = []
+        worker._append_target_hidden_sequential = lambda **kwargs: (
+            captured_positions.append(kwargs["ctx_positions"])
+        )
+
+        hidden = torch.zeros((4, _WIDTH))
+        cache_loc = torch.arange(4, dtype=torch.int64)
+        good_pos = torch.arange(12, dtype=torch.int64).view(3, 4)
+
+        with patch.object(
+            dw, "draft_tp_context", lambda layout: contextlib.nullcontext()
+        ):
+            worker._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden,
+                cache_loc=cache_loc,
+                positions=good_pos,
+            )
+        self.assertEqual(len(captured_positions), 1)
+        self.assertEqual(tuple(captured_positions[0].shape), (3, 4))
+        self.assertTrue(torch.equal(captured_positions[0], good_pos))
+
+        with self.assertRaisesRegex(ValueError, "1D or \\[3, N\\] MRoPE"):
+            worker._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden,
+                cache_loc=cache_loc,
+                positions=torch.zeros((2, 4), dtype=torch.int64),
+            )
+
+        with self.assertRaisesRegex(ValueError, "positions length mismatch"):
+            worker._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden,
+                cache_loc=cache_loc,
+                positions=torch.zeros((3, 5), dtype=torch.int64),
+            )
 
 
 if __name__ == "__main__":

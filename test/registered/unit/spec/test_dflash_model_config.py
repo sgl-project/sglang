@@ -372,5 +372,90 @@ def test_narrow_draft_accepts_a_weight_update_without_its_adapters(startup):
     torch.testing.assert_close(model.fc.weight, source.fc.weight)
 
 
+def test_mrope_config_disables_fused_paths_and_exposes_flag():
+    mrope_cfg = _config(
+        head_dim=128,
+        rope_scaling={"rope_type": "default", "mrope_section": [24, 20, 20]},
+    )
+    assert dflash._is_dflash_mrope_config(mrope_cfg)
+    model = dflash.DFlashDraftModel(mrope_cfg)
+    assert model.is_mrope_enabled
+    assert not model.supports_fused_context_kv
+    for layer in model.layers:
+        assert layer.self_attn.is_mrope
+        assert not layer.self_attn.use_table_qk_norm_rope
+
+    rope_dim_cfg = _config(
+        head_dim=128,
+        rope_scaling={
+            "rope_type": "default",
+            "rope_dim": 64,
+            "mrope_section": [12, 10, 10],
+        },
+    )
+    assert not dflash._is_dflash_mrope_config(rope_dim_cfg)
+    plain = dflash.DFlashDraftModel(rope_dim_cfg)
+    assert not plain.is_mrope_enabled
+    assert plain.supports_fused_context_kv
+
+    # DMTP keeps its 1-D BF16 text RoPE fast path (#60312).
+    dmtp_cfg = _config(
+        head_dim=256,
+        partial_rotary_factor=0.25,
+        rope_scaling={"rope_type": "default", "mrope_section": [11, 11, 10]},
+        dflash_config={
+            "block_size": 4,
+            "target_layer_ids": [0, 1],
+            "mtp_t1_residual": True,
+        },
+    )
+    assert not dflash._is_dflash_mrope_config(dmtp_cfg)
+
+    # Partial rotary MRoPE resolves rotary_dim properly, and explicit None defaults to 1.0.
+    partial_cfg = _config(
+        head_dim=256,
+        rope_scaling={
+            "rope_type": "default",
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [11, 11, 10],
+        },
+    )
+    partial_model = dflash.DFlashDraftModel(partial_cfg)
+    assert partial_model.is_mrope_enabled
+    assert partial_model.layers[0].self_attn.rotary_emb.rotary_dim == 64
+
+    none_factor_cfg = _config(
+        head_dim=128,
+        partial_rotary_factor=None,
+        rope_scaling={
+            "rope_type": "default",
+            "partial_rotary_factor": None,
+            "mrope_section": [24, 20, 20],
+        },
+    )
+    none_factor_model = dflash.DFlashDraftModel(none_factor_cfg)
+    assert none_factor_model.layers[0].self_attn.rotary_emb.rotary_dim == 128
+
+    # forward() routes 2-D forward_batch.mrope_positions to draft layers.
+    seen_pos = []
+
+    def _fake_layer(pos, h, fb, residual, output_conv, **_):
+        seen_pos.append(pos)
+        return h, residual, output_conv
+
+    object.__setattr__(model, "layers", [_fake_layer])
+    pos_1d = torch.arange(4, dtype=torch.int64)
+    pos_2d = torch.arange(12, dtype=torch.int64).view(3, 4)
+    fb = SimpleNamespace(mrope_positions=pos_2d)
+    model.forward(
+        input_ids=torch.zeros(4, dtype=torch.int64),
+        positions=pos_1d,
+        forward_batch=fb,
+        input_embeds=torch.zeros(4, model.config.hidden_size),
+    )
+    assert len(seen_pos) == 1
+    assert torch.equal(seen_pos[0], pos_2d)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

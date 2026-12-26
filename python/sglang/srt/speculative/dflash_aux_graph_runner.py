@@ -38,6 +38,7 @@ class DFlashAuxGraphRunner:
         with_corrector: bool,
         device: torch.device,
         batched_small_copy: bool = False,
+        is_mrope: bool = False,
     ):
         self.capture_bs = sorted(set(int(bs) for bs in capture_bs))
         if not self.capture_bs or self.capture_bs[0] < 1:
@@ -49,13 +50,15 @@ class DFlashAuxGraphRunner:
         self.device = device
         self._append = append_fn
         self._batched_small_copy = batched_small_copy
+        self.is_mrope = bool(is_mrope)
         rows = self.max_bs * self.block_size
         # Serving copies into these outside inference mode, so no inference tensors.
         self.hidden = torch.zeros(
             (rows, self.hidden_width), dtype=hidden_dtype, device=device
         )
         self.cache_loc = torch.zeros((rows,), dtype=torch.int64, device=device)
-        self.positions = torch.zeros((rows,), dtype=torch.int64, device=device)
+        positions_shape = (3, rows) if self.is_mrope else (rows,)
+        self.positions = torch.zeros(positions_shape, dtype=torch.int64, device=device)
         self.commit_lens = torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
         self.corrector_locs = (
             torch.zeros((rows,), dtype=torch.int64, device=device)
@@ -68,10 +71,11 @@ class DFlashAuxGraphRunner:
     def _run(self, bs: int) -> None:
         rows = bs * self.block_size
         cache_loc = self.cache_loc[:rows]
+        positions = self.positions[:, :rows] if self.is_mrope else self.positions[:rows]
         self._append(
             self.hidden[:rows],
             cache_loc,
-            self.positions[:rows],
+            positions,
             cache_loc.view(bs, self.block_size),
             self.commit_lens[:bs],
             self.corrector_locs[:rows] if self.corrector_locs is not None else None,
@@ -97,10 +101,20 @@ class DFlashAuxGraphRunner:
             current.wait_stream(stream)
             self.graphs[bs] = graph
 
-    def can_run_graph(self, bs: int, target_hidden: torch.Tensor) -> bool:
+    def can_run_graph(
+        self,
+        bs: int,
+        target_hidden: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+    ) -> bool:
+        rows = bs * self.block_size
+        if positions is not None:
+            expected_pos_shape = (3, rows) if self.is_mrope else (rows,)
+            if tuple(positions.shape) != expected_pos_shape:
+                return False
         return (
             0 < bs <= self.max_bs
-            and target_hidden.shape == (bs * self.block_size, self.hidden_width)
+            and target_hidden.shape == (rows, self.hidden_width)
             and target_hidden.dtype == self.hidden_dtype
         )
 
@@ -122,16 +136,21 @@ class DFlashAuxGraphRunner:
         rows = bs * self.block_size
         small_dsts = [
             self.cache_loc[:rows],
-            self.positions[:rows],
             self.commit_lens[:bs],
         ]
-        small_srcs = [cache_loc, positions, commit_lens]
+        small_srcs = [cache_loc, commit_lens]
+        if not self.is_mrope:
+            small_dsts.append(self.positions[:rows])
+            small_srcs.append(positions)
         if self.corrector_locs is not None:
             small_dsts.append(self.corrector_locs[:rows])
             small_srcs.append(corrector_locs)
         if not (self._batched_small_copy and try_small_copy(small_dsts, small_srcs)):
             for dst, src in zip(small_dsts, small_srcs):
                 dst.copy_(src)
+        if self.is_mrope:
+            # Slice along dim 1 is strided when rows < max_rows; copy outside small_copy.
+            self.positions[:, :rows].copy_(positions)
         self.hidden[:rows].copy_(target_hidden)
         if bucket > bs:
             padded_rows = bucket * self.block_size
