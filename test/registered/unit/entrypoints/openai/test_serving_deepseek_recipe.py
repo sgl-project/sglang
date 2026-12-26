@@ -86,6 +86,12 @@ class TestHandlerRequestSemantics(CustomTestCase):
     def _token(self, token):
         return self.tokenizer.convert_tokens_to_ids(token)
 
+    def _processed(self, chat, messages, **fields):
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        request = ChatCompletionRequest(messages=messages, **fields)
+        return request, chat._process_messages(request, False)
+
     def test_tool_result_images_follow_prompt_order(self):
         """Out-of-order tool results render in call order; their images must follow."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
@@ -244,6 +250,80 @@ class TestHandlerRequestSemantics(CustomTestCase):
         self.assertEqual(
             chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
+
+    def test_strict_tools_combine_with_a_response_format(self):
+        """recipe refuses the pair; the prompt shows both and the grammar takes
+        either a JSON answer or a call that matches the strict schema."""
+        from xgrammar import Grammar
+        from xgrammar.testing import _is_grammar_accept_string
+
+        chat = _serving(self, self.tokenizer, grammar_backend="xgrammar")
+        user = [{"role": "user", "content": "Reply in json."}]
+
+        def tool(**fields):
+            # recipe reorders and closes a strict schema, so it is written that way
+            # to compare with the prompt of a tool that is not strict.
+            parameters = {
+                "type": "object",
+                "properties": {"city": STRING},
+                "additionalProperties": False,
+                "required": ["city"],
+            }
+            function = {"name": "weather", "parameters": parameters, **fields}
+            return {"type": "function", "function": function}
+
+        def prompt(strict, response_format, declared_in):
+            fields = {"tools": [tool(strict=strict)]}
+            messages = user
+            if declared_in == "message":
+                messages = [{"role": "system", "content": "", **fields}, *user]
+                fields = {}
+            return self._processed(
+                chat, messages, response_format=response_format, **fields
+            )
+
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "integer"}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        }
+        json_schema = {
+            "type": "json_schema",
+            "json_schema": {"name": "out", "strict": True, "schema": schema},
+        }
+        for response_format in (json_schema, {"type": "json_object"}, {"type": "text"}):
+            for declared_in in ("request", "message"):
+                with self.subTest(format=response_format["type"], tool=declared_in):
+                    self.assertEqual(
+                        prompt(True, response_format, declared_in)[1].prompt_ids,
+                        prompt(False, response_format, declared_in)[1].prompt_ids,
+                    )
+
+        request, processed = prompt(True, json_schema, "request")
+        sampling = request.to_sampling_params(
+            stop=[],
+            model_generation_config={},
+            tool_call_constraint=processed.tool_call_constraint,
+            tool_call_constraint_covers_answer=(
+                processed.tool_call_constraint_covers_answer
+            ),
+        )
+        grammar = Grammar.from_structural_tag(sampling["structural_tag"])
+        for text, accepted in (
+            ('{"answer": 1}', True),
+            ('{"answer": "x"}', False),
+            (_dsml_call("weather", city="Paris"), True),
+            (_dsml_call("weather", town="Paris"), False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_is_grammar_accept_string(grammar, text), accepted)
+
+        # A strict schema recipe refuses on its own is still a client error.
+        loose = tool(strict=True)
+        loose["function"]["parameters"]["required"] = []
+        with self.assertRaisesRegex(ValueError, "Required properties"):
+            self._processed(chat, user, tools=[loose], response_format=json_schema)
 
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
