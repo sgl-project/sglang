@@ -219,15 +219,39 @@ class Magi2DenoisingStage(DenoisingStage):
         guidance_key: str = "",
         refiner_only: bool = False,
     ) -> None:
-        # scheduler=None: the schedule is per-modality, built in the preparation stage.
-        super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
+        # Set before super().__init__ because DenoisingStage.__init__ queries
+        # _cache_dit_requested() when deciding whether to defer torch.compile.
         self.guidance_key = guidance_key
         self.refiner_only = refiner_only
+        # scheduler=None: the schedule is per-modality, built in the preparation stage.
+        super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
 
     def _owns_compile_warmup_lifecycle(self) -> bool:
         # The base tests whether forward is inherited, so not overriding this would
         # silently disable offload-during-compile rather than raise.
         return True
+
+    def _cache_dit_requested(self) -> bool:
+        # Only cache the 100-step preview pass; the 5-step refiner pass is too
+        # short and triggers AssertionError in cache_dit.steps_mask(total_steps=5).
+        if self.refiner_only:
+            return False
+        return super()._cache_dit_requested()
+
+    def _cache_dit_requested_for_batch(self, batch: Req) -> bool:
+        if self.refiner_only:
+            return False
+        return super()._cache_dit_requested_for_batch(batch)
+
+    def _cache_dit_has_separate_cfg(self, batch: Req) -> bool:
+        # Match _denoise's exact dual-forward condition: MAGI-2 runs cond and
+        # uncond separately whenever should_use_guidance and negative_prompt_embeds
+        # are present (even when video guidance_scale <= 1.0 and audio_guidance_scale > 1.0).
+        return bool(
+            self.server_args.pipeline_config.should_use_guidance
+            and batch.negative_prompt_embeds
+            and not self.server_args.enable_cfg_parallel
+        )
 
     @property
     def role_affinity(self) -> RoleType:
@@ -284,6 +308,9 @@ class Magi2DenoisingStage(DenoisingStage):
                 current_timestep=0, attn_metadata=None, forward_batch=batch
             ),
         ):
+            self._maybe_enable_cache_dit_and_torch_compile(
+                len(batch.timesteps), batch
+            )
             return self._denoise(batch, server_args)
 
     def _denoise(self, batch: Req, server_args: ServerArgs) -> Req:

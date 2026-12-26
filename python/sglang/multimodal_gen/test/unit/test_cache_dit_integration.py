@@ -267,6 +267,52 @@ class TestCacheDitSimilarityGroups(unittest.TestCase):
                 )
                 self.assertFalse(original.call_args.kwargs["parallelized"])
 
+    def test_patched_similarity_preserves_early_guards_on_sp_group(self):
+        module = _import_module_with_stub()
+        original = Mock(return_value=True)
+        recorded_diffs = []
+
+        class _Manager:
+            similarity = original
+
+            def add_residual_diff(self, val):
+                recorded_diffs.append(val)
+
+            def enable_separate_cfg(self):
+                return True
+
+            def is_separate_cfg_step(self):
+                return True
+
+            def cfg_diff_compute_separate(self):
+                return False
+
+            def get_current_step_residual_diff(self):
+                return 0.05
+
+        contexts = types.ModuleType("cache_dit.caching.cache_contexts")
+        contexts.cache_manager = types.SimpleNamespace(CachedContextManager=_Manager)
+        module.dist.get_world_size = Mock(return_value=8)
+        module.dist.all_reduce = Mock()
+        with patch.dict(sys.modules, {contexts.__name__: contexts}):
+            module._patch_cache_dit_similarity()
+
+        mgr = _Manager()
+        mgr._sglang_sp_group = "sp8"
+        t_a = types.SimpleNamespace(shape=(16, 4, 3072))
+        t_b = types.SimpleNamespace(shape=(20, 4, 3072))
+
+        # 1) threshold <= 0.0 short-circuits without all_reduce
+        self.assertFalse(mgr.similarity(t_a, t_a, threshold=0.0, parallelized=True))
+        # 2) threshold >= 1.0 short-circuits without all_reduce
+        self.assertTrue(mgr.similarity(t_a, t_a, threshold=1.0, parallelized=True))
+        # 3) shape mismatch returns False instead of raising RuntimeError on t1 - t2
+        self.assertFalse(mgr.similarity(t_a, t_b, threshold=0.24, parallelized=True))
+        # 4) separate-CFG step reuses non-CFG diff when cfg_diff_compute_separate=False
+        self.assertTrue(mgr.similarity(t_a, t_a, threshold=0.24, parallelized=True))
+        module.dist.all_reduce.assert_not_called()
+        self.assertEqual(recorded_diffs, [-0.0, -1.0, -2.0, 0.05])
+
 
 class TestCacheDitRefreshContext(unittest.TestCase):
     def test_refresh_preserves_explicit_scm_mask_and_policy(self):
@@ -495,6 +541,23 @@ class TestBuildCustomBlockAdapter(unittest.TestCase):
         self.assertEqual(adapter.blocks, blocks)
         self.assertEqual(adapter.forward_pattern, "Pattern_3")
         self.assertFalse(adapter.has_separate_cfg)
+
+    def test_magi2_preview_uses_blocks_with_separate_cfg_from_runtime(self):
+        module = _import_module_with_stub()
+        module.BlockAdapterRegister.supported = False
+        blocks = ["block_0", "block_1"]
+        transformer = _make_transformer("Magi2PreviewDiT")
+        transformer.blocks = blocks
+
+        adapter = module._build_custom_block_adapter(
+            transformer, has_separate_cfg=True
+        )
+
+        self.assertIsNotNone(adapter)
+        self.assertIs(adapter.transformer, transformer)
+        self.assertIs(adapter.blocks, blocks)
+        self.assertEqual(adapter.forward_pattern, "Pattern_3")
+        self.assertTrue(adapter.has_separate_cfg)
 
     def test_joint_cfg_decision_syncs_cfg_parallel_ranks(self):
         """A CFG pair batched into one forward decides once on one device; under

@@ -167,6 +167,28 @@ def _patch_cache_dit_similarity():
                 prefix=prefix,
             )
 
+        # Mirror upstream CachedContextManager.similarity early guards so
+        # threshold<=0 (neutrality runs), threshold>=1, shape mismatches, and
+        # reused non-CFG decisions behave identically under SP/TP reduction.
+        if threshold <= 0.0:
+            self.add_residual_diff(-0.0)
+            return False
+        if threshold >= 1.0:
+            self.add_residual_diff(-1.0)
+            return True
+        if t1.shape != t2.shape:
+            self.add_residual_diff(-2.0)
+            return False
+        if (
+            self.enable_separate_cfg()
+            and self.is_separate_cfg_step()
+            and not self.cfg_diff_compute_separate()
+            and self.get_current_step_residual_diff() is not None
+        ):
+            diff = self.get_current_step_residual_diff()
+            self.add_residual_diff(diff)
+            return diff < threshold
+
         # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
         condition_thresh = self.get_important_condition_threshold()
         if condition_thresh > 0.0:
@@ -484,6 +506,12 @@ _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
         forward_pattern=ForwardPattern.Pattern_3,
     ),
     "LingBotVideoTransformer3DModel": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
+    # cache-dit >= 1.5.5 registers "Magi2Preview" with owned=True (rejecting
+    # non-cache_dit classes), and <= 1.5.4 has no MAGI-2 entry at all.
+    "Magi2PreviewDiT": CustomBlockAdapterSpec(
         blocks_attr="blocks",
         forward_pattern=ForwardPattern.Pattern_3,
     ),
