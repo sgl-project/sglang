@@ -265,6 +265,50 @@ class TestUnifiedFileChunks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unique"):
             self._backend(replace(config, unified_suffixes=["same"] * 8))
 
+    def test_legacy_model_names_do_not_alias_after_restart(self):
+        config, _, _ = _rank()
+        config = replace(config, unified_suffixes=None, unified_chunk_spans=None)
+        models = ("org/model", "org-model", "org%2Dmodel", "org%2Fmodel")
+        for i, model in enumerate(models):
+            writer = self._backend(replace(config, model_name=model))
+            self.assertFalse(writer.exists("page"), model)
+            self.assertTrue(writer.set("page", torch.tensor([i], dtype=torch.uint8)))
+
+        for i, model in enumerate(models):
+            reader = self._backend(replace(config, model_name=model))
+            self.assertEqual(reader.batch_exists_v2(["page"]).kv_hit_pages, 1)
+            target = torch.empty(1, dtype=torch.uint8)
+            self.assertIs(reader.get("page", target), target)
+            self.assertEqual(target.item(), i, model)
+
+    def test_ambiguous_flat_file_requires_explicit_import(self):
+        config, _, _ = _rank()
+        config = replace(
+            config,
+            model_name="org/model",
+            unified_suffixes=None,
+            unified_chunk_spans=None,
+        )
+        # Both model names used to write this same file.
+        old = Path(self.directory.name) / "page_org-model_0_1.bin"
+        old.write_bytes(b"old")
+        owner = self._backend(config)
+        peer = self._backend(replace(config, model_name="org-model"))
+        for backend in (owner, peer):
+            self.assertFalse(backend.exists("page"))
+            self.assertEqual(backend.batch_exists_v2(["page"]).kv_hit_pages, 0)
+
+        # An operator who knows the original writer can import the page offline.
+        imported = Path(owner.file_path) / old.name
+        imported.hardlink_to(old)
+        reader = self._backend(config)
+        target = torch.empty(3, dtype=torch.uint8)
+        self.assertIs(reader.get("page", target), target)
+        self.assertEqual(bytes(target.tolist()), b"old")
+        self.assertFalse(peer.exists("page"))
+        self.assertTrue(reader.clear())
+        self.assertEqual(old.read_bytes(), b"old")
+
     def test_single_chunk_and_legacy_keys_remain_compatible(self):
         config, _, _ = _rank()
         value = torch.arange(64, dtype=torch.uint8)

@@ -320,6 +320,19 @@ class TestNamespaces(FastFileTestBase):
 
 
 class TestFormatCompatibility(FastFileTestBase):
+    def test_existing_fast_file_namespace_keeps_legacy_filenames(self):
+        model = "org/model-v1-dtype_bfloat16"
+        root = "upgrade"
+        writer = self.make_backend(model=model, subdir=root)
+        old = os.path.join(writer.file_path, "page_org-model-v1-dtype_bfloat16_0_1.bin")
+        with open(old, "wb") as page:
+            page.write(b"old")
+        reader = self.make_backend(model=model, subdir=root)
+        self.assertTrue(reader.exists("page"))
+        self.assertEqual(bytes(reader.get("page", _t(3)).tolist()), b"old")
+        peer = self.make_backend(model="org-model-v1-dtype_bfloat16", subdir=root)
+        self.assertFalse(peer.exists("page"))
+
     def test_pages_are_interchangeable_with_the_reference_backend(self):
         fast = self.make_backend()
         reference = HiCacheFile(_make_config(), file_path=fast.file_path)
