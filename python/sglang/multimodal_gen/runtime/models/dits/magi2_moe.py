@@ -13,6 +13,11 @@ from torch import nn
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
+from sglang.multimodal_gen.runtime.models.dits.magi2_parallel import (
+    head_range,
+    pack_heads,
+    unpack_heads,
+)
 
 # gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up both ways;
 # swiglu_no_interleaved_with_alpha_and_limit in the Triton runner.
@@ -284,6 +289,13 @@ class Magi2MultiHeadExperts(nn.Module):
         w2: torch.Tensor,
         num_experts: int,
     ) -> torch.Tensor:
+        if tokens.device.type == "npu":
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                grouped_experts,
+            )
+
+            return grouped_experts(tokens, topk_ids, topk_weights, w13, w2)
+
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
         from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
             fused_experts,
@@ -425,17 +437,12 @@ class Magi2MultiHeadMoE(nn.Module):
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
 
-        if num_heads % self.ep_size:
-            raise ValueError(
-                f"num_heads {num_heads} must be divisible by ep_size "
-                f"{self.ep_size}; a rank owns whole heads"
-            )
-
+        start, stop = head_range(num_heads, self.ep_size, self.ep_rank)
         self.num_heads = num_heads
         self.num_experts = num_experts
         self.hidden_size = hidden_size
         self.head_dim = hidden_size // num_heads
-        self.local_num_heads = num_heads // self.ep_size
+        self.local_num_heads = stop - start
 
         self.router = Magi2MultiHeadRouter(
             num_heads=self.local_num_heads,
@@ -495,15 +502,11 @@ class Magi2MultiHeadMoE(nn.Module):
 
         num_tokens = heads.shape[0]
         # Rank must lead: all_to_all_single splits on the leading axis.
-        send = (
-            heads.view(num_tokens, self.ep_size, self.local_num_heads, self.head_dim)
-            .transpose(0, 1)
-            .contiguous()
-        )
+        send = pack_heads(heads, self.ep_size).transpose(0, 1).contiguous()
         recv = torch.empty_like(send)
         dist.all_to_all_single(recv, send, group=self.ep_group)
         # recv[s] holds rank s's tokens for the heads this rank owns.
-        return recv.reshape(
+        return recv[:, :, : self.local_num_heads].reshape(
             self.ep_size * num_tokens, self.local_num_heads, self.head_dim
         )
 
@@ -516,8 +519,11 @@ class Magi2MultiHeadMoE(nn.Module):
         send = out.view(
             self.ep_size, num_tokens, self.local_num_heads, self.head_dim
         ).contiguous()
+        width = -(-self.num_heads // self.ep_size)
+        if self.local_num_heads < width:
+            send = F.pad(send, (0, 0, 0, 1))
         recv = torch.empty_like(send)
         dist.all_to_all_single(recv, send, group=self.ep_group)
         # recv[s] is rank s's heads for this rank's tokens; ranks own heads in
         # ascending order, so stacking restores head order 0..H-1.
-        return recv.transpose(0, 1).contiguous().reshape(num_tokens, self.hidden_size)
+        return unpack_heads(recv.transpose(0, 1), self.num_heads).contiguous()

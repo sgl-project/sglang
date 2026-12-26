@@ -118,7 +118,7 @@ subdirectory.
   <tbody>
     <tr style={{borderBottom: "1px solid rgba(255,255,255,0.08)"}}>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Preview only</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>896x512</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>448x256 or 896x512</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>12.5 fps</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Preview DiT</td>
     </tr>
@@ -137,7 +137,7 @@ default two-stage tier delivers 249 frames: the preview pass generates at
 stride, which doubles the delivered frame rate.
 
 The output canvas is 1088 tall rather than 1080 because the VAE stride forces
-every spatial dimension to a multiple of 16. Only the two resolutions above are
+every spatial dimension to a multiple of 16. Only the three resolutions above are
 accepted; any other `width`/`height` pair is rejected before denoising.
 
 ## 3. Parallelism
@@ -145,12 +145,11 @@ accepted; any other `width`/`height` pair is rejected before denoising.
 MAGI-2 layers two parallel decompositions over the same ranks. Ulysses sequence
 parallelism spans every rank and shards the packed sequence, and expert
 parallelism shares those same ranks to split the preview MoE by head. Expert
-parallelism defaults to the world size, but can be sized below it — which is what
-makes 8 ranks work, since 8 does not divide the 12 MoE heads.
+parallelism defaults to the world size. Choose an `ep_size` that divides the
+world size and is at most 12. Each rank owns whole MoE heads.
 
-`--num-gpus` must divide every Ulysses head axis, because a rank owns whole heads
-on all of them. The MoE heads are sharded by `ep_size` instead, so they are checked
-against that. All four are checked at launch rather than deep inside a collective:
+`--num-gpus` must divide every Ulysses head axis. SGLang checks these dimensions
+at launch.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -162,7 +161,7 @@ against that. All four are checked at launch rather than deep inside a collectiv
     <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Axis</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Count</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Divided by</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Partitioned by</th>
     </tr>
   </thead>
   <tbody>
@@ -241,12 +240,10 @@ one 8-GPU deployment on total output.
 6 and 12 GPUs satisfy the preview head axes but fail the refiner's 8 key/value
 heads, so they are preview-only counts.
 
-8 GPUs divides every Ulysses axis but not the preview's 12 MoE heads, so it needs
-an explicit `ep_size` of 4 — two expert-parallel groups of 4 ranks, each holding
-all 12 heads. It also wants **eager mode**: `torch.compile` regresses the preview
-pass badly at this rank count (335s compiled against 184s eager). The reference
-implementation instead pads the head axis to 16 and gives the two spare ranks
-zero-weight experts; SGLang does not need that padding.
+The 8-GPU measurements use EP4 and eager mode. EP4 creates two groups of
+four ranks with three MoE heads per rank. With EP8, ranks 0–3 own two heads
+each and ranks 4–7 own one each. Only collective buffers are padded.
+EP8 reduces peak expert weight storage per rank but has uneven compute.
 </Warning>
 
 The denoise loop runs both CFG branches itself, so SGLang must not also split CFG
@@ -319,10 +316,44 @@ sglang serve \
 Use it only after confirming the workload fits; see the offload section below
 when it does not.
 
-Both DiTs use attention sinks and a packed variable-length attention path that
-are implemented only on the FlashAttention backend. Sink logits are silently
-dropped on any other backend, so MAGI-2 restricts itself to FlashAttention and
-does not accept `--attention-backend sage_attn`.
+The preview DiT uses per-head sink logits. Leave the attention backend unset
+or select `--attention-backend fa`.
+
+### Experimental Ascend 910C launch
+
+Use eight visible NPUs with matching PyTorch, torch_npu, CANN and sgl-kernel-npu
+installations. Start with BF16 preview and layerwise DiT offload. This streams
+whole blocks including the routed experts from host memory. Allow enough host
+RAM for all ranks. EP4 holds two copies of the expert weights across the node.
+
+```bash
+echo '{"ep_size":4,"enable_refiner":false}' > magi2-ascend.json
+sglang generate \
+  --model-path sand-ai/MAGI-2-preview \
+  --num-gpus 8 --ulysses-degree 8 \
+  --pipeline-config-path magi2-ascend.json \
+  --dit-layerwise-offload --attention-backend fa \
+  --prompt "A cellist draws a long low note in a quiet rehearsal room." \
+  --seed 1101 --save-output
+```
+
+For a smaller preview, add `--width 448 --height 256`. This generates at
+448x256 directly and skips the refiner.
+
+Set `ep_size` to 8 in the JSON file to use a single expert group. Preview uses
+Ascend FA with per-head log-sum-exp correction for attention sinks.
+
+The optional 1080p refiner uses
+`SGLANG_DIFFUSION_MAGI2_NPU_REFINER_ATTENTION` independently of the global
+`--enable-torch-compile` flag.
+
+- `auto` (default) tries compiled FlexAttention on Ascend 950. If compilation
+  is unsupported, the worker falls back to packed Ascend FA. Ascend 910 uses
+  packed Ascend FA directly.
+- `grid` always packs visible key ranges into variable-length Ascend FA batches.
+- `flex` forces compiled FlexAttention and surfaces compiler failures.
+
+The Ascend 950 path is experimental. Preview-only requests skip the refiner.
 
 The first launch downloads the checkpoint. If the repository requires
 authentication, export a Hugging Face token in the server environment.
@@ -461,20 +492,46 @@ window decode requests a single ~9 GiB block; without expandable segments that
 allocation fails on fragmentation while tens of GiB sit reserved but unallocated.
 </Warning>
 
-<Warning>
-DiT layerwise offload and cache-dit are mutually exclusive. With
-`SGLANG_CACHE_DIT_ENABLED` set and DiT selected for layerwise offload, SGLang
-raises rather than running: cache-dit may reuse a skipped block whose weights
-layerwise offload has already released, which surfaces as a shape mismatch.
-Disable `--dit-layerwise-offload`, remove `dit` from
-`--layerwise-offload-components`, or unset `SGLANG_CACHE_DIT_ENABLED`. DiT
-layerwise offload also disables FSDP inference, with a warning rather than an
-error.
-</Warning>
+### Cache-DiT for preview
+
+Enable residual reuse before starting the process. The following settings use
+the SGLang defaults for the first block, warmup, threshold and consecutive hits.
+
+```bash
+export SGLANG_CACHE_DIT_ENABLED=true
+export SGLANG_CACHE_DIT_FN=1
+export SGLANG_CACHE_DIT_WARMUP=4
+export SGLANG_CACHE_DIT_RDT=0.24
+export SGLANG_CACHE_DIT_MC=3
+```
+
+Keep `--dit-layerwise-offload` if needed. Leave FSDP disabled. On a hit, the
+first block still runs. Cache-DiT reuses the residual for the remaining preview
+blocks across all four mHC streams. Conditional and negative prompts keep
+separate cache entries. SP ranks share the decision across EP groups.
+The scheduler still runs every step and the refiner runs without caching.
+
+To try adaptive residual thresholds with TaylorSeer, also set
+
+```bash
+export SGLANG_CACHE_DIT_TAYLORSEER=true
+export SGLANG_CACHE_DIT_TS_ORDER=2
+export SGLANG_CACHE_DIT_ADAPTIVE_RDT=true
+```
+
+This experimental mode uses separate histories for conditional and negative
+prompts. Each starts at `SGLANG_CACHE_DIT_RDT` and adjusts its threshold using
+prediction errors on fully computed steps. Histories reset between requests.
+
+For a short trial, add `--num-inference-steps 12` to the preview command.
+Check the `MAGI-2 preview Cache-DiT hits` log for reuse in each branch.
+Compare elapsed time and both audio and video against the same seed and step
+count with `SGLANG_CACHE_DIT_ENABLED=false`. A higher residual threshold can
+increase reuse and change quality. Actual hit rates depend on the input.
 
 ## 7. Configuration notes
 
-- Only 1920x1088 and 896x512 are accepted. The tier is selected by the
+- Supported sizes are 1920x1088, 896x512 and 448x256. The tier is selected by the
   requested geometry, not by a separate flag.
 - The clip length is fixed at 10 seconds. `num_frames` and `fps` must agree with
   that duration to within one frame, which is why the default is 249 frames at

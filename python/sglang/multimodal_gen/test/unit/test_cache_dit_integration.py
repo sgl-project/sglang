@@ -383,6 +383,7 @@ class TestBuildCustomBlockAdapter(unittest.TestCase):
                 "Pattern_2",
             ),
             ("AnimaTransformer3DModel", "transformer_blocks", False, "Pattern_3"),
+            ("Magi2PreviewDiT", "blocks", False, "Pattern_3"),
         ):
             with self.subTest(name=name, multimodal=multimodal):
                 blocks = ["block_0", "block_1"]

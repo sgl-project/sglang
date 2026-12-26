@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     Req,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     ActiveTargetCompiledCallable,
@@ -121,7 +122,7 @@ class Magi2DecodingStage(PipelineStage):
         refined = batch.extra["magi2_enable_refiner"]
 
         batch.latents = batch.latents.contiguous()
-        torch.cuda.empty_cache()
+        current_platform.empty_cache()
 
         pixels = self._decode_video(
             batch, use_turbo=config.use_turbo_vae, server_args=server_args
