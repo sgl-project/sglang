@@ -117,6 +117,13 @@ fn reject_python_incompatible(pattern: &str) -> Result<(), Error> {
                 {
                     return reject(format!("the inline flag `{}`", f as char));
                 }
+                // Rust accepts clearing `u` (`(?-u:…)`); Python rejects turning
+                // off its Unicode flag even in scoped groups.
+                if let Some(dash) = flags.iter().position(|&f| f == b'-')
+                    && flags[dash + 1..].contains(&b'u')
+                {
+                    return reject("a clearing `u` inline flag".into());
+                }
                 // Advance past the WHOLE group, not one byte: scanning its inner
                 // `?`/letters/`)` through the default arm would clear `leading` and
                 // make the next `(?m)` look like a mid-pattern flag change.
@@ -761,6 +768,10 @@ mod tests {
             case("a{2,5}?*", Policy::MustReject, 0, None, INF),
             case("a(?i)b", Policy::MustReject, 0, None, INF),
             case("(?-i)a", Policy::MustReject, 0, None, INF),
+            case("(?-u:a)", Policy::MustReject, 0, None, INF),
+            case("(?i-u:a)", Policy::MustReject, 0, None, INF),
+            case("(?ims-u:a)", Policy::MustReject, 0, None, INF),
+            case("(?-iu:x)", Policy::MustReject, 0, None, INF),
             case("[a[:alpha:](?=-]", Policy::MustReject, 0, None, INF),
             // Round 4: the escape check skipped character-class bodies entirely,
             // so round 1's hole reopened one bracket pair away.
@@ -1029,6 +1040,30 @@ mod tests {
             failures.len(),
             failures.join("\n  ")
         );
+    }
+
+    /// Scoped groups may clear `i`/`m`/`s`/`x`, but not `u`: CPython raises
+    /// "cannot turn off flags 'a', 'u' and 'L'" for `(?-u:…)`, while Rust accepts it.
+    #[test]
+    fn scoped_flags_cannot_clear_unicode() {
+        for pattern in ["(?-u:a)", "(?i-u:a)", "(?ims-u:a)", "(?-iu:x)", "(?x-u:a)"] {
+            assert!(
+                stop_regex_bound(pattern).is_err(),
+                "{pattern} must be rejected"
+            );
+        }
+        for (pattern, bound) in [
+            ("(?u:a)", 1),
+            ("(?u-i:a)", 1),
+            ("(?-i:a)", 1),
+            ("(?i-s:a)", 1),
+        ] {
+            assert_eq!(
+                stop_regex_bound(pattern).unwrap(),
+                bound,
+                "{pattern} is valid Python and must not be rejected"
+            );
+        }
     }
 
     /// The leading-flag check must look at the FLAG BYTES, not the rest of the
