@@ -2039,7 +2039,7 @@ class TestSharedReplicatedKV(CustomTestCase):
     def test_mha_draft_pools_stay_rank_local(self):
         controller = object.__new__(HybridCacheController)
         controller.storage_backend_type = "dynamic"
-        controller.storage_config = SimpleNamespace(is_storage_writer=False)
+        controller.storage_config = SimpleNamespace(is_storage_writer=False, dcp_size=1)
         draft = PoolTransfer(PoolName.DRAFT)
         replica = self._draft_replica()
         self.assertTrue(replica._shares("kv"))

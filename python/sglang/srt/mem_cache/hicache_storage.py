@@ -427,6 +427,12 @@ class HiCacheStorage(ABC):
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
 
+    # A dynamic backend sets this True to be attached under DCP > 1. It then
+    # owns the DCP shard identity: each rank reads and writes only its own
+    # shard of MLA KV, keyed by ``HiCacheStorageConfig.dcp_rank``, and keys a
+    # replicated (not DCP-sharded) DRAFT sidecar without a shard identity.
+    supports_dcp_shards: bool = False
+
     def consumes_kv_hints(self) -> bool:
         """Whether lookups and reads should carry request kv_hints in extra_info.
 
