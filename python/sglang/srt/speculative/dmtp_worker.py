@@ -341,13 +341,6 @@ class DMTPWorkerV2(DFlashWorkerV2):
             yield
 
     @property
-    def preloaded_weights_bytes(self) -> int:
-        return (
-            super().preloaded_weights_bytes
-            + self._mtp.draft_runner.preloaded_weights_bytes
-        )
-
-    @property
     def last_shared_read_runner(self):
         return self._mtp.draft_runner
 
@@ -355,11 +348,11 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def spec_v2_attn_backends(self) -> tuple:
         return (*super().spec_v2_attn_backends, self._mtp.draft_runner.attn_backend)
 
-    def weight_update_runners(self):
-        return [*super().weight_update_runners(), ("mtp", self._mtp.draft_runner)]
+    def draft_model_runners(self) -> tuple:
+        return (self.draft_model_runner, self._mtp.draft_runner)
 
-    def draft_model_runners(self):
-        return (*super().draft_model_runners(), self._mtp.draft_runner)
+    def weight_update_runners(self):
+        return [("draft", self.draft_model_runner), ("mtp", self._mtp.draft_runner)]
 
     def cuda_graph_runners(self) -> list:
         return [*super().cuda_graph_runners(), *self._mtp.cuda_graph_runners()]
@@ -441,7 +434,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         if self._t1_proposer.capture_hook not in hooks:
             hooks.append(self._t1_proposer.capture_hook)
         with self._mtp_build_scope():
-            self._mtp.init_cuda_graphs()
+            self._record_additional_graph_usage(self._mtp.init_cuda_graphs())
 
     def _split_target_hidden(self, hidden):
         if hidden is None:

@@ -22,6 +22,13 @@
 //!
 //! The crash dump itself is written by Python (`RustServer
 //! .dump_requests_before_crash`), from [`RequestLog::crash_dump_snapshot`].
+//!
+//! `/configure_logging` changes the logging and turns on the request dumps
+//! ([`dump`]) while the server runs, by putting another [`RequestLog`] in
+//! force ([`RequestLogControl`]); a request keeps the one it arrived under.
+
+mod control;
+mod dump;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -44,14 +51,23 @@ use crate::message::config::{RequestLogConfig, ServerArgs};
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, PromptTokenIdsSlot};
 use crate::message::response::{ChunkEvent, ResponseItem};
+use crate::message::sampling::SamplingParams;
+use crate::message::types::OneOrMany;
+
+pub(crate) use control::RequestLogControl;
+pub(crate) use dump::{DumpedResponse, RequestDump};
+use dump::{PendingDump, RequestDumper};
 
 /// Python's `record_request_for_crash_dump` keeps a finished request this long.
 const CRASH_DUMP_WINDOW_SECS: f64 = 300.0;
 
-/// Request logging and crash-dump recording, whichever is enabled.
+/// Request logging, crash-dump recording and request dumps, whichever are
+/// enabled.
+#[derive(Clone)]
 pub(crate) struct RequestLog {
-    logger: Option<RequestLogger>,
-    recorder: Option<CrashRecorder>,
+    logger: Option<Arc<RequestLogger>>,
+    recorder: Option<Arc<CrashRecorder>>,
+    dumper: Option<Arc<RequestDumper>>,
     /// `sampling_params.custom_params` keys the server adds itself, which the
     /// log lines leave out (a crash dump's recorder holds its own copy).
     server_added_custom_params: Vec<String>,
@@ -75,11 +91,19 @@ pub(crate) type LoggedHeaders = Arc<[(String, String)]>;
 /// are merged into it (Python merges them into a copy), for the request's log
 /// lines and crash-dump record.
 pub(crate) struct BodySnapshot {
+    /// The log in force when the body came in, which the request keeps.
+    log: Arc<RequestLog>,
     /// The top-level fields the log shows (empty when not logging).
     fields: Map<String, Value>,
-    /// The whole body for a crash dump (`None` when not recording).
+    /// The whole body for a dump (`None` when no dump is on).
     dump: Option<Arc<DumpBody>>,
     headers: LoggedHeaders,
+}
+
+impl BodySnapshot {
+    pub(crate) fn log(&self) -> &Arc<RequestLog> {
+        &self.log
+    }
 }
 
 /// A native `/generate` body's bytes as received, and the header overrides
@@ -135,30 +159,27 @@ pub(crate) enum OpenAiRequest {
 }
 
 impl RequestLog {
-    /// `None` when neither `--log-requests` nor `--crash-dump-folder` is set;
-    /// an error when a log file cannot be opened.
-    pub(crate) fn from_server_args(args: &ServerArgs) -> Result<Option<Arc<Self>>, String> {
-        if args.request_log.is_none() && !args.crash_dump {
-            return Ok(None);
-        }
-        let logger = match args.request_log.clone() {
-            Some(config) => {
-                let targets = Arc::new(Targets::open(&config)?);
-                Some(RequestLogger::new(config, LogSink::Targets(targets))?)
-            }
-            None => None,
-        };
-        Ok(Some(Arc::new(Self {
-            logger,
-            recorder: args
-                .crash_dump
-                .then(|| CrashRecorder::omitting(args.server_added_custom_params.clone())),
+    /// The log of a server launched with `args`, before a logger is set.
+    fn without_logger(args: &ServerArgs) -> Self {
+        Self {
+            logger: None,
+            recorder: args.crash_dump.then(|| {
+                Arc::new(CrashRecorder::omitting(
+                    args.server_added_custom_params.clone(),
+                ))
+            }),
+            dumper: None,
             server_added_custom_params: args.server_added_custom_params.clone(),
             default_priority: args.default_priority_value,
             weight_version: args.weight_version.as_deref().map(Arc::from),
             dp_rank: args.deployment_info.reported_dp_rank(),
             incremental_streaming_output: args.incremental_streaming_output,
-        })))
+        }
+    }
+
+    /// Whether anything is logged or kept.
+    fn is_on(&self) -> bool {
+        self.logger.is_some() || self.recorder.is_some() || self.dumper.is_some()
     }
 
     /// Lines kept in memory instead of printed.
@@ -177,9 +198,13 @@ impl RequestLog {
         let omitted: Vec<String> = omitted.iter().map(|key| key.to_string()).collect();
         Arc::new(Self {
             logger: config.map(|config| {
-                RequestLogger::new(config, LogSink::Memory(Mutex::default())).expect("valid config")
+                Arc::new(
+                    RequestLogger::new(config, LogSink::Memory(Mutex::default()))
+                        .expect("valid config"),
+                )
             }),
-            recorder: crash_dump.then(|| CrashRecorder::omitting(omitted.clone())),
+            recorder: crash_dump.then(|| Arc::new(CrashRecorder::omitting(omitted.clone()))),
+            dumper: None,
             server_added_custom_params: omitted,
             default_priority: None,
             weight_version: Some(Arc::from("default")),
@@ -196,11 +221,11 @@ impl RequestLog {
         }
     }
 
-    /// `raw` is what a crash dump keeps of a body that came over HTTP instead
-    /// of serializing `body`; `None` for a body built in process, or one a
-    /// body hook had recorded as served.
+    /// `raw` is what a dump keeps of a body that came over HTTP instead of
+    /// serializing `body`; `None` for a body built in process, or one a body
+    /// hook had recorded as served.
     pub(crate) fn snapshot_body(
-        &self,
+        self: &Arc<Self>,
         body: &Value,
         raw: Option<RawBody>,
         headers: &http::HeaderMap,
@@ -228,17 +253,32 @@ impl RequestLog {
                 .collect(),
             None => Map::new(),
         };
-        let dump = self.recorder.as_ref().map(|recorder| {
-            recorder.body(raw.unwrap_or_else(|| RawBody {
+        let dump = self.dump_body(|| {
+            raw.unwrap_or_else(|| RawBody {
                 bytes: Bytes::from(serde_json::to_vec(body).expect("a JSON value serializes")),
                 overrides: None,
-            }))
+            })
         });
         Some(BodySnapshot {
+            log: self.clone(),
             fields,
             dump,
             headers: self.logged_headers(headers),
         })
+    }
+
+    /// What the dumps keep of a body; `None` when no dump is on.
+    fn dump_body(&self, json: impl FnOnce() -> RawBody) -> Option<Arc<DumpBody>> {
+        match (&self.recorder, &self.dumper) {
+            (Some(recorder), _) => Some(recorder.body(json())),
+            // Only a crash dump's snapshot names bodies by id.
+            (None, Some(_)) => Some(Arc::new(DumpBody {
+                id: 0,
+                json: json(),
+                chat_prompt_ids: Default::default(),
+            })),
+            (None, None) => None,
+        }
     }
 
     /// The whitelisted headers present on `headers` (none when not logging).
@@ -325,18 +365,30 @@ impl RequestLog {
                     ..Default::default()
                 }));
                 let rid = request.rid.client_facing().to_owned();
-                let in_flight = match (&self.recorder, dump) {
-                    (Some(recorder), Some((body, batch_index))) => Some(recorder.register(
-                        DumpRequest {
-                            body,
-                            batch_index,
-                            rid: rid.clone(),
-                        },
-                        created_time,
-                        output.clone(),
-                    )),
-                    _ => None,
-                };
+                let dump = dump.map(|(body, batch_index)| DumpRequest {
+                    body,
+                    batch_index,
+                    rid: rid.clone(),
+                });
+                let chat_prompt_ids = dump
+                    .as_ref()
+                    .filter(|_| request.chat_prompt.is_some())
+                    .map(|dump| dump.body.chat_prompt_ids.clone());
+                let in_flight = self
+                    .recorder
+                    .as_ref()
+                    .zip(dump.clone())
+                    .map(|(recorder, dump)| recorder.register(dump, created_time, output.clone()));
+                // Not the health probe, as in Python.
+                let pending_dump =
+                    self.dumper
+                        .as_ref()
+                        .zip(dump)
+                        .filter(|_| log_metrics)
+                        .map(|(dumper, dump)| {
+                            let normalized = self.normalized_fields(request, batch);
+                            PendingDump::new(dumper.clone(), dump, normalized, created_time)
+                        });
                 RequestRecord {
                     log: self.clone(),
                     obj,
@@ -352,6 +404,8 @@ impl RequestLog {
                         request.flat_top_logprobs,
                     ),
                     in_flight,
+                    pending_dump,
+                    chat_prompt_ids,
                     log_metrics,
                     admitted: false,
                 }
@@ -369,6 +423,7 @@ impl RequestLog {
         batch: bool,
     ) -> Views {
         let BodySnapshot {
+            log: _,
             mut fields,
             dump,
             headers,
@@ -376,7 +431,7 @@ impl RequestLog {
         let logging = self.logger.is_some();
         // Held once for the whole batch, as Python's items share them.
         let shared = Arc::new(match &self.logger {
-            Some(logger) if batch => logger.batch_shared(&fields),
+            Some(logger) if batch => logger.batch_fields.shared(&fields),
             _ => Map::new(),
         });
         let mut items = Vec::with_capacity(requests.len());
@@ -384,23 +439,14 @@ impl RequestLog {
         for (i, request) in requests.iter().enumerate() {
             let mut item = Map::new();
             if let Some(logger) = &self.logger {
-                if batch {
-                    item = logger.batch_item(&fields, i);
-                    // Python's batch normalization: a single `bootstrap_room`
-                    // counts up per item, as the normalized requests carry it,
-                    // and each item's images become a list with their modality.
-                    item.insert("bootstrap_room".into(), request.bootstrap_room.into());
-                    if let Some((images, modality)) = fields
-                        .get("image_data")
-                        .and_then(|images| batch_images(images, i))
-                    {
-                        item.insert("image_data".into(), images);
-                        item.insert("modalities".into(), modality);
-                    }
-                } else {
-                    item = std::mem::take(&mut fields);
+                item = match batch {
+                    true => logger.batch_fields.item(&fields, i),
+                    false => std::mem::take(&mut fields),
+                };
+                if item.get("sampling_params").is_none_or(Value::is_null) {
+                    item.insert("sampling_params".into(), Value::Object(Map::new()));
                 }
-                self.normalize(&mut item, request);
+                item.extend(self.normalized_fields(request, batch));
             }
             let multimodal = MediaSummary::of(&item);
             items.push(PyObj {
@@ -435,35 +481,38 @@ impl RequestLog {
         (obj, items, dumps, headers)
     }
 
-    /// Python's single-request normalization of the fields the request
-    /// carries.
-    fn normalize(&self, item: &mut Map<String, Value>, request: &GenerateRequest) {
-        if item.get("sampling_params").is_none_or(Value::is_null) {
-            item.insert("sampling_params".into(), Value::Object(Map::new()));
+    /// The fields Python's normalization sets that the request carries: its
+    /// single-request ones, and for a `batch` item its `bootstrap_room` (a
+    /// single one counts up per item).
+    fn normalized_fields(&self, request: &GenerateRequest, batch: bool) -> Map<String, Value> {
+        let mut fields = Map::new();
+        let mut set = |name: &str, value: Value| {
+            fields.insert(name.into(), value);
+        };
+        if batch {
+            set("bootstrap_room", request.bootstrap_room.into());
         }
-        item.insert("rid".into(), request.rid.client_facing().into());
-        item.insert("return_logprob".into(), request.return_logprob.into());
-        item.insert("logprob_start_len".into(), request.logprob_start_len.into());
-        item.insert("top_logprobs_num".into(), request.top_logprobs_num.into());
-        item.insert(
-            "token_ids_logprob".into(),
+        set("rid", request.rid.client_facing().into());
+        set("return_logprob", request.return_logprob.into());
+        set("logprob_start_len", request.logprob_start_len.into());
+        set("top_logprobs_num", request.top_logprobs_num.into());
+        set(
+            "token_ids_logprob",
             request.token_ids_logprob.clone().into(),
         );
-        item.insert(
-            "return_sampling_mask".into(),
-            request.return_sampling_mask.into(),
-        );
-        item.insert("extra_key".into(), request.extra_key.clone().into());
-        item.insert("cache_salt".into(), request.cache_salt.clone().into());
-        item.insert(
-            "priority".into(),
+        set("return_sampling_mask", request.return_sampling_mask.into());
+        set("extra_key", request.extra_key.clone().into());
+        set("cache_salt", request.cache_salt.clone().into());
+        set(
+            "priority",
             request.priority.or(self.default_priority).into(),
         );
+        fields
     }
 
     /// The Python object of a request an adapter or the core built. Its
-    /// fields are all known, so the log and the crash dump read one map: all
-    /// of it for the dump, what the log shows for the log.
+    /// fields are all known, so the log and the dumps read one map: all of it
+    /// for the dumps, what the log shows for the log.
     fn typed_views(
         &self,
         requests: &[GenerateRequest],
@@ -476,7 +525,7 @@ impl RequestLog {
                 .as_ref()
                 .is_some_and(|l| name == "rid" || !l.skip_names.contains(name))
         };
-        let dumped = self.recorder.is_some();
+        let dumped = self.recorder.is_some() || self.dumper.is_some();
         let mut items: Vec<Map<String, Value>> = requests
             .iter()
             .map(|request| typed_fields(request, &|name| dumped || shown(name)))
@@ -484,14 +533,11 @@ impl RequestLog {
         let dumps = items
             .iter()
             .map(|item| {
-                self.recorder.as_ref().map(|recorder| {
-                    let json = serde_json::to_vec(item).expect("a JSON map serializes");
-                    let body = recorder.body(RawBody {
-                        bytes: Bytes::from(json),
-                        overrides: None,
-                    });
-                    (body, None)
-                })
+                let body = self.dump_body(|| RawBody {
+                    bytes: Bytes::from(serde_json::to_vec(item).expect("a JSON map serializes")),
+                    overrides: None,
+                });
+                body.map(|body| (body, None))
             })
             .collect();
         if dumped {
@@ -784,7 +830,8 @@ fn typed_fields(request: &GenerateRequest, keep: &dyn Fn(&str) -> bool) -> Map<S
     };
     set("rid", request.rid.client_facing().into());
     if keep("text") {
-        set("text", request.text.clone().into());
+        let chat = request.chat_prompt.as_ref().map(|chat| chat.text());
+        set("text", chat.or_else(|| request.text.clone()).into());
     }
     if keep("input_ids") {
         set("input_ids", request.input_ids.clone().into());
@@ -800,10 +847,12 @@ fn typed_fields(request: &GenerateRequest, keep: &dyn Fn(&str) -> bool) -> Map<S
             }
         }
     }
-    set(
-        "sampling_params",
-        serde_json::to_value(&request.sampling_params).unwrap_or(Value::Null),
-    );
+    if keep("sampling_params") {
+        set(
+            "sampling_params",
+            sampling_params_dict(&request.sampling_params),
+        );
+    }
     set("return_logprob", request.return_logprob.into());
     set("logprob_start_len", request.logprob_start_len.into());
     set("top_logprobs_num", request.top_logprobs_num.into());
@@ -839,6 +888,34 @@ fn typed_fields(request: &GenerateRequest, keep: &dyn Fn(&str) -> bool) -> Map<S
     set("extra_key", request.extra_key.clone().into());
     set("cache_salt", request.cache_salt.clone().into());
     item
+}
+
+/// The `sampling_params` dict of Python's request, which `/generate` takes
+/// back: the stops under the names a client gives them, without the fields
+/// normalization adds for the scheduler.
+fn sampling_params_dict(params: &SamplingParams) -> Value {
+    let mut params = params.clone();
+    if params.is_normalized {
+        let stops = |stops: Vec<String>| (!stops.is_empty()).then_some(OneOrMany::Many(stops));
+        params.stop = stops(std::mem::take(&mut params.stop_strs));
+        params.stop_regex = stops(std::mem::take(&mut params.stop_regex_strs));
+    }
+    let mut dict = serde_json::to_value(&params).expect("sampling params serialize");
+    let fields = dict.as_object_mut().expect("a struct is a map");
+    for name in [
+        "stop_strs",
+        "stop_regex_strs",
+        "stop_str_max_len",
+        "stop_regex_max_len",
+        "is_normalized",
+    ] {
+        fields.remove(name);
+    }
+    // Python's dict has it only when it is set.
+    if !params.ebnf_full_assistant {
+        fields.remove("ebnf_full_assistant");
+    }
+    dict
 }
 
 /// [`payload_len`] of the [`media_item`] of `item`.
@@ -900,6 +977,11 @@ pub(crate) struct RequestRecord {
     top_logprobs: Option<TopLogprobKeys>,
     /// Its in-flight entry, until it finishes or is dropped.
     in_flight: Option<u64>,
+    /// What a request dump keeps of it, until it finishes or is dropped.
+    pending_dump: Option<PendingDump>,
+    /// The dumps' [`DumpBody::chat_prompt_ids`] of a chat request, until it is
+    /// sent on.
+    chat_prompt_ids: Option<PromptTokenIdsSlot>,
     /// Python's `log_metrics`: false for the health probe, which a crash dump
     /// leaves out.
     log_metrics: bool,
@@ -912,6 +994,22 @@ impl RequestRecord {
     /// TM intake accepted the request (its core call exists).
     pub(crate) fn admit(&mut self) {
         self.admitted = true;
+    }
+
+    /// The request is about to be sent on: a request dump keeps the media
+    /// bytes admission fetched in place of the URLs they came from, and the
+    /// dumps keep the ids a chat prompt is encoded to.
+    pub(crate) fn keep_inputs(&mut self, request: &mut GenerateRequest) {
+        if let (Some(dump), Some(mm)) = (&mut self.pending_dump, request.mm.as_deref()) {
+            dump.media = mm.prefetched.clone();
+        }
+        request.chat_prompt_ids = self.chat_prompt_ids.take();
+    }
+
+    /// Where the API serving the request leaves the response it sends, for the
+    /// request's dump; `None` when it is in none.
+    pub(crate) fn dumped_response(&self) -> Option<DumpedResponse> {
+        self.pending_dump.as_ref().map(PendingDump::response)
     }
 
     /// Observe one runtime item of the call.
@@ -948,8 +1046,8 @@ impl RequestRecord {
     }
 
     /// The `/generate` frame of the finished request is Python's `out`, built
-    /// only for a `Finish` line or a kept crash-dump record.
-    fn finish(&mut self, output: CoreOutput) {
+    /// only for a `Finish` line or a kept dump record.
+    fn finish(&mut self, mut output: CoreOutput) {
         let e2e_latency = self.created_at.elapsed().as_secs_f64();
         let logger = self
             .log
@@ -958,9 +1056,15 @@ impl RequestRecord {
             .filter(|logger| logger.logs_finish(e2e_latency));
         let in_flight = self.log.recorder.as_ref().zip(self.in_flight.take());
         let kept = in_flight.is_some() && self.log_metrics;
-        let out = (logger.is_some() || kept).then(|| self.python_out(output, e2e_latency));
+        let dump = self.pending_dump.take().filter(PendingDump::is_wanted);
+        let request_stats = output.take_request_stats();
+        let out = (logger.is_some() || kept || dump.is_some())
+            .then(|| self.python_out(output, e2e_latency));
         if let (Some(logger), Some(out)) = (logger, &out) {
             logger.finished(&self.obj, &self.headers, out, e2e_latency);
+        }
+        if let (Some(dump), Some(out)) = (dump, &out) {
+            dump.finish(out, request_stats.as_ref(), unix_time());
         }
         if let Some((recorder, id)) = in_flight {
             recorder.finish(id, out.as_ref().filter(|_| kept), unix_time());
@@ -988,6 +1092,7 @@ impl RequestRecord {
     }
 
     fn unregister(&mut self) {
+        self.pending_dump = None;
         if let (Some(recorder), Some(id)) = (&self.log.recorder, self.in_flight.take()) {
             recorder.unregister(id);
         }
@@ -996,18 +1101,25 @@ impl RequestRecord {
 
 impl Drop for RequestRecord {
     fn drop(&mut self) {
-        let (Some(recorder), Some(id)) = (&self.log.recorder, self.in_flight.take()) else {
+        let in_flight = self.log.recorder.as_ref().zip(self.in_flight.take());
+        if !self.admitted {
+            if let Some((recorder, id)) = in_flight {
+                recorder.unregister(id);
+            }
             return;
-        };
-        if self.admitted {
-            // Dropped unfinished: kept with what it generated, unlogged.
-            let out = self.log_metrics.then(|| {
-                let output = lock(&self.output).clone();
-                self.python_out(output, self.created_at.elapsed().as_secs_f64())
-            });
-            recorder.finish(id, out.as_ref(), unix_time());
-        } else {
-            recorder.unregister(id);
+        }
+        // Dropped unfinished: kept with what it generated, unlogged.
+        let kept = in_flight.is_some() && self.log_metrics;
+        let dump = self.pending_dump.take().filter(PendingDump::is_wanted);
+        let out = (kept || dump.is_some()).then(|| {
+            let output = lock(&self.output).clone();
+            self.python_out(output, self.created_at.elapsed().as_secs_f64())
+        });
+        if let (Some(dump), Some(out)) = (dump, &out) {
+            dump.finish(out, None, unix_time());
+        }
+        if let Some((recorder, id)) = in_flight {
+            recorder.finish(id, out.as_ref().filter(|_| kept), unix_time());
         }
     }
 }
@@ -1047,8 +1159,7 @@ struct RequestLogger {
     config: RequestLogConfig,
     skip_names: HashSet<String>,
     out_skip_names: HashSet<String>,
-    batch_item_fields: HashSet<String>,
-    batch_shared_fields: HashSet<String>,
+    batch_fields: BatchFields,
     /// The JSON format's `config.fields` defaults, parsed (empty for text).
     json_defaults: Vec<Value>,
     /// The OpenAI request models' fields with their defaults (`Null` for
@@ -1089,42 +1200,13 @@ impl RequestLogger {
         Ok(Self {
             skip_names: set(&config.skip_names),
             out_skip_names: set(&config.out_skip_names),
-            batch_item_fields: set(&config.batch_item_fields),
-            batch_shared_fields: set(&config.batch_shared_fields),
+            batch_fields: BatchFields::new(&config),
             json_defaults,
             chat_completion_fields: model_fields(&config.chat_completion_fields)?,
             completion_fields: model_fields(&config.completion_fields)?,
             config,
             sink,
         })
-    }
-
-    /// Item `i`'s own fields of a batch body, as Python's `obj[i]` takes
-    /// them: its entry of each per-item field.
-    fn batch_item(&self, fields: &Map<String, Value>, i: usize) -> Map<String, Value> {
-        fields
-            .iter()
-            .filter_map(|(name, value)| {
-                if !self.batch_item_fields.contains(name) {
-                    return None;
-                }
-                let value = match value {
-                    Value::Array(values) => values.get(i)?.clone(),
-                    // One value for every item.
-                    value => value.clone(),
-                };
-                Some((name.clone(), value))
-            })
-            .collect()
-    }
-
-    /// The fields every item of a batch body shares.
-    fn batch_shared(&self, fields: &Map<String, Value>) -> Map<String, Value> {
-        fields
-            .iter()
-            .filter(|(name, _)| self.batch_shared_fields.contains(name.as_str()))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect()
     }
 
     fn received(&self, obj: &PyObj, headers: &[(String, String)]) {
@@ -1306,6 +1388,59 @@ impl RequestLogger {
             }
         }
         line.push(')');
+    }
+}
+
+/// Which fields a batch item's object (Python `obj[i]`) takes from the batch
+/// (see [`RequestLogConfig::batch_item_fields`]).
+struct BatchFields {
+    per_item: HashSet<String>,
+    shared: HashSet<String>,
+}
+
+impl BatchFields {
+    fn new(config: &RequestLogConfig) -> Self {
+        Self {
+            per_item: config.batch_item_fields.iter().cloned().collect(),
+            shared: config.batch_shared_fields.iter().cloned().collect(),
+        }
+    }
+
+    /// Item `i`'s own fields of a batch body, as Python's `obj[i]` takes
+    /// them: its entry of each per-item field, its images as a list with
+    /// their modality.
+    fn item(&self, fields: &Map<String, Value>, i: usize) -> Map<String, Value> {
+        let mut item: Map<String, Value> = fields
+            .iter()
+            .filter_map(|(name, value)| {
+                if !self.per_item.contains(name) {
+                    return None;
+                }
+                let value = match value {
+                    Value::Array(values) => values.get(i)?.clone(),
+                    // One value for every item.
+                    value => value.clone(),
+                };
+                Some((name.clone(), value))
+            })
+            .collect();
+        if let Some((images, modality)) = fields
+            .get("image_data")
+            .and_then(|images| batch_images(images, i))
+        {
+            item.insert("image_data".into(), images);
+            item.insert("modalities".into(), modality);
+        }
+        item
+    }
+
+    /// The fields every item of a batch body shares.
+    fn shared(&self, fields: &Map<String, Value>) -> Map<String, Value> {
+        fields
+            .iter()
+            .filter(|(name, _)| self.shared.contains(name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
     }
 }
 
@@ -2230,11 +2365,15 @@ struct RecorderState {
     in_flight: HashMap<u64, InFlightRequest>,
 }
 
-/// The JSON object Python rebuilds requests from: a native body, shared by
-/// the items of a batch, or the fields the core knows of a request it built.
-pub(crate) struct DumpBody {
+/// The JSON object a dump rebuilds requests from: a native body, shared by the
+/// items of a batch, or the fields the core knows of a request it built.
+struct DumpBody {
     id: u64,
     json: RawBody,
+    /// The ids a chat request's prompt was encoded to, once they are known.
+    /// They stand in for its rendered `text`, which `/generate` may encode to
+    /// others (a second BOS).
+    chat_prompt_ids: PromptTokenIdsSlot,
 }
 
 impl DumpBody {
@@ -2246,20 +2385,32 @@ impl DumpBody {
         // A body none of the keys can appear in is written as it came.
         let mentions =
             |key: &String| !key.is_empty() && bytes.windows(key.len()).any(|w| w == key.as_bytes());
-        if overrides.is_none() && !omit.iter().any(mentions) {
+        let as_sent = overrides.is_none() && self.chat_prompt_ids.get().is_none();
+        if as_sent && !omit.iter().any(mentions) {
             out.extend_from_slice(bytes);
             return;
         }
-        let mut body: Value = serde_json::from_slice(bytes).expect("parsed when received");
-        if let Some(fields) = body.as_object_mut() {
-            if let Some(overrides) = overrides {
-                fields.extend(overrides.clone());
-            }
-            if let Some(sampling_params) = fields.get_mut("sampling_params") {
-                omit_custom_params(sampling_params, omit);
-            }
+        serde_json::to_writer(out, &self.fields(omit)).expect("a JSON map serializes");
+    }
+
+    /// The body's fields as the request decoded them: parsed, with the header
+    /// overrides written in and the server-added `omit` keys left out of its
+    /// `custom_params`.
+    fn fields(&self, omit: &[String]) -> Map<String, Value> {
+        let RawBody { bytes, overrides } = &self.json;
+        let mut fields: Map<String, Value> =
+            serde_json::from_slice(bytes).expect("an object parsed when received");
+        if let Some(overrides) = overrides {
+            fields.extend(overrides.clone());
         }
-        serde_json::to_writer(out, &body).expect("a JSON value serializes");
+        if let Some(sampling_params) = fields.get_mut("sampling_params") {
+            omit_custom_params(sampling_params, omit);
+        }
+        if let Some(ids) = self.chat_prompt_ids.get() {
+            fields.remove("text");
+            fields.insert("input_ids".into(), ids.to_vec().into());
+        }
+        fields
     }
 }
 
@@ -2296,6 +2447,7 @@ impl CrashRecorder {
         Arc::new(DumpBody {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             json,
+            chat_prompt_ids: Default::default(),
         })
     }
 

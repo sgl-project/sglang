@@ -363,6 +363,11 @@ class SupernodeLinker(UnifiedCacheLinker):
                 )
         return peer_transfers, suffix_transfers
 
+    def eviction_scope(self, transfers: list[PoolTransfer]):
+        if self.peer_tier is None:
+            return super().eviction_scope(transfers)
+        return self.peer_tier.guard.eviction_scope(transfers)
+
     def publish_inserted_kv(self, transfers: list[PoolTransfer]) -> Future[None] | None:
         if self.peer_tier is None:
             return None
