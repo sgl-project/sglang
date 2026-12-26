@@ -2751,6 +2751,10 @@ class Envs:
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
     SGLANG_DEBUG_SYMM_MEM = EnvBool(False)
 
+    # Qwen3.5 and GDN
+    # ROCm GDN decode: the packed recurrent kernel streams its fp32 state past the caches,
+    # and the fused QKVZ/BA Conv1D update runs one feature per lane. Bit-identical to stock.
+    SGLANG_DISABLE_ROCM_GDN_DECODE_TUNING = EnvBool(False)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
