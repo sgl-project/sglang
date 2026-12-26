@@ -333,12 +333,44 @@ def _parse_multi_choice_response(
 ) -> str:
     # loosely adapted from benchmark mmmu eval
 
-    # First, look for explicit "Answer: X" pattern (last occurrence)
-    answer_matches = re.findall(r"[Aa]nswer\s*:\s*\*?\*?\s*\(?([A-Z])\)?", response)
-    if answer_matches:
-        candidate = answer_matches[-1]
-        if candidate in all_choices:
-            return candidate
+    # First, look for an explicit "Answer: X" (last valid occurrence).
+    # The letter must stand alone: "Answer: Based on ..." and
+    # "Answer: Choice A" start with a word, not a choice, so the word's
+    # first letter must not be scored (and must not override an earlier
+    # valid answer, e.g. a quoted "Answer: Based on ..." after it).
+    # "Answer: <option text>" is also explicit, so match the option text
+    # after the colon; exact case wins so options that differ only in
+    # case (e.g. XAXA / XAXa / XaXa) stay distinguishable.
+    explicit = []
+    for match in re.finditer(r"[Aa]nswer\s*:\s*\*?\*?\s*\(?([A-Z])\)?", response):
+        candidate = match.group(1)
+        following = response[match.end(1) : match.end(1) + 1]
+        if candidate in all_choices and not following.isalpha():
+            explicit.append((match.start(), 0, candidate))
+    for match in re.finditer(r"[Aa]nswer\s*:\s*\**\s*", response):
+        rest = response[match.end() :]
+        for exact_case in (True, False):
+            haystack = rest if exact_case else rest.lower()
+            matches = [
+                choice
+                for choice in all_choices
+                if index2ans.get(choice)
+                and haystack.startswith(
+                    index2ans[choice] if exact_case else index2ans[choice].lower()
+                )
+                and not rest[len(index2ans[choice]) :][:1].isalnum()
+            ]
+            if not matches:
+                continue
+            longest = max(len(index2ans[choice]) for choice in matches)
+            best = [c for c in matches if len(index2ans[c]) == longest]
+            if len(best) == 1:
+                # A multi-character option text beats the single-letter
+                # reading at the same position ("Answer: B cell").
+                explicit.append((match.start(), 1 if longest > 1 else 0, best[0]))
+            break
+    if explicit:
+        return max(explicit)[2]
 
     for char in [",", ".", "!", "?", ";", ":", "'"]:
         response = response.strip(char)
@@ -354,9 +386,16 @@ def _parse_multi_choice_response(
             if f" {choice} " in response:
                 candidates.append(choice)
     if not candidates and len(response.split()) > 5:
-        # try match by option text
+        # Try match by option text. Options that differ only in case
+        # must match case-sensitively, or every one of them matches.
+        lowered_options = [ans.lower() for ans in index2ans.values() if ans]
         for idx, ans in index2ans.items():
-            if ans and ans.lower() in response.lower():
+            if not ans:
+                continue
+            if lowered_options.count(ans.lower()) > 1:
+                if ans in response:
+                    candidates.append(idx)
+            elif ans.lower() in response.lower():
                 candidates.append(idx)
     if not candidates:
         # fallback to first choice
@@ -370,7 +409,13 @@ def _parse_multi_choice_response(
         if pos == -1:
             pos = response.rfind(f" {can} ")
         if pos == -1 and index2ans.get(can):
-            pos = response.lower().rfind(index2ans[can].lower())
+            ans = index2ans[can]
+            lowered = [a.lower() for a in index2ans.values() if a]
+            pos = (
+                response.rfind(ans)
+                if lowered.count(ans.lower()) > 1
+                else response.lower().rfind(ans.lower())
+            )
         starts.append(pos)
     return candidates[int(max(range(len(starts)), key=lambda i: starts[i]))]
 
