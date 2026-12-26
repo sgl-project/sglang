@@ -134,8 +134,14 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if gpu_mem is None:
         chunk_size, max_bs = 4096, 160
+    elif gpu_mem < 10 * 1024:
+        # 8 GiB GPUs (e.g., RTX 4060/5060). Capturing up to 32 avoids the
+        # eager-decode cliff above bs=8 while keeping graph reserve small.
+        chunk_size, max_bs = 2048, 32
     elif gpu_mem < 20 * 1024:
-        chunk_size, max_bs = 2048, 8
+        # 12–16 GiB GPUs (e.g., T4, RTX 3080 Ti/4070/4080/5080). Capturing up
+        # to 64 avoids the 16x cliff below the 20–60 GiB tier (128).
+        chunk_size, max_bs = 2048, 64
     elif gpu_mem < 60 * 1024:
         # A10, RTX 4090/5090, A100 40GB and L40S. Capturing up to 128
         # avoids eager decode for ~0.14 GB on 4090 (#33483, #46132).

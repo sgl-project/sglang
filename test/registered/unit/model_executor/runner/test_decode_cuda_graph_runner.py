@@ -424,5 +424,52 @@ class TestInstalledRunnerClass(CustomTestCase):
         self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
 
 
+class TestExceededMaxBsWarning(CustomTestCase):
+    """Falling back to eager because batch_size > max_bs warns once."""
+
+    def _make_runner(self, max_bs: int):
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.max_bs = max_bs
+        runner.disable_padding = False
+        runner.ragged_verify_mode = False
+        runner.require_mlp_tp_gather = False
+        runner.require_mlp_sync = False
+        runner.is_encoder_decoder = False
+        runner.enable_two_batch_overlap = False
+        runner.enable_ngram_cuda_graph = False
+        runner.captured_req_width = 1
+        runner.model_runner = SimpleNamespace(
+            model=None,
+            spec_algorithm=SimpleNamespace(is_ngram=lambda: False),
+        )
+        runner._resolve_lora_variant = lambda _: None
+        runner._resolve_attention_variant = lambda *_: None
+        runner._make_graph_key = lambda *key, **kw: key
+        runner._with_logits_variant = lambda key, _: key
+        runner._resolve_logits_variant = lambda _: None
+        return runner
+
+    def _make_batch(self, bs: int):
+        return SimpleNamespace(
+            batch_size=bs,
+            replace_embeds=None,
+            spec_info=None,
+            beam=None,
+            forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+        )
+
+    def test_warns_once_when_batch_exceeds_max_bs(self):
+        runner = self._make_runner(max_bs=8)
+        with (
+            mock.patch.object(mod, "megakernel_can_run_graph", return_value=True),
+            self.assertLogs(mod.logger, level="WARNING") as logs,
+        ):
+            self.assertTrue(runner.can_run_graph(self._make_batch(8)))
+            self.assertFalse(runner.can_run_graph(self._make_batch(16)))
+            self.assertFalse(runner.can_run_graph(self._make_batch(32)))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("--cuda-graph-max-bs-decode", logs.output[0])
+
+
 if __name__ == "__main__":
     unittest.main()

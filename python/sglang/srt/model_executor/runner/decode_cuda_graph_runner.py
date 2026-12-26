@@ -1031,6 +1031,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.disable_padding
             else cuda_graph_bs <= self.max_bs
         )
+        if (
+            not is_bs_supported
+            and not self.disable_padding
+            and cuda_graph_bs > self.max_bs
+            and not getattr(self, "_warned_exceeded_max_bs", False)
+        ):
+            self._warned_exceeded_max_bs = True
+            logger.warning(
+                "Decode batch size (%d) exceeded cuda_graph_max_bs_decode (%d); "
+                "falling back to eager execution. Increase "
+                "--cuda-graph-max-bs-decode if GPU memory permits.",
+                cuda_graph_bs,
+                self.max_bs,
+            )
 
         if self.require_mlp_sync:
             is_bs_supported = (
