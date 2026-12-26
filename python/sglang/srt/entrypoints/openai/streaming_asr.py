@@ -30,10 +30,8 @@ class StreamingASRState:
     Parameters are model-specific and should be provided via the
     adapter's ``chunked_streaming_config``.
 
-    Known limitation: rollback uses str.split() which is ineffective
-    for CJK languages (no whitespace between words).
-    TODO: implement token-level rollback to handle all languages
-    correctly.
+    Rollback uses whitespace-separated words for spaced text and characters
+    for unspaced CJK text. ``unfixed_token_num`` is interpreted in those units.
     """
 
     chunk_size_sec: float
@@ -51,49 +49,63 @@ class StreamingASRState:
             return ""
         return self.emitted_text
 
-    def _record_emit(self, delta: str) -> str:
+    def _record_emit(self, delta: str, separator: str = " ") -> str:
         if delta:
             self.emitted_text = (
-                f"{self.emitted_text} {delta}".strip() if self.emitted_text else delta
+                f"{self.emitted_text}{separator}{delta}".strip()
+                if self.emitted_text
+                else delta
             )
         return delta
 
     def update(self, new_transcript: str) -> str:
         old_confirmed = self.confirmed_text
-        words = new_transcript.split()
-        if len(words) > self.unfixed_token_num:
-            self.confirmed_text = " ".join(words[: -self.unfixed_token_num])
+        units, separator = _split_rollback_units(new_transcript)
+        if len(units) > self.unfixed_token_num:
+            self.confirmed_text = separator.join(units[: -self.unfixed_token_num])
         else:
             self.confirmed_text = ""
         self.full_transcript = new_transcript
         self.chunk_index += 1
         if self.confirmed_text.startswith(old_confirmed):
-            return self._record_emit(self.confirmed_text[len(old_confirmed) :].strip())
-        # Model revised earlier text, use word level common prefix to avoid
+            return self._record_emit(
+                self.confirmed_text[len(old_confirmed) :].strip(), separator=separator
+            )
+        # Model revised earlier text, use unit-level common prefix to avoid
         # re-emitting already-sent content and cutting mid-word.
-        old_words = old_confirmed.split()
-        new_words = self.confirmed_text.split()
+        old_units, _ = _split_rollback_units(
+            old_confirmed, unspaced_cjk=separator == ""
+        )
+        new_units, _ = _split_rollback_units(
+            self.confirmed_text, unspaced_cjk=separator == ""
+        )
         common_count = 0
-        for ow, nw in zip(old_words, new_words):
-            if ow != nw:
+        for old_unit, new_unit in zip(old_units, new_units):
+            if old_unit != new_unit:
                 break
             common_count += 1
-        return self._record_emit(" ".join(new_words[common_count:]))
+        return self._record_emit(
+            separator.join(new_units[common_count:]), separator=separator
+        )
 
     def finalize(self) -> str:
-        confirmed_words = self.confirmed_text.split()
-        all_words = self.full_transcript.split()
-        # Use word level common prefix to handle punctuation differences
+        all_units, separator = _split_rollback_units(self.full_transcript)
+        confirmed_units, _ = _split_rollback_units(
+            self.confirmed_text, unspaced_cjk=separator == ""
+        )
+        # Use unit-level common prefix to handle punctuation differences
         # between intermediate chunks and the final full transcription.
         common_count = 0
-        for cw, aw in zip(confirmed_words, all_words):
-            if cw != aw:
+        for confirmed_unit, all_unit in zip(confirmed_units, all_units):
+            if confirmed_unit != all_unit:
                 break
             common_count += 1
         self.confirmed_text = self.full_transcript
-        if common_count == 0 and confirmed_words and all_words:
-            return self._record_emit(self.full_transcript)
-        return self._record_emit(" ".join(all_words[common_count:]))
+        if common_count == 0 and confirmed_units and all_units:
+            return self._record_emit(self.full_transcript, separator=separator)
+        return self._record_emit(
+            separator.join(all_units[common_count:]), separator=separator
+        )
 
 
 def split_audio_chunks(audio_data: bytes, chunk_size_sec: float) -> List[bytes]:
@@ -143,6 +155,31 @@ def _is_cjk(c: str) -> bool:
         or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
         or 0xFF00 <= cp <= 0xFFEF  # Halfwidth & Fullwidth Forms (fullwidth ASCII)
     )
+
+
+def _split_rollback_units(
+    text: str, *, unspaced_cjk: Optional[bool] = None
+) -> tuple[List[str], str]:
+    """Split text into rollback units without changing spaced-text behavior."""
+    if unspaced_cjk is None:
+        unspaced_cjk = any(_is_cjk(c) for c in text) and not any(
+            c.isspace() for c in text
+        )
+    if not unspaced_cjk:
+        return text.split(), " "
+
+    units = []
+    non_cjk_start = 0
+    for index, char in enumerate(text):
+        if not _is_cjk(char):
+            continue
+        if non_cjk_start < index:
+            units.append(text[non_cjk_start:index])
+        units.append(char)
+        non_cjk_start = index + 1
+    if non_cjk_start < len(text):
+        units.append(text[non_cjk_start:])
+    return units, ""
 
 
 def needs_space(prev: str, cur: str) -> bool:
