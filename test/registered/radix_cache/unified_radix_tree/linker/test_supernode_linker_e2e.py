@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import requests
@@ -21,13 +22,14 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=165, stage="extra-b", runner_config="2-gpu-gb300")
 
-MODEL = "Qwen/Qwen3-0.6B"
 PAGE_SIZE = 64
 PREFIX_LEN = 4096
+# The suffix and generated continuation fit in one uncached page.
+SUFFIX_LEN = 16
 OUTPUT_LEN = 32
 
 
-def _peer_config(directory, urls):
+def _fabric_peer_config(directory, urls, tp_size):
     # FABRIC uses mutually authenticated TCP even for peers on the same host.
     cert = f"{directory}/cert.pem"
     key = f"{directory}/key.pem"
@@ -42,13 +44,24 @@ def _peer_config(directory, urls):
         "transport": "nvlink_fabric",
         "tls": {"ca": cert, "certificate": cert, "private_key": key},
         "peers": {
-            url: [f"127.0.0.1:{find_available_port(35000 + 1000 * i)}"]
+            url: [
+                f"127.0.0.1:{find_available_port(35000 + 1000 * (i * tp_size + rank))}"
+                for rank in range(tp_size)
+            ]
             for i, url in enumerate(urls)
         },
     }
 
 
-class TestSupernodeLinkerE2E(CustomTestCase):
+class SupernodeLinkerE2EMixin:
+    model: str
+    tp_size = 1
+    extra_args = ()
+
+    @classmethod
+    def _peer_config(cls, directory):
+        return _fabric_peer_config(directory, cls.urls, cls.tp_size)
+
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory()
@@ -56,21 +69,26 @@ class TestSupernodeLinkerE2E(CustomTestCase):
         cls.urls = [
             f"http://127.0.0.1:{find_available_port(p)}" for p in (30000, 31000)
         ]
-        peer = _peer_config(directory.name, cls.urls)
-        for gpu, url in enumerate(cls.urls):
+        peer = cls._peer_config(directory.name)
+        print(f"Supernode L1 test: {cls.model}, TP{cls.tp_size}, {peer['transport']}")
+
+        def launch(worker):
+            url = cls.urls[worker]
             config = {
-                "model_id": MODEL,
+                "model_id": cls.model,
                 "domain": "l1-test",
                 "prefetch_policy": "wait_complete",
                 "peer": {**peer, "worker_url": url},
             }
             process = popen_launch_server(
-                MODEL,
+                cls.model,
                 url,
                 timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
                 other_args=[
                     "--base-gpu-id",
-                    str(gpu),
+                    str(worker * cls.tp_size),
+                    "--tp-size",
+                    str(cls.tp_size),
                     "--page-size",
                     str(PAGE_SIZE),
                     "--max-total-tokens",
@@ -85,9 +103,13 @@ class TestSupernodeLinkerE2E(CustomTestCase):
                     "supernode",
                     "--unified-cache-external-linker-config",
                     json.dumps(config),
+                    *cls.extra_args,
                 ],
             )
             cls.addClassCleanup(terminate_and_kill_process_tree, process)
+
+        with ThreadPoolExecutor(max_workers=len(cls.urls)) as pool:
+            list(pool.map(launch, range(len(cls.urls))))
 
     def _generate(self, url, prompt, peer_hint=None):
         payload = {
@@ -109,11 +131,13 @@ class TestSupernodeLinkerE2E(CustomTestCase):
         self.assertEqual(len(_extract_output_logprobs(result)), OUTPUT_LEN)
         return result
 
+    def _prompt(self, seed):
+        rng = np.random.default_rng(seed)
+        prompt = rng.integers(100, 10000, PREFIX_LEN + SUFFIX_LEN).tolist()
+        return prompt, None
+
     def _check_transfer(self, source, target, *, seed, local_prefix=0, peer_hint=None):
-        # Keep the last partial page uncached, including the generated continuation.
-        prompt = (
-            np.random.default_rng(seed).integers(100, 10000, PREFIX_LEN + 16).tolist()
-        )
+        prompt, answer = self._prompt(seed)
         cold = self._generate(source, prompt)
         self.assertEqual(cold["meta_info"]["cached_tokens"], 0)
         local = self._generate(source, prompt)
@@ -121,7 +145,7 @@ class TestSupernodeLinkerE2E(CustomTestCase):
             local["meta_info"]["cached_tokens_details"]["device"], PREFIX_LEN
         )
         if local_prefix:
-            partial = self._generate(target, prompt[: local_prefix + 16])
+            partial = self._generate(target, prompt[: local_prefix + SUFFIX_LEN])
             self.assertEqual(
                 partial["meta_info"]["cached_tokens_details"]["storage"], local_prefix
             )
@@ -134,6 +158,9 @@ class TestSupernodeLinkerE2E(CustomTestCase):
         )
         self.assertEqual(meta["cached_tokens_details"]["device"], local_prefix)
         self.assertEqual(remote["output_ids"], local["output_ids"])
+        if answer is not None:
+            self.assertEqual(cold["output_ids"], answer)
+            self.assertEqual(remote["output_ids"], answer)
         actual = _extract_output_logprobs(remote)
         expected = _extract_output_logprobs(local)
         np.testing.assert_allclose(actual, expected, rtol=0, atol=0.01)
@@ -145,7 +172,7 @@ class TestSupernodeLinkerE2E(CustomTestCase):
         # recomputation even if either worker still owns this prefix.
         _replay_and_compare_kl(
             base_url=source,
-            model_name=MODEL,
+            model_name=self.model,
             kl_threshold=0.03,
             replay_input_ids=[prompt + remote["output_ids"]],
             output_logprobs=[actual],
@@ -165,6 +192,10 @@ class TestSupernodeLinkerE2E(CustomTestCase):
         for url in self.urls:
             _flush_cache(url)
         self._check_transfer(*self.urls, seed=2, local_prefix=1024)
+
+
+class TestSupernodeLinkerE2E(SupernodeLinkerE2EMixin, CustomTestCase):
+    model = "Qwen/Qwen3-0.6B"
 
 
 if __name__ == "__main__":
