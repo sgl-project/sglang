@@ -9,10 +9,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv_cache_dtype import (
-    QUANT_MODE_MXFP4,
-    QUANT_MODE_MXFP8,
-)
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_MXFP4, QUANT_MODE_MXFP8
 from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
@@ -338,12 +335,10 @@ def resolve_sparse_kv_budget(
             index_head_dim=index_head_dim,
             page_size=page_size,
         )
-        if (
-            top_k != 2048
-            or context_len > 262144
-            or copy_sfa_query_heads not in (8, 16, 32, 64, 128)
-        ):
-            raise ValueError("Invalid FP8 KV geometry on arch35.")
+        if top_k != 2048 or copy_sfa_query_heads not in (8, 16, 32, 64, 128):
+            raise ValueError(
+                f"Invalid FP8 KV geometry on arch35: {top_k=}, {copy_sfa_query_heads=}."
+            )
     elif (
         kv_dtype != torch.bfloat16
         or kv_bytes_per_token
