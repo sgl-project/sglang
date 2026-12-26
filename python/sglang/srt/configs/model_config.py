@@ -1686,7 +1686,13 @@ class ModelConfig:
             text_config.layer_types = ["full_attention"]
             text_config.full_attention_interval = 1
 
-        if is_draft_model and self.hf_config.architectures[0] == "Qwen3MoeForCausalLM":
+        # STANDALONE runs the draft as a plain LLM and passes no target hidden
+        # states, which the MTP head needs.
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "Qwen3MoeForCausalLM"
+            and self.speculative_algorithm != "STANDALONE"
+        ):
             self.hf_config.architectures[0] = "Qwen3MoeForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
 
