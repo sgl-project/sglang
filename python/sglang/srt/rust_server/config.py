@@ -26,6 +26,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import tokenizer_metric_labels
 from sglang.srt.observability.request_logger import (
@@ -132,6 +133,7 @@ def _build_server_args(
         "kv_event_sources": scheduler.kv_events_publisher.local_kv_event_sources(
             kv_event_block_size
         ),
+        "kv_cache_bigram_keys": _kv_cache_bigram_keys(scheduler.tree_cache),
         # Private to this process: the listener reports only the gRPC stream.
         "kv_event_relay": scheduler.kv_events_publisher.local_kv_event_relay(
             kv_event_block_size
@@ -491,6 +493,16 @@ def _hicache_host_total_tokens(tree_cache: BasePrefixCache) -> Optional[int]:
         return None
     kv_entry = tree_cache.host_pool_group.entry_map.get(PoolName.KV)
     return None if kv_entry is None else kv_entry.host_pool.logical_size
+
+
+def _kv_cache_bigram_keys(tree_cache: Optional[BasePrefixCache]) -> Optional[bool]:
+    """Whether radix keys, and so KV event block hashes, are token pairs; the
+    tree's own flag, which drops EAGLE bigrams for recurrent-state trees."""
+    if isinstance(tree_cache, UnifiedRadixCache):
+        return tree_cache.tree_core.is_eagle
+    if isinstance(tree_cache, RadixCache):
+        return tree_cache.is_eagle
+    return None
 
 
 def _node_listeners(*, grpc_port: Optional[int]) -> List[Dict[str, Any]]:

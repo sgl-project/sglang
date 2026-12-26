@@ -732,6 +732,9 @@ pub struct DeploymentInfo {
     pub hicache_write_policy: Option<String>,
     pub hicache_host_total_tokens: Option<u64>,
     pub kv_event_sources: Vec<KvEventSource>,
+    /// Whether radix keys, and so KV event block hashes, are bigrams; `None`
+    /// when the cache backend does not report it.
+    pub kv_cache_bigram_keys: Option<bool>,
     /// The scheduler publisher's private PUB socket this listener relays as
     /// `sglang.api.v1.KvEvents`; set only when it publishes and gRPC is on. Reported
     /// only as gRPC's `grpc_kv_events_block_size`.
