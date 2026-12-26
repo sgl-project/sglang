@@ -3,3 +3,41 @@ title: NVIDIA GPUs
 ---
 
 Please refer to the [Installation Guide](../get-started/install) to get started with SGLang on NVIDIA GPUs.
+
+## A100 and other GPUs before SM89
+
+SGLang's newest kernels target SM90 (Hopper) and later. A100 (SM80) and A10 / A40 (SM86) lack three things those kernels assume: Triton's FP8 types (`tl.float8e4nv` needs SM89), DeepGEMM (SM90 and newer), and the SM90+ tensor-core paths. The points below are what to set, and what SGLang does on its own, on these GPUs.
+
+### Build sglang-kernel for your architecture only
+
+A source build compiles every supported architecture. To build only for the GPUs you run on, pass the list; it replaces the default set:
+
+```bash
+cd python/sglang/kernels/aot
+make build CMAKE_ARGS="-DSGL_KERNEL_CUDA_ARCHS=80"
+```
+
+Use `"80;86"` for a mixed A100 / A10 fleet. See the [sglang-kernel README](https://github.com/sgl-project/sglang/tree/main/python/sglang/kernels/aot) for the other build options.
+
+### FP8 data without Triton FP8 types
+
+Kernels that read or write `float8_e4m3fn` data (quantized activations, the DSA index-K cache, KV dequantization) go through raw bytes before SM89. This is automatic: the same kernels use Triton's native FP8 types from SM89 on, and the stored bytes are identical either way, so caches and checkpoints are interchangeable between GPU generations.
+
+### DSA models: the indexer logits backend
+
+The DSA k-pool indexer computes its logits with DeepGEMM, which does not exist below SM90. On these GPUs SGLang uses Triton kernels instead:
+
+```bash
+python -m sglang.launch_server --model-path <model> --dsa-paged-mqa-logits-backend triton
+```
+
+`auto` (the default) already selects `triton` on CUDA GPUs below SM90 and keeps DeepGEMM from SM90 on, so the flag is only needed to force the Triton backend on a newer GPU, for example to compare the two.
+
+### FlashInfer version
+
+SGLang compiles some kernels at run time against the headers of the installed FlashInfer package, whichever attention backend is in use. Images built for an older CUDA stack often carry an older FlashInfer; SGLang then stops with a message naming the installed and required versions the first time such a kernel is needed. Install the FlashInfer version pinned in `python/pyproject.toml`. `SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1` disables the check, at the risk of a compile error in the middle of serving.
+
+### What is not covered
+
+- DeepGEMM-only paths other than the k-pool indexer logits still need SM90 or newer.
+- FP8 weights are served through kernels written for SM89 and later; whether a given FP8 checkpoint runs on SM80 depends on the model's layers. Check the model's page under [Supported Models](../supported-models).
