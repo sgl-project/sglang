@@ -1268,6 +1268,71 @@ def relu2_masked_fwd_(input: torch.Tensor, masked_m: torch.Tensor) -> torch.Tens
     return input
 
 
+@triton.jit
+def _relu2_row_masked_kernel(
+    inp_ptr,
+    out_ptr,
+    ids_ptr,
+    N: tl.constexpr,
+    stride_in_m,
+    stride_out_m,
+    HAS_MASK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if HAS_MASK:
+        if tl.load(ids_ptr + row) < 0:
+            return
+    in_base = inp_ptr + row * stride_in_m
+    out_base = out_ptr + row * stride_out_m
+    for start in tl.static_range(0, N, BLOCK_N):
+        cols = start + tl.arange(0, BLOCK_N)
+        mask = cols < N
+        v = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        v = tl.maximum(v, 0.0)
+        tl.store(out_base + cols, (v * v).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def relu2_row_masked(
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    row_ids: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Compute squared ReLU over 2-D ``[rows, N]`` routed activations with optional row masking.
+
+    Unlike :func:`relu2_masked_fwd_`, which operates in-place on 3-D
+    ``[num_experts, max_m, N]`` slabs bounded by ``masked_m``, this op targets
+    flat ``[M * topk, N]`` Humming GEMM1 outputs. When ``row_ids`` is given
+    (length ``rows``, e.g., flattened EP-local ``topk_ids``), rows with
+    ``row_ids[r] < 0`` (routes belonging to non-local experts) return early
+    without loading ``inp[r]`` or storing ``out[r]``.
+    """
+    assert inp.ndim == 2 and out.shape == inp.shape
+    rows, cols = out.shape
+    if rows == 0 or cols == 0:
+        return out
+    if row_ids is not None:
+        ids_flat = row_ids.contiguous().view(-1)
+        assert ids_flat.numel() == rows, (
+            f"row_ids length {ids_flat.numel()} does not match rows {rows}"
+        )
+    else:
+        ids_flat = inp
+    block_n = 1024 if cols >= 1024 else triton.next_power_of_2(cols)
+    _relu2_row_masked_kernel[(rows,)](
+        inp,
+        out,
+        ids_flat,
+        N=cols,
+        stride_in_m=inp.stride(0),
+        stride_out_m=out.stride(0),
+        HAS_MASK=row_ids is not None,
+        BLOCK_N=block_n,
+        num_warps=8,
+    )
+    return out
+
+
 _FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 
@@ -1505,6 +1570,41 @@ def _weighted_route_sum_kernel(
 
 
 @triton.jit
+def _fused_masked_expert_rmsnorm_weighted_sum_kernel(
+    eo,
+    ids,
+    rw,
+    sc,
+    out,
+    stride_out_m,
+    eps,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    N_EXP: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    tok, cols = tl.program_id(0).to(tl.int64), tl.arange(0, BLOCK_H)
+    cmask, acc = cols < H, tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in tl.static_range(TOPK):
+        r = tok * TOPK + slot
+        exp = tl.load(ids + r)
+        if exp >= 0 and exp < N_EXP:
+            v = tl.load(eo + r * H + cols, mask=cmask, other=0.0).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(v * v, axis=0) / H + eps)
+            s = tl.load(sc + exp.to(tl.int64) * H + cols, mask=cmask, other=0.0).to(
+                tl.float32
+            )
+            # Match two-kernel rounding to eo.dtype before route weighting.
+            normed = (v * rstd * s).to(eo.dtype.element_ty).to(tl.float32)
+            acc += normed * tl.load(rw + r).to(tl.float32)
+    tl.store(
+        out + tok * stride_out_m + cols,
+        acc.to(out.dtype.element_ty),
+        mask=cmask,
+    )
+
+
+@triton.jit
 def _expert_rmsnorm_weighted_sum_indexed_kernel(
     rows_ptr,
     route_index_ptr,
@@ -1597,6 +1697,26 @@ def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
         return out
     bh = triton.next_power_of_2(h)
     nw, ids, sc = 16 if bh >= 4096 else 8, ids.contiguous(), sc.contiguous()
+    if (
+        _is_cuda
+        and eo.is_cuda
+        and torch.cuda.get_device_capability(eo.device) == (9, 0)
+    ):
+        _fused_masked_expert_rmsnorm_weighted_sum_kernel[(nt,)](
+            eo,
+            ids,
+            rw.contiguous(),
+            sc,
+            out,
+            out.stride(0),
+            eps,
+            h,
+            topk,
+            sc.shape[0],
+            bh,
+            num_warps=nw,
+        )
+        return out
     a1 = (eo, ids, sc, eps, h, sc.shape[0], bh)
     _expert_rms_norm_inplace_kernel[(nt * topk,)](*a1, num_warps=nw)
     _weighted_route_sum_kernel[(nt,)](

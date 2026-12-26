@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import replace
 from functools import lru_cache
@@ -65,11 +66,15 @@ from sglang.srt.utils import (
     is_hip,
     is_sail,
     is_xpu,
+    log_info_on_rank0,
     round_up,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
+
+logger = logging.getLogger(__name__)
+_LOGGED_SM90_MARLIN_FALLBACK = False
 
 # Serialized MXFP4 scales use raw UE8M0 bytes. Keep fresh parameters valid for
 # post-load transforms and dummy initialization; 127 is the neutral scale (1.0).
@@ -921,8 +926,53 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 and not get_platform().is_sm120
             ):
                 raise RuntimeError("MXFP4 Marlin requires SM90+.")
-            # On CUDA, create_weights always registers a w13 bias (zeros when
-            # the checkpoint has none), and the Marlin path passes it on.
+            if self.use_marlin and not self.use_deepgemm_mxfp4_w4a16_valu:
+                # CUDA Mxfp4MoEMethod registers bias placeholders unconditionally;
+                # drop them when the layer has no checkpoint biases (incl. dummy loads)
+                # or when checkpoint bias tensors are all zero so Marlin/Humming skip bias ops.
+                for bias_name in ("w13_weight_bias", "w2_weight_bias"):
+                    bias = getattr(layer, bias_name, None)
+                    if bias is not None and (
+                        not getattr(self, "with_bias", False)
+                        or not bool(bias.any().item())
+                    ):
+                        delattr(layer, bias_name)
+
+            global _LOGGED_SM90_MARLIN_FALLBACK
+            if (
+                self.use_marlin
+                and not self.use_deepgemm_mxfp4_w4a16_valu
+                and get_platform().is_sm90
+            ):
+                if envs.SGLANG_MXFP4_SM90_HUMMING.get():
+                    from sglang.srt.layers.quantization.mxfp4_humming_sm90_moe import (
+                        is_humming_mxfp4_sm90_supported,
+                        prepare_mxfp4_layer_for_humming,
+                    )
+
+                    if is_humming_mxfp4_sm90_supported(layer, self):
+                        prepare_mxfp4_layer_for_humming(
+                            layer,
+                            getattr(self, "hidden_size", layer.hidden_size),
+                            getattr(
+                                self,
+                                "intermediate_size_per_partition",
+                                layer.intermediate_size_per_partition,
+                            ),
+                        )
+                        return
+                    if not _LOGGED_SM90_MARLIN_FALLBACK:
+                        _LOGGED_SM90_MARLIN_FALLBACK = True
+                        log_info_on_rank0(
+                            logger,
+                            f"Using plain Marlin for SM90 MXFP4 MoE (first fallback layer: {getattr(self, 'prefix', '')}).",
+                        )
+                elif not _LOGGED_SM90_MARLIN_FALLBACK:
+                    _LOGGED_SM90_MARLIN_FALLBACK = True
+                    log_info_on_rank0(
+                        logger,
+                        "Using plain Marlin for SM90 MXFP4 MoE (SGLANG_MXFP4_SM90_HUMMING=0).",
+                    )
             if not check_moe_marlin_supports_layer(
                 layer, 32, allow_tile_padding=True, has_w13_bias=True
             ):
@@ -2033,11 +2083,25 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.runner.run(dispatch_output, quant_info)
 
     def _apply_marlin(self, layer, dispatch_output):
-        """MXFP4 x BF16 MoE via the Marlin runner. The quant_info (incl. the
-        dispatcher's EP mapping) is shared with
+        """MXFP4 x BF16 MoE via Humming SM90 W4A16 (when enabled) or the Marlin runner.
+
+        The quant_info (incl. the dispatcher's EP mapping) is shared with
         :class:`~sglang.srt.layers.quantization.mxfp4_marlin_moe.Mxfp4MarlinMoEMethod`;
         only the input padding is local (``hidden_size`` is pre-rounded to the
-        Marlin-padded width at create_weights)."""
+        Marlin-padded width at create_weights).
+        """
+        if getattr(layer, "_use_humming_mxfp4", False):
+            from sglang.srt.layers.quantization.mxfp4_humming_sm90_moe import (
+                apply_humming_mxfp4_moe,
+            )
+
+            return apply_humming_mxfp4_moe(
+                layer,
+                dispatch_output,
+                getattr(self, "hidden_size", layer.hidden_size),
+                getattr(self, "hidden_pad", 0),
+            )
+
         from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
             build_marlin_moe_quant_info,
         )
