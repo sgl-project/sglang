@@ -288,6 +288,8 @@ register_op(
     spec.CUDA_SM100_OR_SM103,
     module="linear.gdn_replayssm_verify_cuda",
 )
+# tcgen05 scoring; built and checked on SM100 and SM103.
+register_op("attention.qsa_prefill_topk", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op(
     "attention.deep_select_topk",
     KernelBackend.JIT,
