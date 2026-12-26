@@ -117,6 +117,7 @@ class LRUFileEvictor:
         # suffixed_key -> file size in bytes; oldest at the front.
         self._lru: OrderedDict[str, int] = OrderedDict()
         self._pending_writes: set[str] = set()
+        self._lru_removals = 0
         self._total_bytes = 0
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -289,6 +290,7 @@ class LRUFileEvictor:
             self._pending_writes.discard(suffixed_key)
             if size is not None:
                 self._total_bytes -= size
+                self._lru_removals += 1
 
     def touch(
         self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None
@@ -300,16 +302,30 @@ class LRUFileEvictor:
         """
         if not self._eviction_enabled:
             return
+        removals_before_stat = None
         if size is None:
             with self._lock:
                 if suffixed_key in self._lru:
                     self._lru.move_to_end(suffixed_key, last=True)
                     return
+                removals_before_stat = self._lru_removals
             try:
                 size = os.path.getsize(tensor_path)
             except OSError:
                 return
         with self._lock:
+            if removals_before_stat is not None:
+                # Prefer a writer's reservation or committed size to the reader's stat.
+                if suffixed_key in self._lru:
+                    self._lru.move_to_end(suffixed_key, last=True)
+                    return
+                # The key could have been tracked and then removed while stat ran.
+                # Recheck under the lock before adopting the old file size.
+                if self._lru_removals != removals_before_stat:
+                    try:
+                        size = os.path.getsize(tensor_path)
+                    except OSError:
+                        return
             previous = self._lru.pop(suffixed_key, None)
             if previous is not None:
                 self._total_bytes -= previous
@@ -331,6 +347,7 @@ class LRUFileEvictor:
             if size is None:
                 return False
             self._total_bytes -= size
+            self._lru_removals += 1
             return True
 
     def clear_storage(self) -> bool:
@@ -375,6 +392,7 @@ class LRUFileEvictor:
                         except OSError:
                             pass
             self._lru = remaining
+            self._lru_removals += 1
             self._pending_writes.clear()
             self._total_bytes = sum(remaining.values())
             self._draining = False
@@ -519,6 +537,7 @@ class LRUFileEvictor:
         if self._on_evict is not None:
             self._on_evict(evict_stem)
         self._total_bytes -= evict_size
+        self._lru_removals += 1
         return "evicted", freed
 
     def _evict_while(self, should_continue, max_entries: Optional[int] = None) -> int:
