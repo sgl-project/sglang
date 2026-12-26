@@ -96,6 +96,13 @@ def test_invalid_blocks_and_param_filtering():
     ("schema", "raw", "expected"),
     [
         ({}, "2", "2"),
+        ({"const": 0}, "0", 0),
+        ({"const": 2}, "3", 3),  # Infer the type without replacing the emitted value.
+        ({"const": None}, "null", None),
+        ({"const": False}, "false", False),
+        ({"const": "0"}, "0", "0"),
+        ({"const": {"enabled": True}}, '{"enabled":true}', {"enabled": True}),
+        ({"anyOf": [{"const": "5"}, {"type": "null"}]}, "5", "5"),
         ({"type": "string"}, "[1,2,3]", "[1,2,3]"),
         ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "5", 5),
         ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "5", "5"),

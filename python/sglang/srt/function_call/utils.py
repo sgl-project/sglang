@@ -621,7 +621,7 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
     Supports complex JSON Schema structures including:
     - Direct type field (including type arrays)
     - anyOf/oneOf: parameter can be any of multiple types
-    - enum: parameter must be one of enum values
+    - enum or const: infer the type from the allowed values
     - allOf: parameter must satisfy all type definitions
     - properties: inferred as object type
     - items: inferred as array type
@@ -671,8 +671,10 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
                 # Otherwise return first type
                 return types[0]
 
-    # Priority 3: Handle enum (infer type from enum values)
+    # Priority 3: For type inference, const is a single-value enum.
     enum = schema.get("enum")
+    if "enum" not in schema and "const" in schema:
+        enum = [schema["const"]]
     if isinstance(enum, list):
         enum_types = set(_enum_value_types(enum))
         return enum_types.pop() if len(enum_types) == 1 else "string"
