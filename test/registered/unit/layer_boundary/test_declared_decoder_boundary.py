@@ -45,6 +45,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import ForwardFlags
 from sglang.test.boundary_fixtures import (
     Norm,
+    build_stages,
     finish_exit,
     make_test_stages,
     parallel_of,
@@ -383,6 +384,11 @@ class TestInputScatteredAttention(CustomTestCase):
         torch.testing.assert_close(out, 2 * hidden[2:])
 
     def test_prepare_attn_completes_the_scattered_input(self):
+        for group in (SumGroup.ATTN_TP, SumGroup.TP):
+            with self.subTest(group=group):
+                self._check_scattered_input(group)
+
+    def _check_scattered_input(self, head_group):
         scattered = []
         group = SimpleNamespace(
             name="tp",
@@ -393,7 +399,12 @@ class TestInputScatteredAttention(CustomTestCase):
         parallel = parallel_of(
             attn_dp=1, attn_tp=2, enable_attn_tp_input_scattered=True, tp_group=group
         )
-        communicator = build(layer_case(1, 3), parallel)
+        with planning(parallel):
+            attn, _ = build_stages(
+                (declare_attn(tp_group=head_group), Norm()),
+                (declare_ffn(), Norm()),
+                previous=declare_ffn(),
+            )
         with (
             patch_communicator("get_parallel", lambda: parallel),
             patch_communicator(
@@ -409,7 +420,7 @@ class TestInputScatteredAttention(CustomTestCase):
             patch_communicator("tp_gather", lambda h, fb: torch.cat([h, h])),
         ):
             hidden, residual = prepare_input(
-                communicator.attn,
+                attn,
                 torch.ones(4, HIDDEN),
                 torch.full((4, HIDDEN), 3.0),
                 None,

@@ -20,12 +20,17 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.srt.distributed import (
-    tensor_model_parallel_all_reduce,
-)
 from sglang.srt.eplb.expert_distribution import ExpertDistributionRecorder
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.layer_boundary import (
+    SumGroup,
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -82,7 +87,6 @@ class HunYuanMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         bias: bool = False,
         prefix: str = "",
-        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -98,7 +102,7 @@ class HunYuanMLP(nn.Module):
             bias=bias,
             quant_config=quant_config,
             prefix=f"{prefix}.down_proj",
-            reduce_results=reduce_results,
+            reduce_results=False,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -121,11 +125,11 @@ class HunYuanSparseMoeBlock(nn.Module):
         layer_id: int = -1,
     ):
         super().__init__()
-        self.tp_size = get_parallel().tp_size
+        tp_size = get_parallel().tp_size
 
-        if self.tp_size > config.num_experts:
+        if tp_size > config.num_experts:
             raise ValueError(
-                f"Tensor parallel size {self.tp_size} is greater than "
+                f"Tensor parallel size {tp_size} is greater than "
                 f"the number of experts {config.num_experts}."
             )
 
@@ -180,7 +184,6 @@ class HunYuanSparseMoeBlock(nn.Module):
                 intermediate_size=config.intermediate_size * num_shared_expert,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
-                reduce_results=False,
             )
         else:
             self.shared_mlp = None
@@ -200,8 +203,6 @@ class HunYuanSparseMoeBlock(nn.Module):
         final_hidden_states = self.experts(hidden_states, topk_output)
         if shared_output is not None:
             final_hidden_states = final_hidden_states + shared_output
-        if self.tp_size > 1:
-            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
 
         return final_hidden_states.view(orig_shape)
 
@@ -303,6 +304,7 @@ class HunYuanAttention(nn.Module):
             output_size=hidden_size,
             bias=bias,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=f"{prefix}.o_proj",
         )
 
@@ -336,8 +338,8 @@ class HunYuanAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        kv_states: Optional[Tuple[torch.Tensor]] = None,
-    ) -> torch.Tensor:
+        kv_states: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.attention_type == "self":
             qkv, _ = self.qkv_proj(hidden_states)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -420,7 +422,8 @@ class HunYuanDecoderLayer(nn.Module):
             attention_type=attention_type,
             layer_id=layer_id,
         )
-        if _is_moe(config):
+        sparse = _is_moe(config)
+        if sparse:
             self.mlp = HunYuanSparseMoeBlock(
                 config=config,
                 quant_config=quant_config,
@@ -440,31 +443,37 @@ class HunYuanDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (declare_attn(tp_group=SumGroup.TP), self.input_layernorm),
+            (
+                declare_ffn(
+                    sparse=sparse,
+                    next_layer_sparse=sparse,
+                    dense_tp_size=get_parallel().tp_size,
+                ),
+                self.post_attention_layernorm,
+            ),
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        residual: Optional[torch.Tensor],
-        kv_states: Optional[Tuple[torch.Tensor]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # Self Attention
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        kv_states: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         hidden_states, ori_kv_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
             kv_states=kv_states,
         )
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
 
-        # Fully Connected
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         hidden_states = self.mlp(hidden_states)
-        return hidden_states, residual, ori_kv_states
+        return self.ffn_boundary.finish(hidden_states, forward_batch), ori_kv_states
 
 
 class HunYuanModel(nn.Module):
@@ -485,17 +494,17 @@ class HunYuanModel(nn.Module):
             config.hidden_size,
         )
 
-        self.layers = nn.ModuleList(
-            [
-                HunYuanDecoderLayer(
-                    config=config,
-                    layer_id=layer_id,
-                    quant_config=quant_config,
-                    # prefix=prefix
-                )
-                for layer_id in range(config.num_hidden_layers)
-            ]
-        )
+        with layer_stack():
+            self.layers = nn.ModuleList(
+                [
+                    HunYuanDecoderLayer(
+                        config=config,
+                        layer_id=layer_id,
+                        quant_config=quant_config,
+                    )
+                    for layer_id in range(config.num_hidden_layers)
+                ]
+            )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -513,19 +522,13 @@ class HunYuanModel(nn.Module):
             hidden_states = input_embeds
         else:
             hidden_states = self.get_input_embeddings(input_ids)
-        residual = None
-
+        residual_batch.start(forward_batch)
+        kv_states = None
         for layer in self.layers:
-            hidden_states, residual, _ = layer(
-                positions,
-                hidden_states,
-                forward_batch,
-                residual,
-                None,
+            hidden_states, kv_states = layer(
+                positions, hidden_states, forward_batch, kv_states=kv_states
             )
-
-        hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+        return residual_batch.final_norm(hidden_states, forward_batch, self.norm)
 
 
 class HunYuanMoEV1ForCausalLM(nn.Module):

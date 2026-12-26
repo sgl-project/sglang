@@ -805,10 +805,10 @@ def _resolve_stage(
     )
     if (
         tp_group is SumGroup.TP
-        and sp
+        and (sp or scattered)
         and get_parallel().attn_tp_size == get_parallel().tp_size
     ):
-        # The compute gathers and reduce-scatters over the one TP group.
+        # Both input layouts gather over the same group that partitions heads.
         tp_group = SumGroup.ATTN_TP
     if tp_group is SumGroup.TP:
         parallel = get_parallel()

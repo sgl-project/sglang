@@ -14,12 +14,15 @@
 
 """Inference-only HunyuanV3 NextN (MTP) Speculative Decoding."""
 
+from copy import copy
 from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.layers.layer_boundary import layer_stack
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -58,18 +61,17 @@ class HYV3ModelNextN(nn.Module):
 
         self.alt_stream = get_stream("alt") if is_cuda() else None
 
-        # Force MoE for the MTP layer: first_k_dense_replace=1 would make
-        # layer_id=0 pick a dense MLP instead of MoE, so override it.
-        orig_first_k = getattr(config, "first_k_dense_replace", 0)
-        config.first_k_dense_replace = 0
-        self.decoder = HYV3DecoderLayer(
-            config=config,
-            layer_id=0,
-            quant_config=quant_config,
-            prefix=f"{prefix}.decoder",
-            alt_stream=self.alt_stream,
-        )
-        config.first_k_dense_replace = orig_first_k
+        # The draft's layer zero is sparse even when the target starts dense.
+        draft_config = copy(config)
+        draft_config.first_k_dense_replace = 0
+        with layer_stack():
+            self.decoder = HYV3DecoderLayer(
+                config=draft_config,
+                layer_id=0,
+                quant_config=quant_config,
+                prefix=f"{prefix}.decoder",
+                alt_stream=self.alt_stream,
+            )
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -98,15 +100,15 @@ class HYV3ModelNextN(nn.Module):
                 )
             )
 
-        residual = None
-        hidden_states, residual = self.decoder(
-            positions, hidden_states, forward_batch, residual
+        residual_batch.start(forward_batch)
+        hidden_states = self.decoder(positions, hidden_states, forward_batch)
+        if forward_batch.forward_mode.is_idle():
+            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
+            residual_batch.clear(forward_batch)
+            return hidden_states
+        return residual_batch.final_norm(
+            hidden_states, forward_batch, self.shared_head.norm
         )
-
-        if not forward_batch.forward_mode.is_idle():
-            hidden_states, _ = self.shared_head.norm(hidden_states, residual)
-
-        return hidden_states
 
 
 class HYV3ForCausalLMNextN(nn.Module):
