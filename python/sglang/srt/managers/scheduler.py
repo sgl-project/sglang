@@ -5647,6 +5647,18 @@ class Scheduler(
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
+        # SGLANG_1093_DECODE_PREFER_V2
+        # On NPU only: while speculative decode is running and mixed chunk is
+        # off, defer new prefills so multi-turn TPOT stays stable. CUDA keeps
+        # the existing prefill admission path.
+        if (
+            self.device == "npu"
+            and not self.spec_algorithm.is_none()
+            and not self.is_mixed_chunk
+            and not running_batch.is_empty()
+        ):
+            return None, running_batch
+
         waiting_held_rows = self._count_waiting_held_rows()
         if not self._prepare_prefill_admission(
             running_batch=running_batch, waiting_held_rows=waiting_held_rows
