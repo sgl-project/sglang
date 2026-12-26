@@ -216,9 +216,7 @@ def suppress_other_loggers():
 
 
 def rank0_log(msg: str):
-    from sglang.srt.distributed import (
-        model_parallel_is_initialized,
-    )
+    from sglang.srt.distributed import model_parallel_is_initialized
 
     if not model_parallel_is_initialized() or get_parallel().tp_rank == 0:
         logger.info(msg)
@@ -281,7 +279,7 @@ def print_info_once(msg: str) -> None:
 def log_info_on_rank0(logger, msg):
 
     try:
-        if torch.distributed.is_initialized() and get_parallel().tp_rank == 0:
+        if not torch.distributed.is_initialized() or get_parallel().tp_rank == 0:
             logger.info(msg)
     except Exception as e:
         if torch.distributed.is_initialized():
@@ -298,7 +296,7 @@ def log_debug_on_rank0(logger, msg):
     """
 
     try:
-        if torch.distributed.is_initialized() and get_parallel().tp_rank == 0:
+        if not torch.distributed.is_initialized() or get_parallel().tp_rank == 0:
             logger.debug(msg)
     except Exception as e:
         if torch.distributed.is_initialized():
