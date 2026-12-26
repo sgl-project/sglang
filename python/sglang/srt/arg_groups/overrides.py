@@ -940,10 +940,12 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         return declared
 
     if get_platform().is_hip:
+        # The Triton DSA kernels do not take the tail tokens of index_kpool > 1.
+        default = "tilelang" if get_dsa_index_kpool(hf_config) > 1 else "triton"
         if not user_set_prefill:
-            declared["dsa_prefill_backend"] = "triton"
+            declared["dsa_prefill_backend"] = default
         if not user_set_decode:
-            declared["dsa_decode_backend"] = "triton"
+            declared["dsa_decode_backend"] = default
     elif kv_cache_dtype == "fp8_e4m3":
         # Blackwell FP8 defaults to trtllm; Hopper FP8 to flashmla_kv.
         default = "trtllm" if major >= 10 else "flashmla_kv"
