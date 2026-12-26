@@ -1477,10 +1477,35 @@ def install_megakernel(
     if not tensor_verify:
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
+    _install_spec(
+        model=model,
+        spec=spec,
+        hf_config=hf_config,
+        capture_tail_hooks=capture_tail_hooks,
+        is_draft=is_draft,
+        tokens=tokens,
+        tensor_verify=tensor_verify,
+    )
 
+
+def _install_spec(
+    *,
+    model: torch.nn.Module,
+    spec: MegakernelSpec,
+    hf_config: PretrainedConfig,
+    capture_tail_hooks: list[Callable[..., None]],
+    is_draft: bool,
+    tokens: int,
+    tensor_verify: bool,
+) -> None:
     binding = _binding_class(hf_config.architectures, kind=spec.binding)(
         model=model, role="draft" if is_draft else "target"
     )
+    tensor_entry = None
+    if tensor_verify:
+        tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
+        if not _tensor_verify_serves_aux_stream(tensor_entry, spec_name=spec.name):
+            return
     context = BuildContext(
         widths=_kimi_build_widths(
             spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
@@ -1490,9 +1515,7 @@ def install_megakernel(
         binding=None if tokens > 1 and spec.tensor_verify_binding_kind else binding,
     )
     start, free_before = time.perf_counter(), torch.cuda.mem_get_info()[0]
-    tensor_entry = None
     if tensor_verify:
-        tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
         weights = tensor_entry.weights_view(
             int(get_model().context_length), query_width=tokens
         )
@@ -1725,6 +1748,7 @@ BINDING_KINDS: Mapping[str, type] = MappingProxyType(
 
 # Tensor-entry kind (a spec's tensor_verify_binding_kind or a build's
 # tensor_binding_kind) -> "module:class" of its host adapter, imported lazily.
+# A tensor-verify adapter exposes aux_hidden_stream and aux_stream_supported.
 TENSOR_ENTRY_KINDS: Mapping[int, str] = MappingProxyType(
     {
         31: "sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding"
@@ -1739,6 +1763,19 @@ def _decode_entry_kind(built: BuiltMegakernel) -> int:
     return (
         built.tensor_binding_kind if isinstance(built, SupportsDecodeTensorEntry) else 0
     )
+
+
+def _tensor_verify_serves_aux_stream(tensor_entry: Any, *, spec_name: str) -> bool:
+    stream = tensor_entry.aux_hidden_stream
+    megakernel_agree(stream, what=f"DSPARK aux hidden stream for {spec_name}")
+    if not tensor_entry.aux_stream_supported:
+        logger.info(
+            "NVIDIA megakernel: %s does not support the %r aux stream; "
+            "keeping standard forward and CUDA graphs",
+            spec_name,
+            stream,
+        )
+    return tensor_entry.aux_stream_supported
 
 
 def _tensor_entry(kind: int, binding: MegakernelBinding) -> Any:
