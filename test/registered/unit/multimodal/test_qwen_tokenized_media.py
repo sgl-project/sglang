@@ -580,6 +580,51 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertIsNotNone(hf.tokenizer.backend_tokenizer.padding)
         self.assertEqual(prompt_ids, hf.tokenizer.encode(prompt))
 
+    def test_epd_video_placeholders(self):
+        hf, processor = self._make_image_processor()
+        for prompt in (
+            [VIDEO],
+            [VIDEO, EOS, VIDEO],
+            [EOS, VIDEO, VIDEO],
+            [START, VIDEO, END, EOS],
+        ):
+            with self.subTest(prompt=prompt):
+                count = prompt.count(VIDEO)
+                reference = hf(
+                    text="".join(TOKEN_TEXT[token] for token in prompt),
+                    videos=[torch.zeros(4, 3, 64, 64, dtype=torch.uint8)] * count,
+                    video_metadata=[
+                        {
+                            "fps": 2.0,
+                            "total_num_frames": 4,
+                            "frames_indices": [0, 1, 2, 3],
+                        }
+                        for _ in range(count)
+                    ],
+                    do_sample_frames=False,
+                    do_resize=False,
+                    add_special_tokens=False,
+                    return_tensors="pt",
+                )
+                expected = reference["input_ids"][0].tolist()
+                positions = [i for i, token in enumerate(expected) if token == VIDEO]
+                rows = torch.arange(len(positions), dtype=torch.float32).unsqueeze(1)
+                output = processor.get_validated_mm_data(
+                    prompt,
+                    {Modality.VIDEO: rows},
+                    video_grid_thw=reference["video_grid_thw"],
+                    video_timestamps=[[0.25, 1.25]] * count,
+                )
+                self.assertEqual(output.input_ids, expected)
+                # Two temporal patches per video, each with four merged tokens.
+                self.assertEqual(len(output.mm_items), 2 * count)
+                for i, item in enumerate(output.mm_items):
+                    start = positions[4 * i]
+                    self.assertEqual(item.offsets, [(start, start + 3)])
+                    torch.testing.assert_close(
+                        item.precomputed_embeddings, rows[4 * i : 4 * i + 4]
+                    )
+
     def test_epd_image_identity_tracks_its_own_mrope_grid(self):
         _, processor = self._make_image_processor()
 

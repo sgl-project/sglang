@@ -430,74 +430,49 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         modality_list = []
         cur_idx = 0
 
-        vision_start_indices = []
-        for i in range(len(prompt) - 1):
-            if img_token_id is not None and prompt[i + 1] == img_token_id:
-                vision_start_indices.append((i, Modality.IMAGE))
-            elif video_token_id is not None and prompt[i + 1] == video_token_id:
-                vision_start_indices.append((i, Modality.VIDEO))
-
         img_idx = 0
         video_idx = 0
-        for mm_start_idx, modality in vision_start_indices:
-            modality_list.append(modality)
-            video_tokens = None
-            if modality == Modality.IMAGE:
-                mm_token_num = img_grid_thw[img_idx].prod() // (spatial_merge_size**2)
-                mm_token_id = img_token_id
+        for i, token in enumerate(prompt):
+            if token != img_token_id and token != video_token_id:
+                continue
+
+            # Replace only the placeholder. A video can be the first token
+            # or immediately follow another video without a vision wrapper.
+            if token == img_token_id and i == cur_idx:
+                # Unlike video frames, images rely on a prefix in the prompt.
+                raise ValueError("Missing prefix before Qwen image placeholder")
+            input_ids.extend(prompt[cur_idx:i])
+            cur_idx = i + 1
+            if token == img_token_id:
+                num_tokens = img_grid_thw[img_idx].prod() // (spatial_merge_size**2)
+                start = len(input_ids)
+                input_ids.extend([img_token_id] * num_tokens)
+                offsets.append((start, len(input_ids) - 1))
+                modality_list.append(Modality.IMAGE)
                 img_idx += 1
-            elif modality == Modality.VIDEO:
-                curr_timestamps = video_timestamps[video_idx]
-                num_frames = video_grid_thw[video_idx][0]
-                frame_seqlen = video_grid_thw[video_idx][1:].prod().item() // (
-                    spatial_merge_size**2
-                )
-                video_tokens = []
-                _current_offset = len(input_ids) + mm_start_idx + 1 - cur_idx
-                # take single frame as one mm_item
-                for frame_idx in range(num_frames):
-                    if frame_idx > 0:
-                        modality_list.append(Modality.VIDEO)
-                    curr_time = curr_timestamps[frame_idx]
-                    timestamp_text = f"<{curr_time:.1f} seconds>"
-                    timestamp_tokens = self._processor.tokenizer.encode(
+                continue
+
+            grid = video_grid_thw[video_idx]
+            frame_seqlen = grid[1:].prod().item() // (spatial_merge_size**2)
+            timestamps = video_timestamps[video_idx]
+            video_idx += 1
+            for frame_idx in range(grid[0]):
+                timestamp_text = f"<{timestamps[frame_idx]:.1f} seconds>"
+                input_ids.extend(
+                    self._processor.tokenizer.encode(
                         timestamp_text, add_special_tokens=False
                     )
-                    video_tokens.extend(timestamp_tokens)
-                    _current_offset += len(timestamp_tokens)
-                    if vision_start_token_id is not None:
-                        video_tokens.append(vision_start_token_id)
-                        _current_offset += 1
-                    video_tokens.extend([video_token_id] * frame_seqlen)
-                    if vision_end_token_id is not None:
-                        video_tokens.append(vision_end_token_id)
-                    offsets.append(
-                        (_current_offset, _current_offset + frame_seqlen - 1)
-                    )
-                    _current_offset += (
-                        frame_seqlen + 1
-                        if vision_end_token_id is not None
-                        else frame_seqlen
-                    )  # for vision_end_token_id
-                mm_token_num = len(video_tokens)
-                mm_token_id = None
-                video_idx += 1
-            else:
-                logger.warning(
-                    f"{modality} modality is not supported for qwen3_vl models with timestamps."
                 )
-                continue
-            assert cur_idx <= mm_start_idx
-            input_ids.extend(prompt[cur_idx : mm_start_idx + 1])
-            if modality == Modality.VIDEO:
-                input_ids.extend(video_tokens)
-            else:
-                mm_offset_start = len(input_ids)
-                input_ids.extend([mm_token_id] * mm_token_num)
-                offsets.append((mm_offset_start, len(input_ids) - 1))
-            cur_idx = mm_start_idx + 2  # jump to vision_end_id
-        else:
-            input_ids.extend(prompt[cur_idx:])
+                if vision_start_token_id is not None:
+                    input_ids.append(vision_start_token_id)
+                start = len(input_ids)
+                input_ids.extend([video_token_id] * frame_seqlen)
+                offsets.append((start, len(input_ids) - 1))
+                modality_list.append(Modality.VIDEO)
+                if vision_end_token_id is not None:
+                    input_ids.append(vision_end_token_id)
+
+        input_ids.extend(prompt[cur_idx:])
 
         return input_ids, offsets, modality_list
 
