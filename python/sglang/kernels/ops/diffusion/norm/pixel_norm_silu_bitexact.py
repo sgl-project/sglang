@@ -164,4 +164,134 @@ def pixel_norm_silu(x: torch.Tensor, eps: float, out: torch.Tensor) -> torch.Ten
     return out
 
 
-__all__ = ["can_use_pixel_norm_silu", "pixel_norm_silu"]
+# --------------------------------------------------------------------------- #
+# 2-D audio variant: NCHW ``(B, C, T, F)`` in, padded NCHW buffer out.
+#
+# The LTX audio VAE runs the same ``conv(silu(x / sqrt(mean(x**2, dim=1) + eps)))``
+# chain on a causal ``Conv2d``: the activation is fp32 under autocast (or fp32
+# throughout), the eager chain pads it (zero fill + copy) and the conv's
+# autocast then casts the padded fp32 tensor to bf16. The kernel writes the
+# bf16 body straight into the padded buffer, exactly like the 5-D variant
+# writes the channels_last_3d body.
+# --------------------------------------------------------------------------- #
+
+
+@triton.jit
+def _finish_kernel_2d(
+    x_ptr,
+    mean_sq_ptr,
+    out_ptr,
+    n_rows,
+    out_chan_stride,
+    out_row0,
+    frame_w,
+    out_frame_w,
+    eps,
+    CHANNELS: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    row_ids = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    col_ids = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    row_mask = row_ids < n_rows
+    mask = row_mask[:, None] & (col_ids < CHANNELS)[None, :]
+    x_offs = col_ids[None, :].to(tl.int64) * n_rows + row_ids[:, None]
+    out_rows = out_row0 + (row_ids // frame_w) * out_frame_w + (row_ids % frame_w)
+    out_offs = col_ids[None, :].to(tl.int64) * out_chan_stride + out_rows[:, None]
+
+    x = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
+    mean_sq = tl.load(mean_sq_ptr + row_ids, mask=row_mask, other=1.0)
+    rms = tl.sqrt_rn(mean_sq + eps)
+    q = tl.div_rn(x, tl.broadcast_to(rms[:, None], ROWS, BLOCK_C))
+    y = silu_f32(q)
+    tl.store(out_ptr + out_offs, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def can_use_pixel_norm_silu_2d(x: torch.Tensor, eps: float, out: torch.Tensor) -> bool:
+    """True when :func:`pixel_norm_silu_2d` can fill the body of ``out`` from ``x``."""
+    return (
+        isinstance(x, torch.Tensor)
+        and isinstance(out, torch.Tensor)
+        and x.is_cuda
+        and torch.version.hip is None
+        and not torch.compiler.is_compiling()
+        and not (torch.is_grad_enabled() and x.requires_grad)
+        and x.dim() == 4
+        and x.numel() > 0
+        and 1 < x.shape[1] <= _MAX_CHANNELS
+        and x.dtype in _SUPPORTED_DTYPES
+        and x.is_contiguous()
+        and isinstance(eps, float)
+        and out.device == x.device
+        and out.dtype in _SUPPORTED_DTYPES
+        and out.dim() == 4
+        and out.shape[:2] == x.shape[:2]
+        and out.shape[2] >= x.shape[2]
+        and out.shape[3] >= x.shape[3]
+        and out.is_contiguous()
+    )
+
+
+def pixel_norm_silu_2d(
+    x: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+    *,
+    pad_top: int = 0,
+    pad_left: int = 0,
+) -> torch.Tensor:
+    """Write ``silu(x / sqrt(mean(x**2, dim=1, keepdim=True) + eps))`` (fp32) into
+    ``out[:, :, pad_top:pad_top + T, pad_left:pad_left + F]``, rounded once to
+    ``out.dtype``. The border of ``out`` keeps its initial contents (zero it
+    first). Guard with :func:`can_use_pixel_norm_silu_2d`."""
+    if not can_use_pixel_norm_silu_2d(x, eps, out) or pad_top < 0 or pad_left < 0:
+        raise ValueError(
+            "unsupported input for pixel_norm_silu_2d: got x "
+            f"{tuple(x.shape)}/{x.dtype} strides {tuple(x.stride())}, out "
+            f"{tuple(out.shape)}/{out.dtype} strides {tuple(out.stride())}"
+        )
+    batch, channels, t, f = x.shape
+    out_t, out_f = out.shape[2], out.shape[3]
+    if pad_top + t > out_t or pad_left + f > out_f:
+        raise ValueError("pixel_norm_silu_2d: out is smaller than the padded body")
+    n_rows = t * f
+    block_c = min(64, triton.next_power_of_2(channels))
+    rows = 64
+    num_warps = 8 if rows * block_c >= 2048 else 4
+    grid = (triton.cdiv(n_rows, rows), triton.cdiv(channels, block_c))
+    out_chan_stride = out_t * out_f
+    out_row0 = pad_top * out_f + pad_left
+
+    # Same shape and strides as eager's ``x ** 2``, so aten reduces it identically.
+    squares = torch.empty_like(x, dtype=torch.float32)
+    with torch.cuda.device(x.device):
+        _square_kernel[(triton.cdiv(x.numel(), _SQUARE_BLOCK),)](
+            x, squares, x.numel(), BLOCK=_SQUARE_BLOCK
+        )
+        mean_sq = torch.mean(squares, dim=1, keepdim=True)
+        del squares
+        for n in range(batch):
+            _finish_kernel_2d[grid](
+                x[n],
+                mean_sq[n],
+                out[n],
+                n_rows,
+                out_chan_stride,
+                out_row0,
+                f,
+                out_f,
+                eps,
+                CHANNELS=channels,
+                ROWS=rows,
+                BLOCK_C=block_c,
+                num_warps=num_warps,
+            )
+    return out
+
+
+__all__ = [
+    "can_use_pixel_norm_silu",
+    "can_use_pixel_norm_silu_2d",
+    "pixel_norm_silu",
+    "pixel_norm_silu_2d",
+]

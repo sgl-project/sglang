@@ -111,6 +111,8 @@ _EXPORTS: dict[str, str] = {
     "channel_rmsnorm_silu_nhwc_builders": "norm.channel_rmsnorm_silu_nhwc_jit",
     "is_channels_last_dense": "norm.channel_rmsnorm_silu_nhwc_jit",
     "bias_residual_add": "norm.bias_residual_add_jit",
+    "can_use_pixel_norm_silu_2d": "norm.pixel_norm_silu_bitexact",
+    "pixel_norm_silu_2d": "norm.pixel_norm_silu_bitexact",
     "bias_residual_add_builder": "norm.bias_residual_add_jit",
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
@@ -626,6 +628,7 @@ for _symbol in (
     _register(_symbol, KernelBackend.TRITON)
 _register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
 _register("usp_merge_heads", KernelBackend.JIT)
+_register("pixel_norm_silu_2d", KernelBackend.TRITON)
 _register(
     "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS
 )
