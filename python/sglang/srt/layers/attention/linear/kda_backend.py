@@ -1365,23 +1365,28 @@ class KDAAttnBackend(MambaAttnBackendBase):
             lower_bound=layer.lower_bound,
         )
 
+    @staticmethod
     def _convolve_prefill(
-        self,
+        *,
+        prefill_backend: LinearAttnKernelBackend,
         layer: RadixLinearAttention,
-        forward_batch: ForwardBatch,
         mixed_qkv: torch.Tensor,
         conv_states: torch.Tensor,
         cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        seq_lens_cpu: Optional[list[int]],
         block_table: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return Q/K/V, using contiguous planes for equal-width FlashInfer prefill."""
         graph_kwargs = {} if block_table is None else {"block_table": block_table}
-        # Depthwise conv is channel-independent, so one packed call over the
-        # full qkv width matches the decode path and saves two kernel launches.
+        # The CPU convolution only writes packed output.
         split_size = (
             layer.q_dim
-            if self.kernel_dispatcher.prefill_backend.is_flashinfer()
-            and layer.q_dim == layer.k_dim == layer.v_dim
+            if layer.q_dim == layer.k_dim == layer.v_dim
+            and (
+                prefill_backend.is_flashinfer()
+                or (prefill_backend.is_flashkda() and not is_cpu())
+            )
             else 0
         )
         conv_output = causal_conv1d_fn(
@@ -1390,10 +1395,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
             layer.bias,
             activation="silu",
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=has_initial_state,
             cache_indices=cache_indices,
-            query_start_loc=self.forward_metadata.query_start_loc,
-            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            query_start_loc=query_start_loc,
+            seq_lens_cpu=seq_lens_cpu,
             output_split_size=split_size,
             **graph_kwargs,
         )
@@ -1487,12 +1492,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         q, k, v = self._convolve_prefill(
-            layer,
-            forward_batch,
-            mixed_qkv,
-            conv_states,
-            cache_indices,
-            _compiled_conv_block_table(query_start_loc, physical_num_tokens),
+            prefill_backend=self.kernel_dispatcher.prefill_backend,
+            layer=layer,
+            mixed_qkv=mixed_qkv,
+            conv_states=conv_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            block_table=_compiled_conv_block_table(
+                query_start_loc, physical_num_tokens
+            ),
         )
 
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
