@@ -25,6 +25,7 @@ _is_gfx95 = is_hip() and is_gfx95_supported()
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    required_weight_prefix = None
     supports_pd_decode_metadata_only_mm_inputs = True
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):

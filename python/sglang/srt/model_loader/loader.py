@@ -150,6 +150,7 @@ from sglang.srt.model_loader.weight_utils import (
     np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
+    select_indexed_safetensors_shards,
     set_runai_streamer_env,
     should_auto_prefetch_checkpoints,
 )
@@ -172,6 +173,8 @@ _is_npu = is_npu()
 # which contains the complete mapping of quantization config choices
 
 logger = logging.getLogger(__name__)
+
+_CONSOLIDATED_SAFETENSORS_INDEX = "consolidated.safetensors.index.json"
 
 
 def _registered_data_ptrs(module: torch.nn.Module) -> set[int]:
@@ -627,6 +630,9 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
 
+        required_weight_prefix: Optional[str] = None
+        """A prefix shared by all checkpoint weights that this model loads."""
+
         is_unused_weight: Optional[Callable[[str], bool]] = None
         """Optional model rule over original checkpoint names, before remapping.
 
@@ -648,6 +654,7 @@ class DefaultModelLoader(BaseModelLoader):
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
+                required_weight_prefix=getattr(model, "required_weight_prefix", None),
                 is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
             )
 
@@ -728,7 +735,7 @@ class DefaultModelLoader(BaseModelLoader):
             use_safetensors = True
             allow_patterns = ["consolidated*.safetensors"]
             if index_file is not None:
-                index_file = "consolidated.safetensors.index.json"
+                index_file = _CONSOLIDATED_SAFETENSORS_INDEX
         elif load_format == LoadFormat.PT:
             allow_patterns = ["*.pt"]
         elif load_format == LoadFormat.NPCACHE:
@@ -827,10 +834,24 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+    def _select_safetensors_files(
+        self, source: Source, hf_folder: str, files: List[str]
+    ) -> List[str]:
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
             return files
+        if (
+            source.required_weight_prefix is not None
+            and source.safetensors_index_file is not None
+            and source.safetensors_index_file != _CONSOLIDATED_SAFETENSORS_INDEX
+            and self.load_config.load_format != LoadFormat.MISTRAL
+        ):
+            files = select_indexed_safetensors_shards(
+                files,
+                hf_folder,
+                source.required_weight_prefix,
+                index_file=source.safetensors_index_file,
+            )
         return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
@@ -865,7 +886,7 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             if use_safetensors:
                 hf_weights_files = self._select_safetensors_files(
-                    source=source, files=hf_weights_files
+                    source=source, hf_folder=hf_folder, files=hf_weights_files
                 )
         else:
             hf_folder = resolved_source.hf_folder
@@ -1107,7 +1128,7 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             if use_safetensors:
                 weight_files = self._select_safetensors_files(
-                    source=source, files=weight_files
+                    source=source, hf_folder=hf_folder, files=weight_files
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(

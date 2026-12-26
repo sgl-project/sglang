@@ -39,6 +39,7 @@ from sglang.srt.models.glm4_moe_lite import (
     Glm4MoeLiteDecoderLayer,
     Glm4MoeLiteForCausalLM,
 )
+from sglang.srt.models.nextn_utils import get_nextn_weight_prefix
 from sglang.srt.models.utils import npu_draft_quant_config
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
@@ -136,6 +137,8 @@ class Glm4MoeLiteModelNextN(nn.Module):
 
 
 class Glm4MoeLiteForCausalLMNextN(Glm4MoeLiteForCausalLM):
+    required_weight_prefix = property(get_nextn_weight_prefix)
+
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "Glm4MoeLiteForCausalLMNextN"
 

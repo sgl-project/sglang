@@ -76,6 +76,78 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             self.loader.start_checkpoint_prefetch(resolved, num_threads=1)
         prefetch.assert_called_once_with([self.files[1]], num_threads=1)
 
+    def test_indexed_draft_selection_for_ordinary_load_and_startup_prefetch(self):
+        with open(os.path.join(self.folder, "model.safetensors.index.json"), "w") as f:
+            json.dump(
+                {
+                    "weight_map": {
+                        "main.weight": os.path.basename(self.files[0]),
+                        "draft.weight": os.path.basename(self.files[1]),
+                    }
+                },
+                f,
+            )
+        model = SimpleNamespace(required_weight_prefix="draft.")
+        for load_format in (LoadFormat.AUTO, LoadFormat.SAFETENSORS):
+            with self.subTest(load_format=load_format):
+                loader = DefaultModelLoader(
+                    LoadConfig(
+                        load_format=load_format,
+                        model_loader_extra_config={"enable_multithread_load": False},
+                    )
+                )
+                resolved = loader.resolve_model_weights(self.config, model)
+                with patch.object(loader_mod, "_prefetch_all_checkpoints") as prefetch:
+                    loader.start_checkpoint_prefetch(resolved, num_threads=1)
+                prefetch.assert_called_once_with([self.files[1]], num_threads=1)
+                with patch.object(
+                    loader_mod,
+                    "get_model",
+                    return_value=SimpleNamespace(
+                        weight_loader_disable_mmap=False,
+                        weight_loader_prefetch_checkpoints=False,
+                        weight_loader_prefetch_num_threads=1,
+                        weight_loader_drop_cache_after_load=False,
+                    ),
+                ):
+                    loaded = dict(loader._get_all_weights(self.config, model))
+                self.assertEqual(set(loaded), {"draft.weight"})
+                torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+
+    def test_indexed_draft_selection_leaves_consolidated_indexes_alone(self):
+        files = [
+            os.path.join(self.folder, f"consolidated-{i}.safetensors") for i in (1, 2)
+        ]
+        for path in self.files:
+            os.remove(path)
+        for path in files:
+            open(path, "w").close()
+        for index in (
+            "model.safetensors.index.json",
+            "consolidated.safetensors.index.json",
+        ):
+            with open(os.path.join(self.folder, index), "w") as f:
+                json.dump(
+                    {
+                        "weight_map": {
+                            "main.weight": os.path.basename(files[0]),
+                            "draft.weight": os.path.basename(files[1]),
+                        }
+                    },
+                    f,
+                )
+        for load_format, index_file in (
+            (LoadFormat.MISTRAL, "model.safetensors.index.json"),
+            (LoadFormat.SAFETENSORS, "consolidated.safetensors.index.json"),
+        ):
+            with self.subTest(load_format=load_format, index_file=index_file):
+                loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+                model = SimpleNamespace(
+                    required_weight_prefix="draft.", safetensors_index_file=index_file
+                )
+                resolved = loader.resolve_model_weights(self.config, model)
+                self.assertEqual(sorted(resolved[0].weight_files), files)
+
     def test_model_index_options_preserve_draft_shard_selection(self):
         for filename, weight, shard in (
             ("model.safetensors.index.json", "main.weight", self.files[0]),

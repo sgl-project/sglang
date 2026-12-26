@@ -678,6 +678,8 @@ def _uses_stage_local_draft_weights() -> bool:
 
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
+    _DSPARK_WEIGHT_PREFIX = "mtp."
+    required_weight_prefix = _DSPARK_WEIGHT_PREFIX
 
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
@@ -1087,6 +1089,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
+        weights = (
+            (name, tensor)
+            for name, tensor in weights
+            if name.startswith(DeepseekV4ForCausalLMDSpark._DSPARK_WEIGHT_PREFIX)
+        )
         weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
 
@@ -1201,7 +1208,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if "rotary_emb.inv_freq" in name:
             return None
 
-        if not name.startswith("mtp."):
+        if not name.startswith(DeepseekV4ForCausalLMDSpark._DSPARK_WEIGHT_PREFIX):
             return None
         parts = name.split(".", 2)
         if len(parts) < 3:
