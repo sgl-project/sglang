@@ -112,7 +112,37 @@ class DSATopKBackend(Enum):
         row_starts: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
+        use_hisparse_raw_topk_v2: bool = False,
     ) -> torch.Tensor:
+        if (
+            use_hisparse_raw_topk_v2
+            and force_unfused_topk
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and self.should_use_topk_v2()
+            and topk_transform_method == TopkTransformMethod.PAGED
+            and row_starts is None
+            and batch_idx_list is None
+            and 0 < topk <= 2048
+            and lengths is attn_metadata.dsa_seqlens_expanded
+            # Beyond the small-batch cluster path, ragged v2 is faster at 100k on B200.
+            and lengths.shape[0] == logits.shape[0] <= 32
+            and attn_metadata.topk_v2_plan is not None
+            and attn_metadata.topk_v2_plan.shape[0] == logits.shape[0] + 1
+            and logits.dtype == torch.float32
+            and logits.stride(1) == 1
+            and logits.stride(0) % 4 == 0
+            # Deterministic paged v2 packs column indices into 20-bit tie keys.
+            and (
+                logits.shape[1] <= (1 << 20)
+                or not (
+                    is_batch_invariant_mode_enabled()
+                    or envs.SGLANG_TOPK_V2_MODE.get() == 2
+                )
+            )
+        ):
+            return _topk_transform_v2_paged(
+                logits, lengths, topk, attn_metadata, raw_indices=True
+            )
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
@@ -351,10 +381,13 @@ def _topk_transform_v2_paged(
     lengths: torch.Tensor,
     topk: int,
     attn_metadata,
+    *,
+    raw_indices: bool = False,
 ) -> torch.Tensor:
-    """Fused top-k + page-table transform via the DeepSeek-V4 v2 JIT kernel.
+    """Top-k with an optional page-table transform via the v2 JIT kernel.
 
-    Returns the transformed page indices ``(num_rows, topk)`` int32 (physical
+    With ``raw_indices=True``, return logical positions for HiSparse swap-in.
+    Otherwise, return the transformed page indices ``(num_rows, topk)`` int32 (physical
     page_size=1 KV slots, ``-1`` padded) -- identical in meaning to
     ``fast_topk_transform_fused`` / ``flashinfer.top_k_page_table_transform``.
     The kernel selects, per row, the top-k of ``logits[row, :lengths[row]]`` and
@@ -400,7 +433,7 @@ def _topk_transform_v2_paged(
     )
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
-    page_table = attn_metadata.real_page_table
+    page_table = None if raw_indices else attn_metadata.real_page_table
 
     # The plan is preprocessed once per forward (DSAMetadata.topk_v2_plan,
     # refreshed in-place under CUDA graph) and reused across layers. A missing or
@@ -413,9 +446,10 @@ def _topk_transform_v2_paged(
 
     page_size = attn_metadata.page_size
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    deterministic = is_batch_invariant_mode_enabled()
     raw = (
         logits.new_empty((num_rows, topk), dtype=torch.int32)
-        if is_batch_invariant_mode_enabled()
+        if deterministic and not raw_indices
         else None
     )
     topk_transform_paged_v2(
@@ -426,8 +460,10 @@ def _topk_transform_v2_paged(
         page_size,
         plan,
         out_raw_indices=raw,
-        deterministic=is_batch_invariant_mode_enabled(),
+        deterministic=deterministic,
     )
+    if deterministic and raw_indices:
+        return _sort_valid_indices(out)
     if raw is not None:
         order = raw.masked_fill(raw < 0, torch.iinfo(raw.dtype).max).argsort(dim=-1)
         return out.gather(-1, order)

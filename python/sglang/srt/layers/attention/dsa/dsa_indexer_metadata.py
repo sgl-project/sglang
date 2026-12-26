@@ -119,6 +119,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     force_unfused_topk: bool = False
     dcp_size: int = 1
     indexer_page_table: Optional[torch.Tensor] = None
+    use_hisparse_raw_topk_v2: bool = False
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.attn_metadata.cache_seqlens_int32
@@ -223,4 +224,5 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             row_starts=ks,
             batch_idx_list=batch_idx_list,
             force_unfused_topk=self.force_unfused_topk,
+            use_hisparse_raw_topk_v2=self.use_hisparse_raw_topk_v2,
         )
