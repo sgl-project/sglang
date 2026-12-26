@@ -9,6 +9,7 @@ tokens from the same gathered logits, eagerly and under CUDA-graph replay.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
@@ -25,7 +26,11 @@ if TYPE_CHECKING:
 
 # kCluster of the kernel; tokens per row = CLUSTER * threads * items.
 CLUSTER = 8
-THREADS = 1024
+# H77: SGLANG_OPT_H77_TOPP_THREADS=512 (items 38 at GLM's 154880 vocab) measured 14.1 vs 20.0 us
+# at 6 rows on GB300 (kb-h77 tb3); same law, a different (CTA, thread, item) order, so
+# not bitwise equal to 1024. Read once; every TP rank has the same env.
+THREADS = int(os.environ.get("SGLANG_OPT_H77_TOPP_THREADS", "1024"))
+assert THREADS in (256, 384, 512, 768, 1024), THREADS
 MAX_ITEMS = 32
 MAX_VOCAB = CLUSTER * THREADS * MAX_ITEMS
 MAX_ROWS = 65535

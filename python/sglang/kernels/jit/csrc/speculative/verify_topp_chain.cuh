@@ -215,12 +215,20 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
   float local_max = -INFINITY;
   float best_value = -INFINITY;
   int32_t best_index = kNone;
+  // H77: every load issued before the first use (the fused loop serialized them behind
+  // the argmax compares); same values, same order of the math below, so bitwise equal.
+  float rawv[kItems];
+#pragma unroll
+  for (uint32_t k = 0; k < kItems; ++k) {
+    const uint32_t idx = base + k * kThreads + tid;
+    rawv[k] = idx < p.vocab ? __ldg(src + idx) : 0.0f;
+  }
 #pragma unroll
   for (uint32_t k = 0; k < kItems; ++k) {
     const uint32_t idx = base + k * kThreads + tid;
     float scaled = -INFINITY;
     if (idx < p.vocab) {
-      const float raw = src[idx];
+      const float raw = rawv[k];
       if (argmax_before(raw, static_cast<int32_t>(idx), best_value, best_index)) {
         best_value = raw;
         best_index = static_cast<int32_t>(idx);
