@@ -15,7 +15,7 @@ import torch
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
 
 try:
-    from sgl_kernel_npu.activation.gathered_shards_cast import (
+    from sgl_kernel_npu.operators.activation import (
         gathered_shards_to_fp32 as _npu_gathered_shards_to_fp32,
     )
 except ImportError:
