@@ -34,6 +34,8 @@ def can_use_sail_deepgemm_int8_linear(*, k: int, n: int) -> bool:
     return (
         deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+        and k > 0
+        and n > 0
         and k % _DEEPGEMM_INT8_ALIGNMENT == 0
         and n % _DEEPGEMM_INT8_ALIGNMENT == 0
     )
@@ -51,9 +53,11 @@ def sail_apply_w8a8_int8_linear(
     """``weight`` is a ``[K, N]`` view over contiguous ``[N, K]`` int8 storage;
     ``weight_scale`` is per-channel or indexed by ``weight_scale_idx``."""
     k, n = weight.shape
+    if x.shape[-1] != k:
+        raise ValueError(f"Expected input last dim {k}, got {x.shape[-1]}")
     output_shape = (*x.shape[:-1], n)
     x_2d = x.reshape(-1, k).contiguous()
-    if x_2d.shape[0] == 0:
+    if x_2d.shape[0] == 0 or n == 0:
         return x.new_empty(output_shape)
 
     if weight_scale_idx is None:
@@ -63,7 +67,7 @@ def sail_apply_w8a8_int8_linear(
             x=x_2d, weight_scale=weight_scale, scale_idx=weight_scale_idx
         )
 
-    if use_deepgemm:
+    if use_deepgemm and x.dtype == torch.bfloat16:
         from sglang.srt.hardware_backend.sail.deep_gemm.sail_fused_deepgemm_ops import (
             gemm_nt_i8i8bf16,
         )
@@ -74,13 +78,19 @@ def sail_apply_w8a8_int8_linear(
             device=x_q.device,
         )
         gemm_nt_i8i8bf16(x_q, x_scale, weight.t(), weight_scale, out)
-        out = out.to(x.dtype)
         if bias is not None:
             out.add_(bias)
         return out.view(output_shape)
 
-    # SAIL excludes CUTLASS int8_scaled_mm and torch._int_mm requires M > 16,
-    # so unaligned shapes or disabled DeepGEMM dense fall back to Triton.
+    # SAIL excludes CUTLASS int8_scaled_mm and torch._int_mm requires M > 16;
+    # gemm_nt_i8i8bf16 writes BF16 only, so non-BF16 or unaligned calls use Triton.
+    cross_dtype_bias = None
+    if bias is not None:
+        if bias.dtype == x.dtype:
+            bias = bias.contiguous()
+        else:
+            cross_dtype_bias = bias
+            bias = None
     out = triton_scaled_mm(
         x_q,
         weight,
@@ -89,6 +99,8 @@ def sail_apply_w8a8_int8_linear(
         x.dtype,
         bias,
     )
+    if cross_dtype_bias is not None:
+        out = (out + cross_dtype_bias).to(x.dtype)
     return out.view(output_shape)
 
 
@@ -123,6 +135,9 @@ class SAILCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
                 layer.weight.new_empty((layer.weight.shape[0], 1), dtype=torch.long),
                 persistent=False,
             )
+            ignored = tuple(getattr(layer, "_weight_checker_ignored_buffers", ()))
+            if "weight_scale_idx" not in ignored:
+                layer._weight_checker_ignored_buffers = (*ignored, "weight_scale_idx")
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Sharded loaders copy state_dict after this hook; cache only row indices.

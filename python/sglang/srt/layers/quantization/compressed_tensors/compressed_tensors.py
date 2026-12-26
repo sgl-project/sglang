@@ -581,6 +581,10 @@ class CompressedTensorsConfig(QuantizationConfig):
             return False
 
         is_8_bits = weight_quant.num_bits == input_quant.num_bits == 8
+        is_int = (
+            weight_quant.type == QuantizationType.INT
+            and input_quant.type == QuantizationType.INT
+        )
         weight_strategy = (
             weight_quant.strategy == QuantizationStrategy.TENSOR.value
             or weight_quant.strategy == QuantizationStrategy.CHANNEL.value
@@ -593,7 +597,9 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         # Both symmetric and asymmetric input quantization supported.
         # Only symmetric weight quantization supported.
-        return is_8_bits and is_tensor and weight_quant.symmetric and is_static
+        return (
+            is_8_bits and is_int and is_tensor and weight_quant.symmetric and is_static
+        )
 
     def _is_dynamic_token_w8a8(
         self, weight_quant: BaseModel, input_quant: BaseModel
@@ -605,6 +611,10 @@ class CompressedTensorsConfig(QuantizationConfig):
             return False
 
         is_8_bits = weight_quant.num_bits == input_quant.num_bits == 8
+        is_int = (
+            weight_quant.type == QuantizationType.INT
+            and input_quant.type == QuantizationType.INT
+        )
         weight_strategy = (
             weight_quant.strategy == QuantizationStrategy.TENSOR.value
             or weight_quant.strategy == QuantizationStrategy.CHANNEL.value
@@ -616,7 +626,9 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         # Both symmetric and asymmetric input quantization supported.
         # Only symmetric weight quantization supported.
-        return is_8_bits and is_token and weight_quant.symmetric and is_dynamic
+        return (
+            is_8_bits and is_int and is_token and weight_quant.symmetric and is_dynamic
+        )
 
     def _is_mxfp8_w8a8(
         self,

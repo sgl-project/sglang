@@ -87,6 +87,7 @@ def make_compressed_tensors_w8a8_int8_config(
     weight_strategy: str = "channel",
     *,
     act_strategy: str = "token",
+    act_type: str = "int",
     dynamic: bool = True,
     symmetric: bool = True,
 ):
@@ -111,7 +112,7 @@ def make_compressed_tensors_w8a8_int8_config(
                     },
                     "input_activations": {
                         "num_bits": 8,
-                        "type": "int",
+                        "type": act_type,
                         "strategy": act_strategy,
                         "symmetric": symmetric,
                         "dynamic": dynamic,
