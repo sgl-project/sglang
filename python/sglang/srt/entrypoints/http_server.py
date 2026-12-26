@@ -578,6 +578,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_lora,
+    get_mm,
     get_model,
     get_observability,
     get_parallel,
@@ -2626,6 +2627,7 @@ def _is_vlm_warmup_model(model_info: dict) -> bool:
     # disaggregation, but its local warmup must stay on the text path.
     return (
         bool(model_info.get("has_image_understanding", False))
+        and (get_mm().limit_mm_data_per_request or {}).get("image", 1) > 0
         and not get_disagg().language_only
         and not get_disagg().language_model_only
         # Encoder SWA replay accepts image requests on CUDA only.

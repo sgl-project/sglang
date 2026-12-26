@@ -407,6 +407,45 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertEqual(config.swa_max_total_num_tokens, 144)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
+    def test_swa_request_cap_cannot_exceed_full_capacity(self):
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1, 2, 3],
+            disable_radix_cache=True,
+            chunked_prefill_size=16,
+            sliding_window_size=8,
+            page_size=4,
+            max_running_requests=8,
+        )
+        with mock_cpu_env():
+            cfg = _make_configurator(mr)
+            # The budget fits 65 tokens in both pools, short of the request cap.
+            available = 65 * (_full_per_token(mr) + 3 * _swa_per_token(mr))
+            config = cfg.calculate_pool_sizes(available, page_size=4)
+            self.assertEqual(config.full_max_total_num_tokens, 64)
+            self.assertEqual(config.swa_max_total_num_tokens, 64)
+            self.assertLessEqual(_actual_memory_used(mr, config), available)
+
+    def test_swa_request_cap_preserves_admission_headroom(self):
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            disable_radix_cache=True,
+            chunked_prefill_size=4,
+            sliding_window_size=128,
+            max_running_requests=1,
+        )
+        with mock_cpu_env():
+            cfg = _make_configurator(mr)
+            available = 128 * (_full_per_token(mr) + _swa_per_token(mr))
+            config = cfg.calculate_pool_sizes(available, page_size=1)
+            self.assertGreater(config.swa_max_total_num_tokens, 129)
+            self.assertLessEqual(_actual_memory_used(mr, config), available)
+
     def test_swa_request_cap_with_overlap_counts_two_chunks(self):
         # decode_alloc = reach = 2 * max(6, 5) = 12 (page 1); per req = trailing
         # 29 + 12 = 41; cap = 41 * 2 + 2 chunks * 4 + page 1 = 91.
