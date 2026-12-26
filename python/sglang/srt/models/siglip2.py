@@ -501,13 +501,19 @@ class Siglip2VisionTransformer(nn.Module):
             Vision features tensor
         """
         hidden_states = self.embeddings(pixel_values_packed, spatial_shapes)
+        # Cosmos3-Edge packs Ascend offsets on the host. Reuse them across
+        # blocks without synchronizing the device to read lengths back.
+        host_offsets = cu_seqlens.device.type == "cpu"
         forward_metadata = prepare_vision_attention_metadata(
-            cu_seqlens, device=hidden_states.device
+            cu_seqlens,
+            device=hidden_states.device,
+            max_seqlen=int(max_seqlen) if host_offsets else None,
+            actual_seq_lengths_cpu=cu_seqlens[1:].tolist() if host_offsets else None,
         )
 
         encoder_outputs = self.encoder(
             inputs_embeds=hidden_states,
-            cu_seqlens=cu_seqlens,
+            cu_seqlens=forward_metadata.cu_seqlens,
             max_seqlen=max_seqlen,
             return_all_hidden_states=select_layers is not None,
             forward_metadata=forward_metadata,
