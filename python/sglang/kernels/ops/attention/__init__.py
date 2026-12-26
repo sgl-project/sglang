@@ -620,6 +620,18 @@ for _mod, _fn in (
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
 
+for _mod, _fn in (
+    ("verify_prepare", "prepare_verify_members"),
+    ("verify_commit", "commit_verify_pending_cuda"),
+):
+    register_op(
+        f"attention.ling_csa_{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.attention.ling.csa_{_mod}:{_fn}",
+    )
+del _mod, _fn
+
 register_op("attention.ssmax_scale_q", KernelBackend.TRITON, module="ssmax")
 
 register_op(
