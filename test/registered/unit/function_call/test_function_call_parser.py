@@ -2540,6 +2540,14 @@ null
             "<parameter=other>\nhello\n</parameter>\n</parameter>\n"
             "</function>\n</tool_call>"
         )
+        qwen_style_nested_text = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nreadme.txt\n</parameter>\n"
+            "<parameter=text>\nThe wire format uses:\n"
+            "<function=sample>\n<parameter=inner>\nhello\n</function>\n"
+            "<parameter=other>\nworld\n</parameter>\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
         cases = [
             ("nested_tags", nested_text, {"path": "functions.xml", "text": file_text}),
             ("missing_close", missing_close_text, {"path": "a.txt", "text": "hi"}),
@@ -2557,6 +2565,18 @@ null
                 {
                     "path": "readme.txt",
                     "text": "The grammar uses:\n<parameter=other>\nhello\n</parameter>",
+                },
+            ),
+            (
+                "qwen_style_nested_tags",
+                qwen_style_nested_text,
+                {
+                    "path": "readme.txt",
+                    "text": (
+                        "The wire format uses:\n"
+                        "<function=sample>\n<parameter=inner>\nhello\n"
+                        "</function>\n<parameter=other>\nworld\n</parameter>"
+                    ),
                 },
             ),
         ]

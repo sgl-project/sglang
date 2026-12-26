@@ -146,7 +146,7 @@ def find_xml_parameter_end(
     )
 
     # A structural </function> is both the missing-</parameter> fallback and a
-    # hard boundary: never let a later call's <parameter= win over it.
+    # hard boundary; parameters cannot legally follow a function close.
     structure_end = None
     search = 0
     while True:
@@ -156,7 +156,7 @@ def find_xml_parameter_end(
         if _xml_tag_followed_by(
             value,
             pos + len(function_end),
-            (parameter_prefix, "</tool_call>", "<tool_call>"),
+            ("</tool_call>", "<tool_call>", "<function="),
             allow_end,
         ):
             structure_end = pos
