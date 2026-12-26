@@ -21,6 +21,22 @@ from sglang.multimodal_gen.runtime.models.schedulers.unipc import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
+def _solve_rhos(R, b, col):
+    """Solve R @ rhos = b; column ``col`` of R is the oldest history point.
+
+    A history point at sigma == 1 has alpha == 0, so its rk is -inf and some
+    LAPACK builds return NaN. In that limit its coefficient is 0 and the others
+    solve the system without its column and the last row.
+    """
+    # solve_ex skips the singularity check that reads info on the host
+    rhos = torch.linalg.solve_ex(R, b).result
+    reduced = torch.linalg.solve_ex(
+        torch.cat([R[:-1, :col], R[:-1, col + 1 :]], dim=1), b[:-1]
+    ).result
+    reduced = torch.cat([reduced[:col], torch.zeros_like(rhos[:1]), reduced[col:]])
+    return torch.where(torch.isfinite(R[1, col]), rhos, reduced)
+
+
 @dataclass
 class HeliosSchedulerOutput:
     prev_sample: torch.FloatTensor
@@ -426,11 +442,8 @@ class HeliosScheduler:
             if order == 2:
                 rhos_p = torch.full((1,), 0.5, dtype=x.dtype, device=device)
             else:
-                # solve_ex skips the singularity check that reads info on the host
                 rhos_p = (
-                    torch.linalg.solve_ex(R[:-1, :-1], b[:-1])
-                    .result.to(device)
-                    .to(x.dtype)
+                    _solve_rhos(R[:-1, :-1], b[:-1], order - 2).to(device).to(x.dtype)
                 )
         else:
             D1s = None
@@ -512,7 +525,7 @@ class HeliosScheduler:
         if order == 1:
             rhos_c = torch.full((1,), 0.5, dtype=x.dtype, device=device)
         else:
-            rhos_c = torch.linalg.solve_ex(R, b).result.to(device).to(x.dtype)
+            rhos_c = _solve_rhos(R, b, order - 2).to(device).to(x.dtype)
 
         if self.predict_x0:
             x_t_ = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0
