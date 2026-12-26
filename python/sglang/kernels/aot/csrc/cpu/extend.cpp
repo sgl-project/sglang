@@ -526,6 +526,15 @@ void extend_attention_cpu(
   CHECK_EQ(extend_start_loc.size(0), num_seqs);
   CHECK_EQ(v_extend.size(1), num_heads_kv);
   CHECK_EQ(k_buffer.size(1), v_buffer.size(1));
+  CHECK_GT(num_heads, 0);
+  CHECK_GT(num_heads_kv, 0);
+  TORCH_CHECK(
+      num_heads % num_heads_kv == 0,
+      "extend: expect num_heads (",
+      num_heads,
+      ") to be divisible by num_heads_kv (",
+      num_heads_kv,
+      ").");
 
   // MLA will skip prefix part
   const bool is_prefix_skipped = k_buffer.size(1) != num_heads_kv;
