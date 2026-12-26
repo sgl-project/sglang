@@ -200,6 +200,18 @@ def fuse_qkv_a_proj_tensors(
                 "activation orders and cannot be fused."
             )
         return q_a
+    if name.endswith(".pre_quant_scale"):
+        if (
+            q_a.ndim != 1
+            or q_a.shape != kv_a.shape
+            or q_a.dtype != kv_a.dtype
+            or not torch.equal(q_a, kv_a)
+        ):
+            raise ValueError(
+                f"{name}: q_a_proj and kv_a_proj_with_mqa must share identical "
+                "1D pre_quant_scale tensors to be fused."
+            )
+        return q_a
     # AWQ/GPTQ-packed tensors store the output dim last; a projection such a
     # checkpoint leaves unconverted keeps a plain [out, in] weight. Keyed on
     # the format too, since GGUF also names its tensors qweight.

@@ -1060,11 +1060,13 @@ class DeepseekV2MoE(nn.Module):
                     ModelOptFp4LinearMethod,
                 )
                 and self.shared_experts.gate_up_proj.quant_method.quant_mode == "w4a4"
+                and not self.shared_experts.gate_up_proj.quant_method.quant_config.is_awq
                 and get_fp4_gemm_runner_backend().supports_swiglu_fusion()
                 and isinstance(
                     self.shared_experts.down_proj.quant_method,
                     ModelOptFp4LinearMethod,
                 )
+                and not self.shared_experts.down_proj.quant_method.quant_config.is_awq
                 and fc1_n % 128 == 0
                 and self.shared_experts.swiglu_limit is None
                 and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
