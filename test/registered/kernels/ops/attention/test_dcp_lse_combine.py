@@ -207,6 +207,32 @@ class TestLSECombineEdgeCases(_CudaLSETest):
         self.assertTrue((combined[0] == 1).all())
         self.assertTrue((combined[1] == 0).all())
 
+    def test_empty_shard_nan_partial_output_stays_neutral(self):
+        """An empty shard (lse=-inf) with NaN partial output must not contaminate
+        the combine; a NaN partial output in a valid shard must still propagate."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        N, B, H_local, D = 4, 2, 4, 64
+        outputs, lses = self._random_partials(N, B, H_local, D)
+
+        expected, _ = dcp_lse_combine_triton(
+            outputs[[0, 2, 3]], lses[[0, 2, 3]], is_lse_base_on_e=True
+        )
+        empty_nan, empty_nan_lses = outputs.clone(), lses.clone()
+        empty_nan_lses[1] = -torch.inf
+        empty_nan[1] = float("nan")
+        combined, _ = dcp_lse_combine_triton(
+            empty_nan, empty_nan_lses, is_lse_base_on_e=True
+        )
+        self.assertFalse(torch.isnan(combined).any())
+        torch.testing.assert_close(
+            combined.float(), expected.float(), atol=1e-2, rtol=1e-2
+        )
+
+        outputs[1] = float("nan")
+        combined, _ = dcp_lse_combine_triton(outputs, lses, is_lse_base_on_e=True)
+        self.assertTrue(torch.isnan(combined).all())
+
     def test_one_shard_dominant(self):
         """One shard has much larger LSE -- output should be close to that shard."""
         from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
