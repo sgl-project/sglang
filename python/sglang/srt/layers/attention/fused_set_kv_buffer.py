@@ -70,7 +70,9 @@ def create_fused_set_kv_buffer_arg(
     k_buffer, v_buffer = kv.key(), kv.value()
 
     if not _is_hip:
-        assert layer.k_scale is None and layer.v_scale is None, "scale not supported"
+        assert token_to_kv_pool.dtype == torch.bfloat16 or (
+            layer.k_scale is None and layer.v_scale is None
+        ), "scale not supported"
         return FusedSetKVBufferArg(
             value=value,
             k_buffer=k_buffer.view(k_buffer.shape[0], -1),
