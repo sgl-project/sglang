@@ -1666,7 +1666,10 @@ def test_residency_layout_switches_between_requests(monkeypatch):
 
 
 def test_pinned_layers_switch_tiers_in_place(monkeypatch):
-    layer_bytes = 60  # _DummyBlock: a 48-byte strided weight and a 12-byte bias
+    # _DummyBlock: a 48-byte strided weight and a 12-byte bias
+    layer_bytes = host_memory_budget.pinned_host_bytes(
+        48
+    ) + host_memory_budget.pinned_host_bytes(12)
     budget = host_memory_budget.HostPinBudget(
         available_bytes=2 * layer_bytes, reserve_bytes=0
     )
@@ -1707,7 +1710,12 @@ def test_pinned_layers_switch_tiers_in_place(monkeypatch):
 
 
 def test_pin_switch_holds_shared_quota_through_rollback(monkeypatch):
-    budget = host_memory_budget.HostPinBudget(available_bytes=60, reserve_bytes=0)
+    layer_bytes = host_memory_budget.pinned_host_bytes(
+        48
+    ) + host_memory_budget.pinned_host_bytes(12)
+    budget = host_memory_budget.HostPinBudget(
+        available_bytes=layer_bytes, reserve_bytes=0
+    )
     manager = _pin_tier_manager(monkeypatch, _MultiBlockModel(3), budget=budget)
     repack = manager._repack_layer_host_store
     attempts = []
@@ -1732,7 +1740,7 @@ def test_pin_switch_holds_shared_quota_through_rollback(monkeypatch):
         assert attempts == [(1, False), (0, False)]
         assert other.submit(try_acquire).result()
     assert manager.pinned_layer_indices() == (0,)
-    assert budget.committed_bytes == 60
+    assert budget.committed_bytes == layer_bytes
 
 
 def test_runtime_pinning_respects_disabled_pin_cpu_memory(monkeypatch):
@@ -1785,7 +1793,9 @@ def test_pin_during_initialization_false_leaves_every_layer_pageable(monkeypatch
 
 
 def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
-    layer_bytes = 60
+    layer_bytes = host_memory_budget.pinned_host_bytes(
+        48
+    ) + host_memory_budget.pinned_host_bytes(12)
     budget = host_memory_budget.HostPinBudget(
         available_bytes=2 * layer_bytes, reserve_bytes=0
     )
@@ -3012,6 +3022,7 @@ def test_views_of_one_mapped_tensor_are_counted_once(monkeypatch):
     num_layers = 4
     fused = [torch.zeros(24, 8) for _ in range(num_layers)]
     layer_bytes = fused[0].numel() * fused[0].element_size()
+    pinned_layer_bytes = host_memory_budget.pinned_host_bytes(layer_bytes)
     model = torch.nn.Module()
     model.blocks = torch.nn.ModuleList(_SplitQKVBlock(tensor) for tensor in fused)
     manager = LayerwiseOffloadManager(
@@ -3021,7 +3032,7 @@ def test_views_of_one_mapped_tensor_are_counted_once(monkeypatch):
         enabled=True,
         pin_cpu_memory=True,
         pin_budget=host_memory_budget.HostPinBudget(
-            available_bytes=2 * layer_bytes, reserve_bytes=0
+            available_bytes=2 * pinned_layer_bytes, reserve_bytes=0
         ),
         initialize=False,
     )
@@ -3032,11 +3043,14 @@ def test_views_of_one_mapped_tensor_are_counted_once(monkeypatch):
     monkeypatch.setattr(
         layerwise_offload_mod, "host_copies_are_redundant", lambda: False
     )
-    # the host has room to copy every layer once, and no more
+    # the host has room to copy every layer once, plus the pool rounding of two pins
     monkeypatch.setattr(
         layerwise_offload_mod,
         "host_copies_would_not_fit",
-        lambda weight_bytes: weight_bytes > num_layers * layer_bytes,
+        lambda weight_bytes: (
+            weight_bytes
+            > num_layers * layer_bytes + 2 * (pinned_layer_bytes - layer_bytes)
+        ),
     )
     layer_groups = {
         layer_idx: {
@@ -3053,7 +3067,7 @@ def test_views_of_one_mapped_tensor_are_counted_once(monkeypatch):
 
     hosting, pinned_bytes = manager._plan_layer_hosting(layer_groups)
     assert hosting == {0: "pinned", 1: "pinned", 2: "pageable", 3: "pageable"}
-    assert pinned_bytes == 2 * layer_bytes
+    assert pinned_bytes == 2 * pinned_layer_bytes
 
 
 def test_a_mapped_weight_is_not_written_back(tmp_path, monkeypatch):

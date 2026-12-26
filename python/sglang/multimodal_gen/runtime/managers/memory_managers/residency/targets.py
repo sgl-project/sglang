@@ -348,7 +348,7 @@ def _layerwise_pin_targets(
         if not manager.pin_cpu_memory:
             continue
         transfer_bytes = manager.layer_weight_bytes()
-        host_bytes = manager.layer_host_store_bytes()
+        host_bytes = _layer_pin_cost_bytes(manager)
         for layer_idx in manager.pinnable_layer_indices():
             observed_uses = manager_uses[layer_idx]
             uses = observed_uses if layer_idx in streamed else min(1, observed_uses)
@@ -980,7 +980,7 @@ def _unconfigured_layerwise_targets(
             for pinned_layers in pin_targets:
                 pinned_bytes = sum(
                     sum(
-                        manager.layer_host_store_bytes().get(layer_idx, 0)
+                        _layer_pin_cost_bytes(manager).get(layer_idx, 0)
                         for layer_idx in pinned_indices
                     )
                     for manager, pinned_indices in zip(managers, pinned_layers)
@@ -1046,6 +1046,11 @@ def _unconfigured_layerwise_targets(
     return targets, maximum_transfer_work
 
 
+def _layer_pin_cost_bytes(manager) -> dict[int, int]:
+    pin_cost = getattr(manager, "layer_pin_cost_bytes", None)
+    return pin_cost() if pin_cost is not None else manager.layer_host_store_bytes()
+
+
 def _layerwise_host_transition_bytes(
     *,
     managers: Sequence,
@@ -1059,10 +1064,11 @@ def _layerwise_host_transition_bytes(
         managers, current_pinned_layers, target_pinned_layers
     ):
         layer_bytes = manager.layer_host_store_bytes()
+        pin_cost = _layer_pin_cost_bytes(manager)
         current = set(current_indices)
         target = set(target_indices)
         unpin_bytes += sum(layer_bytes.get(index, 0) for index in current - target)
-        pin_bytes += sum(layer_bytes.get(index, 0) for index in target - current)
+        pin_bytes += sum(pin_cost.get(index, 0) for index in target - current)
     return unpin_bytes, pin_bytes
 
 
@@ -1128,11 +1134,12 @@ def collect_residency_targets(
                 seen_managers.add(manager_id)
                 pinned = set(manager.pinned_layer_indices())
                 host_bytes = manager.layer_host_store_bytes()
+                pin_cost = _layer_pin_cost_bytes(manager)
                 maximum_unpin_bytes += sum(
                     host_bytes.get(layer_idx, 0) for layer_idx in pinned
                 )
                 maximum_pin_bytes += sum(
-                    host_bytes.get(layer_idx, 0)
+                    pin_cost.get(layer_idx, 0)
                     for layer_idx in manager.pinnable_layer_indices()
                     if layer_idx not in pinned
                 )
@@ -1477,7 +1484,7 @@ def collect_residency_targets(
             for target_pinned_layers in pin_targets:
                 target_pinned_bytes = sum(
                     sum(
-                        manager.layer_host_store_bytes().get(layer_idx, 0)
+                        _layer_pin_cost_bytes(manager).get(layer_idx, 0)
                         for layer_idx in pinned_indices
                     )
                     for manager, pinned_indices in zip(managers, target_pinned_layers)
@@ -1558,7 +1565,7 @@ def collect_residency_targets(
         for permanent_pins in dict.fromkeys(permanent_pin_targets):
             permanent_pinned_bytes = sum(
                 sum(
-                    manager.layer_host_store_bytes().get(layer_idx, 0)
+                    _layer_pin_cost_bytes(manager).get(layer_idx, 0)
                     for layer_idx in pinned_indices
                 )
                 for manager, pinned_indices in zip(managers, permanent_pins)

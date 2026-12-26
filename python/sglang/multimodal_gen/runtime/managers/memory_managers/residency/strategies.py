@@ -78,10 +78,11 @@ def _module_to_local_device(
     ):
         original_tensors = _original_tensors(module, device)
     try:
+        non_blocking = not current_platform.is_xpu()
         if dtype is None:
-            module.to(device, non_blocking=True)
+            module.to(device, non_blocking=non_blocking)
         else:
-            module.to(device, dtype=dtype, non_blocking=True)
+            module.to(device, dtype=dtype, non_blocking=non_blocking)
     except BaseException as error:
         _undo_failed_move(
             module,
@@ -549,7 +550,8 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             # and exhausted a GB10. Take the synchronous, pageable path there.
             module.to(
                 "cpu",
-                non_blocking=not current_platform.device_shares_host_memory(),
+                non_blocking=not current_platform.device_shares_host_memory()
+                and not current_platform.is_xpu(),
             )
         # the module is whole on the host, but a cast it missed is still pending
         if module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
