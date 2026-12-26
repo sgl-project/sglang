@@ -577,6 +577,9 @@ class ServerArgs(DisaggServerArgsMixin):
     batching_delay_ms: float = 0.0
     batching_config: str | None = None
     enable_batching_metrics: bool = False
+    action_fleet_scheduling_policy: str = "fifo"
+    action_fleet_drop_expired: bool = False
+    action_fleet_initial_gpu_time_ms: float = 50.0
     async_output_save: bool = False
     sleep_on_idle: bool = False
 
@@ -3390,6 +3393,35 @@ class ServerArgs(DisaggServerArgsMixin):
             help="Log periodic batch efficiency metrics such as realized batch size and queue wait time.",
         )
         parser.add_argument(
+            "--action-fleet-scheduling-policy",
+            type=str,
+            default=ServerArgs.action_fleet_scheduling_policy,
+            choices=["fifo", "edf", "buffer_aware"],
+            help=(
+                "Multi-robot action fleet dispatch policy: fifo (default), edf "
+                "(earliest deadline/buffer expiry), or buffer_aware (least remaining "
+                "buffer slack minus predicted GPU time)."
+            ),
+        )
+        parser.add_argument(
+            "--action-fleet-drop-expired",
+            action="store_true",
+            default=ServerArgs.action_fleet_drop_expired,
+            help=(
+                "Drop queued action requests before launch when their buffer or "
+                "deadline has already expired under fleet scheduling."
+            ),
+        )
+        parser.add_argument(
+            "--action-fleet-initial-gpu-time-ms",
+            type=float,
+            default=ServerArgs.action_fleet_initial_gpu_time_ms,
+            help=(
+                "Initial predicted GPU forward time (ms) before the fleet scheduler "
+                "observes completed action batches."
+            ),
+        )
+        parser.add_argument(
             "--sleep-on-idle",
             action="store_true",
             default=ServerArgs.sleep_on_idle,
@@ -4673,6 +4705,34 @@ class ServerArgs(DisaggServerArgsMixin):
             raise ValueError("batching_max_size must be >= 1")
         if self.batching_delay_ms < 0:
             raise ValueError("batching_delay_ms must be >= 0")
+        if self.action_fleet_scheduling_policy not in ("fifo", "edf", "buffer_aware"):
+            raise ValueError(
+                "action_fleet_scheduling_policy must be one of: fifo, edf, buffer_aware"
+            )
+        if (
+            not math.isfinite(self.action_fleet_initial_gpu_time_ms)
+            or self.action_fleet_initial_gpu_time_ms <= 0
+        ):
+            raise ValueError(
+                "action_fleet_initial_gpu_time_ms must be positive and finite"
+            )
+        if (
+            self.action_fleet_drop_expired
+            and self.action_fleet_scheduling_policy == "fifo"
+        ):
+            raise ValueError(
+                "action_fleet_drop_expired requires action_fleet_scheduling_policy "
+                "set to 'edf' or 'buffer_aware'"
+            )
+        if (
+            self.action_fleet_scheduling_policy != "fifo"
+            and self.pipeline_config is not None
+            and getattr(self.pipeline_config, "enable_segmented_actions", False)
+        ):
+            raise ValueError(
+                "action_fleet_scheduling_policy cannot be combined with "
+                "enable_segmented_actions=True"
+            )
 
     def _set_default_attention_backend(self) -> None:
         """Configure ROCm defaults when users do not specify an attention backend."""

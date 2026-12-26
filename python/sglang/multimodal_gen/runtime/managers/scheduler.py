@@ -99,6 +99,7 @@ from sglang.multimodal_gen.runtime.server_args import (
 )
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.vla.fleet_scheduler import ActionFleetSchedulerMixin
 from sglang.multimodal_gen.runtime.warmup.server import (
     SchedulerWarmupMixin,
     get_first_generation_req,
@@ -134,6 +135,7 @@ class _SequentiallyReturnedOutputs:
 
 
 class Scheduler(
+    ActionFleetSchedulerMixin,
     Pi05SegmentSchedulerMixin,
     SchedulerWarmupMixin,
     SchedulerPostTrainingMixin,
@@ -249,6 +251,7 @@ class Scheduler(
         self.waiting_queue: deque[tuple[bytes | None, Any, float]] = deque()
         self._pi05_arrivals: dict[int, tuple[float, int]] = {}
         self._pi05_sequence = 0
+        self._init_fleet_scheduler()
         self._batching_max_size = server_args.batching_max_size
         self._batching_delay_s = server_args.batching_delay_ms / 1000.0
         self._batch_metrics_enabled = server_args.enable_batching_metrics
@@ -1372,6 +1375,8 @@ class Scheduler(
         """
         if self._pi05_segments_enabled():
             return self._get_next_pi05_segment_batch()
+        if self._fleet_scheduler_enabled():
+            return self._get_next_fleet_action_batch()
         if not self.waiting_queue:
             return None
 
@@ -1663,7 +1668,14 @@ class Scheduler(
                     and not self._inflight_finalizes
                 ):
                     release_wait_s = release_cache_if_idle()
-                if self.waiting_queue and self._dynamic_batching_enabled():
+                if (
+                    self._fleet_scheduler_enabled()
+                    and hasattr(self, "_fleet_hold_wait_s")
+                    and self._fleet_hold_wait_s is not None
+                ):
+                    if self._fleet_hold_wait_s > 0:
+                        self._wait_idle(self._fleet_hold_wait_s)
+                elif self.waiting_queue and self._dynamic_batching_enabled():
                     oldest_ts = self.waiting_queue[0][2]
                     elapsed_ms = (time.monotonic() - oldest_ts) * 1000.0
                     remaining_ms = max(0, self._batching_delay_s * 1000.0 - elapsed_ms)
@@ -1715,10 +1727,18 @@ class Scheduler(
                 continue
 
             try:
+                fleet_enabled = self._fleet_scheduler_enabled()
+                dispatch_start = time.monotonic() if fleet_enabled else 0.0
                 with maybe_record_function(
                     f"REQ {self._req_label(items)} dispatch+forward"
                 ):
                     handler_result = self._dispatch_items(items)
+                if fleet_enabled:
+                    self._observe_fleet_batch_time(
+                        items,
+                        (time.monotonic() - dispatch_start) * 1000.0,
+                        handler_result,
+                    )
             except Exception as e:
                 logger.error(
                     f"Error executing request in scheduler event loop: {e}",
