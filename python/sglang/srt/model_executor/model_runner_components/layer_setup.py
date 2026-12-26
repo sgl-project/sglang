@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import msgspec
 from torch import nn
 
+from sglang.srt.utils.log_utils import print_warning_once
+
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
@@ -143,11 +145,109 @@ class ModelLayerInfo(msgspec.Struct, frozen=True, kw_only=True):
     start_layer: int
     end_layer: int
     num_effective_layers: int
+    # Last layer this runner stores KV for. None keeps the stage end, so callers
+    # that construct ModelLayerInfo directly stay valid.
+    kv_end_layer: Optional[int] = None
     # Global ids of the layers this runner owns; None when the model has no split.
     swa_attention_layer_ids: Optional[list[int]] = None
     full_attention_layer_ids: Optional[list[int]] = None
     # Owns the single block at layer_id == draft_model_idx, not a [start, end) slice.
     draft_owns_its_depth: bool = False
+
+    @property
+    def effective_kv_end_layer(self) -> int:
+        return self.end_layer if self.kv_end_layer is None else self.kv_end_layer
+
+
+def _resolve_kv_shared_tail_trim(
+    *,
+    model_config: ModelConfig,
+    pp_range: _PPLayerRange,
+    is_draft_worker: bool,
+    loop_num: int,
+) -> Optional[int]:
+    """Return the exclusive end of this runner's owned KV layers, or None.
+
+    A model with ``num_kv_shared_layers`` stores the KV of its last N layers in
+    earlier "owner" layers instead of allocating a cache entry per shared layer.
+    The tail beyond the first shared layer therefore needs no KV pool space at
+    all. Trimming is only safe when every shared layer this pipeline stage owns
+    reads an owner that is also on this stage; otherwise the stage still needs
+    the stage-end range so the cross-stage read resolves.
+
+    The stage end itself stays untouched: CUDA graph capture and the routed
+    experts capturer address decoder layers of the whole stage.
+    """
+    # Prefer the text sub-config when the model wraps it (Gemma-4/3n); plain
+    # configs (and test doubles) expose the fields directly on hf_config.
+    hf_text_config = (
+        getattr(model_config, "hf_text_config", None) or model_config.hf_config
+    )
+    num_kv_shared_layers = int(getattr(hf_text_config, "num_kv_shared_layers", 0) or 0)
+    if num_kv_shared_layers <= 0:
+        return None
+
+    # A draft worker sizes its own KV depth; a looped model revisits the same
+    # layers, so the tail is not dead space there either.
+    if is_draft_worker or loop_num > 1:
+        return None
+
+    num_hidden_layers = int(
+        getattr(hf_text_config, "num_hidden_layers", model_config.num_hidden_layers)
+    )
+    first_shared = num_hidden_layers - num_kv_shared_layers
+    if first_shared <= 0 or pp_range.end_layer <= first_shared:
+        return None
+
+    if pp_range.start_layer >= first_shared:
+        # A stage made only of shared layers would get a 0-layer KV pool. Keep
+        # the stage range and let the owner reads resolve across ranks rather
+        # than build a pool no layer can address.
+        print_warning_once(
+            "KV-shared tail trimming disabled: pipeline stage "
+            f"[{pp_range.start_layer}, {pp_range.end_layer}) starts at or after "
+            f"the first shared layer ({first_shared})."
+        )
+        return None
+
+    archs = getattr(model_config.hf_config, "architectures", None) or []
+    model_type = getattr(hf_text_config, "model_type", None)
+    layer_types = getattr(hf_text_config, "layer_types", None)
+    if layer_types is None or len(layer_types) < num_hidden_layers:
+        # Without the full layer schedule the owner mapping cannot be verified.
+        return None
+
+    is_gemma3n = any("Gemma3n" in arch for arch in archs) or model_type in (
+        "gemma3n",
+        "gemma3n_text",
+    )
+    prev_layers = layer_types[:first_shared]
+    for layer_id in range(max(pp_range.start_layer, first_shared), pp_range.end_layer):
+        if is_gemma3n:
+            # Matches Gemma3nAttention's owner rule.
+            owner = (
+                first_shared - 2
+                if layer_types[layer_id] == "sliding_attention"
+                else first_shared - 1
+            )
+        else:
+            # Matches Gemma4Attention's owner rule: the last earlier layer of
+            # the same attention type.
+            if layer_types[layer_id] not in prev_layers:
+                return None
+            owner = (
+                len(prev_layers) - 1 - prev_layers[::-1].index(layer_types[layer_id])
+            )
+        if not (pp_range.start_layer <= owner < first_shared):
+            print_warning_once(
+                "KV-shared tail trimming disabled: shared layer "
+                f"{layer_id} on pipeline stage "
+                f"[{pp_range.start_layer}, {pp_range.end_layer}) reads its KV "
+                f"from owner layer {owner}, which is outside the stage."
+            )
+            return None
+
+    return first_shared
 
 
 def resolve_layer_indices(
@@ -176,11 +276,25 @@ def resolve_layer_indices(
         and draft_model_idx is not None
         and getattr(model, "mtp_layer_id_is_depth", False)
     )
-    owned_layers = (
-        range(draft_model_idx, draft_model_idx + 1)
-        if draft_owns_its_depth
-        else range(pp_range.start_layer, pp_range.end_layer)
+
+    # KV-shared tails (Gemma-4 / Gemma-3n) keep their KV in earlier owner
+    # layers; the shared layers themselves allocate no cache rows.
+    trimmed_kv_end = _resolve_kv_shared_tail_trim(
+        model_config=model_config,
+        pp_range=pp_range,
+        is_draft_worker=is_draft_worker,
+        loop_num=loop_num,
     )
+    kv_end_layer = trimmed_kv_end if trimmed_kv_end is not None else pp_range.end_layer
+    if trimmed_kv_end is not None and not draft_owns_its_depth:
+        num_effective_layers = kv_end_layer - pp_range.start_layer
+        owned_layers = range(pp_range.start_layer, kv_end_layer)
+    else:
+        owned_layers = (
+            range(draft_model_idx, draft_model_idx + 1)
+            if draft_owns_its_depth
+            else range(pp_range.start_layer, pp_range.end_layer)
+        )
     swa_attention_layer_ids, full_attention_layer_ids = (
         _resolve_local_hybrid_swa_layer_ids(
             model_config=model_config, owned_layers=owned_layers
@@ -191,6 +305,7 @@ def resolve_layer_indices(
         start_layer=pp_range.start_layer,
         end_layer=pp_range.end_layer,
         num_effective_layers=num_effective_layers,
+        kv_end_layer=kv_end_layer,
         swa_attention_layer_ids=swa_attention_layer_ids,
         full_attention_layer_ids=full_attention_layer_ids,
         draft_owns_its_depth=draft_owns_its_depth,
