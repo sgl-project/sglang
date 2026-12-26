@@ -55,7 +55,9 @@ def _decode_in_sp_group(rank, rendezvous):
         z = torch.arange(45, dtype=torch.float32).reshape(1, 1, 5, 3, 3)
         z = z + 1000 * (rank % 2)
         expected = vae.tiled_decode(z)
-        with patch.object(common, "get_sp_group", return_value=coordinator):
+        with patch.object(
+            common, "get_decode_parallel_group_coordinator", return_value=coordinator
+        ):
             actual = vae.parallel_tiled_decode(z)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
@@ -103,7 +105,9 @@ def _decode_spatial_tiles_in_sp_group(rank, rendezvous):
         vae = _CausalSumVAE(config)
         z = torch.arange(63, dtype=torch.float32).reshape(1, 1, 7, 3, 3)
         expected = vae.spatial_tiled_decode(z)
-        with patch.object(common, "get_sp_group", return_value=coordinator):
+        with patch.object(
+            common, "get_decode_parallel_group_coordinator", return_value=coordinator
+        ):
             actual = vae.parallel_tiled_decode(z)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     finally:
@@ -146,3 +150,131 @@ def test_blend_matches_per_slice_loop(dtype, dim, blend_extent):
     expected = _blend_per_slice(a, b.clone(), blend_extent, dim)
     actual = common.ParallelTiledVAE._blend(a, b.clone(), blend_extent, dim)
     assert torch.equal(actual, expected)
+
+
+def _decode_balanced_tiles_four_ranks(rank, rendezvous):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        coordinator = SimpleNamespace(
+            world_size=4,
+            rank_in_group=rank,
+            device_group=dist.group.WORLD,
+            cpu_group=dist.group.WORLD,
+        )
+        # 2x3 = 6 spatial tiles across 4 ranks -> balanced (2, 2, 1, 1) instead of (2, 2, 2, 0).
+        config = VAEConfig(
+            arch_config=VAEArchConfig(
+                temporal_compression_ratio=1, spatial_compression_ratio=1
+            ),
+            tile_sample_min_height=2,
+            tile_sample_min_width=2,
+            tile_sample_stride_height=1,
+            tile_sample_stride_width=1,
+            use_temporal_tiling=False,
+        )
+        decoded_counts = []
+
+        class _CountingVAE(_IdentityVAE):
+            def _decode(self, z):
+                decoded_counts.append(z.shape)
+                return z
+
+        vae = _CountingVAE(config)
+        z = torch.arange(1 * 2 * 3 * 2 * 3, dtype=torch.float32).reshape(1, 2, 3, 2, 3)
+        expected = vae.spatial_tiled_decode(z)
+        decoded_counts.clear()
+        with patch.object(
+            common, "get_decode_parallel_group_coordinator", return_value=coordinator
+        ):
+            actual = vae.parallel_tiled_decode(z)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert len(decoded_counts) == (2 if rank < 2 else 1)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_tiled_decode_balances_tiles_across_four_decode_ranks(tmp_path):
+    rendezvous = (tmp_path / "rendezvous").as_uri()
+    mp.spawn(_decode_balanced_tiles_four_ranks, args=(rendezvous,), nprocs=4)
+
+
+def _patch_decode_in_decode_group(rank, rendezvous):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        groups = [dist.new_group(ranks) for ranks in ([0, 2], [1, 3])]
+        group = groups[rank % 2]
+        coordinator = SimpleNamespace(
+            world_size=2,
+            rank_in_group=rank // 2,
+            device_group=group,
+            cpu_group=group,
+        )
+        config = VAEConfig(
+            arch_config=VAEArchConfig(
+                temporal_compression_ratio=1, spatial_compression_ratio=1
+            ),
+            tile_sample_min_height=4,
+            tile_sample_min_width=4,
+            tile_sample_stride_height=2,
+            tile_sample_stride_width=2,
+        )
+        vae = _IdentityVAE(config)
+        z = torch.arange(1 * 2 * 2 * 4 * 4, dtype=torch.float32).reshape(1, 2, 2, 4, 4)
+        z = z + 1000 * (rank % 2)
+        with patch.object(
+            common, "get_decode_parallel_group_coordinator", return_value=coordinator
+        ):
+            actual = vae.parallel_patch_decode(z)
+        torch.testing.assert_close(actual, z, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_patch_decode_uses_its_decode_group(tmp_path):
+    rendezvous = (tmp_path / "rendezvous").as_uri()
+    mp.spawn(_patch_decode_in_decode_group, args=(rendezvous,), nprocs=4)
+
+
+def test_tiled_decode_dispatch_respects_decode_parallel_and_flag():
+    config = VAEConfig(
+        arch_config=VAEArchConfig(
+            temporal_compression_ratio=1, spatial_compression_ratio=1
+        ),
+        parallel_decode_mode="tiled",
+        use_tiling=True,
+        use_parallel_tiling=True,
+        use_parallel_decode=True,
+    )
+
+    class _ProbeVAE(_IdentityVAE):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.called_parallel_tiled = False
+
+        def parallel_tiled_decode(self, z):
+            self.called_parallel_tiled = True
+            return z
+
+    z = torch.randn(1, 1, 1, 2, 2)
+    vae = _ProbeVAE(config)
+    with patch.object(common, "_decode_parallel_world_size", return_value=4):
+        vae.decode(z)
+    assert vae.called_parallel_tiled
+
+    config.use_parallel_decode = False
+    vae_disabled = _ProbeVAE(config)
+    with patch.object(common, "_decode_parallel_world_size", return_value=4):
+        vae_disabled.decode(z)
+    assert not vae_disabled.called_parallel_tiled
