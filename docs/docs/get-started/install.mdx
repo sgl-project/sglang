@@ -216,6 +216,14 @@ curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup
 source "$HOME/.cargo/env"
 ```
 
+**Install CMake**
+
+Some Rust dependencies use CMake to compile bundled C/C++ libraries. Without it, installation fails with ``is `cmake` not installed?``. On Ubuntu, run:
+
+```bash
+sudo apt-get install -y cmake
+```
+
 **Install SGLang**
 
 Install the Python package in editable mode so local source changes are reflected in your environment:
