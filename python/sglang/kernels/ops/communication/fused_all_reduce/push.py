@@ -21,6 +21,7 @@ skips the call together); the gated, quantized and Kimi K3 ops need rows.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -31,6 +32,7 @@ from sglang.kernels.jit.utils import (
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
+    parallel_compile,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +60,184 @@ def _module(
         cuda_files=[f"distributed/fused_all_reduce/push/{pattern}.cuh"],
         cuda_wrappers=[("run", f"host::distributed::push::{fn}<{cpp_args}>")],
     )
+
+
+@cache_once
+def _dispatch_ar_norm_fp8_modules(
+    world_size: int,
+    hidden_size: int,
+    cluster_size: int,
+    pack_via_smem: bool,
+    use_multicast: bool,
+):
+    """Compile both 1-shot and (for W > 2) 2-shot variants together so crossing the
+    token threshold inside CUDA graph capture never triggers lazy JIT compilation."""
+    variants = [(False, use_multicast)]
+    if world_size > 2:
+        variants.append((True, False))
+    mods = parallel_compile(
+        functools.partial(
+            _module,
+            "residual_rms_norm_fp8_group_quant",
+            "all_reduce_residual_norm_fp8_group_quant_ue8m0",
+            world_size,
+            hidden_size,
+            cluster_size,
+            two_shot,
+            pack_via_smem,
+            eff_mc,
+        )
+        for two_shot, eff_mc in variants
+    )
+    return mods[0], mods[-1]
+
+
+def warm_all_reduce_residual_norm_fp8(
+    world_size: int,
+    hidden_size: int,
+    cluster_size: int,
+    *,
+    pack_via_smem: bool = False,
+    use_multicast: bool = False,
+) -> None:
+    """Compile and cache the 1-shot/2-shot JIT kernel pair eagerly before capture."""
+    _dispatch_ar_norm_fp8_modules(
+        world_size, hidden_size, cluster_size, pack_via_smem, use_multicast
+    )
+
+
+def _tensor_byte_span(t: torch.Tensor) -> Optional[tuple[int, int]]:
+    if t.numel() == 0:
+        return None
+    base = t.data_ptr()
+    elem = t.element_size()
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size > 1:
+            delta = (size - 1) * stride * elem
+            if delta < 0:
+                min_off += delta
+            else:
+                max_off += delta
+    return base + min_off, base + max_off + elem
+
+
+def _overlaps_contiguous_span(
+    base: int, end: int, device: torch.device, other: torch.Tensor
+) -> bool:
+    if other.device != device or other.numel() == 0:
+        return False
+    if other.is_contiguous():
+        ob = other.data_ptr()
+        oe = ob + other.numel() * other.element_size()
+        return base < oe and ob < end
+    span = _tensor_byte_span(other)
+    return span is not None and base < span[1] and span[0] < end
+
+
+def all_reduce_residual_norm_fp8_group_quant_ue8m0(
+    comm: Communicator,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    residual_out: Optional[torch.Tensor] = None,
+    pack_via_smem: bool = False,
+    use_multicast: bool = False,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Blackwell fused ``allreduce(partial) + residual -> RMSNorm -> 1x128 UE8M0 FP8 group quant``
+    emitting DeepGEMM's native TMA-aligned column-major packed ``int32`` scales.
+
+    Preconditions: ``partial``, ``residual``, ``norm_weight`` (and ``residual_out``
+    when provided) must be contiguous BF16 tensors with 16-byte-aligned base
+    pointers (enforced by the CUDA launcher; SRT callers normalize unaligned
+    inputs before invoking this op).
+
+    ``residual_out`` may alias ``residual`` at the exact same address/shape/stride
+    (in-place update) or be disjoint. If ``residual_out`` partially overlaps
+    ``residual`` at a shifted offset, or overlaps ``partial``/``norm_weight``,
+    writes are transparently staged through a temporary buffer and copied back
+    after the kernel to avoid cross-cluster read/write races without diverging
+    the collective across ranks.
+
+    :returns: ``((output_q, output_s), residual_out)``; ``residual_out`` defaults to ``residual``
+        (updated in place).
+    """
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        create_per_token_group_quant_fp8_output_scale,
+    )
+
+    num_tokens, hidden_size = partial.shape
+    if hidden_size < 256 or hidden_size % 256 != 0:
+        raise ValueError(
+            f"hidden_size must be a positive multiple of 256, got {hidden_size}"
+        )
+    output_q = torch.empty(
+        (num_tokens, hidden_size), dtype=torch.float8_e4m3fn, device=partial.device
+    )
+    output_s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=(num_tokens, hidden_size),
+        device=partial.device,
+        group_size=128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    residual_out = residual if residual_out is None else residual_out
+    if two_shot and comm.world_size <= 2:
+        raise ValueError("2-shot push requires world_size > 2")
+    if num_tokens == 0:
+        return (output_q, output_s), residual_out
+    mod_1s, mod_2s = _dispatch_ar_norm_fp8_modules(
+        comm.world_size,
+        hidden_size,
+        cluster_size,
+        pack_via_smem,
+        use_multicast,
+    )
+    mod = mod_2s if two_shot else mod_1s
+
+    if residual_out.is_contiguous():
+        ro_base = residual_out.data_ptr()
+        ro_end = ro_base + residual_out.numel() * residual_out.element_size()
+        ro_dev = residual_out.device
+        same_residual = residual_out is residual or (
+            ro_dev == residual.device
+            and ro_base == residual.data_ptr()
+            and residual_out.shape == residual.shape
+            and residual_out.stride() == residual.stride()
+            and residual_out.dtype == residual.dtype
+        )
+        needs_staging = (
+            (
+                not same_residual
+                and _overlaps_contiguous_span(ro_base, ro_end, ro_dev, residual)
+            )
+            or _overlaps_contiguous_span(ro_base, ro_end, ro_dev, partial)
+            or _overlaps_contiguous_span(ro_base, ro_end, ro_dev, norm_weight)
+        )
+    else:
+        needs_staging = False
+    kernel_residual_out = (
+        torch.empty_like(residual_out) if needs_staging else residual_out
+    )
+    mod.run(
+        comm,
+        output_q,
+        output_s,
+        partial,
+        residual,
+        kernel_residual_out,
+        norm_weight,
+        float(eps),
+    )
+    if needs_staging:
+        residual_out.copy_(kernel_residual_out)
+    return (output_q, output_s), residual_out
 
 
 # MiniMax M3

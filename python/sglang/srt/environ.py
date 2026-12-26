@@ -1781,6 +1781,10 @@ class Envs:
     SGLANG_DEEPGEMM_SANITY_CHECK = EnvBool(False)
     SGLANG_ENABLE_FP8_BLOCK_GEMV = EnvBool(False)
     SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT = EnvBool(False)
+    # Do not fuse FP8 group quantization into the all-reduce + residual add +
+    # RMSNorm boundary kernel (aiter on ROCm, the push kernel on Blackwell).
+    # Set it identically on every rank.
+    SGLANG_DISABLE_FUSED_AR_QUANT = EnvBool(False)
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
     # ===================================================================
