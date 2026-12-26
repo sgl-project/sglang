@@ -348,6 +348,7 @@ class IQuestLoopCoderModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             loop_plan=build_iquest_loop_plan(config),
         )
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
         self,
