@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
-from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -2578,6 +2578,39 @@ class DFlash2BeamDraftModel(DFlash2DraftModel):
     """Alias for checkpoints declaring architectures=["DFlash2BeamDraftModel"]."""
 
 
+class DFlash2DraftLfm3(DFlash2DraftModel):
+    """DFlash2 drafter for Liquid LFM3 checkpoints (`LFM3-*-DFlash2`).
+
+    The LFM3 drafter uses the generic DFlash2 backbone, grouped block
+    convolution, and candidate selector; only its native checkpoint tensor
+    names differ (q_layernorm/k_layernorm, out_proj, and mlp.w1/w2/w3 instead
+    of q_norm/k_norm, o_proj, and gate/up/down_proj).
+    """
+
+    _WEIGHT_RENAMES = (
+        ("self_attn.q_layernorm.weight", "self_attn.q_norm.weight"),
+        ("self_attn.k_layernorm.weight", "self_attn.k_norm.weight"),
+        ("self_attn.out_proj.weight", "self_attn.o_proj.weight"),
+        ("mlp.w1.weight", "mlp.gate_proj.weight"),
+        ("mlp.w3.weight", "mlp.up_proj.weight"),
+        ("mlp.w2.weight", "mlp.down_proj.weight"),
+    )
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        return super().load_weights(self._rename_lfm3_weights(weights))
+
+    @classmethod
+    def _rename_lfm3_weights(
+        cls, weights: Iterable[Tuple[str, torch.Tensor]]
+    ) -> Iterator[Tuple[str, torch.Tensor]]:
+        for name, weight in weights:
+            for src_suffix, dst_suffix in cls._WEIGHT_RENAMES:
+                if name.endswith(src_suffix):
+                    name = name[: -len(src_suffix)] + dst_suffix
+                    break
+            yield name, weight
+
+
 EntryClass = [
     DFlashDraftModel,
     DFlashLagunaForCausalLM,
@@ -2586,4 +2619,5 @@ EntryClass = [
     DFlash2DominoDraftModel,
     DFlash2BeamDraftModel,
     MiniMaxDFlash2DraftModel,
+    DFlash2DraftLfm3,
 ]

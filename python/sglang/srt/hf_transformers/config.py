@@ -197,6 +197,21 @@ def _try_load_qwen4_config(model, config_dict, unused_kwargs):
     return config
 
 
+def _try_load_lfm3_dflash2_draft_config(model, config_dict, unused_kwargs):
+    architectures = config_dict.get("architectures") or []
+    if (
+        config_dict.get("model_type") != "lfm3_dflash2_draft"
+        and "DFlash2DraftLfm3" not in architectures
+    ):
+        return None
+
+    from sglang.srt.configs.lfm3_dflash2 import Lfm3Dflash2DraftConfig
+
+    config = Lfm3Dflash2DraftConfig.from_dict(config_dict, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
 def _try_load_longcat_config(
     model, revision: Optional[str], config_dict: dict, **kwargs
 ):
@@ -278,6 +293,10 @@ class HfModelConfigParser(ModelConfigParserBase):
         if config is None:
             config = _try_load_longcat_config(
                 model, revision, config_dict=config_dict, **kwargs
+            )
+        if config is None:
+            config = _try_load_lfm3_dflash2_draft_config(
+                model, config_dict, unused_kwargs
             )
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
