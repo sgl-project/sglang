@@ -114,6 +114,31 @@ def _jit_main_k_norm_rope_q_flashmla_module(
 
 
 @cache_once
+def _jit_main_k_norm_rope_qnorm_flashmla_module(
+    dtype: torch.dtype,
+    head_dim: int,
+    rope_dim: int,
+    page_size: int,
+    layout: KVLayout,
+):
+    """ROCm only: the K kernel with the q_lora RMSNorm + fp8 quantization in extra blocks."""
+    args = make_cpp_args(
+        dtype, head_dim, rope_dim, page_size, layout.cpp_name, is_arch_support_pdl()
+    )
+    return load_jit(
+        make_name("main_k_norm_rope_qnorm_flashmla"),
+        *args,
+        cuda_files=["deepseek_v4/main_norm_rope.cuh"],
+        cuda_wrappers=[
+            (
+                "forward_with_q_norm",
+                f"FusedKNormRopeFlashMLAKernel<{args}>::forward_with_q_norm",
+            )
+        ],
+    )
+
+
+@cache_once
 def _jit_main_q_indexer_rope_hadamard_quant_module(dtype: torch.dtype):
     """C4 indexer Q kernel: RoPE + 128-pt Hadamard + fp8 act-quant"""
     args = make_cpp_args(dtype, is_arch_support_pdl())
@@ -334,3 +359,50 @@ def fused_k_norm_rope_flashmla(
             kv.dtype, head_dim, rope_dim, page_size, layout
         )
         module.forward(kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps)
+
+
+def fused_k_norm_rope_flashmla_q_norm(
+    kv: torch.Tensor,
+    kv_weight: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    kvcache: torch.Tensor,
+    page_size: int,
+    layout: Union[KVLayout, str],
+    q_lora: torch.Tensor,
+    q_weight: torch.Tensor,
+    q_eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """fused_k_norm_rope_flashmla plus, in the same launch (ROCm), q_lora's RMSNorm as
+    (bf16 norm, fp8 e4m3 codes, ue8m0 exponents per 32): rmsnorm_fake_quant_fp8 with
+    emit_fp8 up to the order of the sum of squares."""
+    assert _is_hip, "only the ROCm K launch normalizes q_lora"
+    layout = KVLayout.parse(layout)
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    m, k = q_lora.shape
+    q_norm = torch.empty((m, k), dtype=q_lora.dtype, device=q_lora.device)
+    q_fp8 = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=q_lora.device)
+    q_scale = torch.empty((m, k // 32), dtype=torch.uint8, device=q_lora.device)
+    if m == 0:
+        return q_norm, q_fp8, q_scale
+    module = _jit_main_k_norm_rope_qnorm_flashmla_module(
+        kv.dtype, kv.shape[-1], freqs_real.shape[-1], page_size, layout
+    )
+    module.forward_with_q_norm(
+        kv,
+        kv_weight,
+        freqs_real,
+        positions,
+        out_loc,
+        kvcache,
+        eps,
+        q_lora,
+        q_weight,
+        q_norm,
+        q_fp8.view(torch.uint8),
+        q_scale,
+        q_eps,
+    )
+    return q_norm, q_fp8, q_scale
