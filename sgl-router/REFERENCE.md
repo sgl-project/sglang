@@ -701,8 +701,10 @@ batch or `n > 1` request leaves the prefill rank to the engine, which gives item
 `i` the bootstrap room `room + i`.
 
 Under PD, a buffered request with `return_logprob: true` waits for prefill as
-well, and its response carries prefill's `meta_info.input_token_logprobs` ahead
-of decode's, since only prefill computed the prompt. A streamed, batch, or
+well, and its response carries prefill's prompt logprob fields under `meta_info`
+(`input_token_logprobs`, `input_top_logprobs` in nested, flat, or base64 layout
+including candidate weights and prompt columns, and `input_token_ids_logprobs`)
+ahead of decode's, since only prefill computed the prompt. A streamed, batch, or
 `n > 1` request returns decode's logprobs alone.
 
 For a buffered PD request with `return_routed_experts: true`, the router
