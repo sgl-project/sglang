@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -16,6 +16,9 @@ from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 
 def init_sparse_backend(backend, spec) -> None:
@@ -72,6 +75,12 @@ def dense_metadata_unused(sparse_backend) -> bool:
 
 class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     """ROCm sparse attention backend extending the Triton pipeline with gfx950 optimizations."""
+
+    def __init__(self, runner: ModelRunner):
+        super().__init__(runner)
+        # A host seq_lens copy makes the overlap scheduler sync each step; linear
+        # decode and verify read it only for an eager step's KV bound.
+        self.needs_cpu_seq_lens = not self._linear_verify
 
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
