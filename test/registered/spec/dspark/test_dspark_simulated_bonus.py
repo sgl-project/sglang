@@ -82,6 +82,33 @@ class TestSimulatedBonus(unittest.TestCase):
         want = torch.softmax(base / 0.7, dim=-1)
         self.assertLess((freq - want).abs().max().item(), 5e-3)
 
+    def test_nan_row_returns_a_vocab_id(self):
+        # A NaN row must not return the `vocab` sentinel: the next draft step
+        # gathers the bonus from the Markov embedding on every TP rank.
+        torch.manual_seed(3)
+        bs, rows, vocab = 3, 6, 163840
+        logits = torch.randn(bs * rows, vocab, device="cuda")
+        correct_len = torch.tensor([3, 3, 3], device="cuda")
+        logits[1 * rows + 3] = float("nan")
+        logits[2 * rows + 3, 777] = float("nan")
+        finite_argmax = int(logits[0 * rows + 3].argmax())
+        for temp in (0.0, 1e-6, 0.7):
+            out = sample_simulated_bonus(
+                target_logits=logits,
+                correct_len=correct_len,
+                greedy_bonus=torch.zeros(bs, dtype=torch.int64, device="cuda"),
+                sampling_info=_info([temp] * bs),
+                bs=bs,
+                verify_num_draft_tokens=rows,
+                seed=0,
+            )
+            # A NaN wins at its lowest index, as torch.argmax picks it.
+            self.assertEqual(out[1:].tolist(), [0, 777])
+            if temp < 0.5:
+                self.assertEqual(int(out[0]), finite_argmax)
+            else:
+                self.assertTrue(0 <= int(out[0]) < vocab)
+
 
 if __name__ == "__main__":
     unittest.main()

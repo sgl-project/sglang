@@ -6,6 +6,26 @@ import triton.language as tl
 
 
 @triton.jit
+def _select_max(value, idx, valid, vocab):
+    """(max, lowest index at it) over the valid lanes, a NaN winning as in torch.argmax;
+    the index is ``vocab`` only when no lane is valid, never for a NaN or -inf row."""
+    nan = valid & (value != value)
+    has_nan = tl.sum(nan.to(tl.int32), axis=0) > 0
+    top = tl.max(tl.where(valid & ~nan, value, float("-inf")), axis=0)
+    wins = tl.where(has_nan, nan, valid & (value == top))
+    best = tl.min(tl.where(wins, idx, vocab), axis=0)
+    return tl.where(has_nan, float("nan"), top), best
+
+
+@triton.jit
+def select_partials(val, idx, vocab):
+    """The bonus id from a row's per-split (value, index) maxima; ``vocab`` marks a
+    split with no vocab lane, so the result is a vocab id."""
+    _, best = _select_max(val, idx, idx < vocab, vocab)
+    return best
+
+
+@triton.jit
 def _simulated_bonus_row_partial_kernel(
     logits_ptr,
     logits_stride,
@@ -34,9 +54,8 @@ def _simulated_bonus_row_partial_kernel(
     seed = tl.load(seed_ptr)
     u = tl.rand(seed, req * vocab + offs)
     noisy = x / tl.maximum(t, 1e-5) - tl.log(-tl.log(u))
-    v = tl.where(mask, tl.where(t > 0.0, noisy, x), float("-inf"))
-    top = tl.max(v, axis=0)
-    idx = tl.min(tl.where(v == top, offs, vocab), axis=0)
+    v = tl.where(t > 0.0, noisy, x)
+    top, idx = _select_max(v, offs, mask, vocab)
     tl.store(part_val_ptr + req * NSPLIT + split, top)
     tl.store(part_idx_ptr + req * NSPLIT + split, idx)
 
@@ -53,10 +72,7 @@ def _simulated_bonus_row_select_kernel(
     s = tl.arange(0, NSPLIT)
     val = tl.load(part_val_ptr + req * NSPLIT + s)
     idx = tl.load(part_idx_ptr + req * NSPLIT + s)
-    top = tl.max(val, axis=0)
-    tl.store(
-        out_ptr + req, tl.min(tl.where(val == top, idx, vocab), axis=0).to(tl.int64)
-    )
+    tl.store(out_ptr + req, select_partials(val, idx, vocab).to(tl.int64))
 
 
 def simulated_bonus_sample_graph(
@@ -126,8 +142,13 @@ def simulated_bonus_partials_graph(
 def simulated_bonus_select_partials(
     *, part_val: torch.Tensor, part_idx: torch.Tensor, vocab: int
 ) -> torch.Tensor:
-    """Torch reference of _simulated_bonus_row_select_kernel: the largest value,
-    ties to the lowest index. [bs] int64."""
-    top = part_val.max(dim=1, keepdim=True).values
+    """Torch reference of _simulated_bonus_row_select_kernel: the largest value, a NaN
+    winning as in torch.argmax, ties to the lowest index. [bs] int64."""
+    valid = part_idx < vocab
+    nan = valid & part_val.isnan()
+    has_nan = nan.any(dim=1, keepdim=True)
+    finite = torch.where(valid & ~nan, part_val, float("-inf"))
+    top = finite.max(dim=1, keepdim=True).values
+    wins = torch.where(has_nan, nan, valid & (finite == top))
     sentinel = torch.full_like(part_idx, vocab)
-    return torch.where(part_val == top, part_idx, sentinel).min(dim=1).values.long()
+    return torch.where(wins, part_idx, sentinel).min(dim=1).values.long()
