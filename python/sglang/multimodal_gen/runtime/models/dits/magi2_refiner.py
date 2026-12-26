@@ -43,6 +43,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     shard_packed_rows,
     swiglu7_interleaved,
 )
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_attn_head_gate,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 # magi2_refiner_condition_input is "none", so no reference-image kwargs exist.
@@ -264,7 +267,8 @@ class Magi2RefinerAttention(nn.Module):
             q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
-        out = out * torch.sigmoid(gate).unsqueeze(-1)
+        gated = fused_attn_head_gate(out, gate)
+        out = gated if gated is not None else out * torch.sigmoid(gate).unsqueeze(-1)
         return self.linear_proj(out.reshape(tokens, q_width), modality_ids)
 
 
