@@ -4996,6 +4996,10 @@ class Scheduler(
         if (timeout_s := envs.SGLANG_REQ_WAITING_TIMEOUT.get()) > 0:
             deadline = time.perf_counter() - timeout_s
             for req in self.waiting_queue:
+                # Intake queues error stubs whose `to_finish` is the client's
+                # own error; re-aborting them would replace it with this 503.
+                if req.finished() or req.to_finish is not None:
+                    continue
                 entry_time = req.time_stats.wait_queue_entry_time
                 if 0 < entry_time < deadline:
                     aborts.append(
