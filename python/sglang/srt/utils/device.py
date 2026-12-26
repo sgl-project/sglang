@@ -116,6 +116,7 @@ __all__ = [
     "set_cuda_arch",
     "is_gfx95_supported",
     "is_gfx942_supported",
+    "is_gfx11_supported",
     "is_gfx115_supported",
     "is_gfx1250_supported",
     "get_hip_version",
@@ -1490,6 +1491,15 @@ def is_gfx942_supported():
         return any(gfx in gcn_arch for gfx in ["gfx942"])
     else:
         return False
+
+
+@lru_cache(maxsize=1)
+def is_gfx11_supported():
+    """Return whether the current platform is AMD RDNA3 / RDNA3.5 (gfx110x, gfx115x)."""
+    if not is_hip():
+        return False
+    gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+    return gcn_arch.startswith(("gfx110", "gfx115"))
 
 
 @lru_cache(maxsize=1)

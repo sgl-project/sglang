@@ -113,7 +113,7 @@ from sglang.srt.layers.quantization.row_fp8_weights import (
     row_fp8_safetensors_weights_iterator,
     should_apply_row_fp8_w8a8_corrections,
 )
-from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
+from sglang.srt.layers.quantization.unquant import finalize_gfx11_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
@@ -1415,7 +1415,7 @@ class DefaultModelLoader(BaseModelLoader):
             # parameters onto device for processing and back off after.
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
-        finalize_gfx115_weight_padding(model)
+        finalize_gfx11_weight_padding(model)
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):
