@@ -99,8 +99,8 @@ class QwenVLImagePreprocessArtifact:
     feature_hash: int
     feature: Optional[torch.Tensor]
     model_specific_data: dict[str, Any]
-    # Host copy of a CUDA feature, made by the preprocessing worker for a
-    # retained input; the request itself keeps the CUDA feature.
+    # Host copy of a device feature, made by the preprocessing worker for a
+    # retained input; the request itself keeps the device feature.
     cache_feature: Optional[torch.Tensor] = None
 
     @property
@@ -108,7 +108,7 @@ class QwenVLImagePreprocessArtifact:
         return self.feature is not None
 
     def cache_value(self) -> "QwenVLImagePreprocessArtifact":
-        """Keep CPU processor outputs but never retain a CUDA tensor."""
+        """Keep CPU processor outputs but never retain a device tensor."""
         if self.feature is None or self.feature.device.type == "cpu":
             return self
         return replace(self, feature=self.cache_feature, cache_feature=None)
@@ -1169,7 +1169,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 ),
                 cache_feature=(
                     copy_to_host(feature)
-                    if entry.retain and feature.device.type == "cuda"
+                    if entry.retain and feature.device.type != "cpu"
                     else None
                 ),
             )

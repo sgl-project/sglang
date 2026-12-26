@@ -141,7 +141,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         with (
             self._patch_platform(cuda_alike=True, device_type="cuda"),
             patch(
-                "sglang.srt.multimodal.transport.feature_transport._create_cuda_context"
+                "sglang.srt.multimodal.transport.feature_transport._create_device_context"
             ),
         ):
             proc = self._make_processor(
@@ -255,7 +255,88 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                 load_video.assert_called_once_with("clip", use_gpu=decode_on_gpu)
 
 
+class TestNpuIpcFeatureTransport(CustomTestCase):
+    def test_npu_ipc_selects_the_shared_pool(self):
+        """An unrecognized name silently degrades to cpu, so pin that npu_ipc
+        is wired onto the IPC path with its shared feature pool."""
+        from sglang.srt.environ import envs
+        from sglang.srt.multimodal.transport import feature_transport
+        from sglang.srt.runtime_context import get_parallel
+
+        # Pool sizing reads the published worker count; the consumer count
+        # reads the published topology.
+        override = get_context().override_server_args(tokenizer_worker_num=1)
+        override.install()
+        self.addCleanup(override.restore)
+
+        with (
+            get_parallel().override(attn_dp_enabled=False, tp_size=1, tp_rank=0),
+            patch.object(feature_transport, "_create_device_context"),
+            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
+            envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.override(False),
+        ):
+            transport = feature_transport.MultimodalFeatureTransport(
+                "npu_ipc", base_gpu_id=0, skip_mm_pool=False
+            )
+            # The pool is allocated by the first feature, not at construction.
+            self.assertIsNone(transport.cudaipc_mmfeature_pool)
+            pool = transport.get_cuda_ipc_pool()
+
+        self.assertEqual(transport.mm_feature_transport, "npu_ipc")
+        self.assertTrue(transport.use_cuda_ipc)
+        self.assertTrue(transport.keep_mm_features_on_device)
+        self.assertTrue(transport.use_ipc_pool_handle_cache)
+        self.assertIs(pool, memory_pool.return_value)
+
+
 class TestStreamOrderedMmFeaturePool(CustomTestCase):
+    def _make_pool(self, *, transport_name="test"):
+        """Build a CPU-backed pool through __init__ with the device API stubbed."""
+        from contextlib import nullcontext
+
+        from sglang.srt.multimodal.transport import memory_pool
+        from sglang.srt.multimodal.transport.memory_pool import (
+            StreamOrderedMmFeaturePool,
+        )
+
+        memory_size = 256 + 512
+        byte_tensor = torch.zeros(memory_size, dtype=torch.uint8)
+        device_module = SimpleNamespace(
+            device=lambda *_: nullcontext(),
+            stream=lambda *_: nullcontext(),
+            Stream=lambda *args, **kwargs: MagicMock(),
+            current_stream=lambda *_: MagicMock(),
+            synchronize=lambda *_: None,
+            set_device=lambda *_: None,
+        )
+        original_empty = torch.empty
+
+        def unpinned_empty(shape, *, dtype=None, pin_memory=False):
+            return original_empty(shape, dtype=dtype)
+
+        with (
+            patch.object(memory_pool, "_DEVICE_TYPE", "cpu"),
+            patch.object(memory_pool, "get_device_module", return_value=device_module),
+            patch.object(memory_pool.torch, "empty", side_effect=unpinned_empty),
+            # The recycler thread has its own shutdown test.
+            patch.object(
+                StreamOrderedMmFeaturePool, "_recycle_loop", lambda self: None
+            ),
+        ):
+            pool = StreamOrderedMmFeaturePool(
+                memory_size=memory_size,
+                byte_tensor=byte_tensor,
+                base_address=byte_tensor.data_ptr(),
+                # A CPU tensor has no device ordinal; None matches its index.
+                device_id=None,
+                consumer_count=1,
+                recycle_interval=1,
+                transport_name=transport_name,
+                max_inflight_slices=1,
+            )
+        self.addCleanup(pool.shutdown)
+        return pool
+
     def test_consumer_slot_uses_global_tp_rank(self):
         from sglang.srt.multimodal.transport.memory_pool import resolve_consumer_rank
 
@@ -285,6 +366,112 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
             count = get_mm_feature_consumer_count()
             self.assertEqual(count, 4)
             self.assertEqual(resolve_consumer_rank(count), 2)
+
+    def test_npu_consumer_ack_writes_pool_words_with_plain_fill(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        consumer = memory_pool.StreamOrderedPoolConsumerMixin()
+        consumer._init_stream_ordered_consumer(
+            ready_byte_offset=64,
+            ack_byte_offset=64 + memory_pool.CONTROL_WORD_BYTES,
+            generation=3,
+            total_consumer_count=4,
+            transport_name="test",
+        )
+        pool_bytes = MagicMock()
+        with (
+            patch.object(memory_pool, "_is_npu", True),
+            patch.object(memory_pool, "stream_write_value") as write,
+        ):
+            consumer._acknowledge_on_stream(
+                1000, 0, consumer_count=4, pool_bytes=pool_bytes
+            )
+
+        write.assert_not_called()
+        start = 64 + memory_pool.CONTROL_WORD_BYTES
+        stop = start + 4 * memory_pool.CONTROL_WORD_BYTES
+        pool_bytes.__getitem__.assert_called_once_with(slice(start, stop))
+        words = pool_bytes.__getitem__.return_value
+        words.view.assert_called_once_with(memory_pool.CONTROL_WORD_DTYPE)
+        words.view.return_value.fill_.assert_called_once_with(3)
+        self.assertTrue(consumer._consumer_acknowledged)
+
+    def test_npu_consumer_ack_requires_the_pool_view(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        consumer = memory_pool.StreamOrderedPoolConsumerMixin()
+        consumer._init_stream_ordered_consumer(
+            ready_byte_offset=0,
+            ack_byte_offset=memory_pool.CONTROL_WORD_BYTES,
+            generation=1,
+            total_consumer_count=1,
+            transport_name="test",
+        )
+        with patch.object(memory_pool, "_is_npu", True):
+            with self.assertRaisesRegex(RuntimeError, "pool bytes view"):
+                consumer._acknowledge_on_stream(1000, 0, consumer_count=1)
+
+    def test_fence_for_dispatch_drains_recorded_copy_streams(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        pool = self._make_pool(transport_name="NPU IPC")
+        streams = {11: MagicMock(), 13: MagicMock()}
+        pool._copy_streams = dict(streams)
+        with patch.object(memory_pool, "_is_npu", True):
+            pool.fence_for_dispatch()
+
+        for stream in streams.values():
+            stream.synchronize.assert_called_once_with()
+        self.assertEqual(pool._copy_streams, {})
+
+    def test_fence_for_dispatch_is_a_no_op_on_cuda(self):
+        from sglang.srt.multimodal.transport import memory_pool
+
+        pool = self._make_pool()
+        with patch.object(memory_pool, "_is_npu", False):
+            pool.fence_for_dispatch()  # must not raise or touch streams
+
+    def test_npu_ready_word_failure_drains_copy_before_releasing_lease(self):
+        from contextlib import nullcontext
+
+        from sglang.srt.multimodal.transport import memory_pool
+
+        pool = self._make_pool(transport_name="NPU IPC")
+
+        events = []
+        stream = MagicMock()
+        stream.synchronize.side_effect = lambda: events.append(
+            ("synchronize", len(pool._occupied))
+        )
+        release = pool._release_locked
+
+        def record_release(lease):
+            events.append(("release", len(pool._occupied)))
+            release(lease)
+
+        pool._release_locked = record_release
+        device_module = SimpleNamespace(
+            device=lambda *_: nullcontext(),
+            current_stream=lambda *_: stream,
+        )
+        source = torch.arange(4, dtype=torch.float32)
+        with (
+            patch.object(memory_pool, "_is_npu", True),
+            patch.object(memory_pool, "_DEVICE_TYPE", "cpu"),
+            patch.object(memory_pool, "get_device_module", return_value=device_module),
+            patch.object(
+                memory_pool,
+                "stream_write_value",
+                side_effect=RuntimeError("ready-word write failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "ready-word write failed"):
+                pool.copy_tensor(source)
+
+        self.assertEqual(events, [("synchronize", 1), ("release", 1)])
+        self.assertEqual(pool._occupied, {})
+        self.assertEqual(pool._available_ranges, [(256, 768)])
+        self.assertEqual(pool._available_slots, [0])
 
     def test_reused_pool_slot_gets_new_generation(self):
         from sglang.srt.multimodal.transport.memory_pool import (
