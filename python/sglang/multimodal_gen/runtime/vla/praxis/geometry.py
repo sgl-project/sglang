@@ -261,9 +261,18 @@ class ContiguousStreamContext:
                 f"(window chunk {'0' if self.n_raws == 0 else 'k>=1'})"
             )
         was_empty = self._clip is None
-        self._clip = (
-            clip if self._clip is None else torch.cat([self._clip, clip], dim=2)
-        )
+        # Slicing after cat would keep the discarded frames' storage alive.
+        # Build a new window without mutating history shared with a session fork.
+        drop = max(0, self.n_raws + raws - self.max_raws)
+        if was_empty:
+            self._clip = clip
+        elif raws >= self.max_raws:
+            self._clip = clip[:, :, -self.max_raws :].clone(
+                memory_format=torch.contiguous_format
+            )
+        else:
+            self._clip = torch.cat([self._clip[:, :, drop:], clip], dim=2)
+
         aligned = self._poses is not None or was_empty
         if poses is not None and len(poses) == raws and aligned:
             rows = np.asarray(poses, dtype=np.float32)
@@ -274,11 +283,8 @@ class ContiguousStreamContext:
             )
         else:
             self._poses = None
-        if self.n_raws > self.max_raws:
-            drop = self.n_raws - self.max_raws
-            self._clip = self._clip[:, :, drop:]
-            if self._poses is not None:
-                self._poses = self._poses[drop:]
+        if drop and self._poses is not None:
+            self._poses = self._poses[drop:]
 
     def cleans(
         self, encode: Callable[[torch.Tensor], torch.Tensor]
