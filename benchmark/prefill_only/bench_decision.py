@@ -9,11 +9,12 @@ Features:
 - Supports both /v1/systemone and /v1/decisions endpoints, synthetic states
   calibrated to --state-tokens, and custom --request-file payloads
 - Enforces all-or-nothing request completion: missing answers, mismatched
-  question IDs, unexpected candidates, non-finite probabilities, HTTP errors,
-  and timeouts count as 0 completed questions and 1 failed request while
-  retaining failed request time in total duration
+  question IDs or types, unexpected candidates, invalid probabilities,
+  non-200 responses (including redirects), and timeouts count as 0 completed
+  questions and 1 failed request. Total duration includes failed requests.
 - Reports requests/s, questions/s, input tokens/s, and request latency
-  percentiles, excluding payload generation and warmup from measured timing
+  percentiles as JSON on stdout, with progress on stderr. Payload generation
+  and warmup are excluded from measured timing.
 
 Usage:
 - Start an SGLang server serving a decision checkpoint:
@@ -41,25 +42,22 @@ import json
 import math
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import aiohttp
+import msgspec
 import numpy as np
 
 _COLORS = ("red", "green", "blue", "yellow")
 
 
-@dataclass(frozen=True)
-class QuestionExpectation:
-    qid: str
+class QuestionExpectation(msgspec.Struct, frozen=True):
     kind: str
     candidates: frozenset[str]
 
 
-@dataclass(frozen=True)
-class WorkerRequest:
+class WorkerRequest(msgspec.Struct, frozen=True):
     endpoint: str
     usage_key: str
     mass_key: str
@@ -73,6 +71,10 @@ class WorkerRequest:
 
 def _is_finite_number(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(float(value))
+
+
+def _is_probability(value: object) -> bool:
+    return type(value) in (int, float) and 0.0 <= value <= 1.0 + 1e-6
 
 
 def extract_question_expectations(
@@ -106,9 +108,7 @@ def extract_question_expectations(
                 candidates = frozenset({"yes", "no"})
             else:
                 raise ValueError(f"Unsupported /v1/systemone question type: {qtype!r}")
-            expectations[qid] = QuestionExpectation(
-                qid=qid, kind=qtype, candidates=candidates
-            )
+            expectations[qid] = QuestionExpectation(kind=qtype, candidates=candidates)
         return expectations
 
     if endpoint == "/v1/decisions":
@@ -141,9 +141,7 @@ def extract_question_expectations(
                 candidates = frozenset({"yes", "no"})
             else:
                 raise ValueError(f"Unsupported /v1/decisions question type: {qtype!r}")
-            expectations[qid] = QuestionExpectation(
-                qid=qid, kind=qtype, candidates=candidates
-            )
+            expectations[qid] = QuestionExpectation(kind=qtype, candidates=candidates)
         return expectations
 
     raise ValueError(f"Unsupported endpoint: {endpoint!r}")
@@ -278,7 +276,8 @@ def build_worker_requests(args: argparse.Namespace) -> tuple[list[WorkerRequest]
                 f"files; got {len(files)}"
             )
         loaded: list[WorkerRequest] = []
-        resolved_model = args.model or ""
+        default_model = "default" if args.endpoint == "/v1/decisions" else None
+        models: set[str] = set()
         for path in files:
             raw_bytes = path.read_bytes()
             payload = json.loads(raw_bytes)
@@ -288,24 +287,21 @@ def build_worker_requests(args: argparse.Namespace) -> tuple[list[WorkerRequest]
                 raise ValueError(f"{path} is missing 'state' for /v1/systemone")
             if args.endpoint == "/v1/decisions" and "input" not in payload:
                 raise ValueError(f"{path} is missing 'input' for /v1/decisions")
-            file_model = payload.get("model")
-            if args.model is not None and file_model != args.model:
-                payload = {**payload, "model": args.model}
-                raw_bytes_to_send: bytes | None = None
-                resolved_model = args.model
-            else:
-                if not isinstance(file_model, str) or not file_model:
-                    raise ValueError(
-                        f"{path} has no 'model' field; pass --model explicitly"
-                    )
-                raw_bytes_to_send = raw_bytes
-                resolved_model = file_model
-            loaded.append(
-                _make_worker_request(payload, args.endpoint, raw_bytes_to_send)
+            if args.model is not None and payload.get("model") != args.model:
+                payload["model"] = args.model
+                raw_bytes = None
+            model = payload.get("model", default_model)
+            if not isinstance(model, str) or not model:
+                raise ValueError(f"{path} requires a valid 'model' or --model")
+            models.add(model)
+            loaded.append(_make_worker_request(payload, args.endpoint, raw_bytes))
+        if len(models) != 1:
+            raise ValueError(
+                "Request files must use the same model. Pass --model to override all files."
             )
         if len(loaded) == 1 and args.concurrency > 1:
             loaded = loaded * args.concurrency
-        return loaded, resolved_model
+        return loaded, models.pop()
 
     from sglang.srt.hf_transformers import get_tokenizer
 
@@ -359,13 +355,20 @@ def validate_response(data: object, req: WorkerRequest) -> int:
         ans = answers[qid]
         if not isinstance(ans, dict):
             raise TypeError(f"Answer for question {qid!r} is not an object")
-        if not _is_finite_number(ans.get(req.mass_key)):
+        if ans.get("type") != qspec.kind:
             raise ValueError(
-                f"Question {qid!r} has invalid {req.mass_key}: {ans.get(req.mass_key)!r}"
+                f"Question {qid!r} expected type {qspec.kind!r}, got {ans.get('type')!r}"
             )
+        # System One heads that score only the candidates omit x_label_mass.
+        if req.endpoint == "/v1/decisions" or req.mass_key in ans:
+            mass = ans.get(req.mass_key)
+            if not _is_finite_number(mass):
+                raise ValueError(
+                    f"Question {qid!r} has invalid {req.mass_key}: {mass!r}"
+                )
         if qspec.kind == "noul":
             noul = ans.get("noul")
-            if not _is_finite_number(noul) or not 0.0 <= float(noul) <= 1.0 + 1e-6:
+            if not _is_probability(noul):
                 raise ValueError(f"Question {qid!r} has invalid noul score: {noul!r}")
             continue
 
@@ -377,9 +380,9 @@ def validate_response(data: object, req: WorkerRequest) -> int:
                 f"{sorted(qspec.candidates)}, got {got}"
             )
         for cand, prob in probs.items():
-            if not _is_finite_number(prob):
+            if not _is_probability(prob):
                 raise ValueError(
-                    f"Question {qid!r} candidate {cand!r} probability not finite: {prob!r}"
+                    f"Question {qid!r} candidate {cand!r} has invalid probability: {prob!r}"
                 )
         if qspec.kind == "choice":
             choice = ans.get("choice")
@@ -421,7 +424,7 @@ async def run_requests(
             start = time.perf_counter()
             try:
                 async with session.post(
-                    url, data=req.raw_bytes, headers=headers
+                    url, data=req.raw_bytes, headers=headers, allow_redirects=False
                 ) as response:
                     body = await response.read()
                     elapsed = time.perf_counter() - start
@@ -468,6 +471,7 @@ async def benchmark(args: argparse.Namespace) -> bool:
         f"URL: {url}\n"
         f"Questions/request: {q_desc}, concurrency: {args.concurrency}, "
         f"warmup: {args.warmup_requests}, measured: {args.num_requests}",
+        file=sys.stderr,
         flush=True,
     )
 
@@ -486,7 +490,11 @@ async def benchmark(args: argparse.Namespace) -> bool:
             )
             if warmup_errors:
                 raise RuntimeError("Warmup failed; benchmark was not run")
-            print("Warmup complete; starting measured requests.", flush=True)
+            print(
+                "Warmup complete; starting measured requests.",
+                file=sys.stderr,
+                flush=True,
+            )
 
         (
             latencies,
@@ -559,7 +567,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        help="Served model name sent in requests (required for synthetic inputs)",
+        help="Required for synthetic inputs. Overrides the model in all request files.",
     )
     parser.add_argument(
         "--tokenizer",
@@ -575,7 +583,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--request-file",
         type=Path,
         action="append",
-        help="Custom JSON request payload (pass once, or once per concurrent worker)",
+        help="Pass one JSON payload or one per worker. All must use the same model. "
+        "For /v1/decisions, omitted model names default to 'default'.",
     )
     parser.add_argument(
         "--attention-layout",
