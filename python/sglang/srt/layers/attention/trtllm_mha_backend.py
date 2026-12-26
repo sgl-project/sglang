@@ -190,6 +190,29 @@ def _trtllm_native_nvfp4_kv_buffer(token_to_kv_pool, layer_id: int):
     )
 
 
+class TRTLLMHAVerifyView(msgspec.Struct, frozen=True, kw_only=True):
+    """What ``forward_extend`` would pass a layer's verify-decode kernel this step."""
+
+    # The layer's page table (sliding-window or full) [bs, max_pages] int32.
+    page_table: torch.Tensor
+    # KV lengths [bs] int32, the verify tokens included.
+    cache_seqlens: torch.Tensor
+    max_seq_len_q: int
+    is_ragged_verify: bool
+    page_size: int
+    kv_dtype: torch.dtype
+    # None when the call writes the native NVFP4 path's FP8 output buffer.
+    out_dtype: Optional[torch.dtype]
+    is_xqa_impl: bool
+    is_nvfp4_kvcache: bool
+    uses_native_fp4: bool
+    bmm1_scale: float | torch.Tensor
+    bmm2_scale: float
+    # The layer's raw pool buffers; None when the call reads physical NVFP4.
+    k_cache: Optional[torch.Tensor]
+    v_cache: Optional[torch.Tensor]
+
+
 class FusedKVWriteTarget(msgspec.Struct, frozen=True):
     k_cache: torch.Tensor
     v_cache: torch.Tensor
@@ -1996,6 +2019,90 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         assert self.is_nvfp4_kvcache
         return self.kv_cache_quant_method.get_bmm_scales(layer.layer_id)
 
+    def verify_view(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[TRTLLMHAVerifyView]:
+        """Read-only view of this step's verify-decode inputs for ``layer``.
+
+        None unless the step is a target verify or draft extend v2 with metadata
+        initialized, and for an ENCODER_ONLY layer's target verify, which runs
+        single-token rows instead. A Prims-TS verify kernel that runs first is
+        not reflected.
+        """
+        metadata = self.forward_metadata
+        mode = forward_batch.forward_mode
+        if (
+            metadata is None
+            or not (mode.is_target_verify() or mode.is_draft_extend_v2())
+            or (
+                mode.is_target_verify()
+                and layer.attn_type == AttentionType.ENCODER_ONLY
+            )
+        ):
+            return None
+        uses_native_fp4 = self._forward_extend_uses_native_fp4(forward_batch)
+        if uses_native_fp4:
+            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+            bmm1_scale, bmm2_scale = k_scale * layer.scaling, v_scale
+            k_cache = v_cache = None
+        else:
+            bmm1_scale, bmm2_scale = self._get_bmm_scales(layer)
+            k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        return TRTLLMHAVerifyView(
+            page_table=self._get_layer_page_table(layer, forward_batch),
+            cache_seqlens=metadata.cache_seqlens_int32,
+            max_seq_len_q=metadata.max_seq_len_q,
+            is_ragged_verify=metadata.is_ragged_verify,
+            page_size=self.page_size,
+            kv_dtype=self._layer_kv_dtype(layer),
+            out_dtype=None if uses_native_fp4 else self.q_data_type,
+            is_xqa_impl=self.is_xqa_impl,
+            is_nvfp4_kvcache=self.is_nvfp4_kvcache,
+            uses_native_fp4=uses_native_fp4,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            k_cache=k_cache,
+            v_cache=v_cache,
+        )
+
+    def target_verify_decode(
+        self,
+        q: torch.Tensor,
+        kv_cache,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        page_table: torch.Tensor,
+        bmm1_scale,
+        bmm2_scale,
+        sinks: Optional[torch.Tensor],
+        kv_cache_sf,
+        out: Optional[torch.Tensor],
+        out_dtype: Optional[torch.dtype],
+    ) -> torch.Tensor:
+        """Fixed-length verify decode of ``forward_extend``: target verify and draft extend v2.
+
+        Each request carries ``forward_metadata.max_seq_len_q`` query tokens.
+        """
+        mask = (
+            self._xqa_spec_dec_mask if self.forward_metadata.max_seq_len_q > 1 else None
+        )
+        return self._run_fixed_q_len_decode(
+            q,
+            kv_cache,
+            page_table,
+            self.forward_metadata.cache_seqlens_int32,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            window_left=layer.sliding_window_size,
+            sinks=sinks,
+            out=out,
+            out_dtype=out_dtype,
+            kv_cache_sf=kv_cache_sf,
+            q_len_per_req=self.forward_metadata.max_seq_len_q,
+            mask=mask,
+        )
+
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -2487,25 +2594,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                 )
             else:
-                mask = (
-                    self._xqa_spec_dec_mask
-                    if self.forward_metadata.max_seq_len_q > 1
-                    else None
-                )
-                o = self._run_fixed_q_len_decode(
+                o = self.target_verify_decode(
                     q,
                     kv_cache,
-                    page_table,
-                    self.forward_metadata.cache_seqlens_int32,
+                    layer,
+                    forward_batch,
+                    page_table=page_table,
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
-                    window_left=layer.sliding_window_size,
                     sinks=attention_sink,
+                    kv_cache_sf=kv_cache_block_scales,
                     out=native_out,
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
-                    kv_cache_sf=kv_cache_block_scales,
-                    q_len_per_req=self.forward_metadata.max_seq_len_q,
-                    mask=mask,
                 )
         elif self.use_fmha_v2 and not cp_active:
             # CP must go through cp_strategy.run_attention (per-shard

@@ -1,6 +1,8 @@
 """Nemotron Shortcut logit-space routing and SDSA index-key sidecar invariants."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -9,7 +11,15 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.mem_cache.sdsa_kv_pool import index_key_pool_info  # noqa: E402
+from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
+from sglang.srt.layers.attention.trtllm_mha_backend import (  # noqa: E402
+    TRTLLMHAAttnBackend,
+)
+from sglang.srt.mem_cache.sdsa_kv_pool import (  # noqa: E402
+    SdsaTokenToKVPool,
+    index_key_pool_info,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import route_logit_space  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -57,6 +67,55 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
         for buffer, source in zip(buffer_info.buffers, index_k_buffer_pool):
             self.assertEqual(tuple(buffer.shape), (128, 1, 16))
             self.assertEqual(buffer.data_ptr(), source.data_ptr())
+
+
+_MODULE = "sglang.srt.layers.attention.sdsa_backend"
+
+
+def _runner():
+    model_config = SimpleNamespace(
+        dtype=torch.bfloat16,
+        hf_text_config=SimpleNamespace(index_topk=2048),
+        get_num_kv_heads=lambda tp: 1,
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        kv_cache_dtype=torch.bfloat16,
+        token_to_kv_pool=Mock(spec=SdsaTokenToKVPool),
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(1, 4096)),
+    )
+
+
+def _sdsa_backend(runner):
+    def base_init(backend, model_runner):
+        backend.data_type = model_runner.kv_cache_dtype
+
+    with (
+        patch.object(TRTLLMHAAttnBackend, "__init__", base_init),
+        patch(
+            f"{_MODULE}.get_parallel",
+            return_value=SimpleNamespace(attn_tp_size=1),
+        ),
+    ):
+        return sdsa_backend.SdsaAttnBackend(runner)
+
+
+class TestSdsaVerifyView(CustomTestCase):
+    def test_target_verify_has_no_dense_verify_view(self):
+        """SDSA target verify runs top-k sparse attention, so it must not expose
+        the dense verify decode inputs its TRT-LLM base class describes."""
+        backend = _sdsa_backend(_runner())
+        dense_view = object()
+        with patch.object(TRTLLMHAAttnBackend, "verify_view", return_value=dense_view):
+            for mode, expected in (
+                (ForwardMode.TARGET_VERIFY, None),
+                (ForwardMode.DRAFT_EXTEND_V2, dense_view),
+            ):
+                with self.subTest(mode=mode):
+                    view = backend.verify_view(
+                        SimpleNamespace(), SimpleNamespace(forward_mode=mode)
+                    )
+                    self.assertIs(view, expected)
 
 
 if __name__ == "__main__":

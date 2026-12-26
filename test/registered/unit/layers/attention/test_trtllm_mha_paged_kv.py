@@ -869,5 +869,117 @@ class TestPrefillSwaCacheLocBuffer(CustomTestCase):
         torch.testing.assert_close(buf[:4], small_ids)
 
 
+class TestTRTLLMHAVerifyView(CustomTestCase):
+    def test_view_matches_what_target_verify_decode_launches(self):
+        """A kernel that replaces target_verify_decode reads verify_view instead of
+        the launch arguments, so both must agree on table, lengths, and scales."""
+        bs, kv_heads, head_dim, page_size, pages = 2, 2, 8, 4, 3
+        for kv_dtype in (torch.float32, torch.float8_e4m3fn):
+            for window in (1, 3):
+                with self.subTest(kv_dtype=kv_dtype, window=window):
+                    pool = torch.zeros(bs * pages * page_size, kv_heads * head_dim)
+                    kv_raw = (pool.to(kv_dtype), pool.to(kv_dtype))
+                    runner = _fake_runner(
+                        req_to_token_row_width=pages * page_size,
+                        kv_cache_dtype=kv_dtype,
+                    )
+                    runner.page_size = page_size
+                    backend, _ = _construct_backend(runner)
+                    self.assertFalse(backend.is_xqa_impl)
+                    self.assertFalse(backend.uses_trtllm_gen_native_fp4)
+                    self.assertEqual(backend.data_type, kv_dtype)
+                    self.assertEqual(backend.q_data_type, torch.bfloat16)
+                    self.assertEqual(backend.page_size, page_size)
+                    # Built only on XQA; a stand-in shows which windows pass it.
+                    backend._xqa_spec_dec_mask = torch.ones(1)
+                    backend.token_to_kv_pool = SimpleNamespace(
+                        layer_router=SimpleNamespace(
+                            read=lambda layer_id: SimpleNamespace(kv=lambda: kv_raw)
+                        )
+                    )
+                    backend.forward_metadata = TRTLLMMHAMetadata(
+                        cache_seqlens_int32=torch.tensor([5, 9], dtype=torch.int32),
+                        max_seq_len_q=window,
+                        page_table=torch.arange(bs * pages, dtype=torch.int32).view(
+                            bs, pages
+                        ),
+                        is_ragged_verify=False,
+                    )
+                    layer = SimpleNamespace(
+                        layer_id=0,
+                        attn_type=AttentionType.DECODER,
+                        tp_q_head_num=kv_heads,
+                        tp_k_head_num=kv_heads,
+                        tp_v_head_num=kv_heads,
+                        head_dim=head_dim,
+                        scaling=0.25,
+                        k_scale_float=0.5,
+                        v_scale_float=2.0,
+                        sliding_window_size=-1,
+                    )
+                    forward_batch = SimpleNamespace(
+                        forward_mode=ForwardMode.TARGET_VERIFY, batch_size=bs
+                    )
+                    q = torch.zeros(bs * window, kv_heads * head_dim)
+                    with patch.object(
+                        backend,
+                        "_run_fixed_q_len_decode",
+                        side_effect=lambda query, *args, **kwargs: query,
+                    ) as launch:
+                        backend.forward_extend(
+                            q, None, None, layer, forward_batch, save_kv_cache=False
+                        )
+                    view = backend.verify_view(layer, forward_batch)
+
+                    _, _, page_table, seq_lens = launch.call_args.args
+                    kwargs = launch.call_args.kwargs
+                    self.assertIs(page_table, view.page_table)
+                    self.assertIs(seq_lens, view.cache_seqlens)
+                    self.assertEqual(kwargs["q_len_per_req"], view.max_seq_len_q)
+                    self.assertEqual(kwargs["bmm1_scale"], view.bmm1_scale)
+                    self.assertEqual(kwargs["bmm2_scale"], view.bmm2_scale)
+                    self.assertEqual(kwargs["out_dtype"], view.out_dtype)
+                    self.assertIs(
+                        kwargs["mask"],
+                        backend._xqa_spec_dec_mask if window > 1 else None,
+                    )
+                    self.assertIs(view.k_cache, kv_raw[0])
+                    self.assertIs(view.v_cache, kv_raw[1])
+                    self.assertFalse(view.uses_native_fp4)
+                    self.assertEqual(view.kv_dtype, kv_dtype)
+
+        # --kv-cache-dtype-skip-layers keeps this layer's K/V in the model dtype,
+        # so the launch keeps Q unquantized and takes unit K/V scales.
+        backend._model_dtype_kv_layer_ids = frozenset({layer.layer_id})
+        with patch.object(
+            backend,
+            "_run_fixed_q_len_decode",
+            side_effect=lambda query, *args, **kwargs: query,
+        ) as launch:
+            backend.forward_extend(
+                q, None, None, layer, forward_batch, save_kv_cache=False
+            )
+        view = backend.verify_view(layer, forward_batch)
+        kwargs = launch.call_args.kwargs
+        self.assertNotEqual(launch.call_args.args[0].dtype, torch.float8_e4m3fn)
+        self.assertEqual(view.kv_dtype, backend.q_data_type)
+        self.assertEqual(kwargs["bmm1_scale"], view.bmm1_scale)
+        self.assertEqual(kwargs["bmm2_scale"], view.bmm2_scale)
+
+        # An ENCODER_ONLY layer's target verify runs single-token rows instead.
+        encoder_layer = SimpleNamespace(
+            **{**vars(layer), "attn_type": AttentionType.ENCODER_ONLY}
+        )
+        self.assertIsNone(backend.verify_view(encoder_layer, forward_batch))
+        # Plain extend and decode do not run the fixed-length verify decode.
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+            self.assertIsNone(
+                backend.verify_view(layer, SimpleNamespace(forward_mode=mode))
+            )
+
+        backend.forward_metadata = None
+        self.assertIsNone(backend.verify_view(layer, forward_batch))
+
+
 if __name__ == "__main__":
     unittest.main()

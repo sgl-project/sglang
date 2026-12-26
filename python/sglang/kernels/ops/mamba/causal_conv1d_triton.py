@@ -766,12 +766,12 @@ class CausalConv1dOp(BaseFusedOp):
         KernelBackend.TRITON: frozenset(),
     }
 
-    def _auto_backend_candidates(self):
+    def _auto_backend_methods(self):
         # FlyDSL availability is fixed per process, so it is settled once here
         # instead of in a per-call backend_eligible gate.
-        candidates = super()._auto_backend_candidates()
+        candidates = super()._auto_backend_methods()
         if _flydsl_causal_conv1d() is None:
-            return tuple(b for b in candidates if b is not KernelBackend.FLYDSL)
+            return tuple(c for c in candidates if c[0] is not KernelBackend.FLYDSL)
         return candidates
 
     def _torch_compile_forward(self, num_tokens: int) -> None:

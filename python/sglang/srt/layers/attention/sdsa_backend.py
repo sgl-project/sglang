@@ -35,7 +35,10 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+from sglang.srt.layers.attention.trtllm_mha_backend import (
+    TRTLLMHAAttnBackend,
+    TRTLLMHAVerifyView,
+)
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -223,6 +226,14 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         return self._sparse_attention(
             q, layer, forward_batch, sdsa_index_q, self.extend_rows
         )
+
+    def verify_view(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[TRTLLMHAVerifyView]:
+        # Target verify runs _sparse_attention, never the dense verify decode.
+        if forward_batch.forward_mode.is_target_verify():
+            return None
+        return super().verify_view(layer, forward_batch)
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
         # The current tokens are causal keys of their own rows: write them first.

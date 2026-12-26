@@ -1843,6 +1843,32 @@ class RowParallelLinear(LinearBase):
 
         return output, output_bias
 
+    def reduce_group(
+        self, forward_batch=None, output_tensor=None
+    ) -> Optional[GroupCoordinator]:
+        """The group ``forward(..., skip_all_reduce=False)`` all-reduces the output over.
+
+        None when it runs no group all-reduce: no reduction is due, the sequence-parallel
+        reduce-scatter takes over, or the quantized all-reduce is used.
+        """
+        tp_size = get_group_rank_size(self.tp_group)[1]
+        if get_forward().sp_active and tp_size > 1 and output_tensor is None:
+            return None
+        if (
+            not ((self.reduce_results and tp_size > 1) or self.use_decode_attn_tp)
+            or should_skip_mlp_all_reduce()
+        ):
+            return None
+        if self.use_dp_attention_reduce:
+            return get_parallel().attn_tp_group
+        if (
+            forward_batch is not None
+            and not forward_batch.forward_mode.is_decode_or_idle()
+            and get_exec().comm.enable_quant_communications
+        ):
+            return None
+        return get_parallel().tp_group
+
     def extra_repr(self) -> str:
         s = f"input_features={self.input_size_per_partition}"
         s += f", output_features={self.output_size}"
