@@ -4585,6 +4585,36 @@ class ServingChatTestCase(CustomTestCase):
                 ):
                     self.chat._apply_jinja_template(request, None, False)
 
+    def test_qwen3_tool_examples_before_explicit_think_end(self):
+        self.chat.reasoning_parser = "qwen3"
+        self.chat.tool_call_parser = "qwen3_coder"
+        self.template_manager.force_reasoning = True
+
+        def call(city):
+            return (
+                "<tool_call>\n<function=get_weather>\n"
+                f"<parameter=city>\n{city}\n</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+
+        plan = f"Examples:\n{call('Rome')}\n{call('Lima')}\n{call('Rome')}"
+        for text, reasoning, cities in (
+            (f"{plan}</think>\n\n{call('Paris')}", plan, ["Paris"]),
+            (f"{plan}</think>{call('Paris')}\n{call('Oslo')}", plan, ["Paris", "Oslo"]),
+            (f"Plan{call('Paris')}", "Plan", ["Paris"]),
+            (f"Plan{call('literal </think>')}", "Plan", ["literal </think>"]),
+        ):
+            with self.subTest(text=text):
+                actual, content, calls = self._served(
+                    self._stopped_on_token(text, 2),
+                    stream=False,
+                    prompt="<assistant><think>",
+                    tools=[_WEATHER_TOOL],
+                )
+                self.assertEqual(actual, reasoning)
+                self.assertEqual(content.strip(), "")
+                self.assertEqual(calls, [("get_weather", {"city": c}) for c in cities])
+
     def test_non_stream_reasoning_response_preserves_payload_whitespace(self):
         self.chat.reasoning_parser = "qwen3"
         self.template_manager.force_reasoning = False

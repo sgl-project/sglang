@@ -195,6 +195,11 @@ class BaseReasoningFormatDetector:
             idx = text.find(self.tool_start_token, idx + 1)
         return -1
 
+    def _non_stream_tool_start(self, text: str, end_idx: int) -> int:
+        # By default the first marker ends reasoning, as in streaming and the grammar.
+        tool_idx = self._find_tool_start(text)
+        return tool_idx if end_idx == -1 or tool_idx < end_idx else -1
+
     def detect_and_parse(self, text: str) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses reasoning sections in the provided text.
@@ -218,10 +223,8 @@ class BaseReasoningFormatDetector:
 
         end_idx = processed_text.find(self.think_end_token)
         if self._in_reasoning or self.think_end_token not in self.previous_content:
-            # Check for tool_start_token interruption. A marker before the think end
-            # still ends the block: streaming and the grammar cannot see that end yet.
-            tool_idx = self._find_tool_start(processed_text)
-            if tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
+            tool_idx = self._non_stream_tool_start(processed_text, end_idx)
+            if tool_idx != -1:
                 reasoning_text = processed_text[:tool_idx]
                 # Preserve tool_start_token in normal text
                 normal_text = processed_text[tool_idx:]
@@ -651,6 +654,17 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             reasoning_default="enable_thinking",
             force_nonempty_content=force_nonempty_content,
         )
+
+    def _non_stream_tool_start(self, text: str, end_idx: int) -> int:
+        tool_idx = super()._non_stream_tool_start(text, end_idx)
+        if 0 <= tool_idx < end_idx:
+            # Qwen can include example calls in its reasoning. Use the explicit
+            # boundary when the answer starts with a call. A bare </think>
+            # could be part of an argument to a call that closed reasoning.
+            answer = text[end_idx + len(self.think_end_token) :].lstrip()
+            if answer.startswith(self.tool_start_token):
+                return -1
+        return tool_idx
 
 
 class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
