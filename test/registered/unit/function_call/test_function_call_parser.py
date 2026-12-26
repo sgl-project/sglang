@@ -4417,6 +4417,37 @@ class TestLfm2Detector(unittest.TestCase):
         params = json.loads(result.calls[0].parameters)
         self.assertEqual(params, {"from": "sed -n '1,5p' f.py"})
 
+    def test_hyphenated_tool_and_parameter_names(self):
+        """Hyphenated tool/parameter names must round-trip, not drop the
+        call (or its valid siblings) as a subtraction/syntax error."""
+        tools = [
+            function_tool(name="get-weather", parameters={"type": "object"}),
+            function_tool(name="get_time", parameters={"type": "object"}),
+        ]
+        text = (
+            "<|tool_call_start|>[get_time(city='Paris'), "
+            "get-weather(city-name='Paris')]<|tool_call_end|>"
+        )
+        result = self.detector.detect_and_parse(text, tools)
+
+        self.assertEqual([c.name for c in result.calls], ["get_time", "get-weather"])
+        self.assertEqual(json.loads(result.calls[0].parameters), {"city": "Paris"})
+        self.assertEqual(json.loads(result.calls[1].parameters), {"city-name": "Paris"})
+
+        # A hyphenated word inside a broken-quote string value must come
+        # back verbatim, not with the rename placeholder left in it.
+        tools = [function_tool(name="run-shell", parameters={"type": "object"})]
+        text = (
+            "<|tool_call_start|>[run-shell(cmd='grep 'x, foo-bar=1' f.txt')]"
+            "<|tool_call_end|>"
+        )
+        result = self.detector.detect_and_parse(text, tools)
+        self.assertEqual([c.name for c in result.calls], ["run-shell"])
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"cmd": "grep 'x, foo-bar=1' f.txt"},
+        )
+
     # ==================== structure_info tests ====================
 
     def test_supports_structural_tag(self):
