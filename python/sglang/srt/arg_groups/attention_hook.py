@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from typing import Any, Iterable
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    local_worker_gpu_ids,
     mamba_extra_buffer_of,
     model_config_of,
     resolved_view,
@@ -50,6 +51,7 @@ from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
+from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +114,34 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     if model_config.is_encoder_decoder:
         raise ValueError(
             "--dcp-size > 1 is not supported on Intel XPU for encoder-decoder models."
+        )
+
+
+def fa4_mla_decode_served(
+    *,
+    decode_backend: str,
+    is_mla: bool,
+    disaggregation_mode: str,
+    enable_pd_role_switch: bool,
+) -> bool:
+    # A PD prefill worker serves no decode unless a role switch can turn it into a
+    # decode one. Whether its graph capture or kernel warmup still runs decode
+    # depends on the loaded model, so build_attention_backends decides that.
+    serves_decode = disaggregation_mode != "prefill" or enable_pd_role_switch
+    return decode_backend == "fa4" and is_mla and serves_decode
+
+
+def check_fa4_mla_decode_gpus(gpu_ids: Iterable[int]) -> None:
+    # FA4 decode of an MLA model is absorbed MLA, and its qv argument only exists on
+    # SM100/SM110 in flash_attn.cute; elsewhere decode fails, eager or graphed.
+    unsupported = sorted(
+        gpu_id for gpu_id in set(gpu_ids) if get_device_sm(gpu_id) // 10 not in (10, 11)
+    )
+    if unsupported:
+        raise ValueError(
+            "The fa4 decode backend runs absorbed MLA, which needs SM100/SM110; "
+            f"GPU {', '.join(map(str, unsupported))} cannot run it for an MLA "
+            "model. Use --decode-attention-backend fa3."
         )
 
 
@@ -247,6 +277,24 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "requires SM100 (trtllm-gen context kernel): the SM90/SM120 "
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
+
+    # Fail fast, before any weights load, on the GPUs this node's ranks will use.
+    # Each worker checks its own GPU again in build_attention_backends, so this
+    # may skip what it cannot place or decide here: Ray picks the GPUs later
+    # (--use-ray, or a RayEngine), and the encoder server of --encoder-only runs
+    # no scheduler and no decode.
+    if (
+        not cfg.use_ray
+        and not getattr(server_args, "_worker_gpus_placed_by_ray", False)
+        and not cfg.encoder_only
+        and fa4_mla_decode_served(
+            decode_backend=decode_backend,
+            is_mla=use_mla_backend(server_args),
+            disaggregation_mode=cfg.disaggregation_mode,
+            enable_pd_role_switch=cfg.enable_pd_role_switch,
+        )
+    ):
+        check_fa4_mla_decode_gpus(local_worker_gpu_ids(cfg))
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 

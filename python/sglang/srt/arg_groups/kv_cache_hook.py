@@ -8,7 +8,7 @@ from typing import Any, Iterable, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
-    ep_offset_joiner_of,
+    local_worker_gpu_ids,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -32,11 +32,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
-from sglang.srt.utils.device import (
-    get_device_sm,
-    local_worker_gpu_id,
-    local_worker_rank_ranges,
-)
+from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
 
@@ -639,43 +635,9 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
     # FMHA-v2 off SM100, which this flag has not been validated on. The GPUs
     # the workers are placed on must be SM100 as well.
     if not get_platform().is_sm100 or any(
-        sm // 10 != 10 for sm in _local_worker_gpu_sms(cfg)
+        get_device_sm(gpu_id) // 10 != 10 for gpu_id in local_worker_gpu_ids(cfg)
     ):
         raise ValueError(f"{flag} with trtllm_mha requires Blackwell SM100.")
-
-
-def _local_worker_gpu_sms(cfg: Any) -> list[int]:
-    """Compute capability (SM) of each local GPU the launcher places a worker
-    on: every local PP stage and TP rank, per DP replica (attention DP is one
-    TP group). Ray places its workers itself, so there is nothing to probe here."""
-    if cfg.use_ray:
-        return []
-    pp_rank_range, tp_rank_range, pp_per_node, tp_per_node = local_worker_rank_ranges(
-        nnodes=cfg.nnodes,
-        node_rank=cfg.node_rank,
-        pp_size=cfg.pp_size,
-        tp_size=cfg.tp_size,
-    )
-    if ep_offset_joiner_of(cfg):
-        # Offset joiners enumerate their full local TP span.
-        tp_rank_range, tp_per_node = range(cfg.tp_size), cfg.tp_size
-    num_dp_groups = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
-    dp_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
-    gpu_ids = {
-        local_worker_gpu_id(
-            cfg.base_gpu_id,
-            cfg.gpu_id_step,
-            tp_per_node,
-            tp_rank,
-            pp_rank,
-            pp_per_node,
-            dp_gpu_offset=dp_rank * dp_stride,
-        )
-        for dp_rank in range(num_dp_groups)
-        for pp_rank in pp_rank_range
-        for tp_rank in tp_rank_range
-    }
-    return [get_device_sm(gpu_id) for gpu_id in sorted(gpu_ids)]
 
 
 def handle_cache_compatibility(server_args: Any) -> None:
