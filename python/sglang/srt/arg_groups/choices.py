@@ -60,6 +60,7 @@ QUANTIZATION_CHOICES = [
     "compressed-tensors",  # for Ktransformers
     "modelslim",  # for NPU
     "mxfp_w4a8",  # for NPU W4A8 (MXFP4 weights + MXFP8 activations)
+    "mistral5_mx",  # Mistral 5: MXFP8 linears, MXFP4 W4A8 experts (checkpoint-native).
     "quark",  # AMD Quark quantizer (FP8 / MXFP4 / Int4FP8 etc.)
     "quark_int4fp8_moe",
     "quark_mxfp4",  # Online MOE + linear quantization (incl. NVFP4 -> MXFP4 requantization).
@@ -78,8 +79,10 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "mxfp8",
     "bf16",
     "bfloat16",
+    "int8",
     "nvfp4",
     "fp4_mx_block16",
+    "fp4_e4m3_block16",
 )
 KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 
@@ -90,6 +93,7 @@ ATTENTION_BACKEND_CHOICES = [
     "flex_attention",
     "dsa",
     "qsa",
+    "sparse_mqa",
     "unlimited_ocr_v2",
     "dsv4",
     "ernie55",
@@ -112,6 +116,7 @@ ATTENTION_BACKEND_CHOICES = [
     "intel_amx",
     "ascend",
     "intel_xpu",
+    "mlu",
 ]
 
 _REMOVED_ATTENTION_BACKENDS = {
@@ -178,6 +183,7 @@ DETERMINISTIC_ATTENTION_BACKEND_CHOICES = [
     "fa4",
     "flashinfer",
     "intel_xpu",
+    "sparse_mqa",
     "triton",
 ]
 
@@ -208,7 +214,9 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_cutlass",
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
+    "flashinfer_batch_invariant",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "cutlass",
     "aiter",
     "marlin",
@@ -217,7 +225,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "lora_cutedsl",
     "lora_triton",
     "lora_marlin",
-    "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops), FP8 MoE on Hopper (SM90) only
+    "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops): SM90 FP8, SM120 W8A8/W4A8
     "gluon",
     "megamoe",
     "intel_xpu",
@@ -226,9 +234,12 @@ MOE_RUNNER_BACKEND_CHOICES = [
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "cutlass",
     "deep_gemm",
+    "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "flashinfer_trtllm",
     "flashinfer_trtllm_routed",
+    "hpc_ops",
 ]
 
 FP8_GEMM_RUNNER_BACKEND_CHOICES = [
@@ -280,6 +291,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "cutedsl",
     "flashinfer",
     "flashkda",
+    "flydsl",
     "nvidia_kda",
     "ptx_kda",
     "helion",
@@ -324,6 +336,7 @@ CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS = [
     "flashmla",
     "cutedsl_mla",
     "trtllm_mla",
+    "mlu",
 ]
 add_chunked_prefix_cache_attention_backend = (
     CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS.append

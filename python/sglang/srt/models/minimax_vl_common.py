@@ -17,12 +17,14 @@ from sglang.srt.layers.attention.vision import (
     VisionAttentionMetadata,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.layers.conv import Conv3dLayer
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
     reject_attn_tp_shard_with_tp_reduce,
 )
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -250,7 +252,9 @@ class CLIPVisionEmbeddings(nn.Module):
             "temporal_patch_size", 2
         )
 
-        self.patch_embedding = nn.Conv3d(
+        # These non-overlapping patches are equivalent to unfold + linear and
+        # avoid MIOpen's per-batch-size convolution search on ROCm.
+        self.patch_embedding = Conv3dLayer(
             in_channels=self.input_num_channels,
             out_channels=self.embed_dim,
             kernel_size=(self.temporal_patch_size, self.patch_size, self.patch_size),
@@ -803,9 +807,18 @@ class MiniMaxVLVisionModel(nn.Module):
             prefix=add_prefix("patch_merge_mlp", prefix),
             use_data_parallel=self.use_data_parallel,
         )
+        # Skip AITER: FlyDSL is slow on new image sizes and adds host time per call.
+        # TODO(aiter#9069): remove once ROCm/aiter#9069 is in the aiter pin
+        for module in self.modules():
+            if isinstance(module, LinearBase):
+                module.skip_aiter_gemm = True
         self.dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
         # Required by run_dp_sharded_mrope_vision_model when input is empty.
         self.out_hidden_size = text_hidden_size
+
+    @property
+    def device(self) -> torch.device:
+        return self.vision_model.embeddings.patch_embedding.weight.device
 
     def forward(
         self,

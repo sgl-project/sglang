@@ -9,20 +9,22 @@ from sglang.kernels.ops.attention.fla.l2norm import (
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import (
     RMSNorm,
+    _layer_norm_fwd,
     rms_norm_gated,
 )
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkv_split_gdn_prefill,
     qwen3_5_gdn_prefill_projection_views,
 )
+from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=13, stage="base-b", runner_config="1-gpu-small-amd")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=16, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
@@ -35,7 +37,8 @@ class TestGdnPrefillLayout(unittest.TestCase):
     @unittest.skipIf(not is_cuda(), "conv_block_table is CUDA-only")
     def test_compact_prefill_conv_matches_rectangular_output_and_cache(self):
         torch.manual_seed(0)
-        for seq_lens in ([65, 1, 0, 1, 1, 1, 1, 1], [8065] + [1] * 127):
+        long_len = 8 * CAUSAL_CONV1D_FWD_BLOCK_M + 1
+        for seq_lens in ([long_len, 1, 0, 1, 1, 1, 1, 1], [8065] + [1] * 127):
             with self.subTest(batch_size=len(seq_lens)):
                 dim, width = 768, 4
                 batch_size = len(seq_lens)
@@ -215,6 +218,83 @@ class TestGdnPrefillLayout(unittest.TestCase):
                     norm.weight.data.copy_(weight)
                     native = norm.forward_native(x, z)
                     torch.testing.assert_close(native, actual, rtol=1e-2, atol=1e-2)
+
+    def test_skipping_stats_keeps_output_and_requested_stats(self):
+        # return_stats=False must not change a single output bit, and
+        # return_stats=True must still hand back the per-row mean and rstd.
+        torch.manual_seed(0)
+        eps = 1e-6
+        _, (_, strided_z, _, _) = self._projection_views(torch.bfloat16)
+        x = torch.randn(
+            self.TOKENS * self.NUM_V_HEADS,
+            self.HEAD_DIM,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        weight = torch.randn(self.HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        bias = torch.randn(self.HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        for is_rms_norm in (True, False):
+            for z in (strided_z, strided_z.contiguous().view_as(x), None):
+                with self.subTest(is_rms_norm=is_rms_norm, z=z is not None):
+                    kwargs = dict(z=z, is_rms_norm=is_rms_norm)
+                    args = (x, weight, None if is_rms_norm else bias, eps)
+                    out, mean, rstd = _layer_norm_fwd(*args, **kwargs)
+                    lean_out, lean_mean, lean_rstd = _layer_norm_fwd(
+                        *args, return_stats=False, **kwargs
+                    )
+
+                    torch.testing.assert_close(lean_out, out, rtol=0, atol=0)
+                    self.assertIsNone(lean_mean)
+                    self.assertIsNone(lean_rstd)
+
+                    xf = x.float()
+                    ref_mean = xf.mean(dim=-1)
+                    if is_rms_norm:
+                        self.assertIsNone(mean)
+                        centered = xf
+                    else:
+                        torch.testing.assert_close(mean, ref_mean, atol=1e-5, rtol=0)
+                        centered = xf - ref_mean[:, None]
+                    ref_rstd = torch.rsqrt(centered.square().mean(dim=-1) + eps)
+                    torch.testing.assert_close(rstd, ref_rstd, rtol=1e-4, atol=0)
+
+    def test_strided_gate_rows_past_int32_offset(self):
+        # Past 2**31 elements of the projection, the last rows must match the
+        # same rows normed alone.
+        torch.manual_seed(0)
+        num_qk_heads, num_v_heads, head_dim = 16, 32, 128
+        width = 2 * (num_qk_heads + num_v_heads) * head_dim
+        tokens = 2**31 // width + 2
+        required = tokens * (width + 2 * num_v_heads + 2 * num_v_heads * head_dim) * 2
+        if torch.cuda.mem_get_info()[0] < required + (1 << 30):
+            self.skipTest("Requires about 8 GiB of free GPU memory")
+        qkvz = torch.randn(tokens, width, dtype=torch.bfloat16, device="cuda")
+        ba = torch.randn(tokens, 2 * num_v_heads, dtype=torch.bfloat16, device="cuda")
+        _, z, _, _ = qwen3_5_gdn_prefill_projection_views(
+            qkvz, ba, num_qk_heads, num_v_heads, head_dim, head_dim
+        )
+        x = torch.randn(
+            tokens * num_v_heads, head_dim, dtype=torch.bfloat16, device="cuda"
+        )
+        weight = torch.randn(head_dim, dtype=torch.bfloat16, device="cuda")
+        n = 4096
+        actual = rms_norm_gated(
+            x=x,
+            weight=weight,
+            bias=None,
+            z=z,
+            norm_before_gate=True,
+            is_rms_norm=True,
+        )
+        expected = rms_norm_gated(
+            x=x[-n * num_v_heads :],
+            weight=weight,
+            bias=None,
+            z=z[-n:],
+            norm_before_gate=True,
+            is_rms_norm=True,
+        )
+        torch.testing.assert_close(actual[-n * num_v_heads :], expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

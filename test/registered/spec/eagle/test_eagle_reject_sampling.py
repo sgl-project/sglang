@@ -1,12 +1,11 @@
 import unittest
-from types import SimpleNamespace
 
 import requests
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
@@ -15,7 +14,7 @@ from sglang.test.test_utils import (
     write_github_step_summary,
 )
 
-register_cuda_ci(est_time=89, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=94, stage="extra-a", runner_config="2-gpu-large")
 
 QWEN35_MODEL = "Qwen/Qwen3.5-9B"
 SERVER_LAUNCH_TIMEOUT = 600
@@ -58,15 +57,7 @@ class TestQwen35EagleRS(CustomTestCase):
     def test_a_gsm8k(self):
         requests.get(self.base_url + "/flush_cache")
 
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"{metrics=}")
 

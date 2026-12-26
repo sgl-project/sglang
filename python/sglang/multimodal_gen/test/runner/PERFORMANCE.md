@@ -10,11 +10,12 @@ requires valid E2E but skips baseline comparisons. Explicit GT generation skips
 validation.
 
 A performance failure stops the testcase's remaining repeated requests and
-subsequent checks for that attempt. Performance failures use the existing
-pytest retry budget (at most six retries), rerunning only failed items.
+subsequent checks for that attempt. Each CI job shares at most three pytest
+retries across parametrized cases and standalone files. Only failed items
+rerun. The first run of each file or group does not consume a retry.
 Exhausting the budget still fails CI; missing metrics and exceeded thresholds
 are never treated as passing. Consistency failures remain non-retryable.
-Standalone infrastructure failures retain their existing retry policy.
+Retryable infrastructure failures use the same budget.
 Valid failed measurements are recorded
 before threshold validation; realtime chunk and memory guards remain enabled
 according to their existing configuration.
@@ -273,6 +274,26 @@ The existing 25% tolerance gives this stage a 2487.61 ms limit. The average,
 median and sampled steps also guard the denoising loop. On 31 later jobs (November 16–20),
 replaying the logged performance checks increased first-attempt passes from
 3 to 16, and jobs with a passing attempt from 19 to 31.
+
+### FastHunyuan VAE decode at `quality="exact"`
+
+`fast_hunyuan_video` has a consistency golden, so its request runs at
+`quality="exact"`. Since #50806, the Hunyuan VAE decoder runs the fused
+GroupNorm+SiLU kernel only while its `VaeFastPathGate` is on, and the gate is off
+at `exact`, because the fused kernel is not bit-identical to eager
+`GroupNorm` → `SiLU`. `DecodingStage` went from about 3.5 s to about 5.3 s on
+every H100 pool, while denoising did not change (#53413).
+
+The shared E2E and `DecodingStage` references follow the calibration policy in
+the file metadata: the maximum over 9 measurements in 7 `computable-e` jobs from
+November 21–26, 2026, plus 5%. The maximum E2E was
+[11273.92 ms](https://github.com/sgl-project/sglang/actions/runs/45330088512/job/138229283688),
+giving 11837.62 ms. The maximum decode was
+[5314.89 ms](https://github.com/sgl-project/sglang/actions/runs/45788354474/job/139809952138),
+giving 5580.63 ms. Replaying the logged checks of 8 `computable-d` jobs from
+November 20–26 raises the jobs with a passing attempt from 2 to 8. All 7
+`computable-e` jobs pass under both the old and the new references. No
+`runner_overrides` entry is needed.
 
 ## Initial loading references
 
