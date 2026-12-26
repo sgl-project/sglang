@@ -97,19 +97,25 @@ def _cuda_mxfp4_prefill_moe_mismatch(
     precision: str,
 ) -> Optional[str]:
     """The first requirement of the CUDA MXFP4 prefill MoE kernels that the layer
-    misses, or None. Covers both TP=1/EP=1 and DWDP (whose full experts are bound
-    after process_weights_after_loading)."""
+    misses, or None. Covers TP/EP sharded experts, TP=1/EP=1, and DWDP."""
     cfg = layer.moe_runner_config
-    if (
-        activation != "situ"
-        or cfg.activation != "situ"
-        or cfg.gemm1_alpha != 4.0
-        or cfg.gemm1_clamp_limit != 25.0
+    if activation == "situ":
+        if (
+            cfg.activation != "situ"
+            or cfg.gemm1_alpha is None
+            or cfg.gemm1_clamp_limit is None
+        ):
+            return (
+                f"activation {cfg.activation}, SiTU constants "
+                f"({cfg.gemm1_alpha}, {cfg.gemm1_clamp_limit})"
+            )
+    elif (
+        cfg.activation != "silu"
+        or cfg.swiglu_limit is None
+        or cfg.gemm1_alpha is not None
+        or cfg.gemm1_beta is not None
     ):
-        return (
-            f"activation {cfg.activation}, SiTU constants "
-            f"({cfg.gemm1_alpha}, {cfg.gemm1_clamp_limit})"
-        )
+        return f"activation {cfg.activation}, swiglu_limit {cfg.swiglu_limit}"
     if with_bias:
         return "expert bias"
     if precision != "default":

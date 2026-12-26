@@ -1,8 +1,10 @@
 """MXFP4 prefill MoE kernels (``mxfp4_prefill_moe``) and the unified SM100/SM103
 dispatcher (``cuda_moe_sm100.run_cuda_mxfp4_moe``): FC2 rows against an fp64
 reference across dynamic tile_n buckets (64, 128, 192), masked -1 slots, packed
-top-k handoff, flashinfer SiTU parity on both C=1 (<= 8192) and C=6 (> 8192)
-FC1 specializations, determinism, and T=0 / <=256 / >256 dispatch."""
+top-k handoff, EP-sharded shapes with non-zero offsets, DeepSeek-V4 SwiGLU
+(top_k=6, non-multiple-of-4 token*k tails), flashinfer parity on both C=1
+(<= 8192) and M-chunk (> 8192) FC1 specializations, determinism, and T=0 /
+<=256 / 257..512 / >512 dispatch."""
 
 import functools
 import sys
@@ -328,10 +330,10 @@ def test_mxfp4_prefill_moe_deterministic(num_tokens: int) -> None:
     assert torch.equal(out_a[idx_a[valid].long()], out_b[idx_b[valid].long()])
 
 
-@pytest.mark.parametrize("num_tokens", [0, 64, 257])
+@pytest.mark.parametrize("num_tokens", [0, 64, 320, 512, 513])
 def test_run_cuda_mxfp4_moe_dispatch(num_tokens: int) -> None:
-    """Unified dispatcher covers T=0, <= 256 (mxfp4_decode_moe), and > 256
-    (mxfp4_prefill_moe) in both finalized and deferred modes."""
+    """Unified dispatcher covers T=0, <= 256 (decode kMaxM=256), 257..512
+    (decode kMaxM=512), and > 512 (prefill) in both finalized and deferred modes."""
     # Load quantization before flashinfer_trtllm (pre-existing circular import).
     import sglang.srt.layers.quantization.mxfp4  # noqa: F401
     from sglang.kernels.ops.moe.moe_finalize_fuse_shared import (
@@ -399,6 +401,264 @@ def test_run_cuda_mxfp4_moe_dispatch(num_tokens: int) -> None:
     )
     torch.cuda.synchronize()
     assert torch.equal(out_final, out_from_deferred)
+
+
+def _swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float = 10.0) -> torch.Tensor:
+    g = gate.clamp(max=limit)
+    return g * torch.sigmoid(g) * up.clamp(-limit, limit)
+
+
+@functools.cache
+def _gen_weights(num_experts: int, hidden: int, inter: int, swiglu: bool):
+    from flashinfer import nvfp4_block_scale_interleave
+    from flashinfer.fused_moe.core import (
+        _maybe_get_cached_w3_w1_permute_indices,
+        get_w2_permute_indices_with_cache,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(
+        hidden + inter + num_experts + (17 if swiglu else 0)
+    )
+    w13 = torch.randint(
+        0,
+        256,
+        (num_experts, 2 * inter, hidden // 2),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=g,
+    )
+    w2 = torch.randint(
+        0,
+        256,
+        (num_experts, hidden, inter // 2),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=g,
+    )
+    s13 = torch.randint(
+        119 if swiglu else 117,
+        124 if swiglu else 122,
+        (num_experts, 2 * inter, hidden // 32),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=g,
+    )
+    s2 = torch.randint(
+        113 if swiglu else 118,
+        118 if swiglu else 123,
+        (num_experts, hidden, inter // 32),
+        dtype=torch.uint8,
+        device="cuda",
+        generator=g,
+    )
+    cache = {}
+    if swiglu:
+        pw13 = torch.cat([w13[:, inter:], w13[:, :inter]], dim=1)
+        ps13 = torch.cat([s13[:, inter:], s13[:, :inter]], dim=1)
+        p13 = _maybe_get_cached_w3_w1_permute_indices(cache, pw13[0], 128).cuda()
+        q13 = _maybe_get_cached_w3_w1_permute_indices(
+            cache, ps13[0], 128, num_elts_per_sf=16
+        ).cuda()
+    else:
+        pair = torch.empty(2 * inter, dtype=torch.long)
+        pair[0::2] = torch.arange(inter) + inter
+        pair[1::2] = torch.arange(inter)
+        pw13, ps13 = w13[:, pair.cuda()], s13[:, pair.cuda()]
+        p13 = get_w2_permute_indices_with_cache(cache, pw13[0], 128).cuda()
+        q13 = get_w2_permute_indices_with_cache(
+            cache, ps13[0], 128, num_elts_per_sf=16
+        ).cuda()
+    p2 = get_w2_permute_indices_with_cache(cache, w2[0], 128).cuda()
+    q2 = get_w2_permute_indices_with_cache(cache, s2[0], 128, num_elts_per_sf=16).cuda()
+    fw13, fw2 = pw13[:, p13].contiguous(), w2[:, p2].contiguous()
+    fs13, fs2 = torch.empty_like(ps13), torch.empty_like(s2)
+    for e in range(num_experts):
+        fs13[e] = nvfp4_block_scale_interleave(ps13[e][q13].contiguous()).reshape(
+            2 * inter, hidden // 32
+        )
+        fs2[e] = nvfp4_block_scale_interleave(s2[e][q2].contiguous()).reshape(
+            hidden, inter // 32
+        )
+    return (w13, s13, w2, s2), (fw13, fs13, fw2, fs2)
+
+
+@pytest.mark.parametrize(
+    "local_e, global_e, offset, top_k, hidden, inter, activation, constants, num_tokens",
+    [
+        (448, 896, 0, 16, 3584, 768, "situ", (4.0, 25.0), 257),
+        (448, 896, 448, 16, 3584, 768, "situ", (4.0, 25.0), 513),
+        (256, 256, 0, 6, 4096, 512, "swiglu", (10.0,), 3),
+        (256, 256, 0, 6, 4096, 512, "swiglu", (10.0,), 257),
+        (256, 256, 0, 6, 4096, 512, "swiglu", (10.0,), 513),
+    ],
+    ids=[
+        "k31_ep2_off0_t257",
+        "k31_ep2_off448_t513",
+        "dsv4_swiglu_k6_t3_odd",
+        "dsv4_swiglu_k6_t257_odd",
+        "dsv4_swiglu_k6_t513_odd",
+    ],
+)
+def test_mxfp4_prefill_moe_generalized_shapes(
+    local_e: int,
+    global_e: int,
+    offset: int,
+    top_k: int,
+    hidden: int,
+    inter: int,
+    activation: str,
+    constants: tuple[float, ...],
+    num_tokens: int,
+) -> None:
+    """Checks generalized PrefillShape<E, top_k, H, I> with EP offsets,
+    SwiGLU activation, and non-multiple-of-4 top_k=6 tails against fp64."""
+    from flashinfer import mxfp8_quantize
+
+    swiglu = activation == "swiglu"
+    (w13, s13, w2, s2), (fw13, fs13, fw2, fs2) = _gen_weights(
+        local_e, hidden, inter, swiglu
+    )
+    g = torch.Generator().manual_seed(500 + num_tokens + offset)
+    x = torch.randn(num_tokens, hidden, generator=g).to(torch.bfloat16).cuda()
+    xq, xs = mxfp8_quantize(x, False)
+    xs = xs.view(torch.uint8).reshape(num_tokens, hidden // 32)
+    ids = (
+        torch.rand(num_tokens, global_e, generator=g)
+        .topk(top_k, dim=1)
+        .indices.to(torch.int32)
+    )
+    ids[torch.rand(ids.shape, generator=g) < 0.05] = -1
+    ids = ids.cuda()
+    w = torch.softmax(torch.randn(num_tokens, top_k, generator=g), dim=1).cuda()
+
+    gemm2_out, expanded_idx, weights = _op().mxfp4_prefill_moe(
+        xq,
+        xs,
+        _pack(ids, w),
+        fw13,
+        fs13,
+        fw2,
+        fs2,
+        activation=activation,
+        activation_constants=constants,
+        expert_offset=offset,
+        packed=True,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(weights, w.to(torch.bfloat16))
+
+    xf = _dequant_mxfp8(xq, xs)
+    flat = ids.flatten().long() - offset
+    valid = (flat >= 0) & (flat < local_e)
+    act = torch.zeros(flat.numel(), inter, dtype=torch.float64, device="cuda")
+    ref_rows = torch.full(
+        (flat.numel(), hidden), float("nan"), dtype=torch.float64, device="cuda"
+    )
+    for e in torch.unique(flat[valid]).tolist():
+        rows = (flat == e).nonzero().flatten()
+        h = xf[rows // top_k] @ _dequant_fp4(w13[e], s13[e]).T
+        act[rows] = (
+            _swiglu(h[:, :inter], h[:, inter:], constants[0])
+            if swiglu
+            else _situ(h[:, :inter], h[:, inter:])
+        )
+    act = _quant_dequant_mxfp8(act)
+    for e in torch.unique(flat[valid]).tolist():
+        rows = (flat == e).nonzero().flatten()
+        ref_rows[rows] = act[rows] @ _dequant_fp4(w2[e], s2[e]).T
+
+    idx = expanded_idx.long()
+    assert torch.all(idx[~valid] == -1)
+    valid_idx = idx[valid]
+    assert torch.unique(valid_idx).numel() == int(valid.sum())
+    assert _mean_rel(gemm2_out[valid_idx], ref_rows[valid]) < MEAN_REL_TOL
+
+
+def test_mxfp4_prefill_moe_ep_zero_local_tokens() -> None:
+    """When all routed ids fall outside [offset, offset + local_e), every
+    expanded_idx slot must be -1 and the kernel must exit cleanly."""
+    from flashinfer import mxfp8_quantize
+
+    _, (fw13, fs13, fw2, fs2) = _gen_weights(448, 3584, 768, False)
+    g = torch.Generator().manual_seed(999)
+    x = torch.randn(320, 3584, generator=g).to(torch.bfloat16).cuda()
+    xq, xs = mxfp8_quantize(x, False)
+    xs = xs.view(torch.uint8).reshape(320, 3584 // 32)
+    ids = torch.randint(0, 448, (320, 16), dtype=torch.int32, device="cuda")
+    gemm2_out, expanded_idx, _ = _op().mxfp4_prefill_moe(
+        xq, xs, ids, fw13, fs13, fw2, fs2, expert_offset=448, packed=False
+    )
+    torch.cuda.synchronize()
+    assert gemm2_out.shape[1] == 3584
+    assert expanded_idx.shape == (320 * 16,)
+    assert torch.all(expanded_idx == -1)
+
+
+@pytest.mark.parametrize("num_tokens", [1024, 8193])
+def test_mxfp4_prefill_moe_ep2_vs_flashinfer(num_tokens: int) -> None:
+    """EP-sharded K3.1 (E=448, I=768, offset=448) against FlashInfer across
+    C=1 (<=8192) and M-chunk C=3 (>8192), validating 32-token TMA FC2 epilogue."""
+    from flashinfer import mxfp8_quantize
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType, SfLayout
+
+    local_e, global_e, offset, inter, hidden, top_k = 448, 896, 448, 768, 3584, 16
+    _, (fw13, fs13, fw2, fs2) = _gen_weights(local_e, hidden, inter, False)
+    g = torch.Generator().manual_seed(2000 + num_tokens)
+    x = torch.randn(num_tokens, hidden, generator=g).to(torch.bfloat16).cuda()
+    xq, xs = mxfp8_quantize(x, False)
+    xs = xs.view(torch.uint8).reshape(num_tokens, hidden // 32)
+    ids = (
+        torch.rand(num_tokens, global_e, generator=g)
+        .topk(top_k, dim=1)
+        .indices.to(torch.int32)
+        .cuda()
+    )
+    w = torch.softmax(torch.randn(num_tokens, top_k, generator=g), dim=1).cuda()
+
+    alpha = torch.full((local_e,), 4.0, dtype=torch.float32, device="cuda")
+    beta = torch.full((local_e,), 25.0, dtype=torch.float32, device="cuda")
+    fi_rows, _, fi_idx = trtllm_fp4_block_scale_routed_moe(
+        topk_ids=_pack(ids, w),
+        routing_bias=None,
+        hidden_states=xq,
+        hidden_states_scale=xs.view(torch.float8_e4m3fn),
+        hidden_states_scale_layout=SfLayout.layout_linear,
+        gemm1_weights=fw13,
+        gemm1_weights_scale=fs13.view(torch.float8_e4m3fn),
+        gemm1_bias=None,
+        gemm1_alpha=alpha,
+        gemm1_beta=beta,
+        gemm1_clamp_limit=None,
+        gemm2_weights=fw2,
+        gemm2_weights_scale=fs2.view(torch.float8_e4m3fn),
+        gemm2_bias=None,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
+        num_experts=global_e,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=inter,
+        local_expert_offset=offset,
+        local_num_experts=local_e,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.TopK.value,
+        activation_type=ActivationType.Situ.value,
+        do_finalize=False,
+    )
+    gemm2_out, expanded_idx, _ = _op().mxfp4_prefill_moe(
+        xq, xs, ids, fw13, fs13, fw2, fs2, expert_offset=offset, packed=False
+    )
+    torch.cuda.synchronize()
+    valid = (ids.flatten() >= offset) & (ids.flatten() < offset + local_e)
+    assert torch.all(expanded_idx[~valid] == -1)
+    rel = _mean_rel(
+        gemm2_out[expanded_idx[valid].long()], fi_rows[fi_idx[valid].long()].double()
+    )
+    print(f"EP2 T={num_tokens}: vs flashinfer mean rel {rel:.2e}")
+    assert rel < VS_FLASHINFER_TOL
 
 
 if __name__ == "__main__":

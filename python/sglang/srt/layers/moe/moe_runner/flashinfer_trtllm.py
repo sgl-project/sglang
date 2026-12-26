@@ -358,10 +358,7 @@ def select_trtllm_routed_body(
     if (
         layer.use_cuda_mxfp4_decode_moe and x.shape[0] <= mxfp4_decode_moe.MAX_TOKENS
     ) or (
-        layer.use_cuda_mxfp4_prefill_moe
-        and layer.num_local_experts == mxfp4_prefill_moe.NUM_EXPERTS
-        and layer.moe_ep_rank == 0
-        and x.shape[0] <= mxfp4_prefill_moe.MAX_TOKENS
+        layer.use_cuda_mxfp4_prefill_moe and x.shape[0] <= mxfp4_prefill_moe.MAX_TOKENS
     ):
         return None
     try:
@@ -1770,8 +1767,6 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
     use_cuda_prefill_moe = (
         quant_info.use_cuda_mxfp4_prefill_moe
         and is_standard
-        and quant_info.local_expert_offset == 0
-        and quant_info.w13_weight.shape[0] == mxfp4_prefill_moe.NUM_EXPERTS
         and num_tokens <= mxfp4_prefill_moe.MAX_TOKENS
     )
     use_cuda_decode_moe = (
@@ -1781,13 +1776,13 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
     )
     if quant_info.use_cuda_mxfp4_prefill_moe and not use_cuda_prefill_moe:
         print_info_once(
-            "SGLANG_USE_CUDA_MXFP4_PREFILL_MOE: calls with a non-standard top-k, "
-            "sharded experts, or more than 65536 tokens fall back to flashinfer"
+            "SGLANG_USE_CUDA_MXFP4_PREFILL_MOE: calls with a non-standard top-k "
+            "or more than 65536 tokens fall back to flashinfer"
         )
     elif quant_info.use_cuda_mxfp4_decode_moe and not use_cuda_decode_moe:
         print_info_once(
             "SGLANG_USE_CUDA_MXFP4_DECODE_MOE: calls with a non-standard top-k or "
-            "more than 256 tokens fall back to flashinfer"
+            f"more than {mxfp4_decode_moe.MAX_TOKENS} tokens fall back to flashinfer"
         )
     use_cuda_moe = use_cuda_prefill_moe or use_cuda_decode_moe
     if use_cuda_moe and _deferred_finalize_enabled.get():
