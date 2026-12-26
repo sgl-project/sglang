@@ -23,6 +23,28 @@ if current_platform.is_npu():
     )
 
 
+def _broadcast_single_row_positions(
+    positions: torch.Tensor, query: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Broadcast one-row [1, S] positions across a batched [B, ...] query.
+
+    Legacy encoders build default positions as ``arange(seq_len)[None]`` and
+    rely on the rotary op to apply them to every batch item. The precomputed
+    cache path flattens positions and reshapes by token count, so [1, S] with
+    B > 1 would rotate the wrong rows instead of broadcasting.
+    """
+    if (
+        query is not None
+        and query.dim() >= 3
+        and query.shape[0] > 1
+        and positions.dim() == 2
+        and positions.shape[0] == 1
+        and positions.shape[1] == query.shape[1]
+    ):
+        return positions.expand(query.shape[0], -1)
+    return positions
+
+
 @CustomOp.register("rotary_embedding")
 class RotaryEmbedding(CustomOp):
     """Original rotary positional embedding."""
@@ -366,6 +388,7 @@ class RotaryEmbedding(CustomOp):
         if use_precomputed_cache:
             if offsets is not None:
                 positions = positions + offsets
+            positions = _broadcast_single_row_positions(positions, query)
             positions = positions.flatten()
             num_tokens = positions.shape[0]
             cos_sin = self.cos_sin_cache.index_select(0, positions)
