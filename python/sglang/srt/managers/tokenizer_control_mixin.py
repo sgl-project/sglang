@@ -13,6 +13,7 @@ import fastapi
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.update import check_lora_update_parallelism
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
     TENSOR_LORA_PATH,
@@ -196,12 +197,15 @@ def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) ->
     # Rank replies include pre-existing adapters, not only the attempted ID.
     # Callers must exclude registered names before checking for partial loads.
     return any(
-        result.success or lora_name in (result.loaded_adapters or {})
+        result.success
+        or result.loaded_adapters is None
+        or lora_name in result.loaded_adapters
         for result in results
     )
 
 
 def _check_lora_update_supported() -> None:
+    check_lora_update_parallelism()
     if not get_lora().enable_lora:
         raise ValueError(
             "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
