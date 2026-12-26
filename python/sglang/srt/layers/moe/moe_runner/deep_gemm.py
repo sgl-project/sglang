@@ -118,6 +118,21 @@ def _is_fused_activation_quant_shape(num_rows: int, intermediate_size: int) -> b
     )
 
 
+def _is_dense_activation_quant_shape(num_rows: int, intermediate_size: int) -> bool:
+    """Measured prefill ranges for unclamped SiLU, using the local post-gate width.
+
+    Keep small batches and unmeasured widths on the separate quantizer. In
+    particular, a single group uses per-token rounding in the original path.
+    """
+    # Bound both routed rows and post-gate elements to the SM90 sweep.
+    return (
+        2048 <= num_rows <= 1 << 20
+        and intermediate_size
+        in (256, 512, 640, 1024, 1536, 2048, 2560, 3072, 4096, 8192)
+        and num_rows * intermediate_size <= 1 << 29
+    )
+
+
 @lru_cache(maxsize=1)
 def _is_h20() -> bool:
     # H20 and H20-3e are the only SM90 parts with 78 SMs.
@@ -598,6 +613,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             and scale_block_size == 128
             and _is_fused_activation_quant_shape(all_tokens, N // 2)
         )
+        down_scale_tma_aligned = fused_bf16_quant
         if not self.config.is_gated:
             from sglang.kernels.ops.moe.ep_moe_kernels import relu2_contig_post_quant
 
@@ -748,6 +764,31 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 swizzle=use_contig_swizzle,
             )
             del gateup_output
+        elif (
+            _is_cuda
+            and self.config.activation == "silu"
+            and self.swiglu_limit is None
+            and self.config.gemm1_alpha is None
+            and gateup_output.dtype == torch.bfloat16
+            and quant_info.w13_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.use_mxfp8
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and scale_block_size == 128
+            and _is_dense_activation_quant_shape(all_tokens, N // 2)
+            and current_arch().is_sm(9, 0)
+        ):
+            # Match the dense activation's FP32 SiLU/multiply and BF16 rounding.
+            # Write scales directly in the final TMA-aligned column-major layout,
+            # avoiding the BF16 activation buffer and the separate scale copy.
+            down_input_fp8, down_input_scale = per_token_group_quant(
+                gateup_output,
+                group_size=128,
+                fuse_silu_and_mul=True,
+                column_major_scales=True,
+                silu_and_mul_mode="dense",
+            )
+            down_scale_tma_aligned = True
+            del gateup_output
         else:
             if (
                 _is_cuda
@@ -837,7 +878,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=hidden_states_device,
                 dtype=torch.bfloat16,
             )
-        if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES and not fused_bf16_quant:
+        if (
+            deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES
+            and not down_scale_tma_aligned
+        ):
             down_input_scale = tma_align_input_scale(down_input_scale)
 
         # The down activation is quantized here, independently of dispatch.
