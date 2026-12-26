@@ -510,7 +510,9 @@ class LoopedLayerList(torch.nn.ModuleList, Generic[_State]):
         for loop in self._loops:
             start = loop.offset + len(loop.plan.prelude)
             ranges.append(f"[{start}, {start + len(loop.plan.passes[0])})")
-        return "loop windows: " + ", ".join(ranges)
+        if self._window_of:
+            return "loop windows: " + ", ".join(ranges)
+        return f"loop core: {ranges[0]}, passes={self._loops[0].plan.num_passes}"
 
 
 class LayerCallSite:

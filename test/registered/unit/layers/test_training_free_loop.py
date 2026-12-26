@@ -626,6 +626,7 @@ class TestLayerList(CustomTestCase):
         plan = build_loop_plan(4, 1, 3, 2)
         bound = BoundLoop(plan=plan, execution=SequentialLoopExecution())
         layers = LoopedLayerList(self._layers(), [bound])
+        self.assertEqual(layers.extra_repr(), "loop core: [1, 3), passes=2")
         trace = layers.run_loop(
             [],
             forward_batch=_batch(),
@@ -644,6 +645,7 @@ class TestLayerList(CustomTestCase):
             start_layer=0,
             end_layer=3,
         )
+        self.assertEqual(layers.extra_repr(), "loop windows: [1, 2), [2, 3)")
         self.assertEqual([binding.offset for binding in layers._loops], [1, 2])
         first, last = (binding.execution for binding in layers._loops)
         self.assertIsInstance(first, TrainingFreeLoop)
