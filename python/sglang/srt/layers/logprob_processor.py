@@ -356,29 +356,40 @@ class _RaggedRows:
     lengths: List[int]
 
     def tolist(self) -> List[List[float]]:
-        # One host copy for all rows, then cut in Python.
         flat = self.values.tolist()
         ends = itertools.accumulate(self.lengths)
         return [flat[end - length : end] for length, end in zip(self.lengths, ends)]
 
 
+# Cap the two int64 indices per score at 1 MiB. Larger requests run alone.
+_MAX_BATCHED_TOKEN_IDS = 64 * 1024
+
+
 def _gather_token_id_rows(
     logprobs: torch.Tensor,
-    first_row: int,
-    token_id_rows: List[List[int]],
+    requests: List[Tuple[int, List[List[int]], List]],
     log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]],
     copy_to_pinned_cpu: bool,
-) -> _RaggedRows:
-    """Gather each row's own token ids from ``logprobs`` with one host copy."""
+) -> None:
+    """Each request gives its first chunk row, token IDs and output list.
+    Other requests can leave gaps between the gathered spans.
+    """
     device = logprobs.device
-    lengths = [len(row) for row in token_id_rows]
-    num_ids = sum(lengths)
+    positions = []
+    lengths = []
+    for start, requested_rows, _ in requests:
+        positions.extend(range(start, start + len(requested_rows)))
+        lengths.append([len(row) for row in requested_rows])
+
+    sizes = [sum(lens) for lens in lengths]
+    num_ids = sum(sizes)
     index = torch.empty(
         (2, num_ids), dtype=torch.long, pin_memory=is_pin_memory_available(device)
     )
-    index[0] = torch.arange(first_row, first_row + len(lengths)).repeat_interleave(
-        torch.tensor(lengths, dtype=torch.long), output_size=num_ids
+    index[0] = torch.from_numpy(
+        np.repeat(positions, list(itertools.chain.from_iterable(lengths)))
     )
+    token_id_rows = (row for _, requested_rows, _ in requests for row in requested_rows)
     index[1] = torch.from_numpy(
         np.fromiter(
             itertools.chain.from_iterable(token_id_rows), dtype=np.int64, count=num_ids
@@ -389,9 +400,14 @@ def _gather_token_id_rows(
     if log_normalizer is not None:
         row_max, row_log_sum = log_normalizer
         values = (values.float() - row_max[rows]) - row_log_sum[rows]
-    if copy_to_pinned_cpu:
-        values = async_d2h(values)
-    return _RaggedRows(values, lengths)
+
+    values = async_d2h(values) if copy_to_pinned_cpu else values.cpu()
+    for (_, _, out), lens, part in zip(requests, lengths, values.split(sizes)):
+        span = _RaggedRows(part, lens)
+        if copy_to_pinned_cpu:
+            out.append(span)
+        else:
+            out.extend(span.tolist())
 
 
 def get_token_ids_logprobs_chunk(
@@ -423,6 +439,8 @@ def get_token_ids_logprobs_chunk(
     Returns:
         int: Number of remaining tokens to process in next chunk
     """
+    row_requests = []
+    num_ids = 0
     # Empty chunks still walk the slice to emit placeholder entries.
     pt = 0
     next_split_pruned_len = 0
@@ -450,19 +468,27 @@ def get_token_ids_logprobs_chunk(
         if available_len < pruned_len:
             next_split_pruned_len = split_pruned_len + available_len
 
-        # Get the token ids logprobs
-        val = []
-        idx = []
+        # A split continuation writes into the previous chunk's output lists.
+        if split_pruned_len == 0:
+            token_ids_logprobs_val.append([])
+            token_ids_logprobs_idx.append([])
+        val = token_ids_logprobs_val[-1]
+        idx = token_ids_logprobs_idx[-1]
+
         if isinstance(token_ids, TokenIdRows):
             wanted = token_ids.rows[split_pruned_len : split_pruned_len + available_len]
             if wanted:
-                span = _gather_token_id_rows(
-                    logprobs, pt, wanted, log_normalizer, copy_to_pinned_cpu
-                )
-                if copy_to_pinned_cpu:
-                    val.append(span)
-                else:
-                    val.extend(span.tolist())
+                count = sum(map(len, wanted))
+                if row_requests and (
+                    logprobs.is_cpu or num_ids + count > _MAX_BATCHED_TOKEN_IDS
+                ):
+                    _gather_token_id_rows(
+                        logprobs, row_requests, log_normalizer, copy_to_pinned_cpu
+                    )
+                    row_requests.clear()
+                    num_ids = 0
+                row_requests.append((pt, wanted, val))
+                num_ids += count
                 idx.extend(wanted)
         elif token_ids is not None and available_len > 0:
             rows = gather_token_id_logprobs(
@@ -474,16 +500,11 @@ def get_token_ids_logprobs_chunk(
                 val.extend(rows.tolist())
             idx.extend([token_ids] * available_len)
 
-        # Split-sequence continuations extend; everyone else owns a fresh
-        # (possibly empty) entry.
-        if split_pruned_len > 0:
-            token_ids_logprobs_val[-1].extend(val)
-            token_ids_logprobs_idx[-1].extend(idx)
-        else:
-            token_ids_logprobs_val.append(val)
-            token_ids_logprobs_idx.append(idx)
-
         pt += pruned_len
+    if row_requests:
+        _gather_token_id_rows(
+            logprobs, row_requests, log_normalizer, copy_to_pinned_cpu
+        )
     return next_split_pruned_len
 
 
