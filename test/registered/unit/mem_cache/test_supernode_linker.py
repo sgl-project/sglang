@@ -97,8 +97,8 @@ class _FakeFallbackLinker(UnifiedCacheLinker):
 
 class TestSlotGuard(CustomTestCase):
     def test_resident_pinned_excludes_evicted_deferred_slots(self):
-        """Evicting a pinned slot moves it to deferred so resident_pinned drops to 0
-        while the physical slot stays withheld until unpin and drain."""
+        """Evicting a pinned slot drops its resident count to zero while the
+        allocator waits for unpin and drain."""
         released: list[list[int]] = []
         changed_keys: list[set[str]] = []
 
@@ -142,7 +142,7 @@ class TestSlotGuard(CustomTestCase):
         self.assertEqual(released, [[11]])
         self.assertEqual(guard.pinned_slots_by_pool[PoolName.MAMBA], 1)
         self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.MAMBA], 0)
-        self.assertIn((PoolName.MAMBA, 10), guard.deferred)
+        self.assertIn((PoolName.MAMBA, 10), guard.deferred_releases)
 
         # Unpinning releases the lease; next allocator drain returns slot 10.
         guard.unpin("lease-1", ttl)
@@ -150,7 +150,7 @@ class TestSlotGuard(CustomTestCase):
         self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.MAMBA], 0)
         allocator.available_size()
         self.assertEqual(released, [[11], [10]])
-        self.assertFalse(guard.deferred)
+        self.assertFalse(guard.deferred_releases)
 
     def test_unpin_fences_late_or_duplicate_pin_and_clear_rejects_active_pin(self):
         guard = SlotGuard(lambda _: None)
@@ -680,7 +680,7 @@ class TestEvictionScope(CustomTestCase):
         self.assertEqual(cpu_spy.call_count, 0)
         self.assertEqual(len(self.released), 1)
         self.assertTrue(torch.equal(self.released[0], torch.tensor([0, 1, 3])))
-        self.assertIn((PoolName.KV, 2), guard.deferred)
+        self.assertIn((PoolName.KV, 2), guard.deferred_releases)
         self.assertEqual(guard.pinned_slots_by_pool[PoolName.KV], 1)
         self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.KV], 0)
         self._assert_slot_guard_invariants(guard, PoolName.KV)
@@ -690,7 +690,7 @@ class TestEvictionScope(CustomTestCase):
         guard.drain()
         self.assertEqual(len(self.released), 2)
         self.assertTrue(torch.equal(self.released[1], torch.tensor([2])))
-        self.assertFalse(guard.deferred)
+        self.assertFalse(guard.deferred_releases)
         self._assert_slot_guard_invariants(guard, PoolName.KV)
 
     def test_unpin_before_release_frees_inline_without_leak(self):
@@ -709,7 +709,7 @@ class TestEvictionScope(CustomTestCase):
         self.assertEqual(cpu_spy.call_count, 0)
         self.assertEqual(len(self.released), 1)
         self.assertTrue(torch.equal(self.released[0], batch))
-        self.assertFalse(guard.deferred)
+        self.assertFalse(guard.deferred_releases)
         guard.drain()
         self.assertEqual(len(self.released), 1)
         self._assert_slot_guard_invariants(guard, PoolName.KV)
@@ -734,7 +734,7 @@ class TestEvictionScope(CustomTestCase):
         self.assertEqual(len(self.released), 2)
         self.assertTrue(torch.equal(self.released[0], torch.tensor([0, 1])))
         self.assertTrue(torch.equal(self.released[1], torch.tensor([3])))
-        self.assertIn((PoolName.KV, 2), guard.deferred)
+        self.assertIn((PoolName.KV, 2), guard.deferred_releases)
         guard.unpin("lease-multi", 15.0)
         guard.drain()
         self.assertEqual(len(self.released), 3)
@@ -751,14 +751,14 @@ class TestEvictionScope(CustomTestCase):
             guard.eviction_scope(["k0", "k1", "k2", "k3"]),
         ):
             guard.release(PoolName.KV, [torch.tensor([0, 1])], {})
-            self.assertNotIn((PoolName.KV, 2), guard.deferred)
+            self.assertNotIn((PoolName.KV, 2), guard.deferred_releases)
             guard.unpin("lease-between", 15.0)
             guard.release(PoolName.KV, [torch.tensor([2, 3])], {})
         self.assertEqual(cpu_spy.call_count, 0)
         self.assertEqual(len(self.released), 2)
         self.assertTrue(torch.equal(self.released[0], torch.tensor([0, 1])))
         self.assertTrue(torch.equal(self.released[1], torch.tensor([2, 3])))
-        self.assertFalse(guard.deferred)
+        self.assertFalse(guard.deferred_releases)
         guard.drain()
         self.assertEqual(len(self.released), 2)
         freed = sorted(int(v) for batch in self.released for v in batch.tolist())
@@ -772,10 +772,10 @@ class TestEvictionScope(CustomTestCase):
             patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
             guard.eviction_scope(["k0", "k1", "k2", "k3"]),
         ):
-            # Only slots [0, 1] are actually freed; slot 2 must not enter deferred.
+            # The allocator has only requested slots 0 and 1 so far.
             guard.release(PoolName.KV, [torch.tensor([0, 1])], {})
         self.assertEqual(cpu_spy.call_count, 0)
-        self.assertNotIn((PoolName.KV, 2), guard.deferred)
+        self.assertNotIn((PoolName.KV, 2), guard.deferred_releases)
         guard.unpin("lease-partial", 15.0)
         guard.drain()
         freed = sorted(int(v) for batch in self.released for v in batch.tolist())
@@ -790,7 +790,7 @@ class TestEvictionScope(CustomTestCase):
 
         with guard.eviction_scope(["k0", "k1", "k2"]):
             guard.release(pool, [torch.tensor([0, 1])], {})
-        self.assertNotIn((pool, 2), guard.deferred)
+        self.assertNotIn((pool, 2), guard.deferred_releases)
         guard.unpin("first", 15.0)
         guard.drain()
 
@@ -798,15 +798,15 @@ class TestEvictionScope(CustomTestCase):
         with guard.eviction_scope(["k2", "k3"]):
             guard.release(pool, [torch.tensor([2, 3])], {})
         self.assertEqual([batch.tolist() for batch in self.released], [[0, 1], [3]])
-        self.assertIn((pool, 2), guard.deferred)
-        self.assertFalse(guard._pending_release_by_pool[pool])
+        self.assertIn((pool, 2), guard.deferred_releases)
+        self.assertFalse(guard._release_candidates_by_pool[pool])
         guard.unpin("second", 15.0)
         guard.drain()
         guard.drain()
         self.assertEqual(
             [batch.tolist() for batch in self.released], [[0, 1], [3], [2]]
         )
-        self.assertFalse(guard.deferred)
+        self.assertFalse(guard.deferred_releases)
         self._assert_slot_guard_invariants(guard, pool)
 
     def test_repeated_release_across_evictions_waits_for_drain(self):
@@ -855,7 +855,7 @@ class TestEvictionScope(CustomTestCase):
         with guard.eviction_scope(["k2"]):
             pass
         guard.unpin("lease", 15.0)
-        self.assertFalse(guard._pending_release_by_pool[pool])
+        self.assertFalse(guard._release_candidates_by_pool[pool])
         guard.drain()
         self.assertFalse(self.released)
         with guard.eviction_scope(["k2"]):
@@ -878,7 +878,7 @@ class TestEvictionScope(CustomTestCase):
         self.assertEqual(cpu_spy.call_count, 0)
         self.assertEqual(len(self.released), 1)
         self.assertTrue(torch.equal(self.released[0], torch.tensor([3])))
-        self.assertIn((PoolName.KV, 2), guard.deferred)
+        self.assertIn((PoolName.KV, 2), guard.deferred_releases)
         guard.unpin("lease-empty", 15.0)
         guard.drain()
         self.assertEqual(len(self.released), 2)

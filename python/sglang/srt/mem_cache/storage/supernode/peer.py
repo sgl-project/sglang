@@ -80,11 +80,12 @@ class SlotGuard:
         self.pins: dict[str, set[tuple]] = {}
         self.cancelled: set[str] = set()
         self.deadlines: list[tuple[float, str]] = []
-        self.deferred: dict[tuple, tuple[torch.Tensor, dict]] = {}
+        # Store the original allocator arguments until the last reader unpins.
+        self.deferred_releases: dict[tuple, tuple[torch.Tensor, dict]] = {}
         self.releasers: dict[PoolName, object] = {}
         # Pins and surviving aliases need a physical release check, which
         # can arrive several evictions after the key was unpublished.
-        self._pending_release_by_pool: dict[PoolName, set[int]] = defaultdict(set)
+        self._release_candidates_by_pool: dict[PoolName, set[int]] = defaultdict(set)
         self._in_eviction = False
 
     def _remove_slot_owner(self, key: str, logical_pool: PoolName, slot: tuple) -> None:
@@ -100,11 +101,11 @@ class SlotGuard:
                 self.resident_pinned_slots_by_pool[allocator_pool] -= 1
 
         # A physical free must invalidate surviving aliases and protect readers.
-        pending = self._pending_release_by_pool[allocator_pool]
+        release_candidates = self._release_candidates_by_pool[allocator_pool]
         if remaining_owners or is_pinned:
-            pending.add(slot_id)
+            release_candidates.add(slot_id)
         else:
-            pending.discard(slot_id)
+            release_candidates.discard(slot_id)
 
     def publish(self, entries) -> None:
         with self.lock:
@@ -119,7 +120,7 @@ class SlotGuard:
                         f"Cannot move published {key=} {pool=} from {previous[1]} "
                         f"to {slot} before eviction"
                     )
-                if slot not in self.deferred:
+                if slot not in self.deferred_releases:
                     updates[key, pool] = (row, slot)
 
             changed = set()
@@ -204,7 +205,7 @@ class SlotGuard:
                     if slot in self.by_slot:
                         self.resident_pinned_slots_by_pool[slot[0]] -= 1
                     else:
-                        self._pending_release_by_pool[slot[0]].discard(slot[1])
+                        self._release_candidates_by_pool[slot[0]].discard(slot[1])
 
     @contextmanager
     def eviction_scope(self, keys: list[str]):
@@ -228,114 +229,128 @@ class SlotGuard:
             self._in_eviction = was_in_eviction
 
     def _unpublish_slot(self, slot: tuple, changes: set[str]) -> None:
-        pool, pid = slot
-        self._pending_release_by_pool[pool].discard(pid)
+        allocator_pool, slot_id = slot
+        self._release_candidates_by_pool[allocator_pool].discard(slot_id)
         owners = self.by_slot.pop(slot, None)
         if not owners:
             return
-        self.tracked_by_pool[pool] -= 1
+        self.tracked_by_pool[allocator_pool] -= 1
         if self.refs[slot]:
-            self.resident_pinned_slots_by_pool[pool] -= 1
-        for key, name in owners:
-            del self.catalog[key][name]
+            self.resident_pinned_slots_by_pool[allocator_pool] -= 1
+        for key, logical_pool in owners:
+            del self.catalog[key][logical_pool]
             if not self.catalog[key]:
                 del self.catalog[key]
             changes.add(key)
 
     def _filter_eviction(self, pool: PoolName, batches, kwargs):
         with self.lock:
-            pending = list(self._pending_release_by_pool[pool])
-            if not pending and not self.deferred:
+            candidate_ids = list(self._release_candidates_by_pool[pool])
+            if not candidate_ids and not self.deferred_releases:
                 return batches
 
-        sample = next((batch for batch in batches if batch.numel()), None)
-        if sample is None:
+        sample_batch = next((batch for batch in batches if batch.numel()), None)
+        if sample_batch is None:
             return []
-        if pending:
-            ids = sample.new_tensor(pending)
-            present = torch.zeros_like(ids, dtype=torch.bool)
+        if candidate_ids:
+            candidate_tensor = sample_batch.new_tensor(candidate_ids)
+            candidate_hit_mask = torch.zeros_like(candidate_tensor, dtype=torch.bool)
             for batch in batches:
                 if batch.numel():
-                    present |= torch.isin(ids, batch)
+                    candidate_hit_mask |= torch.isin(candidate_tensor, batch)
             # Only the candidate hit mask crosses back to the host.
-            hits = present.tolist()
+            candidate_hits = candidate_hit_mask.tolist()
 
             # An alias can gain or lose a reader during the device check.
             # Invalidate it and decide whether to defer under the same lock.
             with self.lock:
                 changes = set()
-                for i, hit in enumerate(hits):
+                for i, hit in enumerate(candidate_hits):
                     if not hit:
                         continue
-                    slot = (pool, pending[i])
+                    slot = (pool, candidate_ids[i])
                     self._unpublish_slot(slot, changes)
-                    if self.refs[slot] and slot not in self.deferred:
+                    if self.refs[slot] and slot not in self.deferred_releases:
                         # A partial free must not retain the entire candidate buffer.
-                        self.deferred[slot] = (ids[i : i + 1].clone(), kwargs)
+                        self.deferred_releases[slot] = (
+                            candidate_tensor[i : i + 1].clone(),
+                            kwargs,
+                        )
                 if changes:
                     self.on_change(changes)
 
         # Only drain() returns a deferred slot, even after the last unpin.
         with self.lock:
-            deferred = [pid for name, pid in self.deferred if name == pool]
-        if not deferred:
+            deferred_ids = [
+                slot_id
+                for allocator_pool, slot_id in self.deferred_releases
+                if allocator_pool == pool
+            ]
+        if not deferred_ids:
             return batches
-        blocked = sample.new_tensor(deferred)
-        ready = []
+        deferred_tensor = sample_batch.new_tensor(deferred_ids)
+        ready_batches = []
         for batch in batches:
             if batch.numel():
-                filtered = batch[~torch.isin(batch, blocked)]
+                filtered = batch[~torch.isin(batch, deferred_tensor)]
                 if filtered.numel():
-                    ready.append(filtered)
-        return ready
+                    ready_batches.append(filtered)
+        return ready_batches
 
     def release(self, pool: PoolName, batches, kwargs) -> None:
         release = self.releasers[pool]
         if self._in_eviction:
-            ready = self._filter_eviction(pool, batches, kwargs)
-            if ready:
-                release(*ready, **kwargs)
+            ready_batches = self._filter_eviction(pool, batches, kwargs)
+            if ready_batches:
+                release(*ready_batches, **kwargs)
             return
         if (
             not self.tracked_by_pool[pool]
             and not self.pinned_slots_by_pool[pool]
-            and not any(name == pool for name, _ in self.deferred)
+            and not any(
+                allocator_pool == pool for allocator_pool, _ in self.deferred_releases
+            )
         ):
             release(*batches, **kwargs)
             return
-        rows = [
+        slot_ids_by_batch = [
             batch.detach().cpu().tolist() if batch.numel() else [] for batch in batches
         ]
         with self.lock:
-            changes, ready = set(), []
-            for batch, slots in zip(batches, rows, strict=True):
-                reusable = []
-                for position, value in enumerate(slots):
-                    slot = pool, value
+            changes, ready_batches = set(), []
+            for batch, slot_ids in zip(batches, slot_ids_by_batch, strict=True):
+                reusable_positions = []
+                for position, slot_id in enumerate(slot_ids):
+                    slot = pool, slot_id
                     self._unpublish_slot(slot, changes)
-                    if slot in self.deferred:
+                    if slot in self.deferred_releases:
                         continue
                     if self.refs[slot]:
-                        self.deferred[slot] = (batch[position : position + 1], kwargs)
+                        self.deferred_releases[slot] = (
+                            batch[position : position + 1],
+                            kwargs,
+                        )
                     else:
-                        reusable.append(position)
-                if reusable:
-                    ready.append(
-                        batch if len(reusable) == len(batch) else batch[reusable]
+                        reusable_positions.append(position)
+                if reusable_positions:
+                    ready_batches.append(
+                        batch
+                        if len(reusable_positions) == len(batch)
+                        else batch[reusable_positions]
                     )
             self.on_change(changes)
-        if ready:
-            release(*ready, **kwargs)
+        if ready_batches:
+            release(*ready_batches, **kwargs)
 
     def drain(self) -> None:
         # Allocator tensors belong to the scheduler's device stream.
-        if threading.get_ident() != self.owner or not self.deferred:
+        if threading.get_ident() != self.owner or not self.deferred_releases:
             return
         with self.lock:
-            for slot in list(self.deferred):
+            for slot in list(self.deferred_releases):
                 if not self.refs[slot]:
-                    values, kwargs = self.deferred.pop(slot)
-                    self.releasers[slot[0]](values, **kwargs)
+                    slot_ids, kwargs = self.deferred_releases.pop(slot)
+                    self.releasers[slot[0]](slot_ids, **kwargs)
 
     def clear(self, pool: PoolName | None = None) -> None:
         with self.lock:
@@ -347,20 +362,22 @@ class SlotGuard:
                 self.by_slot.clear()
                 self.tracked_by_pool.clear()
                 self.resident_pinned_slots_by_pool.clear()
-                self._pending_release_by_pool.clear()
+                self._release_candidates_by_pool.clear()
                 self.on_change(old_keys)
                 return
             if self.pinned_slots_by_pool[pool]:
                 raise RuntimeError(
                     f"Cannot clear {pool} slots with active remote readers"
                 )
-            self._pending_release_by_pool.pop(pool, None)
+            self._release_candidates_by_pool.pop(pool, None)
             changed = set()
             for slot in [s for s in self.by_slot if s[0] == pool]:
                 self._unpublish_slot(slot, changed)
             self.resident_pinned_slots_by_pool[pool] = 0
-            self.deferred = {
-                slot: value for slot, value in self.deferred.items() if slot[0] != pool
+            self.deferred_releases = {
+                slot: release_args
+                for slot, release_args in self.deferred_releases.items()
+                if slot[0] != pool
             }
             self.on_change(changed)
 
