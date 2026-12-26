@@ -430,7 +430,11 @@ def _dataclass_to_string_truncated(
         for k, v in data.items():
             if k in skip_names:
                 continue
-            rendered = _dataclass_to_string_truncated(_redact_field(k, v), max_length)
+            rendered = _dataclass_to_string_truncated(
+                _redact_field(k, v),
+                max_length,
+                skip_names=_child_skip_names(k, skip_names),
+            )
             parts.append(f"'{k}': {rendered}")
         return "{" + ", ".join(parts) + "}"
     elif dataclasses.is_dataclass(data):
@@ -440,11 +444,17 @@ def _dataclass_to_string_truncated(
                 continue
             value = _redact_field(f.name, getattr(data, f.name))
             parts.append(
-                f"{f.name}={_dataclass_to_string_truncated(value, max_length)}"
+                f"{f.name}={_dataclass_to_string_truncated(value, max_length, skip_names=_child_skip_names(f.name, skip_names))}"
             )
         return f"{data.__class__.__name__}(" + ", ".join(parts) + ")"
     else:
         return str(_maybe_redact_watermark_secrets(data))
+
+
+def _child_skip_names(field_name: str, skip_names: Set[str]) -> Set[str]:
+    if field_name == "video_config" and "text" in skip_names:
+        return skip_names | {"_question"}
+    return skip_names
 
 
 def _transform_data_for_logging(
@@ -461,24 +471,36 @@ def _transform_data_for_logging(
         if len(data) > max_length:
             half_length = max_length // 2
             return (
-                [_transform_data_for_logging(v, max_length) for v in data[:half_length]]
+                [
+                    _transform_data_for_logging(v, max_length, skip_names=skip_names)
+                    for v in data[:half_length]
+                ]
                 + ["..."]
                 + [
-                    _transform_data_for_logging(v, max_length)
+                    _transform_data_for_logging(v, max_length, skip_names=skip_names)
                     for v in data[-half_length:]
                 ]
             )
-        return [_transform_data_for_logging(v, max_length) for v in data]
+        return [
+            _transform_data_for_logging(v, max_length, skip_names=skip_names)
+            for v in data
+        ]
     elif isinstance(data, dict):
         return {
-            k: _transform_data_for_logging(_redact_field(k, v), max_length)
+            k: _transform_data_for_logging(
+                _redact_field(k, v),
+                max_length,
+                skip_names=_child_skip_names(k, skip_names),
+            )
             for k, v in data.items()
             if k not in skip_names
         }
     elif dataclasses.is_dataclass(data):
         return {
             f.name: _transform_data_for_logging(
-                _redact_field(f.name, getattr(data, f.name)), max_length
+                _redact_field(f.name, getattr(data, f.name)),
+                max_length,
+                skip_names=_child_skip_names(f.name, skip_names),
             )
             for f in dataclasses.fields(data)
             if f.name not in skip_names
