@@ -1046,6 +1046,133 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
 
 
 class InputItemNormalizationTestCase(CustomTestCase):
+    def test_input_video_url_in_user_and_tool_output(self):
+        normalize = OpenAIServingResponses._normalize_response_message_for_chat
+        uri = "data:video/mp4;base64,AAAAIGZ0eXBpc29t"
+        for value in (uri, {"url": uri, "fps": 2}):
+            part = {"type": "input_video", "video_url": value}
+            for message in (
+                {"role": "user", "content": [part]},
+                {"type": "function_call_output", "call_id": "call_1", "output": [part]},
+            ):
+                with self.subTest(message=message):
+                    normalized = normalize(message)
+                    ChatCompletionRequest(model="m", messages=[normalized])
+                    expected = value if isinstance(value, dict) else {"url": uri}
+                    self.assertEqual(normalized["content"][0]["video_url"], expected)
+                    with self.assertRaisesRegex(
+                        _MediaInputValidationError, "Text-only"
+                    ):
+                        normalize(message, keep_media=False)
+
+    def test_input_video_rejects_invalid_location_or_source(self):
+        normalize = OpenAIServingResponses._normalize_response_message_for_chat
+        uri = "data:video/mp4;base64,AAAA"
+        for role in ("assistant", "developer", "system", "tool"):
+            with self.subTest(role=role), self.assertRaises(_MediaInputValidationError):
+                normalize(
+                    {
+                        "role": role,
+                        "content": [{"type": "input_video", "video_url": uri}],
+                    }
+                )
+        for fields in (
+            {},
+            {"video_url": uri, "input_video": uri},
+            {"video_url": {}},
+            {"video_url": "data:video/mp4;base64,"},
+            {"video_url": "data:video/mp4;base64,!!=="},
+            {"input_video": {"url": "https://example.com/clip.mp4"}},
+            {"input_video": "data:image/png;base64,AAAA"},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaises(_MediaInputValidationError),
+            ):
+                normalize(
+                    {"role": "user", "content": [{"type": "input_video", **fields}]}
+                )
+
+    def test_input_video_normalizes_to_chat_video_url(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "before"},
+                    {
+                        "type": "input_video",
+                        "input_video": {
+                            "url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"
+                        },
+                    },
+                    {"type": "input_text", "text": "after"},
+                ],
+            }
+        )
+
+        ChatCompletionRequest(model="test-model", messages=[normalized])
+        self.assertEqual(
+            [part["type"] for part in normalized["content"]],
+            ["text", "video_url", "text"],
+        )
+        self.assertEqual(
+            normalized["content"][1]["video_url"]["url"],
+            "data:video/mp4;base64,AAAAIGZ0eXBpc29t",
+        )
+
+    def test_input_video_accepts_a_bare_url(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_video",
+                        "input_video": "data:video/mp4;base64,AAAAIGZ0eXBpc29t",
+                    }
+                ],
+            }
+        )
+
+        ChatCompletionRequest(model="test-model", messages=[normalized])
+        self.assertEqual(
+            normalized["content"],
+            [
+                {
+                    "type": "video_url",
+                    "video_url": {"url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"},
+                }
+            ],
+        )
+
+    def test_function_call_output_keeps_input_video(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "type": "function_call_output",
+                "call_id": "call_abc",
+                "output": [
+                    {"type": "input_text", "text": "Clip captured."},
+                    {
+                        "type": "input_video",
+                        "input_video": {
+                            "url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"
+                        },
+                    },
+                ],
+            }
+        )
+
+        ChatCompletionMessageGenericParam(**normalized)
+        self.assertEqual(
+            normalized["content"],
+            [
+                {"type": "text", "text": "Clip captured."},
+                {
+                    "type": "video_url",
+                    "video_url": {"url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"},
+                },
+            ],
+        )
+
     def test_function_call_output_keeps_media_parts(self):
         video = {"type": "video_url", "video_url": {"url": "https://x/clip.mp4"}}
         normalized = OpenAIServingResponses._normalize_response_message_for_chat(
@@ -1450,6 +1577,47 @@ async def create_response_result(serving, request):
         assert payloads[-1]["type"] == "response.completed"
         return ResponsesResponse.model_validate(payloads[-1]["response"])
     return result
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_input_video_preserves_processor_settings(response_serving, stream):
+    serving = response_serving()
+    manager = serving.tokenizer_manager
+    manager.model_config.is_multimodal = True
+    serving.template_manager.jinja_template_content_format = "openai"
+    manager.tokenizer.decode.return_value = "Compare the clips"
+    first, second = "data:video/mp4;base64,AAAA", "data:video/mp4;base64,BBBB"
+
+    def video(uri, limit):
+        return {
+            "type": "input_video",
+            "video_url": {"url": uri, "max_dynamic_patch": limit},
+        }
+
+    request = ResponsesRequest(
+        model="x",
+        store=False,
+        stream=stream,
+        input=[
+            {
+                "type": "function_call_output",
+                "call_id": "a",
+                "output": [video(first, 2)],
+            },
+            {
+                "role": "user",
+                "content": [
+                    video(second, 5),
+                    {"type": "input_text", "text": "Compare the clips"},
+                ],
+            },
+        ],
+    )
+    asyncio.run(create_response_result(serving, request))
+    adapted = manager.generate_request.call_args.args[0]
+    assert [item.url for item in adapted.video_data] == [first, second]
+    assert adapted.video_config == {"_question": "Compare the clips"}
+    assert adapted.video_max_dynamic_patch == 2
 
 
 @pytest.mark.parametrize("stream", [False, True])

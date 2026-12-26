@@ -1726,6 +1726,44 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "mooncake",
         ] and not (isinstance(obj, GenerateReqInput) and obj.need_wait_for_mm_inputs)
 
+    async def count_video_prompt_tokens(self, obj: GenerateReqInput) -> int:
+        """Expand a rendered video prompt locally without scheduling a request."""
+        processor = self.mm_processor
+        disagg = get_disagg()
+        if processor is None or disagg.language_only or disagg.language_model_only:
+            raise ValueError(
+                "Counting video tokens requires a local multimodal processor."
+            )
+        if not obj.video_data:
+            raise ValueError("The chat template did not preserve the video input.")
+
+        self._validate_mm_limits(obj)
+        self._normalize_mm_content_hashes(obj)
+        # Match the tokenizer's choice of input for token-first processors.
+        prompt = obj.text or obj.input_ids
+        if processor.prefer_tokenized_input:
+            if obj.input_ids is not None:
+                prompt = obj.input_ids
+            elif obj.text and not getattr(
+                processor, "generates_input_ids_from_raw_prompt", False
+            ):
+                prompt, _, _ = await self._tokenize_texts(obj.text)
+        with media_budget():
+            expanded = await processor.process_mm_data_async(
+                image_data=obj.image_data,
+                audio_data=obj.audio_data,
+                input_text=prompt,
+                request_obj=obj,
+            )
+        if (
+            expanded is None
+            or not expanded.mm_items
+            or expanded.input_ids is None
+            or len(expanded.input_ids) == 0
+        ):
+            raise ValueError("The processor did not expand the video prompt.")
+        return len(expanded.input_ids)
+
     async def _tokenize_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],

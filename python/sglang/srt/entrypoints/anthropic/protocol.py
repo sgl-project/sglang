@@ -19,7 +19,7 @@ from pydantic import (
     model_validator,
 )
 
-from sglang.srt.entrypoints.openai.protocol import PDRoutingFields
+from sglang.srt.entrypoints.openai.protocol import PDRoutingFields, is_inline_mp4_data
 
 
 class AnthropicError(BaseModel):
@@ -64,6 +64,28 @@ class ImageBlock(BaseModel):
     # Kept loosely typed for compat with both base64 and URL sources; the
     # serving layer normalises to OpenAI ``image_url`` parts.
     source: Optional[Union[dict[str, Any], str]] = None
+
+
+class VideoSource(BaseModel):
+    """Inline MP4 source for a ``video`` block (sglang extension)."""
+
+    type: Literal["base64"] = "base64"
+    media_type: Literal["video/mp4"] = "video/mp4"
+    data: str
+
+    @field_validator("data")
+    @classmethod
+    def _validate_data(cls, value: str) -> str:
+        if not is_inline_mp4_data(value):
+            raise ValueError("video source data must be non-empty Base64")
+        return value
+
+
+class VideoBlock(BaseModel):
+    """sglang extension: an inline Base64 MP4 in a Messages user turn."""
+
+    type: Literal["video"] = "video"
+    source: VideoSource
 
 
 class ToolUseBlock(BaseModel):
@@ -181,6 +203,7 @@ AnthropicContentBlock = Annotated[
     Union[
         TextBlock,
         ImageBlock,
+        VideoBlock,
         ToolUseBlock,
         ToolResultBlock,
         ServerToolUseBlock,
