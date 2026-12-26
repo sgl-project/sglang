@@ -28,12 +28,16 @@ a prefix `match_prefix` cannot honor and trips
 """
 
 import unittest
+from array import array
+from unittest import mock
 
 import torch
 
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.kv.storage import _page_pairs
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     RecoverEvictedSWA,
@@ -44,7 +48,11 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
     tree_slot_ids,
 )
 from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
+from sglang.srt.runtime_context import reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kits.unified_radix_cache import fixtures
+from sglang.test.kits.unified_radix_cache.config import CacheConfig
+from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
     build_unified_bundle,
@@ -198,6 +206,62 @@ class TestOwnershipTransfer(_RecoverTestBase):
             kept.to(torch.int64).tolist(),
             "the inverse map must follow, or a later free credits the wrong id",
         )
+
+
+class TestUnlockedSWARecovery(CustomTestCase):
+    def test_can_keep_full_ids(self):
+        """An unlocked node can adopt window rows without replacing its Full IDs."""
+
+        class StableWindow(SWAComponent):
+            preserve_full_ids_on_recovery = True
+
+        self.addCleanup(reset_context)
+        cfg = CacheConfig(components=(ComponentType.FULL, _SWA), sliding_window_size=4)
+        with mock.patch.object(fixtures, "get_device", return_value="cpu"):
+            cache, allocator, _ = fixtures.build_fixture(
+                cfg,
+                component_registry_override={TREE_WINDOW: StableWindow},
+                tree_core_backend="python",
+            )
+        full, window = allocator.sub_allocators
+        initial = (full.available_size(), window.available_size())
+        count = cfg.sliding_window_size
+        tokens = list(range(count))
+        key = RadixKey(array("q", tokens))
+        kept = allocator.alloc(count)
+        allocator.free_swa(kept)
+        cache.insert(
+            InsertParams(key=key, value=kept, component_evicted_seqlens={_SWA: count})
+        )
+        (leaf,) = fixtures.node_children(cache, cache.root_node_handle())
+        self.assertIsNone(fixtures.node_device_value(cache, leaf, _SWA))
+        self.assertEqual(
+            fixtures.node_device_lock_ref(cache, leaf, ComponentType.FULL), 0
+        )
+
+        incoming = allocator.alloc(count)
+        donated = allocator.translate_loc_from_full_to_swa(incoming).tolist()
+        before = (full.available_size(), window.available_size())
+        result = cache.insert(
+            InsertParams(key=key, value=incoming, track_adopted_ranges=True)
+        )
+
+        match = fixtures.match_prefix(cache, tokens)
+        self.assertEqual(match.device_prefix_len, count)
+        self.assertEqual(
+            cache.path_device_indices(match.last_device_node).tolist(), kept.tolist()
+        )
+        self.assertEqual(result.adopted_ranges, {_SWA: [(0, count)]})
+        self.assertEqual(
+            allocator.translate_loc_from_full_to_swa(kept).tolist(), donated
+        )
+        self.assertEqual(
+            (full.available_size(), window.available_size()),
+            (before[0] + count, before[1]),
+        )
+        cache.sanity_check()
+        cache.evict(EvictParams(num_tokens=count))
+        self.assertEqual((full.available_size(), window.available_size()), initial)
 
 
 class TestRecoverActionHandler(_RecoverTestBase):
