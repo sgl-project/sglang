@@ -1018,6 +1018,9 @@ class FlashInferAttnBackend(AttentionBackend):
             # above, so install it only after that first plan has run.
             for w in self.decode_cuda_graph_metadata[bs]:
                 w.begin_forward = partial(fast_decode_plan, w)
+                # Rewritten in place each replay. Keep it pageable: FlashInfer's
+                # fallback planner copies it to the device with non_blocking=True.
+                w._sglang_host_kv_indptr = torch.zeros(bs + 1, dtype=torch.int32)
 
         if (
             in_capture
@@ -2085,18 +2088,6 @@ class FlashInferIndicesUpdaterDecode:
             kv_last_index = kv_indptr[-1]
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
-        global global_override_indptr_cpu
-        locally_override = False
-        if (
-            not window_rail
-            and seq_lens_cpu is not None
-            and global_override_indptr_cpu is None
-        ):
-            locally_override = True
-            global_override_indptr_cpu = torch.empty_like(kv_indptr, device="cpu")
-            global_override_indptr_cpu[0] = 0
-            global_override_indptr_cpu[1 : bs + 1] = torch.cumsum(seq_lens_cpu, dim=0)
-
         # Check if this specific wrapper's begin_forward has been replaced with fast_decode_plan
         # by checking if it's a partial function with fast_decode_plan as the func
         wrapper_uses_fast_decode_plan = (
@@ -2105,7 +2096,17 @@ class FlashInferIndicesUpdaterDecode:
         )
 
         if wrapper_uses_fast_decode_plan:
-            # When begin_forward is replaced with fast_decode_plan, pass global_override_indptr_cpu
+            # Only fast_decode_plan reads a host indptr; the regular plan() takes kv_indptr.
+            if window_rail:
+                indptr_cpu = global_override_window_indptr_cpu
+            elif global_override_indptr_cpu is not None:
+                # A multi-step draft step: its backend staged the whole step's host indptr.
+                indptr_cpu = global_override_indptr_cpu
+            elif seq_lens_cpu is not None:
+                indptr_cpu = wrapper._sglang_host_kv_indptr[: bs + 1]
+                torch.cumsum(seq_lens_cpu, dim=0, dtype=torch.int32, out=indptr_cpu[1:])
+            else:
+                indptr_cpu = None
             wrapper.begin_forward(
                 kv_indptr,
                 kv_indices,
@@ -2121,14 +2122,9 @@ class FlashInferIndicesUpdaterDecode:
                 disable_split_kv=(
                     disable_split_kv if disable_split_kv is not None else False
                 ),
-                global_override_indptr_cpu=(
-                    global_override_window_indptr_cpu
-                    if window_rail
-                    else global_override_indptr_cpu
-                ),
+                global_override_indptr_cpu=indptr_cpu,
             )
         else:
-            # When using original begin_forward, don't pass global_override_indptr_cpu
             wrapper.begin_forward(
                 kv_indptr,
                 kv_indices,
@@ -2145,9 +2141,6 @@ class FlashInferIndicesUpdaterDecode:
                     disable_split_kv if disable_split_kv is not None else False
                 ),
             )
-
-        if locally_override:
-            global_override_indptr_cpu = None
 
 
 class FlashInferIndicesUpdaterPrefill:
