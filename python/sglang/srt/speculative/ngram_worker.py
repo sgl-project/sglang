@@ -24,7 +24,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.eagle_worker_common import (
     accept_draft_tree,
@@ -147,7 +147,7 @@ class NGRAMWorker(BaseSpecWorker):
             )
 
     @property
-    def draft_worker(self) -> Optional[EagleDraftWorkerBase]:
+    def draft_worker(self) -> None:
         # NGRAM has no draft model; drafts come from the CPU-side corpus.
         return None
 
