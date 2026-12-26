@@ -922,7 +922,9 @@ class DataParallelController:
         # Not a retiring slot: its scheduler may exit before the DPC learns it left.
         active = self._routable_workers()
         if not active:
-            raise RuntimeError("No active DP workers are available for health checks.")
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for health checks."
+            )
 
         slot = active[self.health_round_robin_counter % len(active)]
         self.health_round_robin_counter = (self.health_round_robin_counter + 1) % len(
@@ -971,8 +973,12 @@ class DataParallelController:
             # request sent straight to a PD server); the scheduler answers or rejects it.
             self.round_robin_scheduler(req)
             return
-        target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[self._redirect_if_draining(target_rank)], req)
+        target_rank = self._redirect_if_draining(req.bootstrap_room % len(self.workers))
+        # Decode derives the prefill rank from the room. Another live rank
+        # cannot take over an inactive owner's handshake.
+        if not self.status[target_rank]:
+            raise DPRoutingUnavailable(f"DP rank {target_rank} is not active.")
+        sock_send(self.workers[target_rank], req)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
