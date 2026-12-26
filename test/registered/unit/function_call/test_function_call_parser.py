@@ -1471,6 +1471,145 @@ class TestKimiK2Detector(unittest.TestCase):
         self.assertEqual(tool_calls[0]["parameters"], '{"city": "Paris"')
 
 
+class TestKimiK2StartTokenBoundaries(unittest.TestCase):
+    """A chunk boundary inside a control token must not lose a Kimi-K2 call."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                ),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="search",
+                    parameters={
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
+                ),
+            ),
+        ]
+        self.text = (
+            "<|tool_calls_section_begin|>"
+            "<|tool_call_begin|>functions.get_weather:0"
+            '<|tool_call_argument_begin|>{"city": "Paris"}<|tool_call_end|>'
+            "<|tool_call_begin|>functions.search:1"
+            '<|tool_call_argument_begin|>{"query": "restaurants"}'
+            "<|tool_call_end|><|tool_calls_section_end|>"
+        )
+
+    def _stream(self, chunks):
+        detector = KimiK2Detector()
+        normal_text = ""
+        calls = {}
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            normal_text += result.normal_text
+            for call in result.calls:
+                entry = calls.setdefault(
+                    call.tool_index, {"name": "", "parameters": ""}
+                )
+                if call.name:
+                    entry["name"] = call.name
+                entry["parameters"] += call.parameters
+        return normal_text, calls
+
+    def assert_both_calls_survive(self, cut):
+        normal_text, calls = self._stream([self.text[:cut], self.text[cut:]])
+
+        self.assertEqual(normal_text, "")
+        self.assertEqual(
+            calls,
+            {
+                0: {"name": "get_weather", "parameters": '{"city": "Paris"}'},
+                1: {"name": "search", "parameters": '{"query": "restaurants"}'},
+            },
+        )
+
+    def test_boundary_inside_section_begin_marker(self):
+        # One character into "<|tool_call_begin|>", right after the section opener.
+        self.assert_both_calls_survive(len("<|tool_calls_section_begin|>") + 1)
+
+    def test_boundary_inside_tool_call_begin_marker(self):
+        self.assert_both_calls_survive(self.text.index("|>functions.get_weather"))
+
+
+class TestKimiK2EndTokenBoundaries(unittest.TestCase):
+    """A chunk boundary inside "<|tool_call_end|>" must not corrupt arguments."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                ),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="search",
+                    parameters={
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
+                ),
+            ),
+        ]
+        self.text = (
+            "<|tool_calls_section_begin|>"
+            "<|tool_call_begin|>functions.get_weather:0"
+            '<|tool_call_argument_begin|>{"city": "Paris"}<|tool_call_end|>'
+            "<|tool_call_begin|>functions.search:1"
+            '<|tool_call_argument_begin|>{"query": "restaurants"}'
+            "<|tool_call_end|><|tool_calls_section_end|>"
+        )
+
+    def test_every_boundary_inside_end_marker(self):
+        detector = KimiK2Detector()
+        end_token = "<|tool_call_end|>"
+        end_start = self.text.index(end_token)
+        for cut in range(end_start, end_start + len(end_token)):
+            detector = KimiK2Detector()
+            normal_text = ""
+            calls = {}
+            for chunk in (self.text[:cut], self.text[cut:]):
+                result = detector.parse_streaming_increment(chunk, self.tools)
+                normal_text += result.normal_text
+                for call in result.calls:
+                    entry = calls.setdefault(
+                        call.tool_index, {"name": "", "parameters": ""}
+                    )
+                    if call.name:
+                        entry["name"] = call.name
+                    entry["parameters"] += call.parameters
+
+            self.assertEqual(normal_text, "", f"cut={cut}")
+            self.assertEqual(
+                calls,
+                {
+                    0: {
+                        "name": "get_weather",
+                        "parameters": '{"city": "Paris"}',
+                    },
+                    1: {"name": "search", "parameters": '{"query": "restaurants"}'},
+                },
+                f"cut={cut}",
+            )
+
+
 class TestDeepSeekV3Detector(unittest.TestCase):
     def setUp(self):
         """Set up test tools and detector for DeepSeekV3 format testing."""
