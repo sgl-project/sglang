@@ -70,6 +70,9 @@ logger = logging.getLogger(__name__)
 #########################
 
 
+DSA_INDEX_K_LAYOUT_PREFIX = "dsa:index-k:"
+
+
 def defers_decode_allocation(policy: Optional[str] = None) -> bool:
     if policy is None:
         policy = get_disagg().disaggregation_decode_allocation_policy
@@ -2153,6 +2156,21 @@ def setup_state_kv_args(
         storage.reject_untransferred_kv_scales(
             draft_token_to_kv_pool=draft_token_to_kv_pool
         )
+    if StateType.DSA in kv_args.state_types and not isinstance(
+        owner_view, NPUMLATokenToKVPool
+    ):
+        from sglang.srt.layers.attention.dsa.utils import (
+            INDEXER_K_CACHE_PRESHUFFLE_TILE,
+            aiter_can_use_preshuffle_paged_mqa,
+        )
+
+        # Equal page strides do not imply the same byte order within a page.
+        layout = (
+            f"preshuffle-{INDEXER_K_CACHE_PRESHUFFLE_TILE}"
+            if aiter_can_use_preshuffle_paged_mqa()
+            else "row-major"
+        )
+        kv_args.kv_layout = f"{DSA_INDEX_K_LAYOUT_PREFIX}{layout}"
     if (
         StateType.DSA in kv_args.state_types
         and isinstance(owner_view, MLAKVView)

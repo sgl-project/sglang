@@ -86,6 +86,7 @@ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
+    DSA_INDEX_K_LAYOUT_PREFIX,
     MetadataBuffers,
     check_stage_state_wires,
     check_state_wire,
@@ -2221,6 +2222,21 @@ class CommonKVManager(BaseKVManager):
             return False
         info.header_ver, info.transport_ver = versions
 
+        if (
+            info.kv_layout is not None
+            and self.kv_layout is not None
+            and info.kv_layout != self.kv_layout
+        ):
+            hint = (
+                "Check that both servers use the same DSA index-K preshuffle settings and AITER runtime."
+                if self.kv_layout.startswith(DSA_INDEX_K_LAYOUT_PREFIX)
+                else "Both servers must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
+            )
+            raise RuntimeError(
+                f"KV layout mismatch: prefill server has kv_layout={info.kv_layout}, "
+                f"but decode server has kv_layout={self.kv_layout}. {hint}"
+            )
+
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
             raise RuntimeError(
                 f"Page size mismatch: prefill server has page_size={info.page_size}, "
@@ -2256,17 +2272,6 @@ class CommonKVManager(BaseKVManager):
                 "MiniMax sparse PD with different attention TP sizes needs the "
                 "NVFP4 page-row KV pool and no dense layers: "
                 f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
-            )
-
-        if (
-            info.kv_layout is not None
-            and self.kv_layout is not None
-            and info.kv_layout != self.kv_layout
-        ):
-            raise RuntimeError(
-                f"KV layout mismatch: prefill server has kv_layout={info.kv_layout}, "
-                f"but decode server has kv_layout={self.kv_layout}. Both servers "
-                f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
             )
 
         self._check_prefill_state_entries(info)
@@ -4462,6 +4467,19 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self._registered_count and self.dsv41_spec_layout != dsv41_spec_layout:
             return web.Response(
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
+                status=400,
+            )
+        if (
+            self.kv_layout is not None
+            and kv_layout is not None
+            and (
+                self.kv_layout.startswith(DSA_INDEX_K_LAYOUT_PREFIX)
+                or kv_layout.startswith(DSA_INDEX_K_LAYOUT_PREFIX)
+            )
+            and self.kv_layout != kv_layout
+        ):
+            return web.Response(
+                text=f"KV layout differs across prefill ranks: {self.kv_layout} vs {kv_layout}",
                 status=400,
             )
         if (
