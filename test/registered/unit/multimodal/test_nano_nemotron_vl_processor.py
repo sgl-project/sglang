@@ -186,6 +186,56 @@ class TestNanoNemotronVLProcessor(CustomTestCase):
             )
         self.assertEqual(result.input_ids, [7, 19, 18, 18, 20, 7, 19, 18, 18, 20, 7])
 
+    def test_audio_turns_keep_separate_spans(self):
+        processor = self._tokenized_processor()
+        processor.AUDIO_START_TOKEN = "<s>"
+        processor.AUDIO_END_TOKEN = "</s>"
+        processor.audio_start_token_id = 30
+        processor.audio_end_token_id = 31
+        processor.mm_tokens.audio_token_id = 32
+        processor.load_mm_data.return_value = SimpleNamespace(
+            images=[], videos=[], audios=[torch.zeros(2), torch.zeros(3)]
+        )
+        processor.audio_extractor = Mock(
+            sampling_rate=16000,
+            audio_token_count=lambda length: length,
+            return_value=SimpleNamespace(
+                input_features=torch.zeros(2, 3),
+                attention_mask=torch.ones(2, 3),
+                audio_num_clips=[1, 1],
+            ),
+        )
+
+        def tokenize(text, **kwargs):
+            specials = {"<s>": 30, "</s>": 31, "<audio>": 32}
+            pieces = re.findall(r"</s>|<s>|<audio>|.", text)
+            return {"input_ids": torch.tensor([[specials.get(p, 7) for p in pieces]])}
+
+        processor.tokenizer.side_effect = tokenize
+        model = object.__new__(NemotronH_Nano_VL_V2)
+        for prompt, expected, offsets in (
+            (
+                "<audio>x<audio>",
+                [30, 101, 101, 31, 7, 30, 102, 102, 102, 31],
+                [(1, 2), (6, 8)],
+            ),
+            # Audio extracted from video can arrive without audio placeholders.
+            ("x", [7, 30, 101, 101, 31, 30, 102, 102, 102, 31], [(2, 3), (6, 8)]),
+        ):
+            with self.subTest(prompt=prompt):
+                result = asyncio.run(
+                    processor.process_mm_data_async(
+                        [], [object(), object()], prompt, SimpleNamespace(video_data=[])
+                    )
+                )
+                result.mm_items[0].pad_value = 101
+                result.mm_items[1].pad_value = 102
+                padded = model.pad_input_ids(array("q", result.input_ids), result)
+                self.assertEqual(list(padded), expected)
+                self.assertEqual(
+                    [item.offsets for item in result.mm_items], [[o] for o in offsets]
+                )
+
     def test_video_size_falls_back_to_preprocessor_config(self):
         """A video patch target set only in preprocessor_config.json must be used."""
         hf_processor = Mock(spec=ProcessorMixin, image_processor=Mock())
