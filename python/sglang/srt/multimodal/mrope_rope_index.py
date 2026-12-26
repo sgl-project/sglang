@@ -90,6 +90,73 @@ def get_image_mrope_positions(
     return mrope_positions, delta
 
 
+_SCALED_TIME_MROPE_MODEL_TYPES = frozenset(("qwen2_5_vl", "paddleocr_vl"))
+_UNIT_TIME_MROPE_MODEL_TYPES = frozenset(
+    (
+        "qwen2_vl",
+        "qwen3_vl",
+        "qwen3_vl_moe",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen4_exp",
+        "intern_s2_preview",
+        "interns2_mobius",
+        "cosmos3_omni",
+        "cosmos3_edge",
+    )
+)
+_PER_FRAME_VIDEO_GRID_EXCLUDED_MODEL_TYPES = frozenset(
+    ("qwen2_vl", "qwen2_5_vl", "paddleocr_vl")
+)
+
+
+def _to_int64_grid(grid: Optional[torch.Tensor]) -> Optional[np.ndarray]:
+    if grid is None:
+        return None
+    if isinstance(grid, torch.Tensor):
+        return np.asarray(grid.detach().cpu().numpy(), dtype=np.int64)
+    return np.asarray(grid, dtype=np.int64)
+
+
+def _compute_scaled_t_offsets(
+    llm_grid_t: int,
+    second_per_grid_t: Any,
+    tokens_per_second: Any,
+) -> np.ndarray:
+    if tokens_per_second is None:
+        raise TypeError("tokens_per_second cannot be None for scaled-time M-RoPE")
+    if isinstance(second_per_grid_t, torch.Tensor):
+        if second_per_grid_t.dtype == torch.bfloat16:
+            return (
+                (torch.arange(llm_grid_t) * second_per_grid_t * tokens_per_second)
+                .long()
+                .numpy()
+            )
+        second_per_grid_t = second_per_grid_t.numpy()
+
+    if isinstance(second_per_grid_t, (np.generic, np.ndarray)) and np.issubdtype(
+        second_per_grid_t.dtype, np.floating
+    ):
+        dt = second_per_grid_t.dtype
+        tps = np.array(tokens_per_second, dtype=dt)
+        return ((np.arange(llm_grid_t, dtype=dt) * second_per_grid_t) * tps).astype(
+            np.int64
+        )
+
+    if isinstance(second_per_grid_t, float) or isinstance(tokens_per_second, float):
+        dt = np.float32
+        return (
+            (np.arange(llm_grid_t, dtype=dt) * np.array(second_per_grid_t, dtype=dt))
+            * np.array(tokens_per_second, dtype=dt)
+        ).astype(np.int64)
+
+    return (
+        np.arange(llm_grid_t, dtype=np.int64)
+        * int(second_per_grid_t)
+        * int(tokens_per_second)
+    )
+
+
 def get_rope_index(
     spatial_merge_size: int,
     image_token_id: int,
@@ -116,141 +183,175 @@ def get_rope_index(
             second_per_grid_ts,
             **kwargs,
         )
-    if (
-        model_type not in ("qwen2_vl", "qwen2_5_vl", "paddleocr_vl")
-        and video_grid_thw is not None
-    ):
-        video_grid_thw = torch.repeat_interleave(
-            video_grid_thw, video_grid_thw[:, 0], dim=0
-        )
-        video_grid_thw[:, 0] = 1
 
-    mrope_position_deltas = []
     if input_ids is not None and (
         image_grid_thw is not None or video_grid_thw is not None
     ):
-        total_input_ids = input_ids
-        position_ids = torch.ones(
-            3,
-            input_ids.shape[0],
-            input_ids.shape[1],
-            dtype=input_ids.dtype,
-            device=input_ids.device,
-        )
+        is_scaled_time = model_type in _SCALED_TIME_MROPE_MODEL_TYPES
+        is_unit_time = model_type in _UNIT_TIME_MROPE_MODEL_TYPES
+
+        image_grid_np = _to_int64_grid(image_grid_thw)
+        video_grid_np = _to_int64_grid(video_grid_thw)
+        if (
+            model_type not in _PER_FRAME_VIDEO_GRID_EXCLUDED_MODEL_TYPES
+            and video_grid_np is not None
+        ):
+            video_grid_np = np.repeat(video_grid_np, video_grid_np[:, 0], axis=0)
+            video_grid_np[:, 0] = 1
+
+        second_per_grid_src: Any = second_per_grid_ts
+        if is_scaled_time and isinstance(second_per_grid_ts, torch.Tensor):
+            spg_cpu = second_per_grid_ts.detach().cpu()
+            second_per_grid_src = (
+                spg_cpu if spg_cpu.dtype == torch.bfloat16 else spg_cpu.numpy()
+            )
+
+        batch_size, seq_len = input_ids.shape
+        input_ids_np = input_ids.detach().cpu().numpy()
+
+        # Avoid per-block PyTorch allocations and intra-op thread-pool dispatch
+        # on the tokenizer event loop by filling all three axes directly in NumPy.
+        positions_np = np.empty((3, batch_size, seq_len), dtype=np.int64)
+        mrope_position_deltas: list[int] = []
         image_index, video_index = 0, 0
-        for i, input_ids in enumerate(total_input_ids):
-            image_nums, video_nums = 0, 0
-            vision_start_indices = torch.argwhere(
-                input_ids == vision_start_token_id
-            ).squeeze(1)
-            vision_tokens = input_ids[vision_start_indices + 1]
-            image_nums = (vision_tokens == image_token_id).sum()
-            video_nums = (vision_tokens == video_token_id).sum()
-            input_tokens = input_ids.tolist()
-            llm_pos_ids_list: list = []
-            st = 0
+
+        for i in range(batch_size):
+            row = input_ids_np[i]
+            row_pos = positions_np[:, i, :]
+
+            vision_start_indices = np.flatnonzero(row == vision_start_token_id)
+            if vision_start_indices.size > 0:
+                vision_tokens = row[vision_start_indices + 1]
+                image_nums = int(np.count_nonzero(vision_tokens == image_token_id))
+                video_nums = int(np.count_nonzero(vision_tokens == video_token_id))
+            else:
+                image_nums = 0
+                video_nums = 0
+
+            image_positions = (
+                np.flatnonzero(row == image_token_id) if image_nums > 0 else None
+            )
+            video_positions = (
+                np.flatnonzero(row == video_token_id) if video_nums > 0 else None
+            )
+            img_ptr = 0
+            vid_ptr = 0
             remain_images, remain_videos = image_nums, video_nums
+            st = 0
+            next_pos = 0
+
             for _ in range(image_nums + video_nums):
-                if image_token_id in input_tokens and remain_images > 0:
-                    ed_image = input_tokens.index(image_token_id, st)
-                else:
-                    ed_image = len(input_tokens) + 1
-                if video_token_id in input_tokens and remain_videos > 0:
-                    ed_video = input_tokens.index(video_token_id, st)
-                else:
-                    ed_video = len(input_tokens) + 1
-                if ed_image < ed_video:
-                    t, h, w = (
-                        image_grid_thw[image_index][0],
-                        image_grid_thw[image_index][1],
-                        image_grid_thw[image_index][2],
+                if (
+                    remain_images > 0
+                    and image_positions is not None
+                    and image_positions.size > 0
+                ):
+                    img_ptr += int(
+                        np.searchsorted(image_positions[img_ptr:], st, side="left")
                     )
-                    second_per_grid_t = 0
+                    if img_ptr >= image_positions.size:
+                        raise ValueError(f"{image_token_id} is not in list")
+                    ed_image = int(image_positions[img_ptr])
+                else:
+                    ed_image = seq_len + 1
+
+                if (
+                    remain_videos > 0
+                    and video_positions is not None
+                    and video_positions.size > 0
+                ):
+                    vid_ptr += int(
+                        np.searchsorted(video_positions[vid_ptr:], st, side="left")
+                    )
+                    if vid_ptr >= video_positions.size:
+                        raise ValueError(f"{video_token_id} is not in list")
+                    ed_video = int(video_positions[vid_ptr])
+                else:
+                    ed_video = seq_len + 1
+
+                if ed_image < ed_video:
+                    t_int = int(image_grid_np[image_index, 0])
+                    h_int = int(image_grid_np[image_index, 1])
+                    w_int = int(image_grid_np[image_index, 2])
+                    second_per_grid_t: Any = 0
                     image_index += 1
                     remain_images -= 1
                     ed = ed_image
                 else:
-                    t, h, w = (
-                        video_grid_thw[video_index][0],
-                        video_grid_thw[video_index][1],
-                        video_grid_thw[video_index][2],
-                    )
-                    if second_per_grid_ts is not None:
-                        second_per_grid_t = second_per_grid_ts[video_index]
-                    else:
-                        second_per_grid_t = 1.0
+                    t_int = int(video_grid_np[video_index, 0])
+                    h_int = int(video_grid_np[video_index, 1])
+                    w_int = int(video_grid_np[video_index, 2])
+                    if is_scaled_time:
+                        if second_per_grid_src is not None:
+                            second_per_grid_t = second_per_grid_src[video_index]
+                        else:
+                            second_per_grid_t = 1.0
                     video_index += 1
                     remain_videos -= 1
                     ed = ed_video
-                t_int, h_int, w_int = int(t), int(h), int(w)
+
                 llm_grid_t = t_int
                 llm_grid_h = h_int // spatial_merge_size
                 llm_grid_w = w_int // spatial_merge_size
                 text_len = ed - st
-                st_idx = (
-                    llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
-                )
-                llm_pos_ids_list.append(
-                    torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx
-                )
-                if model_type in ("qwen2_5_vl", "paddleocr_vl"):
-                    range_tensor = torch.arange(llm_grid_t).view(-1, 1)
-                    expanded_range = range_tensor.expand(-1, llm_grid_h * llm_grid_w)
-                    time_tensor = expanded_range * second_per_grid_t * tokens_per_second
-                    t_index = time_tensor.long().flatten()
-                elif model_type in (
-                    "qwen2_vl",
-                    "qwen3_vl",
-                    "qwen3_vl_moe",
-                    "qwen3_5",
-                    "qwen3_5_moe",
-                    "qwen4_exp",
-                    "intern_s2_preview",
-                    "interns2_mobius",
-                    "cosmos3_omni",
-                    "cosmos3_edge",
-                ):
-                    t_index = (
-                        torch.arange(llm_grid_t, device=position_ids.device)
-                        .view(-1, 1)
-                        .expand(llm_grid_t, llm_grid_h * llm_grid_w)
-                        .reshape(-1)
+                if text_len > 0:
+                    row_pos[:, st:ed] = np.arange(
+                        next_pos, next_pos + text_len, dtype=np.int64
                     )
+                    next_pos += text_len
+
+                vision_pos = next_pos
+                end = ed + llm_grid_t * llm_grid_h * llm_grid_w
+                if is_scaled_time:
+                    t_offsets = _compute_scaled_t_offsets(
+                        llm_grid_t, second_per_grid_t, tokens_per_second
+                    )
+                    row_pos[0, ed:end].reshape(llm_grid_t, llm_grid_h, llm_grid_w)[
+                        :
+                    ] = (t_offsets + vision_pos)[:, None, None]
+                    max_t_offset = int(t_offsets.max())
+                elif is_unit_time:
+                    if llm_grid_t == 1:
+                        row_pos[0, ed:end] = vision_pos
+                    else:
+                        row_pos[0, ed:end].reshape(llm_grid_t, llm_grid_h, llm_grid_w)[
+                            :
+                        ] = np.arange(
+                            vision_pos, vision_pos + llm_grid_t, dtype=np.int64
+                        )[:, None, None]
+                    max_t_offset = llm_grid_t - 1
                 else:
                     raise RuntimeError(f"Unimplemented model type: {model_type}")
-                h_index = (
-                    torch.arange(llm_grid_h, device=position_ids.device)
-                    .view(1, -1, 1)
-                    .expand(llm_grid_t, llm_grid_h, llm_grid_w)
-                    .reshape(-1)
+
+                row_pos[1, ed:end].reshape(llm_grid_t, llm_grid_h, llm_grid_w)[:] = (
+                    np.arange(vision_pos, vision_pos + llm_grid_h, dtype=np.int64)[
+                        None, :, None
+                    ]
                 )
-                w_index = (
-                    torch.arange(llm_grid_w, device=position_ids.device)
-                    .view(1, 1, -1)
-                    .expand(llm_grid_t, llm_grid_h, llm_grid_w)
-                    .reshape(-1)
+                row_pos[2, ed:end].reshape(llm_grid_t, llm_grid_h, llm_grid_w)[:] = (
+                    np.arange(vision_pos, vision_pos + llm_grid_w, dtype=np.int64)
                 )
-                llm_pos_ids_list.append(
-                    torch.stack([t_index, h_index, w_index]) + text_len + st_idx
+                next_pos = (
+                    vision_pos + max(max_t_offset, llm_grid_h - 1, llm_grid_w - 1) + 1
                 )
-                st = ed + llm_grid_t * llm_grid_h * llm_grid_w
-            if st < len(input_tokens):
-                st_idx = (
-                    llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
+                st = end
+
+            if st < seq_len:
+                text_len = seq_len - st
+                row_pos[:, st:] = np.arange(
+                    next_pos, next_pos + text_len, dtype=np.int64
                 )
-                text_len = len(input_tokens) - st
-                llm_pos_ids_list.append(
-                    torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx
-                )
-            llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
-            position_ids[..., i, :] = llm_positions.to(position_ids.device)
-            mrope_position_deltas.append(
-                llm_positions.max() + 1 - len(total_input_ids[i])
-            )
-        mrope_position_deltas = torch.tensor(
-            mrope_position_deltas, device=input_ids.device
+                next_pos += text_len
+
+            mrope_position_deltas.append(next_pos - seq_len)
+
+        position_ids = torch.from_numpy(positions_np).to(
+            dtype=input_ids.dtype, device=input_ids.device
+        )
+        mrope_position_deltas_tensor = torch.tensor(
+            mrope_position_deltas, dtype=torch.long, device=input_ids.device
         ).unsqueeze(1)
-        return position_ids, mrope_position_deltas
+        return position_ids, mrope_position_deltas_tensor
     else:
         s = input_ids.shape[1]
         position_ids = torch.arange(s)
