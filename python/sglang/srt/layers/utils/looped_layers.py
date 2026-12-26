@@ -11,7 +11,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Run loop windows over a decoder stack without changing the model's forward.
+"""Execute native decoder plans and training-free loop windows.
+
+Native models call PlannedLayerList.run_loop explicitly. A LoopExecution
+controls the core and a model callback supplies each visit's layer arguments.
+Training-free windows intercept the existing forward as follows.
+
 
 When a loop is configured, ``make_layers`` hands its plain ``nn.ModuleList``
 to :func:`with_loop_windows`, which returns a :class:`LoopedLayerList` in its
@@ -55,7 +60,7 @@ from typing import (
 import msgspec
 import torch
 
-from sglang.srt.configs.loop_plan import LoopPlan
+from sglang.srt.configs.loop_plan import LayerVisit, LoopPlan
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -108,6 +113,57 @@ class SequentialLoopExecution(Generic[_State]):
                 state = self.between_passes(state, forward_batch)
             state = run_pass(state, pass_idx)
         return state
+
+
+class PlannedLayerList(torch.nn.ModuleList, Generic[_State]):
+    """Physical decoder layers with an explicit, per-forward loop entry point."""
+
+    def __init__(
+        self,
+        layers: Sequence[torch.nn.Module],
+        plan: LoopPlan,
+        execution: LoopExecution[_State] | None = None,
+    ):
+        if len(layers) != len(plan.prelude) + len(plan.passes[0]) + len(plan.coda):
+            raise ValueError("Loop plan depth must match the physical decoder stack")
+        if isinstance(execution, torch.nn.Module):
+            raise TypeError(
+                "Loop execution must be a policy, not a registered decoder module"
+            )
+        super().__init__(layers)
+        self.loop_plan = plan
+        self.execution = SequentialLoopExecution() if execution is None else execution
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return torch.nn.ModuleList(list(self._modules.values())[index])
+        return super().__getitem__(index)
+
+    def run_loop(
+        self,
+        state: _State,
+        *,
+        forward_batch: ForwardBatch,
+        run_layer: Callable[[torch.nn.Module, LayerVisit, _State], _State],
+    ) -> _State:
+        """Run the prelude and coda once around the policy-controlled core."""
+        plan = self.loop_plan
+
+        def run_visits(state, visits):
+            for visit in visits:
+                state = run_layer(self[visit.layer_id], visit, state)
+            return state
+
+        def run_pass(state, pass_idx):
+            if type(pass_idx) is not int or not 0 <= pass_idx < plan.num_passes:
+                raise ValueError(f"Invalid loop pass {pass_idx}")
+            return run_visits(state, plan.passes[pass_idx])
+
+        state = run_visits(state, plan.prelude)
+        state = self.execution.execute(
+            plan=plan, state=state, forward_batch=forward_batch, run_pass=run_pass
+        )
+        return run_visits(state, plan.coda)
 
 
 class LoopWindow(msgspec.Struct, frozen=True, kw_only=True):
@@ -423,6 +479,7 @@ class LayerCallSite:
 __all__ = [
     "LayerCallContract",
     "LayerCallSite",
+    "PlannedLayerList",
     "LoopExecution",
     "RunLoopPass",
     "SequentialLoopExecution",
