@@ -202,6 +202,24 @@ class TestSupernodeTransport(CustomTestCase):
                 create_peer_transport(0, peer)
                 transport.assert_called_once_with(0, fabric=fabric)
 
+        for spec in ("mooncake_rdma", "rdma", {"backend": " RDMA "}):
+            peer = {"transport": spec}
+            memory = SimpleNamespace(
+                enable_unified_cache_external_linker=True,
+                unified_cache_external_linker_backend="supernode",
+                unified_cache_external_linker_config={"peer": peer},
+            )
+            with (
+                self.subTest(spec=spec),
+                patch(
+                    "sglang.srt.mem_cache.storage.supernode.rdma_transport."
+                    "MooncakeRdmaPeerTransport"
+                ) as rdma_transport,
+            ):
+                self.assertIs(requires_fabric_backend(memory), False)
+                create_peer_transport(0, peer)
+                rdma_transport.assert_called_once_with(0, {})
+
     def test_control_service_unix_socket_roundtrip_and_refusal(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.chmod(tmp, 0o700)
