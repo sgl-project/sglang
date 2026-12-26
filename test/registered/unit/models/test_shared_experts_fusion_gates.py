@@ -3,8 +3,8 @@
 import sys
 import unittest
 import unittest.mock
-from contextlib import contextmanager
-from types import SimpleNamespace
+from contextlib import contextmanager, nullcontext
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -203,13 +203,26 @@ class TestGlm5NextGate(_FusionGateCase):
         base.update(kw)
         return SimpleNamespace(**base)
 
-    def _reason_on_gfx950(self, *, tp_size=4, config=None, quant=None, ep_size=1):
+    def _reason_on_gfx950(
+        self, *, tp_size=4, config=None, quant=None, ep_size=1, aiter_clamps=True
+    ):
+        """`aiter_clamps` stubs the AITER clamp probe; None runs the real one."""
         import sglang.srt.models.glm5_next as glm5_next
 
         self._seed()
+        probe = (
+            nullcontext()
+            if aiter_clamps is None
+            else unittest.mock.patch.object(
+                glm5_next,
+                "aiter_moe_advertises_block_fp8_clamp",
+                return_value=aiter_clamps,
+            )
+        )
         with (
             unittest.mock.patch.object(glm5_next, "_is_cuda", False),
             unittest.mock.patch.object(glm5_next, "_use_aiter_gfx95", True),
+            probe,
         ):
             return self._reason(
                 glm5_next.Glm5NextForConditionalGeneration,
@@ -259,6 +272,88 @@ class TestGlm5NextGate(_FusionGateCase):
             Glm5NextForConditionalGeneration.hf_to_sglang_mapper
         )
         return quant
+
+    def test_hip_fusion_is_validated_at_tp2_tp4_and_tp8(self):
+        """On gfx950 the gate admits TP2, TP4 and TP8 for block-FP8 and Quark
+        MXFP4 experts alike, and refuses other TP sizes. On an AITER that does
+        not advertise a block-FP8 clamp, the shared expert could lose its SiLU
+        clamp once fused into expert 288, so the gate keeps it separate for
+        block FP8 at TP2."""
+        formats = {
+            "block-fp8": (self._config(), self._fp8()),
+            "quark-mxfp4": (self._config(num_hidden_layers=45), self._quark()),
+        }
+        for name, (config, quant) in formats.items():
+            for tp_size in (1, 2, 4, 8, 16):
+                for aiter_clamps in (True, False):
+                    with self.subTest(
+                        format=name, tp_size=tp_size, aiter_clamps=aiter_clamps
+                    ):
+                        reason = self._reason_on_gfx950(
+                            tp_size=tp_size,
+                            config=config,
+                            quant=quant,
+                            aiter_clamps=aiter_clamps,
+                        )
+                        if tp_size not in (2, 4, 8):
+                            self.assertIn("TP2, TP4 and TP8", reason or "")
+                        elif name == "block-fp8" and tp_size == 2 and not aiter_clamps:
+                            self.assertIn("swiglu_limit", reason or "")
+                        else:
+                            self.assertIsNone(reason)
+
+    @staticmethod
+    def _aiter_modules(build):
+        """sys.modules entries for one AITER build:
+        - "pre-7019": no `aiter.ops.moe_limits` (ROCm/aiter#7019 added it and
+          the block-FP8 clamp);
+        - "7019": `normalize_swiglu_limit` but no quant type list, so it clamps
+          without saying so (ROCm/aiter#7361 added the list);
+        - "list without per_1x128": a list that leaves block FP8 out;
+        - "advertised": a list that names per_1x128."""
+        quant_type = SimpleNamespace(per_1x128="per_1x128", per_Token="per_Token")
+        aiter = ModuleType("aiter")
+        aiter.QuantType = quant_type
+        modules = {"aiter": aiter, "aiter.ops": ModuleType("aiter.ops")}
+        if build == "pre-7019":
+            modules["aiter.ops.moe_limits"] = None
+            return modules
+        moe_limits = ModuleType("aiter.ops.moe_limits")
+        moe_limits.normalize_swiglu_limit = lambda limit: limit
+        if build == "list without per_1x128":
+            moe_limits.RUNTIME_SILU_LIMIT_QUANT_TYPES = (quant_type.per_Token,)
+        elif build == "advertised":
+            moe_limits.RUNTIME_SILU_LIMIT_QUANT_TYPES = (
+                quant_type.per_1x128,
+                quant_type.per_Token,
+            )
+        modules["aiter.ops.moe_limits"] = moe_limits
+        return modules
+
+    def test_hip_tp2_block_fp8_fusion_needs_an_advertised_aiter_clamp(self):
+        """With the real probe, only an AITER that lists per_1x128 among the
+        quant types its fused MoE clamps fuses the block-FP8 shared expert at
+        TP2. A build that may clamp without saying so keeps it separate, as an
+        older one does."""
+        # Import before the stub: on a ROCm GPU, glm5_next needs the real aiter,
+        # and patch.dict drops the modules first imported inside it.
+        import sglang.srt.models.glm5_next as glm5_next
+
+        builds = ("pre-7019", "7019", "list without per_1x128", "advertised")
+        for build in builds:
+            advertised = build == "advertised"
+            with (
+                self.subTest(build=build),
+                unittest.mock.patch.dict(sys.modules, self._aiter_modules(build)),
+            ):
+                self.assertEqual(
+                    glm5_next.aiter_moe_advertises_block_fp8_clamp(), advertised
+                )
+                reason = self._reason_on_gfx950(tp_size=2, aiter_clamps=None)
+                if advertised:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn("swiglu_limit", reason or "")
 
     def test_shared_checkpoint_weights_load_into_appended_expert_288(self):
         """Enabling fusion must not silently drop the separately named shared
@@ -351,7 +446,7 @@ class TestGlm5NextNextNGate(_FusionGateCase):
 
     def test_draft_fuses_on_gfx950_only_where_the_target_does(self):
         self.assertIsNone(self._draft_reason(gfx950=True, tp_size=4))
-        self.assertIn("TP4 and TP8", self._draft_reason(gfx950=True, tp_size=2))
+        self.assertIn("TP2, TP4 and TP8", self._draft_reason(gfx950=True, tp_size=1))
 
     def test_draft_keeps_the_deepseek_gate_off_gfx950(self):
         self.assertIn(
