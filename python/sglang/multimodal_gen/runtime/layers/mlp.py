@@ -39,6 +39,7 @@ class MLP(nn.Module):
         prefix: str = "",
         quant_config: QuantizationConfig = None,
         fuse_bias_gelu_tanh: bool = False,
+        use_cpu_amx_weight_packing: bool = True,
     ):
         super().__init__()
         self.fuse_bias_gelu_tanh = fuse_bias_gelu_tanh
@@ -50,6 +51,7 @@ class MLP(nn.Module):
             gather_output=False,
             quant_config=quant_config,
             prefix=add_prefix("fc_in", prefix),
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
         self.act = get_act_fn(act_type)
@@ -62,6 +64,7 @@ class MLP(nn.Module):
             input_is_parallel=True,
             quant_config=quant_config,
             prefix=add_prefix("fc_out", prefix),
+            use_cpu_amx_weight_packing=use_cpu_amx_weight_packing,
         )
 
     def _apply_activation(
