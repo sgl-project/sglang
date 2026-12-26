@@ -803,6 +803,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # opt-out); NPU attention metadata prep sizes the graph block-table
     # gather from it without a device sync.
     max_seq_len_host: Optional[int] = None
+    # The sum over requests of the same host value, set with max_seq_len_host
+    # (the allocated lengths in decode; in verify req.seqlen + d, or the
+    # decode-prep allocation under spec v2 overlap). Both are schedule-time
+    # estimates: under overlap they can lag the device by the in-flight step,
+    # which consumers must allow for.
+    sum_seq_len_host: Optional[int] = None
 
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None
@@ -1168,6 +1174,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
             max_seq_len_host=getattr(batch, "max_seq_len_host", None),
+            sum_seq_len_host=getattr(batch, "sum_seq_len_host", None),
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
                 if batch.forward_mode.is_extend_without_speculative()
@@ -2714,6 +2721,7 @@ def build_inner_fb_view(
         out_cache_loc_dsv4=getattr(forward_batch, "out_cache_loc_dsv4", None),
         # A caller may hand in another view that does not carry this field.
         max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
+        sum_seq_len_host=getattr(forward_batch, "sum_seq_len_host", None),
         spec_info=forward_batch.spec_info,
         ragged_verify_layout=forward_batch.ragged_verify_layout,
     )

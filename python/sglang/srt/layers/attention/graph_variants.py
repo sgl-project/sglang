@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Optional, Protocol
+from typing import (
+    TYPE_CHECKING,
+    ClassVar,
+    Iterable,
+    Optional,
+    Protocol,
+    runtime_checkable,
+)
 
 import msgspec
 
@@ -26,6 +33,13 @@ class AttentionGraphVariants(Protocol):
     def select(self, forward_batch: ForwardBatch) -> str:
         """Select one of capture_labels for the batch."""
         ...
+
+
+@runtime_checkable
+class BatchSizeLimitedGraphVariants(Protocol):
+    """Variants captured at some batch sizes only; the others keep one graph."""
+
+    def variant_batch_sizes(self, capture_bs: Iterable[int]) -> frozenset[int]: ...
 
 
 @dataclass(frozen=True)
@@ -69,6 +83,74 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
                 if max_seq_len <= limit:
                     return label
         return self.fallback_label
+
+
+C4_TOPK_V2 = "c4_topk_v2"
+C4_TOPK_GVR2 = "c4_topk_gvr2"
+
+
+class C4TopKGraphVariants(msgspec.Struct, frozen=True):
+    """DeepSeek-V4 C4 decode graphs keyed by the top-k kernel that
+    ``select_topk_v2_gvr2`` picks for the batch: v2, or FlashInfer's gvr_2.
+
+    ``verify_tokens`` is 0 for decode (one indexer row per request, of its
+    ``seq_lens`` entry) and the draft width ``d`` for fixed-width target verify,
+    where request ``i`` has ``d`` rows of ``seq_lens[i] + 1 .. seq_lens[i] + d``.
+    """
+
+    compress_ratio: int
+    verify_tokens: int = 0
+
+    # v2 first: its capture peak (plan buffers included) subsumes gvr_2's.
+    capture_labels: ClassVar[tuple[str, ...]] = (C4_TOPK_V2, C4_TOPK_GVR2)
+
+    @property
+    def rows_per_request(self) -> int:
+        return max(self.verify_tokens, 1)
+
+    def variant_batch_sizes(self, capture_bs: Iterable[int]) -> frozenset[int]:
+        from sglang.kernels.ops.attention.dsv4.topk import TOPK_V2_GVR2_MIN_ROWS
+
+        rows = self.rows_per_request
+        return frozenset(bs for bs in capture_bs if bs * rows >= TOPK_V2_GVR2_MIN_ROWS)
+
+    def select(self, forward_batch: ForwardBatch) -> str:
+        from sglang.kernels.ops.attention.dsv4.topk import select_topk_v2_gvr2
+
+        # Host numbers only: a device max would sync every replay. Either graph
+        # ranks every row exactly, so estimates only steer speed.
+        d = self.verify_tokens
+        lengths = forward_batch.seq_lens_cpu
+        if lengths is not None and lengths.device.type == "cpu" and lengths.numel():
+            num_reqs = lengths.numel()
+            max_len = int(lengths.max()) + d
+            sum_len = int(lengths.sum()) + num_reqs * d
+        elif (
+            d
+            and forward_batch.max_seq_len_host is not None
+            and forward_batch.sum_seq_len_host is not None
+        ):
+            # Spec decoding without the CPU mirror: the scheduler's estimate
+            # of the final lengths (req.seqlen + d) and their sum.
+            num_reqs = forward_batch.batch_size
+            max_len = forward_batch.max_seq_len_host
+            sum_len = forward_batch.sum_seq_len_host
+        else:
+            return C4_TOPK_V2
+        if num_reqs == 0:
+            return C4_TOPK_V2
+        rows = self.rows_per_request
+        ratio = self.compress_ratio
+        # Request i's rows rank (final_i - d + j) // ratio columns, j = 1..rows.
+        # The sum is compressed once rather than per row, so it can be off by
+        # up to one column per row: an estimate, like the lengths themselves.
+        sum_rows = rows * sum_len - num_reqs * rows * (rows - 1) // 2
+        use_gvr2 = select_topk_v2_gvr2(
+            num_rows=num_reqs * rows,
+            max_seq_len=max_len // ratio,
+            sum_seq_lens=sum_rows // ratio,
+        )
+        return C4_TOPK_GVR2 if use_gvr2 else C4_TOPK_V2
 
 
 def create_attention_graph_variants(

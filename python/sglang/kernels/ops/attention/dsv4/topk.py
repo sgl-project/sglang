@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
+from packaging.version import InvalidVersion, Version
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
@@ -17,6 +19,8 @@ from sglang.srt.utils import is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
+
+logger = logging.getLogger(__name__)
 
 
 @cache_once
@@ -45,7 +49,12 @@ def _jit_topk_v2_module(
         extra_cuda_cflags.append("-Xptxas=--split-compile=0")
     # Enable each cluster path only when its occupancy probe reports capacity.
     if arch.cuda is not None and arch.cuda.supports_cluster:
-        for cluster_size, occupancy in ((8, 2), (16, 1)):
+        probes = [(8, 2), (16, 1)]
+        # The sm_103 small-batch split asks whether its C8 launch fits at one CTA per SM;
+        # elsewhere SGL_TOPK_V2_MAX_C8_OCC1 keeps its zero default.
+        if arch.cuda.is_sm(10, 3):
+            probes.insert(0, (8, 1))
+        for cluster_size, occupancy in probes:
             try:
                 max_active_clusters = get_max_active_clusters(
                     cluster_size=cluster_size,
@@ -56,6 +65,15 @@ def _jit_topk_v2_module(
             extra_cuda_cflags.append(
                 f"-DSGL_TOPK_V2_MAX_C{cluster_size}_OCC{occupancy}={max_active_clusters}"
             )
+        # B200 and B300 can report the same cluster count and share the sm_100
+        # family build, so the device selects the B200-tuned plan column.
+        extra_cuda_cflags.append(
+            f"-DSGL_TOPK_V2_DEVICE_SM100={int(arch.cuda.is_sm(10, 0))}"
+        )
+        # The small-batch Register4 cutoff is measured on sm_103 only.
+        extra_cuda_cflags.append(
+            f"-DSGL_TOPK_V2_DEVICE_SM103={int(arch.cuda.is_sm(10, 3))}"
+        )
     args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
     kernel = f"TopKKernel<{args}>"
     wrappers = [
@@ -321,17 +339,101 @@ def topk_transform_paged_candidates_v2(
     )
 
 
+# Decode batches where FlashInfer's self-sampling GVR kernel (top_k_varlen
+# backend "gvr_2") on the whole score buffer beats v2 on B200 with fp32 scores,
+# measured in test/registered/kernels/benchmark/attention/bench_dsv4_topk_gvr2.py.
+# v2 gives each of up to 33 long rows its own C8 cluster and queues the rest;
+# from 34 rows gvr_2 is faster on real DeepSeek-V4 indexer scores, except as
+# below.
+TOPK_V2_GVR2_MIN_ROWS = 34
+# A few rows past this length among short ones: v2 gives those a cluster,
+# gvr_2 one CTA each.
+_GVR2_LONG_ROW = 65536  # columns
+_GVR2_MIN_FILL = 0.4  # mean / max of seq_lens
+# Up to this many rows (decode or verify) with the longest in (16K, 25K]
+# columns, v2 is faster back to back (real DeepSeek-V4 rows, B200, FlashInfer
+# with the gvr_2 fixes).
+_GVR2_V2_BAND_MAX_ROWS = 74
+_GVR2_V2_BAND_LO = 16384  # columns, exclusive
+_GVR2_V2_BAND_HI = 25600  # columns, inclusive
+_GVR2_TOPK = 512
+# Placeholder: the first FlashInfer release with flashinfer-ai/flashinfer#11235,
+# whose gvr_2 sample and split fixes the rule above was measured with.
+_GVR2_MIN_FLASHINFER = "0.8.0"
+
+
+@cache_once
+def topk_v2_supports_gvr2() -> bool:
+    """Whether :func:`select_topk_v2_gvr2` may pick gvr_2 in this process:
+    sm_100 (the validated device), a non-deterministic top-k mode, and a
+    FlashInfer at ``_GVR2_MIN_FLASHINFER`` or later, whose gvr_2 writes
+    physical slots through a page table and carries the fixes the selection
+    rule was measured with. Anything else keeps v2 for every batch."""
+    if is_xpu() or is_hip_runtime() or envs.SGLANG_TOPK_V2_MODE.get() == 2:
+        return False
+    arch = current_arch()
+    if arch.cuda is None or not arch.cuda.is_sm(10, 0):
+        return False
+    try:
+        import flashinfer
+        from flashinfer import top_k_varlen
+        from flashinfer.cute_dsl import is_cute_dsl_available
+    except ImportError as e:
+        logger.info("DSV4 top-k keeps v2 for every decode batch: %s", e)
+        return False
+    try:
+        too_old = Version(flashinfer.__version__) < Version(_GVR2_MIN_FLASHINFER)
+    except (AttributeError, TypeError, InvalidVersion):  # no version to compare
+        too_old = True
+    if too_old:
+        logger.info(
+            "DSV4 top-k keeps v2 for every decode batch: FlashInfer %s is not "
+            "known to carry the gvr_2 fixes (%s or later)",
+            getattr(flashinfer, "__version__", "(no version)"),
+            _GVR2_MIN_FLASHINFER,
+        )
+        return False
+    supported = top_k_varlen.is_backend_supported("gvr_2", 100) and (
+        is_cute_dsl_available()
+    )
+    if not supported:
+        logger.info(
+            "DSV4 top-k keeps v2 for every decode batch: this FlashInfer's "
+            "gvr_2 lacks sm_100 support or the CuTe DSL"
+        )
+    return supported
+
+
+def select_topk_v2_gvr2(num_rows: int, max_seq_len: int, sum_seq_lens: int) -> bool:
+    """Whether a decode batch should take :func:`topk_transform_paged_v2`'s
+    ``use_gvr2`` path. Takes host-side numbers (active rows, their longest and
+    total ``seq_lens``), so a CUDA graph per choice can be picked before replay.
+    Either choice is exact; the numbers may be estimates."""
+    if num_rows < TOPK_V2_GVR2_MIN_ROWS or not topk_v2_supports_gvr2():
+        return False
+    if (
+        num_rows <= _GVR2_V2_BAND_MAX_ROWS
+        and _GVR2_V2_BAND_LO < max_seq_len <= _GVR2_V2_BAND_HI
+    ):
+        return False
+    return (
+        max_seq_len <= _GVR2_LONG_ROW
+        or sum_seq_lens >= _GVR2_MIN_FILL * max_seq_len * num_rows
+    )
+
+
 def topk_transform_paged_v2(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
     page_tables: Optional[torch.Tensor],
     out_page_indices: torch.Tensor,
     page_size: int,
-    metadata: torch.Tensor,
+    metadata: Optional[torch.Tensor],
     out_raw_indices: Optional[torch.Tensor] = None,
     *,
     deterministic: bool = False,
     trigger_at_entry: bool = False,
+    use_gvr2: bool = False,
 ) -> None:
     """Fused top-k + optional page-table transform (DeepSeek-V4 top-k v2 kernel).
 
@@ -364,7 +466,41 @@ def topk_transform_paged_v2(
     dependents at entry instead of after the selection: only for a dependent
     that reads nothing this call writes before its own PDL wait (the Kimi K3.1
     megakernel's MLA query, which co-runs with the selection).
+
+    ``use_gvr2`` (from :func:`select_topk_v2_gvr2`) runs a paged fp32 call
+    with a single output through FlashInfer's GVR kernel instead, without the
+    plan; other calls ignore it. The output contract is unchanged. With
+    ``use_gvr2``, ``metadata`` may be None: a call it cannot serve plans for
+    itself.
     """
+    if (
+        use_gvr2
+        and page_tables is not None
+        and out_raw_indices is None
+        and not deterministic
+        and not trigger_at_entry
+        and scores.dtype == torch.float32
+        and out_page_indices.shape[1] == _GVR2_TOPK
+        and page_tables.is_contiguous()
+        # v2 reads the pages of each row's length; gvr_2 needs the score width.
+        and page_tables.shape[1] * page_size >= scores.shape[1]
+        and topk_v2_supports_gvr2()
+    ):
+        from flashinfer import top_k_varlen
+
+        top_k_varlen(
+            scores,
+            seq_lens,
+            _GVR2_TOPK,
+            page_table=page_tables,
+            page_size=page_size,
+            out_indices=out_page_indices,
+            backend="gvr_2",
+        )
+        return
+    if metadata is None:
+        assert use_gvr2, "metadata comes from plan_topk_v2"
+        metadata = plan_topk_v2(seq_lens)
     if is_xpu():
         if out_raw_indices is not None:
             topk_transform_paged_aot(

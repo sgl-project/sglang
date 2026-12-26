@@ -504,11 +504,17 @@ def eagle_prepare_for_verify(
     if not batch.forward_mode.is_idle():
         # Assign cache locations
         bs = len(batch.req_pool_indices)
-        # Host upper bound of this batch's final KV lengths: bounds the
-        # backend's replay page-table copies in mirrorless mode without a D2H sync.
+        # Host estimate of this batch's final KV lengths (req.seqlen + d) and
+        # their sum, taken at schedule time without a D2H sync. Under overlap
+        # req.seqlen lags the device by the in-flight step's committed tokens,
+        # so a consumer that needs a bound (the backend's replay page-table
+        # copies) adds that slack itself.
+        host_lens = [req.seqlen for req in batch.reqs]
         batch.max_seq_len_host = (
-            max((req.seqlen for req in batch.reqs), default=0)
-            + verify_input.draft_token_num
+            max(host_lens, default=0) + verify_input.draft_token_num
+        )
+        batch.sum_seq_len_host = (
+            sum(host_lens) + len(host_lens) * verify_input.draft_token_num
         )
         batch.input_ids = verify_input.draft_token
         maybe_detect_oob(
@@ -1453,6 +1459,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     # D2H-free block-table gather sizing.
     if batch.seq_lens_cpu is None:
         batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
+        batch.sum_seq_len_host = int(cur_kv_lens_cpu.sum())
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.

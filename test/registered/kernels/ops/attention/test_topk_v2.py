@@ -40,6 +40,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_candidates_v2,
+    topk_transform_kpool_v2,
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
@@ -495,11 +496,6 @@ def _narrow_seed(dist, *rest):
     return seed
 
 
-# Longest row that never reaches the CUDA cluster path (the smallest
-# get_static_cluster_floor in topk_v2.cuh).
-CUDA_MAX_NON_CLUSTER_SEQ = 24576
-
-
 # SGLANG_TOPK_V2_MODE values
 MODE_FAST, MODE_EXACT, MODE_DETERMINISTIC = 0, 1, 2
 
@@ -530,7 +526,9 @@ def _assert_smallest_index_ties(scores_cpu, our_raw, batch, seq_lens, k):
 
 
 @pytest.mark.parametrize("dist", NARROW_DISTRIBUTIONS)
-@pytest.mark.parametrize("batch,seq", [(6, 8192), (4, 20480), (4, 32768), (4, 65536)])
+@pytest.mark.parametrize(
+    "batch,seq", [(6, 8192), (4, 20480), (34, 24576), (4, 32768), (4, 65536)]
+)
 @torch.inference_mode()
 def test_topk_v2_single_coarse_bin_is_exact(batch: int, seq: int, dist: str) -> None:
     """No tolerance here: the threshold bin holds the whole row at k=2048, so a
@@ -568,10 +566,14 @@ def _mode_check() -> None:
         for batch, seq in [
             (6, 8192),
             (4, 16384),
-            (4, CUDA_MAX_NON_CLUSTER_SEQ),
+            (4, 16385),
+            (4, 24576),
+            # Past the B200 / H200 small-batch kernel: streams below the plan's floor.
+            (34, 24576),
             (4, 65536),
             (12, 40960),
             (34, 131076),
+            (64, 131072),  # on B200 the pool takes all 64 rows (B200 admission)
             (1, 131072),  # ROCm: the split path
         ]:
             torch.manual_seed(_narrow_seed(dist, batch, seq))
@@ -1341,6 +1343,88 @@ def test_topk_v2_split_short_row_zero_bin_page_table(lens, width) -> None:
     our_raw = _run(scores, seq_lens, page_table, inv_cpu, k)
     for row, n in enumerate(rows):
         _assert_topk_values(scores[row, :n], torch.tensor(our_raw[row]), k)
+
+
+@pytest.mark.skipif(is_hip(), reason="k-pool decode is CUDA-only")
+@pytest.mark.parametrize(
+    "lens,width",
+    [
+        ([10240, 10241, 16385, 12000], 16448),  # C16 rows
+        ([10241, 11000, 16384, 10241, 13000, 10240], 20480),  # no row past 16384
+        (
+            [
+                16385,
+                10240,
+                10241,
+                14000,
+                9000,
+                15999,
+                10241,
+                12288,
+                600,
+                10300,
+                16384,
+                11111,
+            ],
+            24576,
+        ),  # C8
+        ([10241] * 16, 24576),  # C8, no row past 16384
+        ([24576] + [12288, 12289, 12800, 16384] * 3 + [12288, 12289], 24576),  # 15 rows
+        (
+            [24576] + [12288, 12289, 12800, 16384] * 3 + [12288, 12289, 12800],
+            24576,
+        ),  # 16 rows
+        ([24576] + [10241, 10240, 16000, 12345] * 8, 24576),  # 33 rows
+    ],
+)
+@torch.inference_mode()
+def test_topk_v2_kpool_small_batch_mid_rows(lens, width) -> None:
+    """k-pool decode of rows around the small-batch Register4 cutoff, at score widths
+    the narrow-width policy covers, with page-table expansion and uneven token tails."""
+    pool_size, k, device = 4, 512, "cuda"
+    batch = len(lens)
+    g = torch.Generator().manual_seed(width + batch)
+    scores = torch.randn((batch, width), generator=g).to(device)
+    pool_lens = torch.tensor(lens, dtype=torch.int32, device=device)
+    tails = [i % pool_size for i in range(batch)]
+    token_lens = torch.tensor(
+        [n * pool_size + t for n, t in zip(lens, tails)],
+        dtype=torch.int32,
+        device=device,
+    )
+    num_pages = (width * pool_size + PAGE_SIZE - 1) // PAGE_SIZE + 1
+    page_table = (
+        torch.stack([torch.randperm(num_pages, generator=g) for _ in range(batch)])
+        .int()
+        .to(device)
+    )
+    out_cols = k * pool_size + pool_size - 1
+    out = torch.full((batch, out_cols), -7, dtype=torch.int32, device=device)
+    topk_transform_kpool_v2(
+        scores,
+        pool_lens,
+        out,
+        pool_size,
+        plan_topk_v2(pool_lens),
+        token_seq_lens=token_lens,
+        page_table=page_table,
+        page_size=PAGE_SIZE,
+    )
+    out_cpu, pt_cpu, scores_cpu = out.cpu(), page_table.cpu(), scores.cpu()
+
+    def slot(row, tok):
+        return int(pt_cpu[row, tok // PAGE_SIZE]) * PAGE_SIZE + tok % PAGE_SIZE
+
+    for row, n in enumerate(lens):
+        groups = torch.topk(scores_cpu[row, :n], min(k, n)).indices.tolist()
+        history = min(n, k) * pool_size
+        expected = sorted(
+            slot(row, gid * pool_size + j) for gid in groups for j in range(pool_size)
+        )
+        assert sorted(out_cpu[row, :history].tolist()) == expected, row
+        tail = [slot(row, n * pool_size + t) for t in range(tails[row])]
+        assert out_cpu[row, history : history + tails[row]].tolist() == tail, row
+        assert (out_cpu[row, history + tails[row] :] == -1).all(), row
 
 
 if __name__ == "__main__":
