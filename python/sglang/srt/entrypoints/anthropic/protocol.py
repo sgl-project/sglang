@@ -355,14 +355,14 @@ class AnthropicThinkingParam(BaseModel):
     """Anthropic extended-thinking control on the request.
 
     Mirrors the SDK's ``thinking_config_{enabled,disabled,adaptive}_param.py``
-    variants. ``budget_tokens`` and ``display="omitted"``/``"updates"`` are
+    variants. ``budget_tokens`` and non-``"summarized"`` ``display`` values are
     accepted for SDK compatibility but not enforced; the serving layer logs them.
     Some Anthropic-compatible clients omit ``budget_tokens`` on ``enabled``.
     """
 
     type: Literal["enabled", "disabled", "adaptive"]
     budget_tokens: Optional[int] = None
-    display: Optional[Literal["summarized", "omitted", "updates"]] = None
+    display: Optional[Literal["summarized", "omitted", "updates", "highlights"]] = None
 
     @model_validator(mode="after")
     def _validate_thinking_shape(self):
