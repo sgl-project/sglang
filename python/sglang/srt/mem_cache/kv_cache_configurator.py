@@ -2817,19 +2817,6 @@ class KVCacheConfigurator:
         if (
             main_kv_packed
             and self.kv_cache_dtype == torch.int8
-            and dcp_size > 1
-            and not self.is_draft_worker
-        ):
-            # DCP sparse attention reads the packed record through
-            # kv_quant_sparse_flash_attention, which is wired for fp8_e4m3 on
-            # arch35 only; the INT8 record has no DCP read path yet.
-            raise ValueError(
-                "--kv-cache-dtype int8 is not supported with --dcp-size > 1. "
-                "Disable DCP or use --kv-cache-dtype bf16."
-            )
-        if (
-            main_kv_packed
-            and self.kv_cache_dtype == torch.int8
             and dsa_cp_layer_shard_rank is not None
         ):
             # The layer-split pool uses FP32 indexer scales for packed KV;
@@ -3922,11 +3909,12 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        gather_gb = 0.0
         if (
             self.device == "npu"
             and not self.is_draft_worker
             and get_parallel().dcp_enabled
-            and self.kv_cache_dtype in (torch.bfloat16, torch.float16)
+            and self.kv_cache_dtype in (torch.bfloat16, torch.float16, torch.int8)
             and is_deepseek_dsa(self.model_config.hf_config)
         ):
             from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
@@ -3946,13 +3934,13 @@ class KVCacheConfigurator:
                     get_schedule().max_prefill_tokens or 0,
                 ),
                 context_tokens=context_tokens,
-                kv_element_size=self.kv_cache_dtype.itemsize,
+                # INT8 prefix rows are dequantized to BF16 before the gather.
+                kv_element_size=torch.bfloat16.itemsize,
                 page_size=get_schedule().page_size,
             )
-            slack_gb += gather_bytes / (1 << 30)
-            logger.info(
-                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
-            )
+            gather_gb = gather_bytes / (1 << 30)
+            slack_gb += gather_gb
+            logger.info("NPU DCP runtime gather reserve: %.3f GiB", gather_gb)
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
@@ -4000,14 +3988,13 @@ class KVCacheConfigurator:
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
-            # The multimodal reservation, draft KV ring, and DFLY buffers come
-            # out of the budget at any fraction, so the fraction has to leave
-            # room for them as well as for the weights.
+            # Fixed reservations must fit alongside the weights at any fraction.
             reserved_gb = (
                 mm_reservation_gb
                 + draft_kv_ring_gb
                 + hyv4_dfly_buffer_gb
                 + hy4_flash_indexpool_gb
+                + gather_gb
             )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
@@ -4022,8 +4009,8 @@ class KVCacheConfigurator:
                 f"{suggested_mem_fraction_static:.3f} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations, the draft KV ring, and "
-                f"DFLY buffers). "
+                f"reserved for multimodal allocations, the draft KV ring, "
+                f"DFLY buffers, the IndexPool ring, and DCP gather). "
                 f"If using speculative decoding, draft weights are now counted."
             )
 

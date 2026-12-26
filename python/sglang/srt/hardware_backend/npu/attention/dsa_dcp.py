@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 from sgl_kernel_npu.operators.attention import sparse_flash_attention
 
+from sglang.srt.hardware_backend.npu.attention.mla_cache import dequantize_dsa_int8_kv
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -42,17 +44,16 @@ def forward_dcp_sparse_attention(
     assert block_tables is not None, (
         "NPU DSA+DCP sparse attention requires rank-local paged-KV metadata"
     )
-    if is_target_verify:
-        # DCP verify presents every speculative query as an independent
-        # single-query sequence. Its KV frontier and page-table row therefore
-        # stay expanded in request-major [bs * draft_token_num] order.
+    is_int8 = k_nope.dtype == torch.int8
+    if is_target_verify or is_int8:
+        # Verify and unpacked INT8 KV use one independent sequence per query.
         num_query_rows = q_nope.shape[0]
         assert block_tables.shape[0] == num_query_rows, (
-            "NPU DSA+DCP verify block-table rows must match query rows: "
+            "NPU DSA+DCP block-table rows must match query rows: "
             f"{block_tables.shape[0]} != {num_query_rows}"
         )
         assert local_lens.shape[0] == num_query_rows, (
-            "NPU DSA+DCP verify KV-length rows must match query rows: "
+            "NPU DSA+DCP KV-length rows must match query rows: "
             f"{local_lens.shape[0]} != {num_query_rows}"
         )
         actual_seq_lengths_query = torch.arange(
@@ -65,13 +66,33 @@ def forward_dcp_sparse_attention(
         actual_seq_lengths_query = actual_seq_lengths_query.to(
             device=q_nope.device, dtype=torch.int32
         )
+
+    if is_int8:
+        k_nope, k_rope, topk_indices = _prepare_dcp_int8_kv(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            packed_kv=k_nope,
+            sparse_indices=topk_indices,
+            actual_seq_lengths_kv=local_lens,
+            block_table=block_tables,
+        )
+        if q_rope.shape[-1] == 0:
+            q_rope = torch.zeros_like(q_nope[..., :64])
+            k_rope = torch.zeros_like(k_nope[..., :64])
+
+        # TND gives each query its own fixed-width segment of dequantized KV.
+        local_lens = actual_seq_lengths_query * topk_indices.shape[-1]
+        block_tables = None
+        fp8_attention = None
+
     kwargs = dict(
         sparse_indices=topk_indices,
         scale_value=scaling,
         actual_seq_lengths_query=actual_seq_lengths_query,
         actual_seq_lengths_kv=local_lens,
-        block_table=block_tables,
     )
+    if block_tables is not None:
+        kwargs["block_table"] = block_tables
     num_heads = q_nope.shape[1]
     if fp8_attention is None:
         # The BF16 kernel accepts 1–64 or 128 MLA query heads. Kimi K3.1
@@ -88,7 +109,7 @@ def forward_dcp_sparse_attention(
             key_rope=k_rope,
             sparse_block_size=1,
             layout_query="TND",
-            layout_kv="PA_BSND",
+            layout_kv="PA_BSND" if block_tables is not None else "TND",
             # Global top-k already enforces causal visibility. Local indices no
             # longer carry enough information for the kernel's causal sparse mode.
             sparse_mode=0,
@@ -109,3 +130,34 @@ def forward_dcp_sparse_attention(
         attn_out = attn_out[:, :num_heads].contiguous()
         lse = lse[:, :num_heads].contiguous()
     return attn_out, lse
+
+
+def _prepare_dcp_int8_kv(
+    *,
+    q_nope,
+    q_rope,
+    packed_kv,
+    sparse_indices,
+    actual_seq_lengths_kv,
+    block_table,
+):
+    """Gather and dequantize local INT8 top-k records and prepare TND indices."""
+    count = q_nope.shape[0]
+    indices = sparse_indices.reshape(count, -1).long()
+    valid = (indices >= 0) & (indices < actual_seq_lengths_kv[:, None])
+    safe_indices = torch.where(valid, indices, 0)
+
+    page_size = packed_kv.shape[1]
+    pages = block_table.long().gather(1, safe_indices // page_size)
+    rows = torch.where(valid, pages * page_size + safe_indices % page_size, 0)
+    selected = packed_kv.view(-1, packed_kv.shape[-1]).index_select(0, rows.flatten())
+    key, rope = dequantize_dsa_int8_kv(
+        selected, q_nope.shape[-1], q_rope.shape[-1], dtype=q_nope.dtype
+    )
+
+    width = indices.shape[1]
+    positions = torch.arange(width, device=indices.device, dtype=torch.int32)
+    # Filtering by local KV length can leave holes. SFA stops at the first -1.
+    selected_indices = torch.where(valid, positions, width).sort(dim=-1).values
+    selected_indices = selected_indices.masked_fill(selected_indices == width, -1)
+    return key, rope, selected_indices.unsqueeze(1)

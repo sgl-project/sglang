@@ -1,8 +1,8 @@
-"""CPU-only tests for the NPU DSA+DCP implementation.
+"""CPU regressions and an optional device test for NPU DSA+DCP.
 
 The index arithmetic, buffer geometry, and metadata contracts run on CPU. NPU
-extension modules and operators are stubbed because their numerical kernels are
-covered by the operator-library tests.
+extension modules and operators are stubbed when unavailable. The device test
+checks the INT8-to-BF16 path against an independent CPU attention reference.
 """
 
 from __future__ import annotations
@@ -40,6 +40,9 @@ try:
     )
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
+    )
+    from sglang.srt.hardware_backend.npu.attention.mla_cache import (
+        dequantize_dsa_int8_kv,
     )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.hardware_backend.npu.modules import (
@@ -770,6 +773,298 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
                 scaling=1.0,
             )
         self.assertEqual(self.calls, [])
+
+
+class TestNpuDcpInt8(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        torch.manual_seed(7)
+        latent = torch.randint(-128, 128, (32, 512), dtype=torch.int8)
+        scales = torch.rand(32, 4) * 0.02 + 0.001
+        self.rope = torch.randn(32, 64).bfloat16()
+        self.latent = (
+            (latent.float().reshape(32, 4, 128) * scales[:, :, None])
+            .reshape(32, 512)
+            .bfloat16()
+        )
+        self.rows = torch.cat(
+            (
+                latent.view(torch.uint8),
+                self.rope.view(torch.uint8),
+                scales.view(torch.uint8),
+            ),
+            dim=-1,
+        ).view(torch.int8)
+        self.cache = self.rows.reshape(8, 4, 1, 656)
+        self.query = torch.randn(4, 2, 512).bfloat16() * 0.05
+        self.query_rope = torch.randn(4, 2, 64).bfloat16() * 0.05
+
+    @staticmethod
+    def _attention(**kwargs):
+        """Independent TND softmax reference, including the kernel's -1 stop rule."""
+        query, key, rope = kwargs["query"], kwargs["key"], kwargs["key_rope"]
+        assert kwargs["layout_kv"] == "TND" and "block_table" not in kwargs
+        assert key.dtype == rope.dtype == torch.bfloat16
+        assert key.is_contiguous() and rope.is_contiguous()
+        outputs, maxima, sums = [], [], []
+        start = 0
+        for i, end in enumerate(kwargs["actual_seq_lengths_kv"].tolist()):
+            indices = kwargs["sparse_indices"][i, 0].tolist()
+            if -1 in indices:
+                stop = indices.index(-1)
+                assert all(x == -1 for x in indices[stop:])
+                indices = indices[:stop]
+            if not indices:
+                outputs.append(torch.zeros_like(query[i], dtype=torch.float32))
+                maxima.append(torch.full((query.shape[1],), -2e38))
+                sums.append(torch.ones(query.shape[1]))
+                start = end
+                continue
+            selected = torch.tensor(indices) + start
+            scores = (
+                query[i].float() @ key[selected, 0].float().T
+                + kwargs["query_rope"][i].float() @ rope[selected, 0].float().T
+            ) * kwargs["scale_value"]
+            maximum = scores.max(-1).values
+            weights = (scores - maximum[:, None]).exp()
+            outputs.append(
+                (weights @ key[selected, 0].float()) / weights.sum(-1)[:, None]
+            )
+            maxima.append(maximum)
+            sums.append(weights.sum(-1))
+            start = end
+        return (
+            torch.stack(outputs).to(query.dtype),
+            torch.stack(maxima)[None],
+            torch.stack(sums)[None],
+        )
+
+    def test_selected_records_preserve_signed_latent_rope_and_fp32_scales(self):
+        for rope_dim in (0, 64):
+            rows = (
+                self.rows
+                if rope_dim
+                else torch.cat((self.rows[:, :512], self.rows[:, 640:]), dim=-1)
+            )
+            for loc in (torch.tensor([7, 0, 4, 7]), torch.empty(0, dtype=torch.long)):
+                with self.subTest(rope_dim=rope_dim, loc=loc):
+                    key, rope = dequantize_dsa_int8_kv(rows[loc], 512, rope_dim)
+                    torch.testing.assert_close(
+                        key[:, 0], self.latent[loc], atol=0, rtol=0
+                    )
+                    torch.testing.assert_close(
+                        rope[:, 0], self.rope[loc, :rope_dim], atol=0, rtol=0
+                    )
+                    self.assertTrue(key.is_contiguous() and rope.is_contiguous())
+
+    def test_decode_and_verify_match_physical_page_reference(self):
+        self.query = torch.randn(4, 96, 512).bfloat16() * 0.05
+        self.query_rope = torch.randn(4, 96, 64).bfloat16() * 0.05
+        topk = torch.tensor(
+            [[5, -1, 0], [1, 7, 4], [-1, -1, -1], [0, -1, 6]], dtype=torch.int32
+        )
+        md = SimpleNamespace(
+            dcp_block_tables=torch.tensor([[3, 1], [6, 2], [5, 4], [1, 7]]),
+            dcp_seq_lens=torch.tensor([6, 5, 0, 8]),
+            dcp_spec_block_tables=torch.tensor([[2, 6], [1, 5], [4, 7], [6, 3]]),
+            dcp_spec_seq_lens=torch.tensor([1, 5, 0, 7]),
+        )
+        for mode in ("decode", "verify"):
+            with self.subTest(mode=mode):
+                query_lens = torch.tensor(
+                    [2, 4] if mode == "verify" else [1, 2, 3, 4], dtype=torch.int32
+                )
+                quant = MagicMock(
+                    side_effect=AssertionError("INT8 DCP must use BF16 attention")
+                )
+                with patch.object(
+                    _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
+                ) as kernel:
+                    out, lse = forward_dcp_sparse_attention(
+                        q_nope=self.query,
+                        q_rope=self.query_rope,
+                        k_nope=self.cache,
+                        k_rope=self.cache[..., :0],
+                        topk_indices=topk[:, None],
+                        actual_seq_lengths_query=query_lens,
+                        forward_metadata=md,
+                        forward_batch=SimpleNamespace(
+                            forward_mode=_Mode(mode == "verify")
+                        ),
+                        speculative_num_draft_tokens=2 if mode == "verify" else None,
+                        scaling=0.1,
+                        fp8_attention=quant,
+                    )
+                quant.assert_not_called()
+                call = kernel.call_args.kwargs
+                self.assertEqual(
+                    call["actual_seq_lengths_query"].tolist(), [1, 2, 3, 4]
+                )
+                self.assertEqual(call["actual_seq_lengths_kv"].tolist(), [3, 6, 9, 12])
+                self.assertEqual(call["sparse_indices"][2, 0].tolist(), [-1, -1, -1])
+                for name in ("query", "query_rope"):
+                    padded = call[name]
+                    self.assertEqual(padded.shape[1], 128)
+                    self.assertFalse(padded[:, 96:].any())
+                self.assertEqual(out.shape, self.query.shape)
+                self.assertEqual(lse.shape, self.query.shape[:2])
+                tables = (
+                    md.dcp_spec_block_tables
+                    if mode == "verify"
+                    else md.dcp_block_tables
+                )
+                lengths = md.dcp_spec_seq_lens if mode == "verify" else md.dcp_seq_lens
+                for i in range(4):
+                    selected = [int(x) for x in topk[i] if 0 <= x < lengths[i]]
+                    if not selected:
+                        self.assertFalse(out[i].any())
+                        self.assertTrue((lse[i] < -1e30).all())
+                        continue
+                    physical = [int(tables[i, x // 4]) * 4 + x % 4 for x in selected]
+                    scores = (
+                        self.query[i].float() @ self.latent[physical].float().T
+                        + self.query_rope[i].float() @ self.rope[physical].float().T
+                    ) * 0.1
+                    expected = scores.softmax(-1) @ self.latent[physical].float()
+                    torch.testing.assert_close(out[i], expected.bfloat16())
+                    torch.testing.assert_close(lse[i], scores.logsumexp(-1))
+
+    def test_two_rank_lse_merge_matches_unsplit_attention(self):
+        topk = torch.tensor([[[0, 6, 9, 15, 20, 27, 30, -1]]], dtype=torch.int32)
+        partials, lses = [], []
+        for rank in range(2):
+            owned = [p for p in range(32) if (p // 4) % 2 == rank]
+            cache = self.rows[owned].reshape(4, 4, 1, 656)
+            md = SimpleNamespace(
+                dcp_block_tables=torch.arange(4).view(1, 4),
+                dcp_seq_lens=torch.tensor([16]),
+            )
+            with patch.object(
+                _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
+            ):
+                out, lse = forward_dcp_sparse_attention(
+                    q_nope=self.query[:1],
+                    q_rope=self.query_rope[:1],
+                    k_nope=cache,
+                    k_rope=cache[..., :0],
+                    topk_indices=remap_dcp_sparse_indices(
+                        topk, 2, rank, interleave_size=4
+                    ),
+                    actual_seq_lengths_query=torch.tensor([1], dtype=torch.int32),
+                    forward_metadata=md,
+                    forward_batch=SimpleNamespace(forward_mode=_Mode(False)),
+                    speculative_num_draft_tokens=None,
+                    scaling=0.1,
+                )
+            partials.append(out.float())
+            lses.append(lse)
+        merged = (torch.stack(lses).softmax(0)[..., None] * torch.stack(partials)).sum(
+            0
+        )
+        selected = topk[0, 0, :-1]
+        scores = (
+            self.query[0].float() @ self.latent[selected].float().T
+            + self.query_rope[0].float() @ self.rope[selected].float().T
+        ) * 0.1
+        expected = scores.softmax(-1) @ self.latent[selected].float()
+        torch.testing.assert_close(merged[0], expected, atol=0.004, rtol=0.004)
+
+    @unittest.skipUnless(_real_is_npu(), "Ascend NPU required")
+    def test_real_npu_partial_matches_cpu_reference(self):
+        """Decode and verify preserve attention through graph replay and empty selections."""
+        from sgl_kernel_npu.operators.attention import attention_update
+
+        topk = torch.full((4, 1, 2048), -1, dtype=torch.int32)
+        topk[:, 0, :3] = torch.tensor([[5, -1, 0], [1, 7, 4], [-1, -1, -1], [0, -1, 6]])
+        tables = torch.tensor([[3, 1], [6, 2], [5, 4], [1, 7]], dtype=torch.int32)
+        lengths = torch.tensor([6, 5, 0, 8], dtype=torch.int32)
+
+        for heads, rope_dim, verify in ((2, 64, False), (96, 64, True), (2, 0, True)):
+            with self.subTest(heads=heads, rope_dim=rope_dim, verify=verify):
+                rows = self.rows
+                if rope_dim == 0:
+                    rows = torch.cat((rows[:, :512], rows[:, 640:]), dim=-1)
+
+                def inputs(device):
+                    return dict(
+                        q_nope=self.query.repeat(1, heads // 2, 1).to(device),
+                        q_rope=self.query_rope[..., :rope_dim]
+                        .repeat(1, heads // 2, 1)
+                        .to(device),
+                        k_nope=rows.reshape(8, 4, 1, -1).to(device),
+                        k_rope=None,
+                        topk_indices=topk.to(device),
+                        actual_seq_lengths_query=torch.tensor(
+                            [2, 4] if verify else [1, 2, 3, 4],
+                            dtype=torch.int32,
+                            device=device,
+                        ),
+                        forward_metadata=SimpleNamespace(
+                            dcp_block_tables=tables.to(device),
+                            dcp_seq_lens=lengths.to(device),
+                            dcp_spec_block_tables=tables.to(device),
+                            dcp_spec_seq_lens=lengths.to(device),
+                        ),
+                        forward_batch=SimpleNamespace(forward_mode=_Mode(verify)),
+                        speculative_num_draft_tokens=2 if verify else None,
+                        scaling=0.1,
+                    )
+
+                with patch.object(
+                    _dsa_dcp, "sparse_flash_attention", side_effect=self._attention
+                ):
+                    expected_out, expected_lse = forward_dcp_sparse_attention(
+                        **inputs("cpu")
+                    )
+                device_inputs = inputs("npu")
+
+                def run():
+                    out, lse = forward_dcp_sparse_attention(**device_inputs)
+                    # Row 2 is empty. Pair every row with it, including itself.
+                    merged, _ = attention_update(
+                        [lse.flatten(), lse[2].repeat(4)],
+                        [out.float().flatten(0, 1), out[2].float().repeat(4, 1)],
+                        0,
+                    )
+                    return out, lse, merged.view_as(out)
+
+                def check(result, empty=False):
+                    out, lse, merged = (tensor.cpu() for tensor in result)
+                    reference = (
+                        torch.zeros_like(expected_out) if empty else expected_out
+                    )
+                    torch.testing.assert_close(out, reference, atol=0.01, rtol=0.02)
+                    torch.testing.assert_close(
+                        merged, reference.float(), atol=0.01, rtol=0.02
+                    )
+                    if empty:
+                        self.assertTrue((lse < -1e30).all())
+                    else:
+                        torch.testing.assert_close(
+                            lse[[0, 1, 3]],
+                            expected_lse[[0, 1, 3]],
+                            atol=0.01,
+                            rtol=0.01,
+                        )
+                        self.assertTrue((lse[2] < -1e30).all())
+
+                check(run())
+                stream = torch.npu.Stream()
+                stream.wait_stream(torch.npu.current_stream())
+                with torch.npu.stream(stream):
+                    run()
+                torch.npu.current_stream().wait_stream(stream)
+                torch.npu.synchronize()
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph):
+                    result = run()
+                for empty in (False, True, False):
+                    device_inputs["topk_indices"].copy_(
+                        torch.full_like(topk, -1) if empty else topk
+                    )
+                    graph.replay()
+                    check(result, empty)
+                del result, graph
 
 
 class TestNpuDcpBufferAndLseHelpers(CustomTestCase):

@@ -349,6 +349,35 @@ class TestPrepareDcpExtendMetadata(CustomTestCase):
             out = mod.prepare_dcp_extend_metadata_npu(self._m(), torch.bfloat16, 8, [4])
         self.assertIsInstance(out, NPUDecodeContextParallelMetadata)
 
+    def test_int8_short_extend_gathers_long_prefix(self):
+        """A short INT8 continuation gathers KV even when query traffic is cheaper."""
+        parallel = SimpleNamespace(attn_dcp_size=2, attn_tp_size=16)
+        backend = SimpleNamespace(
+            is_draft_worker=False,
+            token_to_kv_pool=SimpleNamespace(dsa_kv_cache_store_fp8=True),
+        )
+        with (
+            patch.object(mod.runtime_context, "get_parallel", return_value=parallel),
+            patch.object(mod, "get_mla_dcp_backend", return_value=backend),
+            patch.object(mod, "get_dsa_index_topk", return_value=2048),
+            patch.object(
+                mod,
+                "prepare_decode_context_parallel_metadata",
+                return_value=DecodeContextParallelMetadata(),
+            ),
+        ):
+            for rope_dim in (0, 64):
+                with self.subTest(rope_dim=rope_dim):
+                    model = self._m()
+                    model.config.num_attention_heads = 64
+                    model.config.kv_lora_rank = 512
+                    model.config.qk_rope_head_dim = rope_dim
+                    out = mod.prepare_dcp_extend_metadata_npu(
+                        model, torch.int8, 65536 + 116, [65536]
+                    )
+                    self.assertIsInstance(out, NPUDecodeContextParallelMetadata)
+                    self.assertTrue(out.extend_crop_free)
+
 
 class TestPadDcpExtendSend(CustomTestCase):
     def test_lays_out_at_padded_offsets(self):

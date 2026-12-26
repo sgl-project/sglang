@@ -610,28 +610,31 @@ def prepare_dcp_extend_metadata_npu(
 ) -> Optional[NPUDecodeContextParallelMetadata]:
     """DCP metadata for a DSA extend that gathers the prefix KV, else None.
 
-    NPU decode and short-tail extends gather the query and read rank-local
-    metadata off the attention backend instead.
+    NPU decode and short-tail BF16/FP16 extends can gather the query and
+    read rank-local metadata off the attention backend instead.
     """
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     # Draft KV is replicated and never uses this target KV gather plan.
     if backend.is_draft_worker:
         return None
 
-    # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
-    # the query gather rather than raising there.
     if not getattr(m, "use_dsa", False) or kv_cache_dtype not in (
         torch.bfloat16,
         torch.float16,
+        torch.int8,
     ):
         return None
+    is_int8 = kv_cache_dtype == torch.int8
     pool = getattr(backend, "token_to_kv_pool", None)
     # The gathered operator reads separate latent and RoPE buffers.
-    if getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim:
+    if not is_int8 and (
+        getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim
+    ):
         return None
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
-    if not dcp_extend_gathers_kv(
+    # Query gather unpacks a full top-k of INT8 rows per query on every rank.
+    if not is_int8 and not dcp_extend_gathers_kv(
         [prefix_sum],
         [seq_lens_sum - prefix_sum],
         m.config.num_attention_heads * parallel.attn_dcp_size // parallel.attn_tp_size,
@@ -861,7 +864,7 @@ def _dcp_gather_extend_kv_npu(
         gathered = (piece.send_end - piece.send_start) * parallel.dcp_size
         rows = gathered + piece.extend_end - piece.extend_start
         for out, (buf, own), send in zip((out_nope, out_rope), scratches, sends):
-            if gathered:
+            if gathered and send.numel():
                 parallel.dcp_group.all_gather_into_tensor(
                     buf[:gathered], send[piece.send_start : piece.send_end]
                 )

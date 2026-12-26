@@ -1896,13 +1896,16 @@ class AscendAttnBackend(AttentionBackend):
         Relative indices, cumulative lengths. Three of the four conventions
         return plausible garbage: re-probe before changing.
         """
-        if self.kv_cache_dtype not in (torch.bfloat16, torch.float16):
+        if self.kv_cache_dtype not in (torch.bfloat16, torch.float16, torch.int8):
             raise NotImplementedError(
                 f"KV cache dtype {self.kv_cache_dtype} with decode context "
                 "parallelism is not supported: the gathered extend path is "
-                "bf16/fp16 only."
+                "bf16/fp16/int8 only."
             )
         key_nope, key_rope = dcp_metadata.extend_kv
+        if self.qk_rope_head_dim == 0:
+            q_pe = torch.zeros_like(q_nope[..., :64])
+            key_rope = torch.zeros_like(key_nope[..., :64])
         if topk_indices is not None:
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
         seq_lengths_kv = dcp_metadata.dcp_kv_indptr[1:]
@@ -2732,12 +2735,16 @@ class AscendAttnBackend(AttentionBackend):
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
             topk_indices = _expand_dsa_sparse_indices(topk_indices)
             if self.dsa_dcp_target:
-                if self.kv_cache_dtype not in (torch.bfloat16, torch.float16):
+                if self.kv_cache_dtype not in (
+                    torch.bfloat16,
+                    torch.float16,
+                    torch.int8,
+                ):
                     raise NotImplementedError(
                         f"KV cache dtype {self.kv_cache_dtype} with decode "
                         "context parallelism is not supported: the DCP sparse "
                         "attention path has no FP8 handling and is validated "
-                        "only with bf16/fp16 KV."
+                        "only with bf16/fp16/int8 KV."
                     )
                 return forward_dcp_sparse_attention(
                     q_nope=q_nope,

@@ -55,6 +55,7 @@ def profile(
         mem_fraction_static=mem_fraction_static, prefill_max_requests=None
     )
     with (
+        patch.object(kcc, "_is_npu", False),
         patch.object(kcc, "get_available_gpu_memory", return_value=available),
         patch.object(
             kcc,

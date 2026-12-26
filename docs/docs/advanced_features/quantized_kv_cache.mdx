@@ -40,11 +40,12 @@ FP4 quantization is currently experimental.
 `int8` is an Ascend recipe for DSA (sparse MLA) models such as GLM-5.2 on
 NPUs without an FP8 KV cache, such as Ascend 910B (A2). Each
 token's MLA KV is stored as one packed record (INT8 latent, BF16 rope,
-per-128-element FP32 scales; 656 bytes per layer for a 512-rank latent instead
-of 1152 in BF16), which the NPU sparse attention kernel reads back directly.
-The DSA indexer K cache stays BF16 by default; add
-`--indexer-kv-cache-dtype int8` to store it as INT8 as well, under that
-recipe's own restrictions (no HiCache). The record is the one `fp8_e4m3`
+per-128-element FP32 scales). With a 512-rank latent and a 64-wide RoPE,
+each token uses 656 bytes per layer instead of 1152 in BF16. For models
+with RoPE dimension 0, the record uses 528 bytes instead of 1024.
+Without DCP, the quantized NPU sparse attention kernel reads the packed record directly.
+The DSA indexer K cache has its own storage and scales. With INT8 main KV it
+defaults to INT8 keys with FP16 scales. The record is the one `fp8_e4m3`
 stores on arch35, so `int8` supports what that path supports, including a
 speculative draft model, prefill context parallelism and HiCache.
 With `SGLANG_NPU_USE_MLAPO`, MLAProlog writes the record during decode; this
@@ -53,14 +54,30 @@ weights needs `--speculative-draft-kv-cache-dtype bf16`. A draft that is not a
 DSA model cannot read the record and keeps its KV cache in the compute dtype.
 
 `--kv-cache-dtype int8` is rejected at startup on other platforms, for non-DSA
-models and on arch35 NPUs (use `fp8_e4m3` there). The kernel reading the record
-takes a 64-wide RoPE, and the record keeps its RoPE in BF16 next to a BF16
-query, so a DSA model with another `qk_rope_head_dim` and a `--dtype` other
-than `bfloat16` are rejected as well.
-It is also rejected
-with `--dcp-size` above 1 (the DCP read of the packed record is wired for
-`fp8_e4m3` on arch35 only), with `--enable-dsa-cache-layer-split` and, like
-`fp8_e4m3` on arch35, with sparse KV offload, which has no packed-record path.
+models and on arch35 NPUs (use `fp8_e4m3` there). INT8 requires a BF16 model
+dtype and `qk_rope_head_dim` of 0 or 64. For RoPE dimension 0, unset
+`SGLANG_NPU_USE_MLAPO` to use the regular KV writer.
+
+With [Decode Context Parallelism](/docs/advanced_features/dcp#ascend-npu)
+enabled (`--dcp-size` greater than 1), the target model stores packed INT8 KV
+and runs BF16 sparse attention after dequantization on read.
+
+- **Prefill and extend:** each rank dequantizes its local cached prefix once
+  per layer, gathers the BF16 prefix KV across the DCP group and appends the
+  new tokens' KV. INT8 always uses this KV gather path, including short
+  continuations of a cached prefix, to avoid materializing a full top-k of
+  KV records for each new query on each rank.
+- **Decode and target verify:** with `--dcp-replicate-q-proj`, supported layers
+  compute the full DCP-group query locally. Other layers gather the query.
+  Each rank dequantizes its local top-k records, computes BF16 sparse attention
+  and returns partial outputs and LSE for the DCP merge.
+
+Set `--speculative-draft-kv-cache-dtype bf16` to use unquantized attention
+for the replicated draft. Allow memory for temporary BF16 buffers and FP32
+dequantization intermediates when setting `--mem-fraction-static`.
+Prefix KV communication uses BF16.
+
+INT8 is still rejected with `--enable-dsa-cache-layer-split` and sparse KV offload.
 
 ### Platform-registered formats
 
