@@ -197,12 +197,12 @@ jobs:
           mi325='"linux-mi325-gpu-8.fabric"'
           runners=$mi35x
           if [[ "$AMD_ARCH" == "mi325" ]]; then
-            # MI325 has only run rocm10. On its mlx5 NIC the job turns HIP dmabuf
-            # back on, which the test step below ties to rocm720 failures.
-            if [[ -z "$ROCM_VERSION" || "$ROCM_VERSION" == "rocm10" ]]; then
+            # Not rocm720: the job fails on MI35x too (sgl-router needs GLIBC_2.39), so it
+            # has not been tested with the MI325 nodes' current NIC library.
+            if [[ -z "$ROCM_VERSION" || "$ROCM_VERSION" == "rocm10" || "$ROCM_VERSION" == "rocm724" ]]; then
               runners=$mi325
             else
-              echo "MI325 runs the disaggregation job on rocm10 only; using MI35x for $ROCM_VERSION."
+              echo "MI325 runs the disaggregation job on rocm10 and rocm724 only; using MI35x for $ROCM_VERSION."
             fi
           elif [[ -z "$AMD_ARCH" && "$SCHEDULE" == "0 1,13 * * *" ]]; then
             runners="$mi35x,$mi325"
@@ -1362,7 +1362,7 @@ jobs:
           echo "=== 5. Detect RDMA Devices for test environment ==="
           if [ -d "/sys/class/infiniband" ]; then
             # RDMA_DEVS=$(ls /sys/class/infiniband | paste -sd "," -)
-            # MI325 nodes have no rdma0, and their bnxt_re NICs do not open in the CI image.
+            # MI325 nodes have no rdma0; "Verify RDMA in Container" prefers their bnxt_re NICs.
             RDMA_DEVS=rdma0
             if [ ! -e /sys/class/infiniband/rdma0 ]; then
               RDMA_DEVS=$(ls /sys/class/infiniband | grep -m1 '^mlx5_' || echo rdma0)
@@ -1423,6 +1423,16 @@ jobs:
               echo "=== WARNING: No HCAs detected. RDMA tests may fail ==="
             fi
           '
+          # MI325's bnxt_re NICs open only on nodes that provide the library matching their driver.
+          if [ ! -e /sys/class/infiniband/rdma0 ]; then
+            for dev in $(ls /sys/class/infiniband | grep '^bnxt_re'); do
+              if docker exec ci_sglang ibv_devinfo -d "$dev" -i 1 2>/dev/null | grep -q PORT_ACTIVE; then
+                echo "Using $dev instead of $SGLANG_TEST_RDMA_DEVICE"
+                echo "SGLANG_TEST_RDMA_DEVICE=$dev" >> $GITHUB_ENV
+                break
+              fi
+            done
+          fi
 
       - name: Run Aiter Op Test (RMSNorm)
         timeout-minutes: 10
@@ -1444,11 +1454,19 @@ jobs:
           # UCX >= 1.24 (NIXL backend) registers ROCm memory through dmabuf by default
           # and fails the same way; UCX_ROCM_COPY_DMABUF=no switches it to ibv_reg_mr.
           # On mlx5 (MI325) ibv_reg_mr rejects GPU memory (EINVAL) and dmabuf works.
-          # Name the NIC there, or the tests pick the bnxt_re ones.
           RDMA_ENV=(-e MOONCAKE_DISABLE_HIP_DMABUF=1 -e UCX_ROCM_COPY_DMABUF=no)
           if [[ "$SGLANG_TEST_RDMA_DEVICE" == mlx5_* ]]; then
-            RDMA_ENV=(-e SGLANG_CI_RDMA_ALL_DEVICES="$SGLANG_TEST_RDMA_DEVICE")
+            RDMA_ENV=()
           fi
+          # MI325 has both bnxt_re and mlx5 NICs; name the one to use, or the tests mix them.
+          if [[ "$SGLANG_TEST_RDMA_DEVICE" != rdma0 ]]; then
+            RDMA_ENV+=(-e SGLANG_CI_RDMA_ALL_DEVICES="$SGLANG_TEST_RDMA_DEVICE")
+          fi
+          # Prefill and decode share a host, where Mooncake (hip) and NIXL (rocm_ipc) would
+          # copy the KV cache GPU to GPU and never use the NIC.
+          RDMA_ENV+=(-e MC_DISABLE_HIP=1 -e UCX_TLS=^rocm_ipc)
+          # UCX's default route check needs the NIC's netdev, which the container cannot see.
+          RDMA_ENV+=(-e UCX_IB_ROCE_REACHABILITY_MODE=all)
           bash scripts/ci/amd/amd_ci_exec.sh \
             -e SGLANG_TEST_RDMA_DEVICE="${{ env.SGLANG_TEST_RDMA_DEVICE }}" \
             -e MC_LOG_LEVEL=TRACE \

@@ -13,6 +13,7 @@ from typing import Iterable, Optional, Union
 import requests
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.ascend.visible_device_utils import parse_visible_device_index
 from sglang.test.server_fixtures.disaggregation_fixture import (
     SGL_ROUTER_REQUEST_TIMEOUT_SECS,
     find_sgl_router_binary,
@@ -39,7 +40,7 @@ ASCEND_RT_VISIBLE_DEVICES = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
 SERVICE_PORT = (
     6677
     if not ASCEND_RT_VISIBLE_DEVICES
-    else 6677 + int(ASCEND_RT_VISIBLE_DEVICES.strip().split(",")[0])
+    else 6677 + parse_visible_device_index(ASCEND_RT_VISIBLE_DEVICES)
 )
 PREFILL_DECODE_PORT = 8000
 BOOTSTRAP_INIT_PORT = 8995

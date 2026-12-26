@@ -270,7 +270,6 @@
     "registered/unit/models/test_inkling_per_expert_sync.py",
     "registered/unit/models/test_interns1pro_fope_loader_layout.py",
     "registered/unit/models/test_mimo_fused_qkv_loader_layout.py",
-    "registered/unit/models/test_nano_nemotron_vl.py",
     "registered/unit/models/test_nemotron_h_shared_add.py",
     "registered/unit/server_args/test_server_args.py"
   ],
@@ -307,7 +306,6 @@
     "registered/unit/managers/test_mm_shm_error_consensus.py",
     "registered/unit/models/test_kimi_k25.py",
     "registered/unit/models/test_llava.py",
-    "registered/unit/models/test_llava_processor_pool.py",
     "registered/unit/models/test_moss_vl_processor.py",
     "registered/unit/models/test_nemotron_parse.py",
     "registered/unit/models/test_nemotron_shortcut_model.py",

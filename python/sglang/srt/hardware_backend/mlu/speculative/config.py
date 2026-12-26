@@ -13,14 +13,9 @@ logger = logging.getLogger(__name__)
 
 
 def validate_speculative_config(cfg: ResolvingConfig) -> None:
-    """Check the final algorithm and model-selected speculative settings."""
+    """Check the model-selected speculative settings."""
     from sglang.srt.arg_groups.model_override_base import attention_backends_of
 
-    algorithm = cfg.speculative_algorithm
-    if algorithm not in ("EAGLE", "EAGLE3", "STANDALONE"):
-        raise NotImplementedError(
-            f"MLU does not support {algorithm} speculative decoding."
-        )
     steps = cfg.speculative_num_steps
     if steps < 1:
         raise ValueError("MLU speculative decoding requires positive num_steps.")
