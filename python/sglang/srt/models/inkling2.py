@@ -18,7 +18,7 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.utils.looped_layers import LoopedLayerList
+from sglang.srt.layers.utils.looped_layers import with_loop_plan
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -471,7 +471,7 @@ class Inkling2CausalLLM(nn.Module):
         self.layers = (
             nn.ModuleList(layers)
             if plan is None
-            else LoopedLayerList(layers, plan=plan, execution=_Inkling2LoopExecution())
+            else with_loop_plan(layers, plan, _Inkling2LoopExecution())
         )
         self.attn_res = Inkling2AttnRes(
             config.num_hidden_layers,

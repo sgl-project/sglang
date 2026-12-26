@@ -23,9 +23,9 @@ import torch
 from sglang.srt.configs.loop_plan import LoopPlan
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.looped_layers import (
-    LoopedLayerList,
     LoopExecution,
     StackLoop,
+    with_loop_plan,
     with_loop_windows,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -132,7 +132,7 @@ def make_layers(
             ]
         )
     if loop_plan is not None:
-        modules = LoopedLayerList(modules, plan=loop_plan, execution=loop_execution)
+        modules = with_loop_plan(modules, loop_plan, loop_execution)
     elif loop is not None:
         modules = with_loop_windows(
             modules,

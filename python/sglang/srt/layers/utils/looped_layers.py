@@ -249,9 +249,34 @@ def with_loop_windows(
     )
     if not windows:
         return modules
-    return LoopedLayerList(
-        list(modules), windows=windows, rule=loop.rule, contract=loop.contract
-    )
+    loops = []
+    for window in windows:
+        width = window.end - window.start
+        # All replays of a window, including cache refreshes, reuse its slots.
+        loops.append(
+            BoundLoop(
+                plan=build_loop_plan(width, 0, width, 1),
+                execution=_WindowExecution(loop.rule, window),
+                offset=window.start,
+                calls=_LayerCalls(
+                    _window_signature(modules, window),
+                    loop.rule.should_loop,
+                    loop.contract,
+                ),
+            )
+        )
+    return LoopedLayerList(modules, loops)
+
+
+def with_loop_plan(
+    layers: Sequence[torch.nn.Module],
+    plan: LoopPlan,
+    execution: LoopExecution[_State] | None = None,
+) -> LoopedLayerList[_State]:
+    """Bind one explicit plan over the entire physical stack."""
+    if execution is None:
+        execution = SequentialLoopExecution()
+    return LoopedLayerList(layers, (BoundLoop(plan=plan, execution=execution),))
 
 
 class _CallSignature:
@@ -274,12 +299,86 @@ class _CallSignature:
         return args, {**kwargs, "hidden_states": hidden_states}
 
 
-class _BoundLoop(msgspec.Struct, Generic[_State], frozen=True):
+def _window_signature(
+    layers: Sequence[torch.nn.Module], window: LoopWindow
+) -> _CallSignature:
+    signatures = {
+        inspect.signature(layers[index].forward)
+        for index in range(window.start, window.end)
+    }
+    if len(signatures) != 1:
+        raise NotImplementedError(
+            f"loop window [{window.start}, {window.end}) mixes decoder-layer "
+            f"forward signatures: {sorted(map(str, signatures))}"
+        )
+    return _CallSignature(signatures.pop())
+
+
+class _LayerCalls(msgspec.Struct, frozen=True):
+    """Adapt the original decoder call signature to the per-visit callback."""
+
+    signature: _CallSignature
+    should_loop: Callable[[ForwardBatch], bool]
+    contract: LayerCallContract
+
+    def invoke(
+        self,
+        stack: LoopedLayerList,
+        loop: BoundLoop,
+        index: int,
+        args: tuple,
+        kwargs: dict,
+    ) -> torch.Tensor:
+        arguments = self.signature.arguments(args, kwargs)
+        forward_batch = arguments["forward_batch"]
+        if not self.should_loop(forward_batch):
+            return stack.physical(index)(*args, **kwargs)
+        self._check_layer_independent(arguments)
+        hidden_states = arguments["hidden_states"]
+        if index != loop.offset:
+            # The window ran whole at its first call site.
+            return hidden_states
+
+        def run_layer(layer, visit, state):
+            call_args, call_kwargs = self.signature.with_hidden_states(
+                args, kwargs, state
+            )
+            output = layer(*call_args, **call_kwargs)
+            if isinstance(output, (tuple, list)):
+                raise NotImplementedError(
+                    f"layer {loop.offset + visit.layer_id} returned a {type(output).__name__}; "
+                    "a looped layer must return only its hidden states"
+                )
+            return output
+
+        return loop.run(
+            stack, hidden_states, forward_batch=forward_batch, run_layer=run_layer
+        )
+
+    def _check_layer_independent(self, arguments: Dict[str, Any]) -> None:
+        given = [
+            name
+            for name in self.contract.per_layer_args
+            if arguments.get(name) is not None
+        ]
+        if given:
+            raise NotImplementedError(
+                f"a looped forward does not support the per-layer arguments {given} "
+                "(auxiliary hidden-state capture, for example)"
+            )
+
+
+class BoundLoop(msgspec.Struct, Generic[_State], frozen=True):
     """A local plan and its policy, bound once to a physical layer range."""
 
     plan: LoopPlan
     execution: LoopExecution[_State]
     offset: int = 0
+    calls: _LayerCalls | None = None
+
+    @property
+    def depth(self) -> int:
+        return len(self.plan.prelude) + len(self.plan.passes[0]) + len(self.plan.coda)
 
     def run(
         self,
@@ -337,47 +436,29 @@ class LoopedLayerList(torch.nn.ModuleList, Generic[_State]):
     def __init__(
         self,
         layers: Sequence[torch.nn.Module],
-        *,
-        plan: LoopPlan | None = None,
-        execution: LoopExecution[_State] | None = None,
-        windows: Tuple[LoopWindow, ...] = (),
-        rule: LoopRule | None = None,
-        contract: LayerCallContract | None = None,
+        loops: Sequence[BoundLoop[_State]],
     ):
         super().__init__(layers)
+        self._loops = tuple(loops)
         self._window_of = {}
-        self._loops = []
-        if plan is not None:
-            if windows or rule is not None or contract is not None:
-                raise ValueError("A native plan cannot intercept layer calls")
-            if len(layers) != len(plan.prelude) + len(plan.passes[0]) + len(plan.coda):
-                raise ValueError(
-                    "Loop plan depth must match the physical decoder stack"
-                )
-            if execution is None:
-                execution = SequentialLoopExecution()
-            if isinstance(execution, torch.nn.Module):
+        if not self._loops:
+            raise ValueError("A looped stack requires a bound loop")
+        for loop in self._loops:
+            if isinstance(loop.execution, torch.nn.Module):
                 raise TypeError("Loop execution must be a non-module policy")
-            self._loops.append(_BoundLoop(plan, execution))
-            return
-
-        if rule is None or contract is None or execution is not None:
-            raise ValueError("Loop windows require a rule and a layer call contract")
-        self._loop_rule = rule
-        self._loop_contract = contract
-        for window in windows:
-            signature = self._window_signature(window)
-            # The rule controls repetitions and cache replays. They share one
-            # local pass even when the rule calls run_pass more than once.
-            width = window.end - window.start
-            loop = _BoundLoop(
-                build_loop_plan(width, 0, width, 1),
-                _WindowExecution(rule, window),
-                window.start,
-            )
-            self._loops.append(loop)
-            for index in range(window.start, window.end):
-                self._window_of[index] = (window, signature, loop)
+            if loop.calls is None:
+                if len(self._loops) != 1 or loop.offset or loop.depth != len(layers):
+                    raise ValueError(
+                        "An explicit loop plan must match the full stack depth"
+                    )
+                continue
+            end = loop.offset + loop.depth
+            if loop.offset < 0 or end > len(layers):
+                raise ValueError("Loop range exceeds the physical stack")
+            for index in range(loop.offset, end):
+                if index in self._window_of:
+                    raise ValueError(f"Overlapping loop ranges at layer {index}")
+                self._window_of[index] = loop
 
     def physical(self, index: int) -> torch.nn.Module:
         return super().__getitem__(index)
@@ -390,23 +471,11 @@ class LoopedLayerList(torch.nn.ModuleList, Generic[_State]):
         run_layer: Callable[[torch.nn.Module, LayerVisit, _State], _State],
     ) -> _State:
         """Drive an explicit plan using the model's per-visit invocation."""
-        if self._window_of or not self._loops:
+        if self._window_of:
             raise RuntimeError("Window loops run through layer indexing")
         return self._loops[0].run(
             self, state, forward_batch=forward_batch, run_layer=run_layer
         )
-
-    def _window_signature(self, window: LoopWindow) -> _CallSignature:
-        signatures = {
-            inspect.signature(self.physical(index).forward)
-            for index in range(window.start, window.end)
-        }
-        if len(signatures) != 1:
-            raise NotImplementedError(
-                f"loop window [{window.start}, {window.end}) mixes decoder-layer "
-                f"forward signatures: {sorted(map(str, signatures))}"
-            )
-        return _CallSignature(signatures.pop())
 
     def __getitem__(self, idx):
         if isinstance(idx, slice):
@@ -426,44 +495,6 @@ class LoopedLayerList(torch.nn.ModuleList, Generic[_State]):
             start = loop.offset + len(loop.plan.prelude)
             ranges.append(f"[{start}, {start + len(loop.plan.passes[0])})")
         return "loop windows: " + ", ".join(ranges)
-
-    def _call_site(self, index: int, args: tuple, kwargs: dict) -> torch.Tensor:
-        window, signature, loop = self._window_of[index]
-        arguments = signature.arguments(args, kwargs)
-        forward_batch = arguments["forward_batch"]
-        if not self._loop_rule.should_loop(forward_batch):
-            return self.physical(index)(*args, **kwargs)
-        self._check_layer_independent(arguments)
-        hidden_states = arguments["hidden_states"]
-        if index != window.start:
-            # The window ran whole at its first call site.
-            return hidden_states
-
-        def run_layer(layer, visit, state):
-            call_args, call_kwargs = signature.with_hidden_states(args, kwargs, state)
-            output = layer(*call_args, **call_kwargs)
-            if isinstance(output, (tuple, list)):
-                raise NotImplementedError(
-                    f"layer {window.start + visit.layer_id} returned a {type(output).__name__}; "
-                    "a looped layer must return only its hidden states"
-                )
-            return output
-
-        return loop.run(
-            self, hidden_states, forward_batch=forward_batch, run_layer=run_layer
-        )
-
-    def _check_layer_independent(self, arguments: Dict[str, Any]) -> None:
-        given = [
-            name
-            for name in self._loop_contract.per_layer_args
-            if arguments.get(name) is not None
-        ]
-        if given:
-            raise NotImplementedError(
-                f"a looped forward does not support the per-layer arguments {given} "
-                "(auxiliary hidden-state capture, for example)"
-            )
 
 
 class LayerCallSite:
@@ -486,7 +517,8 @@ class LayerCallSite:
         return self._stack.physical(self._index)
 
     def __call__(self, *args, **kwargs) -> torch.Tensor:
-        return self._stack._call_site(self._index, args, kwargs)
+        loop = self._stack._window_of[self._index]
+        return loop.calls.invoke(self._stack, loop, self._index, args, kwargs)
 
     def __getattr__(self, name: str):
         if name in LayerCallSite.__slots__:
@@ -502,6 +534,7 @@ class LayerCallSite:
 
 
 __all__ = [
+    "BoundLoop",
     "LayerCallContract",
     "LayerCallSite",
     "LoopExecution",
@@ -513,5 +546,6 @@ __all__ = [
     "StackLoop",
     "loopable_call_contract",
     "plan_local_windows",
+    "with_loop_plan",
     "with_loop_windows",
 ]
