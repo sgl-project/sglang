@@ -214,6 +214,9 @@ impl TryFrom<api::SamplingParams> for SamplingParams {
             ebnf: p.ebnf,
             structural_tag: p.structural_tag,
             ignore_eos: p.ignore_eos.unwrap_or(defaults.ignore_eos),
+            stop_token_ids_only: p
+                .stop_token_ids_only
+                .unwrap_or(defaults.stop_token_ids_only),
             skip_special_tokens: p
                 .skip_special_tokens
                 .unwrap_or(defaults.skip_special_tokens),
