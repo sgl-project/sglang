@@ -6,6 +6,7 @@ import copy
 import errno
 import hashlib
 import logging
+import math
 import mmap
 import os
 import sys
@@ -1487,10 +1488,13 @@ class ShmPointerMMData:
         shm = shared_memory.SharedMemory(
             create=True, size=nbytes, name=make_shm_name("mm")
         )
+        dst = None
         try:
-            dst = torch.frombuffer(shm.buf, dtype=torch.uint8)
+            dst = torch.frombuffer(shm.buf, dtype=torch.uint8, count=nbytes)
             dst.copy_(tensor.view(torch.uint8).reshape(-1))
+            dst = None
         except BaseException:
+            dst = None
             shm.close()
             shm.unlink()
             raise
@@ -1605,7 +1609,10 @@ class ShmPointerMMData:
         tensor = None
         try:
             handle = shared_memory.SharedMemory(name=self.shm_name)
-            tensor = torch.frombuffer(handle.buf, dtype=self.dtype)
+            # Segments may be rounded up to OS page size (e.g. 16 KiB on macOS).
+            tensor = torch.frombuffer(
+                handle.buf, dtype=self.dtype, count=math.prod(self.shape)
+            )
             self.tensor = tensor.reshape(self.shape)
             self._shm_handle = handle
         except Exception as error:

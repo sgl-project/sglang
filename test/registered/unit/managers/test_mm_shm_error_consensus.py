@@ -341,6 +341,37 @@ class TestShmStorageOwnership(unittest.TestCase):
                 gc.collect()
                 self.assertTrue(torch.equal(view, source[:, ::2, ::2]))
 
+    def test_receiver_ignores_page_rounded_segment_padding(self):
+        """Materializing from a page-rounded segment must return only the logical tensor."""
+        for dtype in [torch.uint8, torch.float32, torch.bfloat16]:
+            with self.subTest(dtype=dtype):
+                source = torch.arange(3 * 13 * 19).to(dtype).reshape(3, 13, 19)
+                nbytes = source.numel() * source.element_size()
+                segment = shared_memory.SharedMemory(create=True, size=16384)
+                pointer = None
+                dst = None
+                try:
+                    pointer = ShmPointerMMData(source)
+                    pointer.close_and_unlink()
+                    dst = torch.frombuffer(segment.buf, dtype=torch.uint8)
+                    dst[:nbytes].copy_(source.view(torch.uint8).reshape(-1))
+                    dst[nbytes:].fill_(0xFF)
+                    dst = None
+                    pointer.shm_name = segment.name
+                    received = pickle.loads(pickle.dumps(pointer)).materialize()
+                    self.assertEqual(received.dtype, dtype)
+                    self.assertEqual(received.shape, source.shape)
+                    self.assertTrue(torch.equal(received, source))
+                finally:
+                    dst = None
+                    if pointer is not None:
+                        pointer.close_and_unlink()
+                    segment.close()
+                    try:
+                        segment.unlink()
+                    except FileNotFoundError:
+                        pass
+
 
 class TestInlineFallbackSize(CustomTestCase):
     def test_exhausted_shm_sends_each_view_at_its_logical_size(self):
