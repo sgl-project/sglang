@@ -10,6 +10,7 @@ from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
+    can_use_qwen38_gdn_prefill_prologue,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
@@ -17,6 +18,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
+    qwen38_gdn_prefill_prologue,
 )
 from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_conv_window,
@@ -87,6 +89,9 @@ _is_hip = is_hip()
 # Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
 _REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
 _use_aiter = use_aiter()
+_enable_qwen38_gdn_prefill_prologue = (
+    _is_hip and envs.SGLANG_QWEN38_GDN_PREFILL_PROLOGUE_FUSION.get()
+)
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
@@ -106,12 +111,22 @@ if is_cuda() or is_hip() or is_xpu():
 MAX_FUSED_QKV_SPLIT_DIM = 8192
 _fused_decode_proj_conv_logged = False
 _fused_decode_proj_conv_fallback_logged = False
+_qwen38_prefill_prologue_logged = False
 _fused_decode_proj_conv_layers_logged: set[int] = set()
 _fused_decode_real_tensor_verified_layers: set[int] = set()
 _fused_decode_log_layer_hits = envs.SGLANG_GDN_DECODE_FUSION_LOG_LAYER_HITS.get()
 _fused_decode_verify_real_tensors = (
     envs.SGLANG_GDN_DECODE_FUSION_VERIFY_REAL_TENSORS.get()
 )
+
+
+def _log_qwen38_prefill_prologue_once(*, eligible: bool, reason: str) -> None:
+    global _qwen38_prefill_prologue_logged
+    if _qwen38_prefill_prologue_logged:
+        return
+    status = "enabled" if eligible else f"disabled ({reason})"
+    rank0_log(f"Qwen3.8 fused GDN prefill prologue: {status}.")
+    _qwen38_prefill_prologue_logged = True
 
 
 class GDNMISBatchTensors(msgspec.Struct, frozen=True):
@@ -532,6 +547,10 @@ class GDNKernelDispatcher:
             f"verify={self.verify_kernel.__class__.__name__} "
             f"packed_decode={self.supports_packed_decode}"
         )
+
+    @property
+    def extend_supports_fused_raw_qk(self) -> bool:
+        return self.extend_kernel.supports_fused_raw_qk_prefill
 
     @property
     def extend_uses_state_checkpoints(self) -> bool:
@@ -1505,6 +1524,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return metadata.prefill_state_staging
 
+    @staticmethod
+    def _prefill_has_initial_state(forward_batch: ForwardBatch) -> torch.Tensor:
+        """Per row: whether the conv resumes from the stored state."""
+        has_initial_state = forward_batch.extend_prefix_lens > 0
+        retained = getattr(forward_batch, "retained_recurrent_state", None)
+        if retained is not None:
+            has_initial_state = has_initial_state | retained
+        return has_initial_state
+
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1521,17 +1549,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
-        has_initial_state = forward_batch.extend_prefix_lens > 0
-        retained = getattr(forward_batch, "retained_recurrent_state", None)
-        if retained is not None:
-            has_initial_state = has_initial_state | retained
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
             activation=layer.activation,
             conv_states=conv_states,
-            has_initial_state=has_initial_state,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
@@ -1543,6 +1567,54 @@ class GDNAttnBackend(MambaAttnBackendBase):
         layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+
+    def _fused_prefill_prologue(
+        self,
+        layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        *,
+        needs_state_gather: bool,
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """Run the fused Qwen3.8 Conv1D/QKV/gate producer, or None if ineligible."""
+        forward_metadata = self.forward_metadata
+        if not (
+            _enable_qwen38_gdn_prefill_prologue
+            and is_gfx95_supported()
+            and self.kernel_dispatcher.extend_supports_fused_raw_qk
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not get_memory().enable_page_major_kv_layout
+            and not needs_state_gather
+            and not forward_metadata.has_mamba_track_mask
+            and forward_metadata.conv_block_table is None
+        ):
+            return None
+        # The producer reads the channel-major (dim, seq) view causal_conv1d_fn takes.
+        prologue_args = (
+            mixed_qkv.transpose(0, 1),
+            layer.conv_weights,
+            layer.bias,
+            conv_states,
+            forward_metadata.query_start_loc,
+            forward_batch.extend_seq_lens_cpu,
+            cache_indices,
+            self._prefill_has_initial_state(forward_batch),
+            layer.A_log,
+            a,
+            b,
+            layer.dt_bias,
+            layer.activation,
+        )
+        eligible, reason = can_use_qwen38_gdn_prefill_prologue(*prologue_args)
+        _log_qwen38_prefill_prologue_once(eligible=eligible, reason=reason)
+        if not eligible:
+            return None
+        # q and k leave the producer L2-normalized: the chunk scan skips its own norm.
+        return qwen38_gdn_prefill_prologue(*prologue_args)
 
     @staticmethod
     def _split_prefill_qkv(
@@ -1676,15 +1748,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ssm_states,
         cache_indices,
         query_start_loc,
+        *,
+        prologue: Optional[tuple[torch.Tensor, ...]] = None,
         **kwargs,
     ):
-        """Run non-verify prefill; platform subclasses may override this path."""
+        """Run non-verify prefill; platform subclasses may override this path.
+
+        ``prologue`` is the fused Qwen3.8 producer's (q, k, v, g, beta); with it,
+        ``mixed_qkv`` has not been convolved or split, and q and k are L2-normalized.
+        """
         forward_metadata = self.forward_metadata
-        query, key, value = self._split_eager_qkv(layer, mixed_qkv)
-        if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
-            g = beta = None
+        kernel_kwargs = {}
+        if prologue is not None:
+            query, key, value, g, beta = prologue
+            kernel_kwargs["use_qk_l2norm_in_kernel"] = False
         else:
-            g, beta = self._prefill_gates(layer, a, b)
+            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
+            if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+                g = beta = None
+            else:
+                g, beta = self._prefill_gates(layer, a, b)
         needs_track_state = (
             forward_metadata.has_mamba_track_mask
             and forward_metadata.track_ssm_h_src is not None
@@ -1725,6 +1808,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             track_chunk_idx=forward_metadata.track_chunk_idx
             if h_track_buf is not None
             else None,
+            **kernel_kwargs,
         )
         return (*result, h_track_buf)
 
@@ -1822,6 +1906,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
 
+        prologue = None
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
@@ -1853,13 +1938,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mixed_qkv_to_track.to(conv_states.dtype)
                 )
 
-            mixed_qkv = self._convolve_prefill(
+            prologue = self._fused_prefill_prologue(
                 layer,
                 forward_batch,
                 mixed_qkv,
+                a,
+                b,
                 conv_states_contig,
                 state_cache_indices,
+                needs_state_gather=needs_state_gather,
             )
+            if prologue is None:
+                mixed_qkv = self._convolve_prefill(
+                    layer,
+                    forward_batch,
+                    mixed_qkv,
+                    conv_states_contig,
+                    state_cache_indices,
+                )
 
         if is_target_verify:
             query, key, value = self._split_eager_qkv(layer, mixed_qkv)
@@ -1958,6 +2054,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ssm_states_contig,
                 state_cache_indices,
                 query_start_loc,
+                prologue=prologue,
                 **kwargs,
             )
 

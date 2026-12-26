@@ -106,6 +106,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
     _uses_state_checkpoints_override: Optional[bool] = None
 
     @property
+    def supports_fused_raw_qk_prefill(self) -> bool:
+        # The gfx950 Gluon chunk prefill (opt-in) normalizes q/k in-kernel and writes the
+        # packed checkpoints; the fused producer's normalized q/k go to the FLA kernel.
+        return not _gfx950_gdn_prefill_enabled()
+
+    @property
     def uses_state_checkpoints(self) -> bool:
         # The gfx950 Gluon prefill writes prefix-cache states as packed checkpoints
         # (maybe_build_flashinfer_checkpoint_plan) instead of per-chunk states.
