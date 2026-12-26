@@ -2391,6 +2391,9 @@ class Envs:
         True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
     )
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
+    # Opt in to the SM90 BF16 QSA prefill fast path for head profiles outside
+    # PREFILL_HEAD_PROFILES that still satisfy is_supported_prefill_head_profile().
+    SGLANG_QSA_SM90_ALLOW_UNVALIDATED_PROFILES = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank
     # scoring every row. Identical to the replicated path under fp32 logits;
