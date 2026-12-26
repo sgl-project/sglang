@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import importlib
 import json
 import logging
 import math
@@ -31,13 +32,104 @@ _is_hip = is_hip()
 
 _CUDA_HOST_REGISTERED_RANGES_ATTR = "_sglang_cuda_host_registered_ranges"
 _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
+_HOST_INDEX_HOOKS = (
+    "reserve_host_indices",
+    "release_host_indices",
+    "reset_host_indices",
+    "translate_host_indices",
+)
+
+
+def load_storage_backend_extra_config(extra_config: str | None) -> dict:
+    """Parse --hicache-storage-backend-extra-config: inline JSON, or
+    ``@path`` to a .json / .toml / .yaml file."""
+    if not extra_config:
+        return {}
+    if not extra_config.startswith("@"):
+        return json.loads(extra_config)
+    path = extra_config[1:]
+    ext = os.path.splitext(path)[1].lower()
+    with open(path, "rb" if ext == ".toml" else "r") as f:
+        if ext == ".json":
+            return json.load(f)
+        if ext == ".toml":
+            import tomllib
+
+            return tomllib.load(f)
+        if ext in (".yaml", ".yml"):
+            import yaml
+
+            return yaml.safe_load(f)
+    raise ValueError(f"Unsupported config file {path} (config format: {ext})")
 
 
 class HostTensorAllocator:
+    """Allocates the tensors that back HiCache host pools.
+
+    A subclass may own that memory (e.g. a node-shared arena supplied by a
+    storage backend through ``"allocator": "external"``). It then overrides
+    the attributes and hooks below; the defaults keep the ordinary behavior.
+
+    ``reserve_host_indices`` must give the same answer on every rank that
+    shares a host radix tree (attention TP / CP and PP ranks), because those
+    ranks commit identical host allocations. HiCacheController rejects an
+    allocator that overrides it when such ranks exist.
+    """
+
+    # The allocator pins its memory for device transfers itself, so the pool
+    # must not cudaHostRegister it.
+    registers_host_memory = False
+    # The memory is not this rank's (e.g. a node-shared arena): --hicache-size
+    # caps the pages a pool holds and the host-RAM budget check is skipped.
+    external_backing = False
+
     def __init__(self):
         """Initialize the HostTensorAllocator."""
         self.dtype = None
         self.dims = None
+
+    def reserve_host_indices(self, pool, indices: torch.Tensor) -> bool:
+        """Back ``indices`` before ``pool.alloc`` hands them out.
+
+        False makes ``alloc`` return None, as when the pool itself is full;
+        the caller then evicts and retries.
+        """
+        return True
+
+    def release_host_indices(self, pool, indices: torch.Tensor) -> None:
+        """``pool`` is freeing ``indices``. Called before the pool marks them
+        free, so a raise leaves the pool unchanged."""
+
+    def reset_host_indices(self, pool) -> None:
+        """``pool`` was cleared."""
+
+    def translate_host_indices(self, pool, host_indices: torch.Tensor) -> torch.Tensor:
+        """Map ``pool``'s host token indices to rows of the tensor ``allocate``
+        returned. Applied to L2 transfers (``prepare_transfer_indices``); a
+        storage backend paired with a remapping allocator must translate its
+        own page accesses (``HiCacheStorage.translates_host_indices``)."""
+        return host_indices
+
+    @property
+    def remaps_host_indices(self) -> bool:
+        return (
+            type(self).translate_host_indices
+            is not HostTensorAllocator.translate_host_indices
+        )
+
+    @property
+    def uses_host_index_hooks(self) -> bool:
+        return any(
+            getattr(type(self), name) is not getattr(HostTensorAllocator, name)
+            for name in _HOST_INDEX_HOOKS
+        )
+
+    @property
+    def reserves_host_indices(self) -> bool:
+        return (
+            type(self).reserve_host_indices
+            is not HostTensorAllocator.reserve_host_indices
+        )
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
@@ -131,6 +223,8 @@ def _get_allocator_class_from_storage(
         return UMBPHostTensorAllocator
     if allocator_type == "shm":
         return ShmHostTensorAllocator
+    if allocator_type == "external":
+        return _external_host_allocator_class(_storage_extra_config())
     if allocator_type == "tensorcast":
         from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
             tensorcast_host_allocator_class_from_runtime,
@@ -161,6 +255,8 @@ def get_allocator_from_storage(allocator_type):
                 exc,
             )
             return HostTensorAllocator()
+    if allocator_type == "external":
+        return _external_host_allocator()
     if allocator_type == "tensorcast":
         try:
             from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
@@ -176,6 +272,42 @@ def get_allocator_from_storage(allocator_type):
     return _get_allocator_class_from_storage(allocator_type)()
 
 
+def _storage_extra_config() -> dict:
+    config = load_storage_backend_extra_config(
+        get_memory().hicache_storage_backend_extra_config
+    )
+    return config if isinstance(config, dict) else {}
+
+
+def _external_host_allocator_class(config: dict) -> type[HostTensorAllocator]:
+    module_path = config.get("allocator_module")
+    if not module_path:
+        raise ValueError(
+            'hicache storage extra config sets "allocator": "external" '
+            'without "allocator_module"'
+        )
+    module = importlib.import_module(module_path)
+    cls = getattr(module, config.get("allocator_class", "HostArenaAllocator"))
+    if not (isinstance(cls, type) and issubclass(cls, HostTensorAllocator)):
+        raise TypeError(f"{module_path}.{cls!r} must subclass HostTensorAllocator")
+    return cls
+
+
+def _external_host_allocator() -> HostTensorAllocator:
+    """Host allocator supplied by a dynamic storage backend.
+
+    Selected with ``"allocator": "external"`` in the storage extra config, plus
+    ``"allocator_module"`` and optionally ``"allocator_class"`` (default
+    ``HostArenaAllocator``). The class is called with the extra config dict.
+
+    Such an allocator may back host pools with memory the storage backend owns
+    (e.g. a node-shared arena) by overriding the attributes and hooks of
+    ``HostTensorAllocator``.
+    """
+    config = _storage_extra_config()
+    return _external_host_allocator_class(config)(config)
+
+
 def get_allocator_type() -> str:
     """The host-allocator kind the published HiCache configuration asks for."""
 
@@ -183,14 +315,9 @@ def get_allocator_type() -> str:
     if backend == "shm":
         return "shm"
     if backend == "dynamic":
-        extra_config_str = get_memory().hicache_storage_backend_extra_config
-        if extra_config_str:
-            try:
-                config = json.loads(extra_config_str)
-                if config.get("allocator") == "shm":
-                    return "shm"
-            except Exception:
-                pass
+        allocator = _storage_extra_config().get("allocator")
+        if allocator in ("shm", "external"):
+            return allocator
     return backend or "default"
 
 
@@ -562,7 +689,11 @@ def alloc_with_host_register(
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
-    if pin_memory:
+    if allocator.registers_host_memory:
+        # The allocator pinned its backing itself (possibly shared by several
+        # pools); HostKVCache.destroy() must not unregister this view.
+        setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
+    elif pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
     return buffer
 

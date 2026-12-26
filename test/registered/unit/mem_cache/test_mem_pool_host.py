@@ -623,6 +623,7 @@ class TestHostMemoryBudget(CustomTestCase):
     @staticmethod
     def _hugetlb_allocator(free_bytes):
         return unittest.mock.Mock(
+            external_backing=False,
             free_hugetlb_bytes=unittest.mock.Mock(return_value=free_bytes),
             supports_hugetlb=unittest.mock.Mock(return_value=True),
         )
@@ -802,7 +803,8 @@ class TestHostMemoryBudget(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "SGLANG_HUGEPAGE_SIZE"):
             self._budget_for(
                 unittest.mock.Mock(
-                    supports_hugetlb=unittest.mock.Mock(return_value=True)
+                    external_backing=False,
+                    supports_hugetlb=unittest.mock.Mock(return_value=True),
                 ),
                 "cuda",
                 available=1 << 50,
