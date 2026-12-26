@@ -29,6 +29,8 @@ struct SetMlaKVConcatQParams {
   int64_t stride_rope_bytes;
   int64_t stride_buffer_bytes;
   uint32_t batch_size;
+  // Slot reserved for CUDA-graph padding; writes targeting it are skipped.
+  int64_t reserved_skip_index;
   // Q concat side (bf16, element strides).
   const bf16_t* __restrict__ q_nope;
   const bf16_t* __restrict__ q_rope;
@@ -60,19 +62,23 @@ __global__ void set_mla_kv_concat_q_kernel(const __grid_constant__ SetMlaKVConca
   if (flat_warp < params.batch_size) {
     // --- KV scatter role: one warp per token (16B per lane load / store) ---
     const uint32_t item_id = flat_warp;
-    const auto loc = static_cast<const TLoc*>(params.loc)[item_id];
+    const int64_t loc = static_cast<int64_t>(static_cast<const TLoc*>(params.loc)[item_id]);
 
-    const auto nope_src = pointer::offset(params.k_nope, item_id * params.stride_nope_bytes);
-    const auto rope_src = pointer::offset(params.k_rope, item_id * params.stride_rope_bytes);
+    // Skip the CUDA-graph padding slot without returning: the Q role and the
+    // PDL trigger below must still run for the other warps in this CTA.
+    if (loc != params.reserved_skip_index) {
+      const auto nope_src = pointer::offset(params.k_nope, item_id * params.stride_nope_bytes);
+      const auto rope_src = pointer::offset(params.k_rope, item_id * params.stride_rope_bytes);
 
-    using enum warp::LoadStorePattern::type;
-    const auto nope = warp::load_bytes<kNopeBytes, WARP_UNIFORM_16B>(nope_src);
-    const auto rope = warp::load_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_src);
+      using enum warp::LoadStorePattern::type;
+      const auto nope = warp::load_bytes<kNopeBytes, WARP_UNIFORM_16B>(nope_src);
+      const auto rope = warp::load_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_src);
 
-    const auto nope_dst = pointer::offset(params.kv_buffer, loc * params.stride_buffer_bytes);
-    const auto rope_dst = pointer::offset(nope_dst, kNopeBytes);
-    warp::store_bytes<kNopeBytes, WARP_UNIFORM_16B>(nope_dst, nope);
-    warp::store_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_dst, rope);
+      const auto nope_dst = pointer::offset(params.kv_buffer, loc * params.stride_buffer_bytes);
+      const auto rope_dst = pointer::offset(nope_dst, kNopeBytes);
+      warp::store_bytes<kNopeBytes, WARP_UNIFORM_16B>(nope_dst, nope);
+      warp::store_bytes<kRopeBytes, WARP_UNIFORM_16B>(rope_dst, rope);
+    }
   } else if (flat_warp - params.batch_size < params.num_q_items) {
     // --- Q concat role: one warp per (token, head) row ---
     const uint32_t q_item = flat_warp - params.batch_size;
@@ -129,7 +135,8 @@ struct SetMlaKVConcatQKernel {
       tvm::ffi::TensorView q_nope,
       tvm::ffi::TensorView q_rope,
       tvm::ffi::TensorView q_out,
-      int64_t num_warps_per_block) {
+      int64_t num_warps_per_block,
+      int64_t reserved_skip_index) {
     using namespace host;
 
     auto B = SymbolicSize{"batch_size"};
@@ -242,6 +249,7 @@ struct SetMlaKVConcatQKernel {
         .stride_rope_bytes = S_rope.unwrap() * kDtypeSize,
         .stride_buffer_bytes = S_buf.unwrap() * kDtypeSize,
         .batch_size = batch,
+        .reserved_skip_index = reserved_skip_index,
         .q_nope = static_cast<const bf16_t*>(q_nope.data_ptr()),
         .q_rope = static_cast<const bf16_t*>(q_rope.data_ptr()),
         .q_out = static_cast<bf16_t*>(q_out.data_ptr()),
@@ -310,6 +318,9 @@ struct SetMlaKVConcatQFp8Params {
   // (loc % world == rank) writes. world=1/rank=0 = identity (non-DCP).
   int32_t dcp_world_size;
   int32_t dcp_rank;
+  // VIRTUAL loc reserved for CUDA-graph padding; writes targeting it are
+  // skipped before DCP sharding (a rank>0 physical row 0 is still written).
+  int64_t reserved_skip_index;
   // Q quantize + concat side.
   const bf16_t* __restrict__ q_nope;
   const bf16_t* __restrict__ q_rope;
@@ -357,9 +368,13 @@ __global__ void set_mla_kv_concat_q_fp8_kernel(const __grid_constant__ SetMlaKVC
     // --- KV role: quantize one token's row into smem, TMA-scatter it ---
     const uint32_t item_id = flat_warp;
     const int64_t vloc = static_cast<int64_t>(static_cast<const TLoc*>(params.loc)[item_id]);
+    // Check the VIRTUAL loc before sharding: vloc==0 is the padding slot, but
+    // a rank>0 token (e.g. dcp_world_size=2, dcp_rank=1, vloc=1) legitimately
+    // compacts onto physical row 0 and must not be skipped.
     // DCP ownership: non-owner ranks write nothing for this token (mirrors
     // the triton writer's is_valid mask + loc // world translation).
-    if (vloc % params.dcp_world_size != params.dcp_rank) {
+    if (vloc == params.reserved_skip_index ||
+        vloc % params.dcp_world_size != params.dcp_rank) {
       PDLTriggerSecondary<kUsePDL>();
       return;
     }
@@ -438,7 +453,8 @@ struct SetMlaKVConcatQFp8Kernel {
       tvm::ffi::TensorView q_out,
       int64_t num_warps_per_block,
       int64_t dcp_world_size,
-      int64_t dcp_rank) {
+      int64_t dcp_rank,
+      int64_t reserved_skip_index) {
     using namespace host;
 
     auto B = SymbolicSize{"batch_size"};
@@ -544,6 +560,7 @@ struct SetMlaKVConcatQFp8Kernel {
         .batch_size = batch,
         .dcp_world_size = static_cast<int32_t>(dcp_world_size),
         .dcp_rank = static_cast<int32_t>(dcp_rank),
+        .reserved_skip_index = reserved_skip_index,
         .q_nope = static_cast<const bf16_t*>(q_nope.data_ptr()),
         .q_rope = static_cast<const bf16_t*>(q_rope.data_ptr()),
         .q_out = static_cast<uint8_t*>(q_out.data_ptr()),
