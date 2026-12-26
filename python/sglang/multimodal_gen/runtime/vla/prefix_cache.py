@@ -27,6 +27,26 @@ class PrefixContext:
     cache_key_digest: str | None = None
 
 
+def _compact_prefix_kv(
+    keys: torch.Tensor, values: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Avoid pinning a fused QKV projection through the cached V view."""
+    if torch.compiler.is_compiling():
+        return keys, values
+
+    storage = values.untyped_storage()
+    if storage.nbytes() <= values.nbytes:
+        return keys, values
+
+    # RoPE normally gives K its own storage. If K still aliases V, copying
+    # only V would retain the original allocation and add a second one.
+    if keys.untyped_storage().data_ptr() == storage.data_ptr():
+        if storage.nbytes() <= keys.nbytes + values.nbytes:
+            return keys, values
+        keys = keys.clone(memory_format=torch.contiguous_format)
+    return keys, values.clone(memory_format=torch.contiguous_format)
+
+
 class VLADensePrefixCache:
     """a lightweight and naive dense per-layer K/V container for prefix fill and suffix attention.
 
@@ -75,7 +95,8 @@ class VLADensePrefixCache:
             )
 
         if layer_idx == len(self.layers):
-            self.layers.append((key_states, value_states, None))
+            cached_keys, cached_values = _compact_prefix_kv(key_states, value_states)
+            self.layers.append((cached_keys, cached_values, None))
             return key_states, value_states
         if layer_idx > len(self.layers):
             raise IndexError(f"Invalid VLA prefix cache layer: {layer_idx}")
