@@ -60,6 +60,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
+from sglang.srt.mem_cache.draft_kv_budget import draft_window_at_full_capacity
 from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retire_interval,
     window_retirement,
@@ -158,6 +159,58 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     if cell_size is None or int(cell_size) <= 0:
         return 0
     return int(cell_size) * kvc.dflash_draft_loc_space_scale
+
+
+def _dspark_hybrid_draft_cell_sizes(
+    kvc: KVCacheConfigurator, cell_size: int, *, unified_virtual_ids: bool
+) -> tuple[int, int]:
+    """Split a DSPARK draft's bytes/token into what its pool holds per full token
+    and what it holds per sliding-window token, priced as the pool is built;
+    (cell_size, 0) when the draft is not a split full/window pool."""
+    unsplit = (cell_size, 0)
+    if (
+        not _is_hip
+        or not envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.get()
+        or not kvc.spec_algorithm.is_dspark()
+        or kvc.dflash_draft_loc_space_scale != 1
+    ):
+        return unsplit
+    aux = kvc.spec_aux_config
+    draft = aux.draft_model_config
+    num_layers = aux.dflash_draft_num_layers or 0
+    if draft is None or draft.attention_arch != AttentionArch.MHA:
+        return unsplit
+    full = set(draft.full_attention_layer_ids or ())
+    window = set(draft.swa_attention_layer_ids or ())
+    if (
+        not full
+        or not window
+        or full & window
+        or (full | window) != set(range(num_layers))
+    ):
+        return unsplit
+    tp_size = kvc.draft_attn_tp_size
+    full_row = draft.get_num_kv_heads(tp_size) * (draft.head_dim + draft.v_head_dim)
+    # Only the compress layouts hand their window layers a geometry of their own.
+    window_row = full_row
+    if draft.is_hybrid_swa_compress:
+        window_row = draft.get_swa_num_kv_heads(tp_size) * (
+            draft.swa_head_dim + draft.swa_v_head_dim
+        )
+    # cell_size is uniform over the layers, which also carries the KV dtype.
+    dtype_size, remainder = divmod(cell_size, num_layers * full_row)
+    if remainder:
+        return unsplit
+    full_bytes = dtype_size * full_row * len(full)
+    window_bytes = dtype_size * window_row * len(window)
+    # A DSPARK draft runs every layer of its checkpoint, so it never owns a depth.
+    if draft_window_at_full_capacity(
+        owns_its_depth=False,
+        swa_full_capacity=False,
+        unified_virtual_ids=unified_virtual_ids,
+    ):
+        return full_bytes + window_bytes, 0
+    return full_bytes, window_bytes
 
 
 def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
@@ -1324,6 +1377,14 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._draft_follows_swa:
             self._draft_swa_cell_size = self._draft_cell_size
             self._draft_cell_size = 0
+        elif self._draft_cell_size and self._full_layers_num:
+            self._draft_cell_size, self._draft_swa_cell_size = (
+                _dspark_hybrid_draft_cell_sizes(
+                    kvc,
+                    self._draft_cell_size,
+                    unified_virtual_ids=self._enable_unified_memory,
+                )
+            )
 
         self._recompute_cell_size()
 

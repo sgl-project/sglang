@@ -11,6 +11,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def draft_window_at_full_capacity(
+    *, owns_its_depth: bool, swa_full_capacity: bool, unified_virtual_ids: bool
+) -> bool:
+    """Whether a hybrid draft's window pool holds a row per full-pool id: the one
+    rule the draft pool builder and the target's draft budget both follow."""
+    has_window_layers = not owns_its_depth or swa_full_capacity
+    return swa_full_capacity or (unified_virtual_ids and has_window_layers)
+
+
 def resolve_dflash_draft_cell_size(
     *,
     draft_model_config: ModelConfig,
