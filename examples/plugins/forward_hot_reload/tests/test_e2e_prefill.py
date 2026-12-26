@@ -5,11 +5,9 @@ backend named by --cuda-graph-backend-prefill in the server args. It should
 run on an isolated engine with a supported model/backend and only after the
 correctness and allocator implications are understood.
 
-The candidate's layer forward adds valid matmuls on prefill (EXTEND) only and
-logs, with its rank, only when it runs eagerly or is being captured: every rank
-must log a captured EXTEND call, and a replayed candidate graph makes a prefill
-slower by about that work without logging. One candidate instead raises a
-Python exception while one prefill shape is captured, so every rank rolls back.
+Each rank captures an increment in the EXTEND graph. Only replay executes
+the increment. One candidate raises while capturing a prefill shape, so
+every rank rolls back.
 """
 
 from __future__ import annotations
@@ -22,13 +20,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-
-import pytest
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL") != "1",
-    reason="experimental GPU BREAKABLE test requires explicit opt-in",
-)
 
 SAMPLING = {"temperature": 0, "max_new_tokens": 8}
 ONE_TOKEN = {"temperature": 0, "max_new_tokens": 1}
@@ -47,50 +38,74 @@ PROMPTS = [
     "The capital of France is",
     "Count from one to ten",
 ]
-WORK_N, WORK_K = 4096, 128
+CHECK_REPLAYS = "plugin_test_prefill_replays"
 
 CANDIDATE = """
 import functools
+
 import torch
 import torch.distributed as dist
 
+from {module} import _install_replay_check
+
 LOG = {log!r}
-N, K = {n}, {k}
 # Capturing this many prefill tokens raises; 0 never does.
 RAISE_AT = {raise_at}
 
-def _mode(args, kwargs):
-    for value in list(args) + list(kwargs.values()):
-        mode = getattr(value, "forward_mode", None)
-        if mode is not None:
-            return getattr(mode, "name", str(mode))
-    return "NONE"
-
 def make_forward(original):
-    @functools.wraps(original)
-    def forward(*args, **kwargs):
-        return original(*args, **kwargs)
-    return forward
+    return original
 
 def make_layer_forward(original):
-    a = torch.full((N, N), 1e-3, device="cuda", dtype=torch.bfloat16)
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    counter = torch.zeros(2, dtype=torch.int32, device="cuda")
+    _install_replay_check(rank, counter)
 
     @functools.wraps(original)
-    def forward(input_ids, *args, **kwargs):
-        mode = _mode(args, kwargs)
+    def forward(input_ids, positions, forward_batch, *args, **kwargs):
+        mode = forward_batch.forward_mode.name
         capturing = torch.cuda.is_current_stream_capturing()
-        if capturing and mode == "EXTEND" and input_ids.shape[0] == RAISE_AT:
-            raise RuntimeError("the candidate refuses this capture")
+        if capturing and mode == "EXTEND":
+            if input_ids.shape[0] == RAISE_AT:
+                raise RuntimeError(f"injected EXTEND failure [tokens={{RAISE_AT}}, rank={{rank}}]")
+            counter[0].add_(1)
+            counter[1].fill_(input_ids.shape[0])
         kind = "capture" if capturing else "eager"
-        rank = dist.get_rank() if dist.is_initialized() else 0
         with open(LOG, "a") as f:
             f.write(f"{{kind}} {{mode}} {{rank}}\\n")
-        if mode in ("EXTEND", "MIXED"):
-            for _ in range(K):
-                torch.matmul(a, a)
-        return original(input_ids, *args, **kwargs)
+        return original(input_ids, positions, forward_batch, *args, **kwargs)
     return forward
 """
+
+
+def _server_args(args, *, cuda):
+    if cuda and not any(arg.split("=")[0] == "--attention-backend" for arg in args):
+        return [*args, "--attention-backend", "flashinfer"]
+    return args
+
+
+def _install_replay_check(rank, counter):
+    """Keep the device counter readable on the test engine after restore."""
+    import sglang_forward_hot_reload as plugin
+    import torch
+    from sglang_forward_hot_reload import forward_hot_reload
+
+    previous = 0
+
+    def check(scheduler, expected=None, bucket=None):
+        nonlocal previous
+        torch.cuda.synchronize()
+        count, shape = counter.tolist()
+        delta, previous = count - previous, count
+        if expected is not None and delta != expected:
+            raise AssertionError(f"rank {rank} replayed {delta}, expected {expected}")
+        if bucket is not None and shape != bucket:
+            raise AssertionError(
+                f"rank {rank} replayed shape {shape}, expected {bucket}"
+            )
+
+    # Only the opt-in candidate installs this read-only RPC in its worker.
+    forward_hot_reload.check_prefill_replays = check
+    plugin.RPC_METHOD_TO_HANDLER[CHECK_REPLAYS] = "check_prefill_replays"
 
 
 def _free_gpu_bytes(engine):
@@ -103,41 +118,32 @@ def _free_gpu_bytes(engine):
     ]
 
 
-def _generate(engine):
-    answers = []
-    for prompt in PROMPTS:
-        engine.flush_cache()
-        answers.append(engine.generate(prompt, SAMPLING)["text"])
-    return answers
+def _request(engine, expected, bucket=None, **kwargs):
+    flushed = engine.flush_cache()
+    assert flushed.success, f"flush_cache failed: {flushed.message}"
+    if expected is not None:
+        engine.collective_rpc(CHECK_REPLAYS)
+    started = time.perf_counter()
+    result = engine.generate(**kwargs)
+    elapsed = (time.perf_counter() - started) * 1000
+    if expected is not None:
+        engine.collective_rpc(CHECK_REPLAYS, expected=expected, bucket=bucket)
+    return result, elapsed
 
 
-def _prefill_ms(engine, reps=5):
-    samples = []
-    for _ in range(reps):
-        for prompt in PROMPTS:
-            engine.flush_cache()
-            started = time.perf_counter()
-            engine.generate(prompt, ONE_TOKEN)
-            samples.append((time.perf_counter() - started) * 1000)
-    return statistics.median(samples)
+def _generate(engine, expected=None):
+    return [
+        _request(engine, expected, prompt=prompt, sampling_params=SAMPLING)[0]["text"]
+        for prompt in PROMPTS
+    ]
 
 
-def _work_ms():
-    """The candidate's added prefill work, timed on this process's GPU."""
-    import torch
-
-    a = torch.full((WORK_N, WORK_N), 1e-3, device="cuda", dtype=torch.bfloat16)
-    for _ in range(4):
-        torch.matmul(a, a)
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    torch.cuda.synchronize()
-    start.record()
-    for _ in range(WORK_K):
-        torch.matmul(a, a)
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end)
+def _prefill_ms(engine, expected=None, reps=5):
+    return statistics.median(
+        _request(engine, expected, prompt=prompt, sampling_params=ONE_TOKEN)[1]
+        for _ in range(reps)
+        for prompt in PROMPTS
+    )
 
 
 def _lines(log):
@@ -166,10 +172,15 @@ class TestPrefillEndToEnd(unittest.TestCase):
         from sglang.srt.server_args import prepare_server_args
 
         cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
         cls.log = Path(cls.tmp.name) / "calls.log"
-        args = ["--model-path", MODEL, *json.loads(ARGS)]
+        args = _server_args(
+            ["--model-path", MODEL, *json.loads(ARGS)],
+            cuda=torch.version.cuda is not None,
+        )
         cls.backend = args[args.index("--cuda-graph-backend-prefill") + 1]
         cls.engine = sgl.Engine(server_args=prepare_server_args(args))
+        cls.addClassCleanup(cls.engine.shutdown)
         # Some models do not repeat their greedy tokens between runs of the
         # unmodified engine; then only the other checks apply.
         cls.baseline = _generate(cls.engine)
@@ -177,18 +188,10 @@ class TestPrefillEndToEnd(unittest.TestCase):
         print("bcg_baseline", json.dumps({"reproducible": cls.reproducible}))
         _prefill_ms(cls.engine, reps=2)
         cls.base_ms = _prefill_ms(cls.engine)
-        cls.work_ms = _work_ms()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.engine.shutdown()
-        cls.tmp.cleanup()
 
     def _candidate(self, *, raise_at=0):
         path = Path(self.tmp.name) / f"candidate-{raise_at}.py"
-        source = CANDIDATE.format(
-            log=str(self.log), n=WORK_N, k=WORK_K, raise_at=raise_at
-        )
+        source = CANDIDATE.format(module=__name__, log=str(self.log), raise_at=raise_at)
         path.write_text(source)
         return path, hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -198,8 +201,8 @@ class TestPrefillEndToEnd(unittest.TestCase):
         # With the original forward active, a restore only reports.
         return restore_forward(self.engine)["prefill_tokens"]
 
-    def _check_tokens(self, when):
-        answers = _generate(self.engine)
+    def _check_tokens(self, when, expected=None):
+        answers = _generate(self.engine, expected)
         if self.reproducible:
             self.assertEqual(answers, self.baseline, when)
         else:
@@ -223,33 +226,23 @@ class TestPrefillEndToEnd(unittest.TestCase):
 
     def _check_candidate_replays(self, when):
         since = len(_lines(self.log))
-        swapped_ms = _prefill_ms(self.engine)
+        swapped_ms = _prefill_ms(self.engine, 1)
+        self._check_tokens(when, 1)
         eager = [
             line
             for line in _lines(self.log)[since:]
             if line[0] == "eager" and line[1] in ("EXTEND", "MIXED")
         ]
         self.assertEqual(eager, [], f"{when}: prefill ran the candidate eagerly")
-        self.assertGreater(
-            swapped_ms - self.base_ms,
-            0.5 * self.work_ms,
-            f"{when}: prefill did not replay the recaptured candidate graph",
-        )
-        self._check_tokens(when)
         return swapped_ms
 
     def _check_original(self, when):
         since = len(_lines(self.log))
-        restored_ms = _prefill_ms(self.engine)
+        restored_ms = _prefill_ms(self.engine, 0)
+        self._check_tokens(when, 0)
         self.assertEqual(
             _lines(self.log)[since:], [], f"{when}: the candidate still runs"
         )
-        self.assertLess(
-            restored_ms - self.base_ms,
-            0.5 * self.work_ms,
-            f"{when}: prefill still replays the candidate",
-        )
-        self._check_tokens(when)
         return restored_ms
 
     def test_swap_and_restore_cycles(self):
@@ -283,7 +276,6 @@ class TestPrefillEndToEnd(unittest.TestCase):
                             round(swapped_ms, 2),
                             round(restored_ms, 2),
                         ],
-                        "work_ms": round(self.work_ms, 2),
                         "free_gib": [round(x / 2**30, 3) for x in free_now],
                     }
                 ),
@@ -305,9 +297,20 @@ class TestPrefillEndToEnd(unittest.TestCase):
         )
 
         launch = self._launch_prefill_tokens()
-        # SGLang replays a prefill graph padded to at most twice its token
-        # count, so the prompts' launch counts stay in the subset.
+        self.assertGreater(len(set(launch)), 3, "need a strict three-shape subset")
         subset = launch[:3]
+        self.assertEqual(len(set(subset)), 3)
+
+        def exercise_buckets(expected):
+            for size in subset:
+                _request(
+                    self.engine,
+                    expected,
+                    bucket=size if expected == 1 else None,
+                    input_ids=[42] * size,
+                    sampling_params=ONE_TOKEN,
+                )
+
         changed = [True]
 
         def put_back():
@@ -318,7 +321,8 @@ class TestPrefillEndToEnd(unittest.TestCase):
         self.addCleanup(put_back)
         shaped = set_recapture_shapes(self.engine, prefill_tokens=subset)
         self.assertEqual(shaped["prefill_tokens"], subset)
-        self._check_original("original at the subset")
+        self._check_tokens("original at the subset")
+        exercise_buckets(None)
 
         path, _ = self._candidate()
         since = len(_lines(self.log))
@@ -326,8 +330,10 @@ class TestPrefillEndToEnd(unittest.TestCase):
         self.assertEqual(result["prefill_tokens"], subset)
         self._check_every_rank_captured(since, result)
         self._check_candidate_replays("candidate at the subset")
+        exercise_buckets(1)
         self.assertEqual(restore_forward(self.engine)["prefill_tokens"], subset)
         self._check_original("restored at the subset")
+        exercise_buckets(0)
 
         back = set_recapture_shapes(self.engine)
         changed[0] = False
@@ -354,10 +360,17 @@ class TestPrefillEndToEnd(unittest.TestCase):
         from sglang_forward_hot_reload import hot_reload_forward
 
         launch = self._launch_prefill_tokens()
-        path, _ = self._candidate(raise_at=launch[len(launch) // 2])
+        self.assertGreater(len(launch), 1)
+        raise_at = launch[(len(launch) - 1) // 2]
+        path, _ = self._candidate(raise_at=raise_at)
         free_before = _free_gpu_bytes(self.engine)
-        with self.assertRaisesRegex(RuntimeError, "kept the previous forward"):
+        with self.assertRaisesRegex(RuntimeError, "kept the previous forward") as exc:
             hot_reload_forward(self.engine, str(path), prefill_graphs=True)
+        for rank in range(self.engine.server_args.tp_size):
+            self.assertIn(
+                f"injected EXTEND failure [tokens={raise_at}, rank={rank}]",
+                str(exc.exception),
+            )
         self._check_original("after a rejected capture")
         free_after = _free_gpu_bytes(self.engine)
         for before, after in zip(free_before, free_after):

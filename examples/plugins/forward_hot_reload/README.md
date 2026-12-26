@@ -80,10 +80,9 @@ This plugin replaces the Core modifications of [#53817](https://github.com/sgl-p
 ## Experimental follow-up: Prefill graph recapture
 
 This experimental, opt-in extension follows up
-[#53817](https://github.com/sgl-project/sglang/pull/53817). It is a draft, tested on GPU only with
+[#53817](https://github.com/sgl-project/sglang/pull/53817). It was originally tested with
 BREAKABLE prefill graphs at TP2 on 2 × MI355X, with Qwen2.5-0.5B-Instruct and with
-DeepSeek-V4.1-Flash and DSpark, and NOT suitable for production serving. FULL
-prefill recapture has not run on a GPU.
+DeepSeek-V4.1-Flash and DSpark. It is NOT suitable for production serving.
 
 ```python
 # Candidate module:
@@ -108,8 +107,7 @@ def make_layer_forward(original):
 ```
 
 - `full`: recapture via existing graph cleanup and
-  `ModelRunner.init_prefill_cuda_graph()` plus decode recapture; untested on a
-  GPU (see below).
+  `ModelRunner.init_prefill_cuda_graph()` plus decode recapture.
 - `breakable`: recapture through the breakable backend's own `cleanup()`, which
   resets the graph segments
   ([#56483](https://github.com/sgl-project/sglang/pull/56483)).
@@ -124,7 +122,7 @@ def make_layer_forward(original):
   uses the existing decode graph path.
 - The complete model, prefill backend and Candidate binding must remain stable
   across repeated calls; failed recapture requires full rollback or fail-stop.
-  FULL prefill graphs are untested on GPU: on MI355X the aiter and triton
+  On MI355X the aiter and triton
   attention backends of SGLang `5e5e0d79` refuse `EXTEND` when they set up
   CUDA graph metadata, so an engine with `--cuda-graph-backend-prefill full`
   stops while capturing its first prefill graph, before any reload.
@@ -166,14 +164,26 @@ export SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--cuda-graph-backend-prefil
 python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_prefill.py -v -s
 ```
 
-Each cycle, the GPU test swaps the outer and inner forwards and checks that
-every rank's prefill graph captured the layer candidate, that prefill replays
-the recaptured graph, and that restore removes it; free memory must not decline
-across cycles. Replay is read from latency: the test candidate adds valid
-matmuls on prefill only and logs, with its rank, only when it runs eagerly or
-is being captured, so a replayed candidate graph makes prefill slower by about
-that work without logging. The test also swaps at a subset of the prefill token
-counts and back, and loads a layer candidate that raises a Python exception
+On CUDA the test defaults to `--attention-backend flashinfer` unless the server
+args specify one. On Blackwell, automatic selection can pick `trtllm_mha`,
+which rejects `EXTEND` during FULL startup capture. Hopper (including H20)
+can also use `fa3`. For TP2, disable custom all-reduce to avoid registered capture.
+
+```bash
+for mode in full breakable; do
+  SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL=1 \
+  SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS="[\"--tp\",\"2\",\"--disable-custom-all-reduce\",\"--cuda-graph-backend-prefill\",\"$mode\",\"--attention-backend\",\"flashinfer\"]" \
+  python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_prefill.py -v -s
+done
+```
+
+Each rank captures an `int32` device counter increment in the candidate's
+`EXTEND` graph. After a successful cache flush, a test-only plugin RPC checks
+the counter before and after each request. It must advance once for the
+candidate and stay unchanged after restore or rollback. Timing is diagnostic
+only. Free memory must remain stable across cycles. The shape test needs at
+least four launch sizes and checks all three selected buckets with exact-length
+token inputs. Another test loads a layer candidate that raises a Python exception
 while one prefill shape is captured, which every rank must roll back. Greedy
 tokens are compared with the baseline only if four baseline runs agree, which
 they do for Qwen2.5-0.5B-Instruct at TP2. The test does **not** prove that an
