@@ -149,6 +149,56 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(params["city"], "Tokyo")
         self.assertEqual(params["unit"], "celsius")
 
+    def _stream_args(self, text, chunk_size=3):
+        detector = Llama32Detector()
+        calls = []
+        for i in range(0, len(text), chunk_size):
+            calls.extend(
+                detector.parse_streaming_increment(
+                    text[i : i + chunk_size], self.tools
+                ).calls
+            )
+        self.assertEqual([c.name for c in calls if c.name], ["search"])
+        return json.loads("".join(c.parameters for c in calls if c.parameters))
+
+    def test_streaming_json_args_with_single_quotes(self):
+        """Single quotes inside a JSON string value must survive streaming unchanged."""
+        for query in ["config = {'lr': 0.01, 'epochs': 3}", "He said: 'see you'"]:
+            text = "<|python_tag|>" + json.dumps(
+                {"name": "search", "parameters": {"query": query}}
+            )
+            self.assertEqual(self._stream_args(text), {"query": query})
+
+    def _stream_calls(self, text, chunk_size=3):
+        detector = Llama32Detector()
+        names, args = {}, {}
+        for i in range(0, len(text), chunk_size):
+            result = detector.parse_streaming_increment(
+                text[i : i + chunk_size], self.tools
+            )
+            for call in result.calls:
+                if call.name:
+                    names[call.tool_index] = call.name
+                if call.parameters:
+                    args[call.tool_index] = (
+                        args.get(call.tool_index, "") + call.parameters
+                    )
+        return [(names[i], json.loads(args[i])) for i in sorted(names)]
+
+    def test_streaming_python_dict_with_space_after_brace(self):
+        text = "<|python_tag|>{ 'name': 'search', 'parameters': {'query': 'hello'}}"
+        self.assertEqual(self._stream_calls(text), [("search", {"query": "hello"})])
+
+    def test_streaming_json_then_python_dict(self):
+        weather = '{"name": "get_weather", "parameters": {"city": "Paris"}}'
+        search = "{'name': 'search', 'parameters': {'query': 'hello'}}"
+        for separator in [";", "; "]:
+            text = "<|python_tag|>" + weather + separator + search
+            self.assertEqual(
+                self._stream_calls(text),
+                [("get_weather", {"city": "Paris"}), ("search", {"query": "hello"})],
+            )
+
 
 if __name__ == "__main__":
     import unittest
