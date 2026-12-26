@@ -178,5 +178,91 @@ class TestSamplingTokenIdGather(CustomTestCase):
         self.assertTrue(torch.equal(plain, filtered))
 
 
+def _hip_top_p_info(
+    batch_size: int,
+    *,
+    need_top_k: bool = False,
+    need_min_p: bool = False,
+    seeded: bool = False,
+    capture_mask: bool = False,
+) -> SamplingBatchInfo:
+    rows = torch.arange(batch_size, dtype=torch.int64)
+    return SamplingBatchInfo(
+        vocab_size=VOCAB_SIZE,
+        device="cpu",
+        top_ps=torch.full((batch_size,), 0.9),
+        top_ks=torch.full(
+            (batch_size,), 16 if need_top_k else TOP_K_ALL, dtype=torch.int32
+        ),
+        min_ps=torch.full((batch_size,), 0.05 if need_min_p else 0.0),
+        sampling_seeds=rows if seeded else None,
+        sampling_mask_batch_indices=rows if capture_mask else None,
+        facts=SamplingFacts(
+            need_top_p=True, need_top_k=need_top_k, need_min_p=need_min_p
+        ),
+    )
+
+
+class TestHipTopPRenormDispatch(CustomTestCase):
+    """On ROCm the pytorch backend takes the sort-free top-p renorm only for
+    top-p-only batches; top-k, min-p, a seed, or mask capture must keep the
+    sorted sampler, or that request's truncation or seeded draw is lost."""
+
+    def _sample(self, info: SamplingBatchInfo, *, is_hip: bool):
+        batch_size = info.top_ps.shape[0]
+        ids = torch.zeros(batch_size, dtype=torch.int32)
+        torch_result = (
+            (ids, torch.zeros(batch_size, VOCAB_SIZE), ids.view(-1, 1), ids.float())
+            if info.sampling_mask_batch_indices is not None
+            else ids
+        )
+        renorm = mock.Mock(side_effect=lambda probs, top_ps: probs)
+        torch_path = mock.Mock(return_value=torch_result)
+        pytorch_exec = SimpleNamespace(
+            kernel=SimpleNamespace(sampling_backend="pytorch")
+        )
+        with (
+            mock.patch.object(sampler_module, "get_exec", return_value=pytorch_exec),
+            mock.patch.object(sampler_module, "_is_hip", is_hip),
+            mock.patch.object(sampler_module, "top_p_renorm_prob", renorm, create=True),
+            mock.patch.object(
+                sampler_module,
+                "top_k_top_p_min_p_sampling_from_probs_torch",
+                torch_path,
+            ),
+        ):
+            token_ids, _ = Sampler.__new__(Sampler)._sample_from_probs(
+                _probs(seed=0)[:batch_size],
+                info,
+                torch.zeros(batch_size, dtype=torch.int64),
+                simple_sampling_case=False,
+            )
+        return token_ids, renorm, torch_path
+
+    def test_top_p_only_batch_skips_the_sort(self):
+        token_ids, renorm, torch_path = self._sample(
+            _hip_top_p_info(BATCH_SIZE), is_hip=True
+        )
+        renorm.assert_called_once()
+        torch_path.assert_not_called()
+        self.assertEqual(token_ids.dtype, torch.int32)
+        self.assertEqual(token_ids.shape, (BATCH_SIZE,))
+
+    def test_other_batches_keep_the_sorted_sampler(self):
+        cases = {
+            "top_k": (_hip_top_p_info(BATCH_SIZE, need_top_k=True), True),
+            "min_p": (_hip_top_p_info(BATCH_SIZE, need_min_p=True), True),
+            "seeded": (_hip_top_p_info(BATCH_SIZE, seeded=True), True),
+            "mask_capture": (_hip_top_p_info(BATCH_SIZE, capture_mask=True), True),
+            "single_row": (_hip_top_p_info(1), True),
+            "not_hip": (_hip_top_p_info(BATCH_SIZE), False),
+        }
+        for name, (info, is_hip) in cases.items():
+            with self.subTest(case=name):
+                _, renorm, torch_path = self._sample(info, is_hip=is_hip)
+                renorm.assert_not_called()
+                torch_path.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

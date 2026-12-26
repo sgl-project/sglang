@@ -70,6 +70,13 @@ if is_musa() or is_xpu():
     )
 
 _is_hip = is_hip()
+if _is_hip:
+    from sglang.srt.layers.sampling_renorm import top_p_renorm_prob
+
+# ROCm samples with the pytorch backend, whose top-p sorts the whole vocabulary.
+# For top-p-only batches the sort-free Triton renorm is faster from two rows on;
+# for a single row the sort is cheaper than the renorm's launches (W7900D, gfx1100).
+_HIP_TOP_P_RENORM_MIN_ROWS = 2
 _use_aiter = use_aiter()
 if _use_aiter:
     from aiter import greedy_sample as _aiter_greedy_sample
@@ -502,6 +509,12 @@ class Sampler(nn.Module):
                             selected_weight=selected_weight,
                             batch_rows=capture_rows,
                         )
+            elif backend == "pytorch" and _use_hip_top_p_renorm(
+                probs, sampling_info, return_sampling_mask
+            ):
+                batch_next_token_ids = top_p_renorm_sampling_from_probs(
+                    probs, sampling_info.top_ps
+                )
             elif backend == "pytorch":
                 # A slower fallback implementation with torch native operations.
                 sample_result = top_k_top_p_min_p_sampling_from_probs_torch(
@@ -950,6 +963,31 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
+
+
+def _use_hip_top_p_renorm(
+    probs: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    return_sampling_mask: bool,
+) -> bool:
+    facts = sampling_info.facts
+    return (
+        _is_hip
+        and facts.need_top_p
+        and not facts.need_top_k
+        and not facts.need_min_p
+        and sampling_info.sampling_seeds is None
+        and not return_sampling_mask
+        and probs.shape[0] >= _HIP_TOP_P_RENORM_MIN_ROWS
+    )
+
+
+def top_p_renorm_sampling_from_probs(
+    probs: torch.Tensor, top_ps: torch.Tensor
+) -> torch.Tensor:
+    """Top-p sampling without a vocabulary-wide sort: renormalize, then draw."""
+    probs = top_p_renorm_prob(probs, top_ps)
+    return torch.multinomial(probs, num_samples=1).view(-1).to(torch.int32)
 
 
 def top_k_top_p_min_p_sampling_from_probs_torch(
