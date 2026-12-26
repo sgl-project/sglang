@@ -10,8 +10,17 @@ from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from sglang.srt.constants import ROUTING_KEY_HEADER
+from sglang.srt.constrained.json_schema_validation import (
+    UnsupportedJSONSchemaFeature,
+    validate_xgrammar_structural_tag,
+)
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
-from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
+from sglang.srt.entrypoints.openai.protocol import (
+    ErrorResponse,
+    OpenAIServingRequest,
+    ResponseFormat,
+    StructuralTagResponseFormat,
+)
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability, get_serving, get_spec
@@ -237,6 +246,24 @@ class OpenAIServingBase(ABC):
         vocab_size = self.tokenizer_manager.model_config.vocab_size
         if value is not None and not 0 <= value <= vocab_size:
             return f"{field} must be in [0, {vocab_size}], got {value}."
+        return None
+
+    def _structural_tag_error(
+        self,
+        response_format: Optional[Union[ResponseFormat, StructuralTagResponseFormat]],
+    ) -> Optional[str]:
+        # The grammar backend cannot check this: it also compiles the tags SGLang
+        # builds for tool calls, which may carry constraints on a best-effort basis.
+        if (
+            response_format is None
+            or response_format.type != "structural_tag"
+            or self.tokenizer_manager.config_value("grammar_backend") != "xgrammar"
+        ):
+            return None
+        try:
+            validate_xgrammar_structural_tag(response_format.model_dump(by_alias=True))
+        except UnsupportedJSONSchemaFeature as e:
+            return f"Invalid structural_tag: {e}"
         return None
 
     def create_error_response(
