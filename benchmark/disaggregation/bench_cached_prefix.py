@@ -57,6 +57,11 @@ async def main(args):
             elapsed = time.perf_counter() - start
             if result is None or "error" in result:
                 raise RuntimeError(result)
+            reason = result.get("meta_info", {}).get("finish_reason")
+            if not reason:
+                raise RuntimeError("Generation ended without a finish reason")
+            if reason["type"] == "abort":
+                raise RuntimeError(f"Generation aborted: {reason}")
             return {"ttft_s": first, "elapsed_s": elapsed, "response": result}
 
         # Warm both cold-prefill and cached-prefix/concurrent shapes. Clear both
