@@ -808,26 +808,37 @@ fused_qknorm_rope_half_warp(const QKNormRopeParamsT<false, kOutOfPlace, kCopyV> 
 
   PDLWaitPrimary<kUsePDL>();
 
-  bool token_major = num_qk_heads % 2 == 0 && num_tokens >= num_workers;
+  bool token_major = num_qk_heads % 2 == 0;
   if constexpr (kCopyV) {
     token_major = token_major && (params.num_v_heads % 2 == 0);
   }
   if (token_major) {
-    // rows are token-major, so with an even head count both rows of a warp share a token: walk one
-    // token's heads, loading its position, cos/sin and the weights once and the next row ahead
+    // rows are token-major, so with an even head count both rows of a warp share a token: partition
+    // each token's head pairs into chunks so all resident warps stay balanced across mid-sized
+    // token counts (avoiding wave tails and keeping positions/cos/sin/weights hoisted per chunk).
     const uint32_t row_half = lane_id / kRowLanes;
     const uint32_t num_head_pairs = num_qk_heads / 2;
+    const uint32_t max_chunks = num_head_pairs >= 4u ? num_head_pairs / 4u : 1u;
+    const uint32_t target_chunks = div_ceil(num_workers * 8u, num_tokens);
+    const uint32_t want_chunks = target_chunks < max_chunks ? (target_chunks > 1u ? target_chunks : 1u) : max_chunks;
+    const uint32_t pairs_per_chunk = div_ceil(num_head_pairs, want_chunks);
+    const uint32_t chunks_per_token = div_ceil(num_head_pairs, pairs_per_chunk);
+    const uint32_t total_chunks = num_tokens * chunks_per_token;
     const auto q_weight_vec = load_as<Storage>(q_weight_ptr, row_lane);
     const auto k_weight_vec = load_as<Storage>(k_weight_ptr, row_lane);
-    for (uint32_t token_id = start_worker_id; token_id < num_tokens; token_id += num_workers) {
+    for (uint32_t chunk_idx = start_worker_id; chunk_idx < total_chunks; chunk_idx += num_workers) {
+      const uint32_t token_id = chunk_idx / chunks_per_token;
+      const uint32_t chunk_id = chunk_idx - token_id * chunks_per_token;
+      const uint32_t hp_start = chunk_id * pairs_per_chunk;
+      const uint32_t hp_end = hp_start + pairs_per_chunk < num_head_pairs ? hp_start + pairs_per_chunk : num_head_pairs;
       CacheDType cos_vals[kCacheRun];
       CacheDType sin_vals[kCacheRun];
       load_cache(token_id, cos_vals, sin_vals);
-      auto vec = load_as<Storage>(row_input(token_id, row_half), row_lane);
-      for (uint32_t head_pair = 0; head_pair < num_head_pairs; ++head_pair) {
+      auto vec = load_as<Storage>(row_input(token_id, 2 * hp_start + row_half), row_lane);
+      for (uint32_t head_pair = hp_start; head_pair < hp_end; ++head_pair) {
         const uint32_t head_id = 2 * head_pair + row_half;
         Storage next;
-        if (head_pair + 1 < num_head_pairs) next = load_as<Storage>(row_input(token_id, head_id + 2), row_lane);
+        if (head_pair + 1 < hp_end) next = load_as<Storage>(row_input(token_id, head_id + 2), row_lane);
         transform(vec, head_id < num_qo_heads ? q_weight_vec : k_weight_vec, cos_vals, sin_vals);
         store_as<Storage>(row_output(token_id, head_id), vec, row_lane);
         vec = next;
@@ -835,20 +846,26 @@ fused_qknorm_rope_half_warp(const QKNormRopeParamsT<false, kOutOfPlace, kCopyV> 
       if constexpr (kCopyV) {
         const uint32_t num_v_pairs = params.num_v_heads / 2;
         if (num_v_pairs > 0) {
-          const int64_t v_in_tok = token_id * params.v_stride_bytes;
-          const int64_t v_out_tok = token_id * params.v_out_stride_bytes;
-          auto v_vec =
-              load_as<Storage>(pointer::offset(params.v_ptr, v_in_tok, row_half * head_stride_bytes), row_lane);
-          for (uint32_t v_pair = 0; v_pair < num_v_pairs; ++v_pair) {
-            const uint32_t v_head = 2 * v_pair + row_half;
-            Storage v_next;
-            if (v_pair + 1 < num_v_pairs) {
-              v_next =
-                  load_as<Storage>(pointer::offset(params.v_ptr, v_in_tok, (v_head + 2) * head_stride_bytes), row_lane);
+          const uint32_t v_pairs_per_chunk = div_ceil(num_v_pairs, chunks_per_token);
+          const uint32_t vp_start = chunk_id * v_pairs_per_chunk;
+          const uint32_t vp_end =
+              vp_start + v_pairs_per_chunk < num_v_pairs ? vp_start + v_pairs_per_chunk : num_v_pairs;
+          if (vp_start < vp_end) {
+            const int64_t v_in_tok = token_id * params.v_stride_bytes;
+            const int64_t v_out_tok = token_id * params.v_out_stride_bytes;
+            auto v_vec = load_as<Storage>(
+                pointer::offset(params.v_ptr, v_in_tok, (2 * vp_start + row_half) * head_stride_bytes), row_lane);
+            for (uint32_t v_pair = vp_start; v_pair < vp_end; ++v_pair) {
+              const uint32_t v_head = 2 * v_pair + row_half;
+              Storage v_next;
+              if (v_pair + 1 < vp_end) {
+                v_next = load_as<Storage>(
+                    pointer::offset(params.v_ptr, v_in_tok, (v_head + 2) * head_stride_bytes), row_lane);
+              }
+              store_as<Storage>(
+                  pointer::offset(params.v_out_ptr, v_out_tok, v_head * params.out_head_stride_bytes), v_vec, row_lane);
+              v_vec = v_next;
             }
-            store_as<Storage>(
-                pointer::offset(params.v_out_ptr, v_out_tok, v_head * params.out_head_stride_bytes), v_vec, row_lane);
-            v_vec = v_next;
           }
         }
       }

@@ -89,6 +89,9 @@ def make_server(monkeypatch, tmp_path):
     "device_name,memory_gib",
     [
         ("NVIDIA B300 SXM6 AC", 268),
+        ("NVIDIA B200", 180),
+        ("NVIDIA GB200", 180),
+        ("NVIDIA GB300", 268),
         ("NVIDIA H200", 140),
         ("NVIDIA RTX PRO 6000 Blackwell Server Edition", 95),
     ],

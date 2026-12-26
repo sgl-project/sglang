@@ -113,6 +113,8 @@ def _image_branch_inputs(
     ref_blocks: list[dict[str, Any]],
     latent_h: int,
     latent_w: int,
+    *,
+    seq_len: int | None = None,
 ):
     """Pack one image branch: ref2va block layout (no reference blocks for t2i)."""
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
@@ -133,7 +135,11 @@ def _image_branch_inputs(
         latent_w=latent_w,
         audio_t=0,
         ref_blocks=ref_blocks,
-        seq_len=_image_packed_seq_len(used_rows),
+        seq_len=(
+            _image_packed_seq_len(used_rows)
+            if seq_len is None
+            else max(seq_len, used_rows)
+        ),
     )
     tags = packed["token_tags"].clone()
     tags[packed["text_pos"].view(-1)] = text_tags
@@ -1147,8 +1153,43 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         ]
         rows = [ref["rows"] for ref in references]
         embeddings = batch.extra[MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY]
-        positive = _image_branch_inputs(
-            embeddings["positive"], blocks, latent_h, latent_w
+        branch_seq_len = None
+        if server_args.enable_breakable_cuda_graph:
+            from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+                MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
+            )
+            from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
+                prompt_padding as bcg_utils,
+            )
+            from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+                align_packed_seq_len,
+            )
+
+            pos_text_len = int(embeddings["positive"]["text_len"])
+            bucket = bcg_utils.select_text_bucket(
+                pos_text_len, self._bcg_text_buckets()
+            )
+            if bucket is not None:
+                media_rows = latent_h * latent_w // 4 + sum(
+                    b["latent_h"] * b["latent_w"] // 4 for b in blocks
+                )
+                sp_ws = max(
+                    1, int(server_args.ulysses_degree) * int(server_args.ring_degree)
+                )
+                align = max(MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT, sp_ws)
+                branch_seq_len = align_packed_seq_len(media_rows, bucket, align)
+        positive = (
+            _image_branch_inputs(
+                embeddings["positive"],
+                blocks,
+                latent_h,
+                latent_w,
+                seq_len=branch_seq_len,
+            )
+            if branch_seq_len is not None
+            else _image_branch_inputs(
+                embeddings["positive"], blocks, latent_h, latent_w
+            )
         )
         anchors = torch.empty((0, MINIMAX_H3_VIDEO_ROW_WIDTH), dtype=torch.float32)
         if rows:
@@ -1319,12 +1360,17 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 if not supports_live_packed_bounds(call_kwargs):
                     return model(**call_kwargs)
                 text_len = call_kwargs["prompt_embeds"].shape[0]
+                from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+                    MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
+                )
+
                 packed_branches[key] = H3PackedPrompt(
                     tuple(psp["cu_seqlens_q_host"]),
                     text_len,
                     capture_varlen=capture_device_varlen
                     and model.supports_graph_device_varlen(),
                     source_psp=psp,
+                    seq_bucket_align=MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
                 )
             # timestep bits are eager memo keys, not graph specialization inputs
             call_kwargs.pop("adaln_timestep_bits", None)
