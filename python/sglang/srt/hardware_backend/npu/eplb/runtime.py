@@ -6,6 +6,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from itertools import islice
 from typing import NamedTuple
 
 import torch
@@ -24,6 +25,7 @@ from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
 from sglang.srt.hardware_backend.npu.eplb.exchange import (
     ExchangePlan,
     PackedExchange,
+    RotationBatch,
     RotationBuffers,
     SingleRowRotation,
     _plan_exchange,
@@ -59,6 +61,10 @@ from sglang.srt.hardware_backend.npu.eplb.weights import (
 )
 from sglang.srt.utils import get_bool_env_var
 
+# Larger bursts can delay the forward running alongside HCCL. Allow two
+# layers of lookahead after the first pair, even with a larger weight buffer.
+_MAX_PREFETCH_LAYERS = 2
+
 
 class _RoutingTensors(NamedTuple):
     """The routing fields carried by both pinned host rows and device staging."""
@@ -93,6 +99,23 @@ class _RoutingTensors(NamedTuple):
         return self._replace(
             logical_to_physical=buffer.view(-1)[: logical * width].view(logical, width)
         )
+
+    def borrow_prefetch_rows(self, send: torch.Tensor) -> list[_RoutingTensors]:
+        """Use packed send storage only after the last send has completed."""
+        # Align the start of every field even when counts and IDs use different dtypes.
+        sizes = [((t.nbytes + 7) // 8) * 8 if t is not None else 0 for t in self]
+        stride = sum(sizes)
+        count = min(_MAX_PREFETCH_LAYERS, send.size(0) - 1, send.numel() // stride)
+        storage = send.view(-1)[: count * stride].view(count, stride)
+        return [
+            _RoutingTensors(
+                *(
+                    part[: t.nbytes].view(t.dtype).view_as(t) if t is not None else None
+                    for t, part in zip(self, row.split(sizes), strict=True)
+                )
+            )
+            for row in storage
+        ]
 
     def pin_memory(self) -> _RoutingTensors:
         return _RoutingTensors(
@@ -167,7 +190,7 @@ class _RoutingPlan:
     host_rows: deque[tuple[int, _RoutingTensors]]
     device_rows: _RoutingTensors
     next_weights: ExchangePlan | _P2PPlan | None = None
-    partner: PackedExchange | None = None
+    batch: RotationBatch | None = None
 
 
 class NpuEplbRuntime:
@@ -261,16 +284,18 @@ class NpuEplbRuntime:
             if self._use_exchange
             else None
         )
-        # Reserve routing before KV sizing. The second layer shares weight
-        # staging, but needs independent routing until its own install vote.
+        # Each prefetched layer needs an independent route until its install vote.
         self._routing_buffers = _RoutingTensors.allocate_layer(metadata)
         buffers = self._rotation_buffers
-        self.prefetch_route = (
-            _RoutingTensors.allocate_layer(metadata)
-            if buffers is not None and buffers.send.size(0) >= 2
-            else None
-        )
-        self._prefetched: tuple[int, WeightWriteback] | None = None
+        self.prefetch_routes: list[_RoutingTensors] = []
+        if buffers is not None and buffers.send.size(0) >= 2:
+            if self.use_grouped_p2p:
+                self.prefetch_routes = self._routing_buffers.borrow_prefetch_rows(
+                    buffers.send
+                )
+            else:
+                self.prefetch_routes = [_RoutingTensors.allocate_layer(metadata)]
+        self._prefetched: deque[tuple[int, WeightWriteback]] = deque()
         # A loaded placement can have holes before the last populated slot.
         initial_replicas = metadata.logical_to_all_physical_map_cpu
         self._replica_width = populated_replica_width(initial_replicas)
@@ -426,8 +451,7 @@ class NpuEplbRuntime:
             host_rows=deque((step, pinned.row_at(i)) for i, step in enumerate(steps)),
             device_rows=device_rows,
         )
-        # Plan the first exchange before the vote so the first two layers
-        # can share a submission, just as later layers do during staging.
+        # Prepare the first exchange before the vote, including any paired rotation.
         if steps and (
             self._rotation_buffers is not None
             or (self.order_submissions and self._use_exchange)
@@ -462,18 +486,21 @@ class NpuEplbRuntime:
             source, target.physical_to_logical, lookahead=lookahead
         )
         routing.next_weights = plan
-        # Pair only when every rank contributes at most one row. A locally
-        # idle rank must agree with ranks that have several rows to move.
-        if (
-            self.prefetch_route is None
-            or not isinstance(plan, SingleRowRotation)
-            or len(routing.host_rows) < 2
-        ):
+        if not isinstance(plan, SingleRowRotation) or not self.prefetch_routes:
             return
-        step, target = routing.host_rows[1]
-        partner = step % n
-        if partner != layer and partner != previous_layer:
-            routing.partner = plan_rotation(
+
+        # Keep the initial pair small so the highest-priority layer goes live
+        # early. All ranks count layers, including those locally idle.
+        limit = 1 if previous_layer is None else len(self.prefetch_routes)
+        plans = [plan]
+        weights = [self.weights[layer]]
+        # A split update must see the preceding install of that layer.
+        seen = {layer, previous_layer}
+        for step, target in islice(routing.host_rows, 1, limit + 1):
+            partner = step % n
+            if partner in seen:
+                break
+            rotation = plan_rotation(
                 current[partner],
                 target.physical_to_logical,
                 self.rank,
@@ -481,15 +508,22 @@ class NpuEplbRuntime:
                 self.spec.local_experts,
                 grouped_p2p=self.use_grouped_p2p,
             )
+            if not isinstance(rotation, SingleRowRotation):
+                break
+            plans.append(rotation)
+            weights.append(self.weights[partner])
+            seen.add(partner)
+        if len(plans) > 1:
+            routing.batch = RotationBatch.prepare(weights, plans)
 
     def take_prefetched(self, step: int) -> WeightWriteback | None:
         """Called after the preceding worker finished and its layer was installed."""
-        if self._prefetched is None:
+        if not self._prefetched:
             return None
-        expected, writeback = self._prefetched
+        expected, writeback = self._prefetched[0]
         if expected != step:
             raise RuntimeError("EPLB prefetch does not match the next install")
-        self._prefetched = None
+        self._prefetched.popleft()
         return writeback
 
     def _check_stream(self):
@@ -549,7 +583,7 @@ class NpuEplbRuntime:
                 )
                 # Only the last staged row can precede a split step. The live
                 # layout of that layer has not yet been updated by the owner.
-                if self._prefetched is not None:
+                for _ in self._prefetched:
                     step, host_rows = routing.host_rows.popleft()
                     layer = step % self.metadata.num_layers
                 if self._use_exchange and routing.host_rows:
@@ -629,33 +663,32 @@ class NpuEplbRuntime:
 
         buffers = self._rotation_buffers
         if isinstance(plan, PackedExchange) and buffers is not None:
-            if routing.partner is None:
+            if routing.batch is None:
                 rows = buffers.stage(weights, plan, self.migration_group, on_submitted)
             else:
-                step, other_host = routing.host_rows[0]
-                layer = step % self.metadata.num_layers
-                other = self.weights[layer]
-                rows, later = buffers.stage_pair(
-                    (weights, other),
-                    (plan, routing.partner),
-                    self.migration_group,
-                    on_submitted,
+                rows, *later = buffers.stage_rotations(
+                    routing.batch, self.migration_group, on_submitted
                 )
-                routing.partner = None
-                assert self.prefetch_route is not None
-                other_device = self.prefetch_route.with_width(
-                    other_host.logical_to_physical.size(-1)
-                )
-                other_device.copy_from(other_host)
-                write_other = _make_weight_writeback(
-                    other, buffers.fields, later, grouped_p2p=self.use_grouped_p2p
-                )
-                self._prefetched = (
-                    step,
-                    _make_layer_writeback(
-                        self.metadata, layer, other_host, other_device, write_other
-                    ),
-                )
+                routing.batch = None
+                # All sends have completed on the migration stream. Only the
+                # receive half still holds weights needed by later installs.
+                for i, updates in enumerate(later):
+                    step, host = routing.host_rows[i]
+                    layer = step % self.metadata.num_layers
+                    device = self.prefetch_routes[i].with_width(
+                        host.logical_to_physical.size(-1)
+                    )
+                    device.copy_from(host)
+                    write = _make_weight_writeback(
+                        self.weights[layer],
+                        buffers.fields,
+                        updates,
+                        grouped_p2p=self.use_grouped_p2p,
+                    )
+                    install = _make_layer_writeback(
+                        self.metadata, layer, host, device, write
+                    )
+                    self._prefetched.append((step, install))
 
             return _make_weight_writeback(
                 weights, buffers.fields, rows, grouped_p2p=self.use_grouped_p2p
@@ -752,14 +785,14 @@ class NpuEplbRuntime:
         self._migration_stream.synchronize()
         self._owner_stream.synchronize()
         self._routing_plan = None
-        self._prefetched = None
+        self._prefetched.clear()
 
     def staging_memory(self) -> tuple[int, int, int]:
         """Return weight bytes, routing bytes, and the number of packed fields."""
         weight_bytes = sum(tensor.nbytes for tensor in self._weight_staging)
         routing_bytes = self._routing_buffers.nbytes
-        if self.prefetch_route is not None:
-            routing_bytes += self.prefetch_route.nbytes
+        if not self.use_grouped_p2p:
+            routing_bytes += sum(route.nbytes for route in self.prefetch_routes)
         if self._gather_indices is not None:
             routing_bytes += self._gather_indices.nbytes
         packed = self._packed_fields

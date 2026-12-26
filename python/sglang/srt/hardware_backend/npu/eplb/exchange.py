@@ -42,7 +42,7 @@ class PackedExchange(ExchangePlan):
 
 
 class SingleRowRotation(PackedExchange):
-    """At most one slot changes on each rank, so two layers can share a transfer."""
+    """At most one slot changes on each rank, so multiple layers can share a transfer."""
 
 
 def plan_rotation(
@@ -105,6 +105,41 @@ def plan_rotation(
     span = slice(0, len(rows))
     kind = SingleRowRotation if single else PackedExchange
     return kind([_Round(send, recv, span, span)], indices, len(indices), rows)
+
+
+class RotationBatch(NamedTuple):
+    """Live row views in peer order and separate writeback rows for each layer."""
+
+    fields: list[torch.Tensor]
+    sends: list[int]
+    receives: list[int]
+    rows: list[list[tuple[int, int]]]
+
+    @classmethod
+    def prepare(cls, weights, plans: list[SingleRowRotation]) -> RotationBatch:
+        """Combine independent rotations without combining their installs."""
+        # Each layer contributes at most one local row. Order by peer,
+        # then by layer position so a common peer sees the same order.
+        outgoing = []
+        incoming = []
+        size = len(plans[0].rounds[0].send_splits)
+        sends, receives = [0] * size, [0] * size
+        for i, plan in enumerate(plans):
+            if not plan.indices:
+                continue
+            (step,) = plan.rounds
+            dst, src = step.send_splits.index(1), step.recv_splits.index(1)
+            sends[dst] += 1
+            receives[src] += 1
+            outgoing.append((dst, i, plan.indices[0]))
+            incoming.append((src, i, plan.rows[0][1]))
+        fields = [
+            w[slot : slot + 1] for _, i, slot in sorted(outgoing) for w in weights[i]
+        ]
+        rows = [[] for _ in plans]
+        for index, (_, i, slot) in enumerate(sorted(incoming)):
+            rows[i].append((index, slot))
+        return cls(fields, sends, receives, rows)
 
 
 class RotationBuffers(NamedTuple):
@@ -179,32 +214,9 @@ class RotationBuffers(NamedTuple):
             )
         return plan.rows
 
-    def stage_pair(
-        self, weights, plans: tuple[PackedExchange, PackedExchange], group, on_submitted
-    ):
-        """Combine two independent rotations without combining their installs."""
-        # Each layer contributes at most one local row. Order by peer,
-        # then by layer position so a common peer sees the same order.
-        outgoing = []
-        incoming = []
-        size = len(plans[0].rounds[0].send_splits)
-        sends, receives = [0] * size, [0] * size
-        for i, plan in enumerate(plans):
-            if not plan.indices:
-                continue
-            (step,) = plan.rounds
-            dst, src = step.send_splits.index(1), step.recv_splits.index(1)
-            sends[dst] += 1
-            receives[src] += 1
-            outgoing.append((dst, i, plan.indices[0]))
-            incoming.append((src, i, plan.rows[0][1]))
-        fields = [
-            w[slot : slot + 1] for _, i, slot in sorted(outgoing) for w in weights[i]
-        ]
-        self._exchange(fields, len(outgoing), sends, receives, group, on_submitted)
-        rows = ([], [])
-        for index, (_, i, slot) in enumerate(sorted(incoming)):
-            rows[i].append((index, slot))
+    def stage_rotations(self, batch: RotationBatch, group, on_submitted):
+        fields, sends, receives, rows = batch
+        self._exchange(fields, sum(sends), sends, receives, group, on_submitted)
         return rows
 
     def _exchange(self, fields, count, send_splits, recv_splits, group, on_submitted):
@@ -240,7 +252,7 @@ def _exchange_rows(send, recv, send_splits, recv_splits, group, *, use_all_to_al
 
 
 def _append_peer_ops(ops, send, recv, send_splits, recv_splits, group):
-    # Each peer's rows are contiguous, including two layers sent to one peer.
+    # Each peer's rows are contiguous, including multiple layers sent to one peer.
     for op, rows, splits in (
         (dist.isend, send, send_splits),
         (dist.irecv, recv, recv_splits),

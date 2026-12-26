@@ -48,7 +48,7 @@ def _cpu_recorder(slots=4, steps=1, *, layers=1, device="cpu", group=None):
         return AsyncEplbRecorder(metadata, rank=0)
 
 
-def _cpu_runtime(*, all_to_all=False):
+def _cpu_runtime(*, all_to_all=False, layers=1):
     """Use real staging and routing buffers, substituting only the NPU bindings."""
     from contextlib import nullcontext
 
@@ -56,8 +56,8 @@ def _cpu_runtime(*, all_to_all=False):
     from sglang.srt.hardware_backend.npu.eplb import runtime
     from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION
 
-    physical = torch.arange(32).view(1, 32)
-    replicas = torch.nn.functional.pad(physical.unsqueeze(-1), (0, 31), value=-1)
+    physical = torch.arange(64).repeat(layers, 1)
+    replicas = torch.nn.functional.pad(physical.unsqueeze(-1), (0, 63), value=-1)
     metadata = ExpertLocationMetadata(
         physical,
         physical,
@@ -67,22 +67,26 @@ def _cpu_runtime(*, all_to_all=False):
         ep_size=8,
         logical_to_rank_dispatch_physical_map=physical,
     )
-    fields = [torch.zeros(4, 8, dtype=torch.uint8) for _ in range(2)]
+    # Leave room for two prefetched routing rows in the packed send buffer.
+    weights = {
+        i: [torch.full((8, 16384), i, dtype=torch.uint8) for _ in range(2)]
+        for i in range(layers)
+    }
     with (
         patch.object(runtime, "_ExpertWeightAdapter") as adapter,
         patch.object(torch, "npu", create=True) as npu,
         patch.object(torch, "get_device_module") as device,
     ):
-        adapter.return_value.make_weight_views.return_value = fields
+        adapter.return_value.make_weight_views.side_effect = lambda fields: fields
         adapter.return_value.create_temp_buffers.return_value = [
-            torch.empty_like(w) for w in fields
+            torch.empty_like(w) for w in weights[0]
         ]
         npu.get_soc_version.return_value = ASCEND_950_SOC_VERSION if all_to_all else 250
         device.return_value.stream.return_value = nullcontext()
         return runtime.NpuEplbRuntime(
-            {0: fields},
+            weights,
             metadata,
-            PlanningSpec(32, 4, None, 1, EplbAlgorithm.deepseek, "static"),
+            PlanningSpec(64, 8, None, 1, EplbAlgorithm.deepseek, "static"),
             rank=1,
             world_size=8,
             ranks_per_node=8,
@@ -1157,9 +1161,9 @@ class TestAsyncEplbTransport(unittest.TestCase):
         for rank in range(4):
             stage = [torch.zeros(16, 128, dtype=torch.uint8) for _ in range(2)]
             buffers = exchange.RotationBuffers.create(stage)
-            plans = tuple(
+            plans = [
                 exchange.plan_rotation(old, target, rank, 4, 2) for target in targets
-            )
+            ]
             local = old[2 * rank : 2 * rank + 2, None].byte()
             layers = [
                 [(local + offset + i).expand(-1, 128).clone() for i in range(2)]
@@ -1167,7 +1171,8 @@ class TestAsyncEplbTransport(unittest.TestCase):
             ]
             with patch.object(exchange.dist, "all_to_all_single") as transfer:
                 submitted = Mock()
-                rows = buffers.stage_pair(layers, plans, None, submitted)
+                batch = exchange.RotationBatch.prepare(layers, plans)
+                rows = buffers.stage_rotations(batch, None, submitted)
                 submitted.assert_called_once()
                 transfer.return_value.wait.assert_called_once()
             recv, send, recv_splits, send_splits = transfer.call_args.args
@@ -1193,6 +1198,55 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 ids = targets[i][2 * rank : 2 * rank + 2, None].byte() + i * 32
                 for j, w in enumerate(weights):
                     self.assertTrue(torch.equal(w, (ids + j).expand_as(w)))
+
+    def test_prefetch_bounds_and_replica_fallback(self):
+        from collections import deque
+
+        from sglang.srt.hardware_backend.npu.eplb.runtime import _RoutingPlan
+
+        worker = _cpu_runtime(layers=6)
+        current = worker.metadata.physical_to_logical_map_cpu
+
+        def batch(previous=None):
+            rows = deque()
+            for layer in range(1, 6):
+                target = current[layer].clone()
+                target[::8] = target[::8].roll(1)
+                row = worker._routing_buffers._replace(physical_to_logical=target)
+                rows.append((layer, row))
+            routing = _RoutingPlan(rows, worker._routing_buffers)
+            worker._plan_next(routing, previous_layer=previous)
+            return routing.batch
+
+        self.assertEqual(len(batch().rows), 2)
+        later = batch(previous=0)
+        self.assertEqual(later.rows, [[(0, 0)], [(1, 0)], [(2, 0)]])
+        self.assertEqual([int(f[0, 0]) for f in later.fields], [1, 1, 2, 2, 3, 3])
+        # A duplicate on another rank must stop the whole group before layer 3.
+        current[3, -1] = 0
+        self.assertEqual(len(batch(previous=0).rows), 2)
+
+    def test_prefetched_routes_share_send_storage_without_aliasing_receives(self):
+        from sglang.srt.hardware_backend.npu.eplb.runtime import _RoutingTensors
+
+        # Odd-sized int32 counts force padding before the next int64 table.
+        tables = _RoutingTensors(
+            torch.arange(7),
+            torch.arange(15).view(5, 3),
+            torch.ones(5, dtype=torch.int32),
+            torch.arange(5),
+        )
+        storage = torch.full((6, 256), 255, dtype=torch.uint8)
+        send, recv = storage.chunk(2)
+        first, second = tables.borrow_prefetch_rows(send)
+        first.copy_from(tables)
+        second.copy_from(_RoutingTensors(*(t + 1 for t in tables)))
+        for src, a, b in zip(tables, first, second, strict=True):
+            self.assertEqual(a.untyped_storage().data_ptr(), send.data_ptr())
+            self.assertTrue(torch.equal(a, src))
+            self.assertTrue(torch.equal(b, src + 1))
+        self.assertTrue((recv == 255).all())
+        self.assertEqual(tables.borrow_prefetch_rows(send[:, :8].contiguous()), [])
 
     def test_two_row_rotation_orders_peers_and_experts(self):
         from sglang.srt.hardware_backend.npu.eplb import exchange
@@ -2336,7 +2390,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
     def test_prefetch_rejects_a_wrong_step_and_drops_on_drain(self):
         worker = _cpu_runtime()
         write = Mock()
-        worker._prefetched = (9, write)
+        worker._prefetched.append((9, write))
         with self.assertRaisesRegex(RuntimeError, "prefetch"):
             worker.take_prefetched(10)
         worker.synchronize()
@@ -2505,6 +2559,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
         transport = Mock(
             layer_ids=(0,),
             weight_format_digest=b"test",
+            prefetch_routes=[],
             use_prefill_admission=False,
             p2p_batch_size=1,
             use_all_to_all=False,
@@ -2540,7 +2595,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
                 local_settings, _ = local
                 peer_settings = {
                     **local_settings,
-                    mismatch: True,
+                    mismatch: 2 if mismatch == "prefetch_layers" else True,
                 }
                 peers[:] = [local, (peer_settings, [])]
 
@@ -2581,6 +2636,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
                 (None, "moe_a2a_backend", None),
                 (None, "use_all_to_all", None),
                 (None, "use_grouped_p2p", None),
+                (None, "prefetch_layers", None),
             ):
                 with self.subTest(rank=failed_rank, mismatch=mismatch, op=failed_op):
                     transport.reset_mock(side_effect=True)
