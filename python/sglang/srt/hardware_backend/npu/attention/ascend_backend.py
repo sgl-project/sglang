@@ -4000,6 +4000,12 @@ class AscendAttnBackend(AttentionBackend):
                 block_table = block_table[:real_bs]
 
             input_layout = "TND"
+            use_fia_v2 = self.is_hybrid_swa or self.use_fias_v2_bsnd
+            pre_tokens = next_tokens = FULL_ATTENTION_WINDOW
+            if use_fia_v2 and is_swa_layer:
+                pre_tokens = layer.sliding_window_size
+                next_tokens = 0
+
             if is_ngram:
                 # The paged MHA TND split-fuse path only accepts causal masks.
                 input_layout = "BSH"
@@ -4011,13 +4017,16 @@ class AscendAttnBackend(AttentionBackend):
                 mask = self.forward_metadata.ngram_attn_mask
                 sparse_mode = 0
             elif layer.attn_type == AttentionType.ENCODER_ONLY:
-                mask = None
-                sparse_mode = 0
+                # Keep draft queries mutually visible while bounding their history.
+                mask = self.mtp_mask if is_swa_layer else None
+                sparse_mode = 4 if is_swa_layer else 0
+                if is_swa_layer:
+                    pre_tokens = next_tokens = layer.sliding_window_size
             else:
                 mask = self.mtp_mask
                 sparse_mode = 4 if is_swa_layer else 3
 
-            if self.is_hybrid_swa or self.use_fias_v2_bsnd:
+            if use_fia_v2:
                 attn_output, _ = fused_infer_attention_score_v2(
                     query,
                     k_cache,
@@ -4032,12 +4041,8 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_qlen=actual_seq_lengths,
                     actual_seq_kvlen=actual_seq_lengths_kv,
                     sparse_mode=sparse_mode,
-                    pre_tokens=(
-                        layer.sliding_window_size
-                        if is_swa_layer
-                        else FULL_ATTENTION_WINDOW
-                    ),
-                    next_tokens=0 if is_swa_layer else FULL_ATTENTION_WINDOW,
+                    pre_tokens=pre_tokens,
+                    next_tokens=next_tokens,
                     learnable_sink=sinks,
                 )
             else:
@@ -4055,6 +4060,8 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_lengths=actual_seq_lengths,
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
                     sparse_mode=sparse_mode,
+                    pre_tokens=pre_tokens,
+                    next_tokens=next_tokens,
                 )
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             if (
