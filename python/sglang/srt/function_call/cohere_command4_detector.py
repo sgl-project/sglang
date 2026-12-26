@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import List
+from typing import List, Tuple
 
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
@@ -53,6 +53,28 @@ class CohereCommand4Detector(BaseFormatDetector):
             out.append(normalized)
         return out
 
+    def _find_eot(self, text: str, start: int) -> Tuple[int, bool]:
+        """Index of the first eot_token outside a JSON string (or -1), and
+        whether the scan ended inside an unclosed string. The marker inside
+        a string value is literal content (e.g. the model writing about the
+        tool-call format), so it must not end the block."""
+        in_string = False
+        i = start
+        while i < len(text):
+            ch = text[i]
+            if in_string:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+            elif text.startswith(self.eot_token, i):
+                return i, False
+            elif ch == '"':
+                in_string = True
+            i += 1
+        return -1, in_string
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """Non-streaming parse."""
         idx = text.find(self.bot_token)
@@ -60,7 +82,12 @@ class CohereCommand4Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=text)
         normal_text = text[:idx]
         body_start = idx + len(self.bot_token)
-        eot_idx = text.find(self.eot_token, body_start)
+        eot_idx, unclosed_string = self._find_eot(text, body_start)
+        if eot_idx == -1 and unclosed_string:
+            # Malformed output: a string was never closed, so the scan cannot
+            # tell literal markers from the real one. Keep the legacy cut at
+            # the first marker so truncated JSON can still be recovered.
+            eot_idx = text.find(self.eot_token, body_start)
         body = text[body_start:eot_idx] if eot_idx != -1 else text[body_start:]
 
         # body should be ``[ {...}, {...} ]`` (with arbitrary whitespace).
@@ -121,7 +148,7 @@ class CohereCommand4Detector(BaseFormatDetector):
         # parse and emit the full call list. Anything past <|END_ACTION|>
         # (typically <|END_OF_TURN_TOKEN|>) stays in the buffer for the next
         # increment to handle.
-        eot_pos = current.find(self.eot_token, len(self.bot_token))
+        eot_pos, _ = self._find_eot(current, len(self.bot_token))
         if eot_pos == -1:
             return StreamingParseResult()
 
