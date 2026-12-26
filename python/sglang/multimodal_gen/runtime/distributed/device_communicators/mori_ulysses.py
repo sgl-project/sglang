@@ -125,7 +125,7 @@ def pipeline_groups(q: torch.Tensor, *, default: int) -> int:
         return groups if groups > 1 else 0
     if torch.compiler.is_compiling() or not sdma_pipeline_enabled():
         return default
-    # Fitted to Wan on 2 to 8 MI355X: within 7% of the best count, 1% on average.
+    # Fitted to Wan on 2 to 8 MI355X: within 10% of the best count, 1% on average.
     # Below 3M elements Wan is faster over RCCL.
     limit = min(10, q.numel() // 3_000_000)
     local_heads = q.shape[-2] // get_ulysses_parallel_world_size()
