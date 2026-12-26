@@ -7,6 +7,12 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import torch
+from mistral_common.protocol.instruct.messages import ImageChunk
+from mistral_common.tokens.tokenizers.image import (
+    ImageConfig,
+    ImageEncoder,
+    SpecialImageIDs,
+)
 from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -103,6 +109,44 @@ class TestPixtralProcessor(CustomTestCase):
                 torch.testing.assert_close(
                     result["pixel_values"][0], expected["pixel_values"][0]
                 )
+
+    def test_mistral_common_pixels_replace_processor_pixels(self):
+        """Mistral-format checkpoints take pixels from mistral-common, keeping the padded layout."""
+        processor = self._make_processor()
+        encoder = ImageEncoder(
+            ImageConfig(image_patch_size=14, max_image_size=1540, spatial_merge_size=2),
+            SpecialImageIDs(img=10, img_break=12, img_end=13),
+        )
+        processor._mistral_common_pixel_encoder = encoder
+        rng = np.random.default_rng(0)
+        images = [
+            Image.fromarray(rng.integers(0, 256, (61, 99, 3), dtype=np.uint8)),
+            Image.fromarray(rng.integers(0, 256, (30, 45, 3), dtype=np.uint8)),
+        ]
+        expected = [
+            torch.from_numpy(encoder(ImageChunk(image=image)).image) for image in images
+        ]
+        image_sizes = [list(pixels.shape[1:]) for pixels in expected]
+        max_h = max(h for h, _ in image_sizes)
+        max_w = max(w for _, w in image_sizes)
+        processor_pixels = torch.full((len(images), 3, max_h, max_w), 7.0)
+
+        pixels = processor._mistral_common_pixel_values(
+            images=images,
+            pixel_values=processor_pixels,
+            image_sizes=image_sizes,
+        )
+
+        for actual, (height, width), want in zip(pixels, image_sizes, expected):
+            torch.testing.assert_close(actual[:, :height, :width], want)
+        self.assertTrue((pixels[1, :, image_sizes[1][0] :] == 7.0).all())
+        self.assertTrue((processor_pixels == 7.0).all())
+        with self.assertRaisesRegex(ValueError, "do not match the image grid"):
+            processor._mistral_common_pixel_values(
+                images=images[:1],
+                pixel_values=processor_pixels[:1],
+                image_sizes=[[28, 28]],
+            )
 
     def test_multi_image_features_are_split_before_transport(self):
         """CUDA IPC dispatch must receive per-image tensors, not a bundled proxy."""
