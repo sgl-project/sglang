@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.platform_hook import (
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
+from sglang.srt.platforms.mlu import MluSRTPlatform
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_mlu_ci
@@ -38,6 +39,12 @@ class TestMLUSpeculativeArgs(CustomTestCase):
 
     def setUp(self):
         super().setUp()
+        self.enterContext(
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.current_platform",
+                MluSRTPlatform(),
+            )
+        )
         # CPU CI sets SGLANG_ENABLE_ASYNC_ASSERT=true, which disables MLU graphs.
         self.enterContext(envs.SGLANG_ENABLE_ASYNC_ASSERT.override(False))
 
@@ -368,7 +375,9 @@ class TestMLUSpeculativeArgs(CustomTestCase):
                         speculative_algorithm=algorithm,
                         speculative_draft_model_path=assistant,
                     )
-                    with self.assertRaisesRegex(NotImplementedError, expected):
+                    with self.assertRaisesRegex(
+                        ValueError, f"{expected} speculative decoding is not supported"
+                    ):
                         args.resolve_once()
 
 

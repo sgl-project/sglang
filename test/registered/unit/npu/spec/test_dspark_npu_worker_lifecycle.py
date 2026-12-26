@@ -203,7 +203,9 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         assert worker.gamma == 3 and worker.verify_num_draft_tokens == 4
         assert not hasattr(target_runner, "attn_backend")
         assert not worker._compact_attention_dp
-        assert (worker._verify_epilogue is not None) == (graph and mode == "compact")
+        assert (worker._verify_epilogue is not None) == (
+            graph and mode in ("compact", "static")
+        )
         # Match the scheduler: memory pools precede backend initialization.
         worker.alloc_memory_pool()
         draft_worker.alloc_memory_pool.assert_called_once()
