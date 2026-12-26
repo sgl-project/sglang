@@ -348,7 +348,10 @@ class HiCacheHF3FS(HiCacheStorage):
         if config.get("metadata_server_url"):
             # Use global metadata client to connect to metadata server
             metadata_server_url = config["metadata_server_url"]
-            metadata_client = Hf3fsGlobalMetadataClient(metadata_server_url)
+            metadata_client = Hf3fsGlobalMetadataClient(
+                metadata_server_url,
+                api_key=config.get("metadata_server_api_key"),
+            )
 
             logger.info(
                 f"Using global metadata client with server url: {metadata_server_url}"
