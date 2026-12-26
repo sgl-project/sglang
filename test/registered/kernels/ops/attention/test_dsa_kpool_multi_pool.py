@@ -9,12 +9,15 @@ from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     INDEX_HEAD_DIM,
     kpool_assemble_softmax_rotate_write_cache,
     kpool_max_closed_pools,
+    kpool_softmax_rotate_write_cache,
     kpool_write_tail_and_maybe_compress,
     update_kpool_write_plan_cuda_graph,
 )
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     _alloc_kpool_write_plan_buffers,
 )
+from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
+from sglang.srt.utils import is_gfx942_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -208,6 +211,62 @@ class TestDsaKpoolMultiPool(CustomTestCase):
 
     def test_effective_n_only_compresses_accepted_pools(self):
         self._run_compress_case(effective_n=2, expected_closed_pools=1)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and is_gfx942_supported()
+    and aiter_can_use_preshuffle_paged_mqa(),
+    "requires gfx942 with AITER's preshuffle paged MQA",
+)
+class TestDsaKpoolNegativeZeroGfx942(CustomTestCase):
+    @torch.no_grad()
+    def test_paged_scorer_matches_reference_on_every_pool(self):
+        """Keys that round to -0 must not zero their pool's score in the gfx942 paged scorer."""
+        from sglang.kernels.ops.attention.dsa import aiter_paged_mqa_logits
+
+        # 65536 random pools hold about 22 such keys before the fix.
+        num_pools, pool_size, page, heads, rows = 65536, 4, 64, 32, 2
+        pages = num_pools // page
+        torch.manual_seed(1234)
+        pool = SimpleNamespace(index_page_size=page, index_head_dim=INDEX_HEAD_DIM)
+        cache = torch.zeros(
+            (pages, page * (INDEX_HEAD_DIM + 4)), dtype=torch.uint8, device="cuda"
+        )
+        slot_k = torch.randn(
+            num_pools, pool_size, INDEX_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+        )
+        k_fp8, k_scale = kpool_softmax_rotate_write_cache(
+            pool,
+            cache,
+            slot_k,
+            torch.randn_like(slot_k),
+            torch.randn(pool_size, INDEX_HEAD_DIM, device="cuda"),
+            torch.arange(num_pools, device="cuda"),
+            round_scale=True,
+            return_compressed=True,
+        )
+        q_fp8 = torch.randn(rows, heads, INDEX_HEAD_DIM, device="cuda").to(
+            torch.float8_e4m3fnuz
+        )
+        weights = torch.randn(rows, heads, device="cuda")
+        got = aiter_paged_mqa_logits(
+            q_fp8,
+            cache.view(pages, page, 1, INDEX_HEAD_DIM + 4),
+            weights,
+            torch.full((rows,), num_pools, dtype=torch.int32, device="cuda"),
+            torch.arange(pages, dtype=torch.int32, device="cuda").repeat(rows, 1),
+            num_pools,
+            preshuffle=True,
+            kv_block_size=page,
+        )
+        # gfx942 reads the OCP bytes as FNUZ: every key at half its value.
+        k = k_fp8.double() / 2
+        dots = torch.einsum("rhd,nd->rhn", q_fp8.double(), k) * k_scale.double()
+        want = (dots.clamp_min(0) * weights.double()[:, :, None]).sum(1)
+        torch.testing.assert_close(
+            got.double(), want, rtol=0, atol=1e-5 * want.abs().max().item()
+        )
 
 
 if __name__ == "__main__":
