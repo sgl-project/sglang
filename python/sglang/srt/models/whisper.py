@@ -447,25 +447,14 @@ class WhisperForConditionalGeneration(torch.nn.Module):
         ]
 
         params_dict = dict(self.named_parameters())
-        weights_dict = dict(weights)
+        cross_attn_k_prefix = "model.decoder.layers."
+        cross_attn_k_weight_suffix = ".encoder_attn.k_proj.weight"
+        cross_attn_k_bias_suffix = ".encoder_attn.k_proj.bias"
+        seen_k_biases: set[str] = set()
+        pending_k_biases: dict[str, tuple[int, torch.dtype]] = {}
 
-        # Whisper has no k_proj bias, create zeros
-        for layer_idx in range(self.config.decoder_layers):
-            layer_prefix = f"model.decoder.layers.{layer_idx}.encoder_attn."
-            k_proj_key = layer_prefix + "k_proj.weight"
-            if k_proj_key in weights_dict:
-                k_proj_weight = weights_dict[k_proj_key]
-                bias_key = layer_prefix + "k_proj.bias"
-                if bias_key not in weights_dict:
-                    weights_dict[bias_key] = torch.zeros(k_proj_weight.size(0))
-
-        weights_dict["proj_out.weight"] = weights_dict[
-            "model.decoder.embed_tokens.weight"
-        ]
-
-        for name, loaded_weight in weights_dict.items():
-            name = name.replace("model.", "")
-
+        def _load_one(raw_name: str, loaded_weight: torch.Tensor) -> None:
+            name = raw_name.replace("model.", "")
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
@@ -473,15 +462,41 @@ class WhisperForConditionalGeneration(torch.nn.Module):
                 if name not in params_dict:
                     break
                 param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
+                param.weight_loader(param, loaded_weight, shard_id)
                 break
             else:
                 if name not in params_dict:
-                    continue
+                    return
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
+
+        for name, loaded_weight in weights:
+            if name.startswith(cross_attn_k_prefix):
+                if name.endswith(cross_attn_k_weight_suffix):
+                    bias_key = (
+                        name[: -len(cross_attn_k_weight_suffix)]
+                        + cross_attn_k_bias_suffix
+                    )
+                    if bias_key not in seen_k_biases:
+                        pending_k_biases[bias_key] = (
+                            loaded_weight.size(0),
+                            loaded_weight.dtype,
+                        )
+                elif name.endswith(cross_attn_k_bias_suffix):
+                    seen_k_biases.add(name)
+                    pending_k_biases.pop(name, None)
+
+            if name == "proj_out.weight":
+                # Keep tied lm_head synced from model.decoder.embed_tokens.weight.
+                continue
+            _load_one(name, loaded_weight)
+            if name == "model.decoder.embed_tokens.weight":
+                _load_one("proj_out.weight", loaded_weight)
+
+        # Whisper omits cross-attention k_proj bias; zero-fill only missing ones.
+        for bias_key, (size, dtype) in pending_k_biases.items():
+            _load_one(bias_key, torch.zeros(size, dtype=dtype))
 
     def pad_input_ids(
         self, input_ids: array[int], mm_inputs: MultimodalInputs
