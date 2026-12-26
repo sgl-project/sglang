@@ -108,6 +108,29 @@ def resolve_decode_backend(
     enable_memory_saver = get_exec().features.enable_memory_saver
 
     if model_runner.device == "npu":
+        import os
+
+        from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+            get_npu_expert_cache_controller,
+        )
+
+        exp_graph_mode = os.environ.get(
+            "SGLANG_NPU_EXPERT_ACLGRAPH_MODE", "breakable"
+        ).strip().lower()
+        use_breakable_npu = backend_name == Backend.BREAKABLE or (
+            get_npu_expert_cache_controller().active and exp_graph_mode == "breakable"
+        )
+        if use_breakable_npu:
+            from sglang.srt.hardware_backend.npu.graph_runner.breakable_npu_graph_backend import (
+                BreakableNPUGraphBackend,
+            )
+
+            return BreakableNPUGraphBackend(
+                cuda_graph_runner,
+                enable_memory_saver=enable_memory_saver,
+                debug_eager=get_exec().graph.debug_cuda_graph,
+            )
+
         from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
             NPUCudaGraphBackend,
         )

@@ -506,7 +506,10 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     if batch.use_decode_fast_path:
         # Decode advances every two-token history by exactly one column.  Slicing
         # preserves the int64 values while avoiding arange + gather launches.
+        # Materialize contiguous tensor on NPU to avoid CANN aclnnIndexPut SIGSEGV.
         next_context = context[:, batch.tokens_per_seq :]
+        if _is_npu:
+            next_context = next_context.contiguous()
         ngram.set_context(batch.state_indices, next_context)
         track = _ple_track_targets(forward_batch, batch)
         if track is not None:
@@ -1201,6 +1204,101 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             table, ids = self.weight, flat_ids
             vocab_start = self.shard_indices.org_vocab_start_index
             vocab_end = self.shard_indices.org_vocab_end_index
+            # Optional 65K direct-mapped HBM hot-row cache + Pinned Host staging for NPU
+            # (active when SGLANG_NPU_PLE_HBM_CACHE=1 or UVA mapping is unavailable).
+            ple_hbm_cache_env = os.environ.get("SGLANG_NPU_PLE_HBM_CACHE", "").strip()
+            use_npu_hbm_ple_cache = _is_npu and (
+                ple_hbm_cache_env == "1"
+                or (self._npu_uva_table is None and ple_hbm_cache_env != "0")
+            )
+            if use_npu_hbm_ple_cache:
+                is_capturing = torch.npu.is_current_stream_capturing()
+                out_dtype = output.dtype
+                in_range_dev = (flat_ids >= vocab_start) & (flat_ids < vocab_end)
+                local_ids_dev = torch.where(
+                    in_range_dev, flat_ids - vocab_start, 0
+                ).to(torch.int64)
+                out_2d = output.reshape(-1, self.embedding_dim)
+                cache_sz = 65536
+                cache_keys = getattr(self, "_npu_ple_cache_keys", None)
+                if cache_keys is None or cache_keys.device != flat_ids.device:
+                    cache_keys = torch.full(
+                        (cache_sz,), -1, dtype=torch.int64, device=flat_ids.device
+                    )
+                    cache_vals = torch.zeros(
+                        (cache_sz, self.embedding_dim),
+                        dtype=out_dtype,
+                        device=flat_ids.device,
+                    )
+                    self._npu_ple_cache_keys = cache_keys
+                    self._npu_ple_cache_vals = cache_vals
+                else:
+                    cache_vals = self._npu_ple_cache_vals
+                slots = ((local_ids_dev * 2654435761) >> 16) & (cache_sz - 1)
+                if is_capturing:
+                    gathered_dev = cache_vals.index_select(0, slots)
+                    if vocab_start > 0:
+                        gathered_dev = gathered_dev.masked_fill(
+                            ~in_range_dev.unsqueeze(-1), 0
+                        )
+                    out_2d.copy_(gathered_dev)
+                    return output
+                hit_mask = in_range_dev & (
+                    cache_keys.index_select(0, slots) == local_ids_dev
+                )
+                miss_mask = in_range_dev & (~hit_mask)
+                miss_cnt = int(miss_mask.sum().item())
+                if miss_cnt == 0:
+                    gathered_dev = cache_vals.index_select(0, slots)
+                    if vocab_start > 0:
+                        gathered_dev = gathered_dev.masked_fill(
+                            ~in_range_dev.unsqueeze(-1), 0
+                        )
+                    out_2d.copy_(gathered_dev)
+                    return output
+                if miss_cnt < int(flat_ids.numel()):
+                    out_2d.copy_(cache_vals.index_select(0, slots))
+                if vocab_start > 0:
+                    out_2d.masked_fill_(~in_range_dev.unsqueeze(-1), 0)
+                miss_pos = torch.nonzero(miss_mask, as_tuple=False).squeeze(-1)
+                miss_lids = local_ids_dev.index_select(0, miss_pos)
+                uniq_lids, inv_idx = torch.unique(miss_lids, return_inverse=True)
+                u_cnt = int(uniq_lids.numel())
+                uniq_lids_cpu = uniq_lids.cpu()
+                stage = getattr(self, "_npu_ple_pinned_stage", None)
+                if stage is None or stage.shape[0] < u_cnt:
+                    cap = max(u_cnt, 4096)
+                    try:
+                        stage = torch.empty(
+                            (cap, self.embedding_dim),
+                            dtype=self.weight.data.dtype,
+                            device="cpu",
+                            pin_memory=True,
+                        )
+                    except Exception:
+                        stage = torch.empty(
+                            (cap, self.embedding_dim),
+                            dtype=self.weight.data.dtype,
+                            device="cpu",
+                        )
+                    self._npu_ple_pinned_stage = stage
+                stage_view = stage[:u_cnt]
+                torch.index_select(
+                    self.weight.data, 0, uniq_lids_cpu, out=stage_view
+                )
+                uniq_vals_dev = stage_view.to(
+                    device=flat_ids.device, non_blocking=True
+                ).to(dtype=out_dtype)
+                uniq_slots = ((uniq_lids * 2654435761) >> 16) & (cache_sz - 1)
+                cache_keys.index_copy_(0, uniq_slots, uniq_lids)
+                winners = cache_keys.index_select(0, uniq_slots) == uniq_lids
+                cache_vals.index_copy_(
+                    0, uniq_slots[winners], uniq_vals_dev[winners]
+                )
+                out_2d.index_copy_(
+                    0, miss_pos, uniq_vals_dev.index_select(0, inv_idx)
+                )
+                return output
             if self._gathers_on_host(flat_ids):
                 table, ids = self._stage_rows(flat_ids, vocab_start, vocab_end)
                 vocab_start, vocab_end = 0, table.shape[0]
@@ -1436,13 +1534,28 @@ class Qwen4ExpPLELayer(nn.Module):
                     groups=self.conv_channels,
                 ).squeeze(-1)
             next_state = conv_input[:, :, batch.tokens_per_seq :]
-            if not fused_state:
-                conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
+            if _is_npu:
+                next_state_c = next_state.to(dtype=conv_state.dtype).contiguous()
+                if not fused_state:
+                    conv_state.index_copy_(
+                        0, batch.state_indices.to(torch.int64), next_state_c
+                    )
+                track = _ple_track_targets(forward_batch, batch)
+                if track is not None:
+                    track_indices, _ = track
+                    conv_state.index_copy_(
+                        0, track_indices.to(torch.int64), next_state_c
+                    )
+            else:
+                if not fused_state:
+                    conv_state[batch.state_indices] = next_state.to(
+                        dtype=conv_state.dtype
+                    )
 
-            track = _ple_track_targets(forward_batch, batch)
-            if track is not None:
-                track_indices, _ = track
-                conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
+                track = _ple_track_targets(forward_batch, batch)
+                if track is not None:
+                    track_indices, _ = track
+                    conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
 
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
@@ -1524,15 +1637,26 @@ class Qwen4ExpPLELayer(nn.Module):
                 )
 
             next_state = _gather_at(batch.lengths)
-            conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
+            if _is_npu:
+                conv_state.index_copy_(
+                    0,
+                    batch.state_indices.to(torch.int64),
+                    next_state.to(dtype=conv_state.dtype).contiguous(),
+                )
+            else:
+                conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
 
             # Same boundary mamba uses, into the slot the radix tree reads.
             track = _ple_track_targets(forward_batch, batch)
             if track is not None:
                 track_indices, track_offsets = track
-                conv_state[track_indices] = _gather_at(track_offsets).to(
-                    dtype=conv_state.dtype
-                )
+                tracked_val = _gather_at(track_offsets).to(dtype=conv_state.dtype)
+                if _is_npu:
+                    conv_state.index_copy_(
+                        0, track_indices.to(torch.int64), tracked_val.contiguous()
+                    )
+                else:
+                    conv_state[track_indices] = tracked_val
 
         return F.silu(conv_output[batch.req_indices, batch.token_offsets])
 
@@ -2063,6 +2187,14 @@ class Qwen4ExpLayerExtensionMixin:
             hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         finally:
             self._ple_forward_batch = self._ple_batch = None
+        if _is_npu:
+            # 2-Hop cross-layer expert prefetch armed at Attention entry (L -> L+1, L+2)
+            # so PCIe Gen5 DMA overlaps both Attention and FFN across 2 layers.
+            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                arm_npu_lookahead_prefetch,
+            )
+
+            arm_npu_lookahead_prefetch(self.layer_id, hidden_states)
         if captured is not None:
             captured.capture(hidden_states)
         return hidden_states
@@ -3190,6 +3322,18 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                get_npu_expert_cache_controller,
+            )
+
+            ctrl = get_npu_expert_cache_controller()
+            for lid, layer in enumerate(self.model.layers):
+                mlp = getattr(layer, "mlp", None)
+                gate = getattr(mlp, "gate", None) if mlp is not None else None
+                if gate is not None and hasattr(gate, "weight"):
+                    ctrl.register_router(lid, gate.weight.data)
 
         if (
             isinstance(self.pooler, JointSchemaPooler)
