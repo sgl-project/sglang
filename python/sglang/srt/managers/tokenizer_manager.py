@@ -1221,7 +1221,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
-        return not self.is_pause and self.is_healthy()
+        return (
+            not self.is_pause
+            and not self.is_sleeping_or_draining()
+            and self.is_healthy()
+        )
 
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.
@@ -1274,6 +1278,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Whether the last checkpoint reply had a rank outside RUNNING, so
         # continue_generation only asks the scheduler after a prepare.
         self.checkpoint_active = False
+
+        # Sleep mode lifecycle state (sleep_state derived from _sleep_draining & _offloaded_tags)
+        self._sleep_draining: bool = False
+        self._offloaded_tags: frozenset[str] = frozenset()
+        self._sleep_transition_lock = asyncio.Lock()
 
         # Shrink admission gate, scoped to the slots that are leaving.
         self._elastic_shrink_pause_event = asyncio.Event()
@@ -1442,6 +1451,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         request: Optional[fastapi.Request] = None,
     ):
+        if self.is_sleeping_or_draining():
+            raise fastapi.HTTPException(
+                status_code=503,
+                detail=(
+                    f"Server is currently {self.sleep_state} GPU memory; "
+                    "retry on another instance."
+                ),
+            )
         self.auto_create_handle_loop()
         if has_health_check_rid(obj.rid):
             # Before any state is created for the request.
@@ -1500,6 +1517,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_routed_dp_rank(obj)
 
             async with self.model_update_lock.reader_lock:
+                if self.is_sleeping_or_draining():
+                    raise fastapi.HTTPException(
+                        status_code=503,
+                        detail=(
+                            f"Server is currently {self.sleep_state} GPU memory; "
+                            "retry on another instance."
+                        ),
+                    )
                 await self._validate_and_resolve_lora(obj)
 
                 # Tokenize the request and send it to the scheduler
