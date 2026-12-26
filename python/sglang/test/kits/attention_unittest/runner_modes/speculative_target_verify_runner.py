@@ -165,6 +165,7 @@ from ..attention_methods.mla_attention import (
     run_mla_forward,
 )
 from .speculative_cuda_graph_runner import (
+    PadStyle,
     SpeculativeCudaGraphAdapter,
     run_speculative_cuda_graph_case,
 )
@@ -283,6 +284,10 @@ def _make_spec_verify_input(
     if spec_kind == "dflash":
         if topk != 1:
             raise ValueError("DFlash verify is linear and expects topk=1.")
+        # DFlash includes the draft window in host lengths only.
+        host_lens = [prefix + draft_token_num for prefix in case.prefix_lens]
+        batch.seq_lens_cpu = torch.tensor(host_lens, dtype=torch.int32, device="cpu")
+        batch.seq_lens_sum = sum(host_lens)
         if (
             case.backend == "flashinfer"
             and getattr(case, "sliding_window_size", None) is not None
@@ -431,6 +436,7 @@ def _run_spec_verify_cuda_graph_case(
     capture_batch_size: int,
     atol: float,
     rtol: float,
+    pad_style: PadStyle = "small_real",
 ):
     device = build_kwargs["device"]
     draft_token_num = _check_target_verify_case(case)
@@ -465,6 +471,8 @@ def _run_spec_verify_cuda_graph_case(
         max_num_tokens=lambda _case, bs: bs * draft_token_num,
         atol=atol,
         rtol=rtol,
+        pad_style=pad_style,
+        pad_num_tokens_per_req=draft_token_num,
     )
     run_speculative_cuda_graph_case(
         testcase,
@@ -549,6 +557,7 @@ def run_dense_spec_verify_cuda_graph_case(
     dtype: torch.dtype = DENSE_DEFAULT_DTYPE,
     device: str = DENSE_DEFAULT_DEVICE,
     cuda_graph_capture_batch_size: int = 4,
+    pad_style: PadStyle = "small_real",
 ):
     _run_spec_verify_cuda_graph_case(
         testcase,
@@ -574,6 +583,7 @@ def run_dense_spec_verify_cuda_graph_case(
         capture_batch_size=cuda_graph_capture_batch_size,
         atol=DENSE_ATOL,
         rtol=DENSE_RTOL,
+        pad_style=pad_style,
     )
 
 
