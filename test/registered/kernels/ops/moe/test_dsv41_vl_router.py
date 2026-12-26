@@ -58,25 +58,33 @@ def _route(num_fused_shared=0):
     )
 
 
-def _dense(output):
+def _dense(output, num_fused_shared=0):
     """Scatter routing to [rows, experts] so slot order and tie order don't matter."""
     ids = output.topk_ids[:NUM_VALID].long()
-    dense = torch.zeros((NUM_VALID, NUM_EXPERTS), device=DEVICE)
+    dense = torch.zeros((NUM_VALID, NUM_EXPERTS + num_fused_shared), device=DEVICE)
     return dense.scatter_(1, ids, output.topk_weights[:NUM_VALID].float())
 
 
 class TestDsv41VlRouter(CustomTestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "Test requires a GPU")
     def test_fused_router_matches_eager(self):
-        fused = _route()
-        with patch.object(vl_routing, "is_cuda_alike", return_value=False):
-            eager = _route()
-        torch.testing.assert_close(_dense(fused), _dense(eager), atol=1e-5, rtol=1e-5)
-        # Padded rows: no weight, and id 0 on ROCm (AITER cannot index with -1).
-        padded_id = 0 if torch.version.hip else -1
-        for output in (fused, eager):
-            self.assertTrue((output.topk_ids[NUM_VALID:] == padded_id).all())
-            self.assertTrue((output.topk_weights[NUM_VALID:] == 0).all())
+        # 1: the shared expert slot that --enforce-shared-experts-fusion appends.
+        for num_fused_shared in (0, 1):
+            with self.subTest(num_fused_shared=num_fused_shared):
+                fused = _route(num_fused_shared)
+                with patch.object(vl_routing, "is_cuda_alike", return_value=False):
+                    eager = _route(num_fused_shared)
+                torch.testing.assert_close(
+                    _dense(fused, num_fused_shared),
+                    _dense(eager, num_fused_shared),
+                    atol=1e-5,
+                    rtol=1e-5,
+                )
+                # Padded rows: no weight, and id 0 on ROCm (AITER cannot index with -1).
+                padded_id = 0 if torch.version.hip else -1
+                for output in (fused, eager):
+                    self.assertTrue((output.topk_ids[NUM_VALID:] == padded_id).all())
+                    self.assertTrue((output.topk_weights[NUM_VALID:] == 0).all())
 
     def test_eager_padded_ids_stay_zero_on_rocm(self):
         with (
