@@ -337,6 +337,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         by other source nodes. The CUDA pointer-copy kernel cannot address this
         layout, and token indices must span page and slot axes together.
         """
+        if tgt_loc.numel() == 0:
+            return
         if self._hicache_k_buffer.dtype in (torch.float16, torch.bfloat16):
             from sgl_kernel_npu.operators.mem_cache import move_kv_cache_rows
 
@@ -344,12 +346,15 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                 self._hicache_k_buffer, self._hicache_v_buffer, tgt_loc, src_loc
             )
             return
-        if tgt_loc.numel() == 0:
-            return
+        tgt_loc = tgt_loc.flatten().long()
+        src_loc = src_loc.flatten().long()
         keys = self._hicache_k_buffer.flatten(1, 2)
         values = self._hicache_v_buffer.flatten(1, 2)
         keys.index_copy_(1, tgt_loc, keys.index_select(1, src_loc))
         values.index_copy_(1, tgt_loc, values.index_select(1, src_loc))
+        if getattr(self, "_hicache_k_scale_buffer", None) is not None:
+            k_scales = self._hicache_k_scale_buffer.flatten(1, 2)
+            k_scales.index_copy_(1, tgt_loc, k_scales.index_select(1, src_loc))
 
     def get_kv_scale_buffer(self, layer_id: int):
         local_layer = layer_id - self.start_layer
