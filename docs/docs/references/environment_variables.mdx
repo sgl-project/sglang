@@ -557,6 +557,8 @@ MPS and does not read them.
 | `SGLANG_ENCODER_SEND_TIMEOUT` | Encoder send timeout (seconds). | `180.0` |
 | `SGLANG_ENCODER_HTTP_TIMEOUT` | Encoder HTTP timeout (seconds). | `1800.0` |
 | `SGLANG_ENCODER_REQ_TIMEOUT` | Encoder per-request timeout (seconds). | `180.0` |
+| `SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB` | Budget in MiB for decoded gRPC parts waiting for the encoder runtime. Each part uses at least 1 MiB. Temporary exhaustion returns `RESOURCE_EXHAUSTED`. A decoded part larger than the entire budget returns `INVALID_ARGUMENT`. | `256` |
+| `SGLANG_ENCODER_GRPC_MAX_CONCURRENT_STREAMS` | Maximum concurrent streams advertised per native encoder gRPC connection. Clients wait for a stream slot when the connection reaches this limit. | `200` |
 | `SGLANG_ENCODER_DISPATCH_MIN_ITEMS` | Minimum items before the encoder dispatches a batch. | `2` |
 | `SGLANG_ENCODER_MAX_BATCH_SIZE` | Maximum encoder batch size. | `8` |
 | `SGLANG_ENCODER_PREPROC_WORKERS` | Number of encoder preprocessing workers. | `8` |
@@ -577,7 +579,7 @@ MPS and does not read them.
 | `SGLANG_HTTP_SERVER_APP_PATH` | ASGI import string (`module:attr`) that Uvicorn and Granian worker processes load when `--tokenizer-worker-num` is greater than 1. Point it at an app that extends the SGLang app with extra routes. | `sglang.srt.entrypoints.http_server:app` |
 | `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION` | Have the `/health` endpoint run a generation as part of the check. | `true` |
 | `SGLANG_WARMUP_TIMEOUT` | If a warmup forward batch takes longer than this many seconds, the server crashes to avoid hanging. `-1` disables; increase (e.g. to 1800) to accommodate kernel JIT precompile. | `-1` |
-| `SGLANG_GRPC_PORT` | Port for the native gRPC server (`sglang.api.v1`); requires the Rust server (`SGLANG_RUST_SERVER=1`). | Not set |
+| `SGLANG_GRPC_PORT` | Port for native `sglang.api.v1` gRPC. Encoder-only launches serve `EncoderService` directly. Language serving requires `SGLANG_RUST_SERVER=1`. | Not set |
 
 ## NUMA & CPU
 

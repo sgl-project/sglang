@@ -1,6 +1,8 @@
 import asyncio
+import json
 import threading
 import unittest
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -33,6 +35,7 @@ from sglang.srt.disaggregation.encoder.server import (
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -228,6 +231,57 @@ class TestEncoderDPErrorHandling(CustomTestCase):
 
 
 class TestEncodeRequestInputEdges(CustomTestCase):
+    def test_inflight_retry_keeps_original_part_owner(self):
+        from sglang.srt.disaggregation.encoder import http_server
+
+        async def run():
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            calls = []
+
+            async def dispatch(request):
+                calls.append(request["req_id"])
+                entered.set()
+                await release.wait()
+                return http_server.EncodeResult(content="done")
+
+            first = dict(
+                req_id="r_local_part_0",
+                modality="image",
+                mm_items=["A"],
+                num_parts=2,
+                part_idx=0,
+            )
+            other = dict(first, req_id="r_local_part_1", part_idx=1)
+            with patch.object(http_server, "_dispatch_encode_part", dispatch):
+                original = asyncio.create_task(http_server.handle_encode_request(first))
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    retry = await asyncio.wait_for(
+                        http_server.handle_encode_request(first), 3
+                    )
+                    self.assertEqual(retry.status_code, 409)
+                    self.assertEqual(json.loads(retry.body)["status"], "error")
+                    take_sources = Mock(side_effect=AssertionError("copied a retry"))
+                    retry = await asyncio.wait_for(
+                        http_server._encode_part(first, take_sources=take_sources), 3
+                    )
+                    self.assertEqual(retry.status_code, 409)
+                    take_sources.assert_not_called()
+                    second = asyncio.create_task(
+                        http_server.handle_encode_request(other)
+                    )
+                    await asyncio.sleep(0)
+                    self.assertEqual(calls, [first["req_id"], other["req_id"]])
+                finally:
+                    release.set()
+                self.assertEqual(json.loads((await original).body), "done")
+                self.assertEqual(json.loads((await second).body), "done")
+                accepted = await http_server.handle_encode_request(first)
+                self.assertEqual(json.loads(accepted.body), "done")
+
+        asyncio.run(run())
+
     def test_scalar_hashes_are_rejected_before_dispatch(self):
         request = {
             "req_id": "r",
@@ -248,6 +302,57 @@ class TestEncodeRequestInputEdges(CustomTestCase):
             "part_idx": 0,
         }
         self.assertIsNotNone(validate_encode_request(request))
+
+
+class TestEncoderLifespan(CustomTestCase):
+    def test_grpc_listener_drains_before_local_runtime_stops(self):
+        from sglang.srt.disaggregation.encoder import http_server
+
+        async def run(dp_mode, grpc_port):
+            events = []
+            listener_cls = object()
+            app = SimpleNamespace(state=SimpleNamespace(grpc_listener_cls=listener_cls))
+
+            @asynccontextmanager
+            async def listener(address, encode, constructor):
+                self.assertEqual(address, "127.0.0.1:50051")
+                self.assertIs(encode, http_server._encode_part)
+                self.assertIs(constructor, listener_cls)
+                events.append("listen")
+                yield
+                events.append("drain")
+
+            async def stop():
+                events.append("stop local")
+
+            local = SimpleNamespace(
+                start=lambda: events.append("start local"), stop=stop
+            )
+            dispatcher = SimpleNamespace(start=lambda: events.append("start DP"))
+            with (
+                patch.object(http_server, "serve_encoder_grpc", listener),
+                patch.object(http_server, "local_runtime", local),
+                patch.object(
+                    http_server, "dp_dispatcher", dispatcher if dp_mode else None
+                ),
+                get_context().override_server_args(
+                    host="127.0.0.1", grpc_port=grpc_port
+                ),
+            ):
+                async with http_server._lifespan(app):
+                    events.append("serving")
+            return events
+
+        self.assertEqual(
+            asyncio.run(run(False, 50051)),
+            ["start local", "listen", "serving", "drain", "stop local"],
+        )
+        self.assertEqual(
+            asyncio.run(run(True, 50051)), ["start DP", "listen", "serving", "drain"]
+        )
+        self.assertEqual(
+            asyncio.run(run(False, None)), ["start local", "serving", "stop local"]
+        )
 
 
 class TestEncoderCacheIdentity(CustomTestCase):
@@ -296,8 +401,6 @@ class TestEncoderCacheIdentity(CustomTestCase):
                 self.assertEqual(combine.call_count, 2)
             forward.assert_called_once()
             self.assertEqual(len(encoder.mm_cache), 1)
-
-        from sglang.srt.runtime_context import get_context
 
         override = get_context().override_server_args(enable_prefix_mm_cache=True)
         override.install()
@@ -409,6 +512,42 @@ class TestEncoderMetaRegistry(CustomTestCase):
             released.assert_awaited_once_with("req")
 
         asyncio.run(run())
+
+
+class TestEncoderEmbeddingDimensions(CustomTestCase):
+    def test_audio_defaults_to_projected_language_width(self):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(audio_config=SimpleNamespace(d_model=1280)),
+        )
+
+        self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 4096)
+
+    def test_audio_preserves_an_explicit_output_dimension(self):
+        encoder = MMEncoder.__new__(MMEncoder)
+        for field in ("output_dim", "out_hidden_size"):
+            with self.subTest(field=field):
+                encoder.model_config = SimpleNamespace(
+                    hidden_size=4096,
+                    hf_config=SimpleNamespace(
+                        thinker_config=SimpleNamespace(
+                            audio_config=SimpleNamespace(d_model=1280, **{field: 3072})
+                        )
+                    ),
+                )
+                self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 3072)
+
+    def test_audio_preserves_the_projection_width_of_a_mapping_config(self):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(
+                audio_config={"d_model": 1280, "out_hidden_size": 3072},
+            ),
+        )
+
+        self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 3072)
 
 
 class TestEncoderDPAbandonedRequest(CustomTestCase):
