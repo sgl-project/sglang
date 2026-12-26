@@ -350,6 +350,7 @@ def chunk_gated_delta_rule_fwd_h(
     track_chunk_idx: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
     inplace_v_new: bool = False,
+    use_initial_state: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert not (use_exp2 and g is not None), (
         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
@@ -420,7 +421,7 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_G=g is not None,
         USE_GK=gk is not None,
-        USE_INITIAL_STATE=initial_state is not None,
+        USE_INITIAL_STATE=initial_state is not None and use_initial_state,
         INPLACE_UPDATE=inplace_update,
         SAVE_NEW_VALUE=v_new is not None,
         IS_VARLEN=cu_seqlens is not None,
