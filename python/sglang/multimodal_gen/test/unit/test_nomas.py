@@ -1593,13 +1593,10 @@ def checkpoint(tmp_path):
         hip=None,
     ):
         save_file(checkpoint.state, checkpoint.path, metadata=checkpoint.metadata)
-        pipeline = SimpleNamespace(
-            vae_config=checkpoint.config,
-            vae_precision="bf16",
-            native_only_components=("vae",),
-        )
+        pipeline = NomasPipelineConfig(vae_config=checkpoint.config)
         args = SimpleNamespace(
             pipeline_config=pipeline,
+            num_gpus=1,
             component_precisions={},
             component_weights_paths={},
             model_paths={},

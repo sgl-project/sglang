@@ -763,6 +763,32 @@ class SamplingParams:
         return None
 
     @classmethod
+    def requires_image_response_bytes(cls) -> bool:
+        """Whether image responses require encoded bytes even for URL responses."""
+
+        return False
+
+    def image_response_resize(
+        self, output_image_bytes: bytes | None = None
+    ) -> str | None:
+        """Optional WIDTHxHEIGHT metadata reported on OpenAI image responses."""
+
+        del output_image_bytes
+        return None
+
+    @classmethod
+    def from_action_request(
+        cls,
+        payload: dict[str, Any],
+        observation: dict[str, Any],
+        server_args: Any,
+    ) -> "SamplingParams | None":
+        """Build sampling params from a normalized action request, or None if unsupported."""
+
+        del payload, observation, server_args
+        return None
+
+    @classmethod
     def lower_video_request_kwargs(
         cls,
         request: Any,

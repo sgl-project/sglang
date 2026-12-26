@@ -1,7 +1,6 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import contextlib
-import io
 import os
 import time
 from typing import List, Optional
@@ -18,10 +17,8 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse, Response
-from PIL import Image
 from pydantic import Json
 
-from sglang.multimodal_gen.configs.sample.glmimage import GlmImageSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
     generate_request_id,
@@ -84,9 +81,8 @@ def _resolve_image_output_format(
 def _needs_image_bytes(
     resp_format: str, sampling_params_cls: type[SamplingParams]
 ) -> bool:
-    # GLM reports the actual encoded image dimensions, including for URL responses.
-    return resp_format == "b64_json" or issubclass(
-        sampling_params_cls, GlmImageSamplingParams
+    return (
+        resp_format == "b64_json" or sampling_params_cls.requires_image_response_bytes()
     )
 
 
@@ -217,25 +213,7 @@ def _build_image_response_kwargs(
 def _get_response_resize(
     sampling_params: SamplingParams, output_image_bytes: bytes | None = None
 ) -> str | None:
-    """Return a generated GLM-Image output's actual size as WIDTHxHEIGHT."""
-    if not isinstance(sampling_params, GlmImageSamplingParams):
-        return None
-
-    if output_image_bytes is not None:
-        try:
-            with Image.open(io.BytesIO(output_image_bytes)) as output_image:
-                width, height = output_image.size
-            return f"{width}x{height}"
-        except (OSError, ValueError):
-            # Fall back to request metadata if the output cannot be inspected
-            # (for example, for a custom output transport).
-            pass
-
-    width = sampling_params.requested_width or sampling_params.width
-    height = sampling_params.requested_height or sampling_params.height
-    if width is None or height is None:
-        return None
-    return f"{width}x{height}"
+    return sampling_params.image_response_resize(output_image_bytes)
 
 
 def _build_request_sampling_params(request_id: str, **kwargs):

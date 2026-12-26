@@ -412,9 +412,11 @@ class TestPipelineStageRoleFilter(unittest.TestCase):
 # Consolidated from test_disagg_pipeline_alignment.py.
 class TestPipelineSpecificExtraModules(unittest.TestCase):
     def _get_extra_modules(
-        self, pipeline_cls, role: RoleType, task_name: str
+        self, pipeline_cls, role: RoleType, task_name: str, *, server_args=None
     ) -> set[str]:
         pipeline = object.__new__(pipeline_cls)
+        if server_args is not None:
+            pipeline.server_args = server_args
         return pipeline._get_extra_allowed_modules_for_role(role, task_name)
 
     def test_flux_encoder_keeps_vae(self):
@@ -485,6 +487,21 @@ class TestPipelineSpecificExtraModules(unittest.TestCase):
                 "transformer",
                 "scheduler",
             },
+        )
+
+    def test_glm_image_denoiser_keeps_encoding_modules_only_with_srt_encoder_url(self):
+        self.assertEqual(
+            self._get_extra_modules(GlmImagePipeline, RoleType.DENOISER, "ti2i"),
+            set(),
+        )
+        self.assertEqual(
+            self._get_extra_modules(
+                GlmImagePipeline,
+                RoleType.DENOISER,
+                "ti2i",
+                server_args=SimpleNamespace(srt_encoder_url="http://127.0.0.1:30000"),
+            ),
+            {"text_encoder", "tokenizer", "vae"},
         )
 
     def test_wan_ti2v_denoiser_keeps_vae(self):

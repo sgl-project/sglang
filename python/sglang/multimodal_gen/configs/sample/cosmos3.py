@@ -214,6 +214,28 @@ class Cosmos3SamplingParams(SamplingParams):
         return "b64_json"
 
     @classmethod
+    def from_action_request(
+        cls,
+        payload: dict[str, Any],
+        observation: dict[str, Any],
+        server_args: Any,
+    ) -> "Cosmos3SamplingParams":
+        if (payload.get("parameters") or {}).get("rtc_guidance") is not None or (
+            observation.get("rtc_guidance") is not None
+        ):
+            raise ValueError("This policy does not support rtc_guidance")
+        from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
+            build_cosmos3_action_sampling_params,
+        )
+
+        return build_cosmos3_action_sampling_params(
+            payload,
+            observation,
+            server_args,
+            cls,
+        )
+
+    @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
         return cls.image_request_extra_fields() | frozenset(
             {

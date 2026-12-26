@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from sglang.multimodal_gen.configs.sample.glmimage import GlmImageSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import unpack_tensors
@@ -368,7 +369,7 @@ def test_disagg_returns_pixels_for_head_encoding(
         ("b64_json", False, SamplingParams),
         ("b64_json", True, SamplingParams),
         ("url", True, SamplingParams),
-        ("url", True, image_api.GlmImageSamplingParams),
+        ("url", True, GlmImageSamplingParams),
     ],
 )
 @pytest.mark.parametrize("error", [None, "output save failed"])
@@ -449,10 +450,9 @@ def test_image_response_publishes_only_successful_outputs(
     else:
         assert item["url"].endswith("/content")
         assert not item.get("b64_json")
-    if sampling_cls is image_api.GlmImageSamplingParams:
+    if sampling_cls is GlmImageSamplingParams:
         assert item["resize"] == "23x17"
     assert captured["return_image_bytes"] is (
-        response_format == "b64_json"
-        or sampling_cls is image_api.GlmImageSamplingParams
+        response_format == "b64_json" or sampling_cls is GlmImageSamplingParams
     )
     assert captured["save_output"] is persistent

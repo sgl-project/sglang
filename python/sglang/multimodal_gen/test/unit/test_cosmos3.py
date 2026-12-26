@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import importlib.util
 import json
+import sys
 import types
 import unittest
 from unittest import mock
@@ -923,6 +924,22 @@ class TestCosmos3ActionEndpoint(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "/v1/videos"):
             build_action_sampling_params(payload, _cosmos3_server_args())
 
+    def test_policy_request_rejects_rtc_guidance(self):
+        payload = {
+            "input": {
+                "task": "pick up the block",
+                "observation": {"image": "observation.png"},
+            },
+            "parameters": {
+                "action_mode": "policy",
+                "domain_name": "droid_lerobot",
+                "rtc_guidance": {"actions": [[0.0] * 10], "inference_delay": 1},
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "rtc_guidance"):
+            build_action_sampling_params(payload, _cosmos3_server_args())
+
     def test_metadata_describes_cosmos_action_contract(self):
         metadata = action_metadata(_cosmos3_server_args(batching_max_size=4))
 
@@ -941,6 +958,17 @@ class TestCosmos3ActionEndpoint(unittest.TestCase):
 
         self.assertFalse(metadata["capabilities"]["batch_inputs"])
         self.assertEqual(metadata["capabilities"]["max_batch_size"], 1)
+
+    def test_supports_action_endpoint_keeps_cosmos3_action_adapter_lazy(self):
+        adapter_mod = "sglang.multimodal_gen.runtime.entrypoints.action.cosmos3"
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop(adapter_mod, None)
+            self.assertTrue(Cosmos3Config().supports_action_endpoint())
+            self.assertNotIn(adapter_mod, sys.modules)
+
+            metadata = action_metadata(_cosmos3_server_args())
+            self.assertEqual(metadata["policy_family"], "cosmos3")
+            self.assertIn(adapter_mod, sys.modules)
 
     def test_action_response_includes_cosmos_metadata(self):
         output = {
