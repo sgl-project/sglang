@@ -394,6 +394,19 @@ class RustServer:
 
     @classmethod
     def _load_extension(cls) -> ModuleType:
+        """Load the bundled native server or an installed module provider."""
+        from importlib.metadata import entry_points
+
+        providers = list(entry_points(group="sglang.srt.rust_server"))
+        if len(providers) > 1:
+            names = ", ".join(sorted(provider.name for provider in providers))
+            raise RuntimeError(
+                f"Multiple Rust server extensions are installed: {names}. "
+                "Install only one provider."
+            )
+        if providers:
+            return providers[0].load()
+
         from sglang.srt.rust_extensions import load_rust_extension
 
         return load_rust_extension("sglang.srt.rust_extensions._server")
