@@ -612,7 +612,7 @@ html:not(.dark) .mdx-content a.link:not(.not-prose *, :hover, :focus-visible) {
   border-bottom-color: #ed986d;
 }
 
-#navigation-items a {
+#navigation-items :is(a, li > button) {
   border-radius: 6px;
 }
 
