@@ -222,7 +222,7 @@ class AscendLoRABackend(BaseLoRABackend):
         max_bs_in_cuda_graph: int,
         num_tokens_per_req: int,
     ):
-        with torch.device("npu"):
+        with torch.device(self.device):
             self.npu_graph_batch_info = LoRABatchInfo(
                 bs=max_bs_in_cuda_graph,
                 use_cuda_graph=True,
@@ -230,7 +230,7 @@ class AscendLoRABackend(BaseLoRABackend):
                 seg_lens=torch.full(
                     (max_bs_in_cuda_graph,), num_tokens_per_req, dtype=torch.int32
                 ),
-                seg_indptr=torch.empty(max_bs_in_cuda_graph + 1, dtype=torch.int32),
+                seg_indptr=torch.zeros(max_bs_in_cuda_graph + 1, dtype=torch.int32),
                 max_len=num_tokens_per_req,
                 weight_indices=torch.zeros(max_bs_in_cuda_graph, dtype=torch.int32),
                 lora_ranks=torch.zeros(self.max_device_loras, dtype=torch.int32),

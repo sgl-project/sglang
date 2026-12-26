@@ -136,16 +136,66 @@ class TestSgemm(CustomTestCase):
 class TestBatchInfo(CustomTestCase):
     def test_init_decode_graph_info(self):
         backend = _backend(max_loras=3)
-        with patch.object(mod.torch, "device", lambda *a, **k: nullcontext()):
-            backend.init_decode_cuda_graph_batch_info(4, 2)
+        backend.init_decode_cuda_graph_batch_info(4, 2)
         info = backend.npu_graph_batch_info
         self.assertIsNotNone(info)
         self.assertEqual(info.bs, 4)
         self.assertTrue(info.use_cuda_graph)
         self.assertIsNotNone(info.seg_lens)
         self.assertEqual(info.seg_lens.tolist(), [2, 2, 2, 2])
-        self.assertEqual(info.seg_indptr[1:].tolist(), [2, 4, 6, 8])
+        self.assertEqual(info.seg_indptr.tolist(), [0, 2, 4, 6, 8])
+        for tensor, expected_dtype in (
+            (info.seg_lens, torch.int32),
+            (info.seg_indptr, torch.int32),
+            (info.weight_indices, torch.int32),
+            (info.lora_ranks, torch.int32),
+            (info.scalings, torch.float16),
+        ):
+            self.assertEqual(tensor.device, backend.device)
+            self.assertEqual(tensor.dtype, expected_dtype)
         self.assertEqual(info.lora_ranks.shape, (3,))
+
+    def test_init_decode_graph_info_zeroes_seg_indptr_start(self):
+        real_empty = torch.empty
+
+        def poisoned_empty(*args, **kwargs):
+            out = real_empty(*args, **kwargs)
+            out.fill_(0x5A5A5A5A if out.dtype == torch.int32 else 1)
+            return out
+
+        with patch.object(mod.torch, "empty", side_effect=poisoned_empty):
+            for max_bs, tokens_per_req, expected in (
+                (4, 2, [0, 2, 4, 6, 8]),
+                (1, 3, [0, 3]),
+                (0, 1, [0]),
+            ):
+                backend = _backend(max_loras=2)
+                backend.init_decode_cuda_graph_batch_info(max_bs, tokens_per_req)
+                seg_indptr = backend.npu_graph_batch_info.seg_indptr
+                self.assertEqual(seg_indptr.dtype, torch.int32)
+                self.assertEqual(seg_indptr.tolist(), expected)
+
+    def test_init_decode_graph_info_honors_backend_device(self):
+        target_device = torch.device("cuda", 3)
+        backend = mod.AscendLoRABackend(2, target_device)
+        with patch.object(
+            mod.torch, "device", side_effect=lambda *a, **k: nullcontext()
+        ) as device_ctx:
+            backend.init_decode_cuda_graph_batch_info(2, 1)
+        device_ctx.assert_called_once_with(target_device)
+
+        meta_device = torch.device("meta")
+        meta_backend = mod.AscendLoRABackend(2, meta_device)
+        meta_backend.init_decode_cuda_graph_batch_info(2, 1)
+        meta_info = meta_backend.npu_graph_batch_info
+        for tensor in (
+            meta_info.seg_lens,
+            meta_info.seg_indptr,
+            meta_info.weight_indices,
+            meta_info.lora_ranks,
+            meta_info.scalings,
+        ):
+            self.assertEqual(tensor.device, meta_device)
 
     def _prepare(self, backend, forward_batch, use_graph=False):
         real_tensor = torch.tensor
@@ -197,15 +247,46 @@ class TestBatchInfo(CustomTestCase):
 
     def test_prepare_graph_batch_reuses_static_info(self):
         backend = _backend()
-        with patch.object(mod.torch, "device", lambda *a, **k: nullcontext()):
-            backend.init_decode_cuda_graph_batch_info(2, 1)
+        backend.init_decode_cuda_graph_batch_info(2, 1)
         static_info = backend.npu_graph_batch_info
         self.assertIsNotNone(static_info)
+        orig_seg_indptr = static_info.seg_indptr
+        orig_ptr = orig_seg_indptr.data_ptr()
         forward_batch = SimpleNamespace(batch_size=2)
         self._prepare(backend, forward_batch, use_graph=True)
         self.assertIs(backend.batch_info, static_info)
+        self.assertIs(static_info.seg_indptr, orig_seg_indptr)
+        self.assertEqual(static_info.seg_indptr.data_ptr(), orig_ptr)
+        self.assertEqual(static_info.seg_indptr.dtype, torch.int32)
         self.assertEqual(static_info.bs, 2)
         self.assertEqual(static_info.num_segments, 2)
+        self.assertEqual(static_info.seg_indptr.tolist(), [0, 1, 2])
+        self.assertEqual(static_info.weight_indices.tolist(), [0, 1])
+
+        real_tensor = torch.tensor
+        with patch.object(
+            mod.torch,
+            "tensor",
+            side_effect=lambda *a, **k: real_tensor(
+                *a, **{kk: vv for kk, vv in k.items() if kk != "pin_memory"}
+            ),
+        ):
+            backend.prepare_lora_batch(
+                SimpleNamespace(batch_size=1),
+                weight_indices=[1],
+                lora_ranks=[4, 2],
+                scalings=[0.25, 0.75],
+                use_cuda_graph=True,
+            )
+        self.assertIs(backend.batch_info, static_info)
+        self.assertIs(static_info.seg_indptr, orig_seg_indptr)
+        self.assertEqual(static_info.seg_indptr.data_ptr(), orig_ptr)
+        self.assertEqual(static_info.seg_indptr.dtype, torch.int32)
+        self.assertEqual(static_info.bs, 1)
+        self.assertEqual(static_info.num_segments, 1)
+        self.assertEqual(static_info.seg_indptr.tolist(), [0, 1, 2])
+        self.assertEqual(static_info.weight_indices[:1].tolist(), [1])
+        self.assertEqual(static_info.lora_ranks.tolist(), [4, 2])
 
 
 if __name__ == "__main__":
