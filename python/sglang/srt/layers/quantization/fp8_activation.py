@@ -39,6 +39,8 @@ def aiter_takes_fp8_group_input(linear) -> bool:
     weight = getattr(linear, "weight", None)
     return (
         getattr(linear, "aiter_bpreshuffled", False)
+        # The fused producers emit e4m3fn; gfx942 preshuffles fnuz weights.
+        and weight.dtype == torch.float8_e4m3fn
         and type(method) is Fp8LinearMethod
         and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
         and getattr(weight, "_ptpc_weight", None) is None
