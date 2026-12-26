@@ -14,7 +14,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     get_allocator_from_storage,
 )
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import ceil_div, is_cuda, is_hip
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -519,6 +519,18 @@ class _SharedPageEnvelopeHostBacking:
                 side.live_page_count * side.page_bytes for side in self.sides.values()
             )
             return self._allocatable_bytes - used_bytes
+
+    def tokens_to_free(self, name: str, requests: Sequence[tuple[str, int]]) -> int:
+        """Tokens of pool ``name`` to free so that ``requests`` fit together."""
+        with self.lock:
+            _, page_counts = self._request_page_counts(requests)
+            need_bytes = sum(
+                count * self.sides[side].page_bytes
+                for side, count in page_counts.items()
+            )
+            side = self.sides[name]
+            missing_bytes = max(0, need_bytes - self.free_bytes())
+            return ceil_div(missing_bytes, side.page_bytes) * side.page_size
 
     @staticmethod
     def _expand_pages(pages: Sequence[int], page_size: int) -> torch.Tensor:

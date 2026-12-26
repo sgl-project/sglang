@@ -1067,6 +1067,59 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertIsNotNone(allocated)
         self.assertEqual(fallback_reclaimed, [2])
 
+    def test_decode_host_receive_evicts_only_the_shortfall(self):
+        """A host receive on a partially free pool evicts only what it lacks,
+        so cached prefixes it does not need stay on host."""
+        from sglang.srt.mem_cache.decode_allocation import allocate_host_receive
+
+        page, cached_pages, free_pages = 4, 3, 1
+        pools = {
+            name: LogicalHostPool(
+                size=(cached_pages + free_pages) * page, page_size=page
+            )
+            for name in (PoolName.KV, PoolName.SWA)
+        }
+        cached = {
+            name: [pool.alloc(page) for _ in range(cached_pages)]
+            for name, pool in pools.items()
+        }
+
+        def evict(name: PoolName, num_tokens: int) -> None:
+            # Evict whole cached pages, oldest first, as host LRU eviction does.
+            evicted = 0
+            while evicted < num_tokens and cached[name]:
+                evicted += pools[name].free(cached[name].pop(0))
+
+        group = HostPoolGroup(
+            [
+                PoolEntry(
+                    name=name,
+                    host_pool=pool,
+                    device_pool=None,
+                    layer_mapper=lambda layer_id: layer_id,
+                    is_primary_index_anchor=name == PoolName.KV,
+                    host_evict_fn=partial(evict, name),
+                )
+                for name, pool in pools.items()
+            ]
+        )
+        tree_cache = SimpleNamespace(
+            disable=False,
+            evict_host=partial(evict, PoolName.KV),
+            host_pool_group=group,
+            sidecar_pool_specs=[],
+        )
+        backup = allocate_host_receive(
+            tree_cache=tree_cache,
+            full_pool=pools[PoolName.KV],
+            full_reserve=0,
+            window_entries=[(PoolName.SWA, pools[PoolName.SWA], 0, 2 * page)],
+            seq_len=2 * page,
+        )
+        self.assertIsNotNone(backup)
+        for name in pools:
+            self.assertEqual(len(cached[name]), cached_pages - 1, name)
+
     def test_write_rolls_back_unsubmitted_pools_on_side_allocation_failure(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,

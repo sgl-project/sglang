@@ -1055,6 +1055,59 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         full_pool.free(full_indices[page_size:])
         self.assertIsNotNone(swa_pool.alloc(page_size))
 
+    def test_decode_host_receive_evicts_for_windows_sharing_the_arena(self):
+        """Host eviction for a receive frees room for its windows too when
+        they share the full pool's arena, instead of failing the receive."""
+        from sglang.srt.mem_cache.decode_allocation import allocate_host_receive
+
+        page_size = 4
+        full_pool, swa_pool = _build_unified_host_pair(
+            _build_unified_swa_pool(page_size)
+        )
+        self.addCleanup(full_pool.destroy)
+        self.addCleanup(swa_pool.destroy)
+        # Cached prefixes whose window pages were already retired hold full KV only.
+        cached = []
+        while (indices := full_pool.alloc(page_size)) is not None:
+            cached.append(indices)
+        full_pool.free(cached.pop(0))
+
+        def evict_host(num_tokens: int) -> None:
+            while num_tokens > 0 and cached:
+                num_tokens -= full_pool.free(cached.pop(0))
+
+        tree_cache = SimpleNamespace(
+            disable=False,
+            evict_host=evict_host,
+            host_pool_group=HostPoolGroup(
+                [
+                    PoolEntry(
+                        name=name,
+                        host_pool=pool,
+                        device_pool=None,
+                        layer_mapper=lambda layer_id: layer_id,
+                        is_primary_index_anchor=name == PoolName.KV,
+                    )
+                    for name, pool in (
+                        (PoolName.KV, full_pool),
+                        (PoolName.SWA, swa_pool),
+                    )
+                ]
+            ),
+            sidecar_pool_specs=[],
+        )
+        seq_len = 4 * page_size
+        backup = allocate_host_receive(
+            tree_cache=tree_cache,
+            full_pool=full_pool,
+            full_reserve=0,
+            window_entries=[(PoolName.SWA, swa_pool, 0, seq_len)],
+            seq_len=seq_len,
+        )
+        self.assertIsNotNone(backup)
+        self.assertEqual(len(backup.host_indices), seq_len)
+        self.assertEqual(len(backup.pool_transfers[0].host_indices), seq_len)
+
 
 class TestUnifiedPageEnvelopeSelection(CustomTestCase):
     """Raw-page backends retain the complete page-envelope host arena."""

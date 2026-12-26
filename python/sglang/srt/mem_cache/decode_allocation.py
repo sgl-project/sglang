@@ -362,26 +362,40 @@ def allocate_host_receive(
     page_size = full_pool.page_size
     num_tokens = ceil_align(seq_len, page_size)
     required_tokens = num_tokens + full_reserve
-    if full_pool.available_size() < required_tokens and not tree_cache.disable:
-        tree_cache.evict_host(required_tokens)
-    if full_pool.available_size() < required_tokens:
-        return None
     # Each window receives the tail its own length keeps, as its prefill
     # sends it: the transfer pairs pages by position.
     window_num_tokens = {
         name: num_tokens - page_align_floor(max(0, seq_len - window), page_size)
         for name, _, _, window in window_entries
     }
+    shared_requests = _shared_receive_requests(
+        full_pool, full_reserve, window_entries, num_tokens, window_num_tokens
+    )
+    if not tree_cache.disable:
+        evict_tokens = required_tokens - full_pool.available_size()
+        if shared_requests is not None:
+            # Windows draw on the same free bytes as full KV.
+            evict_tokens = max(
+                evict_tokens,
+                full_pool.shared_allocation_domain.tokens_to_free(
+                    full_pool.pool_label, [*shared_requests[0], *shared_requests[1]]
+                ),
+            )
+        if evict_tokens > 0:
+            tree_cache.evict_host(evict_tokens)
+    if full_pool.available_size() < required_tokens:
+        return None
     for name, host_pool, reserved, _ in window_entries:
         required = window_num_tokens[name] + reserved
         if host_pool.available_size() < required:
             entry = tree_cache.host_pool_group.get_entry(name)
             if entry.host_evict_fn is not None:
-                entry.host_evict_fn(required)
+                entry.host_evict_fn(required - host_pool.available_size())
         if host_pool.available_size() < required:
             return None
-    if not _host_receive_keeps_reserve(
-        full_pool, full_reserve, window_entries, num_tokens, window_num_tokens
+    if (
+        shared_requests is not None
+        and not full_pool.shared_allocation_domain.can_fit_many_then(*shared_requests)
     ):
         return None
     host_indices = full_pool.alloc(num_tokens)
@@ -417,25 +431,26 @@ def allocate_host_receive(
     )
 
 
-def _host_receive_keeps_reserve(
+def _shared_receive_requests(
     full_pool,
     full_reserve: int,
     window_entries,
     num_tokens: int,
     window_num_tokens: Dict[str, int],
-) -> bool:
-    """Whether a complete retraction backup still fits after this receive.
+) -> Optional[tuple[list[tuple[str, int]], list[tuple[str, int]]]]:
+    """The receive and the retraction reserves it must keep, per shared pool.
 
     Per-pool checks can count the same free bytes twice. In a shared
     allocation, price the entire receive followed by every reserve.
+    None when the full pool does not share its allocation.
     """
     domain = full_pool.shared_allocation_domain
     if domain is None:
-        return True
+        return None
     receive = [(full_pool.pool_label, num_tokens)]
     reserve = [(full_pool.pool_label, full_reserve)]
     for name, host_pool, reserved, _ in window_entries:
         if host_pool.shared_allocation_domain is domain:
             receive.append((host_pool.pool_label, window_num_tokens[name]))
             reserve.append((host_pool.pool_label, reserved))
-    return domain.can_fit_many_then(receive, reserve)
+    return receive, reserve
