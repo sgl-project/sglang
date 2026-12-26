@@ -7688,14 +7688,23 @@ class Scheduler(
             logger.exception("Detach HiCache storage backend failed with exception.")
             return DetachHiCacheStorageReqOutput(success=False, message=str(e))
 
-        if ok or (not self.enable_hicache_storage):
-            # Treat "already disabled / nothing to do" as success for idempotence.
+        # Stopped workers can still have a backend pending cleanup. Disable
+        # scheduling, but do not convert failed retries into idempotent success.
+        controller = getattr(self.tree_cache, "cache_controller", None)
+        pending = (
+            not ok
+            and getattr(self.tree_cache, "enable_storage", None) is False
+            and getattr(controller, "storage_backend", None) is not None
+        )
+        if ok or not self.enable_hicache_storage or pending:
             self.enable_hicache_storage = False
             get_context().override(
                 "scheduler.detach_hicache",
                 hicache_storage_backend=None,
                 hicache_storage_backend_extra_config=None,
             )
+            if pending:
+                return DetachHiCacheStorageReqOutput(success=False, message=msg)
             logger.info("Detached HiCache storage backend.")
             return DetachHiCacheStorageReqOutput(
                 success=True, message=msg or "HiCache storage backend is detached."

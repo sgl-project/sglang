@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
     SidecarPoolSpec,
+    StorageBackendCloseError,
     disabled_l3_layout,
     l3_page_span,
 )
@@ -630,6 +631,7 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    kv_reshard = None
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
@@ -1185,6 +1187,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.error("Failed to register buffer to Mooncake Store: %s", err)
             raise TypeError("Mooncake Store Register Buffer Error.") from err
 
+        if getattr(self.storage_config, "kv_reshard_metadata", None) is not None:
+            from .reshard_adapter import ReshardManager
+
+            self.kv_reshard = ReshardManager(
+                self.store, mem_pool_host, self.storage_config
+            )
+
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         # KV anchor memory is already registered via register_mem_pool_host().
         # v2 here only registers additional hybrid pools.
@@ -1284,6 +1293,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "pp_size": self.pp_size,
             },
         }
+        if self.kv_reshard is not None:
+            pools.append(
+                {
+                    "pool": str(PoolName.KV),
+                    "suffixes": self.kv_reshard.object_keys([""]),
+                    "hit_policy": "all_pages",
+                }
+            )
+            return layout
+
         # MHA keys embed the tp rank, which one scheduler cannot enumerate. MLA keys
         # only embed the pp stage; merge_l3_layouts joins the stages.
         if not self.is_mla_backend:
@@ -1958,17 +1977,26 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
 
-        key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(keys, host_indices)
+        gather = self.kv_reshard
+        if gather is None:
+            key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(
+                keys, host_indices
+            )
 
         start_time = time.perf_counter()
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            get_results = self._get_batch_zero_copy_impl(
-                key_strs, buffer_ptrs, buffer_sizes
-            )
+            if gather is None:
+                get_results = self._get_batch_zero_copy_impl(
+                    key_strs, buffer_ptrs, buffer_sizes
+                )
+            else:
+                get_results = gather.read_pages(keys, host_indices)
         end_time = time.perf_counter()
 
         if self.enable_storage_metrics:
             self.prefetch_pgs.append(len(keys))
+            if gather is not None:
+                buffer_sizes = [max(0, n) for n in get_results]
             self.prefetch_bandwidth.append(
                 self._transfer_gb(buffer_sizes) / (end_time - start_time)
             )
@@ -1980,7 +2008,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 result if result == size else -1
                 for result, size in zip(get_results, buffer_sizes)
             ]
-        return self._batch_postprocess(get_results, is_set_operate=False)
+        return self._batch_postprocess(
+            get_results,
+            is_set_operate=False,
+            key_multiplier=len(gather.components) if gather is not None else None,
+        )
 
     def batch_set_v1(
         self,
@@ -1999,6 +2031,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             # Apply config prefix if available.
             keys = self._tag_keys(keys)
+            if self.kv_reshard is not None:
+                if extra_info is None or extra_info.backup_id is None:
+                    raise ValueError("Mooncake PiecePut requires a HiCache backup ID")
+                return self.kv_reshard.batch_set_v1(
+                    keys, host_indices, backup_id=extra_info.backup_id
+                )
 
             key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(
                 keys, host_indices
@@ -2182,7 +2220,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
 
-        if self.unified_suffixes is not None:
+        if self.kv_reshard is not None:
+            query_keys = self.kv_reshard.object_keys(keys)
+            key_multiplier = len(self.kv_reshard.components)
+        elif self.unified_suffixes is not None:
             # A page is a hit only when every chunk this rank owns exists.
             query_keys = self._unified_object_keys(keys)
             key_multiplier = len(self.unified_suffixes)
@@ -2234,6 +2275,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so
         # it is unnecessary to close it manually.
+        if self.kv_reshard is None:
+            return self._close_hbm_segment()
+
+        # Release independent registrations even when one fails. The manager
+        # retains only outstanding handles, so retrying close is safe.
+        try:
+            try:
+                self.kv_reshard.close()
+            finally:
+                self._close_hbm_segment()
+        except Exception as exc:
+            raise StorageBackendCloseError(
+                f"Mooncake cleanup failed; retry detach: {exc}"
+            ) from exc
+        self.kv_reshard = None
+
+    def _close_hbm_segment(self):
         if self.hbm_segment is not None:
             self.hbm_segment.close()
             self.hbm_segment = None

@@ -14,6 +14,7 @@ limitations under the License.
 """
 
 
+import itertools
 import logging
 import threading
 import time
@@ -30,6 +31,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageExtraInfo,
     PoolName,
     PoolTransfer,
+    StorageBackendCloseError,
     count_pool_hits,
 )
 
@@ -277,6 +279,7 @@ class StorageOperation:
         # enqueue-to-ack span of L2->L3 writes.
         self.enqueue_time = time.perf_counter()
 
+        self.backup_id: Optional[int] = None
         self.id = StorageOperation.counter
         StorageOperation.counter += 1
 
@@ -707,6 +710,12 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        gather = (storage_backend_extra_config or {}).get("kv_reshard")
+        if gather and storage_backend != "mooncake":
+            raise ValueError("kv_reshard requires the Mooncake storage backend")
+        # Gather checks this on all ranks in the metadata exchange.
+        if self.storage_backend is not None and not gather:
+            raise RuntimeError("Retry detach before attaching a new backend.")
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
@@ -787,12 +796,20 @@ class HiCacheController:
 
         # Rollback-safe init: if creation fails, keep controller state consistent
         # for future attach attempts.
-        self.storage_config = self._generate_storage_config(
+        config = self._generate_storage_config(
             model_name,
             storage_backend_extra_config,
             kv_sharded_store=kv_sharded_store,
         )
+        if gather:
+            from sglang.srt.mem_cache.storage.mooncake_store.reshard_adapter import (
+                collect_reshard_metadata,
+            )
+
+            config.kv_reshard_metadata = collect_reshard_metadata(self, config)
+        self.storage_config = config
         self.storage_backend_type = storage_backend
+        self._backup_sequence = itertools.count()
         from sglang.srt.mem_cache.utils import get_hash_str
 
         self.get_hash_str = get_hash_str
@@ -878,6 +895,9 @@ class HiCacheController:
             self._destroy_sync_groups(self.prefetch_completion_sync_groups)
             self.prefetch_hits_sync_groups = []
             self.prefetch_completion_sync_groups = []
+            self.enable_storage = False
+            self.page_get_func = self._generic_page_get
+            self.page_set_func = self._generic_page_set
             try:
                 if (
                     hasattr(self, "storage_backend")
@@ -885,13 +905,12 @@ class HiCacheController:
                 ):
                     if hasattr(self.storage_backend, "close"):
                         self.storage_backend.close()
+            except StorageBackendCloseError:
+                raise
             except Exception:
                 pass
             self.storage_backend = None
             self.storage_backend_type = None
-            self.enable_storage = False
-            self.page_get_func = self._generic_page_get
-            self.page_set_func = self._generic_page_set
             raise
 
     def detach_storage_backend(self):
@@ -922,6 +941,9 @@ class HiCacheController:
         self.prefetch_completion_sync_groups = []
 
         # Best-effort close (some backends rely on GC/destructor).
+        self.enable_storage = False
+        self.page_get_func = self._generic_page_get
+        self.page_set_func = self._generic_page_set
         try:
             if (
                 hasattr(self, "storage_backend")
@@ -929,14 +951,13 @@ class HiCacheController:
                 and hasattr(self.storage_backend, "close")
             ):
                 self.storage_backend.close()
+        except StorageBackendCloseError:
+            raise
         except Exception:
             logger.exception("Failed to close storage backend cleanly.")
 
         self.storage_backend = None
         self.storage_backend_type = None
-        self.enable_storage = False
-        self.page_get_func = self._generic_page_get
-        self.page_set_func = self._generic_page_set
         # Now it's safe to clear the stop event for future re-attach.
         self.storage_stop_event.clear()
 
@@ -1044,7 +1065,7 @@ class HiCacheController:
                 self.mem_pool_host,
                 self.page_size,
             )
-        else:
+        elif not storage_backend_extra_config.get("kv_reshard"):
             unified_plan = self._build_unified_plan(model_name, attn_cp_size)
         unified_chunk_spans = None
         if unified_plan is not None:
@@ -1772,6 +1793,12 @@ class HiCacheController:
         operation = StorageOperation(
             host_indices, token_ids, hash_value=hash_value, prefix_keys=prefix_keys
         )
+        return self._enqueue_storage_backup(operation)
+
+    def _enqueue_storage_backup(self, operation: StorageOperation) -> int:
+        # Number backups at enqueue time. Rank-local prefetches consume
+        # operation IDs and a failed writer may skip batches or components.
+        operation.backup_id = next(self._backup_sequence)
         self.backup_queue.put(operation)
         return operation.id
 
@@ -1817,7 +1844,9 @@ class HiCacheController:
             ]
             # Set one batch token, and record if success.
             # todo: allow partial success
-            extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
+            extra_info = HiCacheStorageExtraInfo(
+                prefix_keys=prefix_keys, backup_id=operation.backup_id
+            )
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:
                 logger.warning(
