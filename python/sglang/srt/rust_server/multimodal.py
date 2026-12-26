@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Protocol, Tupl
 
 import msgspec
 
+from sglang.api.v1.mm_metadata import MmItemMeta, MmMeta
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel, get_serving
 
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+_MM_META_DECODER = msgspec.msgpack.Decoder(MmMeta)
 
 
 class RustMmVideoSampling(msgspec.Struct, frozen=True, kw_only=True):
@@ -635,7 +638,6 @@ class RustMmProcessor:
         these short digests to the serving configuration. Any feature-sized work here — memcpy,
         sha256, tens of MB per image-heavy request — measurably inflates every
         running request's inter-token latency."""
-        import msgspec
         import torch
 
         from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -648,19 +650,21 @@ class RustMmProcessor:
         try:
             # Decoded straight from the numpy buffer (a memoryview over the
             # Rust-owned bytes), not from a `.tobytes()` copy of it.
-            meta = msgspec.msgpack.decode(memoryview(buffers["mm.meta"]))
+            meta = _MM_META_DECODER.decode(memoryview(buffers["mm.meta"]))
             items = [
                 RustMmProcessor._wrap_item(
                     index=index, item=item, buffers=buffers, stubs=stubs
                 )
-                for index, item in enumerate(meta["items"])
+                for index, item in enumerate(meta.items)
             ]
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 for item in items:
                     item.set_pad_value()
-            token_ids = meta["token_ids"]
+            token_ids = meta.token_ids
             if token_ids is not None:
-                output = MultimodalProcessorOutput(mm_items=items, **token_ids)
+                output = MultimodalProcessorOutput(
+                    mm_items=items, **msgspec.structs.asdict(token_ids)
+                )
             elif isinstance(spec, RustMmSpec):
                 output = MultimodalProcessorOutput(
                     mm_items=items,
@@ -678,10 +682,10 @@ class RustMmProcessor:
                 )
             else:
                 output = MultimodalProcessorOutput(mm_items=items)
-            if meta["mrope_delta"] is not None:
+            if meta.mrope_delta is not None:
                 output.mrope_positions = torch.from_numpy(buffers["mm.mrope"])
                 output.mrope_position_delta = torch.tensor(
-                    [[meta["mrope_delta"]]], dtype=torch.long
+                    [[meta.mrope_delta]], dtype=torch.long
                 )
         except BaseException:
             for stub in stubs:
@@ -690,7 +694,7 @@ class RustMmProcessor:
         return output
 
     @staticmethod
-    def _wrap_item(*, index: int, item: dict, buffers, stubs: list):
+    def _wrap_item(*, index: int, item: MmItemMeta, buffers, stubs: list):
         import numpy as np
         import torch
 
@@ -714,25 +718,25 @@ class RustMmProcessor:
                     "shm_name": feature.name,
                     "shape": tuple(feature.shape),
                     "dtype": torch.float32,
-                    "precomputed_hash": item["hash"],
+                    "precomputed_hash": item.hash,
                 }
             )
             stubs.append(stub)
             feature = stub
         model_data = {}
-        if item["modality"] in ("image", "video"):
-            grid = "video_grid_thw" if item["modality"] == "video" else "image_grid_thw"
-            t, h, w = item["model_specific_data"][grid]
+        if item.modality in ("image", "video"):
+            grid = "video_grid_thw" if item.modality == "video" else "image_grid_thw"
+            t, h, w = item.model_specific_data[grid]
             model_data[grid] = torch.tensor([[t, h, w]], dtype=torch.long)
-        for ordinal, name in enumerate(item.get("auxiliary_tensor_names", ())):
+        for ordinal, name in enumerate(item.auxiliary_tensor_names):
             array = buffers[f"mm.aux.{index}.{ordinal}"]
             model_data[name] = torch.from_numpy(array)
         return MultimodalDataItem(
-            modality=_MODALITIES[item["modality"]],
+            modality=_MODALITIES[item.modality],
             feature=feature,
-            hash=item["hash"],
-            identity=bytes(item["identity"]),
-            offsets=[tuple(span) for span in item["offsets"]],
+            hash=item.hash,
+            identity=bytes(item.identity),
+            offsets=item.offsets,
             model_specific_data=model_data,
         )
 

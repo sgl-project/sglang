@@ -26,6 +26,7 @@
 //! is byte-stable across machines.
 
 mod emit;
+mod emit_mm;
 mod emit_py;
 mod model;
 
@@ -77,6 +78,7 @@ fn main() {
     let scratch_dir = std::env::temp_dir().join("sglang-api-codegen");
     std::fs::create_dir_all(&scratch_dir).expect("create scratch dir");
 
+    emit_mm::generate(&repo_root, &proto_root);
     for target in TARGETS {
         generate(target, &repo_root, &proto_root, &scratch_dir);
     }
