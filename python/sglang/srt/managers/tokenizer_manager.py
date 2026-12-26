@@ -1459,6 +1459,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # sent, so /v1/loads shows the requests still being tokenized or
             # preprocessed.
             self._count_unsent(request_states.values())
+
+            # Only the registry may set lora_id and take the reference unload waits for.
+            # Reject before encoder dispatch or the embedding has no receiver.
+            if not obj.lora_path and obj.lora_id is not None:
+                raise ValueError(
+                    "lora_id is set by the server; select an adapter with lora_path."
+                )
+
             if get_disagg().language_only:
                 self._handle_epd_disaggregation_encode_request(obj)
 
