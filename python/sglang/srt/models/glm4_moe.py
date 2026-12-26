@@ -1363,9 +1363,9 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
 
     _NEXTN_SPEC_WEIGHT_NAMES = ("shared_head.norm", "eh_proj", "enorm", "hnorm")
 
-    def __init__(self, *args, **kwargs) -> None:
-        _maybe_shard_dsa_index_k()
-        super().__init__(*args, **kwargs)
+    def __init__(self, config: PretrainedConfig, *args, **kwargs) -> None:
+        _maybe_shard_dsa_index_k(config)
+        super().__init__(config, *args, **kwargs)
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
