@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_triton
 from sglang.kernels.ops.kvcache.mla_seg_buffer import (
     build_mla_page_table,
+    mask_empty_mla_rows,
     quant_pad_mla_q,
     seg_get_mla_kv_buffer,
     seg_set_mla_kv_buffer,
@@ -299,6 +300,35 @@ def test_quant_pad_q_dynamic_scale():
     torch.testing.assert_close(
         q_fp8.float() * q_scale, q.float(), rtol=0.07, atol=q_scale.item()
     )
+
+
+@pytest.mark.parametrize(
+    "empty",
+    [[False] * 5, [True] * 5, [True, False, False, True, False], [True], [False], []],
+)
+@pytest.mark.parametrize("heads", [16, 64])
+def test_mask_empty_rows_matches_masked_fill(empty, heads):
+    """An empty DCP shard's rows become (0, -inf); the other rows are untouched."""
+    t = len(empty)
+    mask = torch.tensor(empty, dtype=torch.bool, device=DEVICE)
+    # Unmasked rows hold a NaN and an inf, which the kernel must not disturb.
+    o = torch.randn((t, heads, NOPE), dtype=torch.bfloat16, device=DEVICE)
+    lse = torch.randn((t, heads), dtype=torch.float32, device=DEVICE)
+    o[:, 0, 0], lse[:, -1] = float("nan"), float("inf")
+    want_o = o.masked_fill(mask[:, None, None], 0.0)
+    want_lse = lse.masked_fill(mask[:, None], float("-inf"))
+
+    # One spare row on each side catches a write outside the batch.
+    pool_o = torch.full((t + 2, heads, NOPE), 7.0, dtype=o.dtype, device=DEVICE)
+    pool_lse = torch.full((t + 2, heads), 7.0, dtype=lse.dtype, device=DEVICE)
+    pool_o[1 : t + 1], pool_lse[1 : t + 1] = o, lse
+    mask_empty_mla_rows(pool_o[1 : t + 1], pool_lse[1 : t + 1], mask)
+
+    exact = dict(rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(pool_o[1 : t + 1], want_o, **exact)
+    torch.testing.assert_close(pool_lse[1 : t + 1], want_lse, **exact)
+    for pool in (pool_o, pool_lse):
+        assert (pool[0] == 7.0).all() and (pool[-1] == 7.0).all()
 
 
 def _startup_guard(
