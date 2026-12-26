@@ -1116,11 +1116,7 @@ class LogitsProcessor(nn.Module):
     def _active_draft_vocab_layout(
         self, logits_metadata: LogitsMetadata
     ) -> Optional[LogitsLayout]:
-        if (
-            self._draft_vocab_layout is None
-            or getattr(self._get_logits, "__func__", None)
-            is not LogitsProcessor._get_logits
-        ):
+        if self._draft_vocab_layout is None:
             return None
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             get_is_capture_mode,

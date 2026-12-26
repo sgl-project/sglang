@@ -452,37 +452,6 @@ class TestDraftVocabLayout(CustomTestCase):
                         out.next_token_logits_layout, layout if captured else None
                     )
 
-    def test_get_logits_override_after_install_keeps_full_layout(self):
-        with published_topology():
-            lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
-            lp._draft_vocab_layout = LogitsLayout(
-                kind="vocab",
-                group="tp",
-                vocab=VocabSlice(start=0, valid=8, vocab_size=16),
-            )
-            full = torch.ones((2, 16))
-            for mode in (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2):
-                meta = LogitsMetadata(forward_mode=mode)
-                with (
-                    self.subTest(mode=mode.name),
-                    mock.patch.object(
-                        capture_mode, "get_is_capture_mode", return_value=True
-                    ),
-                    mock.patch.object(
-                        lp, "_get_logits", return_value=full
-                    ) as get_logits,
-                ):
-                    self.assertIsNone(lp._active_draft_vocab_layout(meta))
-                    out = lp(
-                        torch.zeros(2, dtype=torch.long),
-                        torch.zeros((2, 3)),
-                        None,
-                        meta,
-                    )
-                get_logits.assert_called_once()
-                self.assertIs(out.next_token_logits, full)
-                self.assertIsNone(out.next_token_logits_layout)
-
 
 if __name__ == "__main__":
     unittest.main()

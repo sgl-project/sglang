@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
-from sglang.kernels.ops.sampling.argmax_pairs import (
-    local_argmax_pair,
-    merge_argmax_pairs,
+from sglang.kernels.ops.sampling.softcap_row_argmax import (
+    merge_row_argmax_shards,
+    softcap_row_argmax,
 )
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     v2_push_slot_bytes,
@@ -147,21 +147,18 @@ def distributed_argmax(
     layout: LogitsLayout,
     *,
     distinct_batches: bool = False,
-    draft_nan_sentinel: bool = False,
     group=None,
 ) -> torch.Tensor:
     """Greedy top-1 int64 ``[rows, 1]`` of ``vocab``-layout logits ``[rows, V / g]``.
 
-    Ties take the lowest token; a NaN wins as in torch.argmax, or loses to every
-    number with ``draft_nan_sentinel`` as in draft_topk1_postprocess. Under
-    ``distinct_batches`` the rows are the group's rank-major gather of equal row
-    blocks, and the result is this rank's block.
+    Ties take the lowest token. Under ``distinct_batches`` the rows are the group's
+    rank-major gather of equal row blocks, and the result is this rank's block.
     """
     pg = layout.process_group() if group is None else group
-    pairs = local_argmax_pair(
-        logits, layout.vocab.start, layout.vocab.valid, draft_nan_sentinel
-    )
-    tokens = merge_argmax_pairs(pg.all_gather(pairs, dim=0).view(pg.world_size, -1, 2))
+    pairs = softcap_row_argmax(logits, None, layout.vocab.valid, layout.vocab.start)
+    tokens = merge_row_argmax_shards(
+        pg.all_gather(pairs, dim=0).view(pg.world_size, -1, 2)
+    ).unsqueeze(1)
     if not distinct_batches:
         return tokens
     rows = tokens.shape[0] // pg.world_size

@@ -148,6 +148,7 @@ from sglang.srt.utils.device import (
     is_pin_memory_available,
     is_xpu,
 )
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 _is_cpu = is_cpu()
@@ -520,6 +521,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and megakernel_entry(model, "draft_step_fold") is None
             # Without it each rank pads to its own draft graph bucket.
             and require_mlp_tp_gather()
+            # Graph persistence restores the draft extend output without the top-1.
+            and not get_foundry_adapter().enabled
             and isinstance(model.logits_processor, LogitsProcessor)
         ):
             return False
@@ -1083,7 +1086,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         logits_output.next_token_logits,
                         layout,
                         distinct_batches=True,
-                        draft_nan_sentinel=True,
                     )
                     topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                     forward_batch.positions.add_(1)

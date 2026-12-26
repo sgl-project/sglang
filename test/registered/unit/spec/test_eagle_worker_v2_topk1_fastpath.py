@@ -240,6 +240,7 @@ class TestVocabShardDraftEligibility(CustomTestCase):
             runtime=eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME,
             step_fold=None,
             mlp_tp_gather=True,
+            foundry=False,
         )
         cfg.update(overrides)
         with published_topology():
@@ -267,6 +268,7 @@ class TestVocabShardDraftEligibility(CustomTestCase):
                 cfg["step_fold"] if name == "draft_step_fold" else None
             ),
             require_mlp_tp_gather=lambda: cfg["mlp_tp_gather"],
+            get_foundry_adapter=lambda: SimpleNamespace(enabled=cfg["foundry"]),
         )
         with contextlib.ExitStack() as stack:
             for name, value in patches.items():
@@ -295,6 +297,7 @@ class TestVocabShardDraftEligibility(CustomTestCase):
             ("megakernel draft runtime", dict(runtime=object())),
             ("megakernel draft step fold", dict(step_fold=object())),
             ("unsynchronized graph buckets", dict(mlp_tp_gather=False)),
+            ("CUDA graph persistence", dict(foundry=True)),
             ("not a LogitsProcessor", dict(lp_cls=_NotALogitsProcessor)),
             ("no vocab layout", dict(layout=None)),
         )

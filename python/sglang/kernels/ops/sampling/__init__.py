@@ -186,9 +186,6 @@ register_op(
 )
 register_op("sampling.denoiser_statistics", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("sampling.softcap_row_argmax", KernelBackend.TRITON, spec.CUDA_OR_HIP)
-for _op in ("sampling.local_argmax_pair", "sampling.merge_argmax_pairs"):
-    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="argmax_pairs")
-del _op
 register_op(
     "sampling.radix_topk", KernelBackend.FLASHINFER, spec.CUDA_ONLY, module="topk"
 )

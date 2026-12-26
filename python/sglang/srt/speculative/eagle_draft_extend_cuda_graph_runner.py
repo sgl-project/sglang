@@ -502,8 +502,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         """Compute the proposal once, returning graph-owned rows only when safe."""
         logits = out.next_token_logits
         if self.vocab_shard_draft:
-            # The shard logits never leave the graph. Match torch.argmax's NaN
-            # rule for draft extend, and keep only this rank's request rows.
+            # The shard logits never leave the graph; keep this rank's request rows.
             topk_index = distributed_argmax(
                 logits, out.next_token_logits_layout, distinct_batches=True
             )

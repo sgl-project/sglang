@@ -39,18 +39,10 @@ class _FakeGroup:
         )
 
 
-def _pair_stand_in(logits, vocab_start, valid_vocab, draft_nan_sentinel):
-    """local_argmax_pair on finite logits, without its CUDA kernel."""
-    if valid_vocab == 0:
-        return torch.tensor([[float("-inf"), 2**24 - 1]]).expand(logits.shape[0], 2)
-    value, index = logits[:, :valid_vocab].float().max(dim=-1)
-    return torch.stack([value, (index + vocab_start).float()], dim=-1)
-
-
-def _merge_stand_in(pairs):
-    """merge_argmax_pairs on distinct values: the best rank's index."""
-    best = pairs[..., 0].argmax(dim=0, keepdim=True)
-    return pairs[..., 1].gather(0, best).T.long()
+def _pair_stand_in(logits, softcap, valid_width, col_offset):
+    """softcap_row_argmax on finite logits, without its CUDA kernel."""
+    value, index = logits[:, :valid_width].float().max(dim=-1)
+    return torch.stack([value, (index + col_offset).float()], dim=-1)
 
 
 class _GatherGroup:
@@ -77,13 +69,10 @@ class TestDistributedArgmax(CustomTestCase):
             )
             for p in range(world)
         ]
-        with (
-            mock.patch.object(vocab_exchange, "local_argmax_pair", _pair_stand_in),
-            mock.patch.object(vocab_exchange, "merge_argmax_pairs", _merge_stand_in),
-        ):
+        with mock.patch.object(vocab_exchange, "softcap_row_argmax", _pair_stand_in):
             pairs = [
                 _pair_stand_in(
-                    gathered[:, p * width : (p + 1) * width], s.start, s.valid, False
+                    gathered[:, p * width : (p + 1) * width], None, s.valid, s.start
                 )
                 for p, s in enumerate(slices)
             ]
@@ -107,33 +96,20 @@ class TestDistributedArgmax(CustomTestCase):
                         )
                         self.assertEqual(got.tolist(), expected.tolist())
 
-    def test_passes_the_nan_rule_and_default_group(self):
+    def test_takes_the_layout_slice_and_group_by_default(self):
         layout = LogitsLayout(
             kind="vocab",
             group="tp",
             vocab=VocabSlice(start=8, valid=5, vocab_size=30),
         )
         local = torch.randn(2, 8)
-        seen = []
-
-        def _record(logits, vocab_start, valid_vocab, draft_nan_sentinel):
-            seen.append((vocab_start, valid_vocab, draft_nan_sentinel))
-            return _pair_stand_in(logits, vocab_start, valid_vocab, False)
-
-        group = _GatherGroup(0, [_pair_stand_in(local, 8, 5, False)])
+        group = _GatherGroup(0, [_pair_stand_in(local, None, 5, 8)])
         with (
-            mock.patch.object(vocab_exchange, "local_argmax_pair", _record),
-            mock.patch.object(vocab_exchange, "merge_argmax_pairs", _merge_stand_in),
+            mock.patch.object(vocab_exchange, "softcap_row_argmax", _pair_stand_in),
             mock.patch.object(LogitsLayout, "process_group", return_value=group),
         ):
-            for sentinel in (False, True):
-                got = distributed_argmax(
-                    local, layout, distinct_batches=True, draft_nan_sentinel=sentinel
-                )
-                self.assertEqual(
-                    got.tolist(), (local[:, :5].argmax(-1, True) + 8).tolist()
-                )
-        self.assertEqual(seen, [(8, 5, False), (8, 5, True)])
+            got = distributed_argmax(local, layout, distinct_batches=True)
+        self.assertEqual(got.tolist(), (local[:, :5].argmax(-1, True) + 8).tolist())
 
 
 class TestRowAllToAll(CustomTestCase):
