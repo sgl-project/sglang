@@ -2754,6 +2754,8 @@ class Envs:
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)
     SGLANG_DEBUG_SYMM_MEM = EnvBool(False)
 
+    # Triton pipeline stages of the GDN ReplaySSM target verify. gfx950 ignores it
+    # at the Qwen3.5/3.8 MTP shape (K = V = 128, ring 16, 4 drafts): one stage.
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
