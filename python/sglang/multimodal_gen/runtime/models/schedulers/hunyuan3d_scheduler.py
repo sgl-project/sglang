@@ -135,6 +135,10 @@ class Hunyuan3DFlowMatchEulerDiscreteScheduler(SchedulerMixin, ConfigMixin):
             )
 
         if sigmas is None:
+            if num_inference_steps is None:
+                raise ValueError(
+                    "Either num_inference_steps or sigmas must be provided"
+                )
             self.num_inference_steps = num_inference_steps
             timesteps = np.linspace(
                 self._sigma_to_t(self.sigma_max),
@@ -142,6 +146,11 @@ class Hunyuan3DFlowMatchEulerDiscreteScheduler(SchedulerMixin, ConfigMixin):
                 num_inference_steps,
             )
             sigmas = timesteps / self.config.num_train_timesteps
+        else:
+            if not isinstance(sigmas, np.ndarray):
+                sigmas = np.asarray(sigmas, dtype=np.float32)
+            if num_inference_steps is None:
+                self.num_inference_steps = len(sigmas)
 
         if self.config.use_dynamic_shifting:
             sigmas = self.time_shift(mu, 1.0, sigmas)

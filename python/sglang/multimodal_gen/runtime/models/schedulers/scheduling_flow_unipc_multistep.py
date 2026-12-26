@@ -177,6 +177,8 @@ class FlowUniPCMultistepScheduler(
             sigmas = np.linspace(
                 self.sigma_max, self.sigma_min, num_inference_steps + 1
             ).copy()[:-1]  # pyright: ignore
+        elif not isinstance(sigmas, np.ndarray):
+            sigmas = np.asarray(sigmas, dtype=np.float32)
 
         if self.config.use_dynamic_shifting:
             assert mu is not None
