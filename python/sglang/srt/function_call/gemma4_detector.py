@@ -2,7 +2,10 @@ import json
 import logging
 import math
 import re
+from enum import Enum, auto
 from typing import List, Optional
+
+import regex
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
@@ -19,6 +22,78 @@ TOOL_CALL_START = "<|tool_call>"
 TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
 _VALUE_BOUNDARY = re.compile(r":|" + re.escape(STRING_DELIM))
+
+_SHORT_OPENER = r"(?P<short><)call:(?P<name>[\w.-]+)\{"
+_TOOL_START = regex.compile(regex.escape(TOOL_CALL_START) + "|" + _SHORT_OPENER)
+_SHORT_LINE_START = regex.compile("^" + _SHORT_OPENER, regex.MULTILINE)
+_ARGUMENT_START = regex.compile(r"\s*(?:\}|[\w.-]+\s*:)")
+
+
+class _ShortenedToolCall(Enum):
+    INCOMPLETE = auto()
+    LITERAL = auto()
+    CONFIRMED = auto()
+
+
+def _classify_shortened_tool_call(text: str, args_start: int) -> _ShortenedToolCall:
+    if not _ARGUMENT_START.match(text, args_start, partial=True):
+        return _ShortenedToolCall.LITERAL
+
+    end = text.find(TOOL_CALL_END, args_start)
+    body = text[args_start:] if end == -1 else text[args_start:end]
+    if TOOL_CALL_START in body:
+        return _ShortenedToolCall.LITERAL
+
+    brace = _find_matching_brace(body) if "}" in body else -1
+    if brace == -1:
+        return (
+            _ShortenedToolCall.INCOMPLETE if end == -1 else _ShortenedToolCall.LITERAL
+        )
+
+    suffix = body[brace + 1 :].lstrip()
+    if end == -1 and TOOL_CALL_END.startswith(suffix):
+        return _ShortenedToolCall.INCOMPLETE
+    if suffix:
+        return _ShortenedToolCall.LITERAL
+
+    args = body[:brace]
+    if args.strip() and not _parse_gemma4_args(args):
+        return _ShortenedToolCall.LITERAL
+    return _ShortenedToolCall.CONFIRMED
+
+
+def _next_tool_start(
+    text: str,
+    tools: List[Tool],
+    pos: int,
+    *,
+    streaming: bool = False,
+    at_call_boundary: bool,
+) -> tuple[int, Optional[int]]:
+    if text.find("<", pos) == -1:
+        return len(text), None
+
+    for match in _TOOL_START.finditer(text, pos, partial=streaming):
+        start = match.start()
+        inline = not at_call_boundary if start == pos else text[start - 1] != "\n"
+        if match.partial:
+            if inline and not TOOL_CALL_START.startswith(text[start:]):
+                continue
+            return start, None
+
+        name = match["name"]
+        if name is None:
+            return match.span()
+        if inline or not any(tool.function.name == name for tool in tools):
+            continue
+
+        status = _classify_shortened_tool_call(text, match.end())
+        if status is _ShortenedToolCall.CONFIRMED:
+            return match.span("short")
+        if streaming and status is _ShortenedToolCall.INCOMPLETE:
+            return start, None
+
+    return len(text), None
 
 
 def _skip_delimited_string(text: str, pos: int) -> int:
@@ -267,6 +342,7 @@ class Gemma4Detector(BaseFormatDetector):
         self.tool_call_end_token = TOOL_CALL_END
 
         # Streaming state
+        self._at_call_boundary = True
         self.parsed_pos: int = 0
         self.is_inside_tool_call: bool = False
         self.current_func_name: Optional[str] = None
@@ -274,21 +350,24 @@ class Gemma4Detector(BaseFormatDetector):
         self.call_parsed_in_block: bool = False
 
     @staticmethod
-    def _extract_tool_calls(text: str) -> tuple[str, list[tuple[str, str]]]:
+    def _extract_tool_calls(
+        text: str, tools: List[Tool]
+    ) -> tuple[str, list[tuple[str, str]]]:
         """Return text outside tool blocks and the parsed (name, arguments) pairs."""
         normal_text = []
         results = []
         search_from = 0
+        at_call_boundary = True
         while True:
-            start = text.find(TOOL_CALL_START, search_from)
-            if start == -1:
+            start, body_start = _next_tool_start(
+                text, tools, search_from, at_call_boundary=at_call_boundary
+            )
+            if body_start is None:
                 normal_text.append(text[search_from:])
                 break
             normal_text.append(text[search_from:start])
             end = text.find(TOOL_CALL_END, start)
-            inner = text[
-                start + len(TOOL_CALL_START) : end if end != -1 else None
-            ].lstrip(" \n\t")
+            inner = text[body_start : end if end != -1 else None].lstrip(" \n\t")
             # Only "call:..." (or its unclosed prefix) opens a block;
             # otherwise the marker is literal text.
             is_tool_call = inner.startswith("call:") or (
@@ -296,6 +375,7 @@ class Gemma4Detector(BaseFormatDetector):
             )
             if not is_tool_call:
                 normal_text.append(TOOL_CALL_START)
+                at_call_boundary = False
                 search_from = start + len(TOOL_CALL_START)
                 continue
             if inner.startswith("call:"):
@@ -311,19 +391,20 @@ class Gemma4Detector(BaseFormatDetector):
             # unless its arguments are complete, as streaming does.
             if end == -1:
                 break
+            at_call_boundary = True
             search_from = end + len(TOOL_CALL_END)
         return "".join(normal_text), results
 
     def has_tool_call(self, text: str) -> bool:
-        return self.tool_call_start_token in text
+        if TOOL_CALL_START in text:
+            return True
+        end = text.rfind(TOOL_CALL_END)
+        return end != -1 and _SHORT_LINE_START.search(text, endpos=end) is not None
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        if self.tool_call_start_token not in text:
-            return StreamingParseResult(normal_text=text)
-
         calls = []
         try:
-            normal_text, matches = self._extract_tool_calls(text)
+            normal_text, matches = self._extract_tool_calls(text, tools)
             if not matches:
                 return StreamingParseResult(normal_text=normal_text)
 
@@ -347,13 +428,25 @@ class Gemma4Detector(BaseFormatDetector):
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
+        segments = self.parse_streaming_segments(new_text, tools)
+        if len(segments) == 1:
+            return segments[0]
+        return StreamingParseResult(
+            normal_text="".join(segment.normal_text for segment in segments),
+            calls=[call for segment in segments for call in segment.calls],
+        )
+
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
         self._buffer += new_text
+        segments = [StreamingParseResult()]
 
-        if not self._buffer:
-            return StreamingParseResult()
-
-        calls = []
-        normal_text_chunks = []
+        def append_text(text: str) -> None:
+            if segments[-1].calls:
+                segments.append(StreamingParseResult())
+            segments[-1].normal_text += text
+            self._at_call_boundary = text.endswith("\n")
 
         try:
             while True:
@@ -362,32 +455,22 @@ class Gemma4Detector(BaseFormatDetector):
                     break
 
                 if not self.is_inside_tool_call:
-                    # Outside tool call block
-                    next_start = current_slice.find(self.tool_call_start_token)
-                    if next_start == -1:
-                        # Check for partial match at the end
-                        partial_len = self._ends_with_partial_token(
-                            current_slice, self.tool_call_start_token
-                        )
-                        if partial_len > 0:
-                            text_to_append = current_slice[:-partial_len]
-                            if text_to_append:
-                                normal_text_chunks.append(text_to_append)
-                            self.parsed_pos += len(text_to_append)
-                            break
-                        else:
-                            normal_text_chunks.append(current_slice)
-                            self.parsed_pos += len(current_slice)
-                            continue
-                    elif next_start == 0:
-                        self.parsed_pos += len(self.tool_call_start_token)
-                        self.is_inside_tool_call = True
-                        self.call_parsed_in_block = False
-                        continue
-                    else:
-                        normal_text_chunks.append(current_slice[:next_start])
-                        self.parsed_pos += next_start
-                        continue
+                    start, body_start = _next_tool_start(
+                        self._buffer,
+                        tools,
+                        self.parsed_pos,
+                        streaming=True,
+                        at_call_boundary=self._at_call_boundary,
+                    )
+                    if start > self.parsed_pos:
+                        append_text(self._buffer[self.parsed_pos : start])
+                    if body_start is None:
+                        self.parsed_pos = start
+                        break
+                    self.parsed_pos = body_start
+                    self.is_inside_tool_call = True
+                    self.call_parsed_in_block = False
+                    continue
                 else:
                     # Inside tool call block
 
@@ -395,6 +478,7 @@ class Gemma4Detector(BaseFormatDetector):
                         self.current_func_name or self.call_parsed_in_block
                     ):
                         self.parsed_pos += len(self.tool_call_end_token)
+                        self._at_call_boundary = True
                         self.is_inside_tool_call = False
                         self.current_func_name = None
                         self.call_parsed_in_block = False
@@ -407,7 +491,7 @@ class Gemma4Detector(BaseFormatDetector):
                         if not body:
                             break
                         if body.startswith(self.tool_call_end_token):
-                            normal_text_chunks.append(TOOL_CALL_START)
+                            append_text(TOOL_CALL_START)
                             self.is_inside_tool_call = False
                             continue
                         if body.startswith("call:"):
@@ -419,7 +503,7 @@ class Gemma4Detector(BaseFormatDetector):
                             self.current_tool_id += 1
                             self.current_func_name = func_name
                             self.current_tool_name_sent = True
-                            calls.append(
+                            segments[-1].calls.append(
                                 ToolCallItem(
                                     tool_index=self.current_tool_id,
                                     name=func_name,
@@ -434,7 +518,7 @@ class Gemma4Detector(BaseFormatDetector):
                             body
                         ) or self.tool_call_end_token.startswith(body):
                             break
-                        normal_text_chunks.append(TOOL_CALL_START)
+                        append_text(TOOL_CALL_START)
                         self.is_inside_tool_call = False
                         continue
                     elif not self.current_func_name:
@@ -451,7 +535,7 @@ class Gemma4Detector(BaseFormatDetector):
                                 self.current_func_name = func_name
                                 self.current_tool_name_sent = True
 
-                                calls.append(
+                                segments[-1].calls.append(
                                     ToolCallItem(
                                         tool_index=self.current_tool_id,
                                         name=func_name,
@@ -487,7 +571,7 @@ class Gemma4Detector(BaseFormatDetector):
 
                         args_str, consumed = parsed
                         arguments = _parse_gemma4_args(args_str)
-                        calls.append(
+                        segments[-1].calls.append(
                             ToolCallItem(
                                 tool_index=self.current_tool_id,
                                 parameters=json.dumps(arguments, ensure_ascii=False),
@@ -510,8 +594,7 @@ class Gemma4Detector(BaseFormatDetector):
             self._buffer = self._buffer[self.parsed_pos :]
             self.parsed_pos = 0
 
-        normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
-        return StreamingParseResult(calls=calls, normal_text=normal_text)
+        return segments
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Release text held while waiting for a possible opening marker."""
@@ -527,6 +610,7 @@ class Gemma4Detector(BaseFormatDetector):
         else:
             text = ""
         self._buffer = ""
+        self._at_call_boundary = True
         self.parsed_pos = 0
         self.is_inside_tool_call = False
         self.current_func_name = None

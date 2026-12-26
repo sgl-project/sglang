@@ -5360,6 +5360,11 @@ class TestGemma4Detector(CustomTestCase):
                 "Use `<|tool_call>` for tools. ",
                 1,
             ),
+            (
+                'Use `<|tool_call>` for tools.\n<call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>',
+                "Use `<|tool_call>` for tools.\n",
+                1,
+            ),
         ]:
             with self.subTest(text=text):
                 result = self.detector.detect_and_parse(text, self.tools)
@@ -5390,6 +5395,11 @@ class TestGemma4Detector(CustomTestCase):
             (
                 "Use `<|tool_call>` for tools. " + complete,
                 "Use `<|tool_call>` for tools. ",
+                weather,
+            ),
+            (
+                'Use `<|tool_call>` for tools.\n<call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>',
+                "Use `<|tool_call>` for tools.\n",
                 weather,
             ),
             ("<|tool_call><tool_call|>", "<|tool_call><tool_call|>", []),
@@ -5503,6 +5513,113 @@ class TestGemma4Detector(CustomTestCase):
         self.assertEqual(
             json.loads("".join(call.parameters for call in streamed.calls)), expected
         )
+
+    def test_short_opener_with_native_end_after_text(self):
+        tools = [function_tool(name="find-date", parameters={"type": "object"})]
+        prefix = "Let me check.\n\n"
+        for args, expected in (
+            ('weekday:<|"|>monday<|"|>', {"weekday": "monday"}),
+            ("", {}),
+            (
+                "count:3,limit:1e-5,enabled:true,other:null",
+                {"count": 3, "limit": 1e-5, "enabled": True, "other": None},
+            ),
+            (
+                'items:[1,false,{label:<|"|>a}b<|"|>}],options:{page:2}',
+                {"items": [1, False, {"label": "a}b"}], "options": {"page": 2}},
+            ),
+        ):
+            block = "<call:find-date{" + args + "}<tool_call|>"
+            parser = FunctionCallParser(tools, "gemma4", tool_choice="auto")
+            self.assertTrue(parser.has_tool_call(prefix + block))
+            text, calls = parser.parse_non_stream(prefix + block)
+            self.assertEqual(text, prefix)
+            self.assertEqual([c.name for c in calls], ["find-date"])
+            self.assertEqual(json.loads(calls[0].parameters), expected)
+
+            for split in range(len(block)):
+                with self.subTest(args=args, split=split):
+                    parser = FunctionCallParser(tools, "gemma4", tool_choice="auto")
+                    self.assertEqual(
+                        parser.parse_stream_chunk(prefix + block[:split]), (prefix, [])
+                    )
+                    text, calls = parser.parse_stream_chunk(block[split:] + " Done.")
+                    self.assertEqual(text, " Done.")
+                    self.assertEqual([c.name for c in calls if c.name], ["find-date"])
+                    self.assertEqual(
+                        json.loads("".join(c.parameters for c in calls)), expected
+                    )
+                    self.assertEqual(parser.parse_stream_end(), ("", []))
+
+    def test_short_opener_after_consumed_call(self):
+        tokyo = '<call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        paris = tokyo.replace("Tokyo", "Paris")
+        spaced = tokyo.replace("}<", "} \n\t<")
+        for first in (tokyo, "<|tool_call>" + tokyo[1:], spaced):
+            text = first + paris
+            result = self.detector.detect_and_parse(text, self.tools)
+            expected = [{"location": "Tokyo"}, {"location": "Paris"}]
+            self.assertEqual(result.normal_text, "")
+            self.assertEqual([json.loads(c.parameters) for c in result.calls], expected)
+
+            for split in range(len(text) + 1):
+                with self.subTest(first=first, split=split):
+                    detector = Gemma4Detector()
+                    content, calls, _ = _collect_indexed_stream(
+                        detector, self.tools, [text[:split], text[split:]]
+                    )
+                    self.assertEqual(
+                        content + detector.finish(self.tools).normal_text, ""
+                    )
+                    self.assertEqual(list(calls), [0, 1])
+                    self.assertEqual(
+                        [json.loads(c["parameters"]) for c in calls.values()], expected
+                    )
+
+    def test_short_opener_releases_prose_before_stream_end(self):
+        parser = FunctionCallParser(self.tools, "gemma4", tool_choice="auto")
+        prefix = "<call:get_weather{"
+        self.assertEqual(parser.parse_stream_chunk(prefix), ("", []))
+        prose = " is the prefix it uses."
+        self.assertEqual(parser.parse_stream_chunk(prose), (prefix + prose, []))
+        self.assertEqual(parser.parse_stream_chunk(" More text."), (" More text.", []))
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+
+    def test_short_opener_preserves_segment_order(self):
+        parser = FunctionCallParser(self.tools, "gemma4", tool_choice="auto")
+        block = '<call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        native = "<|tool_call>" + block[1:]
+        suffix = "<|tool_call> is a literal marker."
+        segments = parser.parse_stream_segments(
+            native + " Checking.\n" + block + suffix
+        )
+        self.assertEqual([text for text, _ in segments], ["", " Checking.\n", suffix])
+        self.assertEqual(
+            [c.tool_index for _, calls in segments for c in calls if c.name], [0, 1]
+        )
+        self.assertFalse(segments[-1][1])
+
+    def test_short_opener_without_confirmed_call_stays_text(self):
+        start = '<call:get_weather{location:<|"|>Tokyo<|"|>}'
+        for text in (
+            "Example: " + start + "<tool_call|>",
+            "<tool_call|>" + start + "<tool_call|>",
+            "<call:unknown{" + start + "<tool_call|>",
+            "<|tool_call>" + start + "<tool_call|>",
+            start + "/>",
+            start + " extra<tool_call|>",
+            "<call:get_weather{args:{days:3}<tool_call|>",
+            start + "<tool_",
+            start.replace("get_weather", "unknown") + "<tool_call|>",
+            "<call:get_weather{bad}<tool_call|>",
+        ):
+            with self.subTest(text=text):
+                parser = FunctionCallParser(self.tools, "gemma4", tool_choice="auto")
+                self.assertEqual(parser.parse_non_stream(text), (text, []))
+                chunks = [parser.parse_stream_chunk(char) for char in text]
+                chunks.append(parser.parse_stream_end())
+                self.assertFalse(any(calls for _, calls in chunks))
+                self.assertEqual("".join(part for part, _ in chunks), text)
 
     def test_stream_end_flushes_partial_opening_marker(self):
         """A literal suffix held as a possible marker must reach the client."""
