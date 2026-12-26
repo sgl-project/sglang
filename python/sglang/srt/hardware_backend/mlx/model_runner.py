@@ -839,6 +839,9 @@ class MlxModelRunner:
             ]
         )
         self._attention_kv_pool.set_kv_all_layers(slot_ids_mx, k_all, v_all)
+        # Run the scatter now: left pending, it pins the cache buffer it reads,
+        # so the request's next cache write copies that whole buffer instead.
+        mx.async_eval(*self._attention_kv_pool.all_buffers())
 
     def _sync_decode_kv_to_pool(self, req_id: str, end: int | None = None) -> None:
         """Sync un-flushed decode KV for *req_id* to the shared pool, up to
