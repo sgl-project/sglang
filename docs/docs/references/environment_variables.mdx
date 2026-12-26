@@ -348,6 +348,8 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | --- | --- | --- |
 | `SGLANG_GRAMMAR_POLL_INTERVAL` | Poll interval (seconds) for asynchronous grammar compilation. | `0.005` |
 | `SGLANG_GRAMMAR_MAX_POLL_ITERATIONS` | Maximum poll iterations before grammar compilation is treated as stuck. | `10000` |
+| `SGLANG_GRAMMAR_MAX_BYTES` | Maximum UTF-8 byte length for `json_schema`, `regex`, and `ebnf` structured output grammars (`<= 0` disables). | `65536` |
+| `SGLANG_GRAMMAR_STRUCTURAL_TAG_MAX_BYTES` | Maximum UTF-8 byte length for `structural_tag` structured output grammars (`<= 0` disables). | `262144` |
 
 ## Scheduler & Batching
 
