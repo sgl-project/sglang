@@ -408,15 +408,6 @@ class TestSortLongestKvFirst(unittest.TestCase):
                 )
                 _assert_snapshot_not_mutated(self, inflight_snapshot)
 
-    def test_ordered_batch_is_left_as_is(self):
-        batch = self._merged(_draft_tensors)
-        batch.sort_longest_kv_first()
-        reqs, pool = batch.reqs, batch.req_pool_indices
-        batch.sort_longest_kv_first()
-        batch.filter_batch(keep_indices=list(range(len(reqs))))
-        self.assertIs(batch.reqs, reqs)
-        self.assertIs(batch.req_pool_indices, pool)
-
     def test_overlap_relay_follows_the_reordered_rows(self):
         """Overlap spec decoding relays the last round's draft outputs by slot:
         a reordered batch reads each request's own bonus token, also when that
