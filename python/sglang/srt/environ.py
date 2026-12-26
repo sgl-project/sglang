@@ -1553,6 +1553,8 @@ class Envs:
     # Enable CPU MXFP4 W4A8 optimization (VNNI4 per-channel folded INT8 via
     # AMX-INT8 / AVX-512 VNNI). Set to 0 to fall back to MXFP4 W4A16 (VNNI2 BF16).
     SGLANG_ENABLE_CPU_MXFP4_W4A8 = EnvBool(True)
+    # Pre-pack INT8 MoE weights for Arm64 i8mm kernels; disables online weight updates.
+    SGLANG_CPU_ARM64_INT8_PREPACK = EnvBool(False)
     SGLANG_FORCE_FP8_MARLIN = EnvBool(False)
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.

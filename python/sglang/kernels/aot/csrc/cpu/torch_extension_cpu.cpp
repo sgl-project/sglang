@@ -467,6 +467,9 @@ at::Tensor chunk_kda_cpu(
 
 // weight prepack
 at::Tensor convert_weight_packed(at::Tensor& weight);
+#if defined(__aarch64__)
+at::Tensor convert_weight_packed_i8mm(at::Tensor& weight);
+#endif
 
 // unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
 std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>>
@@ -580,7 +583,8 @@ at::Tensor fused_experts_cpu(
     const std::optional<double>& alpha,
     const std::optional<double>& limit,
     bool is_vnni,
-    const std::optional<std::string>& activation);
+    const std::optional<std::string>& activation,
+    bool packed_b);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
 at::Tensor shared_expert_cpu(
@@ -1162,6 +1166,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // weight prepack
   m.def("convert_weight_packed(Tensor weight) -> Tensor");
   m.impl("convert_weight_packed", torch::kCPU, &convert_weight_packed);
+#if defined(__aarch64__)
+  m.def("convert_weight_packed_i8mm(Tensor weight) -> Tensor");
+  m.impl("convert_weight_packed_i8mm", torch::kCPU, &convert_weight_packed_i8mm);
+#endif
 
   // unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
   m.def("convert_mxfp4_weight_packed(Tensor weight, Tensor scale, int quant_method) -> (Tensor, Tensor, Tensor?)");
@@ -1244,7 +1252,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "inplace, int moe_comp_method, Tensor? w1_scale, Tensor? w2_scale, "
       "Tensor? w1_zero, Tensor? w2_zero, int[]? block_size, Tensor? w1_bias, Tensor? w2_bias, "
       "float? alpha, float? "
-      "limit, bool is_vnni, str? activation=None) -> Tensor");
+      "limit, bool is_vnni, str? activation=None, bool packed_b=False) -> Tensor");
   m.impl("fused_experts_cpu", torch::kCPU, &fused_experts_cpu);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)

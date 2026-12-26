@@ -747,6 +747,7 @@ def register_fake_ops(tp_size: int):
         limit,
         is_vnni,
         activation=None,
+        packed_b=False,
     ):
         if inplace:
             return hidden_states
