@@ -151,3 +151,21 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
         return self.dense.forward_decode(
             q, k, v, layer, forward_batch, save_kv_cache, **kwargs
         )
+
+    def forward_mixed(
+        self,
+        q,
+        k,
+        v,
+        layer,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ):
+        if layer.layer_id in self.sparse_layer_ids:
+            return self.sparse.forward_mixed(
+                q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+            )
+        return self.dense.forward_mixed(
+            q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+        )
