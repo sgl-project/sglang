@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -77,7 +78,7 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_chain_spec_lens,
     get_dcp_lens,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -100,7 +101,6 @@ if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
         LIMSelection,
     )
-    from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
@@ -668,6 +668,16 @@ class AscendAttnBackend(AttentionBackend):
             and not model_runner.spec_algorithm.is_dflash_family()
             and not model_runner.is_hybrid_swa
             and not model_runner.model_config.has_attention_sinks
+            and not any(
+                isinstance(layer, RadixAttention)
+                and layer.sliding_window_size is not None
+                and layer.sliding_window_size >= 0
+                for layer in chain(
+                    model_runner.model.modules(),
+                    # The Transformers backend stores its attention layers in a dict.
+                    getattr(model_runner.model, "attention_instances", {}).values(),
+                )
+            )
         )
 
     def _init_dspark_ragged_verify(self, model_runner: ModelRunner) -> None:

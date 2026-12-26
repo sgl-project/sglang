@@ -1136,9 +1136,35 @@ class TestInitCudaGraphState(CustomTestCase):
 
 
 class TestFlashAttnInitialization(CustomTestCase):
+    def test_sliding_window_layers_disable_flash_attn(self):
+        full = ab.RadixAttention(4, 128, 128**-0.5, 2, 0)
+        sliding = ab.RadixAttention(4, 128, 128**-0.5, 2, 1, sliding_window_size=127)
+        wrapped = torch.nn.Module()
+        wrapped.attention_instances = {1: sliding}
+        backend = _bare(attn_cp_size=1, use_mla=False, use_quant_flash_attn=False)
+        model_runner = _model_runner(
+            is_hybrid_swa=False,
+            model_config=SimpleNamespace(has_attention_sinks=False),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+
+        with ab.envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.override(True):
+            for name, model, expected in (
+                ("full", torch.nn.ModuleList([full]), True),
+                ("uniform_sliding", torch.nn.ModuleList([sliding]), False),
+                ("mixed", torch.nn.ModuleList([full, sliding]), False),
+                ("transformers_mapping", wrapped, False),
+            ):
+                with self.subTest(model=name):
+                    model_runner.model = model
+                    self.assertEqual(
+                        backend._can_use_flash_attn(model_runner), expected
+                    )
+
     def test_context_parallelism_keeps_fia(self):
         model_runner = _model_runner(
             device="cpu",
+            model=torch.nn.Module(),
             dtype=torch.bfloat16,
             page_size=128,
             is_draft_worker=False,
