@@ -39,6 +39,11 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
 )
 from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import Pi05CoreModel
+from sglang.multimodal_gen.runtime.models.vlas.pi05_sm100_kernels import (
+    Pi05MultiStepActionGraphRunner,
+    can_use_sm100_action_expert,
+    pi05_sm100_fast_path_allowed,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
@@ -63,6 +68,7 @@ from sglang.multimodal_gen.runtime.vla.pi05.prompt_bucketing import (
 )
 from sglang.multimodal_gen.runtime.vla.pi05.ragged import (
     VLARaggedDenoiseRunner,
+    VLARaggedPrefixCache,
     ragged_attention_available,
 )
 from sglang.multimodal_gen.runtime.vla.pi05.rtc import (
@@ -227,6 +233,15 @@ class Pi05PolicyModel(nn.Module):
             # Measured on RTX 5090: a recapture adds ~13 ms to one request, an
             # eager denoise adds ~33 ms to every request whose prefix length missed.
             evict_on_miss=True,
+        )
+        self._sm100_prefix_graph_runner = VLAPrefixGraphRunner(
+            enabled=self._prefix_cuda_graph_enabled(),
+            max_entries=config.prefix_cuda_graph_max_entries,
+            evict_on_miss=evict_graphs_on_miss,
+        )
+        self._sm100_multistep_graph_runner = Pi05MultiStepActionGraphRunner(
+            enabled=config.action_cuda_graph_available(),
+            max_entries=config.action_cuda_graph_max_entries,
         )
         self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
@@ -1107,17 +1122,25 @@ class Pi05PolicyModel(nn.Module):
                     return_camera_token_counts=True,
                 )
             )
+            packed_kv = (
+                None
+                if self._prefix_kv_requires_tp_gather()
+                else getattr(past_key_values, "_sm100_packed_kv", None)
+            )
             past_key_values = self._materialize_prefix_kv_for_action(past_key_values)
+            layout = {
+                "full_attention": full_attention,
+                "prompt_token_bucket": prompt_bucket,
+                "cuda_graph_eligible": not prompt_bucket_miss,
+                "camera_token_counts": camera_token_counts,
+            }
+            if packed_kv is not None:
+                layout["_packed_kv"] = packed_kv
             return PrefixContext(
                 past_key_values=past_key_values,
                 prefix_pad_masks=prefix_pad_masks,
                 prefix_len=prefix_pad_masks.shape[1],
-                layout={
-                    "full_attention": full_attention,
-                    "prompt_token_bucket": prompt_bucket,
-                    "cuda_graph_eligible": not prompt_bucket_miss,
-                    "camera_token_counts": camera_token_counts,
-                },
+                layout=layout,
             )
 
         if (
@@ -1142,6 +1165,17 @@ class Pi05PolicyModel(nn.Module):
             ),
             parallel_layout=self.config.parallel_layout_version,
         )
+        sm100_runner = getattr(self, "_sm100_prefix_graph_runner", None)
+        if (
+            sm100_runner is not None
+            and isinstance(self.prefix_graph_runner, VLAPrefixGraphRunner)
+            and pi05_sm100_fast_path_allowed(self.device)
+        ):
+            return sm100_runner.capture_or_run(
+                signature,
+                encode,
+                graph_inputs,
+            )
         return self.prefix_graph_runner.capture_or_run(
             signature,
             encode,
@@ -1454,6 +1488,27 @@ class Pi05PolicyModel(nn.Module):
             and self.graph_runner.enabled
             and prefix_context.layout.get("cuda_graph_eligible", True)
         )
+        multistep_runner = getattr(self, "_sm100_multistep_graph_runner", None)
+        if (
+            multistep_runner is not None
+            and isinstance(self.graph_runner, VLADenoiseGraphRunner)
+            and "denoise_step" not in self.__dict__
+            and rtc_guidance is None
+            and not action_sp_enabled
+            and not offload_action
+            and split is None
+            and num_steps >= 1
+            and not isinstance(prefix_context.past_key_values, VLARaggedPrefixCache)
+            and can_use_sm100_action_expert(self.core_model, x_t)
+        ):
+            return multistep_runner.run(
+                self.core_model,
+                prefix_context,
+                x_t,
+                num_steps=num_steps,
+                full_attention=full_attention,
+                use_cuda_graph=graph_enabled,
+            )
         denoise_layout = None
         if not graph_enabled:
             denoise_layout = self.core_model.prepare_denoise_layout(

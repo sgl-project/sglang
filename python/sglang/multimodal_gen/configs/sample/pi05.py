@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import normalize_quality
 
 
 @dataclass
@@ -20,6 +21,7 @@ class Pi05SamplingParams(ActionSamplingParams):
     return_timing: bool = True
     enable_prefix_cache: bool = True
     enable_cuda_graph: bool = True
+    quality: str = "lossless"
 
     state: Any = field(default=None, metadata={"batch_sig_exclude": True})
     images: dict[str, Any] | None = field(
@@ -74,6 +76,9 @@ class Pi05SamplingParams(ActionSamplingParams):
 
     def _validate(self):
         super()._validate()
+        if not isinstance(self.quality, str):
+            raise ValueError("quality must be a string")
+        self.quality = normalize_quality(self.quality)
         if self.action_horizon <= 0:
             raise ValueError("action_horizon must be positive")
         if self.action_dim <= 0:
