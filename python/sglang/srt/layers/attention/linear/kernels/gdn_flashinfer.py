@@ -5,6 +5,7 @@ Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -108,8 +109,10 @@ def maybe_build_flashinfer_checkpoint_plan(
     forward_metadata: ForwardMetadata,
     device: str,
     use_host_metadata: bool,
+    max_dense_seqs: Optional[int] = None,
 ) -> None:
-    """Populate packed FlashInfer checkpoint metadata when tracking requires it."""
+    """Populate packed FlashInfer checkpoint metadata when tracking requires it.
+    With more than ``max_dense_seqs`` sequences, only tracked checkpoints are stored."""
     if (
         forward_metadata.track_ssm_h_src is None
         or forward_metadata.track_ssm_h_src.numel() == 0
@@ -133,13 +136,21 @@ def maybe_build_flashinfer_checkpoint_plan(
         raise ValueError("Tracked GDN state precedes the first FlashInfer checkpoint.")
     assert track_checkpoint_src.numel() == forward_metadata.track_ssm_h_dst.numel()
 
+    num_state_checkpoints = int(checkpoint_cu_starts[-1])
+    if max_dense_seqs is not None and checkpoint_counts.numel() > max_dense_seqs:
+        num_tracked = track_checkpoint_src.numel()
+        rows = torch.full((num_state_checkpoints,), -1, dtype=torch.int32)
+        rows[track_checkpoint_src] = torch.arange(num_tracked, dtype=torch.int32)
+        forward_metadata.state_checkpoint_indices = rows.to(device, non_blocking=True)
+        track_checkpoint_src = torch.arange(num_tracked)
+        num_state_checkpoints = num_tracked
     forward_metadata.track_ssm_h_src = track_checkpoint_src.to(
         device, non_blocking=True
     )
     forward_metadata.state_checkpoint_cu_starts = checkpoint_cu_starts.to(
         device, non_blocking=True
     )
-    forward_metadata.num_state_checkpoints = int(checkpoint_cu_starts[-1])
+    forward_metadata.num_state_checkpoints = num_state_checkpoints
     forward_metadata.state_checkpoint_every_n_tokens = checkpoint_every_n_tokens
 
 
@@ -194,10 +205,10 @@ def _get_flashinfer_gdn_kernels():
 _MAX_PREWARM_CP_SEQUENCES = 64
 
 
-def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> list:
-    """The sequence counts for which FlashInfer's automatic policy
+def max_context_parallel_prefill_seqs(num_heads: int, device: torch.device) -> int:
+    """The largest sequence count for which FlashInfer's automatic policy
     (``use_cp="auto"``) runs the context-parallel prefill with ``num_heads``
-    local heads on ``device``; empty when it never does."""
+    local heads on ``device``; zero when it never does."""
     try:
         from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
             should_use_cp_host,
@@ -212,21 +223,25 @@ def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> l
     if should_use_cp_host is None:
         # Every automatic threshold keeps the parallel work below the SM count.
         num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-        return list(
-            range(1, max(1, min(num_sms // num_heads, _MAX_PREWARM_CP_SEQUENCES)) + 1)
-        )
+        return max(1, num_sms // num_heads)
     capability = get_compute_capability(device)
+    if capability[0] not in (9, 10, 12):
+        return 0
     num_sms = get_device_sm_count(device)
     name = get_device_name(device)
-    counts = [
-        num_seqs
-        for num_seqs in range(1, _MAX_PREWARM_CP_SEQUENCES + 1)
-        if capability[0] in (9, 10, 12)
-        and should_use_cp_host(
-            num_seqs * num_heads, num_sms, name, device_capability=capability
-        )
-    ]
-    return counts
+    # The policy admits num_seqs * num_heads up to a threshold below the SM count.
+    num_seqs = 0
+    while num_seqs < num_sms and should_use_cp_host(
+        (num_seqs + 1) * num_heads, num_sms, name, device_capability=capability
+    ):
+        num_seqs += 1
+    return num_seqs
+
+
+def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> list:
+    """The sequence counts the prewarm runs on the context-parallel prefill."""
+    max_seqs = max_context_parallel_prefill_seqs(num_heads, device)
+    return list(range(1, min(max_seqs, _MAX_PREWARM_CP_SEQUENCES) + 1))
 
 
 def is_flashinfer_gdn_prefill_available() -> bool:
@@ -238,6 +253,61 @@ def is_flashinfer_gdn_prefill_available() -> bool:
 # ---------------------------------------------------------------------------
 # Kernel implementation
 # ---------------------------------------------------------------------------
+
+
+def _prewarm_batch(
+    num_seqs: int,
+    *,
+    num_qk_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    io_dtype: torch.dtype,
+    state_dtype: torch.dtype,
+    checkpoint_every_n_tokens: int,
+    device: torch.device,
+) -> tuple[dict, dict]:
+    """Prefill inputs for ``num_seqs`` sequences, and the checkpoint arguments keyed
+    by checkpoint interval (0: no checkpoints)."""
+    seq_len = max(checkpoint_every_n_tokens, 64)
+    total = num_seqs * seq_len
+    q = torch.zeros((total, num_qk_heads, head_k_dim), dtype=io_dtype, device=device)
+    v = torch.zeros((total, num_v_heads, head_v_dim), dtype=io_dtype, device=device)
+    alpha = torch.ones((total, num_v_heads), dtype=torch.float32, device=device)
+    # extend() hands the kernel a gathered, contiguous state per sequence.
+    initial_state = torch.zeros(
+        (num_seqs, num_v_heads, head_v_dim, head_k_dim),
+        dtype=state_dtype,
+        device=device,
+    )
+    inputs = dict(
+        q=q,
+        k=torch.zeros_like(q),
+        v=v,
+        alpha=alpha,
+        beta=torch.zeros_like(alpha),
+        initial_state=initial_state,
+        cu_seqlens=torch.arange(
+            0, total + 1, seq_len, dtype=torch.int64, device=device
+        ),
+        output=None,
+    )
+    modes = {0: dict(state_checkpoints=None, checkpoint_cu_starts=None)}
+    if checkpoint_every_n_tokens > 0:
+        per_seq = seq_len // checkpoint_every_n_tokens
+        modes[checkpoint_every_n_tokens] = dict(
+            state_checkpoints=initial_state.new_empty(
+                (num_seqs * per_seq, *initial_state.shape[1:])
+            ),
+            checkpoint_cu_starts=torch.arange(
+                0,
+                num_seqs * per_seq + 1,
+                per_seq,
+                dtype=torch.int64,
+                device=device,
+            ),
+        )
+    return inputs, modes
 
 
 class FlashInferGDNKernel(LinearAttnKernelBase):
@@ -544,6 +614,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
         state_checkpoint_every_n_tokens: int = 0,
+        state_checkpoint_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> tuple:
         from sglang.kernels.ops.attention.fla.l2norm import (
@@ -554,7 +625,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         num_v_heads = v.shape[2]
         head_v_dim = v.shape[3]
 
-        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(q[0], k[0], v[0])
+        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(
+            q[0], k[0], v[0], qk_planes=kwargs.get("qk_planes", False)
+        )
 
         output = kwargs.get("output")
         output_fi = None
@@ -612,6 +685,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=state_checkpoint_cu_starts,
             checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+            checkpoint_state_indices=state_checkpoint_indices,
         )
 
         # Write back state to pool
@@ -644,6 +718,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         checkpoint_cu_starts: Optional[torch.Tensor],
         checkpoint_every_n_tokens: int,
         use_cp: str | bool = "auto",
+        checkpoint_state_indices: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self._prefill_fn(
             q=q,
@@ -662,6 +737,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             use_cp=use_cp,
+            checkpoint_state_indices=checkpoint_state_indices,
         )
 
     def prewarm_extend(
@@ -675,6 +751,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         pool_state_dtype: torch.dtype,
         checkpoint_every_n_tokens: int,
         device: torch.device,
+        sparse_checkpoints: bool = False,
     ) -> int:
         """Run extend()'s prefill once per kernel variant, outside graph capture,
         so that no serving batch waits on FlashInfer's lazy per-process compile.
@@ -685,57 +762,22 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         kernel also specializes its final-state fixup on the number of states
         it reduces (sequences times heads), so it runs once per sequence count
         that FlashInfer's automatic policy sends to it, and is skipped, with a
-        warning, for a checkpoint mode FlashInfer cannot run it in. Returns how
-        many prefills ran.
+        warning, for a checkpoint mode FlashInfer cannot run it in. With
+        ``sparse_checkpoints``, the native kernel also runs once with sparse
+        checkpoints. Returns how many prefills ran.
         """
         assert not torch.cuda.is_current_stream_capturing()
-        seq_len = max(checkpoint_every_n_tokens, 64)
-        state_dtype = self._prefill_state_dtype(pool_state_dtype)
-
-        def batch(num_seqs: int):
-            total = num_seqs * seq_len
-            q = torch.zeros(
-                (total, num_qk_heads, head_k_dim), dtype=io_dtype, device=device
-            )
-            v = torch.zeros(
-                (total, num_v_heads, head_v_dim), dtype=io_dtype, device=device
-            )
-            alpha = torch.ones((total, num_v_heads), dtype=torch.float32, device=device)
-            # extend() hands the kernel a gathered, contiguous state per sequence.
-            initial_state = torch.zeros(
-                (num_seqs, num_v_heads, head_v_dim, head_k_dim),
-                dtype=state_dtype,
-                device=device,
-            )
-            inputs = dict(
-                q=q,
-                k=torch.zeros_like(q),
-                v=v,
-                alpha=alpha,
-                beta=torch.zeros_like(alpha),
-                initial_state=initial_state,
-                cu_seqlens=torch.arange(
-                    0, total + 1, seq_len, dtype=torch.int64, device=device
-                ),
-                output=None,
-            )
-            modes = {0: dict(state_checkpoints=None, checkpoint_cu_starts=None)}
-            if checkpoint_every_n_tokens > 0:
-                per_seq = seq_len // checkpoint_every_n_tokens
-                modes[checkpoint_every_n_tokens] = dict(
-                    state_checkpoints=initial_state.new_empty(
-                        (num_seqs * per_seq, *initial_state.shape[1:])
-                    ),
-                    checkpoint_cu_starts=torch.arange(
-                        0,
-                        num_seqs * per_seq + 1,
-                        per_seq,
-                        dtype=torch.int64,
-                        device=device,
-                    ),
-                )
-            return inputs, modes
-
+        batch = functools.partial(
+            _prewarm_batch,
+            num_qk_heads=num_qk_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            io_dtype=io_dtype,
+            state_dtype=self._prefill_state_dtype(pool_state_dtype),
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            device=device,
+        )
         num_runs = 0
         # The native kernel's compile key does not depend on the sequence count.
         # Serving needs it; a failure here is a real one and propagates.
@@ -746,6 +788,21 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 **checkpoints,
                 checkpoint_every_n_tokens=every_n_tokens,
                 use_cp=False,
+            )
+            num_runs += 1
+        if sparse_checkpoints and checkpoint_every_n_tokens > 0:
+            checkpoints = modes[checkpoint_every_n_tokens]
+            self._run_prefill(
+                **inputs,
+                **checkpoints,
+                checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+                use_cp=False,
+                checkpoint_state_indices=torch.full(
+                    (checkpoints["state_checkpoints"].shape[0],),
+                    -1,
+                    dtype=torch.int32,
+                    device=device,
+                ),
             )
             num_runs += 1
 
