@@ -700,10 +700,11 @@ class MoEGate(nn.Module):
             )
         elif _use_aiter:
             logits = aiter_dsv3_router_gemm(hidden_states, self.weight)
-        elif not _is_cuda:
+        elif not (_is_cuda or _is_xpu):
             logits = F.linear(hidden_states, self.weight, None)
         else:
-            # cuBLAS bf16 x bf16 -> fp32 GEMM (torch.mm's out_dtype kwarg is CUDA-only)
+            # bf16 x bf16 -> fp32 GEMM (cuBLAS on CUDA, oneDNN on XPU); a bf16 F.linear
+            # rounds the logits and flips near-tied top-k experts.
             from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 
             logits = linear_bf16_fp32(hidden_states, self.weight)
