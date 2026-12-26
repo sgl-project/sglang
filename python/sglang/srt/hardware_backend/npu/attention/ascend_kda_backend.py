@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
 )
+from sglang.srt.layers.attention.linear.kernels.kda_fla_npu import FLANpuKDAKernel
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -121,7 +122,13 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 conv_pool_shape[-2],
             )
         )
-        self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel()
+        self._ascend_extend_fallback = _AscendKDAExtendKernel()
+        if isinstance(self.kernel_dispatcher.extend_kernel, FLANpuKDAKernel):
+            self.kernel_dispatcher.extend_kernel._fallback_extend_kernel = (
+                self._ascend_extend_fallback
+            )
+        else:
+            self.kernel_dispatcher.extend_kernel = self._ascend_extend_fallback
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -276,12 +283,55 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
+        track_ssm = self.forward_metadata.has_mamba_track_mask
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        use_fla_npu_fused = isinstance(
+            extend_kernel, FLANpuKDAKernel
+        ) and extend_kernel.can_run_fused_extend(
+            q=q,
+            k=k,
+            v=v,
+            A_log=layer.A_log,
+            lower_bound=layer.lower_bound,
+            return_intermediate_states=track_ssm,
+            beta_is_raw=True,
+        )
+        if use_fla_npu_fused:
+            g = a.unflatten(-1, (-1, layer.head_k_dim)) if a.ndim == 3 else a
+            beta = b
+            extend_A_log = layer.A_log
+            extend_dt_bias = layer.dt_bias
+            core_attn_out = self.kernel_dispatcher.extend(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                query_start_loc_i64=getattr(
+                    self.forward_metadata, "query_start_loc_i64", None
+                ),
+                A_log=extend_A_log,
+                dt_bias=extend_dt_bias,
+                lower_bound=layer.lower_bound,
+                beta_is_raw=True,
+                extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
+                return_intermediate_states=False,
+            )
+            return core_attn_out
+
         g, beta, extend_A_log, extend_dt_bias = self._prepare_extend_gate_inputs(
             layer, a, b
         )
-        track_ssm = self.forward_metadata.has_mamba_track_mask
-
-        core_attn_out = self.kernel_dispatcher.extend(
+        extend_fn = (
+            self._ascend_extend_fallback.extend
+            if isinstance(extend_kernel, FLANpuKDAKernel)
+            else self.kernel_dispatcher.extend
+        )
+        core_attn_out = extend_fn(
             q=q,
             k=k,
             v=v,

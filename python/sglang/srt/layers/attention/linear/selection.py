@@ -241,12 +241,12 @@ def _prefill_default(
     model: LinearAttnModelFacts,
     platform: LinearAttnPlatformFacts,
 ) -> Optional[str]:
+    if model.family is LinearAttnFamily.KDA:
+        return _kda_prefill_default(launch=launch, model=model, platform=platform)
     if platform.is_npu:
         return None
     if model.family is LinearAttnFamily.GDN:
         return _gdn_prefill_default(launch=launch, model=model, platform=platform)
-    if model.family is LinearAttnFamily.KDA:
-        return _kda_prefill_default(launch=launch, model=model, platform=platform)
     return None
 
 
@@ -307,6 +307,8 @@ def _kda_prefill_default(
     if launch.backend != "triton" or model.kda_gate_lower_bound is None:
         return None
     if platform.kda_prefill_backend is not None:
+        if launch.deterministic_inference:
+            return None
         return platform.kda_prefill_backend
     if (
         not launch.deterministic_inference

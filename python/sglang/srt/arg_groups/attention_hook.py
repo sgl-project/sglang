@@ -415,6 +415,29 @@ def handle_linear_attn_backend(server_args: Any):
             "defaulting --linear-attn-decode-backend to flashinfer."
         )
 
+    if (
+        cfg.linear_attn_decode_backend is None
+        and cfg.linear_attn_backend == "triton"
+        and not cfg.enable_linear_replayssm
+        and get_platform().is_npu
+        and _uses_kda_backend(server_args)
+    ):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+        from sglang.srt.layers.attention.linear.kernels.kda_fla_npu import (
+            is_fla_npu_kda_available,
+        )
+
+        if is_npu_arch35() and is_fla_npu_kda_available():
+            declare_resolution(
+                server_args,
+                "_handle_linear_attn_backend",
+                linear_attn_decode_backend="fla_npu",
+            )
+            logger.info(
+                "Ascend 950 (arch35) detected with fla_npu installed, "
+                "defaulting --linear-attn-decode-backend to fla_npu for KDA."
+            )
+
     # SM100+ FlashInfer GDN decode requires bf16 state; SM90 uses float32.
     decode = cfg.linear_attn_decode_backend or cfg.linear_attn_backend
 

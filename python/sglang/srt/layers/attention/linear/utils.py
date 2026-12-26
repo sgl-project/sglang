@@ -54,6 +54,7 @@ class LinearAttnKernelBackend(Enum):
     HELION = "helion"
     INTEL_XPU = "intel_xpu"
     AITER = "aiter"
+    FLA_NPU = "fla_npu"
     CUSTOM = "custom"
 
     @classmethod
@@ -92,6 +93,9 @@ class LinearAttnKernelBackend(Enum):
 
     def is_aiter(self):
         return self == LinearAttnKernelBackend.AITER
+
+    def is_fla_npu(self):
+        return self == LinearAttnKernelBackend.FLA_NPU
 
     def is_custom(self):
         return self == LinearAttnKernelBackend.CUSTOM

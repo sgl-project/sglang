@@ -90,6 +90,14 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     def get_default_attention_backend(self) -> str:
         return "ascend"
 
+    def get_default_kda_prefill_backend(self) -> Optional[str]:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+        from sglang.srt.layers.attention.linear.kernels.kda_fla_npu import (
+            is_fla_npu_kda_available,
+        )
+
+        return "fla_npu" if (is_npu_arch35() and is_fla_npu_kda_available()) else None
+
     def get_dsv4_model_ops(self):
         from sglang.srt.hardware_backend.npu.dsv4 import model_ops
 
