@@ -24,6 +24,7 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     moe_sum_reduce_triton,
     support_tensor_descriptor,
 )
+from sglang.kernels.ops.moe.moe_topk_sum import moe_topk_sum
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -169,6 +170,24 @@ def _activation_row_filter(
 
 def _use_moe_sum_reduce_torch_compile(num_tokens: int) -> bool:
     return num_tokens <= 32 and not is_batch_invariant_mode_enabled()
+
+
+def _use_moe_topk_sum_jit(
+    expert_outputs: torch.Tensor, out_hidden_states: torch.Tensor
+) -> bool:
+    num_tokens, _, hidden_size = expert_outputs.shape
+    return (
+        _is_cuda
+        and is_arch_support_pdl()
+        and expert_outputs.dtype == torch.bfloat16
+        and out_hidden_states.dtype == torch.bfloat16
+        and expert_outputs.is_contiguous()
+        and out_hidden_states.is_contiguous()
+        and hidden_size % 8 == 0
+        # One grid row per token, and gridDim.y stops at 65,535.
+        and num_tokens <= 65535
+        and not is_batch_invariant_mode_enabled()
+    )
 
 
 @register_custom_op(mutates_args=["hidden_states"])
@@ -1161,6 +1180,13 @@ def moe_combine_topk(
                 intermediate_cache3[:, 1],
                 out=out_hidden_states,
             ).squeeze(dim=1)
+        elif _use_moe_topk_sum_jit(intermediate_cache3, out_hidden_states):
+            moe_topk_sum(
+                intermediate_cache3,
+                out_hidden_states,
+                routed_scaling_factor,
+                threads=128,
+            )
         else:
             # According to micro benchmark results, torch.compile can get better performance for small token.
             if _use_moe_sum_reduce_torch_compile(num_tokens):
