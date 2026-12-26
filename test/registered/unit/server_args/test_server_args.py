@@ -3757,6 +3757,13 @@ class TestNgramExternalSamArgs(CustomTestCase):
             handle_speculative_decoding(args)
         self.assertIn("external-corpus-max-tokens", str(context.exception))
 
+    def test_rejection_sampling_is_rejected(self):
+        """NGRAM with rejection sampling must fail at startup, not on the first
+        request with temperature > 0."""
+        args = self._make_dummy_ngram_args(speculative_use_rejection_sampling=True)
+        with self.assertRaisesRegex(ValueError, "not speculative_algorithm=NGRAM"):
+            handle_speculative_decoding(args)
+
 
 class TestDecoupledSpecArgs(CustomTestCase):
     """Decoupled speculative-decoding CLI flags.
