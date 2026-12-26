@@ -41,6 +41,7 @@ class K2V3Detector(BaseFormatDetector):
     _TOOL_CALL_END = "</ifm|tool_call>"
 
     _ARG_KEY_START = "<ifm|arg_key>"
+    _ARG_VALUE_END = "</ifm|arg_value>"
 
     _THINK_PAIRS = (
         ("<ifm|think>", "</ifm|think>"),
@@ -372,7 +373,16 @@ class K2V3Detector(BaseFormatDetector):
     def _parse_json_block(
         self, block: str, tools: List[Tool]
     ) -> list[tuple[str, dict[str, Any]]]:
-        payload = json.loads(block)
+        # The model sometimes appends a stray XML closing tag after a
+        # complete JSON value in json format. Accept only that tag (possibly
+        # repeated, with whitespace) as trailing content; anything else, and
+        # any incomplete JSON, still fails so the block is forwarded as text.
+        payload, end = json.JSONDecoder().raw_decode(block)
+        trailing = block[end:].strip()
+        while trailing:
+            if not trailing.startswith(self._ARG_VALUE_END):
+                raise ValueError("Unexpected trailing content in K2-v3 JSON block")
+            trailing = trailing[len(self._ARG_VALUE_END) :].strip()
         raw_calls = payload if isinstance(payload, list) else [payload]
         parsed: list[tuple[str, dict[str, Any]]] = []
         for raw_call in raw_calls:
