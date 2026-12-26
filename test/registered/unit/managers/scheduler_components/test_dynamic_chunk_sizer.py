@@ -36,6 +36,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             ),
             get_pp_proxy_topk_size=lambda: None,
             get_pp_proxy_residual_num_blocks=lambda: None,
+            get_pp_proxy_dspark_hidden_size=lambda: 6,
         )
 
         def make_req(**kwargs):
@@ -114,6 +115,14 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                 self.assertGreater(len(set(lengths)), 8)
                 self.assertGreater(min(lengths), 0)
                 self.assertLessEqual(max(lengths), min(context, mapping))
+                # A target that relays aux captures rejects a proxy without them.
+                self.assertEqual(
+                    [
+                        call.kwargs["pp_proxy_tensors"]["dspark_hidden_states"].shape
+                        for call in runner.forward.call_args_list
+                    ],
+                    [(length, 6) for length in lengths],
+                )
             self.assertEqual(
                 live, set(), "profiling left a prepared request holding KV"
             )

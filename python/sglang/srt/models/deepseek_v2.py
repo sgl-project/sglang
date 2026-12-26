@@ -3481,6 +3481,24 @@ def pp_stage_needs_embedding(pp_group, speculative_algorithm) -> bool:
     )
 
 
+def _append_relayed_aux_hidden_states(
+    aux_hidden_states: AuxHiddenStatePacker,
+    pp_proxy_tensors: PPProxyTensors,
+    *,
+    num_inherited: int,
+    hidden_size: int,
+) -> None:
+    """Start a PP stage's captures with those its earlier stages relayed."""
+    relayed = pp_proxy_tensors.tensors.get("dspark_hidden_states")
+    width = 0 if relayed is None else relayed.shape[-1]
+    if width != num_inherited * hidden_size:
+        raise RuntimeError(
+            f"Earlier PP stages own {num_inherited} aux hidden states of width "
+            f"{hidden_size}, but the PP proxy relays a total width of {width}."
+        )
+    aux_hidden_states.extend(relayed.split(hidden_size, dim=-1))
+
+
 class DeepseekV2Model(nn.Module):
     fall_back_to_pt_during_load = False
     decoder_layer_cls = DeepseekV2DecoderLayer
@@ -3613,6 +3631,8 @@ class DeepseekV2Model(nn.Module):
                 )
             )
         self.layers_to_capture = []
+        # The leading layers_to_capture that earlier PP stages capture and relay.
+        self.num_inherited_aux_captures = 0
         self.enable_a2a_moe = (
             get_moe_a2a_backend().is_deepep()
             or get_moe_a2a_backend().is_ascend_ops()
@@ -3737,6 +3757,13 @@ class DeepseekV2Model(nn.Module):
                 normal_end_layer = normal_start_layer = 0
         # Append-compatible, so the shared capture path below is unchanged.
         aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture))
+        if self.num_inherited_aux_captures:
+            _append_relayed_aux_hidden_states(
+                aux_hidden_states,
+                pp_proxy_tensors,
+                num_inherited=self.num_inherited_aux_captures,
+                hidden_size=self.config.hidden_size,
+            )
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
             ctx = (
@@ -3796,6 +3823,10 @@ class DeepseekV2Model(nn.Module):
                         (0, get_dsa_index_topk(self.config)), dtype=torch.int32
                     )
                 proxy_tensors.tensors["topk_indices"] = topk_indices
+            if self.layers_to_capture:
+                proxy_tensors.tensors["dspark_hidden_states"] = (
+                    aux_hidden_states.finalize()
+                )
             return proxy_tensors
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
@@ -3821,6 +3852,8 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     # for quark model load
     packed_modules_mapping = {}
     model_cls = DeepseekV2Model
+    # Width of the DFLASH captures this PP stage receives from earlier stages.
+    pp_proxy_dspark_hidden_size = 0
 
     def __init__(
         self,
@@ -4053,10 +4086,26 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 self.model.layers_to_capture = list(layer_ids)
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
-        if not self.pp_group.is_last_rank:
+        configure_dflash_capture(self, layer_ids)
+        if self.pp_group.world_size == 1:
             return
 
-        configure_dflash_capture(self, layer_ids)
+        # A capture index names the layer whose input is captured, so a stage
+        # inherits the indices below its first layer.
+        model = self.model
+        captures = model.layers_to_capture
+        model.num_inherited_aux_captures = sum(i < model.start_layer for i in captures)
+        self.pp_proxy_dspark_hidden_size = (
+            self.config.hidden_size * model.num_inherited_aux_captures
+        )
+        if not self.pp_group.is_last_rank:
+            # This stage relays the captures so far in its PP proxy; only the
+            # last stage, which hosts the draft, returns a (hidden, aux) pair.
+            model.layers_to_capture = [i for i in captures if i < model.end_layer]
+            self.capture_aux_hidden_states = False
+
+    def get_pp_proxy_dspark_hidden_size(self) -> int:
+        return self.pp_proxy_dspark_hidden_size
 
     def prepare_context_parallel_metadata_for_dcp(
         self,
