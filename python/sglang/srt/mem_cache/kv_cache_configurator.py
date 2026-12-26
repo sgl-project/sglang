@@ -886,6 +886,7 @@ class KVCacheConfigurator:
         sparse_kv_hbm_sizing: Optional[SparseKVHBMSizing] = None,
     ) -> _InitializedPools:
         """Initialize the memory pools."""
+        self._validate_ngram_npu_kv_pool()
         token_to_kv_pool = None
 
         # Unified-pool fast path: build req_to_token + token_to_kv pool + allocator
@@ -1929,6 +1930,37 @@ class KVCacheConfigurator:
                 "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
                 "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
                 "{nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
+            )
+
+    def _validate_ngram_npu_kv_pool(self) -> None:
+        """NGRAM moves accepted draft slots through the pool after verify,
+        even for a single-branch tree. On the Ascend NPU backend the plain
+        MHA and MLA pools ship post-verify movers today (MLA's landed with
+        the upstream NGRAM support), but the MiniMax-sparse pool has no
+        move at all and the hybrid-SWA, hybrid-linear (Mamba) and
+        compressed-KV pool families remain unvalidated for that move.
+        Reject those families at startup until movers exist and the
+        remaining families are validated."""
+        algo = get_spec().speculative_algorithm
+        if (
+            algo is None
+            or not algo.is_ngram()
+            or get_exec().kernel.attention_backend != "ascend"
+        ):
+            return
+        if (
+            self.is_hybrid_swa
+            or self.mambaish_config
+            or uses_compressed_kv_attention(self.model_config.hf_config)
+            or is_minimax_sparse(self.model_config.hf_config)
+        ):
+            raise ValueError(
+                "NGRAM speculative decoding on the Ascend NPU backend only "
+                "supports the plain MHA and MLA pool families today: the "
+                "MiniMax-sparse pool has no move, and the hybrid-SWA, "
+                "hybrid-linear (Mamba) and compressed-KV pool families are "
+                "unvalidated for the post-verify move. Disable NGRAM or use "
+                "a plain MHA or MLA model."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
