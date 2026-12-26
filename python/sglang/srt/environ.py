@@ -888,6 +888,11 @@ class Envs:
     # into the device tree at once, with their L3 backup deferred to the request's
     # publishing insert, instead of keeping their window rows request-owned.
     SGLANG_SWA_UNPUBLISHED_TREE_POINTS = EnvBool(False)
+    # Interior resume points stay device-only (L1): their nodes back up Full KV
+    # but no SWA window, so L3 SWA writes match a cache without interior points.
+    # A point less than one window before the insert's end still backs up its
+    # window: the end node's tail-only backup would not cover a full window.
+    SGLANG_SWA_INTERIOR_POINTS_L1_ONLY = EnvBool(False)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:

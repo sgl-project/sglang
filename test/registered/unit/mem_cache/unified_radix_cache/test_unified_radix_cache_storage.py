@@ -743,6 +743,83 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 match_prefix(cold, forked).device_prefix_len, interval
             )
 
+    def _l1_only_points_run(self, *, l1_only: bool, unpublished: bool = False):
+        """Publish a prompt with grid interior points through tail-only L3
+        backups; return (SWA keys stored, cold full-prompt hit, cold fork hit,
+        interval)."""
+        page = self.cfg.page_size
+        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
+        wp = sw_pages * page
+        prompt_pages = 7 * sw_pages
+        if 2 * prompt_pages * page > self.cfg.kv_size:
+            self.skipTest("prompt does not fit the device pool")
+        interval = 2 * wp
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        cache.tree_core.write_through_threshold = 1
+        prompt = self._make_seq(1, prompt_pages)
+        with (
+            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
+            envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.override(l1_only),
+            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(unpublished),
+            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(unpublished),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
+        ):
+            req, _ = self._make_inflight_req(
+                cache, allocator, req_to_token_pool, prompt, allocated=True
+            )
+            if unpublished:
+                req.extend_end = 5 * wp
+                cache.advance_unpublished_req(req)
+            req.extend_end = len(prompt)
+            finish_req(cache, req, len(prompt))
+            self._drain_buffer_writes(cache)
+            cache.sanity_check()
+            swa_pools = [
+                cache.components[slot].pool_name for slot in cache.window_slots()
+            ]
+            stored = sum(
+                len(cache.storage_existence_cache.pool(pool)._entries)
+                for pool in swa_pools
+            )
+
+            def cold_hit(seq):
+                cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+                handle = CacheRequestHandle("cold", 0)
+                cold.prefetch_from_storage(
+                    handle, cold.root_node_handle(), array("q", seq), None, None
+                )
+                self._run_prefetch_to_completion(cold, handle)
+                cold.sanity_check()
+                return match_prefix(cold, seq).device_prefix_len
+
+            full = cold_hit(prompt)
+            fork = cold_hit(prompt[: interval + wp // 2] + self._make_seq(90_000, 1))
+        return stored, full, fork, interval, len(prompt)
+
+    @requires_hicache
+    def test_buffer_only_l1_only_interior_points_write_no_swa_window(self):
+        """SGLANG_SWA_INTERIOR_POINTS_L1_ONLY: the interior points' nodes back
+        up Full KV but no SWA window, so a cold engine still restores the
+        prompt end but not a fork at an interior point; without the flag the
+        points' windows are stored and the fork restores from L3."""
+        if not self.cfg.has_swa:
+            self.skipTest("needs a sliding window")
+        for unpublished in (False, True):
+            with self.subTest(unpublished=unpublished):
+                base_stored, base_full, base_fork, interval, n = (
+                    self._l1_only_points_run(l1_only=False, unpublished=unpublished)
+                )
+                l1_stored, l1_full, l1_fork, _, _ = self._l1_only_points_run(
+                    l1_only=True, unpublished=unpublished
+                )
+                self.assertLess(l1_stored, base_stored)
+                self.assertEqual(l1_full, base_full)
+                self.assertGreaterEqual(base_fork, interval)
+                self.assertLess(l1_fork, interval)
+
     @requires_hicache
     @requires_swa
     def test_buffer_only_unpublished_tree_points_unaligned_prompt_reaches_l3(self):

@@ -7,7 +7,7 @@ import threading
 import time
 import zlib
 from array import array
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from http import HTTPStatus
@@ -352,6 +352,12 @@ class UnifiedRadixCache(BasePrefixCache):
         # Inside `_deferring_backups`: BackupKV actions are dropped (an unpublished
         # request's tree insert keeps the L3 backup off its bootstrap path).
         self._defer_backups = False
+        self._deferred_publish_end: Optional[int] = None
+        # Inside `_l1_only_insert`: the radix-key length the insert ends at; the
+        # BackupKV node ending there is recorded in `_l1_only_nodes`, whose
+        # backups write no SWA window (SGLANG_SWA_INTERIOR_POINTS_L1_ONLY).
+        self._l1_only_end: Optional[int] = None
+        self._l1_only_nodes: OrderedDict = OrderedDict()
         self.extra_metric_labels = None
 
         assert params.tree_slots is not None
@@ -1924,6 +1930,19 @@ class UnifiedRadixCache(BasePrefixCache):
                     above_branch = [p for p in positions if p > branch_end]
                     if above_branch:
                         positions = sorted(set(positions) | {branch_end})
+        deferred_end = self._deferred_publish_end if self._defer_backups else None
+        l1_only = envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.get() and (
+            bool(positions) or deferred_end is not None
+        )
+        window = (
+            max(
+                self.components[slot].sliding_window_size
+                for slot in self.window_slots()
+            )
+            if l1_only
+            else 0
+        )
+        end = up_to if deferred_end is None else deferred_end
         with self._branch_frontier(min(above_branch) if above_branch else None):
             for position in positions:
                 covers = self._retained_covers(req, position)
@@ -1932,23 +1951,55 @@ class UnifiedRadixCache(BasePrefixCache):
                     up_to=position,
                     interior=True,
                     window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
+                    l1_only=l1_only and end - position >= window,
                 )
                 if req.kv.cache_protected_len >= position:
                     self._consume_retained_covers(req, covers, position)
         if positions and self.metrics_collector is not None:
             self.metrics_collector.increment_swa_interior_resume_points(len(positions))
+        if l1_only and deferred_end is not None and end - up_to >= window:
+            kwargs["l1_only"] = True
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
         self._free_retained_windows(req.kv, below=req.kv.cache_protected_len)
 
     @contextmanager
-    def _deferring_backups(self):
-        """Within this block tree inserts queue no L3 backup."""
-        saved = self._defer_backups
-        self._defer_backups = True
+    def _l1_only_insert(self, end: Optional[int]):
+        """Within this block, the BackupKV node ending at radix-key length
+        ``end`` is recorded as device-only for SWA (`backup_skips_swa`)."""
+        saved = self._l1_only_end
+        self._l1_only_end = end
         try:
             yield
         finally:
-            self._defer_backups = saved
+            self._l1_only_end = saved
+
+    _L1_ONLY_NODES_CAP = 1 << 17
+
+    def _mark_l1_only(self, node_ids) -> None:
+        end = self._l1_only_end
+        # A backup chain runs parent before child: the insert's own node is last.
+        node = node_ids[-1]
+        (path,) = self.tree_core.collect_path_info([node])
+        if not path or path[-1].node_id != node or path[-1].path_end != end:
+            return
+        self._l1_only_nodes[node] = None
+        if len(self._l1_only_nodes) > self._L1_ONLY_NODES_CAP:
+            self._l1_only_nodes.popitem(last=False)
+
+    def backup_skips_swa(self, node_id: NodeId) -> bool:
+        """The node ends at a device-only interior resume point: its L3 backup
+        writes Full KV only."""
+        return node_id in self._l1_only_nodes
+
+    @contextmanager
+    def _deferring_backups(self, publish_end: int):
+        """Within this block tree inserts queue no L3 backup."""
+        saved = self._defer_backups, self._deferred_publish_end
+        self._defer_backups, self._deferred_publish_end = True, publish_end
+        try:
+            yield
+        finally:
+            self._defer_backups, self._deferred_publish_end = saved
 
     @contextmanager
     def _branch_frontier(self, point: Optional[int]):
@@ -2141,6 +2192,7 @@ class UnifiedRadixCache(BasePrefixCache):
         up_to: int,
         interior: bool = False,
         window_starts: Optional[dict[ComponentType, int]] = None,
+        l1_only: bool = False,
         **kwargs,
     ) -> None:
         # A finished request hands its component state (mamba) to the tree
@@ -2255,7 +2307,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
         try:
-            with self._linker_offload_skip_prefix(req, token_ids):
+            with (
+                self._linker_offload_skip_prefix(req, token_ids),
+                self._l1_only_insert(page_aligned_len if l1_only else None),
+            ):
                 result = self.insert(insert_params)
         finally:
             if reuse_existing_mamba:
@@ -2493,7 +2548,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 if p < publish_end
             ]
             if points:
-                with self._deferring_backups():
+                with self._deferring_backups(publish_end):
                     self.checkpoint(req, up_to=points[-1])
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
@@ -2638,6 +2693,8 @@ class UnifiedRadixCache(BasePrefixCache):
             for indices in action.indices:
                 storage.free_owner_rows(indices)
         elif isinstance(action, BackupKV):
+            if self._l1_only_end is not None and action.node_ids:
+                self._mark_l1_only(action.node_ids)
             if self._defer_backups:
                 # Unpublished insert: the publishing insert's backup chain runs
                 # to the root over these never-backed-up nodes.
