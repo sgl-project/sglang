@@ -464,9 +464,13 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         )
 
         host = self.store.host
+        up_scale_ratio = host.get("w13_up_scale_ratio")
+        if up_scale_ratio is not None and (up_scale_ratio != 1).any():
+            raise _FusedHostCopyUnsupported("separate NVFP4 gate and up scales")
         weights = ("w13_weight", "w2_weight")
         tables = {w: (f"{w}_scale", f"{w}_scale_2") for w in weights}
         known = {n for w, (s, g) in tables.items() for n in (w, s, g)}
+        known.add("w13_up_scale_ratio")
         # The dtype of the block scales tells the two supported formats apart.
         scale_dtypes = {torch.float8_e4m3fn: "NVFP4", torch.float8_e8m0fnu: "MXFP4"}
         biases = _expert_biases(host)

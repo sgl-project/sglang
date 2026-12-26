@@ -6,13 +6,15 @@ import unittest
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptNvFp4FusedMoEMethod,
 )
+from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.model_loader.loader import DefaultModelLoader
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import assert_output_close, init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
@@ -54,16 +56,19 @@ def _random_shard(rows, cols, global_scale, gen):
     return tensors, dequant
 
 
-def _random_checkpoint(seed):
+def _random_checkpoint(seed, separate_up_scales=False):
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     shards, w13, w2 = {}, [], []
     for expert_id in range(E):
         # ModelOpt exports one global scale shared by the fused gate and up projections.
         w13_scale = 2e-3 * (1 + expert_id / E)
+        up_scale = w13_scale
+        if separate_up_scales and expert_id >= TOPK:
+            up_scale *= 1 + expert_id / E
         dense = {}
         for shard_id, (rows, cols), global_scale in (
             ("w1", (N_INTER, H), w13_scale),
-            ("w3", (N_INTER, H), w13_scale),
+            ("w3", (N_INTER, H), up_scale),
             ("w2", (H, N_INTER), 3e-3),
         ):
             shards[expert_id, shard_id], dense[shard_id] = _random_shard(
@@ -89,16 +94,23 @@ class TestModelOptNvfp4MoEMarlinGelu(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         init_single_process_dist(master_port=29635)
-        torch.set_default_device("cuda")
 
-    def _run(self, activation):
+    def _run(self, activation, paged=False):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
         from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 
-        shards, w13, w2 = _random_checkpoint(0)
+        shards, w13, w2 = _random_checkpoint(0, separate_up_scales=paged)
+        graphs = default_cuda_graph_config()
+        graphs.prefill.backend = "disabled"
+        graphs.decode.backend = "disabled"
         with (
             get_context().override_server_args(model_path="dummy"),
+            get_exec().graph.override(cuda_graph_config=graphs),
             get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN),
+            get_exec().moe.override(
+                enable_paged_experts=paged,
+                paged_experts_num_resident=TOPK if paged else None,
+            ),
             get_parallel().override(
                 moe_ep_size=1,
                 moe_ep_rank=0,
@@ -109,25 +121,31 @@ class TestModelOptNvfp4MoEMarlinGelu(CustomTestCase):
             ),
         ):
             model = torch.nn.Module()
-            model.experts = FusedMoE(
-                num_experts=E,
-                hidden_size=H,
-                intermediate_size=N_INTER,
-                layer_id=0,
-                top_k=TOPK,
-                params_dtype=torch.bfloat16,
-                quant_config=ModelOptFp4Config.from_config(QUANT_CONFIG),
-                prefix="model.layers.0.mlp.experts",
-                activation=activation,
-            ).cuda()
-            self.assertIs(type(model.experts.quant_method), ModelOptNvFp4FusedMoEMethod)
+            with torch.device(DEVICE):
+                model.experts = FusedMoE(
+                    num_experts=E,
+                    hidden_size=H,
+                    intermediate_size=N_INTER,
+                    layer_id=0,
+                    top_k=TOPK,
+                    params_dtype=torch.bfloat16,
+                    quant_config=ModelOptFp4Config.from_config(QUANT_CONFIG),
+                    prefix="model.layers.0.mlp.experts",
+                    activation=activation,
+                )
+            method = model.experts.quant_method
+            if paged:
+                self.assertIsInstance(method, PagedExpertsMoEMethod)
+                method = method.base_method
+            self.assertIs(type(method), ModelOptNvFp4FusedMoEMethod)
             for (expert_id, shard_id), tensors in shards.items():
                 prefix = "w2" if shard_id == "w2" else "w13"
                 for suffix, tensor in tensors.items():
                     name = f"{prefix}_{suffix}"
-                    model.experts.weight_loader(
-                        getattr(model.experts, name),
-                        tensor,
+                    param = getattr(model.experts, name)
+                    param.weight_loader(
+                        param,
+                        tensor.cpu(),
                         name,
                         shard_id=shard_id,
                         expert_id=expert_id,
@@ -135,10 +153,10 @@ class TestModelOptNvfp4MoEMarlinGelu(CustomTestCase):
             DefaultModelLoader.postprocess_weights(model, DEVICE)
 
             torch.manual_seed(0)
-            x = torch.randn(M, H, dtype=torch.bfloat16)
+            x = torch.randn(M, H, dtype=torch.bfloat16, device=DEVICE)
             topk_output = select_experts(
                 hidden_states=x,
-                router_logits=torch.randn(M, E, dtype=torch.float32),
+                router_logits=torch.randn(M, E, dtype=torch.float32, device=DEVICE),
                 topk_config=TopKConfig(top_k=TOPK, renormalize=True),
             )
             out = model.experts.forward(x.clone(), topk_output)
@@ -158,6 +176,9 @@ class TestModelOptNvfp4MoEMarlinGelu(CustomTestCase):
         for activation in ACTIVATIONS:
             with self.subTest(activation=activation):
                 self._run(activation)
+
+    def test_paged_experts_keep_separate_up_scales(self):
+        self._run("silu", paged=True)
 
 
 if __name__ == "__main__":
