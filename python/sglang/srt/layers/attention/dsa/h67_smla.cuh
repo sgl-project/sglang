@@ -133,8 +133,8 @@ __device__ __forceinline__ float q_e4m3(float x) {
 }
 
 // W warps gather and score T / W tokens each (multiple of 16); every warp then runs P.V for 512 / W latent dims.
-template <int T, int W>
-__global__ void __launch_bounds__(32 * W) h67_smla_kernel(const __grid_constant__ Params p) {
+template <int T, int W, int MB = 1>
+__global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_constant__ Params p) {
   static_assert(W == 4 || W == 8 || W == 16, "4, 8 or 16 warps");
   static_assert(T % (16 * W) == 0, "16-token m-tiles per warp");
   constexpr int kThreads = 32 * W, kTw = T / W, kMt = kTw / 16;
@@ -528,6 +528,7 @@ struct MvcParams {
   int64_t out_stride;
   int rows, splits, flags;
   float out_scale, scale_log2;
+  unsigned long long* dbg;  // optional [16*8][8] globaltimer stamps
 };
 
 constexpr int kV = 256, kChunk = 64, kWPitch = kV + 8, kAPitch = kChunk + 8;
@@ -576,6 +577,8 @@ __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(
   const int k = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int g = lane / 4, t = lane % 4;
   const bool f_fma = p.flags & 1, f_bfp = p.flags & 8;
+  unsigned long long* dbg = p.dbg ? p.dbg + 8 * (h * 8 + k) : nullptr;
+  if (dbg && tid == 0) dbg[0] = gtimer();
   pdl_trigger();
   if constexpr (WT == 0) {
     // W slice: 64 rows (d) x 512 B (v)
@@ -596,6 +599,7 @@ __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(
   }
   cp_async_commit();
   pdl_wait();
+  if (dbg && tid == 0) dbg[1] = gtimer();
   // merge: thread -> (row tid/8 (+16 m), 8 dims at 8*(tid%8))
   const int dl = 8 * (tid % 8), d = kChunk * k + dl;
 #pragma unroll
@@ -614,8 +618,10 @@ __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(
     for (int e = 0; e < 4; ++e) ob[e] = __floats2bfloat162_rn(acc[2 * e] * sc, acc[2 * e + 1] * sc);
     *reinterpret_cast<uint4*>(&s.a[r][dl]) = o;
   }
+  if (dbg && tid == 0) dbg[2] = gtimer();
   cp_async_wait<0>();
   __syncthreads();
+  if (dbg && tid == 0) dbg[3] = gtimer();
   // Y_k = A (rows x 64) . W (64 x 256): warp w -> v [64w, 64w+64) = 8 n-tiles
   float acc[MT][8][4];
 #pragma unroll
@@ -654,7 +660,9 @@ __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(
       *reinterpret_cast<float2*>(&s.y[16 * m + g][v]) = make_float2(acc[m][n][0], acc[m][n][1]);
       *reinterpret_cast<float2*>(&s.y[16 * m + g + 8][v]) = make_float2(acc[m][n][2], acc[m][n][3]);
     }
+  if (dbg && tid == 0) dbg[4] = gtimer();
   cluster_sync_all();
+  if (dbg && tid == 0) dbg[5] = gtimer();
   // reduce v in [32k, 32k+32): thread -> (row tid/8 (+16 m), 4 values at 32k + 4*(tid%8))
   const int v0 = 32 * k + 4 * (tid % 8);
 #pragma unroll
@@ -673,7 +681,9 @@ __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(
       *reinterpret_cast<__nv_bfloat162*>(o + 2) = __floats2bfloat162_rn(sum.z, sum.w);
     }
   }
+  if (dbg && tid == 0) dbg[6] = gtimer();
   cluster_sync_all();
+  if (dbg && tid == 0) dbg[7] = gtimer();
 }
 
 }  // namespace h67_smla
@@ -692,8 +702,12 @@ namespace h67_smla {
 
 struct Binding {
   template <typename F>
-  static void with_kernel(const int64_t tokens, const int64_t warps, F&& f) {
+  static void with_kernel(const int64_t tokens, const int64_t warps, F&& f, const int64_t flags = 0) {
     using namespace sglang::host;
+    if (flags & 128) {  // 2 CTAs per SM (launch bounds min blocks 2)
+      if (tokens == 128 && warps == 8) return f(h67_smla_kernel<128, 8, 2>, sizeof(Smem<128, 8>), 8);
+      if (tokens == 128 && warps == 4) return f(h67_smla_kernel<128, 4, 2>, sizeof(Smem<128, 4>), 4);
+    }
     if (tokens == 128 && warps == 8) return f(h67_smla_kernel<128, 8>, sizeof(Smem<128, 8>), 8);
     if (tokens == 128 && warps == 4) return f(h67_smla_kernel<128, 4>, sizeof(Smem<128, 4>), 4);
     if (tokens == 256 && warps == 8) return f(h67_smla_kernel<256, 8>, sizeof(Smem<256, 8>), 8);
@@ -738,7 +752,22 @@ struct Binding {
       CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
       LaunchKernel(dim3(static_cast<unsigned>(splits), static_cast<unsigned>(rows)), 32 * w, kv.device(), bytes)
           .config({.use_pdl = true})(kernel, p);
-    });
+    }, flags);
+  }
+
+  // info[0..4] = regs, local bytes, max CTAs per SM at its smem, smem bytes, max threads
+  static void info(const tvm::ffi::TensorView out, const int64_t tokens, const int64_t warps, const int64_t flags) {
+    using namespace sglang::host;
+    with_kernel(tokens, warps, [&](auto kernel, size_t bytes, int w) {
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+      cudaFuncAttributes a;
+      CHECK_CUDA(cudaFuncGetAttributes(&a, kernel));
+      int nb = 0;
+      CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kernel, 32 * w, bytes));
+      int64_t v[5] = {a.numRegs, static_cast<int64_t>(a.localSizeBytes), nb, static_cast<int64_t>(bytes),
+                      a.maxThreadsPerBlock};
+      CHECK_CUDA(cudaMemcpy(out.data_ptr(), v, sizeof(v), cudaMemcpyHostToDevice));
+    }, flags);
   }
 
   static void merge(const tvm::ffi::TensorView partial, const tvm::ffi::TensorView stats,
@@ -759,7 +788,7 @@ struct Binding {
   }
   static void mvc(const tvm::ffi::TensorView partial, const tvm::ffi::TensorView stats, const tvm::ffi::TensorView w,
                   const tvm::ffi::TensorView out, const int64_t rows, const int64_t splits, const double out_scale,
-                  const double scale_log2, const int64_t flags) {
+                  const double scale_log2, const int64_t flags, const int64_t dbg_ptr) {
     using namespace sglang::host;
     RuntimeCheck(rows >= 1 && rows <= 32, "mvc rows 1-32");
     RuntimeCheck(out.ndim() == 2 && out.stride(1) == 1 && out.size(1) >= kHeads * kV, "out [rows, 4096] bf16");
@@ -776,7 +805,8 @@ struct Binding {
                 static_cast<int>(splits),
                 static_cast<int>(flags),
                 static_cast<float>(out_scale),
-                static_cast<float>(scale_log2)};
+                static_cast<float>(scale_log2),
+                reinterpret_cast<unsigned long long*>(dbg_ptr)};
     auto go = [&](auto kernel, size_t bytes) {
       CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
       LaunchKernel(dim3(8, kHeads), 128, out.device(), bytes).config({.use_pdl = true})(kernel, p);

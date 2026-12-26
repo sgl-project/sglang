@@ -19,10 +19,12 @@ logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_OPT_H67_SMLA", "0").strip() not in ("", "0")
 MVC = ENABLED and os.environ.get("SGLANG_OPT_H67_MVC", "0").strip() not in ("", "0")
-# flags: 1 fma-form exponent, 2 l from quantized P, 4 running max per 128-token tile, 8 BF16 normalized partials
-FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "7"))
+# flags: 1 fma-form exponent, 2 l from quantized P, 4 running max, 8 BF16 normalized partials, 16 FP16 P (no FP8),
+# 32 own 128-token tile max, 64 log2(p_scale) folded into the bias, 128 two CTAs per SM (T 128). Default 65 at T 128 =
+# trtllm-gen P quantization: P = e4m3(ex2(fma(s, scale, log2(448) - m*scale))), m = the 128-token tile max.
+FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "65"))
 P_SCALE = float(os.environ.get("SGLANG_OPT_H67_P_SCALE", "448"))
-TOKENS = int(os.environ.get("SGLANG_OPT_H67_TOKENS", "256"))
+TOKENS = int(os.environ.get("SGLANG_OPT_H67_TOKENS", "128"))
 # SGLANG_OPT_H67_PREFETCH=1: the core prefetches the layer's o_proj and W_UV weights into L2 before its PDL wait.
 PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_H67_PREFETCH", "0").strip() not in ("", "0")
 WARPS = int(os.environ.get("SGLANG_OPT_H67_WARPS", "8"))
@@ -146,7 +148,7 @@ def consume(attn_output, w_vc, out):
     if ptr != attn_output.data_ptr() or attn_output.shape[0] != rows:
         raise RuntimeError("H67: deferred merge does not match the W_UV input")
     _PENDING[0] = None
-    _module().mvc(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS)
+    _module().mvc(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS, 0)
     return True
 
 
