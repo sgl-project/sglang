@@ -565,6 +565,70 @@ async fn chat_handler_validates_before_submit() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// Per-request watermark settings are validated like Python's tokenizer
+/// manager does with watermarking off: an enabled or malformed config is a
+/// 400 instead of being silently ignored, while an explicit disable is a
+/// no-op.
+#[tokio::test]
+async fn openai_handlers_validate_watermark_before_submit() {
+    let app = routes().with_state(answering_app_state());
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    let cases = [
+        (
+            json!({"enabled": true}),
+            "request watermarking requires the server to enable --enable-watermark",
+        ),
+        (
+            json!({"key": "00ff"}),
+            "request watermarking requires the server to enable --enable-watermark",
+        ),
+        (
+            json!({"enabled": false, "key": "00ff"}),
+            "request watermark key cannot be combined with enabled=false",
+        ),
+        (
+            json!({"enabled": false, "key": "zz"}),
+            "watermark key must contain only hex digits",
+        ),
+        (
+            json!({"enabled": false, "context_window": 0}),
+            "watermark context_window must be a positive integer",
+        ),
+        (
+            json!({"enabled": false, "context_window": 8}),
+            "request watermark context_window cannot exceed the server's watermark context_window",
+        ),
+        (json!({}), "request watermark must set enabled or key"),
+    ];
+    for (path, base) in [
+        ("/v1/completions", json!({"model": "model", "prompt": "hi"})),
+        (
+            "/v1/chat/completions",
+            json!({"model": "model", "messages": messages}),
+        ),
+    ] {
+        for (watermark, want) in &cases {
+            let mut body = base.clone();
+            body["watermark"] = watermark.clone();
+            let response = post_json(app.clone(), path, body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{path} {watermark}"
+            );
+            let message = body_json(response).await["error"]["message"].clone();
+            assert_eq!(message, *want, "{path} {watermark}");
+        }
+        for watermark in [json!(null), json!({"enabled": false})] {
+            let mut body = base.clone();
+            body["watermark"] = watermark;
+            let label = body.clone();
+            let response = post_json(app.clone(), path, body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path} {label}");
+        }
+    }
+}
+
 /// Python's request models bound `n` by `OPENAI_MAX_N`: both routes refuse a
 /// larger one, streamed or not, before rendering or submitting any choice.
 #[tokio::test]

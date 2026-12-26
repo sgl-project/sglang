@@ -29,6 +29,10 @@ const MAX_STOP_REGEX_LEN: usize = 256;
 const MAX_STOP_REGEX_COUNT: usize = 32;
 const REQUEST_REASONING_END_TOKEN_IDS_KEY: &str = "__sglang_reasoning_end_token_ids";
 const MAX_REQUEST_REASONING_END_TOKEN_IDS: usize = 32;
+/// Python's default gumbel `watermark_context_window`. Rust-server mode refuses
+/// `--enable-watermark` and `--watermark-config`, so that default is the only
+/// server watermark setting a request can be checked against.
+const DEFAULT_WATERMARK_CONTEXT_WINDOW: i64 = 4;
 
 /// JSON values accepted by Python's `CustomParamValue`: a scalar, a list of
 /// scalars, or a string-keyed object whose values are scalars.
@@ -111,6 +115,64 @@ impl fmt::Debug for WatermarkRequestConfig {
             .field("key", &"<redacted>")
             .field("context_window", &self.context_window)
             .finish()
+    }
+}
+
+impl WatermarkRequestConfig {
+    /// Python `normalize_watermark_request`: the key and context window are
+    /// validated even when watermarking is off.
+    fn validate(&self) -> Result<(), Error> {
+        if let Some(key) = &self.key {
+            let digits = match key.get(..2) {
+                Some(prefix) if prefix.eq_ignore_ascii_case("0x") => &key[2..],
+                _ => key.as_str(),
+            };
+            if !(1..=16).contains(&digits.chars().count()) {
+                return Err(bad("watermark key must contain 1 to 16 hex digits".into()));
+            }
+            if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(bad("watermark key must contain only hex digits".into()));
+            }
+        }
+        if let Some(context_window) = self.context_window
+            && context_window < 1
+        {
+            return Err(bad(
+                "watermark context_window must be a positive integer".into()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Python `resolve_watermark_request` with the server disabled, as the Rust
+    /// server always is: `--enable-watermark` is refused at startup, so a
+    /// request that asks for watermarking is refused rather than ignored.
+    fn validate_disabled_server(&self) -> Result<(), Error> {
+        if self
+            .context_window
+            .is_some_and(|window| window > DEFAULT_WATERMARK_CONTEXT_WINDOW)
+        {
+            return Err(bad(
+                "request watermark context_window cannot exceed the server's \
+                 watermark context_window"
+                    .into(),
+            ));
+        }
+        if self.enabled == Some(false) && self.key.is_some() {
+            return Err(bad(
+                "request watermark key cannot be combined with enabled=false".into(),
+            ));
+        }
+        let enabled = self.enabled == Some(true) || self.key.is_some();
+        if !enabled {
+            return match self.enabled {
+                Some(false) => Ok(()),
+                _ => Err(bad("request watermark must set enabled or key".into())),
+            };
+        }
+        Err(bad(
+            "request watermarking requires the server to enable --enable-watermark".into(),
+        ))
     }
 }
 
@@ -345,9 +407,13 @@ impl SamplingParams {
     /// request-local 400. `skip_tokenizer_init` stands in for Python's
     /// `tokenizer is None`; `vocab_size` bounds `logit_bias` keys.
     pub fn normalize(&mut self, skip_tokenizer_init: bool, vocab_size: u64) -> Result<(), Error> {
-        self.post_init();
+        self.post_init()?;
         self.normalize_stops(skip_tokenizer_init)?;
-        self.verify(vocab_size)
+        self.verify(vocab_size)?;
+        if let Some(watermark) = &self.watermark {
+            watermark.validate_disabled_server()?;
+        }
+        Ok(())
     }
 
     /// `temperature` and `top_k` as the scheduler samples with them, which
@@ -366,13 +432,13 @@ impl SamplingParams {
     /// Python `__post_init__` (minus the null-to-default coercions, which the
     /// null-tolerant deserializers above already did): copy the API aliases into
     /// the internal fields and apply the greedy / `top_k` special cases.
-    fn post_init(&mut self) {
+    fn post_init(&mut self) -> Result<(), Error> {
         // Python's `__post_init__` guard. Without it a second `normalize` reads
         // the aliases `normalize_stops` already cleared and silently wipes
         // `stop_strs`/`stop_regex_strs` to empty — the request would stop
         // matching its stop strings.
         if self.is_normalized {
-            return;
+            return Ok(());
         }
         // Moved out, not cloned: `normalize_stops` clears both aliases anyway.
         self.stop_strs = take_one_or_many(self.stop.take());
@@ -392,6 +458,10 @@ impl SamplingParams {
                 *constraint = None;
             }
         }
+        if let Some(watermark) = &self.watermark {
+            watermark.validate()?;
+        }
+        Ok(())
     }
 
     /// Python `normalize(tokenizer)`: size the stop match windows, reject
@@ -912,18 +982,88 @@ mod tests {
     #[test]
     fn watermark_key_is_typed_and_debug_redacted() {
         let key = "0123456789abcdef";
-        let sampling = norm(
-            &serde_json::json!({
-                "watermark": {"enabled": true, "key": key, "context_window": 4}
-            })
-            .to_string(),
-        );
+        let sampling: SamplingParams = serde_json::from_value(serde_json::json!({
+            "watermark": {"enabled": true, "key": key, "context_window": 4}
+        }))
+        .unwrap();
         let watermark = sampling.watermark.as_ref().expect("watermark parsed");
 
         assert_eq!(watermark.key.as_deref(), Some(key));
         assert_eq!(watermark.context_window, Some(4));
         assert_eq!(watermark.enabled, Some(true));
         assert!(!format!("{sampling:?}").contains(key));
+    }
+
+    /// Python `normalize_watermark_request` + `resolve_watermark_request` with
+    /// watermarking off: `--enable-watermark` is refused in Rust-server mode, so
+    /// a request asking for it (or carrying a malformed config) is a 400, not
+    /// silently ignored. A config that explicitly disables it stays a no-op.
+    #[test]
+    fn watermark_requests_follow_python_while_watermarking_is_off() {
+        for config in [
+            r#"{"enabled": false}"#,
+            r#"{"enabled": false, "context_window": 2}"#,
+            r#"{"enabled": false, "context_window": 4}"#,
+        ] {
+            let json = format!(r#"{{"watermark": {config}}}"#);
+            assert!(norm(&json).watermark.is_some(), "{config}");
+        }
+        // Python's messages, byte for byte.
+        for (config, want) in [
+            (
+                r#"{"enabled": true}"#,
+                "request watermarking requires the server to enable --enable-watermark",
+            ),
+            (
+                r#"{"key": "00ff"}"#,
+                "request watermarking requires the server to enable --enable-watermark",
+            ),
+            (
+                r#"{"enabled": false, "key": "00ff"}"#,
+                "request watermark key cannot be combined with enabled=false",
+            ),
+            (
+                r#"{"context_window": 8}"#,
+                "request watermark context_window cannot exceed the server's watermark context_window",
+            ),
+            (
+                r#"{"enabled": false, "context_window": 8}"#,
+                "request watermark context_window cannot exceed the server's watermark context_window",
+            ),
+            (r#"{}"#, "request watermark must set enabled or key"),
+            (
+                r#"{"context_window": 4}"#,
+                "request watermark must set enabled or key",
+            ),
+            (
+                r#"{"enabled": false, "key": "zz"}"#,
+                "watermark key must contain only hex digits",
+            ),
+            (
+                r#"{"enabled": false, "key": "0x"}"#,
+                "watermark key must contain 1 to 16 hex digits",
+            ),
+            (
+                r#"{"enabled": false, "key": "0x1234567890abcdef0"}"#,
+                "watermark key must contain 1 to 16 hex digits",
+            ),
+            (
+                r#"{"enabled": false, "context_window": 0}"#,
+                "watermark context_window must be a positive integer",
+            ),
+        ] {
+            let json = format!(r#"{{"watermark": {config}}}"#);
+            assert_eq!(norm_err(&json).to_string(), want, "{config}");
+        }
+        // Keys accept an optional `0x` prefix and up to 16 hex digits.
+        for key in ["0", "00ff", "0x00ff", "0X1234567890abcdef"] {
+            let config = WatermarkRequestConfig {
+                enabled: None,
+                key: Some(key.into()),
+                context_window: None,
+            };
+            config.validate().unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
     }
 
     #[test]

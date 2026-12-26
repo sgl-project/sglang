@@ -51,7 +51,7 @@ use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData, max_batch_reqs_per_http_req};
 use crate::message::response::ChunkExtras;
-use crate::message::sampling::SamplingParams;
+use crate::message::sampling::{SamplingParams, WatermarkRequestConfig};
 use crate::message::types::OneOrMany;
 use crate::utils::response::sse_response;
 
@@ -72,6 +72,9 @@ pub(super) struct ChatRequest {
     skip_special_tokens: Option<bool>,
     /// Python's `ignore_stop_in_reasoning` request extension; default false.
     ignore_stop_in_reasoning: Option<bool>,
+    /// Python's per-request watermark settings, validated with the sampling
+    /// params rather than dropped by the typed OpenAI request.
+    watermark: Option<WatermarkRequestConfig>,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -110,6 +113,7 @@ async fn chat_completions(
                 request,
                 skip_special_tokens,
                 ignore_stop_in_reasoning,
+                watermark,
                 routing,
                 ..
             },
@@ -256,6 +260,7 @@ async fn chat_completions(
         tools_slice,
         request.parallel_tool_calls,
         &state.server_args,
+        watermark.as_ref(),
     ) {
         Ok(sampling) => sampling,
         Err(message) => {
@@ -515,11 +520,13 @@ pub(crate) fn chat_sampling(
     tools: &[ToolDefinition],
     parallel_tool_calls: Option<bool>,
     server_args: &ServerArgs,
+    watermark: Option<&WatermarkRequestConfig>,
 ) -> Result<SamplingParams, String> {
     let mut sampling = chat_sampling_params(
         request,
         &defaults.with_model_defaults(&server_args.model_config.default_sampling_params),
     )?;
+    sampling.watermark = watermark.cloned();
     apply_tool_constraint(
         &mut sampling,
         parser,
