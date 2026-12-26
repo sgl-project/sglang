@@ -6528,6 +6528,125 @@ class TestPrefillWeightVersionCompatibility(CustomTestCase):
                 handle_cache_compatibility(args)
 
 
+class TestMambaRadixCacheDcp(CustomTestCase):
+    """DCP widens the radix-tree page to page_size * dcp_size, so auto must
+    pick extra_buffer when supported and no_buffer must fail validation up front."""
+
+    @staticmethod
+    def _run_mamba_radix_cache(
+        arch: str = "Qwen3_5MoeForConditionalGeneration", **kwargs
+    ) -> ServerArgs:
+        from sglang.srt.arg_groups.model_hook import handle_mamba_radix_cache
+
+        hf_config = SimpleNamespace(architectures=[arch])
+        args = ServerArgs(model_path="dummy", **kwargs)
+        args._model_config = SimpleNamespace(hf_config=hf_config)
+        with override_platform(is_cuda=True, is_hip=False, is_xpu=False):
+            handle_mamba_radix_cache(args, hf_config)
+        return args
+
+    def test_auto_selects_extra_buffer_under_dcp_when_overlap_disabled(self):
+        for dcp_size in (2, 4):
+            for page_size in (None, 1):
+                with self.subTest(dcp_size=dcp_size, page_size=page_size):
+                    args = self._run_mamba_radix_cache(
+                        mamba_radix_cache_strategy="auto",
+                        dcp_size=dcp_size,
+                        page_size=page_size,
+                        disable_overlap_schedule=True,
+                    )
+                    self.assertTrue(resolution_result(args, "uses_mamba_radix_cache"))
+                    self.assertEqual(
+                        resolution_result(args, "mamba_radix_cache_strategy"),
+                        "extra_buffer",
+                    )
+
+        # Control: without DCP and without overlap/paging, auto still selects no_buffer.
+        control = self._run_mamba_radix_cache(
+            mamba_radix_cache_strategy="auto",
+            dcp_size=1,
+            page_size=1,
+            disable_overlap_schedule=True,
+        )
+        self.assertEqual(
+            resolution_result(control, "mamba_radix_cache_strategy"),
+            "no_buffer",
+        )
+
+    def test_explicit_no_buffer_rejected_under_dcp(self):
+        for dcp_size in (2, 4):
+            for page_size in (None, 1):
+                for disable_overlap in (True, False):
+                    with (
+                        self.subTest(
+                            dcp_size=dcp_size,
+                            page_size=page_size,
+                            disable_overlap=disable_overlap,
+                        ),
+                        self.assertRaisesRegex(
+                            ValueError,
+                            rf"no_buffer.*page_size=1.*{dcp_size}.*extra_buffer.*--disable-radix-cache",
+                        ),
+                    ):
+                        self._run_mamba_radix_cache(
+                            mamba_radix_cache_strategy="no_buffer",
+                            dcp_size=dcp_size,
+                            page_size=page_size,
+                            disable_overlap_schedule=disable_overlap,
+                        )
+
+    def test_auto_fallback_to_no_buffer_rejected_under_dcp(self):
+        for arch, extra in (
+            ("Lfm2ForCausalLM", {}),
+            ("Qwen3_5MoeForConditionalGeneration", {"linear_attn_backend": "fla"}),
+        ):
+            with (
+                self.subTest(arch=arch, extra=extra),
+                self.assertRaisesRegex(ValueError, r"no_buffer.*page_size=1.*2"),
+            ):
+                self._run_mamba_radix_cache(
+                    arch=arch,
+                    mamba_radix_cache_strategy="auto",
+                    dcp_size=2,
+                    disable_overlap_schedule=True,
+                    **extra,
+                )
+
+    def test_dcp_allowed_with_extra_buffer_disabled_radix_or_state_free_decode(self):
+        # Explicit extra_buffer with DCP + disabled overlap passes.
+        self._run_mamba_radix_cache(
+            mamba_radix_cache_strategy="extra_buffer",
+            dcp_size=2,
+            page_size=1,
+            disable_overlap_schedule=True,
+        )
+        # no_buffer with DCP when radix cache is disabled passes.
+        self._run_mamba_radix_cache(
+            mamba_radix_cache_strategy="no_buffer",
+            dcp_size=2,
+            disable_radix_cache=True,
+            disable_overlap_schedule=True,
+        )
+        # State-free PD decode tree caches no Mamba state, so DCP + no_buffer passes.
+        with envs.SGLANG_DECODE_STATE_FREE_RADIX.override(True):
+            self._run_mamba_radix_cache(
+                mamba_radix_cache_strategy="no_buffer",
+                dcp_size=2,
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_radix_cache=True,
+                disable_overlap_schedule=True,
+            )
+        # no_buffer without DCP passes for page_size=None and page_size=1.
+        for page_size in (None, 1):
+            with self.subTest(page_size=page_size):
+                self._run_mamba_radix_cache(
+                    mamba_radix_cache_strategy="no_buffer",
+                    dcp_size=1,
+                    page_size=page_size,
+                    disable_overlap_schedule=True,
+                )
+
+
 class TestPagedExpertsNumResident(unittest.TestCase):
     def test_takes_auto_or_a_positive_count(self):
         from sglang.srt.arg_groups.fields.exec_ import _paged_experts_num_resident

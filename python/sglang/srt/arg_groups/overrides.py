@@ -543,9 +543,11 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     if view.mamba_radix_cache_strategy == "auto":
         wants_overlap = not view.disable_overlap_schedule
         # The backend page-size snaps run later in the pass chain, so a page-1
-        # request on e.g. FlashMLA still lands on a paged cache.
+        # request on e.g. FlashMLA still lands on a paged cache. DCP also
+        # widens the radix-tree page size to ``page_size * dcp_size``.
         page_size = _backend_snapped_page_size(view)
-        wants_paging = page_size is not None and page_size > 1
+        dcp_size = getattr(view, "dcp_size", 1) or 1
+        wants_paging = (page_size is not None and page_size > 1) or dcp_size > 1
         if (
             wants_overlap or wants_paging or _intel_xpu_pages_by_default(view)
         ) and supports_mamba_cache_extra_buffer(view, hf_config):
