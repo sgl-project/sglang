@@ -981,6 +981,8 @@ class Envs:
     # this long, logging an error. A pause that never resumes means work the
     # resume depends on is stuck behind a parked chunk. 0 disables it.
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
+    # Block-interleave CP stripe size (default 1 = token-interleave).
+    SGLANG_CP_INTERLEAVE_BLOCK_SIZE = EnvInt(1)
 
     # ===================================================================
     # Tool calling and native web search

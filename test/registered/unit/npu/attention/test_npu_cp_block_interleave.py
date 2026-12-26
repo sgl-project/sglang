@@ -1,0 +1,645 @@
+"""Unit tests for Block-Interleave CP (PoolKeyIndexer + SFA + reorder round-trips)."""
+
+from __future__ import annotations
+
+import math
+import sys
+import types
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import torch
+
+import sglang.srt.hf_transformers  # noqa: F401
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
+from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_npu_ci(est_time=10, suite="extra-a-test-npu")
+
+maybe_stub_npu()
+
+from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
+    ascend_dsa_backend as dsa_mod,
+)
+from sglang.srt.hardware_backend.npu.attention.ascend_backend import (  # noqa: E402
+    AscendAttnBackend,
+    ForwardMetadata,
+    _build_block_interleave_runs,
+)
+from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (  # noqa: E402
+    AscendDSAAttnBackend,
+    AscendDSAForwardMetadata,
+    AscendDSAIndexerMetadata,
+    _get_topk_npu,
+)
+from sglang.srt.layers.cp import base as cp_base  # noqa: E402
+from sglang.srt.layers.cp.interleave import (  # noqa: E402
+    InterleaveCPStrategy,
+    cp_interleave_to_sequence_order,
+    cp_sequence_to_interleave_order,
+    get_cp_interleave_block_size,
+    interleave_contiguous_runs,
+    interleave_prefix_count,
+    interleave_rows_per_request,
+)
+from sglang.srt.layers.cp.padding import pad_logical_token_to_physical  # noqa: E402
+from sglang.srt.layers.cp.utils import cp_interleave_input_ids  # noqa: E402
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.runtime_context import get_parallel  # noqa: E402
+
+
+def _make_dsa_backend(
+    dsa_index_kpool: int, forward_metadata: AscendDSAForwardMetadata
+) -> AscendDSAAttnBackend:
+    model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(index_kpool=dsa_index_kpool)
+        )
+    )
+
+    def _base_init(self, runner, speculative_step_id=0):
+        self.page_size = 128
+        self.use_dsa = True
+
+    with patch.object(AscendAttnBackend, "__init__", _base_init):
+        backend = AscendDSAAttnBackend(model_runner)
+    backend.forward_metadata = forward_metadata
+    return backend
+
+
+def _make_batch(extend_lens, prefix_lens, cp_metadata, positions=None):
+    if positions is None:
+        positions = torch.cat(
+            [
+                torch.arange(p, p + e, dtype=torch.int64)
+                for p, e in zip(prefix_lens, extend_lens)
+            ]
+        )
+    return SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        batch_size=len(extend_lens),
+        extend_seq_lens_cpu=list(extend_lens),
+        extend_prefix_lens_cpu=list(prefix_lens),
+        extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
+        positions=positions,
+        input_ids=torch.arange(sum(extend_lens), dtype=torch.int64),
+        attn_cp_metadata=cp_metadata,
+    )
+
+
+def _simulate_all_gather_roundtrip(
+    x: torch.Tensor,
+    extend_lens: list[int],
+    cp_size: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor], int]:
+    """Shard ``x`` across all CP ranks, simulate all-gather, and run sequence/interleave reorders."""
+    strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+    with (
+        get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+        patch.object(cp_base, "_STRATEGY", strategy),
+    ):
+        cp_meta = strategy.build_metadata(sum(extend_lens), None, extend_lens)
+        pad_logical_token_to_physical(cp_meta)
+
+    batch = _make_batch(extend_lens, [0] * len(extend_lens), cp_meta)
+    rank_shards: list[torch.Tensor] = []
+    for r in range(cp_size):
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=r),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            rank_shards.append(strategy.shard_hidden_states(x, batch))
+
+    # All-gather concatenates equal-length padded rank shards in rank-major order.
+    gathered_rank_major = torch.cat(rank_shards, dim=0)
+    with (
+        get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+        patch.object(cp_base, "_STRATEGY", strategy),
+    ):
+        restored_seq = cp_interleave_to_sequence_order(gathered_rank_major, batch)
+        roundtrip_rank_major = cp_sequence_to_interleave_order(
+            restored_seq, batch, gathered_rank_major.shape[0]
+        )
+    return restored_seq, roundtrip_rank_major, rank_shards, cp_meta.block_size
+
+
+class TestBlockInterleaveMathAndRoundTrip(CustomTestCase):
+    def test_production_divisible_shapes_roundtrip(self):
+        cases = [
+            ([13312], 16, 64),
+            ([13312], 16, 32),
+            ([13312, 13312, 6144], 16, 64),
+            ([13312, 13312, 6144], 16, 32),
+            ([8192, 8192, 8192, 8192], 16, 64),
+            ([13312], 16, 1),
+        ]
+        for extend_lens, cp_size, block_size in cases:
+            total = sum(extend_lens)
+            x = torch.arange(total * 4, dtype=torch.float32).view(total, 4)
+            restored, rt_rank, shards, eff_blk = _simulate_all_gather_roundtrip(
+                x, extend_lens, cp_size, block_size
+            )
+            self.assertEqual(eff_blk, block_size)
+            torch.testing.assert_close(restored, x)
+            torch.testing.assert_close(rt_rank, torch.cat(shards, dim=0))
+
+    def test_unaligned_and_short_shapes_roundtrip(self):
+        cases = [
+            ([65, 63], 2, 64),
+            ([65, 63], 2, 32),
+            ([17, 100, 3], 2, 32),
+            ([17, 100, 3], 4, 16),
+            ([500], 16, 64),  # shrinks eff_block so every rank gets >=1 token
+            ([500], 16, 32),
+            ([17], 4, 32),
+            ([7, 13, 29, 3], 4, 8),
+            ([65, 63], 2, 1),
+        ]
+        for extend_lens, cp_size, block_size in cases:
+            total = sum(extend_lens)
+            x = torch.arange(total * 3, dtype=torch.float32).view(total, 3)
+            restored, rt_rank, shards, eff_blk = _simulate_all_gather_roundtrip(
+                x, extend_lens, cp_size, block_size
+            )
+            self.assertGreaterEqual(eff_blk, 1)
+            torch.testing.assert_close(restored, x)
+            torch.testing.assert_close(rt_rank, torch.cat(shards, dim=0))
+
+    def test_gather_kv_cache_roundtrip_matches_sequence_order(self):
+        for extend_lens, cp_size, block_size in (
+            ([128, 64], 4, 16),
+            ([65, 63], 2, 32),
+            ([17, 100, 3], 4, 16),
+        ):
+            total = sum(extend_lens)
+            x = torch.arange(total * 5, dtype=torch.float32).view(total, 5)
+            strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+            with (
+                get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+                patch.object(cp_base, "_STRATEGY", strategy),
+            ):
+                cp_meta = strategy.build_metadata(total, None, extend_lens)
+                pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch(extend_lens, [0] * len(extend_lens), cp_meta)
+            shards = []
+            for r in range(cp_size):
+                with (
+                    get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=r),
+                    patch.object(cp_base, "_STRATEGY", strategy),
+                ):
+                    shards.append(strategy.shard_hidden_states(x, batch))
+
+            def _fake_all_gather(output, local_in):
+                output.copy_(torch.cat(shards, dim=0))
+
+            fake_group = SimpleNamespace(
+                world_size=cp_size, all_gather_into_tensor=_fake_all_gather
+            )
+            with (
+                get_parallel().override(
+                    attn_cp_size=cp_size, attn_cp_rank=1, attn_cp_group=fake_group
+                ),
+                patch.object(cp_base, "_STRATEGY", strategy),
+            ):
+                gathered = strategy.gather_kv_cache(shards[1], batch)
+            torch.testing.assert_close(gathered, x)
+
+    def test_cp_interleave_input_ids_1d_matches_rank_major(self):
+        extend_lens = [65, 63]
+        total = sum(extend_lens)
+        input_ids = torch.arange(100, 100 + total, dtype=torch.int64)
+        cp_size, block_size = 2, 32
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(total, None, extend_lens)
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch(extend_lens, [0, 0], cp_meta)
+            none_a2a = SimpleNamespace(is_none=lambda: True)
+            with patch(
+                "sglang.srt.layers.cp.utils.get_moe_a2a_backend",
+                return_value=none_a2a,
+            ):
+                interleaved_1d = cp_interleave_input_ids(input_ids, batch)
+            restored = cp_interleave_to_sequence_order(interleaved_1d, batch)
+        torch.testing.assert_close(restored, input_ids)
+
+    def test_rows_per_request_local_q_indices_and_contiguous_runs(self):
+        extend_lens = [17, 100, 3]
+        total = sum(extend_lens)
+        cp_size, block_size = 2, 32
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+
+        all_global_seen = []
+        for r in range(cp_size):
+            with (
+                get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=r),
+                patch.object(cp_base, "_STRATEGY", strategy),
+            ):
+                cp_meta = strategy.build_metadata(total, None, extend_lens)
+                batch = _make_batch(extend_lens, [0, 0, 0], cp_meta)
+                q_idx = strategy.local_q_indices(total, batch)
+                counts = interleave_rows_per_request(
+                    extend_lens, r, cp_size, block_size=block_size
+                )
+                q_lens_cpu, q_lens, bs_idx_cpu, bs_idx = strategy.shard_per_request(
+                    extend_lens, batch.extend_seq_lens
+                )
+                runs = interleave_contiguous_runs(
+                    extend_lens, r, cp_size, block_size=block_size
+                )
+
+            self.assertEqual(
+                q_idx.numel(), interleave_prefix_count(total, r, cp_size, block_size)
+            )
+            self.assertEqual(sum(counts), q_idx.numel())
+            self.assertEqual(q_lens_cpu, [c for c in counts if c > 0])
+            self.assertEqual(q_lens.tolist(), q_lens_cpu)
+            self.assertEqual(bs_idx.tolist(), bs_idx_cpu)
+            self.assertEqual(sum(length for _, length in runs), q_idx.numel())
+
+            # Verify every run corresponds to strictly consecutive global indices
+            # belonging to the single declared request!
+            req_starts = [0, 17, 117]
+            req_ends = [17, 117, 120]
+            cursor = 0
+            for req_id, run_len in runs:
+                seg = q_idx[cursor : cursor + run_len].tolist()
+                self.assertEqual(seg, list(range(seg[0], seg[0] + run_len)))
+                self.assertGreaterEqual(seg[0], req_starts[req_id])
+                self.assertLessEqual(seg[-1] + 1, req_ends[req_id])
+                cursor += run_len
+            all_global_seen.extend(q_idx.tolist())
+
+        # Partition across all ranks must cover [0, total) exactly once.
+        self.assertEqual(sorted(all_global_seen), list(range(total)))
+
+    def test_get_cp_interleave_block_size_clamps_non_positive(self):
+        for raw in (0, -4):
+            with envs.SGLANG_CP_INTERLEAVE_BLOCK_SIZE.override(raw):
+                self.assertEqual(get_cp_interleave_block_size(), 1)
+
+    def test_shard_position_ids_2d_mrope_block_interleave(self):
+        cp_size = 4
+        total_tokens = 300
+        block_size = 64
+        positions_2d = torch.arange(3 * total_tokens, dtype=torch.int64).view(
+            3, total_tokens
+        )
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+        for cp_rank in range(cp_size):
+            with get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=cp_rank):
+                meta = strategy.build_metadata(total_tokens, None, [total_tokens])
+                pad_logical_token_to_physical(meta)
+                fb = SimpleNamespace(attn_cp_metadata=meta)
+                got = strategy.shard_position_ids(positions_2d, fb)
+                refs = [
+                    strategy.shard_position_ids(positions_2d[r], fb) for r in range(3)
+                ]
+                torch.testing.assert_close(got, torch.stack(refs, dim=0))
+
+
+class TestBlockInterleavePKIAndSFAMetadata(CustomTestCase):
+    def test_production_bs3_pki_and_sfa_metadata(self):
+        # BS=3 [13312, 13312, 6144], CP16, C=64 -> 32 runs of 64 for BOTH PKI and SFA!
+        prefix_lens = [117760, 98304, 65536]
+        extend_lens = [13312, 13312, 6144]
+        cp_size, cp_rank, block_size = 16, 7, 64
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=cp_rank),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(sum(extend_lens), None, extend_lens)
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch(extend_lens, prefix_lens, cp_meta)
+
+            pool_table = torch.stack(
+                [
+                    torch.full((1024,), 10, dtype=torch.int32),
+                    torch.full((1024,), 20, dtype=torch.int32),
+                    torch.full((1024,), 30, dtype=torch.int32),
+                ]
+            )
+            kv_table = torch.stack(
+                [
+                    torch.full((1024,), 100, dtype=torch.int32),
+                    torch.full((1024,), 200, dtype=torch.int32),
+                    torch.full((1024,), 300, dtype=torch.int32),
+                ]
+            )
+            backend = _make_dsa_backend(
+                dsa_index_kpool=4,
+                forward_metadata=AscendDSAForwardMetadata(
+                    pool_page_table=pool_table,
+                    block_tables=kv_table,
+                ),
+            )
+
+            # Enforce ZERO D2H syncs inside prepare_dsa_cp_metadata!
+            def _forbid(*args, **kwargs):
+                raise AssertionError("No D2H sync allowed in prepare_dsa_cp_metadata")
+
+            with (
+                patch.object(torch.Tensor, "item", _forbid),
+                patch.object(torch.Tensor, "tolist", _forbid),
+                patch.object(torch.Tensor, "cpu", _forbid),
+                patch.object(torch, "nonzero", _forbid),
+            ):
+                backend.prepare_dsa_cp_metadata(batch)
+
+        meta = backend.forward_metadata
+        read = meta.cp_read_metadata
+        self.assertIsNotNone(read)
+        assert read is not None
+        self.assertTrue(read.skip_sentinel)
+        # PKI: B=32, actS1=64
+        self.assertEqual(read.pool_query_ends.shape, (32,))
+        self.assertEqual(
+            read.pool_query_ends.tolist(), [64 * (i + 1) for i in range(32)]
+        )
+        self.assertEqual(read.pool_page_table.shape, (32, 1024))
+        self.assertTrue(torch.all(read.pool_page_table[:13] == 10))
+        self.assertTrue(torch.all(read.pool_page_table[13:26] == 20))
+        self.assertTrue(torch.all(read.pool_page_table[26:] == 30))
+        # SFA: B=32, actS1=64 (NOT 2048!)
+        self.assertEqual(meta.block_tables.shape, (32, 1024))
+        self.assertTrue(torch.all(meta.block_tables[:13] == 100))
+        self.assertTrue(torch.all(meta.block_tables[13:26] == 200))
+        self.assertTrue(torch.all(meta.block_tables[26:] == 300))
+        self.assertEqual(
+            meta.actual_seq_lengths_q.tolist(), [64 * (i + 1) for i in range(32)]
+        )
+        self.assertEqual(meta.actual_seq_lengths_kv.shape, (32,))
+        # Verify exact causal endpoint of run 0: req 0, stripe 7 -> pos [117760+448 .. 117760+511]
+        self.assertEqual(int(meta.actual_seq_lengths_kv[0].item()), 117760 + 512)
+        self.assertEqual(int(read.pool_key_lens[0].item()), (117760 + 512) // 4)
+        self.assertEqual(int(read.pool_tail_lens[0].item()), (117760 + 512) % 4)
+
+    def test_request_boundary_splitting_and_non_kpool_ascend_backend(self):
+        # [65, 63] with cp_size=2, C=64: rank 1 owns [64, 65) of req 0 + [65, 128) of req 1
+        prefix_lens = [101, 203]
+        extend_lens = [65, 63]
+        cp_size, cp_rank, block_size = 2, 1, 64
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=cp_rank),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(sum(extend_lens), None, extend_lens)
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch(extend_lens, prefix_lens, cp_meta)
+
+            kv_table = torch.tensor([[11, 12], [21, 22]], dtype=torch.int32)
+            with patch.object(AscendAttnBackend, "__init__", lambda self: None):
+                backend = AscendAttnBackend()
+            backend.use_dsa = True
+            backend.forward_metadata = ForwardMetadata(block_tables=kv_table)
+            backend.prepare_dsa_cp_metadata(batch)
+
+        fm = backend.forward_metadata
+        # Must split into 2 runs [1, 63], NEVER merged into 1 run of 64!
+        self.assertEqual(fm.actual_seq_lengths_q.tolist(), [1, 64])
+        self.assertEqual(fm.block_tables.tolist(), [[11, 12], [21, 22]])
+        # Run 0 end pos = 101 + 64 = 165 -> causal len 166
+        # Run 1 end pos = 203 + 62 = 265 -> causal len 266
+        self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [166, 266])
+
+    def test_build_block_interleave_runs_raises_on_empty_or_mismatch(self):
+        with self.assertRaisesRegex(ValueError, "run metadata mismatch"):
+            _build_block_interleave_runs(
+                extend_lens=[0],
+                cp_rank=0,
+                cp_size=2,
+                block_size=64,
+                positions=torch.empty(0, dtype=torch.int64),
+            )
+        with self.assertRaisesRegex(ValueError, "run metadata mismatch"):
+            _build_block_interleave_runs(
+                extend_lens=[64, 64],
+                cp_rank=0,
+                cp_size=2,
+                block_size=64,
+                positions=torch.arange(63, dtype=torch.int64),
+            )
+
+    def test_get_topk_npu_block_interleave_exact_causal_vs_single_query(self):
+        # Unaligned prefixes (+1, +2, +3) and request boundary split inside stripe!
+        prefix_lens = [101, 2, 307]
+        extend_lens = [65, 37, 90]
+        cp_size, cp_rank, block_size = 2, 1, 32
+        pool_size, topk, head_dim, num_heads = 4, 64, 128, 8
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=cp_rank),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(sum(extend_lens), None, extend_lens)
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch(extend_lens, prefix_lens, cp_meta)
+
+            page_table = torch.arange(3 * 16, dtype=torch.int32).view(3, 16)
+            backend = _make_dsa_backend(
+                dsa_index_kpool=pool_size,
+                forward_metadata=AscendDSAForwardMetadata(
+                    pool_page_table=page_table,
+                    block_tables=page_table.clone(),
+                ),
+            )
+            backend.prepare_dsa_cp_metadata(batch)
+
+        meta = backend.forward_metadata
+        assert meta.cp_read_metadata is not None
+        self.assertTrue(meta.cp_read_metadata.skip_sentinel)
+
+        num_local = meta.cp_query_num_tokens
+        assert num_local is not None
+        local_pos_padded = batch.dsa_cp_local_positions
+        output_rows = local_pos_padded.numel()
+
+        gen = torch.Generator().manual_seed(777)
+        pool_key = torch.randn(
+            (48, 16, 1, head_dim), generator=gen, dtype=torch.bfloat16
+        )
+        query = torch.randn(
+            (output_rows, num_heads, head_dim), generator=gen, dtype=torch.bfloat16
+        )
+        weights = torch.randn(
+            (output_rows, num_heads), generator=gen, dtype=torch.float32
+        )
+
+        pool = SimpleNamespace(
+            index_page_size=16,
+            indexer_quant=False,
+            indexer_kv_store_int8=False,
+            indexer_quant_mode=None,
+            layer_router=SimpleNamespace(
+                read=lambda lid: SimpleNamespace(view=pool, view_layer_id=lid)
+            ),
+            get_index_k_buffer=lambda lid: pool_key,
+        )
+        prepare_mock = MagicMock(
+            side_effect=AssertionError("sentinel prepare must be skipped")
+        )
+        indexer_mod = types.ModuleType("sgl_kernel_npu.operators.indexer")
+        indexer_mod.prepare_pool_key_indexer_inputs = prepare_mock
+        indexer_mod.pool_key_indexer = _reference_arch22_pool_key_indexer
+        indexer_mod.pack_pool_key_indexer_indices = _reference_pack_indices
+
+        with (
+            patch.dict(sys.modules, {"sgl_kernel_npu.operators.indexer": indexer_mod}),
+            patch.object(dsa_mod, "get_token_to_kv_pool", MagicMock(return_value=pool)),
+        ):
+            got = _get_topk_npu(
+                layer_id=0,
+                query=query,
+                weights=weights,
+                positions=local_pos_padded,
+                metadata=AscendDSAIndexerMetadata(attn_metadata=meta),
+                index_topk=topk,
+                index_kpool=pool_size,
+            )
+
+        prepare_mock.assert_not_called()
+        self.assertEqual(got.shape, (output_rows, topk + pool_size - 1))
+        if output_rows > num_local:
+            self.assertTrue(torch.all(got[num_local:] == -1))
+
+        # Exact single-query reference (actS1=1) on the same local queries
+        runs = interleave_contiguous_runs(
+            extend_lens, cp_rank, cp_size, block_size=block_size
+        )
+        per_q_req = torch.tensor(
+            [req_id for req_id, run_len in runs for _ in range(run_len)],
+            dtype=torch.long,
+        )
+        local_pos = local_pos_padded[:num_local]
+        causal = local_pos.to(torch.int64) + 1
+        ref_raw, _ = _reference_arch22_pool_key_indexer(
+            query=query[:num_local],
+            pool_key=pool_key,
+            weights=weights[:num_local].to(torch.bfloat16),
+            pool_tail_k=causal % pool_size,
+            actual_seq_q=torch.arange(1, num_local + 1, dtype=torch.int64),
+            actual_seq_k=causal // pool_size,
+            block_table=page_table.index_select(0, per_q_req),
+            topk=topk,
+            pool_size=pool_size,
+            mask_mode=3,
+            quant_mode=-1,
+            return_value=False,
+        )
+        ref = _reference_pack_indices(
+            ref_raw,
+            local_pos,
+            torch.arange(1, num_local + 1, dtype=torch.int64),
+            topk,
+            pool_size,
+        )
+        self.assertEqual(got[:num_local].tolist(), ref.tolist())
+
+
+def _reference_arch22_pool_key_indexer(
+    query: torch.Tensor,
+    pool_key: torch.Tensor,
+    weights: torch.Tensor,
+    pool_tail_k: torch.Tensor,
+    actual_seq_q: torch.Tensor,
+    actual_seq_k: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    layout_q: str = "TND",
+    layout_k: str = "PA_BBND",
+    topk: int = 2048,
+    pool_size: int = 4,
+    mask_mode: int = 3,
+    quant_mode: int = -1,
+    return_value: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Faithful arch22 PoolKeyIndexer reference matching ops-transformer mask_mode=3."""
+    assert layout_q == "TND" and layout_k == "PA_BBND"
+    assert mask_mode == 3 and quant_mode == -1
+    sparse_count = topk // pool_size
+    width = topk + pool_size - 1
+    head_dim = query.shape[-1]
+    block_size = pool_key.shape[1]
+
+    q_ends = [0, *actual_seq_q.tolist()]
+    k_lens = actual_seq_k.tolist()
+    tails = pool_tail_k.tolist()
+    out_indices = []
+
+    for req_idx, (q0, q1, k_len, tail_k) in enumerate(
+        zip(q_ends, q_ends[1:], k_lens, tails)
+    ):
+        m = q1 - q0
+        req_idx_out = torch.full((m, width), -1, dtype=torch.int32, device=query.device)
+        if k_len > 0 and m > 0:
+            num_pages = (k_len + block_size - 1) // block_size
+            blocks = block_table[req_idx, :num_pages].to(torch.int64)
+            keys = pool_key.index_select(0, blocks)[:, :, 0, :].reshape(-1, head_dim)[
+                :k_len
+            ]
+            s = torch.einsum("qhd,kd->qhk", query[q0:q1].float(), keys.float()).relu()
+            scores = (s * weights[q0:q1].float().unsqueeze(-1)).sum(dim=1) * (
+                1.0 / math.sqrt(head_dim)
+            )
+            l_orig = k_len * pool_size + tail_k
+            q_pos = torch.arange(m, device=query.device).unsqueeze(1) + l_orig - m
+            valid_pools = torch.div(q_pos + 1, pool_size, rounding_mode="floor")
+            p_idx = torch.arange(k_len, device=query.device).unsqueeze(0)
+            scores = scores.masked_fill(p_idx >= valid_pools, -float("inf"))
+            take = min(sparse_count, k_len)
+            vals, pools = scores.topk(take, dim=-1, largest=True, sorted=True)
+            offsets = torch.arange(pool_size, device=query.device)
+            expanded = pools.unsqueeze(-1) * pool_size + offsets
+            expanded = expanded.masked_fill(vals.unsqueeze(-1).isneginf(), -1)
+            req_idx_out[:, : take * pool_size] = expanded.reshape(m, -1).to(torch.int32)
+        if tail_k > 0 and m > 0:
+            l_orig = k_len * pool_size + tail_k
+            for row in range(m):
+                gpos = l_orig - m + row
+                vis_tail = max(0, min(tail_k, gpos - (l_orig - tail_k) + 1))
+                for t in range(vis_tail):
+                    req_idx_out[row, topk + t] = k_len * pool_size + t
+        out_indices.append(req_idx_out)
+
+    indices = torch.cat(out_indices, dim=0)
+    values = query.new_empty((0,), dtype=torch.float32)
+    return indices, values
+
+
+def _reference_pack_indices(
+    indices: torch.Tensor,
+    positions: torch.Tensor,
+    query_ends: torch.Tensor,
+    topk: int,
+    pool_size: int,
+) -> torch.Tensor:
+    width = topk + pool_size - 1
+    if indices.shape[0] == 0:
+        return indices[:, :width]
+    valid = torch.arange(indices.shape[0], device=indices.device) < query_ends[-1]
+    visible = torch.where(valid, positions, 0).to(torch.int64).unsqueeze(1) + 1
+    tail_start = torch.div(visible, pool_size, rounding_mode="floor") * pool_size
+    history = tail_start.clamp_max(topk)
+    cols = torch.arange(width, device=indices.device).unsqueeze(0)
+    result = torch.where(cols < history, indices[:, :width], -1)
+    tail_col = cols - history
+    tail_valid = (tail_col >= 0) & (tail_col < visible - tail_start)
+    result = torch.where(tail_valid, (tail_start + tail_col).to(torch.int32), result)
+    result = torch.where(valid.unsqueeze(1), result, -1)
+    return result.to(torch.int32)
+
+
+if __name__ == "__main__":
+    unittest.main()

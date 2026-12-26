@@ -15,8 +15,12 @@ def local_query_inputs(forward_batch, metadata):
     if not is_interleave_extend(forward_batch):
         return {}
     parallel = get_parallel()
+    block_size = forward_batch.attn_cp_metadata.block_size
     counts = interleave_rows_per_request(
-        forward_batch.extend_seq_lens_cpu, parallel.attn_cp_rank, parallel.attn_cp_size
+        forward_batch.extend_seq_lens_cpu,
+        parallel.attn_cp_rank,
+        parallel.attn_cp_size,
+        block_size=block_size,
     )
     indices = torch.tensor(
         [i for i, count in enumerate(counts) if count],
