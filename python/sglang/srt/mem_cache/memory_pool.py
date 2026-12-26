@@ -106,6 +106,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
     is_cuda,
+    is_gfx115_supported,
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
@@ -2668,6 +2669,26 @@ def _set_mha_kv_buffer_prefix_valid(
     )
 
 
+def gfx115_kv_row_pad_allowed() -> bool:
+    """Whether KV rows may be padded against L2/MALL channel aliasing on gfx115x.
+
+    Off for PD disaggregation and HiCache, whose transfers assume dense KV rows, and
+    wherever ``SGLANG_GFX115_KV_ROW_PAD=0`` or the device is not gfx115x.
+    """
+    if not (
+        _is_hip and is_gfx115_supported() and envs.SGLANG_GFX115_KV_ROW_PAD.get()
+    ):
+        return False
+    try:
+        if get_disagg().disaggregation_mode != "null":
+            return False
+        if get_memory().enable_hierarchical_cache:
+            return False
+    except ValueError:  # config not published (standalone pool use)
+        pass
+    return True
+
+
 class MHATokenToKVPool(KVCache, MHAKVView):
     _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
 
@@ -3108,10 +3129,48 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             )
 
             return alloc_fabric_buffers(self, self.device, self.store_dtype, shapes)
-        return [
-            torch.zeros(shape, dtype=self.store_dtype, device=self.device)
-            for shape in shapes
-        ]
+        return [self._zeros_row_padded(shape) for shape in shapes]
+
+    def _gfx115_kv_row_pad_elems(self, shape) -> int:
+        """Elements of per-token row padding for a ``[slots, H, D]`` NHD KV buffer.
+
+        On gfx115x, a token-row stride that is a multiple of 2 KiB makes the rows a decode
+        split reads together land on the same L2/MALL channel; one 128 B line of pad spreads
+        them (same rule as ``maybe_pad_weight_for_gfx115``). Layouts whose consumers assume
+        a dense row (fused K/V, PD transfer, post-capture VA, custom mem pool) are skipped.
+        """
+        if not (
+            gfx115_kv_row_pad_allowed()
+            and self.kv_cache_layout == "nhd"
+            and not self.use_hnd
+            and len(shape) == 3
+            and self.store_dtype in (torch.bfloat16, torch.float16)
+            and not self.enable_custom_mem_pool
+            and not self.post_capture_active
+        ):
+            return 0
+        row_bytes = shape[1] * shape[2] * self.store_dtype.itemsize
+        if row_bytes % 2048 != 0:
+            return 0
+        return 128 // self.store_dtype.itemsize
+
+    def _zeros_row_padded(self, shape):
+        pad = self._gfx115_kv_row_pad_elems(shape)
+        if pad == 0:
+            return torch.zeros(shape, dtype=self.store_dtype, device=self.device)
+        rows, heads, dim = shape
+        if not getattr(self, "_gfx115_kv_pad_logged", False):
+            self._gfx115_kv_pad_logged = True
+            logger.info(
+                f"gfx115x: padding KV token rows by {pad * self.store_dtype.itemsize} B "
+                f"(row {heads * dim * self.store_dtype.itemsize} B, "
+                f"set SGLANG_GFX115_KV_ROW_PAD=0 to disable)."
+            )
+        buf = torch.zeros(
+            (rows, heads * dim + pad), dtype=self.store_dtype, device=self.device
+        )
+        # Same-shape view with token stride heads * dim + pad; heads/dim stay dense.
+        return buf[:, : heads * dim].unflatten(1, (heads, dim))
 
     def _create_buffers_normal(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
