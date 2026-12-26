@@ -952,23 +952,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
         draft_tokens_topk1 = None
-        if (
-            topk1_chain_fits
-            and (_is_cuda or _is_hip)
-            and self.hot_token_id is None
-            and not needs_draft_probs
-        ):
+        if topk1_chain_fits and (_is_cuda or _is_hip) and not needs_draft_probs:
             draft_tokens_topk1 = torch.empty(
                 (topk_index.shape[0], self.speculative_num_steps),
-                dtype=topk_index.dtype,
+                dtype=torch.long,
                 device=topk_index.device,
             )
             draft_tokens_topk1[:, :1].copy_(topk_index)
 
-        # A megakernel's top-1 fold, on a greedy chain without logprobs.
+        # A megakernel's top-1 fold, on a greedy chain without logprobs or token map.
         captured_fold = fold = forward_batch.draft_step_fold
         if (
             draft_tokens_topk1 is None
+            or self.hot_token_id is not None
             or forward_batch.mm_input_embeds is not None
             or forward_batch.return_logprob
         ):
@@ -1034,6 +1030,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
+                hot_token_mapped = False
                 if needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
@@ -1061,7 +1058,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             forward_batch.positions,
                             draft_tokens_topk1,
                             i + 1,
+                            hot_token_id=self.hot_token_id,
                         )
+                        hot_token_mapped = self.hot_token_id is not None
                     else:
                         topk_index = torch.argmax(
                             logits_output.next_token_logits, dim=-1, keepdim=True
@@ -1078,13 +1077,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                oob_vocab_size = (
+                    self.target_vocab_size
+                    if hot_token_mapped
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    oob_vocab_size,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={oob_vocab_size}",
                 )
-                if self.hot_token_id is not None:
+                if self.hot_token_id is not None and not hot_token_mapped:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
         forward_batch.draft_step_fold = captured_fold
