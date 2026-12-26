@@ -333,6 +333,13 @@ async def run(args, tokenizer):
         print(f"{manifest['status']}: {args.output_dir}", flush=True)
 
 
+def positive_int(value):
+    count = int(value)
+    if count <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return count
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -354,19 +361,19 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--conversations",
-        type=int,
+        type=positive_int,
         default=8,
         help="Number of independent conversations",
     )
     parser.add_argument(
         "--concurrency",
-        type=int,
+        type=positive_int,
         default=8,
         help="Maximum in-flight generation requests",
     )
     parser.add_argument(
         "--turns",
-        type=int,
+        type=positive_int,
         default=8,
         help="Generation turns per conversation",
     )
