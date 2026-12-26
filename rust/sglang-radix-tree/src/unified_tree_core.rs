@@ -654,10 +654,11 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     tracked_unbacked_tokens: Option<usize>,
     /// Per-slot LRU lists, indexed by `ValueSlotIdx::idx`.
     pub(crate) lru_lists: [UnifiedLRUList; NUM_VALUE_SLOTS],
-    /// Device-eviction candidates; the lowest priority is popped first.
-    pub(crate) full_evict_device_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>,
-    /// Kept across one Full device-eviction walk: no priority changes mid-walk.
-    pub(crate) full_evict_host_heap: Option<BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>>,
+    /// Persistent Full eviction candidates, validated by priority and node identity at pop.
+    pub(crate) full_evict_device_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_, NodeId)>>,
+    pub(crate) full_evict_host_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_, NodeId)>>,
+    /// The popped device candidate may still be eligible if the caller stopped early.
+    pub(crate) evict_device_last_returned: Option<(NodeIdx_, NodeId)>,
     /// Mamba states of the running state_cost walk; the lowest priority is popped first.
     pub(crate) mamba_cost_heap: BinaryHeap<Reverse<(CostPriority, NodeIdx_)>>,
     /// The state_cost watermark: the highest priority evicted so far.
@@ -1060,7 +1061,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             // Disabled components keep harmless empty lists, like component_states.
             lru_lists: Self::new_lru_lists(),
             full_evict_device_heap: BinaryHeap::new(),
-            full_evict_host_heap: None,
+            full_evict_host_heap: BinaryHeap::new(),
+            evict_device_last_returned: None,
             mamba_cost_heap: BinaryHeap::new(),
             mamba_cost_watermark: 0.0,
             eviction_strategy: get_eviction_strategy(
@@ -1149,7 +1151,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.tracked_unbacked_tokens = None;
         self.lru_lists = Self::new_lru_lists();
         self.full_evict_device_heap.clear();
-        self.full_evict_host_heap = None;
+        self.full_evict_host_heap.clear();
+        self.evict_device_last_returned = None;
         self.mamba_cost_heap.clear();
         self.mamba_cost_watermark = 0.0;
         self.namespaced_event_hashes.clear();
@@ -1803,8 +1806,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let newest_tick = self
             .arena
             .get_and_batch_bump_access_counter(path.len() as i64);
-        for (i, id) in path.iter().enumerate() {
-            self.arena.node_mut(*id).last_access_counter = newest_tick - i as i64;
+        for (i, &id) in path.iter().enumerate() {
+            self.arena.node_mut(id).last_access_counter = newest_tick - i as i64;
+        }
+        if self.eviction_strategy.priority_decreases_on_access() {
+            for &id in &path {
+                self.refresh_full_eviction_priority_(id);
+            }
         }
 
         // last_host_node will be used as the starting node for the subsequent
@@ -1913,12 +1921,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(Tensor::cat(&prefix_chunks, 0))
     }
 
+    /// Stamp an access without changing the auxiliary component LRUs.
+    pub(crate) fn set_node_access_counter_(&mut self, node_id: NodeIdx_, tick: i64) {
+        self.arena.node_mut(node_id).last_access_counter = tick;
+        if self.eviction_strategy.priority_decreases_on_access() {
+            self.refresh_full_eviction_priority_(node_id);
+        }
+    }
+
     /// Refresh a node's access tick and component LRU positions.
     pub(crate) fn touch_node_(&mut self, node_id: NodeIdx_) {
         let tick = self.arena.get_and_bump_access_counter();
-        let node = self.arena.node_mut(node_id);
-        node.last_access_counter = tick;
-        if node.is_root() {
+        self.set_node_access_counter_(node_id, tick);
+        if self.arena.node(node_id).is_root() {
             return;
         }
         for i in 0..self.components.len() {
@@ -2211,7 +2226,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if prefix_len < node.key.atom_len() {
             let (split_node_id, action) = self.split_node_(node_id, prefix_len);
             if let Some(tick) = suffix_tick {
-                self.arena.node_mut(node_id).last_access_counter = tick;
+                self.set_node_access_counter_(node_id, tick);
+                // The pre-touch entry still bounds the restored priority,
+                // except if a T-LRU split lowered its tail-safety group.
+                if self.tlru_bookkeeping {
+                    self.refresh_full_eviction_priority_(node_id);
+                }
             }
             node_id = split_node_id;
             if let Some(action) = action {
@@ -2641,6 +2661,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
         self.update_evictable_leaf_sets_(new_node_id);
         self.update_evictable_leaf_sets_(child_id);
+        // T-LRU's shorter suffix can become tail-safe without changing its
+        // cached depth or history. MRU's fresh access tick also lowers its key.
+        if self.tlru_bookkeeping || self.eviction_strategy.priority_decreases_on_access() {
+            self.refresh_full_eviction_priority_(child_id);
+        }
         self.update_full_coexisting_host_tracking_(new_node_id);
         (new_node_id, action)
     }
@@ -2759,26 +2784,125 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.record_store_event_(node_id, StorageMedium::Gpu, session_id);
     }
 
+    /// Capture the current priority and identity of a live eviction candidate.
+    fn full_eviction_entry_(&self, node_id: NodeIdx_) -> Reverse<(PriorityKey, NodeIdx_, NodeId)> {
+        let node = self.arena.node(node_id);
+        Reverse((self.eviction_strategy.get_priority(node), node_id, node.id))
+    }
+
+    pub(crate) fn push_evictable_device_leaf_(&mut self, node_id: NodeIdx_) {
+        let entry = self.full_eviction_entry_(node_id);
+        self.full_evict_device_heap.push(entry);
+        // Bound the work on admission, including MRU's access path.
+        for _ in 0..8 {
+            let Some(&Reverse((_, idx, id))) = self.full_evict_device_heap.peek() else {
+                break;
+            };
+            if self.arena.is_allocated(idx)
+                && self.arena.node(idx).id == id
+                && self.is_device_walk_candidate_(idx)
+            {
+                break;
+            }
+            let _ = self.full_evict_device_heap.pop();
+        }
+    }
+
+    pub(crate) fn push_evictable_host_leaf_(&mut self, node_id: NodeIdx_) {
+        let entry = self.full_eviction_entry_(node_id);
+        self.full_evict_host_heap.push(entry);
+        for _ in 0..8 {
+            let Some(&Reverse((_, idx, id))) = self.full_evict_host_heap.peek() else {
+                break;
+            };
+            if self.arena.is_allocated(idx)
+                && self.arena.node(idx).id == id
+                && self.evictable_host_leaves.contains(idx)
+            {
+                break;
+            }
+            let _ = self.full_evict_host_heap.pop();
+        }
+    }
+
+    /// A key decrease must be visible before any larger heap entry is popped.
+    /// Increases can be repaired lazily when their old entries reach the top.
+    pub(crate) fn refresh_full_eviction_priority_(&mut self, node_id: NodeIdx_) {
+        if self.evictable_device_leaves.contains(node_id) {
+            self.push_evictable_device_leaf_(node_id);
+        }
+        if self.evictable_host_leaves.contains(node_id) {
+            self.push_evictable_host_leaf_(node_id);
+        }
+    }
+
+    /// Reinsert a candidate if advancing or ending a walk did not consume it.
+    pub(crate) fn restore_full_evict_device_last_returned_(&mut self) {
+        if let Some((idx, id)) = self.evict_device_last_returned.take()
+            && self.arena.is_allocated(idx)
+            && self.arena.node(idx).id == id
+            && self.is_device_walk_candidate_(idx)
+        {
+            self.push_evictable_device_leaf_(idx);
+        }
+    }
+
+    /// Compact only at eviction boundaries. Empty heaps with nonempty sets
+    /// also support white-box test setups that seed the sets directly.
+    pub(crate) fn compact_full_evict_device_heap_(&mut self) {
+        let len = self.evictable_device_leaves.iter().len();
+        if self.full_evict_device_heap.len() > 4 * len.max(64)
+            || (self.full_evict_device_heap.is_empty() && len != 0)
+        {
+            self.full_evict_device_heap = self
+                .evictable_device_leaves
+                .iter()
+                .filter(|&idx| self.arena.is_allocated(idx) && self.is_device_walk_candidate_(idx))
+                .map(|idx| self.full_eviction_entry_(idx))
+                .collect();
+        }
+    }
+
+    pub(crate) fn compact_full_evict_host_heap_(&mut self) {
+        let len = self.evictable_host_leaves.iter().len();
+        if self.full_evict_host_heap.len() > 4 * len.max(64)
+            || (self.full_evict_host_heap.is_empty() && len != 0)
+        {
+            self.full_evict_host_heap = self
+                .evictable_host_leaves
+                .iter()
+                .filter(|&idx| self.arena.is_allocated(idx))
+                .map(|idx| self.full_eviction_entry_(idx))
+                .collect();
+        }
+    }
+
+    pub(crate) fn add_evictable_device_leaf_(&mut self, node_id: NodeIdx_) {
+        if !self.evictable_device_leaves.contains(node_id) {
+            self.evictable_device_leaves.add(node_id);
+            self.push_evictable_device_leaf_(node_id);
+        }
+    }
+
+    pub(crate) fn add_evictable_host_leaf_(&mut self, node_id: NodeIdx_) {
+        if !self.evictable_host_leaves.contains(node_id) {
+            self.evictable_host_leaves.add(node_id);
+            self.push_evictable_host_leaf_(node_id);
+        }
+    }
+
     /// Update both device and host leaf sets for a node.
     pub(crate) fn update_evictable_leaf_sets_(&mut self, node_id: NodeIdx_) {
         let node = self.arena.node(node_id);
         let is_evictable_device_leaf = self.is_evictable_device_leaf_(node);
         let is_evictable_host_leaf = self.is_evictable_host_leaf_(node);
         if is_evictable_device_leaf {
-            self.evictable_device_leaves.add(node_id);
+            self.add_evictable_device_leaf_(node_id);
         } else {
             self.evictable_device_leaves.discard(node_id);
         }
         if is_evictable_host_leaf {
-            if !self.evictable_host_leaves.contains(node_id) {
-                self.evictable_host_leaves.add(node_id);
-                if let Some(heap) = self.full_evict_host_heap.as_mut() {
-                    let key = self
-                        .eviction_strategy
-                        .get_priority(self.arena.node(node_id));
-                    heap.push(Reverse((key, node_id)));
-                }
-            }
+            self.add_evictable_host_leaf_(node_id);
         } else {
             self.evictable_host_leaves.discard(node_id);
         }
@@ -3565,6 +3689,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             );
         }
         if self.arena.node(node_id).write_back_queued {
+            // The cascade below drops Full.value and removes the D-leaf, so
+            // clearing this flag here does not require a heap readmission.
             self.arena.node_mut(node_id).write_back_queued = false;
             self.write_back_queued_count -= 1;
         }
@@ -4427,7 +4553,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if prefix_len < node_key_len {
                 let (split_node_id, action) = self.split_node_(node_id, prefix_len);
                 if let Some(tick) = suffix_tick {
-                    self.arena.node_mut(node_id).last_access_counter = tick;
+                    self.set_node_access_counter_(node_id, tick);
+                    // The pre-touch entry still bounds the restored priority,
+                    // except if a T-LRU split lowered its tail-safety group.
+                    if self.tlru_bookkeeping {
+                        self.refresh_full_eviction_priority_(node_id);
+                    }
                 }
                 node_id = split_node_id;
                 if let Some(action) = action {

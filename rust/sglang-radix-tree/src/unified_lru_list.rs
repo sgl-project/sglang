@@ -429,6 +429,11 @@ impl Ord for CostPriority {
 pub trait EvictionStrategy<K: ChildKeyType> {
     /// The node's eviction priority.
     fn get_priority(&self, node: &Node<K>) -> PriorityKey;
+
+    /// Whether refreshing a node's access tick can move it ahead in the heap.
+    fn priority_decreases_on_access(&self) -> bool {
+        false
+    }
 }
 
 /// Least-recently-used.
@@ -464,6 +469,10 @@ pub struct MruStrategy;
 impl<K: ChildKeyType> EvictionStrategy<K> for MruStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
         PriorityKey(-node.last_access_counter, 0)
+    }
+
+    fn priority_decreases_on_access(&self) -> bool {
+        true
     }
 }
 
