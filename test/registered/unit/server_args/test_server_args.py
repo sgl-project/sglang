@@ -50,6 +50,7 @@ from sglang.srt.arg_groups.hisparse_hook import (
 from sglang.srt.arg_groups.kv_cache_hook import (
     handle_cache_compatibility,
     handle_kv4_compatibility,
+    handle_mxfp4_ds_mla_kv_cache_compatibility,
     handle_mxfp8_kv_cache_compatibility,
     handle_nvfp4_prefill_kv_dequant_dtype,
     handle_platform_kv_cache_dtype_compatibility,
@@ -2079,6 +2080,91 @@ class TestMxfp8KVCacheCompatibility(CustomTestCase):
                     arch="Inkling2ForConditionalGeneration",
                     enable_unified_memory=True,
                 )
+
+
+class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
+    """mxfp4_ds_mla: ROCm DCP1 Kimi-K3.1 BF16 latent512/RoPE64 on Triton DSA."""
+
+    @staticmethod
+    def _resolve(
+        *,
+        is_hip=True,
+        is_gfx95=True,
+        arch="KimiK31ForConditionalGeneration",
+        index_topk=2048,
+        index_kpool=1,
+        model_dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        **overrides,
+    ):
+        defaults = dict(
+            device="cuda",
+            kv_cache_dtype="mxfp4_ds_mla",
+            attention_backend="dsa",
+            dsa_prefill_backend="triton",
+            dsa_decode_backend="triton",
+        )
+        args = ServerArgs(model_path="dummy", **(defaults | overrides))
+        hf = SimpleNamespace(
+            architectures=[arch], index_topk=index_topk, index_kpool=index_kpool
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=hf,
+            dtype=model_dtype,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+        )
+        with override_platform(is_hip=is_hip, is_gfx95=is_gfx95):
+            handle_mxfp4_ds_mla_kv_cache_compatibility(args)
+
+    def test_requires_bf16_kimi_k31_on_rocm(self):
+        self._resolve()
+        self._resolve(is_hip=False, kv_cache_dtype="auto")
+        for pattern, overrides in (
+            ("requires ROCm", {"is_hip": False}),
+            ("requires ROCm gfx950", {"is_gfx95": False}),
+            ("only supports Kimi-K3.1", {"arch": "DeepseekV32ForCausalLM"}),
+            ("only supports Kimi-K3.1", {"index_topk": None}),
+            ("requires bfloat16", {"model_dtype": torch.float16}),
+            ("index_kpool == 1", {"index_kpool": 2}),
+            ("latent512", {"kv_lora_rank": 256}),
+            ("RoPE64", {"qk_rope_head_dim": 128}),
+        ):
+            with self.subTest(**overrides), self.assertRaisesRegex(ValueError, pattern):
+                self._resolve(**overrides)
+
+    def test_rejects_speculative_decoding(self):
+        with self.assertRaisesRegex(ValueError, "speculative draft"):
+            self._resolve(
+                kv_cache_dtype="auto", speculative_draft_kv_cache_dtype="mxfp4_ds_mla"
+            )
+        with self.assertRaisesRegex(ValueError, "--speculative-algorithm"):
+            self._resolve(speculative_algorithm="DFLASH")
+
+    def test_rejects_context_parallelism_and_incompatible_backends(self):
+        for pattern, overrides in (
+            ("requires DCP1", {"dcp_size": 2}),
+            ("requires DCP1", {"attn_cp_size": 2}),
+            ("requires DCP1", {"enable_prefill_cp": True}),
+            ("DSA attention backend", {"attention_backend": "triton"}),
+            ("--dsa-prefill-backend", {"dsa_prefill_backend": "aiter"}),
+            ("--dsa-decode-backend", {"dsa_decode_backend": "aiter"}),
+        ):
+            with self.subTest(**overrides), self.assertRaisesRegex(ValueError, pattern):
+                self._resolve(**overrides)
+
+    def test_kimi_k31_override_preserves_mxfp4_and_defaults_auto_to_fp8(self):
+        from sglang.srt.arg_groups.overrides import _kimi_k31_kv_cache_dtype
+
+        self.assertEqual(
+            _kimi_k31_kv_cache_dtype(SimpleNamespace(kv_cache_dtype="auto")),
+            {"kv_cache_dtype": "fp8_e4m3"},
+        )
+        self.assertEqual(
+            _kimi_k31_kv_cache_dtype(SimpleNamespace(kv_cache_dtype="mxfp4_ds_mla")),
+            {},
+        )
 
 
 class TestLoraForwardDomains(unittest.TestCase):

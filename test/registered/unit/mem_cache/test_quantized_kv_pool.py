@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -47,6 +48,31 @@ class TestQuantizedKVPool(unittest.TestCase):
         ):
             self.assertTrue(torch.equal(data[tgt_loc], want_data))
             self.assertTrue(torch.equal(scale[tgt_loc], want_scale))
+
+    def test_mla_mxfp4_packed_rows_reject_raw_access(self):
+        """Packed 400-byte rows cannot be written as combined rows or gathered
+        raw; both entry points must fail loudly."""
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+        pool = MLATokenToKVPool(
+            size=4,
+            page_size=1,
+            dtype=torch.uint8,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            use_dsa=True,
+            override_kv_cache_dim=400,
+        )
+        layer = SimpleNamespace(layer_id=0)
+        loc = torch.tensor([1])
+        row = torch.zeros((1, 1, 400), dtype=torch.uint8)
+        with self.assertRaisesRegex(NotImplementedError, "combined-row KV writes"):
+            pool.set_kv_buffer(layer, loc, row, None)
+        with self.assertRaisesRegex(NotImplementedError, "raw MLA KV gathers"):
+            pool.get_mla_kv_buffer(layer, loc)
 
 
 if __name__ == "__main__":
