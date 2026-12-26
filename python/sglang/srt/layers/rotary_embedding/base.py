@@ -477,9 +477,9 @@ class RotaryEmbedding(BaseFusedOp):
         """``q_out``: a buffer shaped like ``query`` in another dtype (e.g. fp8)
         that receives the rotated query, cast to its dtype; the caller uses it
         as the query. The JIT kernel writes it directly for full-head rotary
-        and leaves ``query`` untouched; every other path rotates ``query`` and
-        casts it into ``q_out``."""
-        # q_out the JIT kernel writes itself
+        and leaves ``query`` untouched, as does the HIP fused KV-store kernel;
+        every other path rotates ``query`` and casts it into ``q_out``."""
+        # q_out a kernel writes itself
         jit_q_out = None
         if not self.use_fallback_kernel:
             batch_size = positions.size(0)
@@ -518,6 +518,11 @@ class RotaryEmbedding(BaseFusedOp):
                 tokens = key.shape[0]
                 query = query.view(tokens, -1, qk_head_dim)
 
+                # The fused kernel writes q_out itself, saturating to its fp8 range.
+                fused_q_out = query
+                if q_out is not None:
+                    fused_q_out = jit_q_out = q_out.view(query.shape)
+
                 query, key, k_cache, v_cache = fused_qk_rope_reshape_and_cache(
                     q=query,
                     k=key,
@@ -526,7 +531,7 @@ class RotaryEmbedding(BaseFusedOp):
                     is_neox=self.is_neox_style,
                     flash_layout=not is_shuffle_5d,
                     offs=None,
-                    q_out=query,
+                    q_out=fused_q_out,
                     k_out=key,
                     output_zeros=False,
                     **extra_args,

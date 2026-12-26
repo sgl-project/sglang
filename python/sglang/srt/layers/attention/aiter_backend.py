@@ -861,6 +861,7 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_fly_gfx1250: bool = False
     _muse_ck_block_prefill: bool = False
     use_muse_verify: bool = False
+    _rope_fp8_q_enabled: bool = False
 
     def __init__(
         self,
@@ -904,6 +905,7 @@ class AiterAttnBackend(AttentionBackend):
             get_parallel().attn_tp_size
         )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self._rope_fp8_q_enabled = not envs.SGLANG_DISABLE_AITER_ROPE_FP8_Q.get()
 
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.runner_ids = model_runner.runner_ids
@@ -1434,6 +1436,41 @@ class AiterAttnBackend(AttentionBackend):
         if self.kv_cache_dtype != fp8_dtype:
             return "auto"
         return "fp8_e4m3"
+
+    def _rope_fp8_q_applies(self, layer, forward_batch) -> bool:
+        """One backend-owned decision for the fused writer and decode consumer."""
+        return (
+            self._rope_fp8_q_enabled
+            and _is_gfx1250_device()
+            and forward_batch.forward_mode == ForwardMode.DECODE
+            and forward_batch.spec_info is None
+            and not self.use_mla
+            and self.dcp_world_size == 1
+            and self.use_triton_unified_attention
+            and not self.kv_cache_is_vectorized_5d
+            and not self.token_to_kv_pool.requires_physical_write_loc
+            and self.page_size == 64
+            and self.kv_cache_dtype == fp8_dtype
+            and layer.qk_head_dim == layer.v_head_dim
+            and layer.tp_k_head_num == layer.tp_v_head_num
+            and not layer.is_cross_attention
+        )
+
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.dtype]:
+        # Only the fused RoPE + KV-write kernel produces this Q: it saturates like
+        # _quantize_q_fp8 at the unit static scale. A layer whose RoPE runs
+        # elsewhere keeps its 16-bit Q and the quantizer below.
+        if (
+            self._rope_fp8_q_applies(layer, forward_batch)
+            and layer.rotary_emb is not None
+            and layer.allow_fused_kv_store
+            and layer.rotary_emb.can_fuse_kv_store(layer.head_dim)
+            and layer.rope_output_dtype in (None, self.kv_cache_dtype)
+        ):
+            return self.kv_cache_dtype
+        return None
 
     def _configure_fp8_prefill_q(
         self, *, model_type: str, is_draft_worker: bool
@@ -6312,6 +6349,15 @@ class AiterAttnBackend(AttentionBackend):
         save_kv_cache=True,
         sinks=None,
     ):
+        prepared_q_descale = None
+        # The MLA path quantizes its own (absorbed) decode Q and handles it in its
+        # branch below; only the non-MLA path takes FP8 Q from the fused RoPE writer.
+        if not self.use_mla and q.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+            assert (
+                q.dtype == self.fp8_query_dtype(layer, forward_batch)
+                and not save_kv_cache
+            ), "FP8 decode Q must be requested by the consuming attention backend"
+            prepared_q_descale = self.q_scale
         # fp8 Q here is the fused rope kernel's padded asm-decode input; a
         # reshape would copy it out of its padded rows.
         if not (self.gfx1250_mla_asm_decode and q.dtype == fp8_dtype):
@@ -6539,9 +6585,10 @@ class AiterAttnBackend(AttentionBackend):
                         v_descale,
                     )
                     return o
-                q_descale = None
+                q_descale = prepared_q_descale
                 if self.kv_cache_dtype == fp8_dtype:
-                    q, q_descale = self._quantize_q_fp8(q)
+                    if q_descale is None:
+                        q, q_descale = self._quantize_q_fp8(q)
 
                 unified_attention(
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),

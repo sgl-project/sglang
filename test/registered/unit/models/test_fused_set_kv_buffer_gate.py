@@ -25,6 +25,7 @@ class TestRadixAttentionRopeStore(CustomTestCase):
         rope.can_fuse_kv_store.return_value = can_fuse
         layer = radix_attention.RadixAttention(1, _DIM, 1.0, 1, 0, rotary_emb=rope)
         backend = MagicMock()
+        backend.fp8_query_dtype.return_value = None
         q = k = v = torch.zeros(2, _DIM)
         with (
             patch.object(radix_attention, "get_attn_backend", return_value=backend),
