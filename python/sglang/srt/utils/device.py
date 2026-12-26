@@ -923,6 +923,14 @@ def local_worker_rank_ranges(
 ) -> Tuple[range, range, int, int]:
     """The PP and TP ranks the launcher places on `node_rank`, as
     (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node)."""
+    # Each node hosts whole stages, or each stage spans whole nodes.
+    # Rounding both ratios down drops stages or assigns nonexistent ones.
+    if pp_size % nnodes != 0 and nnodes % pp_size != 0:
+        raise ValueError(
+            f"--pp-size ({pp_size}) must divide or be divisible by --nnodes ({nnodes}) "
+            "for uniform pipeline stage placement."
+        )
+
     pp_size_per_node = max(pp_size // nnodes, 1)
     nnodes_per_pp_rank = max(nnodes // pp_size, 1)
     pp_rank_range = range(
