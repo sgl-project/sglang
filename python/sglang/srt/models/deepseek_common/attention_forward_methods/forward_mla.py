@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.layers.attention.dsa import h67_smla as _h67_smla
+from sglang.srt.layers.attention.dsa import h89_iq as _h89_iq
 from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
@@ -554,13 +555,34 @@ class DeepseekMLAForwardMixin:
 
             # overlap qk norm
             h89_kvn_ev = None
+            h89_qn_ev = None
             if self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
-                q = self.q_a_layernorm(q)
+                iqn = (
+                    h26_pre_idx is not None
+                    and _h89_iq.norm_enabled()
+                    and _h89_iq.usable(self.indexer, hidden_states, q)
+                )
+                if iqn:
+                    # SGLANG_OPT_H89_IQ_NORM: the indexer's IQ kernel norms the raw q_a itself; the q norm (for
+                    # q_b) runs on alt_stream. Every main-stream consumer of q waits on h89_qn_ev.
+                    q_raw = q
+                    with torch.cuda.stream(self.alt_stream):
+                        q = self.q_a_layernorm(q)
+                        h89_qn_ev = torch.cuda.Event()
+                        h89_qn_ev.record(self.alt_stream)
+                    self.indexer._h89_qraw = (
+                        q_raw,
+                        self.q_a_layernorm.weight,
+                        float(self.q_a_layernorm.variance_epsilon),
+                        h89_qn_ev,
+                    )
+                else:
+                    q = self.q_a_layernorm(q)
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = self.kv_a_layernorm(k_nope)
-                if _h89_kvn_defer():
+                if _h89_kvn_defer() or iqn:
                     # SGLANG_OPT_H89_KVN_DEFER: do not join the kv norm into the main stream here: the
                     # q chain (wq_b -> q path -> logits, or q_b) only needs q. Every k_nope consumer
                     # below runs on alt_stream (stream-ordered after the norm), or waits on this event.
@@ -733,6 +755,9 @@ class DeepseekMLAForwardMixin:
             else:
                 if h89_kvn_ev is not None:
                     torch.cuda.current_stream().wait_event(h89_kvn_ev)
+                if h89_qn_ev is not None:
+                    torch.cuda.current_stream().wait_event(h89_qn_ev)
+                    self.indexer._h89_qraw = None
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)

@@ -15,6 +15,12 @@ logger = logging.getLogger(__name__)
 
 _ENABLED = os.environ.get("SGLANG_OPT_H89_IQ", "0").strip() not in ("", "0")
 _PDL = os.environ.get("SGLANG_OPT_H89_IQ_PDL", "1").strip() not in ("", "0")
+# SGLANG_OPT_H89_IQ_NORM=1 (with H89_IQ): the kernel reads the RAW q_a and applies q_a_layernorm itself, so the q path
+# no longer waits for the q norm (which moves to alt_stream for q_b); forward_mla stashes (q_raw, w, eps, event).
+_NORM = os.environ.get("SGLANG_OPT_H89_IQ_NORM", "0").strip() not in ("", "0")
+# SGLANG_OPT_H89_KG=1: indexer wk and the k-pool compress gate as ONE low-M GEMM ([wk; gate], 256 x 4096) on the
+# prelaunched k stream; key = k_norm(y[:, :128]) (strided view), score = y[:, 128:].
+_KG = os.environ.get("SGLANG_OPT_H89_KG", "0").strip() not in ("", "0")
 MAX_M = 16
 _EXT = None
 _BROKEN = False
@@ -22,6 +28,14 @@ _BROKEN = False
 
 def enabled() -> bool:
     return _ENABLED and not _BROKEN
+
+
+def norm_enabled() -> bool:
+    return _NORM and enabled()
+
+
+def kg_enabled() -> bool:
+    return _KG
 
 
 def _ext():
@@ -69,7 +83,7 @@ def usable(indexer, x: torch.Tensor, q_lora: torch.Tensor) -> bool:
     return _ext() is not None
 
 
-def iq(indexer, x: torch.Tensor, q_lora: torch.Tensor):
+def iq(indexer, x: torch.Tensor, q_lora: torch.Tensor, qn_w=None, qn_eps: float = 1e-5):
     """Returns (q_fp8 [M,32,128] e4m3, q_scale [M,32,1] fp32, weights [M,32,1] fp32) as fused_indexer_qpath."""
     m = x.shape[0]
     dev = x.device
@@ -80,6 +94,6 @@ def iq(indexer, x: torch.Tensor, q_lora: torch.Tensor):
         q_lora, x, indexer.wq_b.weight, indexer.weights_proj.weight, None, None, None,
         q_fp8.view(torch.uint8), q_scale, weights,
         128 ** -0.5, float(indexer.softmax_scale), float(indexer.n_heads ** -0.5),
-        indexer.scale_fmt is not None, _PDL,
+        indexer.scale_fmt is not None, _PDL, None, qn_w, float(qn_eps), None,
     )
     return q_fp8, q_scale, weights

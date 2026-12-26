@@ -29,7 +29,8 @@ constexpr int SM_RED = SM_WG + 1024 * 4;           // [8 warps][16 x 16] fp32
 constexpr int SM_HEAD = SM_RED + 8 * 256 * 4;      // leader: [MAXM][128] fp32 (bf16-rounded query of the head)
 constexpr int SM_GP = SM_HEAD + MAXM * D * 4;      // leader: [4][MAXM] fp32 gate partials
 constexpr int SM_GR = SM_GP + 4 * MAXM * 4;        // [8 warps][MAXM] fp32 block-reduce scratch
-constexpr int SM_BAR = SM_GR + 8 * MAXM * 4;       // mbarrier
+constexpr int SM_GQ = SM_GR + 8 * MAXM * 4;        // [MAXM][256] fp32 per-thread head-gate partials
+constexpr int SM_BAR = SM_GQ + MAXM * 256 * 4;     // mbarrier (weights), +8: leader's gather mbarrier
 constexpr int SMEM = SM_BAR + 64;
 
 struct Params {
@@ -42,6 +43,9 @@ struct Params {
   float* hw_out;                        // optional [M, 32] (test)
   uint8_t* qfp8; float* qscale; float* wout;
   int M; float had_scale, softmax_scale, hg_scale; int round_scale; int pdl;
+  long long* dbg;                       // optional [grid][8] globaltimer stamps (test)
+  const __nv_bfloat16* qn_w; float qn_eps;  // optional: q is the RAW q_a; RMSNorm(q_a) * qn_w in-kernel
+  __nv_bfloat16* qn_out;                // optional [M, 1536] normed q (test)
 };
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
@@ -65,9 +69,14 @@ __device__ __forceinline__ void mma16816(float* c, uint32_t a0, uint32_t a1, uin
 __device__ __forceinline__ uint32_t cluster_rank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
 __device__ __forceinline__ uint32_t mapa(uint32_t a, uint32_t rank) { uint32_t r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank)); return r; }
 __device__ __forceinline__ void st_cluster_f32(uint32_t a, float v) { asm volatile("st.shared::cluster.f32 [%0], %1;" ::"r"(a), "f"(v) : "memory"); }
+__device__ __forceinline__ void st_async_f32(uint32_t a, float v, uint32_t rbar) {
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [%0], %1, [%2];" ::"r"(a), "f"(v), "r"(rbar) : "memory");
+}
 __device__ __forceinline__ void cluster_sync() {
   asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
+__device__ __forceinline__ long long gtimer() { long long v; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(v)); return v; }
+#define STAMP(i) do { if (p.dbg && t == 0) p.dbg[blockIdx.x * 8 + (i)] = gtimer(); } while (0)
 __device__ __forceinline__ float ex2_approx(float x) { float y; asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float div_full(float a, float b) { float y; asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 __device__ __forceinline__ float warp_max(float v) {
@@ -83,19 +92,29 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) iq_kernel(co
   const int h = blockIdx.x >> 2;
   const int M = p.M;
   const uint32_t bar = smem_u32(smem + SM_BAR);
+  STAMP(0);
+  const uint32_t bar2 = bar + 8;
   if (t == 0) {
     mbar_init(bar, 1);
+    if (c == 0) mbar_init(bar2, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     mbar_expect_tx(bar, RPC * K * 2 + 1024 * 4);
     const __nv_bfloat16* wrow = p.wqb + (size_t)(h * D + c * RPC) * K;
     for (int r = 0; r < RPC; ++r) bulk_g2s(smem_u32(smem + SM_W + r * ROW), wrow + (size_t)r * K, K * 2, bar);
     bulk_g2s(smem_u32(smem + SM_WG), p.wg + (size_t)h * KG + c * 1024, 1024 * 4, bar);
+    if (c == 0) mbar_expect_tx(bar2, 3u * (uint32_t)(RPC * M * 4 + M * 4));
   }
   if (t < 8) reinterpret_cast<uint4*>(smem + SM_ZERO)[t] = make_uint4(0, 0, 0, 0);
   // cluster phase 0: every CTA of the cluster has started (DSMEM targets exist) before the first remote store
-  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+  uint4 qw[6];
+  if (p.qn_w) {
+#pragma unroll
+    for (int j = 0; j < 6; ++j) qw[j] = __ldg(reinterpret_cast<const uint4*>(p.qn_w) + lane + 32 * j);
+  }
   if (p.pdl) asm volatile("griddepcontrol.wait;" ::: "memory");
+  STAMP(1);
   if (p.pdl) asm volatile("griddepcontrol.launch_dependents;");
   // q_lora rows -> smem
   constexpr int K8 = K / 8;
@@ -110,11 +129,41 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) iq_kernel(co
   for (int m = 0; m < MAXM; ++m)
     if (m < M) xr[m] = __ldcg(reinterpret_cast<const uint2*>(p.x + (size_t)m * p.ldx + c * 1024 + 4 * t));
   __syncthreads();
+  if (p.qn_w) {
+    // RMSNorm per token (warp per token): fp32 sum of squares, rsqrt.approx, bf16((x * rstd) * w)
+    for (int m = warp; m < M; m += 8) {
+      uint4 v[6];
+      float ss = 0.f;
+#pragma unroll
+      for (int j = 0; j < 6; ++j) {
+        v[j] = *reinterpret_cast<const uint4*>(smem + SM_Q + m * ROW + (lane + 32 * j) * 16);
+        const __nv_bfloat16* e = reinterpret_cast<const __nv_bfloat16*>(&v[j]);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) { const float f = __bfloat162float(e[u]); ss = fmaf(f, f, ss); }
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      float rstd;
+      asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(rstd) : "f"(ss / (float)K + p.qn_eps));
+#pragma unroll
+      for (int j = 0; j < 6; ++j) {
+        __nv_bfloat16* e = reinterpret_cast<__nv_bfloat16*>(&v[j]);
+        const __nv_bfloat16* w = reinterpret_cast<const __nv_bfloat16*>(&qw[j]);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) e[u] = __float2bfloat16((__bfloat162float(e[u]) * rstd) * __bfloat162float(w[u]));
+        *reinterpret_cast<uint4*>(smem + SM_Q + m * ROW + (lane + 32 * j) * 16) = v[j];
+        if (p.qn_out && blockIdx.x == 0) reinterpret_cast<uint4*>(p.qn_out + (size_t)m * K)[lane + 32 * j] = v[j];
+      }
+    }
+    __syncthreads();
+  }
+  STAMP(2);
   mbar_wait(bar, 0);
+  STAMP(3);
   // ---- head gate partial (fp32 FMA, fixed order) ----
   {
     const float4 w4 = reinterpret_cast<const float4*>(smem + SM_WG)[t];
-    float* gr = reinterpret_cast<float*>(smem + SM_GR);
+    float* gq = reinterpret_cast<float*>(smem + SM_GQ);
 #pragma unroll
     for (int m = 0; m < MAXM; ++m) {
       if (m < M) {
@@ -123,9 +172,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) iq_kernel(co
         s = fmaf(__bfloat162float(e[1]), w4.y, s);
         s = fmaf(__bfloat162float(e[2]), w4.z, s);
         s = fmaf(__bfloat162float(e[3]), w4.w, s);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        if (lane == 0) gr[warp * MAXM + m] = s;
+        gq[m * 256 + t] = s;
       }
     }
   }
@@ -176,11 +223,13 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) iq_kernel(co
     }
   }
   __syncthreads();
-  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
-  // reduce: rows 32 x M tokens; send bf16-rounded value to leader's SM_HEAD[tok][c*32 + row]
+  STAMP(4);
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+  // reduce: rows 32 x M tokens; bf16-rounded value -> leader's SM_HEAD[tok][c*32 + row] (st.async + leader mbarrier)
   {
     const float* red = reinterpret_cast<const float*>(smem + SM_RED);
-    const uint32_t headR = mapa(smem_u32(smem + SM_HEAD), 0);
+    const uint32_t headL = smem_u32(smem + SM_HEAD), gpL = smem_u32(smem + SM_GP);
+    const uint32_t headR = mapa(headL, 0), gpR = mapa(gpL, 0), barR = mapa(bar2, 0);
     for (int i = t; i < RPC * M; i += 256) {
       const int tk = i / RPC, rr = i - tk * RPC;
       const int tl = rr >> 4, f = rr & 15;
@@ -189,18 +238,28 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) iq_kernel(co
       for (int pp = 0; pp < 4; ++pp) v += red[(pp * 2 + tl) * 256 + f * 16 + tk];
       const float vb = __bfloat162float(__float2bfloat16(v));
       if (p.query_out) p.query_out[(size_t)tk * (H * D) + h * D + c * RPC + rr] = __float2bfloat16(v);
-      st_cluster_f32(headR + (uint32_t)((tk * D + c * RPC + rr) * 4), vb);
+      const uint32_t off = (uint32_t)((tk * D + c * RPC + rr) * 4);
+      if (c == 0) reinterpret_cast<float*>(smem + SM_HEAD)[tk * D + rr] = vb;
+      else st_async_f32(headR + off, vb, barR);
     }
-    if (t < M) {
-      const float* gr = reinterpret_cast<const float*>(smem + SM_GR);
-      float s = 0.f;
+    // head-gate partial of this CTA's K slice: warp per token, fixed order (8 sequential, then butterfly)
+    const float* gq = reinterpret_cast<const float*>(smem + SM_GQ);
+    for (int m = warp; m < M; m += 8) {
+      float sg = 0.f;
 #pragma unroll
-      for (int w = 0; w < 8; ++w) s += gr[w * MAXM + t];
-      st_cluster_f32(mapa(smem_u32(smem + SM_GP), 0) + (uint32_t)((c * MAXM + t) * 4), s);
+      for (int j = 0; j < 8; ++j) sg += gq[m * 256 + lane * 8 + j];
+#pragma unroll
+      for (int o = 16; o; o >>= 1) sg += __shfl_xor_sync(0xffffffffu, sg, o);
+      if (lane == 0) {
+        if (c == 0) reinterpret_cast<float*>(smem + SM_GP)[m] = sg;
+        else st_async_f32(gpR + (uint32_t)((c * MAXM + m) * 4), sg, barR);
+      }
     }
   }
-  cluster_sync();
+  STAMP(5);
   if (c != 0) return;
+  __syncthreads();
+  mbar_wait(bar2, 0);
   // ---- leader: q path for head h, warp per token; lane holds elements 4*lane .. +3 ----
   float* head = reinterpret_cast<float*>(smem + SM_HEAD);
   const float* gp = reinterpret_cast<const float*>(smem + SM_GP);
@@ -253,12 +312,15 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256, 1) iq_kernel(co
       p.wout[r * H + h] = (hw * scale) * p.softmax_scale;
     }
   }
+  if (p.dbg) { __syncthreads(); STAMP(6); }
 }
 }  // namespace iq89
 
 void iq(torch::Tensor q, torch::Tensor x, torch::Tensor wqb, torch::Tensor wg, c10::optional<torch::Tensor> ext_query,
         c10::optional<torch::Tensor> query_out, c10::optional<torch::Tensor> hw_out, torch::Tensor qfp8, torch::Tensor qscale,
-        torch::Tensor wout, double had_scale, double softmax_scale, double hg_scale, bool round_scale, bool pdl) {
+        torch::Tensor wout, double had_scale, double softmax_scale, double hg_scale, bool round_scale, bool pdl,
+        c10::optional<torch::Tensor> dbg, c10::optional<torch::Tensor> qn_w, double qn_eps,
+        c10::optional<torch::Tensor> qn_out) {
   using namespace iq89;
   const int M = q.size(0);
   TORCH_CHECK(M >= 1 && M <= MAXM && q.size(1) == K && x.size(1) == KG && wqb.size(0) == H * D && wqb.size(1) == K);
@@ -274,6 +336,10 @@ void iq(torch::Tensor q, torch::Tensor x, torch::Tensor wqb, torch::Tensor wg, c
   p.qfp8 = (uint8_t*)qfp8.data_ptr(); p.qscale = (float*)qscale.data_ptr(); p.wout = (float*)wout.data_ptr();
   p.M = M; p.had_scale = (float)had_scale; p.softmax_scale = (float)softmax_scale; p.hg_scale = (float)hg_scale;
   p.round_scale = round_scale ? 1 : 0; p.pdl = pdl ? 1 : 0;
+  p.dbg = dbg.has_value() ? (long long*)dbg->data_ptr() : nullptr;
+  p.qn_w = qn_w.has_value() ? (const __nv_bfloat16*)qn_w->data_ptr() : nullptr; p.qn_eps = (float)qn_eps;
+  p.qn_out = qn_out.has_value() ? (__nv_bfloat16*)qn_out->data_ptr() : nullptr;
+  if (p.qn_w) TORCH_CHECK(qn_w->numel() == K && qn_w->is_contiguous() && qn_w->scalar_type() == at::kBFloat16);
   static bool attr = false;
   if (!attr) { cudaFuncSetAttribute(iq_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM); attr = true; }
   cudaLaunchConfig_t cfg = {};
@@ -285,4 +351,4 @@ void iq(torch::Tensor q, torch::Tensor x, torch::Tensor wqb, torch::Tensor wg, c
   cfg.attrs = at; cfg.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, iq_kernel, p));
 }
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("iq", &iq); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("iq", &iq, py::arg("q"), py::arg("x"), py::arg("wqb"), py::arg("wg"), py::arg("ext_query"), py::arg("query_out"), py::arg("hw_out"), py::arg("qfp8"), py::arg("qscale"), py::arg("wout"), py::arg("had_scale"), py::arg("softmax_scale"), py::arg("hg_scale"), py::arg("round_scale"), py::arg("pdl"), py::arg("dbg") = py::none(), py::arg("qn_w") = py::none(), py::arg("qn_eps") = 1e-5, py::arg("qn_out") = py::none()); }

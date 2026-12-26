@@ -16,6 +16,13 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
 )
 from sglang.srt.layers.attention.dsa import indexer_head_gate as _indexer_head_gate
 from sglang.srt.layers.attention.dsa import h89_iq as _h89_iq
+
+
+def _h89_kg_linear(x, w):
+    from sglang.srt.layers.quantization import unquant as _uq
+
+    y = _uq._bf16_low_m_autotune(x, w, None)
+    return y if y is not None else F.linear(x, w)
 from sglang.srt.layers.attention.dsa import indexer_qpath_fused as _indexer_qpath
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -259,6 +266,9 @@ class IndexerKPool(MultiPlatformOp):
         self.h26_meta_stream = None
         self.h26_k_stream = None
         self._h26_pre = None
+        self._h89_qraw = None  # H89 IQ_NORM stash set by forward_mla: (q_raw, w, eps, event)
+        self._h89_live = None
+        self._h89_wkg = None
         if is_cuda() and self.alt_stream is not None and _H26_DSA_SCHED:
             self.h26_side_stream = torch.cuda.Stream()
             self.h26_meta_stream = torch.cuda.Stream()
@@ -1857,6 +1867,7 @@ class IndexerKPool(MultiPlatformOp):
         plan = metadata.attn_metadata.kpool_write_plan
         assert plan is not None, "DSA kpool target_verify requires kpool_write_plan"
         num_draft_tokens = plan.num_draft_tokens
+        h89_st, self._h89_live = self._h89_live, None
 
         if (
             self.h26_side_stream is not None
@@ -1873,8 +1884,11 @@ class IndexerKPool(MultiPlatformOp):
             and self._h26_meta_ok(x.device)
         ):
             return self._forward_cuda_target_verify_h26(
-                x, q_lora, forward_batch, layer_id, metadata, plan
+                x, q_lora, forward_batch, layer_id, metadata, plan, h89_st
             )
+        if h89_st is not None:
+            # q_lora was normed on alt_stream for the H89 IQ_NORM path, which is not taken
+            torch.cuda.current_stream().wait_event(h89_st[3])
 
         fuse_qpath = (
             return_indices
@@ -2005,16 +2019,39 @@ class IndexerKPool(MultiPlatformOp):
                 ev = torch.cuda.Event()
                 ev.record(side)
                 pre["ev_hg"] = ev
-        with torch.cuda.stream(gate):
-            pre["gate_score"] = F.linear(x, self.index_kpool_compress_gate)
+        wkg = self._h89_kg_weight(x) if self.h26_k_stream is not None else None
+        if wkg is None:
+            with torch.cuda.stream(gate):
+                pre["gate_score"] = F.linear(x, self.index_kpool_compress_gate)
         if self.h26_k_stream is not None:
             ks = self.h26_k_stream
             ks.wait_stream(cur)
             with torch.cuda.stream(ks):
-                key, _ = self.wk(x)
-                pre["key"] = self.k_norm(key)
+                if wkg is not None:
+                    # H89 KG: one GEMM for [wk; compress gate]
+                    y = _h89_kg_linear(x, wkg)
+                    pre["key"] = self.k_norm(y[:, : self.head_dim])
+                    pre["gate_score"] = y[:, self.head_dim :]
+                else:
+                    key, _ = self.wk(x)
+                    pre["key"] = self.k_norm(key)
         pre["x"] = x
         self._h26_pre = pre
+
+    def _h89_kg_weight(self, x):
+        if not _h89_iq.kg_enabled() or x.dim() != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
+            return None
+        w = self._h89_wkg
+        if w is None:
+            wk = self.wk.weight
+            g = self.index_kpool_compress_gate
+            if not (wk.dtype == torch.bfloat16 and g.dtype == torch.bfloat16 and wk.shape == g.shape):
+                return None
+            if torch.cuda.is_current_stream_capturing():
+                return None  # built on the first eager (warmup) call, never inside a capture
+            w = torch.cat([wk.data, g.data], 0).contiguous()
+            self._h89_wkg = w
+        return w
 
     def h26_join(self) -> None:
         if self._h26_pre is None:
@@ -2034,6 +2071,7 @@ class IndexerKPool(MultiPlatformOp):
         layer_id: int,
         metadata: BaseIndexerMetadata,
         plan,
+        h89_st=None,
     ) -> torch.Tensor:
         """SGLANG_OPT_H26_DSA_SCHED: the captured verify / draft-extend indexer of
         _forward_cuda_target_verify (dual stream, fused q path, no rope) with only the true data edges:
@@ -2074,10 +2112,17 @@ class IndexerKPool(MultiPlatformOp):
 
         # wq_b heads the critical q chain: captured first, it keeps the main lane in the graph
         use_iq = _h89_iq.usable(self, x, q_lora) and (pre_x is None or pre_x["head_weights"] is None)
-        if use_iq:
+        if use_iq and h89_st is not None and _h89_iq.usable(self, x, h89_st[0]):
+            # H89 IQ_NORM: from the raw q_a (q_a_layernorm in-kernel); q_lora (normed on alt) is not read here
+            q_fp8, _, weights = _h89_iq.iq(self, x, h89_st[0], qn_w=h89_st[1], qn_eps=h89_st[2])
+        elif use_iq:
             # H89 IQ: wq_b + head gate + fused q path in one launch (no side-stream head gate, no join)
+            if h89_st is not None:
+                cur.wait_event(h89_st[3])
             q_fp8, _, weights = _h89_iq.iq(self, x, q_lora)
         else:
+            if h89_st is not None:
+                cur.wait_event(h89_st[3])
             with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
                 query, _ = self.wq_b(q_lora)
                 query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
@@ -2167,6 +2212,7 @@ class IndexerKPool(MultiPlatformOp):
         return_indices: bool = True,
         use_cuda_graph: bool = True,
     ) -> Optional[torch.Tensor]:
+        self._h89_live, self._h89_qraw = self._h89_qraw, None
         if (
             use_cuda_graph
             and is_in_breakable_cuda_graph()
@@ -2267,6 +2313,9 @@ class IndexerKPool(MultiPlatformOp):
                 return_indices=return_indices,
             )
 
+        if self._h89_live is not None:
+            torch.cuda.current_stream().wait_event(self._h89_live[3])
+            self._h89_live = None
         skip_logits_computation = False
         if forward_batch.forward_mode.is_extend_without_speculative():
             if forward_batch.seq_lens_cpu is not None:
