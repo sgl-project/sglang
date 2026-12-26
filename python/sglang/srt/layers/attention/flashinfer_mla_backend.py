@@ -343,18 +343,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}  # For verify
 
-        # Pinned host buffers for the fast prefill path plan
-        if not skip_prefill:
-            self.fast_plan_qo_indptr_cpu = torch.zeros(
-                (max_bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True
-            )
-            self.fast_plan_kv_indptr_cpu = torch.zeros(
-                (max_bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True
-            )
-            self.fast_plan_kv_len_arr_cpu = torch.zeros(
-                (max_bs,), dtype=torch.int32, device="cpu", pin_memory=True
-            )
-
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -405,13 +393,24 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 key = self._verify_graph_key(bs, ragged_layout)
                 prefill_wrapper = self.prefill_cuda_graph_metadata.get(key)
                 if prefill_wrapper is None:
+                    if (
+                        spec_info is not None
+                        and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                    ):
+                        qo = self.cuda_graph_qo_indptr[: bs + 1]
+                        kv = self.cuda_graph_kv_indptr[: bs + 1]
+                        lengths = self.cuda_graph_kv_lens[:bs]
+                    else:
+                        qo, kv, lengths = self.cuda_graph_verify_plan[
+                            : 3 * bs + 2
+                        ].split((bs + 1, bs + 1, bs))
                     prefill_wrapper = BatchMLAPagedAttentionWrapper(
                         self.workspace_buffer,
                         use_cuda_graph=True,
-                        qo_indptr=self.cuda_graph_qo_indptr[: bs + 1],
-                        kv_indptr=self.cuda_graph_kv_indptr[: bs + 1],
+                        qo_indptr=qo,
+                        kv_indptr=kv,
                         kv_indices=self.cuda_graph_kv_indices,
-                        kv_len_arr=self.cuda_graph_kv_lens[:bs],
+                        kv_len_arr=lengths,
                         backend="auto",
                     )
                     self.prefill_cuda_graph_metadata[key] = prefill_wrapper
@@ -510,16 +509,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             ):
                 ndt = spec_info.num_tokens_per_req
                 bs = forward_batch.batch_size
-                self.fast_plan_qo_indptr_cpu[: bs + 1] = torch.arange(
-                    0, (bs + 1) * ndt, ndt, dtype=torch.int32
-                )
-                self.fast_plan_kv_len_arr_cpu[:bs] = forward_batch.seq_lens_cpu[:bs]
-                self.fast_plan_kv_indptr_cpu[1 : bs + 1] = torch.cumsum(
-                    self.fast_plan_kv_len_arr_cpu[:bs], dim=0
-                )
-                qo_indptr_cpu = self.fast_plan_qo_indptr_cpu[: bs + 1]
-                kv_indptr_cpu = self.fast_plan_kv_indptr_cpu[: bs + 1]
-                kv_len_arr_cpu = self.fast_plan_kv_len_arr_cpu[:bs]
+                # The eager wrapper may still be copying the previous plan.
+                draft = _PrefillPlan(bs, ndt, pin_memory=True)
+                draft.lengths.copy_(forward_batch.seq_lens_cpu[:bs])
+                torch.cumsum(draft.lengths, dim=0, out=draft.offsets)
+                qo_indptr_cpu, kv_indptr_cpu, kv_len_arr_cpu = draft.inputs
 
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
@@ -558,6 +552,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             cuda_graph_kv_indices = kv_indices_buf
 
         self.cuda_graph_kv_indices = cuda_graph_kv_indices
+        self._verify_plans = {}
+        # Verify wrappers share a packed destination for one H2D per replay.
+        self.cuda_graph_verify_plan = torch.empty(
+            3 * max_bs + 2, device=self.device, dtype=torch.int32
+        )
         self.cuda_graph_qo_indptr = self.q_indptr_decode.clone()
         self.cuda_graph_kv_indptr = self.kv_indptr.clone()
         self.cuda_graph_kv_lens = torch.ones(
@@ -628,23 +627,33 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             assert seq_lens_cpu is not None and spec_info is not None, (
                 "target-verify cuda-graph replay requires host-resident seq_lens_cpu"
             )
-            ndt = spec_info.draft_token_num
-            self.fast_plan_qo_indptr_cpu[: bs + 1] = torch.arange(
-                0, (bs + 1) * ndt, ndt, dtype=torch.int32
-            )
-            self.fast_plan_kv_len_arr_cpu[:bs] = seq_lens_cpu[:bs] + ndt
-            self.fast_plan_kv_indptr_cpu[1 : bs + 1] = torch.cumsum(
-                self.fast_plan_kv_len_arr_cpu[:bs], dim=0
-            )
+            qo_indptr_cpu = kv_indptr_cpu = kv_len_arr_cpu = None
+            if spec_info.spec_input_type != SpecInputType.DFLASH_VERIFY:
+                ndt = spec_info.draft_token_num
+                verify = self._verify_plans.get((bs, ndt))
+                if verify is None:
+                    verify = _PrefillPlan(bs, ndt, pin_memory=False)
+                    self._verify_plans[bs, ndt] = verify
+                torch.add(seq_lens_cpu[:bs], ndt, out=verify.lengths)
+                torch.cumsum(verify.lengths, dim=0, out=verify.offsets)
+                # Only the host planner sees mutable scratch. The pinned
+                # allocator keeps each snapshot alive through its async copy.
+                inputs = verify.inputs
+                if seq_lens.is_cuda:
+                    snapshot = verify.storage.pin_memory()
+                    self.cuda_graph_verify_plan[: 3 * bs + 2].copy_(
+                        snapshot, non_blocking=True
+                    )
+                    if in_capture:
+                        # The initial FlashInfer plan also copies its inputs.
+                        inputs = snapshot.split((bs + 1, bs + 1, bs))
+                qo_indptr_cpu, kv_indptr_cpu, kv_len_arr_cpu = inputs
             fast_verify_plan_kwargs = self._build_fast_verify_plan_kwargs(
                 bs=bs,
                 spec_info=spec_info,
                 ragged_verify_layout=ragged_verify_layout,
                 seq_lens_cpu=seq_lens_cpu,
                 in_capture=in_capture,
-            )
-            use_generic_fast_plan = (
-                spec_info.spec_input_type != SpecInputType.DFLASH_VERIFY
             )
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
@@ -657,21 +666,9 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 use_ragged=False,
                 spec_info=spec_info,
                 fast_verify_plan_kwargs=fast_verify_plan_kwargs,
-                qo_indptr_cpu=(
-                    self.fast_plan_qo_indptr_cpu[: bs + 1]
-                    if use_generic_fast_plan
-                    else None
-                ),
-                kv_indptr_cpu=(
-                    self.fast_plan_kv_indptr_cpu[: bs + 1]
-                    if use_generic_fast_plan
-                    else None
-                ),
-                kv_len_arr_cpu=(
-                    self.fast_plan_kv_len_arr_cpu[:bs]
-                    if use_generic_fast_plan
-                    else None
-                ),
+                qo_indptr_cpu=qo_indptr_cpu,
+                kv_indptr_cpu=kv_indptr_cpu,
+                kv_len_arr_cpu=kv_len_arr_cpu,
                 plan=plan,
             )
         else:
@@ -1486,6 +1483,17 @@ def fast_mla_decode_plan(
         raise RuntimeError(f"Error in alternate MLA plan: {e}")
 
 
+class _PrefillPlan:
+    def __init__(self, bs: int, ndt: int, *, pin_memory: bool):
+        self.storage = torch.zeros(
+            3 * bs + 2, dtype=torch.int32, device="cpu", pin_memory=pin_memory
+        )
+        self.inputs = self.storage.split((bs + 1, bs + 1, bs))
+        qo, kv, self.lengths = self.inputs
+        torch.arange(0, (bs + 1) * ndt, ndt, out=qo)
+        self.offsets = kv[1:]
+
+
 def fast_mla_prefill_plan(
     self,
     qo_indptr_cpu: torch.Tensor,
@@ -1504,18 +1512,13 @@ def fast_mla_prefill_plan(
     """Sync-free BatchMLAPagedAttentionWrapper.plan for the target-verify CUDA
     graph replay. Like fast_mla_decode_plan it hands host-known qo/kv indptr +
     lengths straight to _cached_module.plan (no per-replay device-to-host copy).
-    Decode's indices updater writes the cuda-graph buffers in place so its fast
-    plan can skip them; verify metadata is freshly built each step, so refresh
-    the bound buffers here exactly as stock plan()'s use_cuda_graph branch does
-    (host->device / device->device, non-blocking).
+    The caller already staged the packed indptrs and lengths. Only the fresh
+    device indices need copying into the captured buffers here.
     """
     self._causal = causal
     self._page_size = page_size
     self._sm_scale = sm_scale
-    self._qo_indptr_buf.copy_(qo_indptr_cpu, non_blocking=True)
-    self._kv_indptr_buf.copy_(kv_indptr_cpu, non_blocking=True)
     self._kv_indices_buf[: len(kv_indices)].copy_(kv_indices, non_blocking=True)
-    self._kv_len_arr_buf.copy_(kv_len_arr_cpu, non_blocking=True)
 
     try:
         self._cached_module.plan(
