@@ -167,11 +167,18 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             is SWAKVPool.translate_loc_from_full_to_swa
         )
 
+    def _can_use_triton_swa_page_free(self, tensor: torch.Tensor) -> bool:
+        return current_platform.capabilities.supports_triton and (
+            tensor.is_cuda or tensor.device.type == "npu"
+        )
+
     def _warmup_swa_page_free_kernel(self) -> None:
         """Compile the segment-free kernel now, not on the scheduler thread
         mid-serving: req_to_token rows (int32) and radix-tree values (int64)
         each need their own specialization."""
-        if self._swa_req_ring or _is_npu or not self.full_to_swa_index_mapping.is_cuda:
+        if self._swa_req_ring or not self._can_use_triton_swa_page_free(
+            self.full_to_swa_index_mapping
+        ):
             return
         for dtype in (torch.int32, torch.int64):
             # Slot 0 is the padding page, which maps to 0, so clearing it is a no-op.
@@ -622,8 +629,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
         self.swa_rep_group = []
         all_reps = reps[0] if len(reps) == 1 else torch.cat(reps)
-        # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
-        if not _is_npu and all_reps.is_cuda:
+        if self._can_use_triton_swa_page_free(all_reps):
             swa_pages = self._free_swa_pages_cuda(all_reps)
         else:
             swa_pages = self._free_swa_pages_none_cuda(all_reps)
@@ -654,8 +660,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 self.swa_rep_group = []
             self.swa_rep_group.append(full_page_representatives)
             return
-        # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
-        if not _is_npu and free_index.is_cuda:
+        if self._can_use_triton_swa_page_free(free_index):
             swa_pages = self._free_swa_pages_cuda(full_page_representatives)
         else:
             swa_pages = self._free_swa_pages_none_cuda(full_page_representatives)
