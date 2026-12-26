@@ -92,9 +92,22 @@ pub struct EventConfig {
     /// `host` + `*_port_base + dp_rank` derivation; `Some` (including an
     /// empty table) is authoritative and never reconstructed from scalars.
     pub rank_endpoints: Option<BTreeMap<u32, RankEndpoints>>,
+    /// Per-DP-rank hosts for multi-node workers on the scalar fallback path;
+    /// empty falls back to [`Self::host`]. `rank_endpoints` stays authoritative.
+    pub dp_rank_hosts: Vec<String>,
 }
 
 impl EventConfig {
+    /// Host the router should dial for `dp_rank`: uses `dp_rank_hosts[dp_rank]`
+    /// when present and non-empty, otherwise falls back to [`Self::host`].
+    pub fn host_for_rank(&self, dp_rank: u32) -> &str {
+        self.dp_rank_hosts
+            .get(dp_rank as usize)
+            .filter(|h| !h.is_empty())
+            .map(String::as_str)
+            .unwrap_or(self.host.as_str())
+    }
+
     /// Whether this worker advertises a complete, dialable load stream.
     /// Gates both the load subscriber and the load-rank bookkeeping, so a
     /// worker can never be expected to report load on a stream nothing
@@ -122,7 +135,7 @@ impl EventConfig {
             Some(ranks) => ranks.get(&dp_rank).and_then(|r| pick(r).clone()),
             None => {
                 let port = u16::try_from(u32::from(port_base?).saturating_add(dp_rank)).ok()?;
-                Some(format_tcp_endpoint(&self.host, port))
+                Some(format_tcp_endpoint(self.host_for_rank(dp_rank), port))
             }
         }
     }
@@ -419,6 +432,7 @@ mod tests {
                 dp_size: 2,
                 is_bigram: false,
                 rank_endpoints: None,
+                dp_rank_hosts: Vec::new(),
             })
         );
     }

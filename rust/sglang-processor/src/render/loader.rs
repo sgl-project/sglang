@@ -15,8 +15,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    ChatFormatter, GLM53_IMAGE_TOKEN, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
+    is_step3p5, preserve_messages, prints_arguments_as_xml, takes_content_parts,
 };
 
 pub fn load_chat_formatter(
@@ -182,6 +182,9 @@ impl ChatFormatter {
             Self::Glm53 {
                 formatter,
                 message_context,
+                has_image_placeholder: config["chat_template"]
+                    .as_str()
+                    .is_some_and(|template| template.contains(GLM53_IMAGE_TOKEN)),
             }
         } else if minimax_m3 {
             Self::MiniMaxM3 {

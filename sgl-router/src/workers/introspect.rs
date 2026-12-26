@@ -358,6 +358,23 @@ fn resolve_disaggregation_role(
     }
 }
 
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(
+        host,
+        "*" | "0.0.0.0" | "::" | "[::]" | "::ffff:0.0.0.0" | "[::ffff:0.0.0.0]"
+    )
+}
+
+/// Bracket bare IPv6 literals so callers can splice `tcp://{host}:{port}`.
+fn normalize_event_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.parse::<Ipv6Addr>().is_ok() {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Substitute a wildcard bind host (`*`, `0.0.0.0`, `::`, `[::]`) with
 /// the host parsed from the worker URL — the router has to connect to
 /// a routable address.  An unparsable worker URL leaves the host
@@ -373,10 +390,8 @@ pub(crate) fn resolve_event_config(
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned));
     let allow_loopback = worker_host.as_deref().is_some_and(is_loopback_host);
-    let host = if matches!(
-        block.endpoint_host.as_str(),
-        "*" | "0.0.0.0" | "::" | "[::]" | "::ffff:0.0.0.0" | "[::ffff:0.0.0.0]"
-    ) {
+    let endpoint_is_wildcard = is_wildcard_host(block.endpoint_host.as_str());
+    let host = if endpoint_is_wildcard {
         match worker_host {
             Some(h) => h,
             None => {
@@ -388,7 +403,31 @@ pub(crate) fn resolve_event_config(
             }
         }
     } else {
-        block.endpoint_host
+        normalize_event_host(&block.endpoint_host)
+    };
+    let dp_rank_hosts = match block.dp_rank_hosts {
+        Some(raw_hosts) if endpoint_is_wildcard && !raw_hosts.is_empty() => {
+            if raw_hosts.len() != block.dp_size as usize {
+                warn!(
+                    worker_url = %worker_url,
+                    dp_size = block.dp_size,
+                    dp_rank_hosts_len = raw_hosts.len(),
+                    "introspect: dp_rank_hosts length disagrees with dp_size; missing ranks fall back to default host"
+                );
+            }
+            raw_hosts
+                .into_iter()
+                .map(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || is_wildcard_host(trimmed) {
+                        host.clone()
+                    } else {
+                        normalize_event_host(trimmed)
+                    }
+                })
+                .collect()
+        }
+        _ => Vec::new(),
     };
     let rank_endpoints = block
         .rank_endpoints
@@ -404,6 +443,7 @@ pub(crate) fn resolve_event_config(
         dp_size: block.dp_size,
         is_bigram,
         rank_endpoints,
+        dp_rank_hosts,
     }
 }
 
@@ -619,6 +659,10 @@ pub(crate) struct KvEventsBlock {
     pub load_topic: Option<String>,
     #[serde(default)]
     pub replay_endpoint_port_base: Option<u16>,
+    /// Per-DP-rank hosts when publishing ranks span multiple nodes (indexed
+    /// by `dp_rank`). Absent or null on single-node workers and older engines.
+    #[serde(default)]
+    pub dp_rank_hosts: Option<Vec<String>>,
     pub block_size: u32,
     pub dp_size: u32,
     /// Authoritative per-rank concrete endpoints for multi-node engines.
@@ -838,6 +882,83 @@ mod tests {
         let got = fast_introspector().fetch(&url).await;
         let cfg = got.event_config.expect("kv_events present");
         assert_eq!(cfg.host, "127.0.0.1");
+        assert!(cfg.dp_rank_hosts.is_empty());
+        assert_eq!(cfg.host_for_rank(0), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn fetch_resolves_per_dp_rank_hosts_and_fallbacks() {
+        let (url, _shutdown) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "*",
+                "endpoint_port_base": 34720,
+                "load_endpoint_port_base": 34728,
+                "load_topic": "load",
+                "replay_endpoint_port_base": 34721,
+                "dp_rank_hosts": ["192.0.2.9", "fd00::2", "[fd00::3]", "*", ""],
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 6,
+            }
+        }))
+        .await;
+        let cfg = fast_introspector()
+            .fetch(&url)
+            .await
+            .event_config
+            .expect("kv_events present");
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.host_for_rank(0), "192.0.2.9");
+        assert_eq!(cfg.host_for_rank(1), "[fd00::2]");
+        assert_eq!(cfg.host_for_rank(2), "[fd00::3]");
+        assert_eq!(cfg.host_for_rank(3), "127.0.0.1");
+        assert_eq!(cfg.host_for_rank(4), "127.0.0.1");
+        assert_eq!(cfg.host_for_rank(5), "127.0.0.1");
+
+        let (url_explicit, _s2) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "198.51.100.3",
+                "endpoint_port_base": 6000,
+                "dp_rank_hosts": ["192.0.2.9", "192.0.2.23"],
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 2,
+            }
+        }))
+        .await;
+        let cfg_explicit = fast_introspector()
+            .fetch(&url_explicit)
+            .await
+            .event_config
+            .expect("kv_events present");
+        assert_eq!(cfg_explicit.host, "198.51.100.3");
+        assert!(cfg_explicit.dp_rank_hosts.is_empty());
+        assert_eq!(cfg_explicit.host_for_rank(1), "198.51.100.3");
+
+        let (url_null, _s3) = spawn_fake_worker(json!({
+            "served_model_name": "m",
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "*",
+                "endpoint_port_base": 5557,
+                "dp_rank_hosts": null,
+                "topic": "",
+                "block_size": 64,
+                "dp_size": 2,
+            }
+        }))
+        .await;
+        let cfg_null = fast_introspector()
+            .fetch(&url_null)
+            .await
+            .event_config
+            .expect("kv_events present");
+        assert!(cfg_null.dp_rank_hosts.is_empty());
+        assert_eq!(cfg_null.host_for_rank(1), "127.0.0.1");
     }
 
     #[tokio::test]
