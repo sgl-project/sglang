@@ -139,6 +139,9 @@ def select_verify_intermediate_state_indices(
         return request_scratch_rows
     if not pp_spec_stable_rows_enabled():
         return default_indices
+    # Evaluate a callable mask only when it is used.
+    if callable(valid):
+        valid = valid()
 
     import torch
 
