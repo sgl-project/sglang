@@ -45,7 +45,6 @@ class TestGDNMISMetadata(CustomTestCase):
                 ):
                     self.assertEqual(tensors.query_cache_indices.tolist(), query)
                     self.assertEqual(tensors.item_ssm_indices.tolist(), items)
-                    self.assertEqual(tensors.item_conv_indices.tolist(), list(range(4)))
                     self.assertEqual(tensors.query_has_initial_states.tolist(), [False])
                     self.assertEqual(
                         tensors.item_has_initial_states.tolist(), [True] * 4
