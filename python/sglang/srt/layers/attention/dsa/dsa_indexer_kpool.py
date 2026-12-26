@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     rotate_activation,
 )
 from sglang.srt.layers.attention.dsa import indexer_head_gate as _indexer_head_gate
+from sglang.srt.layers.attention.dsa import h89_iq as _h89_iq
 from sglang.srt.layers.attention.dsa import indexer_qpath_fused as _indexer_qpath
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -1995,11 +1996,15 @@ class IndexerKPool(MultiPlatformOp):
         side.wait_stream(cur)
         gate.wait_stream(cur)
         pre = {}
-        with torch.cuda.stream(side):
-            pre["head_weights"] = self._project_and_scale_head_gates(x)
-            ev = torch.cuda.Event()
-            ev.record(side)
-            pre["ev_hg"] = ev
+        if _h89_iq.enabled():
+            # H89 IQ computes the head gate inside the q-path kernel
+            pre["head_weights"], pre["ev_hg"] = None, None
+        else:
+            with torch.cuda.stream(side):
+                pre["head_weights"] = self._project_and_scale_head_gates(x)
+                ev = torch.cuda.Event()
+                ev.record(side)
+                pre["ev_hg"] = ev
         with torch.cuda.stream(gate):
             pre["gate_score"] = F.linear(x, self.index_kpool_compress_gate)
         if self.h26_k_stream is not None:
@@ -2068,9 +2073,14 @@ class IndexerKPool(MultiPlatformOp):
         meta_s.wait_stream(cur)
 
         # wq_b heads the critical q chain: captured first, it keeps the main lane in the graph
-        with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
-            query, _ = self.wq_b(q_lora)
-            query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+        use_iq = _h89_iq.usable(self, x, q_lora) and (pre_x is None or pre_x["head_weights"] is None)
+        if use_iq:
+            # H89 IQ: wq_b + head gate + fused q path in one launch (no side-stream head gate, no join)
+            q_fp8, _, weights = _h89_iq.iq(self, x, q_lora)
+        else:
+            with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
+                query, _ = self.wq_b(q_lora)
+                query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
         if _H26_ABSORB_AFTER_WQB and kstream is not alt:
             # alt (free of the k chain when it is prelaunched) carries the absorb chain captured after the
             # indexer: hold it until wq_b is done, so q_b does not share the SMs with wq_b
@@ -2080,6 +2090,16 @@ class IndexerKPool(MultiPlatformOp):
 
         if pre_x is not None:
             head_weights, ev_hg, gate_score = pre_x["head_weights"], pre_x["ev_hg"], pre_x["gate_score"]
+            if head_weights is None and not use_iq:
+                # prelaunch skipped the head gate for IQ but IQ cannot run on this input
+                with torch.cuda.stream(side):
+                    head_weights = self._project_and_scale_head_gates(x)
+                    ev_hg = torch.cuda.Event()
+                    ev_hg.record(side)
+        elif use_iq:
+            head_weights, ev_hg = None, None
+            with torch.cuda.stream(gate):
+                gate_score = F.linear(x, self.index_kpool_compress_gate)
         else:
             with torch.cuda.stream(side):
                 head_weights = self._project_and_scale_head_gates(x)
@@ -2121,13 +2141,14 @@ class IndexerKPool(MultiPlatformOp):
         with torch.cuda.stream(meta_s):
             pre = self._h26_topk_meta(forward_batch, metadata)
 
-        cur.wait_event(ev_hg)
-        q_fp8, _, weights = _indexer_qpath.fused_indexer_qpath(
-            query.contiguous(),
-            head_weights,
-            self.softmax_scale,
-            self.scale_fmt is not None,
-        )
+        if not use_iq:
+            cur.wait_event(ev_hg)
+            q_fp8, _, weights = _indexer_qpath.fused_indexer_qpath(
+                query.contiguous(),
+                head_weights,
+                self.softmax_scale,
+                self.scale_fmt is not None,
+            )
         cur.wait_stream(kstream)
         cur.wait_stream(side)
         cur.wait_stream(gate)
