@@ -130,11 +130,11 @@ void flash_attn_kernel_impl(
     int k_strideH,
     int v_strideN,
     int v_strideH,
+    int o_strideM,
+    int o_strideH,
     float sm_scale,
     size_t buffer_size_per_thread,
     bool causal) {
-  const int o_strideM = num_heads * head_size_v;
-  const int o_strideH = head_size_v;
   const int padded_head_size = (head_size + 15) & ~15;
   const int padded_head_size_v = (head_size_v + 15) & ~15;
   const bool pad_d = (head_size != padded_head_size);
@@ -449,12 +449,12 @@ void flash_attn_split_kv_impl(
     int k_strideH,
     int v_strideN,
     int v_strideH,
+    int o_strideM,
+    int o_strideH,
     float sm_scale,
     size_t buffer_size_per_thread,
     int num_splits,
     bool causal) {
-  const int o_strideM = num_heads * head_size_v;
-  const int o_strideH = head_size_v;
   const int padded_head_size = (head_size + 15) & ~15;
   const int padded_head_size_v = (head_size_v + 15) & ~15;
   const bool pad_d = (head_size != padded_head_size);
@@ -838,7 +838,7 @@ at::Tensor flash_attn_varlen_func(
   at::Tensor out;
   if (out_opt.has_value()) {
     out = out_opt.value();
-    CHECK_INPUT(out);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(out);
     CHECK_DIM(3, out);
     CHECK_EQ(out.size(0), num_tokens);
     CHECK_EQ(out.size(1), num_heads);
@@ -847,6 +847,8 @@ at::Tensor flash_attn_varlen_func(
   } else {
     out = at::empty({num_tokens, num_heads, head_size_v}, q.options());
   }
+  int o_strideM = out.stride(0);
+  int o_strideH = out.stride(1);
 
   if (num_seqs == 0 || num_tokens == 0) {
     return out;
@@ -889,199 +891,203 @@ at::Tensor flash_attn_varlen_func(
 
   // Adaptive L1/L2 tiling: keep per-thread s_i + v_prime well inside L1D/L2
   // while exposing enough (batch * num_heads * MB) tasks to saturate all cores.
-#define LAUNCH_FLASH_ATTN_KERNEL(BLOCK_M, BLOCK_N)                                                                   \
-  do {                                                                                                               \
-    int total_q_blocks = 0;                                                                                          \
-    int total_kv_blocks = 0;                                                                                         \
-    int64_t total_kv_padded_tokens = 0;                                                                              \
-    if (is_varlen) {                                                                                                 \
-      for (int bs = 0; bs < num_seqs; ++bs) {                                                                        \
-        const int32_t sq = cu_q_ptr[bs + 1] - cu_q_ptr[bs];                                                          \
-        const int32_t sk = cu_k_ptr[bs + 1] - cu_k_ptr[bs];                                                          \
-        TORCH_CHECK(sq <= max_seqlen_q && sk <= max_seqlen_k);                                                       \
-        total_q_blocks += div_up(sq, BLOCK_M);                                                                       \
-        total_kv_blocks += div_up(sk, BLOCK_N);                                                                      \
-        total_kv_padded_tokens += (static_cast<int64_t>(sk) + 15) & ~int64_t(15);                                    \
-      }                                                                                                              \
-    } else {                                                                                                         \
-      total_q_blocks = num_seqs * div_up<int>(max_seqlen_q, BLOCK_M);                                                \
-      total_kv_blocks = num_seqs * div_up<int>(max_seqlen_k, BLOCK_N);                                               \
-      total_kv_padded_tokens = static_cast<int64_t>(num_seqs) * ((max_seqlen_k + 15) & ~int64_t(15));                \
-    }                                                                                                                \
-                                                                                                                     \
-    /* Cost model for global K/V prepacking: effective_reuse = Q-block x GQA-group visits per KV block. */           \
-    const int padded_head_size = (head_size + 15) & ~15;                                                             \
-    const int padded_head_size_v = (head_size_v + 15) & ~15;                                                         \
-    const bool pad_d = (head_size != padded_head_size);                                                              \
-    const int total_q_tasks = total_q_blocks * num_heads;                                                            \
-    const int kv_blocks_per_seq = (!is_varlen && max_seqlen_k > 512) ? div_up<int>(max_seqlen_k, BLOCK_N) : 0;       \
-    const int num_splits = (!is_varlen && max_seqlen_k > 512 && total_q_tasks > 0 && total_q_tasks < num_threads)    \
-                               ? std::min({num_threads / total_q_tasks, kv_blocks_per_seq, num_threads})             \
-                               : 1;                                                                                  \
-    if (num_splits >= 2) {                                                                                           \
-      const size_t k_pe = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size;             \
-      const size_t v_pe = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size_v;           \
-      const size_t prepack_sz = (k_pe + v_pe) * sizeof(uint16_t);                                                    \
-      if (prepack_sz <= kMaxPrepackBytes) {                                                                          \
-        const size_t sz =                                                                                            \
-            per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(padded_head_size, padded_head_size_v, pad_d, true);            \
-        const int64_t num_rows_splits = static_cast<int64_t>(num_seqs) * num_heads * max_seqlen_q * num_splits;      \
-        cpu::Workspace ws;                                                                                           \
-        const size_t off_buf = ws.reserve_bytes(static_cast<size_t>(num_threads) * sz);                              \
-        const size_t off_kp = ws.reserve_bytes(k_pe * sizeof(uint16_t));                                             \
-        const size_t off_vp = ws.reserve_bytes(v_pe * sizeof(uint16_t));                                             \
-        const size_t off_po = ws.reserve<float>(num_rows_splits * padded_head_size_v);                               \
-        const size_t off_pm = ws.reserve<float>(num_rows_splits);                                                    \
-        const size_t off_pl = ws.reserve<float>(num_rows_splits);                                                    \
-        ws.allocate();                                                                                               \
-        AT_DISPATCH_REDUCED_FLOATING_TYPES(q.scalar_type(), "flash_attn_varlen_func_split_kv", [&] {                 \
-          flash_attn_split_kv_impl<scalar_t, BLOCK_M, BLOCK_N>(                                                      \
-              out.data_ptr<scalar_t>(),                                                                              \
-              q.data_ptr<scalar_t>(),                                                                                \
-              k.data_ptr<scalar_t>(),                                                                                \
-              v.data_ptr<scalar_t>(),                                                                                \
-              ws.ptr<void>(off_buf),                                                                                 \
-              ws.ptr<scalar_t>(off_kp),                                                                              \
-              ws.ptr<scalar_t>(off_vp),                                                                              \
-              ws.ptr<float>(off_po),                                                                                 \
-              ws.ptr<float>(off_pm),                                                                                 \
-              ws.ptr<float>(off_pl),                                                                                 \
-              static_cast<int>(max_seqlen_q),                                                                        \
-              static_cast<int>(max_seqlen_k),                                                                        \
-              num_seqs,                                                                                              \
-              num_heads,                                                                                             \
-              num_heads_kv,                                                                                          \
-              head_size,                                                                                             \
-              head_size_v,                                                                                           \
-              q_strideM,                                                                                             \
-              q_strideH,                                                                                             \
-              k_strideN,                                                                                             \
-              k_strideH,                                                                                             \
-              v_strideN,                                                                                             \
-              v_strideH,                                                                                             \
-              _sm_scale,                                                                                             \
-              sz,                                                                                                    \
-              num_splits,                                                                                            \
-              causal);                                                                                               \
-        });                                                                                                          \
-        break;                                                                                                       \
-      }                                                                                                              \
-    }                                                                                                                \
-                                                                                                                     \
-    const double avg_mb = static_cast<double>(total_q_blocks) / std::max(num_seqs, 1);                               \
-    const double effective_reuse = causal ? 0.5 * (avg_mb + 1.0) * num_groups : avg_mb * num_groups;                 \
-    const size_t k_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size;     \
-    const size_t v_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size_v;   \
-    const size_t prepack_bytes = (k_packed_elems + v_packed_elems) * sizeof(uint16_t);                               \
-    const bool use_prepack = (effective_reuse >= 2.0) && (max_seqlen_k > 64) && (prepack_bytes <= kMaxPrepackBytes); \
-                                                                                                                     \
-    const bool alloc_q_buf = pad_d || (q_strideM > padded_head_size);                                                \
-    const size_t sz =                                                                                                \
-        per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(padded_head_size, padded_head_size_v, alloc_q_buf, use_prepack);   \
-    cpu::Workspace ws;                                                                                               \
-    /* 1. M-invariant per-thread scratch first (64B aligned, NUMA first-touch) */                                    \
-    const size_t off_buf = ws.reserve_bytes(static_cast<size_t>(num_threads) * sz);                                  \
-    /* 2. M-dependent metadata & prepacked K/V buffers second */                                                     \
-    size_t off_q_idx = 0;                                                                                            \
-    size_t off_q_cost = 0;                                                                                           \
-    size_t off_kv_idx = 0;                                                                                           \
-    size_t off_kv_off = 0;                                                                                           \
-    size_t off_kp = 0;                                                                                               \
-    size_t off_vp = 0;                                                                                               \
-    if (is_varlen) {                                                                                                 \
-      off_q_idx = ws.reserve<int32_t>(static_cast<int64_t>(total_q_blocks) * 2);                                     \
-      off_q_cost = ws.reserve<int64_t>(static_cast<int64_t>(total_q_blocks) + 1);                                    \
-      if (use_prepack) {                                                                                             \
-        off_kv_idx = ws.reserve<int32_t>(static_cast<int64_t>(total_kv_blocks) * 2);                                 \
-        off_kv_off = ws.reserve<int64_t>(num_seqs);                                                                  \
-      }                                                                                                              \
-    }                                                                                                                \
-    if (use_prepack) {                                                                                               \
-      off_kp = ws.reserve_bytes(k_packed_elems * sizeof(uint16_t));                                                  \
-      off_vp = ws.reserve_bytes(v_packed_elems * sizeof(uint16_t));                                                  \
-    }                                                                                                                \
-    ws.allocate();                                                                                                   \
-                                                                                                                     \
-    void* buffer_ptr = ws.ptr<void>(off_buf);                                                                        \
-    int32_t* q_indices_ptr = is_varlen ? ws.ptr<int32_t>(off_q_idx) : nullptr;                                       \
-    int64_t* q_prefix_cost_ptr = is_varlen ? ws.ptr<int64_t>(off_q_cost) : nullptr;                                  \
-    int32_t* kv_indices_ptr = (is_varlen && use_prepack) ? ws.ptr<int32_t>(off_kv_idx) : nullptr;                    \
-    int64_t* kv_seq_offsets_ptr = (is_varlen && use_prepack) ? ws.ptr<int64_t>(off_kv_off) : nullptr;                \
-                                                                                                                     \
-    if (is_varlen) {                                                                                                 \
-      int q_idx = 0;                                                                                                 \
-      int kv_idx = 0;                                                                                                \
-      int64_t kv_off = 0;                                                                                            \
-      q_prefix_cost_ptr[0] = 0;                                                                                      \
-      for (int32_t bs = 0; bs < num_seqs; ++bs) {                                                                    \
-        const int32_t sq = cu_q_ptr[bs + 1] - cu_q_ptr[bs];                                                          \
-        const int32_t sk = cu_k_ptr[bs + 1] - cu_k_ptr[bs];                                                          \
-        const int32_t q_blocks = div_up(sq, BLOCK_M);                                                                \
-        const int32_t causal_off = sk - sq;                                                                          \
-        for (int32_t off = 0; off < q_blocks; ++off) {                                                               \
-          const int32_t mb_off = causal ? ((off & 1) ? (q_blocks - 1 - (off >> 1)) : (off >> 1)) : off;              \
-          const int32_t m_start = mb_off * BLOCK_M;                                                                  \
-          const int32_t m_len = std::min<int32_t>(BLOCK_M, sq - m_start);                                            \
-          const int32_t n_keys =                                                                                     \
-              causal ? std::max<int32_t>(0, std::min<int32_t>(m_start + m_len + causal_off, sk)) : sk;               \
-          q_indices_ptr[q_idx * 2 + 0] = bs;                                                                         \
-          q_indices_ptr[q_idx * 2 + 1] = mb_off;                                                                     \
-          q_prefix_cost_ptr[q_idx + 1] =                                                                             \
-              q_prefix_cost_ptr[q_idx] + static_cast<int64_t>(m_len) * std::max(n_keys, 16);                         \
-          ++q_idx;                                                                                                   \
-        }                                                                                                            \
-        if (use_prepack) {                                                                                           \
-          const int32_t kv_blocks = div_up(sk, BLOCK_N);                                                             \
-          kv_seq_offsets_ptr[bs] = kv_off;                                                                           \
-          kv_off += (static_cast<int64_t>(sk) + 15) & ~int64_t(15);                                                  \
-          for (int32_t off = 0; off < kv_blocks; ++off) {                                                            \
-            kv_indices_ptr[kv_idx * 2 + 0] = bs;                                                                     \
-            kv_indices_ptr[kv_idx * 2 + 1] = off;                                                                    \
-            ++kv_idx;                                                                                                \
-          }                                                                                                          \
-        }                                                                                                            \
-      }                                                                                                              \
-    }                                                                                                                \
-                                                                                                                     \
-    AT_DISPATCH_REDUCED_FLOATING_TYPES(q.scalar_type(), "flash_attn_varlen_func", [&] {                              \
-      scalar_t* kp_ptr = use_prepack ? ws.ptr<scalar_t>(off_kp) : nullptr;                                           \
-      scalar_t* vp_ptr = use_prepack ? ws.ptr<scalar_t>(off_vp) : nullptr;                                           \
-      AT_DISPATCH_BOOL2(is_varlen, IS_VARLEN, use_prepack, USE_PREPACK, [&] {                                        \
-        flash_attn_kernel_impl<scalar_t, BLOCK_M, BLOCK_N, IS_VARLEN, USE_PREPACK>(                                  \
-            out.data_ptr<scalar_t>(),                                                                                \
-            q.data_ptr<scalar_t>(),                                                                                  \
-            k.data_ptr<scalar_t>(),                                                                                  \
-            v.data_ptr<scalar_t>(),                                                                                  \
-            cu_q_ptr,                                                                                                \
-            cu_k_ptr,                                                                                                \
-            buffer_ptr,                                                                                              \
-            q_indices_ptr,                                                                                           \
-            q_prefix_cost_ptr,                                                                                       \
-            kv_indices_ptr,                                                                                          \
-            kv_seq_offsets_ptr,                                                                                      \
-            kp_ptr,                                                                                                  \
-            vp_ptr,                                                                                                  \
-            total_q_blocks,                                                                                          \
-            total_kv_blocks,                                                                                         \
-            total_kv_padded_tokens,                                                                                  \
-            static_cast<int>(max_seqlen_q),                                                                          \
-            static_cast<int>(max_seqlen_k),                                                                          \
-            num_seqs,                                                                                                \
-            num_heads,                                                                                               \
-            num_heads_kv,                                                                                            \
-            head_size,                                                                                               \
-            head_size_v,                                                                                             \
-            q_strideM,                                                                                               \
-            q_strideH,                                                                                               \
-            k_strideN,                                                                                               \
-            k_strideH,                                                                                               \
-            v_strideN,                                                                                               \
-            v_strideH,                                                                                               \
-            _sm_scale,                                                                                               \
-            sz,                                                                                                      \
-            causal);                                                                                                 \
-      });                                                                                                            \
-    });                                                                                                              \
+#define LAUNCH_FLASH_ATTN_KERNEL(BLOCK_M, BLOCK_N)                                                                     \
+  do {                                                                                                                 \
+    int total_q_blocks = 0;                                                                                            \
+    int total_kv_blocks = 0;                                                                                           \
+    int64_t total_kv_padded_tokens = 0;                                                                                \
+    if (is_varlen) {                                                                                                   \
+      for (int bs = 0; bs < num_seqs; ++bs) {                                                                          \
+        const int32_t sq = cu_q_ptr[bs + 1] - cu_q_ptr[bs];                                                            \
+        const int32_t sk = cu_k_ptr[bs + 1] - cu_k_ptr[bs];                                                            \
+        TORCH_CHECK(sq <= max_seqlen_q && sk <= max_seqlen_k);                                                         \
+        total_q_blocks += div_up(sq, BLOCK_M);                                                                         \
+        total_kv_blocks += div_up(sk, BLOCK_N);                                                                        \
+        total_kv_padded_tokens += (static_cast<int64_t>(sk) + 15) & ~int64_t(15);                                      \
+      }                                                                                                                \
+    } else {                                                                                                           \
+      total_q_blocks = num_seqs * div_up<int>(max_seqlen_q, BLOCK_M);                                                  \
+      total_kv_blocks = num_seqs * div_up<int>(max_seqlen_k, BLOCK_N);                                                 \
+      total_kv_padded_tokens = static_cast<int64_t>(num_seqs) * ((max_seqlen_k + 15) & ~int64_t(15));                  \
+    }                                                                                                                  \
+                                                                                                                       \
+    /* Cost model for global K/V prepacking: effective_reuse = Q-block x GQA-group visits per KV block. */             \
+    const int padded_head_size = (head_size + 15) & ~15;                                                               \
+    const int padded_head_size_v = (head_size_v + 15) & ~15;                                                           \
+    const bool pad_d = (head_size != padded_head_size);                                                                \
+    const int total_q_tasks = total_q_blocks * num_heads;                                                              \
+    const int kv_blocks_per_seq = (!is_varlen && max_seqlen_k > 512) ? div_up<int>(max_seqlen_k, BLOCK_N) : 0;         \
+    const int auto_num_splits = (!is_varlen && max_seqlen_k > 512 && total_q_tasks > 0 && total_q_tasks < num_threads) \
+                                    ? std::min({num_threads / total_q_tasks, kv_blocks_per_seq, num_threads})          \
+                                    : 1;                                                                               \
+    if (auto_num_splits >= 2) {                                                                                        \
+      const size_t k_pe = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size;               \
+      const size_t v_pe = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size_v;             \
+      const size_t prepack_sz = (k_pe + v_pe) * sizeof(uint16_t);                                                      \
+      if (prepack_sz <= kMaxPrepackBytes) {                                                                            \
+        const size_t sz =                                                                                              \
+            per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(padded_head_size, padded_head_size_v, pad_d, true);              \
+        const int64_t num_rows_splits = static_cast<int64_t>(num_seqs) * num_heads * max_seqlen_q * auto_num_splits;   \
+        cpu::Workspace ws;                                                                                             \
+        const size_t off_buf = ws.reserve_bytes(static_cast<size_t>(num_threads) * sz);                                \
+        const size_t off_kp = ws.reserve_bytes(k_pe * sizeof(uint16_t));                                               \
+        const size_t off_vp = ws.reserve_bytes(v_pe * sizeof(uint16_t));                                               \
+        const size_t off_po = ws.reserve<float>(num_rows_splits * padded_head_size_v);                                 \
+        const size_t off_pm = ws.reserve<float>(num_rows_splits);                                                      \
+        const size_t off_pl = ws.reserve<float>(num_rows_splits);                                                      \
+        ws.allocate();                                                                                                 \
+        AT_DISPATCH_REDUCED_FLOATING_TYPES(q.scalar_type(), "flash_attn_varlen_func_split_kv", [&] {                   \
+          flash_attn_split_kv_impl<scalar_t, BLOCK_M, BLOCK_N>(                                                        \
+              out.data_ptr<scalar_t>(),                                                                                \
+              q.data_ptr<scalar_t>(),                                                                                  \
+              k.data_ptr<scalar_t>(),                                                                                  \
+              v.data_ptr<scalar_t>(),                                                                                  \
+              ws.ptr<void>(off_buf),                                                                                   \
+              ws.ptr<scalar_t>(off_kp),                                                                                \
+              ws.ptr<scalar_t>(off_vp),                                                                                \
+              ws.ptr<float>(off_po),                                                                                   \
+              ws.ptr<float>(off_pm),                                                                                   \
+              ws.ptr<float>(off_pl),                                                                                   \
+              static_cast<int>(max_seqlen_q),                                                                          \
+              static_cast<int>(max_seqlen_k),                                                                          \
+              num_seqs,                                                                                                \
+              num_heads,                                                                                               \
+              num_heads_kv,                                                                                            \
+              head_size,                                                                                               \
+              head_size_v,                                                                                             \
+              q_strideM,                                                                                               \
+              q_strideH,                                                                                               \
+              k_strideN,                                                                                               \
+              k_strideH,                                                                                               \
+              v_strideN,                                                                                               \
+              v_strideH,                                                                                               \
+              o_strideM,                                                                                               \
+              o_strideH,                                                                                               \
+              _sm_scale,                                                                                               \
+              sz,                                                                                                      \
+              auto_num_splits,                                                                                         \
+              causal);                                                                                                 \
+        });                                                                                                            \
+        break;                                                                                                         \
+      }                                                                                                                \
+    }                                                                                                                  \
+                                                                                                                       \
+    const double avg_mb = static_cast<double>(total_q_blocks) / std::max(num_seqs, 1);                                 \
+    const double effective_reuse = causal ? 0.5 * (avg_mb + 1.0) * num_groups : avg_mb * num_groups;                   \
+    const size_t k_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size;       \
+    const size_t v_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size_v;     \
+    const size_t prepack_bytes = (k_packed_elems + v_packed_elems) * sizeof(uint16_t);                                 \
+    const bool use_prepack = (effective_reuse >= 2.0) && (max_seqlen_k > 64) && (prepack_bytes <= kMaxPrepackBytes);   \
+                                                                                                                       \
+    const bool alloc_q_buf = pad_d || (q_strideM > padded_head_size);                                                  \
+    const size_t sz =                                                                                                  \
+        per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(padded_head_size, padded_head_size_v, alloc_q_buf, use_prepack);     \
+    cpu::Workspace ws;                                                                                                 \
+    /* 1. M-invariant per-thread scratch first (64B aligned, NUMA first-touch) */                                      \
+    const size_t off_buf = ws.reserve_bytes(static_cast<size_t>(num_threads) * sz);                                    \
+    /* 2. M-dependent metadata & prepacked K/V buffers second */                                                       \
+    size_t off_q_idx = 0;                                                                                              \
+    size_t off_q_cost = 0;                                                                                             \
+    size_t off_kv_idx = 0;                                                                                             \
+    size_t off_kv_off = 0;                                                                                             \
+    size_t off_kp = 0;                                                                                                 \
+    size_t off_vp = 0;                                                                                                 \
+    if (is_varlen) {                                                                                                   \
+      off_q_idx = ws.reserve<int32_t>(static_cast<int64_t>(total_q_blocks) * 2);                                       \
+      off_q_cost = ws.reserve<int64_t>(static_cast<int64_t>(total_q_blocks) + 1);                                      \
+      if (use_prepack) {                                                                                               \
+        off_kv_idx = ws.reserve<int32_t>(static_cast<int64_t>(total_kv_blocks) * 2);                                   \
+        off_kv_off = ws.reserve<int64_t>(num_seqs);                                                                    \
+      }                                                                                                                \
+    }                                                                                                                  \
+    if (use_prepack) {                                                                                                 \
+      off_kp = ws.reserve_bytes(k_packed_elems * sizeof(uint16_t));                                                    \
+      off_vp = ws.reserve_bytes(v_packed_elems * sizeof(uint16_t));                                                    \
+    }                                                                                                                  \
+    ws.allocate();                                                                                                     \
+                                                                                                                       \
+    void* buffer_ptr = ws.ptr<void>(off_buf);                                                                          \
+    int32_t* q_indices_ptr = is_varlen ? ws.ptr<int32_t>(off_q_idx) : nullptr;                                         \
+    int64_t* q_prefix_cost_ptr = is_varlen ? ws.ptr<int64_t>(off_q_cost) : nullptr;                                    \
+    int32_t* kv_indices_ptr = (is_varlen && use_prepack) ? ws.ptr<int32_t>(off_kv_idx) : nullptr;                      \
+    int64_t* kv_seq_offsets_ptr = (is_varlen && use_prepack) ? ws.ptr<int64_t>(off_kv_off) : nullptr;                  \
+                                                                                                                       \
+    if (is_varlen) {                                                                                                   \
+      int q_idx = 0;                                                                                                   \
+      int kv_idx = 0;                                                                                                  \
+      int64_t kv_off = 0;                                                                                              \
+      q_prefix_cost_ptr[0] = 0;                                                                                        \
+      for (int32_t bs = 0; bs < num_seqs; ++bs) {                                                                      \
+        const int32_t sq = cu_q_ptr[bs + 1] - cu_q_ptr[bs];                                                            \
+        const int32_t sk = cu_k_ptr[bs + 1] - cu_k_ptr[bs];                                                            \
+        const int32_t q_blocks = div_up(sq, BLOCK_M);                                                                  \
+        const int32_t causal_off = sk - sq;                                                                            \
+        for (int32_t off = 0; off < q_blocks; ++off) {                                                                 \
+          const int32_t mb_off = causal ? ((off & 1) ? (q_blocks - 1 - (off >> 1)) : (off >> 1)) : off;                \
+          const int32_t m_start = mb_off * BLOCK_M;                                                                    \
+          const int32_t m_len = std::min<int32_t>(BLOCK_M, sq - m_start);                                              \
+          const int32_t n_keys =                                                                                       \
+              causal ? std::max<int32_t>(0, std::min<int32_t>(m_start + m_len + causal_off, sk)) : sk;                 \
+          q_indices_ptr[q_idx * 2 + 0] = bs;                                                                           \
+          q_indices_ptr[q_idx * 2 + 1] = mb_off;                                                                       \
+          q_prefix_cost_ptr[q_idx + 1] =                                                                               \
+              q_prefix_cost_ptr[q_idx] + static_cast<int64_t>(m_len) * std::max(n_keys, 16);                           \
+          ++q_idx;                                                                                                     \
+        }                                                                                                              \
+        if (use_prepack) {                                                                                             \
+          const int32_t kv_blocks = div_up(sk, BLOCK_N);                                                               \
+          kv_seq_offsets_ptr[bs] = kv_off;                                                                             \
+          kv_off += (static_cast<int64_t>(sk) + 15) & ~int64_t(15);                                                    \
+          for (int32_t off = 0; off < kv_blocks; ++off) {                                                              \
+            kv_indices_ptr[kv_idx * 2 + 0] = bs;                                                                       \
+            kv_indices_ptr[kv_idx * 2 + 1] = off;                                                                      \
+            ++kv_idx;                                                                                                  \
+          }                                                                                                            \
+        }                                                                                                              \
+      }                                                                                                                \
+    }                                                                                                                  \
+                                                                                                                       \
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(q.scalar_type(), "flash_attn_varlen_func", [&] {                                \
+      scalar_t* kp_ptr = use_prepack ? ws.ptr<scalar_t>(off_kp) : nullptr;                                             \
+      scalar_t* vp_ptr = use_prepack ? ws.ptr<scalar_t>(off_vp) : nullptr;                                             \
+      AT_DISPATCH_BOOL2(is_varlen, IS_VARLEN, use_prepack, USE_PREPACK, [&] {                                          \
+        flash_attn_kernel_impl<scalar_t, BLOCK_M, BLOCK_N, IS_VARLEN, USE_PREPACK>(                                    \
+            out.data_ptr<scalar_t>(),                                                                                  \
+            q.data_ptr<scalar_t>(),                                                                                    \
+            k.data_ptr<scalar_t>(),                                                                                    \
+            v.data_ptr<scalar_t>(),                                                                                    \
+            cu_q_ptr,                                                                                                  \
+            cu_k_ptr,                                                                                                  \
+            buffer_ptr,                                                                                                \
+            q_indices_ptr,                                                                                             \
+            q_prefix_cost_ptr,                                                                                         \
+            kv_indices_ptr,                                                                                            \
+            kv_seq_offsets_ptr,                                                                                        \
+            kp_ptr,                                                                                                    \
+            vp_ptr,                                                                                                    \
+            total_q_blocks,                                                                                            \
+            total_kv_blocks,                                                                                           \
+            total_kv_padded_tokens,                                                                                    \
+            static_cast<int>(max_seqlen_q),                                                                            \
+            static_cast<int>(max_seqlen_k),                                                                            \
+            num_seqs,                                                                                                  \
+            num_heads,                                                                                                 \
+            num_heads_kv,                                                                                              \
+            head_size,                                                                                                 \
+            head_size_v,                                                                                               \
+            q_strideM,                                                                                                 \
+            q_strideH,                                                                                                 \
+            k_strideN,                                                                                                 \
+            k_strideH,                                                                                                 \
+            v_strideN,                                                                                                 \
+            v_strideH,                                                                                                 \
+            o_strideM,                                                                                                 \
+            o_strideH,                                                                                                 \
+            _sm_scale,                                                                                                 \
+            sz,                                                                                                        \
+            causal);                                                                                                   \
+      });                                                                                                              \
+    });                                                                                                                \
   } while (0)
 
   if (max_seqlen_q <= 64) {

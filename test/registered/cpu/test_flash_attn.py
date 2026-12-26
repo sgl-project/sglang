@@ -312,6 +312,16 @@ class TestFlashAttn(CustomTestCase):
             out_ref, out, atol=precision[dtype], rtol=precision[dtype]
         )
 
+        # Non-contiguous (last-dim-contiguous) pre-allocated out view
+        out_backing = torch.full((64, 16, 64), -1.0, dtype=dtype)
+        out_view = out_backing[:, ::2, :]
+        out2 = flash_attn_varlen_func(q, k, v, cu, cu, out=out_view)
+        self.assertEqual(out2.data_ptr(), out_view.data_ptr())
+        torch.testing.assert_close(
+            out_ref, out_view, atol=precision[dtype], rtol=precision[dtype]
+        )
+        self.assertTrue((out_backing[:, 1::2, :] == -1.0).all())
+
         # Unsupported FA2/FA3 args raise RuntimeError at entry
         with self.assertRaises(RuntimeError):
             flash_attn_varlen_func(q, k, v, cu, cu, window_size=(16, 0))
@@ -432,6 +442,56 @@ class TestFlashAttn(CustomTestCase):
         )
         atol = rtol = precision[dtype]
         torch.testing.assert_close(out_ref, out, atol=atol, rtol=rtol)
+
+    @parametrize(
+        seqlen_q=[16, 65],  # 32x64 and 64x512 tiles
+        seqlen_k=[1024],
+        shape=[
+            (1, 1, 64, 64),
+            (2, 1, 192, 128),  # GQA + asymmetric D != Dv
+        ],
+        causal=[False, True],
+    )
+    def test_flash_attn_split_kv(self, seqlen_q, seqlen_k, shape, causal):
+        # Deterministically exercises flash_attn_split_kv_impl:
+        # fixed-length, max_seqlen_k > 512, total_q_tasks <= 4 < num_threads.
+        dtype = torch.bfloat16
+        num_heads, num_heads_kv, head_dim, head_dim_v = shape
+        cu_q = torch.tensor([0, seqlen_q], dtype=torch.int32)
+        cu_k = torch.tensor([0, seqlen_k], dtype=torch.int32)
+
+        q = torch.randn(seqlen_q, num_heads, head_dim, dtype=dtype)
+        k = torch.randn(seqlen_k, num_heads_kv, head_dim, dtype=dtype)
+        v = torch.randn(seqlen_k, num_heads_kv, head_dim_v, dtype=dtype)
+
+        out_ref = flash_attn_varlen_ref(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            is_causal=causal,
+            enable_gqa=num_heads != num_heads_kv,
+        )
+        out_backing = torch.full(
+            (seqlen_q, num_heads * 2, head_dim_v), -1.0, dtype=dtype
+        )
+        out_view = out_backing[:, ::2, :]
+        out = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_q,
+            cu_k,
+            max_seqlen_q=seqlen_q,
+            max_seqlen_k=seqlen_k,
+            causal=causal,
+            out=out_view,
+        )
+        self.assertEqual(out.data_ptr(), out_view.data_ptr())
+        atol = rtol = precision[dtype]
+        torch.testing.assert_close(out_ref, out, atol=atol, rtol=rtol)
+        self.assertTrue((out_backing[:, 1::2, :] == -1.0).all())
 
     def test_flash_attn_empty_input(self):
         dtype = torch.bfloat16
