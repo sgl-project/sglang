@@ -1,5 +1,6 @@
 """Unit tests for DeepSeekV41Detector (spaced DSML tags) -- no server, no model loading."""
 
+import itertools
 import json
 import unittest
 from typing import get_args
@@ -8,6 +9,7 @@ import xgrammar as xgr
 from xgrammar.structural_tag import JSONSchemaFormat
 from xgrammar.testing import _is_grammar_accept_string
 
+from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
@@ -219,6 +221,67 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
                     "[true, null, 2]", "invalid"
                 ),
             )
+        )
+
+    def _served_grammar(self, parameters):
+        """The grammar the backend compiles for one strict tool."""
+        tool = function_tool(name="f", parameters=parameters, strict=True)
+        _, tag = FunctionCallParser([tool], "deepseekv41").get_structure_constraint(
+            "required"
+        )
+        tag = json.loads(tag if isinstance(tag, str) else tag.model_dump_json())
+        XGrammarGrammarBackend._sanitize_structural_format(tag["format"])
+        return xgr.Grammar.from_structural_tag(json.dumps(tag))
+
+    def test_optional_parameters_stay_reachable_in_any_order(self):
+        values = {"n": 42, "b": True, "s1": "alpha", "s2": "beta"}
+        types = {"n": "integer", "b": "boolean", "s1": "string", "s2": "string"}
+
+        def accepts(grammar, keys):
+            output = self._render({key: values[key] for key in keys}, name="f")
+            return _is_grammar_accept_string(grammar, output)
+
+        for required in ([], ["s1"], ["s1", "s2"]):
+            grammar = self._served_grammar(
+                {
+                    "type": "object",
+                    "properties": {key: {"type": types[key]} for key in types},
+                    "required": required,
+                    "additionalProperties": False,
+                }
+            )
+            for size in range(len(types) + 1):
+                for keys in itertools.permutations(types, size):
+                    written = [key for key in keys if key in required]
+                    with self.subTest(required=required, keys=keys):
+                        self.assertEqual(accepts(grammar, keys), written == required)
+
+    def test_split_object_keeps_references_and_rejects_repeated_required(self):
+        grammar = self._served_grammar(
+            {
+                "type": "object",
+                "properties": {
+                    "child": {"$ref": "#/properties/node"},
+                    "node": {"$ref": "#/$defs/Node"},
+                },
+                "required": ["node"],
+                "additionalProperties": False,
+                "$defs": {
+                    "Node": {
+                        "type": "object",
+                        "properties": {"id": {"type": "integer"}},
+                        "required": ["id"],
+                        "additionalProperties": False,
+                    }
+                },
+            }
+        )
+        good = self._render({"node": {"id": 1}, "child": {"id": 2}}, name="f")
+        self.assertTrue(_is_grammar_accept_string(grammar, good))
+        bad = self._render({"node": {"id": 1}, "child": {"id": "x"}}, name="f")
+        self.assertFalse(_is_grammar_accept_string(grammar, bad))
+        self.assertFalse(
+            _is_grammar_accept_string(grammar, good.replace('"child"', '"node"'))
         )
 
     def test_dsv41_root_ref_structural_tag_accepts_json_nested_child(self):
