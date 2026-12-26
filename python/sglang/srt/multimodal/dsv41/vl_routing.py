@@ -172,12 +172,15 @@ def _finish_vision_topk(
     if num_token_non_padded is not None and (
         not padded_rows_masked or (use_mega_moe and config.num_shared_topk_slots)
     ):
-        # Keep _post_process_topk_ids' padded id: 0 on ROCm, where the AITER MoE
-        # kernels cannot index with -1. Mega MoE kernels skip -1.
+        # Padded rows get -1 (the default) unless this is ROCm without Mega MoE:
+        # the AITER MoE sorter indexes with the raw id, so -1 would read out of
+        # bounds. ROCm keeps the 0 that _post_process_topk_ids wrote; the padded
+        # weights are zeroed below. Mega MoE kernels skip -1.
+        padded_id = 0 if _is_hip and not use_mega_moe else -1
         _mask_topk_ids_padded_region(
             indices,
             num_token_non_padded,
-            fill_value=0 if _is_hip and not use_mega_moe else -1,
+            fill_value=padded_id,
         )
         _zero_topk_weights_padded_region(weights, num_token_non_padded)
     return weights, indices
