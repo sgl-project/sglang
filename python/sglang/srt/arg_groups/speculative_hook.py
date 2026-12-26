@@ -1933,6 +1933,12 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
 
 def _handle_ngram(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    # N-gram drafts come from a lookup, so they carry no draft probabilities.
+    if cfg.speculative_use_rejection_sampling:
+        raise ValueError(
+            "--speculative-use-rejection-sampling is only supported for "
+            "EAGLE / EAGLE3 / NEXTN, not speculative_algorithm=NGRAM."
+        )
     _disable_overlap_schedule_for_cpu(server_args)
 
     if cfg.max_running_requests is None:
@@ -2005,8 +2011,6 @@ def _handle_ngram(server_args: ServerArgs) -> None:
             raise ValueError(
                 "NGRAM on NPU does not support pipeline or context parallelism."
             )
-        if cfg.speculative_use_rejection_sampling:
-            raise ValueError("NGRAM on NPU does not support chain rejection sampling.")
 
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
