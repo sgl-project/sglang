@@ -115,7 +115,19 @@ class SequentialLoopExecution(Generic[_State]):
         return state
 
 
-class PlannedLayerList(torch.nn.ModuleList, Generic[_State]):
+class _PhysicalLayerList(torch.nn.ModuleList):
+    """Both execution paths keep checkpoint indices and expose plain slices."""
+
+    def physical(self, index: int) -> torch.nn.Module:
+        return super().__getitem__(index)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return torch.nn.ModuleList(list(self._modules.values())[index])
+        return self.physical(index)
+
+
+class PlannedLayerList(_PhysicalLayerList, Generic[_State]):
     """Physical decoder layers with an explicit, per-forward loop entry point."""
 
     def __init__(
@@ -134,11 +146,6 @@ class PlannedLayerList(torch.nn.ModuleList, Generic[_State]):
         self.loop_plan = plan
         self.execution = SequentialLoopExecution() if execution is None else execution
 
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return torch.nn.ModuleList(list(self._modules.values())[index])
-        return super().__getitem__(index)
-
     def run_loop(
         self,
         state: _State,
@@ -151,7 +158,7 @@ class PlannedLayerList(torch.nn.ModuleList, Generic[_State]):
 
         def run_visits(state, visits):
             for visit in visits:
-                state = run_layer(self[visit.layer_id], visit, state)
+                state = run_layer(self.physical(visit.layer_id), visit, state)
             return state
 
         def run_pass(state, pass_idx):
@@ -327,7 +334,7 @@ class _CallSignature:
         return args, {**kwargs, "hidden_states": hidden_states}
 
 
-class LoopedLayerList(torch.nn.ModuleList):
+class LoopedLayerList(_PhysicalLayerList):
     """A decoder stack's physical layers, with loop windows on some of them.
 
     Storage, module and parameter names, ``len``, iteration, ``named_modules``,
@@ -371,12 +378,9 @@ class LoopedLayerList(torch.nn.ModuleList):
             )
         return _CallSignature(signatures.pop())
 
-    def physical(self, index: int) -> torch.nn.Module:
-        return super().__getitem__(index)
-
     def __getitem__(self, idx):
         if isinstance(idx, slice):
-            return torch.nn.ModuleList(list(self._modules.values())[idx])
+            return super().__getitem__(idx)
         index = operator.index(idx)
         if index < 0:
             index += len(self)
