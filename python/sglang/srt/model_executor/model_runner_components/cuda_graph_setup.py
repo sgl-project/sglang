@@ -91,6 +91,31 @@ def _align_pipeline_layers(layers: list, layer_model) -> list:
     )
 
 
+class _SingleDecoderLayerView:
+    """A read-only ``layers`` view over a draft model's single ``decoder``.
+
+    DeepSeek-style MTP drafts (``DeepseekModelNextN`` and the GLM drafts built
+    on it) hold their one block as ``decoder``, at layer_id 0 of the draft's
+    own [0, 1) layer range, so the graph's layer_id-indexed lookups resolve to
+    it. Giving the model itself a ``layers`` attribute would change every other
+    ``hasattr(model, "layers")`` check, so the view exists only for capture.
+    """
+
+    def __init__(self, model: Any):
+        self._model = model
+        self.layers = [model.decoder]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+
+def _single_decoder_layer_view(layer_model: Any) -> Any:
+    decoder = getattr(layer_model, "decoder", None)
+    if decoder is None or not hasattr(decoder, "self_attn"):
+        return layer_model
+    return _SingleDecoderLayerView(layer_model)
+
+
 def has_standard_gqa_for_all_local_layers(
     *, attention_layer_count: int, start_layer: int, end_layer: int
 ) -> bool:
@@ -760,6 +785,9 @@ def capture_prefill_graph(
     layer_model = language_model
     while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
         layer_model = layer_model.model
+
+    if not hasattr(layer_model, "layers") and role == "draft":
+        layer_model = _single_decoder_layer_view(layer_model)
 
     if not hasattr(layer_model, "layers"):
         log_info_on_rank0(

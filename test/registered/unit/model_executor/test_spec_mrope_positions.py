@@ -17,7 +17,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 _CPU = types.SimpleNamespace(device=torch.device("cpu"))
 
 
-def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
+def _mrope_positions(*, positions, mm_inputs, verify_lens=None, seq_positions=None):
     layout = (
         None
         if verify_lens is None
@@ -37,7 +37,9 @@ def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
         multimodal_inputs=mm_inputs,
         spec_info=types.SimpleNamespace(positions=positions),
     )
-    ForwardBatch.compute_spec_mrope_positions(forward_batch, _CPU, batch)
+    ForwardBatch.compute_spec_mrope_positions(
+        forward_batch, _CPU, batch, seq_positions=seq_positions
+    )
     return forward_batch.mrope_positions
 
 
@@ -65,5 +67,16 @@ def test_multimodal_ragged_verify_adds_each_requests_delta():
     assert (mrope == expected).all()
 
 
+def test_explicit_seq_positions_preserves_ragged_verify_layout():
+    positions = torch.tensor([10, 11, 12, 20])
+    mrope = _mrope_positions(
+        positions=positions,
+        seq_positions=positions,
+        mm_inputs=[_image(-4), _image(5)],
+        verify_lens=[3, 1],
+    )
+    assert torch.equal(mrope, torch.tensor([[6, 7, 8, 25]] * 3))
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__]))

@@ -1115,7 +1115,13 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
     overrides: Dict[str, Any] = {}
     if get_platform().is_sm100:
         quant_method = get_quantization_config(hf_config)
-        quant_cfg = getattr(hf_config, "quantization_config", None) or {}
+        quant_cfg = (
+            getattr(hf_config, "quantization_config", None)
+            or getattr(
+                getattr(hf_config, "text_config", None), "quantization_config", None
+            )
+            or {}
+        )
         config_groups = quant_cfg.get("config_groups", {})
         group0 = config_groups.get("group_0", {})
         weights_cfg = group0.get("weights", {})
@@ -1162,7 +1168,7 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
             and not model_arch.startswith("LongcatFlash")
             and (
                 quantization
-                in ["fp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
+                in ["fp8", "mxfp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
                 or is_kimi_k2_k25_thinking_int4
                 or quantization is None
             )
@@ -2261,8 +2267,24 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
 
         if view.moe_a2a_backend == "flashinfer_megamoe":
             mxfp8_default = "flashinfer_megamoe"
+        elif view.moe_a2a_backend in ("megamoe", "deepep", "deepep_v2"):
+            mxfp8_default = "triton" if is_gfx95_mxfp8 else "deep_gemm"
         else:
             mxfp8_default = "triton" if is_gfx95_mxfp8 else "flashinfer_trtllm"
+
+        if view.moe_a2a_backend in (
+            "megamoe",
+            "deepep",
+            "deepep_v2",
+        ) and moe_runner_backend in (
+            "flashinfer_trtllm",
+            "flashinfer_trtllm_routed",
+        ):
+            raise ValueError(
+                f"--moe-a2a-backend {view.moe_a2a_backend} is incompatible with "
+                f"--moe-runner-backend {moe_runner_backend} for mxfp8 quantization; "
+                f"use --moe-runner-backend {mxfp8_default}."
+            )
 
         if moe_runner_backend == "auto":
             moe_runner_backend = mxfp8_default

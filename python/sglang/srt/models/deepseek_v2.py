@@ -2501,7 +2501,8 @@ class DeepseekV2AttentionMLA(
         self.kv_cache_dtype = get_model().kv_cache_dtype
 
         # NOTE modification to rope_scaling must be done early enough, b/c e.g. Indexer needs it
-        if rope_scaling:
+        is_mrope = bool(rope_scaling and "mrope_section" in rope_scaling)
+        if rope_scaling and not is_mrope:
             rope_scaling["rope_type"] = "deepseek_yarn"
 
         # For tensor parallel attention
@@ -2635,11 +2636,15 @@ class DeepseekV2AttentionMLA(
                 device=get_device().device,
             )
 
-            if rope_scaling and rope_scaling.get("apply_yarn_scaling", True):
+            if (
+                rope_scaling
+                and not is_mrope
+                and rope_scaling.get("apply_yarn_scaling", True)
+            ):
                 self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
         else:
             self.rotary_emb = None
-        self.use_deepseek_yarn_rope = rope_scaling is not None
+        self.use_deepseek_yarn_rope = rope_scaling is not None and not is_mrope
 
         self.attn_mqa = RadixAttention(
             self.num_local_heads,
@@ -3110,7 +3115,11 @@ class DeepseekV2DecoderLayer(nn.Module):
             rope_theta = config.rope_parameters["rope_theta"]
             assert rope_theta is not None, f"rope_theta not found in config: {config}"
             rope_type = config.rope_parameters.get("rope_type")
-            rope_scaling = config.rope_parameters if rope_type != "default" else None
+            rope_scaling = (
+                config.rope_parameters
+                if rope_type != "default" or "mrope_section" in config.rope_parameters
+                else None
+            )
         else:
             rope_theta = config.rope_theta
             rope_scaling = config.rope_scaling

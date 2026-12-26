@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import inspect
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -22,7 +24,11 @@ from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    PPProxyTensors,
+    draft_input_position_shift,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_memory_usage,
@@ -53,6 +59,14 @@ _is_cpu = is_cpu()
 _is_npu = is_npu()
 
 
+@functools.cache
+def _has_position_shift_param(fn: Any) -> bool:
+    try:
+        return "position_shift" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
     {
         "Qwen3_5ForCausalLM",
@@ -61,6 +75,31 @@ _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
+
+_SHARDED_DRAFT_TOPK1_MODEL_CLASSES: frozenset[str] = frozenset()
+
+
+def bind_eagle_draft_sharded_topk1(
+    draft_runner: Any,
+    *,
+    supports_sharded_draft_topk1: bool,
+) -> None:
+    model = getattr(draft_runner, "model", None)
+    if (
+        not supports_sharded_draft_topk1
+        or model is None
+        or type(model).__name__ not in _SHARDED_DRAFT_TOPK1_MODEL_CLASSES
+    ):
+        return
+    from sglang.srt.layers.logits_processor import LogitsProcessor
+
+    processors = [
+        module for module in model.modules() if isinstance(module, LogitsProcessor)
+    ]
+    if len(processors) == 1:
+        enable = getattr(processors[0], "enable_sharded_draft_topk1", None)
+        if callable(enable):
+            enable()
 
 
 def bind_eagle_runtime_hooks(
@@ -338,13 +377,26 @@ def prepare_for_draft_extend(
     # gpu_only emits device tensors to skip H2D.
     fused_lengths = gpu_only and batch.seq_lens.is_cuda
     extend_position_info = None
+    draft_extend_mode = (
+        ForwardMode.IDLE
+        if batch.forward_mode.is_idle()
+        else ForwardMode.DRAFT_EXTEND_V2
+    )
+    extend_pos_shift = 0
+    has_ext_pos_shift = False
     if fused_lengths and not widen and draft_extend_input.positions is None:
+        extend_pos_shift = draft_input_position_shift(
+            draft_model_runner, draft_extend_mode
+        )
+        has_ext_pos_shift = _has_position_shift_param(prepare_draft_extend_layout)
+        ext_kwargs = {"position_shift": extend_pos_shift} if has_ext_pos_shift else {}
         batch.prefix_lens, batch.extend_lens, post_seq_lens, extend_position_info = (
             prepare_draft_extend_layout(
                 batch.seq_lens,
                 num_draft_tokens,
                 draft_model_runner.model_config.model_is_mrope
                 and all(x is None for x in batch.multimodal_inputs),
+                **ext_kwargs,
             )
         )
     elif fused_lengths:
@@ -367,17 +419,16 @@ def prepare_for_draft_extend(
         if draft_model_runner.spec_algorithm.is_standalone()
         else CaptureHiddenMode.FULL
     )
-    batch.forward_mode = (
-        ForwardMode.IDLE
-        if batch.forward_mode.is_idle()
-        else ForwardMode.DRAFT_EXTEND_V2
-    )
+    batch.forward_mode = draft_extend_mode
     forward_batch = ForwardBatch.init_new(
         batch,
         draft_model_runner,
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=return_hidden_states_before_norm,
         extend_position_info=extend_position_info,
+        draft_position_shift_applied=extend_position_info is not None
+        and extend_pos_shift != 0
+        and has_ext_pos_shift,
         iteration_ids=None if widen else iteration_ids,
     )
     # Forward sees post-write length (draft extend writes num_draft_tokens
@@ -428,6 +479,8 @@ def prepare_for_draft(
     ``num_steps`` columns; that plan is returned, else None."""
     prepared_positions = None
     prepared_mrope_positions = None
+    draft_pos_shift = 0
+    has_draft_pos_shift = False
     iteration_ids = None
     if not batch.forward_mode.is_idle():
         bs = len(batch.seq_lens)
@@ -452,6 +505,9 @@ def prepare_for_draft(
             )
             if batch.seq_lens.is_cuda and topk == 1:
                 prepared_positions = torch.empty_like(batch.seq_lens)
+                draft_pos_shift = draft_input_position_shift(
+                    draft_model_runner, batch.forward_mode
+                )
                 if draft_model_runner.model_config.model_is_mrope and all(
                     x is None for x in batch.multimodal_inputs
                 ):
@@ -459,6 +515,12 @@ def prepare_for_draft(
                         (3, bs), dtype=torch.int64, device=batch.device
                     )
             # TODO(lsyin): align with the default code path
+            has_draft_pos_shift = _has_position_shift_param(
+                assign_draft_cache_locs_contiguous_func
+            )
+            draft_kwargs = (
+                {"position_shift": draft_pos_shift} if has_draft_pos_shift else {}
+            )
             assign_draft_cache_locs_contiguous_func(
                 batch.req_pool_indices,
                 req_to_token_pool.req_to_token,
@@ -468,6 +530,7 @@ def prepare_for_draft(
                 window_cols,
                 positions=prepared_positions,
                 mrope=prepared_mrope_positions,
+                **draft_kwargs,
             )
             if plans_window:
                 iteration_ids = target_translator.plan(
@@ -537,6 +600,9 @@ def prepare_for_draft(
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=False,
         spec_mrope_positions=prepared_mrope_positions,
+        draft_position_shift_applied=prepared_positions is not None
+        and draft_pos_shift != 0
+        and has_draft_pos_shift,
         iteration_ids=iteration_ids,
         write_cols=None if iteration_ids is None else slice(0, num_steps),
     )

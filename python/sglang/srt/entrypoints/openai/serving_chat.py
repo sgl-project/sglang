@@ -184,6 +184,7 @@ from sglang.srt.parser.response_template import (
     tool_close_tokens,
 )
 from sglang.srt.parser.template_detection import (
+    ReasoningToggleConfig,
     detect_inline_system_support,
     is_qwen4_checkpoint,
 )
@@ -750,6 +751,31 @@ class _InlineThinkSplitter:
                 return text[:pos], ""
             pos = text.find(self._end_first, pos + 1)
         return text, ""
+
+
+def _template_thinking_enabled(
+    request: ChatCompletionRequest, config: ReasoningToggleConfig
+) -> bool:
+    if config.special_case == "always":
+        return True
+
+    if config.special_case == "mistral":
+        return (
+            request.reasoning_effort is not None and request.reasoning_effort != "none"
+        )
+
+    if config.toggle_param is None or config.default_enabled is None:
+        return False
+
+    if config.default_enabled:
+        return (
+            not request.chat_template_kwargs
+            or request.chat_template_kwargs.get(config.toggle_param) is not False
+        )
+    return (
+        request.chat_template_kwargs is not None
+        and request.chat_template_kwargs.get(config.toggle_param) is True
+    )
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -2478,7 +2504,8 @@ class OpenAIServingChat(OpenAIServingBase):
         pre-rendered input_ids with single placeholder ids and leave the text
         empty; pass those through rather than re-tokenizing an empty prompt.
         """
-        # Lossy tokenizers must preserve control-token IDs. Media usually needs text
+        # Lossy tokenizers must preserve control-token IDs, and the text-only VLM
+        # fast path leaves processed_messages.prompt empty. Media usually needs text
         # expansion; Qwen4 processors and mistral-common image placeholders can be
         # expanded from IDs.
         has_media = (
@@ -2501,7 +2528,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     audio_data=processed_messages.audio_data,
                 )
             )
-        )
+        ) or self._can_reuse_text_only_prompt_ids(processed_messages, is_multimodal)
         if (
             is_multimodal
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
@@ -2512,9 +2539,7 @@ class OpenAIServingChat(OpenAIServingBase):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
-    def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
-    ) -> bool:
+    def _can_reuse_text_only_prompt_ids_static(self, is_multimodal: bool) -> bool:
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
         is_moss_vl = (
@@ -2528,6 +2553,13 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
+        )
+
+    def _can_reuse_text_only_prompt_ids(
+        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    ) -> bool:
+        return (
+            self._can_reuse_text_only_prompt_ids_static(is_multimodal)
             and isinstance(processed_messages.prompt_ids, list)
             and bool(processed_messages.prompt_ids)
             and not processed_messages.image_data
@@ -2636,9 +2668,7 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
         # Handle single vs multiple requests
-        if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
-            processed_messages, is_multimodal
-        ):
+        if request.input_ids is not None:
             prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
         else:
             prompt_key, prompt_value = self._engine_prompt(
@@ -3361,12 +3391,20 @@ class OpenAIServingChat(OpenAIServingBase):
                         )
                 if tool_call_constraint is None:
                     if parser.uses_full_assistant_constraint():
-                        enable_thinking = (request.chat_template_kwargs or {}).get(
-                            "enable_thinking"
-                        )
-                        constraint_thinking_mode = (
-                            True if enable_thinking is None else bool(enable_thinking)
-                        )
+                        config = self.template_manager.reasoning_config
+                        if config is None:
+                            enable_thinking = (request.chat_template_kwargs or {}).get(
+                                "enable_thinking"
+                            )
+                            constraint_thinking_mode = (
+                                True
+                                if enable_thinking is None
+                                else bool(enable_thinking)
+                            )
+                        else:
+                            constraint_thinking_mode = _template_thinking_enabled(
+                                request, config
+                            )
                     else:
                         constraint_thinking_mode = xgrammar_reasoning
                     tool_call_constraint = self._tool_call_constraint(
@@ -3832,13 +3870,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            needs_decoded_prompt = is_multimodal and (
+                bool(image_data or video_data or audio_data or modalities)
+                or not self._can_reuse_text_only_prompt_ids_static(is_multimodal)
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal and not uses_image_placeholders,
+                    use_cache=needs_decoded_prompt and not uses_image_placeholders,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -3855,7 +3897,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal and not uses_image_placeholders,
+                        use_cache=needs_decoded_prompt and not uses_image_placeholders,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -3872,7 +3914,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if needs_decoded_prompt:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -5514,27 +5556,7 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             return False
 
-        if config.special_case == "always":
-            return True
-
-        if config.special_case == "mistral":
-            return (
-                request.reasoning_effort is not None
-                and request.reasoning_effort != "none"
-            )
-
-        if config.toggle_param is None or config.default_enabled is None:
-            return False
-
-        if config.default_enabled:
-            return (
-                not request.chat_template_kwargs
-                or request.chat_template_kwargs.get(config.toggle_param) is not False
-            )
-        return (
-            request.chat_template_kwargs is not None
-            and request.chat_template_kwargs.get(config.toggle_param) is True
-        )
+        return _template_thinking_enabled(request, config)
 
     async def _process_tool_call_stream(
         self,

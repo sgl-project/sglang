@@ -1,7 +1,8 @@
-import unittest
+import sys
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from sglang.srt.layers.attention import graph_utils
@@ -16,6 +17,7 @@ from sglang.srt.layers.attention.dsa_backend import (
 )
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -130,15 +132,7 @@ class TestDSABackendDPPadding(CustomTestCase):
     def _check_sparse_prefill_padding(self, implementation, real_rows):
         rows = (real_rows + 3) // 4 * 4
         q = torch.arange(rows * 2 * 3, dtype=torch.float32).view(rows, 2, 3)
-        layer = SimpleNamespace(
-            layer_id=0,
-            head_dim=3,
-            qk_head_dim=3,
-            v_head_dim=2,
-            tp_q_head_num=2,
-            is_cross_attention=False,
-            scaling=1.0,
-        )
+        layer = RadixAttention(2, 3, 1.0, 1, 0, v_head_dim=2)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             out_cache_loc=torch.arange(rows),
@@ -236,6 +230,17 @@ class TestDSABackendDPPadding(CustomTestCase):
         ):
             _plan_live_rows(2, 3, SimpleNamespace())
 
+    def test_trtllm_decode_runs_real_rows_then_restores_physical_batch(self):
+        self._check_trtllm_padding(is_prefill=False)
+
+    def test_trtllm_prefill_narrows_metadata_to_live_cp_queries(self):
+        self._check_trtllm_padding(is_prefill=True)
+
+    def test_trtllm_prefill_plans_on_per_token_seq_lens(self):
+        # One request of four tokens: cache_seqlens_int32 has one row, but the
+        # prefill caller passes dsa_cache_seqlens_int32 with one row per token.
+        self._check_trtllm_padding(is_prefill=True, per_token_seq_lens=True)
+
     def _trtllm_attn_out(
         self,
         attn_output,
@@ -258,9 +263,7 @@ class TestDSABackendDPPadding(CustomTestCase):
             max_seq_len_k=12,
         )
         backend = _trtllm_backend(metadata, dsa_index_topk=2)
-        layer = SimpleNamespace(
-            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
-        )
+        layer = RadixAttention(2, 3, 1.0, 1, 0, v_head_dim=2)
         captured = {}
 
         def fake_decode(**kwargs):
@@ -361,6 +364,111 @@ class TestDSABackendDPPadding(CustomTestCase):
                 if buf is not None:
                     self.assertTrue(torch.all(buf == 0))
 
+    def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
+        metadata = SimpleNamespace(
+            cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
+            page_table_1=torch.zeros((2, 12), dtype=torch.int32),
+            max_seq_len_k=12,
+        )
+        backend = _trtllm_backend(metadata, dsa_index_topk=2)
+
+        layer = RadixAttention(2, 3, 1.0, 1, 0, v_head_dim=2)
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND if is_prefill else ForwardMode.DECODE,
+            _attn_output=None if is_prefill else torch.full((4, 4), -7.0),
+        )
+        q = torch.arange(4 * 2 * 3, dtype=torch.float32).view(4, 2, 3)
+        topk_indices = torch.arange(4 * 2, dtype=torch.int32).view(4, 2)
+        seq_lens = None
+        if per_token_seq_lens:
+            metadata.cache_seqlens_int32 = torch.tensor([12], dtype=torch.int32)
+            seq_lens = torch.tensor([9, 10, 11, 12], dtype=torch.int32)
+            backend.use_fused_topk = True
+            backend._get_fused_topk_page_table = lambda indices: indices
+        elif is_prefill:
+            # The CP graph bridge has removed padded Q rows; metadata was
+            # planned for the physical shard before entering the eager break.
+            q = q[:2]
+            topk_indices = topk_indices[:2]
+            metadata.cache_seqlens_int32 = torch.tensor(
+                [8, 12, 0, 0], dtype=torch.int32
+            )
+            backend.use_fused_topk = True
+            backend._get_fused_topk_page_table = lambda indices: indices
+
+        flashinfer = ModuleType("flashinfer")
+        flashinfer_decode = ModuleType("flashinfer.decode")
+        captured = {}
+
+        def fake_decode(**kwargs):
+            captured.update(kwargs)
+            rows = kwargs["query"].shape[0]
+            return torch.ones((rows, 1, 2, 2), dtype=torch.bfloat16)
+
+        flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = fake_decode
+        flashinfer.decode = flashinfer_decode
+
+        def fake_transform(*, page_table, topk_indices, page_size):
+            self.assertEqual(page_table.shape[0], 2)
+            self.assertEqual(topk_indices.shape[0], 2)
+            self.assertEqual(page_size, 1)
+            return torch.zeros((2, 2), dtype=torch.int32)
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "flashinfer": flashinfer,
+                    "flashinfer.decode": flashinfer_decode,
+                },
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_decode",
+                side_effect=fake_transform,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.dsa_use_prefill_cp",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.grow_multi_ctas_kv_counter_buffer_if_needed",
+                return_value=None,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend."
+                "dsa_cache_seqlens_may_be_padded",
+                return_value=is_prefill and not per_token_seq_lens,
+            ),
+        ):
+            output = DeepseekSparseAttnBackend._forward_trtllm(
+                backend,
+                q=q,
+                k=torch.empty((4, 1, 2)),
+                v=torch.empty((4, 1, 2)),
+                layer=layer,
+                forward_batch=forward_batch,
+                seq_lens=(
+                    metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
+                ),
+                save_kv_cache=False,
+                topk_indices=topk_indices,
+                is_prefill=is_prefill,
+            )
+
+        if per_token_seq_lens:
+            self.assertEqual(captured["query"].shape, (4, 1, 2, 3))
+            self.assertEqual(captured["seq_lens"].tolist(), [9, 10, 11, 12])
+            self.assertEqual(output.shape, (4, 1, 2, 2))
+            self.assertTrue(torch.all(output == 1))
+            return
+        self.assertEqual(captured["query"].shape, (2, 1, 2, 3))
+        self.assertEqual(captured["seq_lens"].tolist(), [8, 12])
+        self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))
+        self.assertTrue(torch.all(output[:2] == 1))
+        self.assertTrue(torch.all(output[2:] == 0))
+        if not is_prefill:
+            self.assertTrue(torch.all(forward_batch._attn_output == -7))
+
 
 class TestDSADeterministicPrefillPath(CustomTestCase):
     def test_deterministic_never_takes_the_dense_one_shot_prefill(self):
@@ -396,4 +504,4 @@ class TestDSADeterministicPrefillPath(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

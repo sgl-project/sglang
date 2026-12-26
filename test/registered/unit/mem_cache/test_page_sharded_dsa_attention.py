@@ -146,7 +146,13 @@ class TestShardedDSAIndexerWrite(unittest.TestCase):
                     ):
                         if fused_prepare:
                             dsa_indexer.Indexer._fused_k_prepare_and_store(
-                                indexer, key, positions, batch, 0, act_quant
+                                indexer,
+                                key,
+                                positions,
+                                batch,
+                                0,
+                                act_quant,
+                                cos_sin_cache=indexer._indexer_cos_sin_cache,
                             )
                         else:
                             indexer._store_index_k_cache(
@@ -203,11 +209,12 @@ def _attention_backend(pool, req_to_token, device, prefill_impl="flashmla_sparse
     backend.hisparse_coordinator = None
     backend.flashmla_prefill_token_packing = False
     backend._trtllm_fused_q = False
-    backend.device_sm_major = (
-        torch.cuda.get_device_capability()[0]
+    backend.device_capability = (
+        torch.cuda.get_device_capability()
         if torch.device(device).type == "cuda"
-        else 0
+        else (0, 0)
     )
+    backend.device_sm_major = backend.device_capability[0]
     backend.flashmla_sparse_head_padding = (
         DeepseekSparseAttnBackend._flashmla_sparse_head_padding(
             device_sm_major=backend.device_sm_major,
@@ -324,6 +331,22 @@ class TestShardedDSAMetadata(unittest.TestCase):
         )
         self.assertIs(pool.begin_args[1], req_ids)
         self.assertEqual(pool.begin_args[2], [128, 64, 192])
+
+    def test_packed_topk_returns_empty_rows_without_a_launch(self):
+        from sglang.srt.layers.attention.dsa import dsa_topk_backend
+
+        empty_out = dsa_topk_backend._topk_transform_v2_packed(
+            torch.empty((0, 16), dtype=torch.float32),
+            torch.empty((0,), dtype=torch.int32),
+            2048,
+            SimpleNamespace(
+                real_page_table=torch.empty((0, 1), dtype=torch.int32), page_size=64
+            ),
+            row_starts=torch.empty((0,), dtype=torch.int32),
+            row_to_batch=torch.empty((0,), dtype=torch.int32),
+        )
+        self.assertEqual(tuple(empty_out.shape), (0, 2048))
+        self.assertEqual(empty_out.dtype, torch.int32)
 
 
 if __name__ == "__main__":

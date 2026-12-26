@@ -5275,6 +5275,8 @@ class Scheduler(
         batch.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
         batch.orig_seq_lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
         batch.seq_lens_sum = sum(seq_lens)
+        # MRoPE decode positions read each request's multimodal deltas.
+        batch.multimodal_inputs = [r.multimodal_inputs for r in reqs]
         # Stash last token into relay; resolve_forward_inputs will gather.
         last_tokens = torch.tensor(
             [r.output_ids[-1] for r in reqs], dtype=torch.int64, device=device
