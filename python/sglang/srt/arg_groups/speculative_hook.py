@@ -1323,7 +1323,11 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                 fallback_backend,
             )
             draft_backend = fallback_backend
-    if get_platform().is_gfx95:
+    if get_platform().is_sm90 and cfg.dcp_size > 1 and draft_backend == "triton":
+        from sglang.srt.speculative.dflash_utils import check_sm90_dcp_mla_draft
+
+        check_sm90_dcp_mla_draft(draft_hf_config(), dcp_size=cfg.dcp_size)
+    elif get_platform().is_gfx95:
         from sglang.srt.layers.attention.triton_draft_hip import check_dcp_mla_draft
         from sglang.srt.speculative.dflash_draft_ring import (
             dflash_draft_reads_rows_by_position,

@@ -1195,14 +1195,35 @@ class DeepseekMLAForwardMixin:
             if llama_4_scaling is not None:
                 q *= llama_4_scaling
 
-            attn_output = self.attn_mqa(
-                q,
-                k,
-                k_nope,
-                forward_batch,
-                save_kv_cache=save_kv_cache,
-                **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
-            )
+            if (
+                self.current_attention_backend == "triton"
+                and self.is_dcp_mla_decode_phase(forward_batch)
+                and getattr(get_attn_backend(), "mla_dcp_window_verify", None)
+                is not None
+            ):
+                # Only a DFlash MLA draft installs this reader. Q was already
+                # gathered in prepare; use its full head count, and hand the
+                # rank-local (out, base-2 LSE) to the existing DCP merge below.
+                attn_output, lse = self.attn_mqa_for_dcp_decode(
+                    q,
+                    k,
+                    k_nope,
+                    forward_batch,
+                    save_kv_cache=save_kv_cache,
+                )
+            else:
+                attn_output = self.attn_mqa(
+                    q,
+                    k,
+                    k_nope,
+                    forward_batch,
+                    save_kv_cache=save_kv_cache,
+                    **(
+                        dict(topk_indices=topk_indices)
+                        if topk_indices is not None
+                        else {}
+                    ),
+                )
 
         dcp_v_projected = False
         # correct attn_output with respect to lse from other ranks

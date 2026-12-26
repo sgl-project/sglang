@@ -569,6 +569,37 @@ def validate_dflash_mla_draft_config(draft_hf_config: Any) -> None:
         )
 
 
+def check_sm90_dcp_mla_draft(config: Any, *, dcp_size: int) -> None:
+    """Check the SM90 Triton window reader's contract before allocating draft KV."""
+    draft = parse_dflash_draft_config(draft_hf_config=config)
+    if not draft.is_mla:
+        # GQA drafts use a different attention path.
+        return
+    if dcp_size not in (2, 4):
+        raise ValueError("SM90 Triton DFLASH MLA requires --dcp-size 2 or 4.")
+    text = _get_text_config(config)
+    layers = get_dflash_layer_types(config)
+    if (
+        not layers
+        or (
+            draft.num_hidden_layers is not None
+            and len(layers) != draft.num_hidden_layers
+        )
+        or any(layer != "sliding_attention" for layer in layers)
+        or _cfg_get(text, "is_causal") is False
+    ):
+        raise ValueError(
+            "SM90 Triton DFLASH MLA under DCP requires only causal sliding_attention layers."
+        )
+    if (
+        _cfg_get(text, "kv_lora_rank") != 512
+        or _cfg_get(text, "qk_rope_head_dim") != 64
+    ):
+        raise ValueError(
+            "SM90 Triton DFLASH MLA under DCP requires kv_lora_rank=512 and qk_rope_head_dim=64."
+        )
+
+
 def mla_draft_compact_window_narrows(
     *, dcp_size: int, page_size: int, megakernel: bool
 ) -> bool:

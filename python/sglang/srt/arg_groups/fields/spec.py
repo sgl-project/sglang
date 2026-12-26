@@ -176,7 +176,9 @@ class Spec(msgspec.Struct):
     speculative_draft_attention_backend: A[
         Optional[str],
         Arg(
-            help="Attention backend for speculative decoding drafting.",
+            help="Attention backend for speculative decoding drafting. Kimi-K3.1 "
+            "DFLASH on SM90 selects Triton automatically for DCP 2 or 4 "
+            "with a causal sliding-window MLA draft.",
             type_parser=reject_removed_choice("speculative_draft_attention_backend"),
             resolvable=True,
         ),

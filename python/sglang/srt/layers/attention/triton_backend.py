@@ -51,7 +51,13 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_platform,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.speculative.eagle_utils import draft_step_writes
 from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
@@ -83,7 +89,7 @@ if _is_hip:
     from sglang.srt.layers.attention import triton_draft_hip as _draft_hip
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
+    from sglang.srt.layers.attention.triton_draft_mla import MlaDcpWindowVerify
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -207,7 +213,7 @@ class TritonAttnBackend(AttentionBackend):
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
 
-    # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
+    # Keep the draft attention math in BF16 even with FP8 keys.
     draft_bf16_dot: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
@@ -359,10 +365,24 @@ class TritonAttnBackend(AttentionBackend):
             is_hip=_is_hip,
         )
         self.dcp_rank = get_parallel().attn_dcp_rank if self.dcp_size > 1 else 0
-        if is_gfx95_supported() and model_runner.is_draft_worker:
-            from sglang.srt.layers.attention.triton_draft_hip import init_draft_backend
+        if model_runner.is_draft_worker:
+            if is_gfx95_supported():
+                _draft_hip.init_draft_backend(self, model_runner)
+            if (
+                self.dcp_size > 1
+                and self.use_mla
+                and model_runner.spec_algorithm.is_dflash()
+                and (is_gfx95_supported() or (_is_cuda and get_platform().is_sm90))
+            ):
+                from sglang.srt.layers.attention.triton_draft_mla import (
+                    MlaDcpWindowVerify,
+                )
 
-            init_draft_backend(self, model_runner)
+                self.draft_bf16_dot = True
+                self.runs_decode = False
+                self.mla_dcp_window_verify = MlaDcpWindowVerify(self)
+                # The reader applies each layer's own window without a window rail.
+                self.sliding_window_size = None
         self.num_head = (
             model_runner.model_config.get_max_num_attention_heads()
             // get_parallel().attn_tp_size
@@ -1187,8 +1207,7 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read the draft's window keys from its per-request KV ring, on ROCm only;
-        a GQA DSpark draft reads it in window rails, a DFLASH MLA draft in DCP verify."""
+        """Read the ring in DFlash MLA DCP verify or ROCm GQA DSpark window rails."""
         if _is_hip and not self.use_mla:
             self.gqa_draft_kv_ring_hip = ring
             self.verify_reads_window_kv_only = True
@@ -2071,7 +2090,19 @@ class TritonAttnBackend(AttentionBackend):
                     forward_batch,
                     window_locs=self._window_write_locs(),
                 )
-                if layer.k_scale is None:
+                if _is_cuda and self.mla_dcp_window_verify is not None:
+                    # Preserve widened ring locations. The MLA pool filters owners
+                    # and translates to rank-local rows exactly once.
+                    key = k
+                    if layer.k_scale is not None and layer.k_scale_float != 1.0:
+                        key = k / layer.k_scale
+                    self.kv_layers.layer(layer.layer_id).store_mla(
+                        layer,
+                        loc_info,
+                        key[..., : layer.v_head_dim],
+                        key[..., layer.v_head_dim :],
+                    )
+                elif layer.k_scale is None:
                     self._set_kv_buffer(forward_batch, layer, loc_info, k, v)
                 elif self.use_mla:
                     # For MLA, scale K manually before storing since MLATokenToKVPool
