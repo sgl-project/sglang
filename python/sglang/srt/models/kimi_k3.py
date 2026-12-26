@@ -798,9 +798,11 @@ class KimiK3MoE(nn.Module):
         # push all-reduce's staging pass (k3_ar_fusion.moe_finalize_all_reduce_norm)
         # so the rank-local latent never materializes. Sizes beyond the push
         # window fall back to the in-op finalize at runtime.
+        quant_method = getattr(self.experts, "quant_method", None)
         self._defer_moe_finalize = (
             get_moe_runner_backend().is_flashinfer_mxfp4()
             and config.hidden_act == "situ"
+            and getattr(quant_method, "_fi_kernel", "trtllm_sm100") == "trtllm_sm100"
         )
 
         # Shared experts operate on original hidden states. EP a2a gives each
@@ -1822,13 +1824,7 @@ class KimiK3MoE(nn.Module):
         from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
         method = self.experts.quant_method
-        return (
-            isinstance(method, Mxfp4MoEMethod)
-            and method.use_flashinfer
-            and not method.use_marlin
-            and method.flashinfer_mxfp4_moe_precision == "default"
-            and self.experts.moe_runner_config.activation == "situ"
-        )
+        return isinstance(method, Mxfp4MoEMethod) and method.runs_trtllm_situ_routed()
 
     def _stages_route_quant(self, routed_input: torch.Tensor) -> bool:
         """Whether this forward stages routed_input for the fused launch: the
