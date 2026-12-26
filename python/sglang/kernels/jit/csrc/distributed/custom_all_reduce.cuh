@@ -392,6 +392,37 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_rel_acq();
 }
 
+/// Equal-chunk reduce-scatter over the pull plane: each rank reduces only its
+/// `[rank * shard_vecs, (rank + 1) * shard_vecs)` slice directly into `output`
+/// (with no second-phase broadcast or staging-to-output copy).
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_KERNEL void reduce_scatter_pull_kernel(const __grid_constant__ AllReducePullParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  const auto shard_vecs = params.num_vecs / kWorldSize;
+  const auto vec_offset = params.rank * shard_vecs;
+  const auto impl = Impl{params, vec_offset};
+  PDLWaitPrimary<kUsePDL>();
+  const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
+  barrier.arrive_relaxed();
+  __syncthreads();
+
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+  for (auto vid = global_tid; vid < shard_vecs; vid += num_threads) {
+    vec_t vec;
+    impl.load_reduce(vec, vid);
+    vec.store(params.output, vid);
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  // Only local stores; the exit barrier keeps peers from overwriting their
+  // staged input before every rank finishes reducing its shard.
+  barrier.arrive_relaxed();
+}
+
 template <uint32_t N>
 __global__ void memcpy_kernel(void* __restrict__ dst, const void* __restrict__ src, uint32_t num_vecs) {
   static_assert(N % 4 == 0, "at least 4-bytes aligned for uint32_t load/store");
@@ -590,6 +621,64 @@ struct AllReduceKernel {
       if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
     }
     return out;
+  }
+
+  static void run_reduce_scatter(const CommunicatorRef comm_ref, const TensorView in, const TensorView out) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+    CHECK_HOST(in.IsContiguous() && out.IsContiguous());
+    CHECK_HOST(is_type<T>(in.dtype()) && is_type<T>(out.dtype()));
+    CHECK_HOST(in.device().device_type == kDLGPU && out.device().device_type == kDLGPU);
+    CHECK_HOST(in.device().device_id == out.device().device_id);
+    const auto in_elems_int64 = in.numel();
+    const auto out_elems_int64 = out.numel();
+    const auto in_bytes = static_cast<int64_t>(in_elems_int64 * sizeof(T));
+    const auto out_bytes = static_cast<int64_t>(out_elems_int64 * sizeof(T));
+    CHECK_HOST(out_bytes > 0 && in_bytes == out_bytes * kWorldSize)
+        << "in_bytes=" << in_bytes << ", out_bytes=" << out_bytes << ", world=" << kWorldSize;
+    CHECK_HOST(
+        out_bytes % 16 == 0 && reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
+    const auto num_vecs_int64 = in_bytes / 16;
+    const auto num_vecs = static_cast<uint32_t>(num_vecs_int64);
+    CHECK_HOST(static_cast<int64_t>(num_vecs) == num_vecs_int64) << num_vecs_int64;
+    const auto stream = LaunchKernel::resolve_device(in.device());
+
+    const auto& pull = comm.get_pull_obj();
+    const auto params = PullParams{
+        .output = out.data_ptr(),
+        .num_vecs = num_vecs,
+        .rank = pull.rank,
+        .graph_params = nullptr,
+        .ws = pull.get_workspace<kWorldSize>(in_bytes),
+    };
+    const auto& ws = params.ws;
+    CHECK_HOST(ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
+
+    const auto local_workspace = ws.workspaces[pull.rank];
+    bool staged_with_pdl = false;
+    if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {
+      constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;
+      if (in_bytes % device::kMaxVecBytes == 0 && in_bytes <= threshold_MB * 1024 * 1024) {
+        const auto copy_kernel = memcpy_kernel<device::kMaxVecBytes>;
+        const uint32_t num_copy_vecs = static_cast<uint32_t>(in_bytes / device::kMaxVecBytes);
+        const uint32_t num_copy_threads = 128u;
+        const uint32_t num_copy_blocks = div_ceil(num_copy_vecs, num_copy_threads);
+        LaunchKernel(num_copy_blocks, num_copy_threads, stream)
+            .enable_pdl(kUsePDL)(copy_kernel, local_workspace, in.data_ptr(), num_copy_vecs);
+        staged_with_pdl = true;
+      }
+    }
+    if (!staged_with_pdl) {
+      CHECK_CUDA(cudaMemcpyAsync(local_workspace, in.data_ptr(), in_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+
+    using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
+    constexpr uint32_t kMulticastNumThreads = 512u;
+    const auto num_blocks = comm.get_pull_multicast_blocks();
+    const auto kernel = reduce_scatter_pull_kernel<MC, T, kWorldSize, kUsePDL>;
+    LaunchKernel(num_blocks, kMulticastNumThreads, stream).enable_pdl(kUsePDL)(kernel, params);
   }
 
 #ifdef USE_ROCM

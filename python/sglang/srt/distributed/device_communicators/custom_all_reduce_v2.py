@@ -45,6 +45,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     IPCManager,
     custom_all_reduce,
     custom_all_reduce_rmsnorm,
+    custom_reduce_scatter,
     get_all_reduce_module,
     get_all_reduce_rmsnorm_module,
 )
@@ -781,6 +782,55 @@ class CustomAllReduceV2:
 
     # graph inputs are not registered on ROCm: capture takes the same kernel
     all_gather_reg = all_gather_unreg
+
+    # ------------------------------------------------------------------
+    # Reduce-scatter (NVLink multicast pull plane on CUDA)
+    # ------------------------------------------------------------------
+
+    def should_custom_rs(self, inp: torch.Tensor, out: torch.Tensor) -> bool:
+        """Check whether equal-chunk reduce-scatter can use NVLink multicast.
+
+        Every rank must decide the same way, so this looks at size, dtype,
+        contiguity, and device only, never at tensor addresses.
+        """
+        if (
+            self.disabled
+            or _is_hip
+            or self.forced_algo is not None
+            or not self.has_multicast
+            or self._max_pull_size <= 0
+        ):
+            return False
+        if inp.dtype not in SUPPORTED_DTYPES or out.dtype != inp.dtype:
+            return False
+        if not (inp.is_contiguous() and out.is_contiguous()):
+            return False
+        if inp.device != out.device or inp.device.type != "cuda":
+            return False
+        out_bytes = out.numel() * out.element_size()
+        in_bytes = inp.numel() * inp.element_size()
+        if out_bytes <= 0 or out_bytes % 16 != 0:
+            return False
+        if in_bytes != out_bytes * self.world_size:
+            return False
+        heuristic = self.config.graph if self._can_use_graph() else self.config.eager
+        max_mc_bytes = min(self._max_pull_size, heuristic.mc.max_bytes)
+        if in_bytes > max_mc_bytes:
+            return False
+        return True
+
+    def custom_reduce_scatter(
+        self, inp: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        # The pull kernel moves 16-byte vectors; align misaligned views locally
+        # so ranks never diverge on per-rank tensor addresses.
+        if inp.data_ptr() % 16 != 0:
+            inp = inp.clone()
+        dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
+        custom_reduce_scatter(self.obj, inp, dst)
+        if dst is not out:
+            out.copy_(dst)
+        return out
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
