@@ -52,6 +52,32 @@ class TestComputeAttentionAndMoeLayers(CustomTestCase):
             compute_attention_and_moe_layers(layer_model)
 
 
+class TestLoopLayerCounts(CustomTestCase):
+    def test_expanded_attention_depth_is_counted_once(self):
+        """A full-stack target needs one KV slot per visit with either wrapper range."""
+        for arch, counts, wrapper in (
+            ("IQuestLoopCoderForCausalLM", {"loop_num": 2}, nn.Module()),
+            (
+                "NanbeigeForCausalLM",
+                {"num_loops": 2},
+                SimpleNamespace(start_layer=0, end_layer=3),
+            ),
+            ("NanbeigeForSequenceClassification", {"num_loops": 2}, nn.Module()),
+        ):
+            with self.subTest(arch=arch):
+                config = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[arch], **counts),
+                    num_hidden_layers=3,
+                    num_attention_layers=6,
+                    num_nextn_predict_layers=None,
+                    swa_attention_layer_ids=None,
+                )
+                info = resolve_layer_indices(
+                    model=wrapper, model_config=config, is_draft_worker=False
+                )
+                self.assertEqual(info.num_effective_layers, 6)
+
+
 NUM_LAYERS = 36
 GLOBAL_FULL_IDS = list(range(1, NUM_LAYERS, 2))
 GLOBAL_SWA_IDS = list(range(0, NUM_LAYERS, 2))
