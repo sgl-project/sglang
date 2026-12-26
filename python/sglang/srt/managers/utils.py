@@ -515,7 +515,7 @@ def validate_nonempty_input(
     input_embeds: Optional[List[List[float]]] = None,
     session_params: Optional[dict] = None,
 ) -> None:
-    if input_ids:
+    if input_ids is None or input_ids:
         return
     if input_embeds is not None and len(input_embeds) > 0:
         return

@@ -35,6 +35,7 @@ class TestValidateInputLength(CustomTestCase):
         """A prompt tokenizing to nothing must fail before scheduler admission."""
         with self.assertRaisesRegex(ValueError, "input is empty"):
             validate_nonempty_input([])
+        validate_nonempty_input(None)
         validate_nonempty_input([0])
         validate_nonempty_input(None, input_embeds=[[0.1, 0.2]])
         validate_nonempty_input([], session_params={"id": "session-1"})
