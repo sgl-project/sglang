@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -23,7 +24,11 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.model_executor.graph_memory_usage import (
+    merge_graph_memory_usage,
+    merge_graph_time_usage,
+)
+from sglang.srt.runtime_context import get_exec, get_schedule, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -102,6 +107,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.model_executor.runner import BaseRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
         EAGLEDraftCudaGraphRunner,
@@ -118,6 +124,114 @@ def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) ->
             "a draft KV pool with DCP-collapsed rows; run with "
             "--speculative-eagle-topk 1."
         )
+
+
+class EagleDraftWorkerBase(ABC):
+    # topk=1 chain constants for draft_forward's fast path; None when topk > 1.
+    _topk1_parents_prealloc: Optional[torch.Tensor] = None
+    _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    # Set by _capture_cuda_graphs(); None while nothing is captured.
+    cuda_graph_runner: Optional[BaseRunner] = None
+    cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
+
+    def __init__(self) -> None:
+        self._specialized_graph_memory_usage: dict[str, float] = {}
+        self._specialized_graph_time_usage: dict[str, float] = {}
+
+    def refresh_weight_copies(self) -> None:
+        """Re-derive weights the draft copied from the target, after an online update."""
+        return
+
+    @abstractmethod
+    def draft():
+        pass
+
+    @abstractmethod
+    def draft_extend():
+        pass
+
+    @property
+    def draft_runners(self) -> list[ModelRunner]:
+        """All draft model runners; multi-layer eagle overrides with its
+        per-step runner list."""
+        return [self.draft_runner]
+
+    @property
+    def graph_memory_usage(self) -> dict[str, float]:
+        return merge_graph_memory_usage(
+            *(runner.graph_memory_usage for runner in self.draft_runners),
+            self._specialized_graph_memory_usage,
+        )
+
+    @property
+    def graph_time_usage(self) -> dict[str, float]:
+        return merge_graph_time_usage(
+            *(runner.graph_time_usage for runner in self.draft_runners),
+            self._specialized_graph_time_usage,
+        )
+
+    @property
+    def weight_load_time(self) -> float:
+        return sum(runner.weight_load_time for runner in self.draft_runners)
+
+    @property
+    def preloaded_weights_bytes(self) -> int:
+        return sum(runner.preloaded_weights_bytes for runner in self.draft_runners)
+
+    def alloc_memory_pool(self, **kwargs):
+        pass
+
+    def init_attention_backends(self):
+        """Subclasses wrap this with their context managers (draft_tp_context,
+        draft_model_scope, etc.) rather than reimplementing it."""
+        self.draft_worker.init_attention_backends()
+        self.init_attention_backend()
+
+    def init_cuda_graphs(self):
+        """Capture draft graphs (decode disabled on the draft TpModelWorker)."""
+        self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+        self._capture_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            *self.draft_worker.cuda_graph_runners(),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
+
+    def _rebuild_topk1_chain_buffers(self) -> None:
+        # For topk=1 the draft tree degenerates to a chain, so parent_list and
+        # top_scores_index are runtime-invariant. Must be rebuilt after any
+        # change to speculative_num_steps / speculative_num_draft_tokens.
+        if self.topk != 1:
+            return
+        # _override_worker_state can set both directly, bypassing the hook that
+        # pins this relation; the fast path is only valid when it holds.
+        assert self.speculative_num_draft_tokens == self.speculative_num_steps + 1, (
+            "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
+            f"got {self.speculative_num_draft_tokens} and {self.speculative_num_steps}"
+        )
+        num_steps = self.speculative_num_steps
+        decode_max_bs = (
+            get_exec().graph.cuda_graph_config.decode.max_bs
+            if get_exec().graph.cuda_graph_config is not None
+            else None
+        )
+        max_bs = max(
+            decode_max_bs or 0,
+            get_schedule().max_running_requests or 0,
+            1,
+        )
+        # A single-step chain has no parent entries (slow path drops the last
+        # step). repeat (not expand): the kernel reads these as contiguous.
+        parent_width = num_steps if num_steps > 1 else 0
+        self._topk1_parents_prealloc = torch.arange(
+            -1, parent_width - 1, dtype=torch.long, device=self.device
+        ).repeat(max_bs, 1)
+        self._topk1_score_indices_prealloc = torch.arange(
+            num_steps, dtype=torch.long, device=self.device
+        ).repeat(max_bs, 1)
 
 
 def duplicate_prefix_tail_to_draft_branches(

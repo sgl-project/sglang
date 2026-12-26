@@ -108,48 +108,56 @@ _ROUTED_EXPERT_KEY_RE = re.compile(
 )
 
 
-def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
+def probe_routed_expert_weight_dtype(
+    model_path: str, weights_path: Optional[str] = None
+) -> Optional[str]:
     """Return the safetensors dtype string (e.g. ``F8_E4M3``, ``U8``) of one
-    routed-expert weight tensor, or ``None`` if the checkpoint is remote or has
-    no matching key. Reads only the safetensors header of the relevant shard.
+    routed-expert weight tensor, or ``None`` if no matching key is found.
+    Reads only the safetensors header of the relevant shard(s).
+
+    ``weights_path`` is the RunAI object-storage URI when ``model_path`` is its
+    metadata-only cache; shard headers are then read from object storage.
     """
+    from sglang.srt.utils.runai_utils import (
+        is_runai_obj_uri,
+        list_safetensors,
+        read_safetensors_header,
+    )
+
     if not os.path.isdir(model_path):
         return None
+    remote = weights_path if weights_path and is_runai_obj_uri(weights_path) else None
+
+    def _read_header(shard_path: str) -> dict:
+        if remote:
+            return read_safetensors_header(shard_path)
+        with open(shard_path, "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            return json.loads(f.read(header_len))
 
     index_file = os.path.join(model_path, "model.safetensors.index.json")
-    target_key = None
-    target_shard_path = None
-
     if os.path.exists(index_file):
         with open(index_file) as f:
-            index = json.load(f)
-        weight_map = index.get("weight_map", {}) or {}
+            weight_map = json.load(f).get("weight_map") or {}
         for k, shard in weight_map.items():
             if _ROUTED_EXPERT_KEY_RE.search(k):
-                target_key = k
-                target_shard_path = os.path.join(model_path, shard)
-                break
-        if target_key is None:
-            return None
-    else:
-        shards = sorted(Path(model_path).glob("*.safetensors"))
-        if not shards:
-            return None
-        target_shard_path = str(shards[0])
+                meta = _read_header(os.path.join(remote or model_path, shard)).get(k)
+                return meta.get("dtype") if meta else None
+        return None
 
-    with open(target_shard_path, "rb") as f:
-        (header_len,) = struct.unpack("<Q", f.read(8))
-        header = json.loads(f.read(header_len))
-
-    if target_key is not None:
-        meta = header.get(target_key)
-        return meta.get("dtype") if meta else None
-
-    for k, meta in header.items():
-        if k == "__metadata__" or not isinstance(meta, dict):
-            continue
-        if _ROUTED_EXPERT_KEY_RE.search(k):
-            return meta.get("dtype")
+    shards = sorted(
+        list_safetensors(remote)
+        if remote
+        else (str(p) for p in Path(model_path).glob("*.safetensors"))
+    )
+    for shard_path in shards:
+        for k, meta in _read_header(shard_path).items():
+            if (
+                k != "__metadata__"
+                and isinstance(meta, dict)
+                and _ROUTED_EXPERT_KEY_RE.search(k)
+            ):
+                return meta.get("dtype")
     return None
 
 
@@ -1683,6 +1691,17 @@ def fastsafetensors_weights_iterator(
         "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
     )
 
+    import importlib.metadata
+
+    from packaging.version import Version
+
+    try:
+        fb_close_safe = Version(
+            importlib.metadata.version("fastsafetensors")
+        ) >= Version("0.5.0")
+    except importlib.metadata.PackageNotFoundError:
+        fb_close_safe = True
+
     for f_list in tqdm(
         weight_files_sub_lists,
         desc="Loading safetensors using Fastsafetensor loader",
@@ -1694,10 +1713,14 @@ def fastsafetensors_weights_iterator(
         loader.add_filenames(rank_file_map)
         try:
             fb = loader.copy_files_to_device()
-            keys = list(fb.key_to_rank_lidx.keys())
-            for k in keys:
-                t = fb.get_tensor(k)
-                yield k, t
+            try:
+                keys = list(fb.key_to_rank_lidx.keys())
+                for k in keys:
+                    t = fb.get_tensor(k)
+                    yield k, t
+            finally:
+                if fb_close_safe:
+                    fb.close()
         finally:
             loader.close()
         if drop_cache_after_load:

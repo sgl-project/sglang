@@ -114,6 +114,20 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    max_mm_patch_tokens_per_request: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw image/video ViT patches per request, excluding precomputed embeddings.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
+    max_prefill_mm_patch_tokens: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw ViT patches per prefill batch. Oversized requests are rejected.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
     schedule_policy: A[
         str,
         Arg(

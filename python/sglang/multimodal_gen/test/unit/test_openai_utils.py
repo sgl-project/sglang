@@ -22,6 +22,9 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints import http_server
 from sglang.multimodal_gen.runtime.entrypoints.http_server import forward_to_scheduler
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    _save_upload_to_path,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     ImageGenerationsRequest,
     VideoGenerationsRequest,
@@ -29,7 +32,6 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     _MAX_SEQUENCE_LENGTH,
     _parse_size_or_raise,
-    _save_upload_to_path,
     _validate_diffusers_kwargs,
     _validate_positive_int,
     _validate_request_profiling,
