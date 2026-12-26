@@ -13,12 +13,10 @@ import torch.nn.functional as F
 import trimesh
 from PIL import Image
 
+from sglang.kernels.ops.diffusion import meshVerticeInpaint, qemDecimate
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
-
-# Import C++ mesh processor extension
-from sglang.kernels.ops.diffusion import meshVerticeInpaint
 
 
 def transform_pos(
@@ -190,8 +188,16 @@ def _qem_decimate(
     cheapest such edges are taken up to the remaining face budget, skipping any
     collapse that would flip a triangle. Boundary edges and vertices are kept.
     """
-    v = np.asarray(vertices, dtype=np.float64).copy()
-    f = np.asarray(faces, dtype=np.int64).copy()
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    if len(f) <= target_faces:
+        return v.copy(), f.copy()
+    try:
+        return qemDecimate(v, f, int(target_faces), int(max_rounds))
+    except Exception as exc:
+        logger.debug("Falling back to NumPy _qem_decimate: %s", exc)
+    v = v.copy()
+    f = f.copy()
     for _ in range(max_rounds):
         if len(f) <= target_faces:
             break
@@ -564,11 +570,45 @@ class MeshRender:
             scale = torch.norm(self.vtx_pos - center, dim=1).max() * 2.0
             self.vtx_pos = (self.vtx_pos - center) * (scale_factor / float(scale))
             self.scale_factor = scale_factor
+        self._cached_abs_vertex_normals = None
+
+    def _compute_vertex_normals(self, pos: torch.Tensor) -> torch.Tensor:
+        """Compute unit vertex normals on GPU by averaging incident face normals."""
+        pos_idx_long = self.pos_idx[:, :3].long()
+        tri_pos = pos[pos_idx_long]
+        face_normals = F.normalize(
+            torch.cross(
+                tri_pos[:, 1, :] - tri_pos[:, 0, :],
+                tri_pos[:, 2, :] - tri_pos[:, 0, :],
+                dim=-1,
+            ),
+            dim=-1,
+        )
+        vtx_normals = torch.zeros(
+            (pos.shape[0], 3), dtype=face_normals.dtype, device=face_normals.device
+        )
+        vtx_normals.index_add_(0, pos_idx_long[:, 0], face_normals)
+        vtx_normals.index_add_(0, pos_idx_long[:, 1], face_normals)
+        vtx_normals.index_add_(0, pos_idx_long[:, 2], face_normals)
+        return F.normalize(vtx_normals, dim=-1).contiguous()
+
+    def _get_abs_vertex_normals(self) -> torch.Tensor:
+        if self._cached_abs_vertex_normals is None:
+            self._cached_abs_vertex_normals = self._compute_vertex_normals(
+                self.vtx_pos[:, :3]
+            )
+        return self._cached_abs_vertex_normals
 
     def save_mesh(self) -> trimesh.Trimesh:
         """Save mesh with current texture, reusing the original mesh object."""
-        texture_data = self.get_texture()
-        texture_img = Image.fromarray((texture_data * 255).astype(np.uint8))
+        if self.tex is None:
+            width, height = self.texture_size
+            texture_u8 = np.full((height, width, 3), 255, dtype=np.uint8)
+        else:
+            texture_u8 = (
+                (self.tex * 255.0).clamp_(0.0, 255.0).to(torch.uint8).cpu().numpy()
+            )
+        texture_img = Image.fromarray(texture_u8)
 
         material = trimesh.visual.material.SimpleMaterial(
             image=texture_img, diffuse=(255, 255, 255)
@@ -599,6 +639,19 @@ class MeshRender:
 
     def set_texture(self, tex: Union[np.ndarray, torch.Tensor, Image.Image]):
         """Set texture for the mesh."""
+        target_w, target_h = self.texture_size
+        if (
+            isinstance(tex, torch.Tensor)
+            and tex.ndim == 3
+            and tex.shape[0] == target_h
+            and tex.shape[1] == target_w
+            and tex.shape[2] == 3
+        ):
+            t = tex.to(device=self.device, dtype=torch.float32)
+            if float(t.max()) > 1.0:
+                t = t * (1.0 / 255.0)
+            self.tex = t.contiguous()
+            return
         if isinstance(tex, np.ndarray):
             if tex.max() <= 1.0:
                 tex = (tex * 255).astype(np.uint8)
@@ -609,9 +662,15 @@ class MeshRender:
                 tex_np = (tex_np * 255).astype(np.uint8)
             tex = Image.fromarray(tex_np.astype(np.uint8))
 
-        tex = tex.resize(self.texture_size).convert("RGB")
-        tex = np.array(tex) / 255.0
-        self.tex = torch.from_numpy(tex).to(self.device).float()
+        if tex.size != self.texture_size:
+            tex = tex.resize(self.texture_size)
+        if tex.mode != "RGB":
+            tex = tex.convert("RGB")
+        self.tex = (
+            torch.from_numpy(np.asarray(tex, dtype=np.uint8).copy())
+            .to(device=self.device, dtype=torch.float32)
+            .mul_(1.0 / 255.0)
+        )
 
     def get_texture(self) -> np.ndarray:
         """Get current texture as numpy array."""
@@ -667,31 +726,12 @@ class MeshRender:
 
         rast_out = self._rasterize(pos_clip, self.pos_idx, resolution)
 
-        # Compute face normals
+        # Compute vertex normals on GPU (cached for world-space abs coordinates)
         if use_abs_coor:
-            mesh_triangles = self.vtx_pos[self.pos_idx[:, :3].long(), :]
+            vertex_normals = self._get_abs_vertex_normals()
         else:
             pos_camera_3d = pos_camera[:, :3] / pos_camera[:, 3:4]
-            mesh_triangles = pos_camera_3d[self.pos_idx[:, :3].long(), :]
-
-        face_normals = F.normalize(
-            torch.cross(
-                mesh_triangles[:, 1, :] - mesh_triangles[:, 0, :],
-                mesh_triangles[:, 2, :] - mesh_triangles[:, 0, :],
-                dim=-1,
-            ),
-            dim=-1,
-        )
-
-        # Compute vertex normals
-        vertex_normals = trimesh.geometry.mean_vertex_normals(
-            vertex_count=self.vtx_pos.shape[0],
-            faces=self.pos_idx.cpu().numpy(),
-            face_normals=face_normals.cpu().numpy(),
-        )
-        vertex_normals = (
-            torch.from_numpy(vertex_normals).float().to(self.device).contiguous()
-        )
+            vertex_normals = self._compute_vertex_normals(pos_camera_3d)
 
         # Interpolate normals
         normal = self._interpolate(vertex_normals[None, ...], rast_out, self.pos_idx)
@@ -709,8 +749,7 @@ class MeshRender:
         if return_type == "np":
             image = image.cpu().numpy()
         elif return_type == "pl":
-            image = image.cpu().numpy() * 255
-            image = Image.fromarray(image.astype(np.uint8))
+            image = Image.fromarray((image * 255.0).to(torch.uint8).cpu().numpy())
 
         return image
 
@@ -753,8 +792,7 @@ class MeshRender:
         if return_type == "np":
             image = image.cpu().numpy()
         elif return_type == "pl":
-            image = image.cpu().numpy() * 255
-            image = Image.fromarray(image.astype(np.uint8))
+            image = Image.fromarray((image * 255.0).to(torch.uint8).cpu().numpy())
 
         return image
 
@@ -785,6 +823,46 @@ class MeshRender:
             position_maps.append(position_map)
         return position_maps
 
+    def render_normal_and_position_multiview(
+        self,
+        camera_elevs: List[float],
+        camera_azims: List[float],
+        use_abs_coor: bool = True,
+        bg_color: List[float] = [1, 1, 1],
+    ) -> Tuple[List[Image.Image], List[Image.Image]]:
+        """Render normal and position maps from multiple viewpoints sharing one raster pass."""
+        resolution = self.default_resolution
+        bg_tensor = torch.tensor(bg_color, dtype=torch.float32, device=self.device)
+        abs_vertex_normals = (
+            self._get_abs_vertex_normals()[None, ...] if use_abs_coor else None
+        )
+        tex_position = (0.5 - self.vtx_pos[:, :3] / self.scale_factor).contiguous()[
+            None, ...
+        ]
+        normal_maps: List[Image.Image] = []
+        position_maps: List[Image.Image] = []
+        for elev, azim in zip(camera_elevs, camera_azims):
+            pos_camera, pos_clip = self._get_pos_from_mvp(elev, azim)
+            rast_out = self._rasterize(pos_clip, self.pos_idx, resolution)
+            visible_mask = torch.clamp(rast_out[..., -1:], 0, 1)
+
+            if abs_vertex_normals is not None:
+                vtx_normals = abs_vertex_normals
+            else:
+                pos_camera_3d = pos_camera[:, :3] / pos_camera[:, 3:4]
+                vtx_normals = self._compute_vertex_normals(pos_camera_3d)[None, ...]
+
+            normal = self._interpolate(vtx_normals, rast_out, self.pos_idx)
+            normal = (normal * visible_mask + bg_tensor * (1.0 - visible_mask) + 1.0) * 0.5
+            normal_u8 = (normal[0] * 255.0).to(torch.uint8).cpu().numpy()
+            normal_maps.append(Image.fromarray(normal_u8))
+
+            position = self._interpolate(tex_position, rast_out, self.pos_idx)
+            position = position * visible_mask + bg_tensor * (1.0 - visible_mask)
+            pos_u8 = (position[0] * 255.0).to(torch.uint8).cpu().numpy()
+            position_maps.append(Image.fromarray(pos_u8))
+        return normal_maps, position_maps
+
     def _render_sketch_from_depth(self, depth_image: torch.Tensor) -> torch.Tensor:
         """Render sketch from depth using edge detection."""
         depth_image_np = depth_image.cpu().numpy()
@@ -803,15 +881,21 @@ class MeshRender:
         azim: float,
         camera_distance: Optional[float] = None,
         center: Optional[np.ndarray] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_boundary: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """Back-project an image onto mesh UV space."""
         if isinstance(image, Image.Image):
-            image = torch.tensor(np.array(image) / 255.0)
+            image = (
+                torch.from_numpy(np.asarray(image).copy())
+                .to(device=self.device, dtype=torch.float32)
+                .mul_(1.0 / 255.0)
+            )
         elif isinstance(image, np.ndarray):
-            image = torch.tensor(image)
+            image = torch.from_numpy(image).to(device=self.device, dtype=torch.float32)
+        else:
+            image = image.to(device=self.device, dtype=torch.float32)
         if image.dim() == 2:
             image = image.unsqueeze(-1)
-        image = image.float().to(self.device)
         resolution = image.shape[:2]
         channel = image.shape[-1]
 
@@ -822,21 +906,9 @@ class MeshRender:
         rast_out = self._rasterize(pos_clip, self.pos_idx, resolution)
         visible_mask = torch.clamp(rast_out[..., -1:], 0, 1)[0, ...]
 
-        # Compute vertex normals for angle-based weighting
+        # Compute vertex normals on GPU for angle-based weighting
         pos_camera_3d = pos_camera[:, :3] / pos_camera[:, 3:4]
-        v0 = pos_camera_3d[self.pos_idx[:, 0].long(), :]
-        v1 = pos_camera_3d[self.pos_idx[:, 1].long(), :]
-        v2 = pos_camera_3d[self.pos_idx[:, 2].long(), :]
-        face_normals = F.normalize(torch.cross(v1 - v0, v2 - v0, dim=-1), dim=-1)
-
-        vertex_normals = trimesh.geometry.mean_vertex_normals(
-            vertex_count=self.vtx_pos.shape[0],
-            faces=self.pos_idx.cpu().numpy(),
-            face_normals=face_normals.cpu().numpy(),
-        )
-        vertex_normals = (
-            torch.from_numpy(vertex_normals).float().to(self.device).contiguous()
-        )
+        vertex_normals = self._compute_vertex_normals(pos_camera_3d)
 
         # Interpolate normals and UVs
         normal = self._interpolate(vertex_normals[None, ...], rast_out, self.pos_idx)
@@ -897,25 +969,29 @@ class MeshRender:
 
         cos_image[visible_mask_proc == 0] = 0
 
-        # Linear baking
+        # Linear baking (fuse channels sharing identical UV scatter indices)
         proj_mask = (visible_mask_proc != 0).view(-1)
         uv_flat = uv.squeeze(0).contiguous().view(-1, 2)[proj_mask]
         image_flat = image.squeeze(0).contiguous().view(-1, channel)[proj_mask]
         cos_flat = cos_image.contiguous().view(-1, 1)[proj_mask]
-        sketch_flat = sketch_image.contiguous().view(-1, 1)[proj_mask]
-
-        texture = linear_grid_put_2d(
-            self.texture_size[1], self.texture_size[0], uv_flat[..., [1, 0]], image_flat
-        )
-        cos_map = linear_grid_put_2d(
-            self.texture_size[1], self.texture_size[0], uv_flat[..., [1, 0]], cos_flat
-        )
-        boundary_map = linear_grid_put_2d(
-            self.texture_size[1],
-            self.texture_size[0],
-            uv_flat[..., [1, 0]],
-            sketch_flat,
-        )
+        uv_yx = uv_flat[..., [1, 0]]
+        if return_boundary:
+            sketch_flat = sketch_image.contiguous().view(-1, 1)[proj_mask]
+            packed = torch.cat([image_flat, cos_flat, sketch_flat], dim=-1)
+            baked = linear_grid_put_2d(
+                self.texture_size[1], self.texture_size[0], uv_yx, packed
+            )
+            texture = baked[..., :channel]
+            cos_map = baked[..., channel : channel + 1]
+            boundary_map = baked[..., channel + 1 :]
+        else:
+            packed = torch.cat([image_flat, cos_flat], dim=-1)
+            baked = linear_grid_put_2d(
+                self.texture_size[1], self.texture_size[0], uv_yx, packed
+            )
+            texture = baked[..., :channel]
+            cos_map = baked[..., channel : channel + 1]
+            boundary_map = None
 
         return texture, cos_map, boundary_map
 
@@ -935,7 +1011,7 @@ class MeshRender:
             views, camera_elevs, camera_azims, view_weights
         ):
             project_texture, project_cos_map, _ = self.back_project(
-                view, camera_elev, camera_azim
+                view, camera_elev, camera_azim, return_boundary=False
             )
             project_cos_map = weight * (project_cos_map**bake_exp)
             project_textures.append(project_texture)
@@ -1017,7 +1093,13 @@ class MeshRender:
         inpaint_mask = 255 - mask_uint8
         texture_inpainted = cv2.inpaint(texture_uint8, inpaint_mask, 3, cv2.INPAINT_NS)
 
-        return torch.from_numpy(texture_inpainted / 255.0).float().to(self.device)
+        return (
+            torch.from_numpy(texture_inpainted)
+            .to(device=self.device, dtype=torch.float32)
+            .mul_(1.0 / 255.0)
+        )
+
+
 
 
 __all__ = [

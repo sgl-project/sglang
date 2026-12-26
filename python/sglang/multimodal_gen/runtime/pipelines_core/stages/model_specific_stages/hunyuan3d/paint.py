@@ -377,13 +377,9 @@ class Hunyuan3DPaintPreprocessStage(PipelineStage):
                 device=self.device,
             )
         self._renderer.load_mesh(mesh)
-        normal_maps = self._renderer.render_normal_multiview(
+        return self._renderer.render_normal_and_position_multiview(
             self.CAMERA_ELEVS, self.CAMERA_AZIMS, use_abs_coor=True
         )
-        position_maps = self._renderer.render_position_multiview(
-            self.CAMERA_ELEVS, self.CAMERA_AZIMS
-        )
-        return normal_maps, position_maps
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         del server_args
