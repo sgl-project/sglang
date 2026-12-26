@@ -82,8 +82,9 @@ __global__ void causal_conv1d_kernel(const __grid_constant__ CausalConv1dParams 
   const int c0 = (blockIdx.y * kConvThreads + threadIdx.x) * 2;  // this thread's channel pair
   if (c0 >= static_cast<int>(p.D)) return;
 
-  const int sxt = static_cast<int>(p.x_stride_t);
-  const int syt = static_cast<int>(p.y_stride_t);
+  // 64-bit so that row * sxt and t * syt do not wrap once T * stride reaches 2**31.
+  const int64_t sxt = p.x_stride_t;
+  const int64_t syt = p.y_stride_t;
   const int swd = static_cast<int>(p.weight_stride_d);
 
   const auto* xp = static_cast<const __nv_bfloat16*>(p.x);
