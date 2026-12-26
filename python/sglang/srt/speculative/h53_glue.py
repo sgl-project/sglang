@@ -362,9 +362,9 @@ def _common_checks(backend) -> Optional[str]:
 
     if _use_torch_mqa_logits():
         return "torch paged-MQA fallback"
-    from sglang.srt.utils.platform import get_platform
+    from sglang.srt.utils.device import is_sm100_supported
 
-    if not get_platform().is_sm100:
+    if not is_sm100_supported():
         return "not SM100"
     rt = backend.req_to_token
     if rt.dtype != torch.int32:
@@ -601,12 +601,14 @@ def check_report(force: bool = False) -> Optional[str]:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def stage_meta_decode_multi(multi, forward_batch) -> bool:
+def _stage_meta_decode_multi_impl(multi, forward_batch) -> bool:
     """DeepseekSparseAttnMultiStepBackend._init_forward_metadata_replay (CUDA, kpool fusion path)."""
     if not ENABLED or "decode" not in STAGES:
         return False
     _stats[MODE_DECODE][0] += 1
     backends = multi.attn_backends[: multi.speculative_num_steps - 1]
+    if backends and backends[0].draft_decode_len:
+        backends = list(multi.attn_backends)  # the stock chain branch refreshes every backend
     if not backends:
         return _decline(MODE_DECODE, "no draft backends")
     err = _common_checks(backends[0])
@@ -642,7 +644,7 @@ def stage_meta_decode_multi(multi, forward_batch) -> bool:
     return True
 
 
-def stage_meta_apply(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> bool:
+def _stage_meta_apply_impl(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> bool:
     """DeepseekSparseAttnBackend._apply_cuda_graph_metadata for target verify / draft extend v2 (CUDA)."""
     if not ENABLED:
         return False
@@ -685,7 +687,7 @@ def stage_meta_apply(backend, bs, req_pool_indices, seq_lens, forward_mode, spec
     return True
 
 
-def stage_meta_apply_check(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> None:
+def _stage_meta_apply_check_impl(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> None:
     """CHECK mode, after the stock _apply_cuda_graph_metadata: shadow H53 launch + compare."""
     if not (ENABLED and CHECK):
         return
@@ -706,3 +708,33 @@ def stage_meta_apply_check(backend, bs, req_pool_indices, seq_lens, forward_mode
         _decline(mode, err)
         return
     _run_check(pl, seq_lens[:bs], seq_lens)
+
+
+def _guard(fn, mode_of, *args):
+    """Any H53 exception disables H53 for the process (stock path from then on) instead of killing the server."""
+    if _state["disabled"]:
+        return False
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001
+        _state["disabled"] = f"exception in {fn.__name__}: {e!r}"
+        logger.exception("H53 stage meta: %s; H53 off", _state["disabled"])
+        return False
+
+
+def stage_meta_decode_multi(multi, forward_batch) -> bool:
+    if not ENABLED:
+        return False
+    return _guard(_stage_meta_decode_multi_impl, None, multi, forward_batch)
+
+
+def stage_meta_apply(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> bool:
+    if not ENABLED:
+        return False
+    return _guard(_stage_meta_apply_impl, None, backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info)
+
+
+def stage_meta_apply_check(backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info) -> None:
+    if not ENABLED:
+        return None
+    _guard(_stage_meta_apply_check_impl, None, backend, bs, req_pool_indices, seq_lens, forward_mode, spec_info)
