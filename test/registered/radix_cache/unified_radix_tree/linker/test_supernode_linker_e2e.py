@@ -21,7 +21,7 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=165, stage="extra-b", runner_config="2-gpu-gb300")
 
-MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+MODEL = "Qwen/Qwen3-0.6B"
 PAGE_SIZE = 64
 PREFIX_LEN = 4096
 OUTPUT_LEN = 32
