@@ -184,6 +184,13 @@ class TestApplyWithAddend(CustomTestCase):
                 enter(
                     patch.object(
                         unquant,
+                        "_flashinfer_autotuner",
+                        SimpleNamespace(is_tuning_mode=False),
+                    )
+                )
+                enter(
+                    patch.object(
+                        unquant,
                         "_mm_bf16",
                         lambda x, w_t, bias, **kw: _fake_kernel(kernel_calls, route)(
                             x, w_t.t(), bias
