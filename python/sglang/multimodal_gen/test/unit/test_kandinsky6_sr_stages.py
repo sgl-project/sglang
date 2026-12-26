@@ -89,6 +89,7 @@ def test_stage_chain_reproduces_the_pure_orchestration(bank_scales, nfe, num_ste
     )
     video = random_video(9, 64, 128)
     batch = make_request(video, tiles_batch_size=5, num_steps=num_steps)
+    batch.sampling_params.quality = "exact"
 
     pipeline = object.__new__(Kandinsky6SRPipeline)
     pipeline.modules = dict(vae=vae, transformer=dit, scheduler=scheduler)
