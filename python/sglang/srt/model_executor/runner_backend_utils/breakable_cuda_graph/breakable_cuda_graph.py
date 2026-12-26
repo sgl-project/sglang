@@ -23,6 +23,7 @@ captured region needs no other owner.
 """
 
 import functools
+import sys
 import threading
 import warnings
 from contextlib import AbstractContextManager, contextmanager
@@ -485,31 +486,45 @@ class BreakableCUDAGraphCapture:
             get_device_module().empty_cache()
             torch._C._host_emptyCache()
         _install_wait_stream_hook()
-        if self._stream is not None:
-            self._stream_ctx = get_device_module().stream(self._stream)
-            self._stream_ctx.__enter__()
-        self._capture_recorder_ctx = use_breakable_capture_recorder(self)
-        self._capture_recorder_ctx.__enter__()
-        self._stream_token = _current_stream_var.set(
-            self._stream or get_device_module().current_stream()
-        )
-        self._forked_token = _forked_streams_var.set(set())
-        self._begin_new_segment()
-        self.cuda_graph._last_pool = self._pool
+        try:
+            if self._stream is not None:
+                stream_ctx = get_device_module().stream(self._stream)
+                stream_ctx.__enter__()
+                self._stream_ctx = stream_ctx
+            recorder_ctx = use_breakable_capture_recorder(self)
+            recorder_ctx.__enter__()
+            self._capture_recorder_ctx = recorder_ctx
+            self._stream_token = _current_stream_var.set(
+                self._stream or get_device_module().current_stream()
+            )
+            self._forked_token = _forked_streams_var.set(set())
+            self._begin_new_segment()
+            self.cuda_graph._last_pool = self._pool
+        except BaseException:
+            self._cleanup_context(*sys.exc_info())
+            raise
         return self
+
+    def _cleanup_context(self, *args: object) -> None:
+        if self._forked_token is not None:
+            _forked_streams_var.reset(self._forked_token)
+            self._forked_token = None
+        if self._stream_token is not None:
+            _current_stream_var.reset(self._stream_token)
+            self._stream_token = None
+        if self._capture_recorder_ctx is not None:
+            self._capture_recorder_ctx.__exit__(*args)
+            self._capture_recorder_ctx = None
+        if self._stream_ctx is not None:
+            self._stream_ctx.__exit__(*args)
+            self._stream_ctx = None
+        _uninstall_wait_stream_hook()
 
     def __exit__(self, *args: object):
         try:
             self._end_current_segment(exc_info=args if args[0] is not None else None)
         finally:
-            _forked_streams_var.reset(self._forked_token)
-            _current_stream_var.reset(self._stream_token)
-            self._capture_recorder_ctx.__exit__(*args)
-            self._capture_recorder_ctx = None
-            if self._stream_ctx is not None:
-                self._stream_ctx.__exit__(*args)
-                self._stream_ctx = None
-            _uninstall_wait_stream_hook()
+            self._cleanup_context(*args)
         return False
 
     def end_current_segment(self) -> None:
