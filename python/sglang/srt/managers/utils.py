@@ -31,6 +31,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.utils.device import async_d2h as _async_d2h
 from sglang.srt.utils.device import is_cuda, is_pin_memory_available
+from sglang.srt.utils.nvtx_utils import profile_method
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
@@ -120,13 +121,17 @@ class PinnedSmallD2HRing:
     eight steps. The overlap scheduler keeps at most two results in flight.
     """
 
+    __slots__ = ("_pin_ok", "_slots", "_step_idx")
+
     _RING_SIZE = 8
     _MAX_NUMEL = 4096
 
     def __init__(self) -> None:
         self._step_idx = 0
-        self._slots: dict[tuple[str, torch.dtype], list[torch.Tensor]] = {}
-        self._pin_available: dict[str, bool] = {}
+        # (name, dtype) -> per-slot (pinned buffer, cached shape, cached host view)
+        self._slots: dict[tuple[str, torch.dtype], list[tuple]] = {}
+        # Pin availability depends on the platform and CC mode, not the device.
+        self._pin_ok: Optional[bool] = None
 
     def next_slot(self) -> int:
         idx = self._step_idx
@@ -140,13 +145,12 @@ class PinnedSmallD2HRing:
         tensor: torch.Tensor,
         stream,
     ) -> torch.Tensor:
-        dev_type = tensor.device.type
-        if dev_type == "cpu":
+        if tensor.is_cpu:
             return tensor
-        pin_ok = self._pin_available.get(dev_type)
+        pin_ok = self._pin_ok
         if pin_ok is None:
             pin_ok = is_pin_memory_available(tensor.device)
-            self._pin_available[dev_type] = pin_ok
+            self._pin_ok = pin_ok
         numel = tensor.numel()
         if numel > self._MAX_NUMEL or not tensor.is_contiguous() or not pin_ok:
             return _async_d2h(tensor)
@@ -155,15 +159,17 @@ class PinnedSmallD2HRing:
         if ring is None:
             cap = max(numel, 64)
             ring = [
-                torch.empty((cap,), dtype=tensor.dtype, pin_memory=True)
+                (torch.empty((cap,), dtype=tensor.dtype, pin_memory=True), None, None)
                 for _ in range(self._RING_SIZE)
             ]
             self._slots[key] = ring
-        buf = ring[slot_idx]
-        if buf.numel() < numel:
-            buf = torch.empty((numel,), dtype=tensor.dtype, pin_memory=True)
-            ring[slot_idx] = buf
-        host = buf[:numel].view(tensor.shape)
+        buf, cached_shape, host = ring[slot_idx]
+        shape = tensor.shape
+        if cached_shape != shape:
+            if buf.numel() < numel:
+                buf = torch.empty((numel,), dtype=tensor.dtype, pin_memory=True)
+            host = buf[:numel].view(shape)
+            ring[slot_idx] = (buf, shape, host)
         host.copy_(tensor, non_blocking=True)
         tensor.record_stream(stream)
         return host
@@ -336,7 +342,7 @@ class GenerationBatchResult:
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
-    @torch.profiler.record_function("copy_result_to_cpu")
+    @profile_method("copy_result_to_cpu")
     def copy_to_cpu(
         self,
         return_logprob: bool,
@@ -381,7 +387,7 @@ class GenerationBatchResult:
             self.dllm_block_done = _async_d2h(self.dllm_block_done)
             if self.dllm_output_ready is not None:
                 self.dllm_decision_ready = torch.cuda.Event()
-                self.dllm_decision_ready.record()
+                self.dllm_decision_ready.record(copy_stream)
         if pinned_ring is not None and copy_stream is not None:
             slot_idx = pinned_ring.next_slot()
             self.next_token_ids = pinned_ring.copy(
@@ -431,7 +437,11 @@ class GenerationBatchResult:
 
         self.copy_auxiliary_output_to_cpu()
 
-        self.copy_done.record()
+        if copy_stream is None:
+            # MPS Event.record() takes no stream argument.
+            self.copy_done.record()
+        else:
+            self.copy_done.record(copy_stream)
 
     def copy_auxiliary_output_to_cpu(self) -> None:
         if self.logits_output is None or self.auxiliary_host_output is not None:
@@ -750,7 +760,7 @@ class EmbeddingBatchResult:
     # The step's launch record, for the unified pool's processing.
     forward_launch: Optional[ForwardLaunch] = None
 
-    @torch.profiler.record_function("copy_embedding_to_cpu")
+    @profile_method("copy_embedding_to_cpu")
     def copy_to_cpu(self):
         """Copy embeddings and pooled hidden states to CPU for overlap scheduling."""
         if isinstance(self.embeddings, torch.Tensor):
