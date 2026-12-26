@@ -4,6 +4,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from sglang.srt.layers.attention import dsa_backend
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -74,6 +75,11 @@ class _Step:
         self.calls.append(("replay", bs, precomputed))
         self.forward_metadata = self.decode_cuda_graph_metadata[bs]
 
+    def _apply_cuda_graph_metadata(
+        self, bs, req_pool_indices, seq_lens, seq_lens_cpu, forward_mode, spec_info
+    ):
+        self.calls.append(("apply", bs, seq_lens_cpu))
+
     def set_dsa_prefill_impl(self, forward_batch):
         pass
 
@@ -128,6 +134,99 @@ def test_shared_step_metadata_needs_identical_steps(
     monkeypatch.setattr(_Step, "requires_eager_metadata", eager)
     backend = _multi_step_backend(monkeypatch)
     assert backend._shares_step_metadata is shares
+    if chain:
+        fb = SimpleNamespace(
+            batch_size=2, req_pool_indices="r", seq_lens="s", seq_lens_cpu="sc"
+        )
+        backend._init_forward_metadata_replay(fb)
+        assert [s.calls for s in backend.attn_backends] == [[("apply", 2, "sc")]] * 3
+
+
+def test_forward_trtllm_guards_pack_kv_signature(monkeypatch):
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    seen, gathered, stored = [], [], []
+    q_ret = lambda q, k, kr, d: (
+        torch.zeros(q.shape[0], 1, d, dtype=torch.float8_e4m3fn),
+        k.to(torch.float8_e4m3fn),
+        kr.to(torch.float8_e4m3fn),
+    )
+    leg = lambda q, qr, k, kr, pos, cs, nx, lr, rd: (
+        seen.append("legacy") or q_ret(q, k, kr, lr + rd)
+    )
+    pkd = lambda q, qr, k, kr, pos, cs, nx, lr, rd, *, pack_kv=False: (
+        seen.append(("pack_kv", pack_kv)) or q_ret(q, k, kr, lr + rd)
+    )
+    kvl = SimpleNamespace(store_mla=lambda _l, _c, k, kr: stored.append(k.shape))
+    kvr = SimpleNamespace(
+        key=lambda: torch.zeros((4, 1, 24), dtype=torch.float8_e4m3fn)
+    )
+    meta = SimpleNamespace(cache_seqlens_int32=torch.tensor([2, 2], dtype=torch.int32))
+    sd = dict(forward_metadata=meta, dsa_shards_index_k=False, attn_dcp_size=1)
+    sd.update(_trtllm_fused_q=False, kv_cache_dtype=torch.float8_e4m3fn)
+    sd.update(
+        kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dim=24, physical_page_size=1
+    )
+    sd.update(use_fused_topk=True, _get_fused_topk_page_table=lambda t: t)
+    sd.update(_pad_topk_indices=lambda t, n: t[:n], _forward_prims_ts=lambda **_: "ok")
+    sd.update(_pad_trtllm_sparse_page_table=lambda pt: (pt, pt.shape[1]))
+    kvr_ns = SimpleNamespace(
+        layer=lambda _: kvl, read=lambda _: kvr, plays=lambda *_: False
+    )
+    self_ns = SimpleNamespace(kv_layers=kvr_ns, **sd)
+    LCls = type("_L", (SimpleNamespace,), {"__getattr__": lambda s, _: None})
+    layer = LCls(
+        layer_id=0,
+        tp_q_head_num=1,
+        head_dim=24,
+        v_head_dim=16,
+        scaling=1.0,
+        k_scale_float=1.0,
+    )
+    fb = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        positions=torch.arange(2, dtype=torch.int64),
+        out_cache_loc=torch.arange(2, dtype=torch.int64),
+        out_cache_loc_is_physical=True,
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(dsa_backend, "dsa_draft_shards_under_dcp", lambda *_: False)
+    monkeypatch.setattr(dsa_backend, "cp_local_rope_positions", lambda _f, p, _k: p)
+    monkeypatch.setattr(dsa_backend, "cp_live_store_rows", lambda _f, n, _w: n)
+    ag = lambda _f, k, kr: gathered.append(k.shape) or (k, kr)
+    monkeypatch.setattr(
+        dsa_backend,
+        "get_cp_strategy",
+        lambda: SimpleNamespace(all_gather_dsa_trtllm_fp8_kv=ag),
+    )
+    q, qr = (
+        torch.zeros(2, 1, 16, dtype=torch.bfloat16),
+        torch.zeros(2, 1, 8, dtype=torch.bfloat16),
+    )
+    fkw = dict(
+        q=q, k=q, v=q, layer=layer, forward_batch=fb, seq_lens=meta.cache_seqlens_int32
+    )
+    fkw.update(
+        save_kv_cache=True,
+        q_rope=qr,
+        k_rope=qr,
+        topk_indices=torch.zeros(2, 4, dtype=torch.int32),
+    )
+    fkw.update(
+        cos_sin_cache=torch.zeros(4, 8),
+        is_neox=True,
+        is_prefill=True,
+        use_prims_ts=True,
+    )
+    for in_cp, fn in [(False, leg), (True, leg), (True, pkd)]:
+        monkeypatch.setattr(dsa_backend, "dsa_use_prefill_cp", lambda _f, v=in_cp: v)
+        monkeypatch.setattr(dsa_backend, "mla_quantize_and_rope_for_fp8", fn)
+        assert DSA._forward_trtllm(self_ns, **fkw) == "ok"
+    assert (
+        seen == ["legacy", "legacy", ("pack_kv", True)]
+        and len(gathered) == 2
+        and len(stored) == 3
+    )
 
 
 if __name__ == "__main__":

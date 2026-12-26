@@ -74,8 +74,11 @@ class MetadataGlueGraph:
     @staticmethod
     def _leaves(attn_backend) -> List[Any]:
         backends = [attn_backend]
-        if attn_backend.attn_backend_list is not None:
+        if getattr(attn_backend, "attn_backend_list", None) is not None:
             backends.extend(attn_backend.attn_backend_list)
+        child_backends = getattr(attn_backend, "attn_backends", None)
+        if isinstance(child_backends, (list, tuple)):
+            backends.extend(child_backends)
         return backends
 
     def is_captured(self, key) -> bool:
@@ -100,10 +103,15 @@ class MetadataGlueGraph:
         backends = self._leaves(attn_backend)
         if any(
             backend.requires_eager_metadata_for(fb_view.forward_mode)
+            if hasattr(backend, "requires_eager_metadata_for")
+            else getattr(backend, "requires_eager_metadata", False)
             for backend in backends
         ):
             # A mode-specific requirement must not disable other replay keys.
-            self.disabled = any(backend.requires_eager_metadata for backend in backends)
+            self.disabled = any(
+                getattr(backend, "requires_eager_metadata", False)
+                for backend in backends
+            )
             self.eager += 1
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
@@ -152,7 +160,11 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
-        st["meta"] = [(b, b.forward_metadata) for b in self._leaves(attn_backend)]
+        st["meta"] = [
+            (b, b.forward_metadata)
+            for b in self._leaves(attn_backend)
+            if hasattr(b, "forward_metadata")
+        ]
         st["graph"] = graph
         # Capture records without executing; replay once to do this step's prep.
         graph.replay()

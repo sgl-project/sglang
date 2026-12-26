@@ -21,6 +21,7 @@ from sglang.srt.layers.rotary_embedding.yarn import (
 from sglang.srt.runtime_context import attention_backends
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    is_cuda,
     is_hip,
     is_mlu,
     is_npu,
@@ -28,6 +29,7 @@ from sglang.srt.utils import (
     support_triton,
 )
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
 _is_npu = is_npu()
@@ -103,6 +105,13 @@ class MRotaryEmbedding(RotaryEmbedding):
                 )
 
         self.register_buffer("axis_map", self._build_axis_map(), persistent=False)
+        if self.axis_map is not None:
+            self.register_buffer("_row_axes", self.axis_map.repeat(2), persistent=False)
+            self.register_buffer(
+                "_row_lanes",
+                torch.arange(self.rotary_dim, device=self.axis_map.device),
+                persistent=False,
+            )
         if self._force_native:
             self._forward_method = self.forward_native
 
@@ -133,6 +142,23 @@ class MRotaryEmbedding(RotaryEmbedding):
             axes = [axis for axis, size in enumerate(section) for _ in range(size)]
         return torch.tensor(axes, dtype=torch.long, device=self.cos_sin_cache.device)
 
+    def cos_sin_rows(self, positions: torch.Tensor) -> torch.Tensor:
+        """``[tokens, rotary_dim]`` fp32 ``[cos..., sin...]`` at each token's axis
+        positions, for rotary kernels that read one cache row per token: index it
+        with ``arange(tokens)``."""
+        return self.cos_sin_cache[
+            positions[self._row_axes].t(), self._row_lanes
+        ].float()
+
+    def cos_sin_rows_and_indices(
+        self, positions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(cos_sin_rows, arange(tokens))``."""
+        return (
+            self.cos_sin_rows(positions),
+            torch.arange(positions.shape[-1], device=positions.device),
+        )
+
     @property
     def _legacy_axis_map(self) -> Optional[torch.Tensor]:
         """The map only where the older rope kernels read it; one is out of tree."""
@@ -149,7 +175,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved:
+        if self.mrope_interleaved_glm:
+            axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+            cos = cos.gather(0, axes).squeeze(0)
+            sin = sin.gather(0, axes).squeeze(0)
+        elif self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
             if support_triton(prefill_backend) and support_triton(decode_backend):
@@ -200,7 +230,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
-            if self.mrope_interleaved:
+            if self.mrope_interleaved_glm:
+                axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+                cos = cos.gather(0, axes).squeeze(0)
+                sin = sin.gather(0, axes).squeeze(0)
+            elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)
             else:
@@ -251,6 +285,18 @@ class MRotaryEmbedding(RotaryEmbedding):
             return query, key
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
+    def _can_use_1d_triton(self, positions: torch.Tensor, num_tokens: int) -> bool:
+        return (
+            bool(self.mrope_section)
+            and len(self.mrope_section) == 3
+            and self.rotary_dim == self.head_size
+            and self.head_size > 0
+            and (self.head_size & (self.head_size - 1)) == 0
+            and positions.ndim == 1
+            and positions.is_contiguous()
+            and positions.shape[0] == num_tokens
+        )
+
     def forward_cuda(
         self,
         positions: torch.Tensor,
@@ -265,12 +311,22 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
         if (
-            _is_hip
-            and self.mrope_section
+            (_is_hip or _is_cuda)
             and fused_set_kv_buffer_arg is None
-            and positions.is_contiguous()
-            and query.ndim == 2
-            and key.ndim == 2
+            and self._can_use_1d_triton(positions, query.shape[0])
+            and query.ndim == key.ndim
+            and key.shape[0] == query.shape[0]
+            and query.stride(-1) == 1
+            and key.stride(-1) == 1
+            and (
+                (query.ndim == 2 and query.is_contiguous() and key.is_contiguous())
+                or (
+                    _is_cuda
+                    and query.ndim == 3
+                    and query.shape[-1] == self.head_size
+                    and key.shape[-1] == self.head_size
+                )
+            )
         ):
             # Text positions are M-RoPE positions with equal rows: the fused kernel
             # then rotates every frequency by the token's position, as the native
@@ -285,7 +341,32 @@ class MRotaryEmbedding(RotaryEmbedding):
         key: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
+        if query.shape[0] == 0:
+            return query, key
         self._match_cos_sin_cache_dtype(query)
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        elif positions.ndim != 2 or positions.shape[0] != 3:
+            raise ValueError(
+                "Expected positions with shape [num_tokens] or [3, num_tokens], "
+                f"got {tuple(positions.shape)}"
+            )
+        if positions.shape[1] < query.shape[0]:
+            raise ValueError(
+                f"Expected at least {query.shape[0]} positions, got {positions.shape[1]}"
+            )
+        if positions.stride(-1) != 1:
+            positions = positions.contiguous()
+        # The kernel indexes rows of [num_tokens, num_heads * head_size] with unit last-dim stride.
+        query_shape, key_shape = query.shape, key.shape
+        if query.ndim > 2:
+            query = query.reshape(query_shape[0], -1)
+        if query.stride(-1) != 1:
+            query = query.contiguous()
+        if key.ndim > 2:
+            key = key.reshape(key_shape[0], -1)
+        if key.stride(-1) != 1:
+            key = key.contiguous()
         triton_mrope_fused(
             query,
             key,
@@ -299,7 +380,23 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.is_neox_style,
             self._legacy_axis_map,
         )
+        if query.shape != query_shape:
+            query = query.view(query_shape)
+        if key.shape != key_shape:
+            key = key.view(key_shape)
         return query, key
+
+    def forward_into(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        query_out: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rotate ``[tokens, heads, head_size]`` q into ``query_out`` and return k."""
+        query, key = self(positions, query, key)
+        query_out.copy_(query)
+        return key
 
     def forward_npu(
         self,
@@ -685,3 +782,19 @@ class Ernie4_5_VLRotaryEmbedding(MRotaryEmbedding):
                 return query, key
             return self.forward_native(positions, query, key)
         return self.forward_cuda(positions, query, key)
+
+
+def is_mrope_rotary_emb(rotary_emb: Optional[torch.nn.Module]) -> bool:
+    """Return True for multimodal M-RoPE modules, including adapters wrapping one."""
+    if rotary_emb is None:
+        return False
+    if (
+        isinstance(rotary_emb, MRotaryEmbedding)
+        or getattr(rotary_emb, "mrope_section", None) is not None
+    ):
+        return True
+    wrapped = getattr(rotary_emb, "mrope", None)
+    return wrapped is not None and (
+        isinstance(wrapped, MRotaryEmbedding)
+        or getattr(wrapped, "mrope_section", None) is not None
+    )

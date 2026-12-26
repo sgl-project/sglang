@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -260,6 +261,44 @@ class TestDevicePoolEntry(CustomTestCase):
 
 
 class TestDevicePoolGroup(CustomTestCase):
+    def test_mla_broadcast_restores_packed_draft_buffers(self):
+        from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
+            LinkerMLADedupBroadcaster,
+        )
+
+        buffers = [torch.zeros((4, w), dtype=torch.uint8) for w in (3, 5)]
+        entry = SimpleNamespace(
+            layer_mapping={0: (0, 1)},
+            components=[buffers],
+            page_size=1,
+            buffer_meta=[[(4, 1, b.shape[1]) for b in buffers]],
+        )
+        group = SimpleNamespace(
+            rank_replicated=True, entry_map={PoolName.KV: entry}, num_layers=1
+        )
+        with (
+            patch("torch.distributed.get_rank", return_value=1),
+            patch(
+                "sglang.srt.mem_cache.mla_host_dedup.mla_dedup_rank_and_size",
+                return_value=(1, 2),
+            ),
+        ):
+            broadcaster = LinkerMLADedupBroadcaster(group, None, 0)
+        vals = iter((7, 11))
+        with patch(
+            "torch.distributed.broadcast",
+            side_effect=lambda chunk, **_: chunk.fill_(next(vals)),
+        ):
+            broadcaster.broadcast_loaded_layer(
+                0, {PoolName.KV: (torch.tensor([2]), None)}
+            )
+        self.assertTrue(
+            all(
+                torch.all(b[2] == v) and b[:2].sum().item() == 0
+                for b, v in zip(buffers, (7, 11))
+            )
+        )
+
     def test_resolve_transfers_expands_physical_pools(self):
         entries = [
             SimpleNamespace(
@@ -438,6 +477,55 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         for layer in range(group.num_layers):
             broadcaster.broadcast_loaded_layer(layer, prepared)
         self.assertEqual(sorted(index for is_kv, index in sent if is_kv), [0, 1, 2])
+
+    def test_dsa_window_group_and_compact_indexer_tag(self):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _compact_indexer_key_tag,
+        )
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang.srt.runtime_context import get_parallel
+
+        mla = dict(
+            page_size=64,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        dsa = dict(**mla, index_head_dim=128, kv_cache_dim=16)
+        with get_parallel().override(attn_dcp_size=1):
+            cache = SWAKVPool(
+                size=128,
+                size_swa=128,
+                page_size=64,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=16,
+                swa_attention_layer_ids=[2],
+                full_attention_layer_ids=[0, 1, 3],
+                device="cpu",
+                full_kv_pool_class=DSATokenToKVPool,
+                swa_kv_pool_class=MLATokenToKVPool,
+                full_kv_pool_kwargs=dict(**dsa, skip_topk_layers=[False, True, False]),
+                swa_kv_pool_kwargs=mla,
+            )
+            draft = DSATokenToKVPool(size=128, layer_num=1, dtype=torch.bfloat16, **dsa)
+            group = resolve_hybrid_device_pool_group(
+                kvcache=cache,
+                page_size=64,
+                params=SimpleNamespace(mtp_draft_device_pools=(draft,)),
+                components={ComponentType.FULL, ComponentType.SWA},
+            )
+        self.assertEqual(group.num_layers, 4)
+        self.assertEqual(
+            group.entry_map[PoolName.INDEXER].layer_mapping, {0: (0, 2), 3: 1}
+        )
+        self.assertEqual(group.entry_map[PoolName.SWA].layer_mapping, {2: 0})
+        self.assertEqual(_compact_indexer_key_tag((0, 1, 2), 3), "")
+        self.assertNotEqual(
+            _compact_indexer_key_tag((0, 2), 3), _compact_indexer_key_tag((0, 1), 3)
+        )
 
     def _dspark_m31_nvfp4_group(self, *, target_layers, draft_layers):
         from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import inspect
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
@@ -23,6 +25,14 @@ def _sort_valid_indices(indices: torch.Tensor) -> torch.Tensor:
     sentinel = torch.iinfo(indices.dtype).max
     out = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
     return out.masked_fill(out == sentinel, -1)
+
+
+@functools.cache
+def _packed_topk_v2_supports_bf16(fn: Callable) -> bool:
+    try:
+        return "bfloat16" in inspect.getsource(fn)
+    except (OSError, TypeError):
+        return False
 
 
 class TopkTransformMethod(IntEnum):
@@ -72,7 +82,8 @@ class DSATopKBackend(Enum):
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
-            return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
+            score_f32 = score.float() if score.dtype == torch.bfloat16 else score
+            return fast_topk_v2(score_f32, lengths, topk, row_starts=row_starts)
         if self.is_torch():
             return _topk_unfused(
                 score,
@@ -112,6 +123,7 @@ class DSATopKBackend(Enum):
         row_starts: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
+        row_slice: Optional[slice] = None,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
@@ -127,17 +139,24 @@ class DSATopKBackend(Enum):
         # exactly this case (see dsa_drop_wide_page_table), so once the shape
         # matches we commit to v2 and never silently fall back to the legacy
         # page_size=1 path from here.
+        paged_real_table = (
+            attn_metadata.real_page_table[row_slice]
+            if row_slice is not None and attn_metadata.real_page_table is not None
+            else attn_metadata.real_page_table
+        )
         if (
             self.should_use_topk_v2()
             and topk_transform_method == TopkTransformMethod.PAGED
             and row_starts is None
             and batch_idx_list is None
             and 0 < topk <= 2048
-            and lengths.shape[0]
-            == logits.shape[0]
-            == attn_metadata.real_page_table.shape[0]
+            and logits.dtype == torch.float32
+            and paged_real_table is not None
+            and lengths.shape[0] == logits.shape[0] == paged_real_table.shape[0]
         ):
-            return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
+            return _topk_transform_v2_paged(
+                logits, lengths, topk, attn_metadata, row_slice=row_slice
+            )
 
         # Extend-shaped RAGGED top-k for the SGL backend routes to the same v2
         # kernel through its ragged entry point: no page table (the columns are
@@ -177,9 +196,9 @@ class DSATopKBackend(Enum):
             and topk_transform_method == TopkTransformMethod.PAGED
             and 0 < topk <= 2048
             and lengths.shape[0] == logits.shape[0]
-            and logits.dtype == torch.float32
+            and logits.dtype in (torch.float32, torch.bfloat16)
             and logits.stride(1) == 1
-            and logits.stride(0) % 4 == 0
+            and logits.stride(0) * logits.element_size() % 16 == 0
             and row_starts is not None
             and row_to_batch is not None
             and row_to_batch.shape[0] == logits.shape[0]
@@ -215,13 +234,17 @@ class DSATopKBackend(Enum):
             )
 
             if topk_transform_method == TopkTransformMethod.PAGED:
-                page_table_size_1 = (
-                    attn_metadata.page_table_1[batch_idx_list]
-                    if batch_idx_list is not None
-                    else attn_metadata.page_table_1
-                )
+                if row_slice is not None:
+                    page_table_size_1 = attn_metadata.page_table_1[row_slice]
+                    if cu_seqlens_q_topk is not None:
+                        cu_seqlens_q_topk = cu_seqlens_q_topk[: logits.shape[0] + 1]
+                elif batch_idx_list is not None:
+                    page_table_size_1 = attn_metadata.page_table_1[batch_idx_list]
+                else:
+                    page_table_size_1 = attn_metadata.page_table_1
+                score_f32 = logits.float() if logits.dtype == torch.bfloat16 else logits
                 return fast_topk_transform_fused(
-                    score=logits,
+                    score=score_f32,
                     lengths=lengths,
                     page_table_size_1=page_table_size_1,
                     cu_seqlens_q=cu_seqlens_q_topk,
@@ -234,8 +257,9 @@ class DSATopKBackend(Enum):
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
+                score_f32 = logits.float() if logits.dtype == torch.bfloat16 else logits
                 return fast_topk_transform_ragged_fused(
-                    score=logits,
+                    score=score_f32,
                     lengths=lengths,
                     topk_indices_offset=topk_indices_offset,
                     topk=topk,
@@ -247,6 +271,8 @@ class DSATopKBackend(Enum):
             import flashinfer
 
             if topk_transform_method == TopkTransformMethod.PAGED:
+                if row_slice is not None and cu_seqlens_q_topk is not None:
+                    cu_seqlens_q_topk = cu_seqlens_q_topk[: logits.shape[0] + 1]
                 row_to_batch, page_table_row_starts = _build_flashinfer_paged_args(
                     attn_metadata=attn_metadata,
                     row_starts=row_starts,
@@ -255,9 +281,14 @@ class DSATopKBackend(Enum):
                     device=logits.device,
                     num_rows=logits.shape[0],
                 )
+                page_table_1 = (
+                    attn_metadata.page_table_1[row_slice]
+                    if row_slice is not None
+                    else attn_metadata.page_table_1
+                )
                 return flashinfer.top_k_page_table_transform(
                     logits.contiguous(),
-                    attn_metadata.page_table_1.contiguous(),
+                    page_table_1.contiguous(),
                     lengths.contiguous(),
                     topk,
                     row_to_batch=row_to_batch,
@@ -351,6 +382,7 @@ def _topk_transform_v2_paged(
     lengths: torch.Tensor,
     topk: int,
     attn_metadata,
+    row_slice: Optional[slice] = None,
 ) -> torch.Tensor:
     """Fused top-k + page-table transform via the DeepSeek-V4 v2 JIT kernel.
 
@@ -382,7 +414,10 @@ def _topk_transform_v2_paged(
     padded rows to 0 (see ``fused_dsa_draft_extend_metadata`` /
     ``seqlens_expand_kernel``); 0 takes the trivial all-(-1) output path.
     """
-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        plan_topk_v2,
+        topk_transform_paged_v2,
+    )
 
     num_rows = logits.shape[0]
 
@@ -400,13 +435,17 @@ def _topk_transform_v2_paged(
     )
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
-    page_table = attn_metadata.real_page_table
-
-    # The plan is preprocessed once per forward (DSAMetadata.topk_v2_plan,
-    # refreshed in-place under CUDA graph) and reused across layers. A missing or
-    # mismatched plan means the caller skipped that preprocessing -- fail loudly
-    # rather than silently recompute it per layer.
-    plan = attn_metadata.topk_v2_plan
+    if row_slice is not None:
+        page_table = attn_metadata.real_page_table[row_slice]
+        # Chunked paged top-k builds a per-chunk GPU plan (no host sync, graph-safe).
+        plan = plan_topk_v2(lengths)
+    else:
+        page_table = attn_metadata.real_page_table
+        # The plan is preprocessed once per forward (DSAMetadata.topk_v2_plan,
+        # refreshed in-place under CUDA graph) and reused across layers. A missing or
+        # mismatched plan means the caller skipped that preprocessing -- fail loudly
+        # rather than silently recompute it per layer.
+        plan = attn_metadata.topk_v2_plan
     assert plan is not None and plan.shape[0] == num_rows + 1, (
         "topk_v2_plan must be preprocessed per forward (see DSAMetadata.topk_v2_plan)"
     )
@@ -464,15 +503,17 @@ def _topk_transform_v2_packed(
 
     num_rows = logits.shape[0]
     assert (
-        logits.dtype == torch.float32
+        logits.dtype in (torch.float32, torch.bfloat16)
         and logits.stride(1) == 1
-        and logits.stride(0) % 4 == 0
+        and logits.stride(0) * logits.element_size() % 16 == 0
     ), (
-        f"v2 top-k expects fp32 scores with unit row stride and 16B-aligned score_stride, got {logits.dtype=} {logits.stride()=}"
+        f"v2 top-k expects fp32 or bf16 scores with unit row stride and 16B-aligned score_stride, got {logits.dtype=} {logits.stride()=}"
     )
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if num_rows == 0:
+        return out
     if is_batch_invariant_mode_enabled():
         topk_transform_ragged_v2(
             logits,
@@ -498,6 +539,10 @@ def _topk_transform_v2_packed(
         )
         return torch.where(raw >= 0, slots, -1)
 
+    if logits.dtype == torch.bfloat16 and not _packed_topk_v2_supports_bf16(
+        topk_transform_packed_v2
+    ):
+        logits = logits.float()
     topk_transform_packed_v2(
         logits,
         lengths,
