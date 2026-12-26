@@ -46,6 +46,10 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 
+def _loop_window(config):
+    return getattr(config, "loop_window_size", 64)
+
+
 class LoopGateProjection(nn.Module):
     """Gate projection for mixed attention in Loop 2+.
 
@@ -141,7 +145,7 @@ class LoopCoderAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
 
         plan = iquest_plan(config)
-        window = getattr(config, "loop_window_size", 64)
+        window = _loop_window(config)
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -406,6 +410,15 @@ class IQuestLoopCoderForCausalLM(nn.Module):
 
         self.logits_processor = LogitsProcessor(config)
 
+    @staticmethod
+    def sliding_layer_window_size(config):
+        if len(iquest_plan(config).passes) > 1:
+            return _loop_window(config)
+        return None
+
+    def get_attention_sliding_window_size(self):
+        return self.sliding_layer_window_size(self.config)
+
     @torch.no_grad()
     def forward(
         self,
@@ -432,17 +445,15 @@ class IQuestLoopCoderForCausalLM(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
 
-            # Handle gate_projections weights
-            if name.startswith("gate_projections."):
-                if name.endswith(".weight"):
-                    sglang_name = name.replace(".weight", ".gate_proj.weight")
-                elif name.endswith(".bias"):
-                    sglang_name = name.replace(".bias", ".gate_proj.bias")
-                else:
-                    continue
-
-                if sglang_name in params_dict:
-                    param = params_dict[sglang_name]
+            # Match the loop gates before the MLP's gate_proj substring.
+            gate_name = name.removeprefix("model.")
+            if gate_name.startswith("gate_projections."):
+                key = f"model.{gate_name}"
+                if key not in params_dict:
+                    stem, _, field = key.rpartition(".")
+                    key = f"{stem}.gate_proj.{field}"
+                if key in params_dict:
+                    param = params_dict[key]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
                     )
