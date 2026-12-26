@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -7,6 +8,11 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
+)
+from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+    _dummy_ids,
+    _get_active_mask,
+    _mask_cache_for_current_forward,
 )
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
@@ -27,6 +33,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+@lru_cache(maxsize=1)
 def supports_mega_gate() -> bool:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
@@ -37,6 +44,31 @@ def supports_mega_gate() -> bool:
     except ImportError:
         return False
     return callable(bf16_mega_gate)
+
+
+def mega_gate_row_masks(moe, rows, bound, image_input_ids):
+    """Reuse the AscendOps forward cache for padding and image routing."""
+    valid = None
+    if bound is not None:
+        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
+    if image_input_ids is None:
+        return valid, None
+
+    cache = _mask_cache_for_current_forward()
+    image_id = moe.config.image_token_id
+    key = (
+        "image",
+        rows,
+        image_input_ids,
+        image_id,
+        torch.npu.is_current_stream_capturing(),
+    )
+    if cache is not None and key in cache:
+        return valid, cache[key]
+    image = (image_input_ids[:rows] == image_id).contiguous()
+    if cache is not None:
+        cache[key] = image
+    return valid, image
 
 
 def finalize_mega_gate_ids(
@@ -51,8 +83,6 @@ def finalize_mega_gate_ids(
     ids = ids.to(torch.int32)
     recorder_ids = ids
     if valid is not None:
-        from sglang.srt.hardware_backend.npu.moe.mega_moe import _dummy_ids
-
         ids = torch.where(valid[:, None], ids, _dummy_ids(ids.shape[1], ids.device))
     if not moe.is_hash:
         capture_routed_experts_if_allowed(moe.topk.topk_config, moe.layer_id, ids)

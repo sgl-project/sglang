@@ -512,31 +512,6 @@ def _get_active_mask(
     return mask
 
 
-def mega_gate_row_masks(moe, rows, bound, image_input_ids):
-    """Reuse the AscendOps forward cache for padding and image routing."""
-    valid = None
-    if bound is not None:
-        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
-    if image_input_ids is None:
-        return valid, None
-
-    cache = _mask_cache_for_current_forward()
-    image_id = moe.config.image_token_id
-    key = (
-        "image",
-        rows,
-        image_input_ids,
-        image_id,
-        torch.npu.is_current_stream_capturing(),
-    )
-    if cache is not None and key in cache:
-        return valid, cache[key]
-    image = (image_input_ids[:rows] == image_id).contiguous()
-    if cache is not None:
-        cache[key] = image
-    return valid, image
-
-
 def _prepare_inputs_fast(
     x: torch.Tensor,
     state: _MegaMoEState,

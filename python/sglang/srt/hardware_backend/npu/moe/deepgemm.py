@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 _TILE_ROWS = 4096
 
 
-def validate_runtime_config() -> None:
+def _validate_runtime_config() -> None:
     """Check resolved settings when AscendOps selects the DeepGEMM provider."""
     from sglang.srt.model_executor.cuda_graph_config import Backend
     from sglang.srt.runtime_context import get_model
@@ -163,6 +163,7 @@ class DeepGemmMegaMoE:
     """Own one layer's shared weights and reuse a workspace across its model."""
 
     def __init__(self, config: MoeRunnerConfig, capacity: int, decode_capacity: int):
+        _validate_runtime_config()
         parallel = get_parallel()
         tp, ep = parallel.tp_group, parallel.moe_ep_group
         if not is_npu_arch35() or ep.world_size not in (8, 16):
@@ -200,6 +201,8 @@ class DeepGemmMegaMoE:
                 raise ValueError(
                     "DeepGEMM EP16 low-latency Combine requires 32 AI cores"
                 )
+        self.ep_size = ep.world_size
+        self.ep_rank = ep.rank_in_group
         self.group = tp.device_group
         self.cpu_group = tp.cpu_group
         self.allow_low_latency = False
@@ -217,6 +220,21 @@ class DeepGemmMegaMoE:
             num_shared_experts=1,
         )
         self.shared = None
+
+    def validate_rows(
+        self,
+        num_tokens: int,
+        max_rows: int,
+        dp_rows: list[int] | None,
+        is_prefill: bool,
+    ) -> None:
+        # Verify can mark a batch as extend. All EP ranks must agree on the
+        # number of tiles, even when a rank has no local tokens.
+        tiled = max_rows > self.capacity
+        if (is_prefill or tiled) and (dp_rows is None or len(dp_rows) != self.ep_size):
+            raise ValueError("DeepGEMM prefill requires per-rank DP row counts")
+        if tiled and (dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0):
+            raise ValueError("Tiled DeepGEMM requires unpadded DP row counts")
 
     def configure_layer(self, moe):
         if not (

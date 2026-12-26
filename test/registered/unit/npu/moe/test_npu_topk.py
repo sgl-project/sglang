@@ -30,7 +30,7 @@ class TestAscendMegaGate(CustomTestCase):
         context = SimpleNamespace(moe_num_token_non_padded=lambda: None)
 
         def image_mask():
-            return mega_moe.mega_gate_row_masks(moe, 2, None, ids)[1]
+            return npu_topk.mega_gate_row_masks(moe, 2, None, ids)[1]
 
         with (
             patch.object(mega_moe, "has_forward_context", return_value=True),
@@ -63,7 +63,7 @@ class TestAscendMegaGate(CustomTestCase):
         ids = torch.tensor([[3, 1], [-1, -1]])
         weights = torch.tensor([[0.75, 0.25], [0.0, 0.0]])
         with (
-            patch.object(mega_gate, "_is_npu", True),
+            patch.object(mega_gate, "_npu_topk", npu_topk),
             patch.object(mega_gate, "should_use_mega_gate", return_value=True),
             patch.object(mega_gate, "get_parallel"),
             patch.object(mega_gate, "routing_simulation_enabled", return_value=False),

@@ -1160,10 +1160,8 @@ class ExecMoe(msgspec.Struct):
             "Configuration for the ascend_ops MoE backend used by the main "
             "model and/or speculative draft as a JSON object, "
             'for example {"prefill":"alltoallv","decode":"fused_op"}. '
-            "Either phase can select fused_op to use CANN MegaMoE. "
-            "For DeepSeek V4.1 MXFP4 with one replicated MXFP8 shared expert "
-            "on Ascend 950, set both phases to fused_op and fused_op_provider "
-            "to deepgemm. Requires DeepGEMM-Ascend with shared_routed_post_scale."
+            "fused_op uses CANN MegaMoE by default. Set fused_op_provider to "
+            "deepgemm with both phases set to fused_op for DeepGEMM-Ascend."
         ),
     ] = None
     elastic_ep_backend: A[

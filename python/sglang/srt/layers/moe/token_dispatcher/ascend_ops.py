@@ -255,12 +255,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         # the MegaMoE tiling fail with "Failed to get peermem base".
         self._update_fused_buffer_capacity()
         if self.moe_ascend_ops_config.fused_op_provider == "deepgemm":
-            from sglang.srt.hardware_backend.npu.moe.deepgemm import (
-                DeepGemmMegaMoE,
-                validate_runtime_config,
-            )
+            from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
 
-            validate_runtime_config()
             self.deepgemm = DeepGemmMegaMoE(
                 config, self._fused_buffer_capacity, self._fused_decode_capacity
             )
@@ -340,15 +336,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
         if self.deepgemm is not None:
-            # Verify can set is_extend_in_batch. All ranks must choose the same
-            # kernel and number of calls, including ranks with no local tokens.
-            tiled = max_rows > self.deepgemm.capacity
-            if (is_prefill or tiled) and (
-                dp_rows is None or len(dp_rows) != self.ep_size
-            ):
-                raise ValueError("DeepGEMM prefill requires per-rank DP row counts")
-            if tiled and (dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0):
-                raise ValueError("Tiled DeepGEMM requires unpadded DP row counts")
+            self.deepgemm.validate_rows(num_tokens, max_rows, dp_rows, is_prefill)
             capacity = self._fused_buffer_capacity
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"

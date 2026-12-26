@@ -1151,9 +1151,12 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_ascend_ops()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
-        self._ascend_deepgemm = None
-        if _is_npu and self.moe_a2a_backend.is_ascend_ops():
-            self._ascend_deepgemm = getattr(self.experts.dispatcher, "deepgemm", None)
+        if _is_npu:
+            self._ascend_deepgemm = (
+                self.experts.dispatcher.deepgemm
+                if self.moe_a2a_backend.is_ascend_ops()
+                else None
+            )
             if self._ascend_deepgemm is not None:
                 self._ascend_deepgemm.configure_layer(self)
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
@@ -1921,20 +1924,12 @@ class DeepseekV2MoE(nn.Module):
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
             if topk_output is None:
-                topk_kwargs = (
-                    {"input_ids": input_ids_global}
-                    if getattr(self, "is_hash", False)
-                    else {}
-                )
+                topk_kwargs = {"input_ids": input_ids_global} if self.is_hash else {}
                 topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
             )
-
-        if deepgemm is not None:
-            # Combine has already scaled the routed output and added the shared FFN.
-            return self.experts(hidden_states=hidden_states, topk_output=topk_output)
 
         if sbo_overlap_dispatch_flag:
             shared_output = None
@@ -2091,6 +2086,10 @@ class DeepseekV2MoE(nn.Module):
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+
+        if deepgemm is not None:
+            # Combine has already scaled the routed output and added the shared FFN.
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0
