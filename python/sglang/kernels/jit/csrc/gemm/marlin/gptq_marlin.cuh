@@ -689,10 +689,29 @@ void marlin_mm(
       }
     }
 
+    int blocks = sms * exec_cfg.blocks_per_sm;
+#if SGL_CUDA_ARCH == 860
+    if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
+      const bool splitk_nvfp4 = q_type == host::kFE2M1f && group_size == 16 && prob_k >= 2048 && prob_k % 128 == 0 &&
+                                use_fp32_reduce && !use_atomic_add && !has_act_order && !has_zp;
+      if (splitk_nvfp4 && prob_m <= 64 && prob_n == 128 && prob_k <= 8192) {
+        // A single 128-column tile serializes many split-K updates through
+        // one lock. Use two independent output tiles and at most eight
+        // contributors per tile for narrow BF16 x NVFP4 decode projections.
+        thread_tfg = thread_config_t{128, 64, 128};
+        blocks = min(blocks, 16);
+      } else if (
+          splitk_nvfp4 && prob_m <= 8 && thread_tfg.thread_n == 128 && prob_n / 128 < blocks &&
+          prob_n / 128 * 4 >= blocks * 3) {
+        // The output tiles nearly fill the GPU. One block per tile needs no
+        // split-K reduction, which costs more here than the idle SMs.
+        blocks = prob_n / 128;
+      }
+    }
+#endif
     int num_threads = thread_tfg.num_threads;
     thread_k = thread_tfg.thread_k;
     thread_n = thread_tfg.thread_n;
-    int blocks = sms * exec_cfg.blocks_per_sm;
     if (exec_cfg.blocks_per_sm > 1) max_shared_mem_new = max_shared_mem / exec_cfg.blocks_per_sm - 1024;
 
     int thread_k_blocks = thread_k / 16;
