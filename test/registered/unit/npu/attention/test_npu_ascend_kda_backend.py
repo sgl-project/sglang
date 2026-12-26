@@ -471,6 +471,45 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         # The -1 padded row is gathered from slot 0 but never written back.
         self.assertTrue(torch.equal(ssm_states[2], torch.zeros(2, 4, 4)))
 
+    def test_extend_passes_strided_qk_directly_to_l2norm_fwd(self):
+        mixed = torch.randn(6, 24)
+        q_raw, k_raw, v_raw = mixed.split([8, 8, 8], dim=-1)
+        q = q_raw.unflatten(-1, (-1, 4)).unsqueeze(0)
+        k = k_raw.unflatten(-1, (-1, 4)).unsqueeze(0)
+        v = v_raw.unflatten(-1, (-1, 4)).unsqueeze(0)
+        self.assertFalse(q.is_contiguous())
+        self.assertFalse(k.is_contiguous())
+
+        g = torch.randn(6, 2)
+        beta = torch.randn(6, 2)
+        ssm_states = torch.zeros(4, 2, 4, 4)
+        outputs = [torch.zeros(1, 6, 2, 4), torch.ones(2, 2, 4, 4)] + [None] * 9
+        seen = []
+
+        def fake_l2norm(t):
+            seen.append(t)
+            return t.contiguous()
+
+        with (
+            patch.object(kda_mod, "l2norm_fwd", side_effect=fake_l2norm),
+            patch.object(kda_mod, "chunk_kda_fwd", MagicMock(return_value=outputs)),
+        ):
+            _AscendKDAExtendKernel().extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=torch.tensor([1, 2], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32),
+            )
+        self.assertEqual(len(seen), 2)
+        self.assertIs(seen[0], q)
+        self.assertIs(seen[1], k)
+        self.assertFalse(seen[0].is_contiguous())
+        self.assertFalse(seen[1].is_contiguous())
+
 
 class TestScatterHelpers(CustomTestCase):
     def test_scatter_tokens_to_dense(self):
