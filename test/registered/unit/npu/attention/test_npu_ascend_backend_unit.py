@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (  # noqa: E402
 from sglang.srt.layers.radix_attention import RadixAttention  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -1136,24 +1137,68 @@ class TestInitCudaGraphState(CustomTestCase):
 
 class TestSelectAttentionPath(CustomTestCase):
     def test_context_parallelism_keeps_fia(self):
-        backend = _bare(
-            use_quant_flash_attn=False,
-            use_flash_attn=True,
-            use_flash_mla=False,
-            attn_cp_size=2,
+        model_runner = _model_runner(
+            device="cpu",
+            dtype=torch.bfloat16,
+            page_size=128,
+            is_draft_worker=False,
+            is_hybrid_swa=False,
+            use_mla_backend=False,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+            model_config=SimpleNamespace(
+                attention_arch=ab.AttentionArch.MHA,
+                dtype=torch.bfloat16,
+                hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]),
+                has_attention_sinks=False,
+                get_num_attention_heads=lambda tp_size: 4,
+                get_num_kv_heads=lambda tp_size: 2,
+                head_dim=128,
+            ),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=128),
+            token_to_kv_pool=None,
+            server_args=None,
         )
-        for graph in (False, True):
-            with self.subTest(graph=graph):
-                for mode in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.DECODE):
-                    self.assertIs(
-                        backend._select_attention_path(mode, graph=graph),
-                        ab._AttentionPath.FIA,
-                    )
-        backend.attn_cp_size = 1
-        self.assertIs(
-            backend._select_attention_path(ForwardMode.DECODE, graph=True),
-            ab._AttentionPath.FLASH_ATTN,
+        parallel = SimpleNamespace(
+            attn_cp_size=1, attn_tp_size=1, attn_dcp_size=1, attn_dcp_rank=0
         )
+        with (
+            ab.envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.override(True),
+            ab.envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.override(True),
+            patch.object(ab.torch, "tensor", return_value=None),
+            patch.object(ab, "get_parallel", return_value=parallel),
+            patch.object(ab, "get_flags") as flags,
+            patch.object(ab, "get_spec") as spec,
+            patch.object(ab.DllmConfig, "from_server_args", return_value=None),
+            patch.multiple(
+                "sgl_kernel_npu.operators.attention",
+                flash_attn=MagicMock(),
+                flash_attn_metadata=MagicMock(),
+                create=True,
+            ),
+        ):
+            flags.return_value.capture.enable_torch_compile = False
+            spec.return_value.speculative_num_draft_tokens = None
+            for cp_size, path in (
+                (1, ab._AttentionPath.FLASH_ATTN),
+                (2, ab._AttentionPath.FIA),
+            ):
+                with self.subTest(cp_size=cp_size):
+                    parallel.attn_cp_size = cp_size
+                    backend = AscendAttnBackend(model_runner)
+                    self.assertEqual(backend.use_flash_attn, cp_size == 1)
+                    self.assertEqual(hasattr(backend, "flash_attn"), cp_size == 1)
+                    self.assertEqual(backend.needs_cpu_seq_lens, cp_size == 2)
+                    for graph in (False, True):
+                        for mode in (
+                            ForwardMode.EXTEND,
+                            ForwardMode.MIXED,
+                            ForwardMode.DECODE,
+                        ):
+                            self.assertIs(
+                                backend._select_attention_path(mode, graph=graph), path
+                            )
 
 
 class TestPrepareFlashAttnMetadata(CustomTestCase):

@@ -452,9 +452,12 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool,
                 modelslim_cache_layout,
             )
+        parallel = get_parallel()
+        self.attn_cp_size = parallel.attn_cp_size
         # Keep masks and non-causal DFlash draft attention on FIA.
         self.use_flash_attn = (
             envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
+            and self.attn_cp_size <= 1
             and not self.use_mla
             and not self.use_quant_flash_attn
             and not model_runner.spec_algorithm.is_ngram()
@@ -482,7 +485,6 @@ class AscendAttnBackend(AttentionBackend):
         # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
         # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
-        parallel = get_parallel()
         # Draft KV remains replicated even when the target uses DCP.
         self.dcp_size = 1 if self.is_draft_worker else parallel.attn_dcp_size
         self.dcp_rank = 0 if self.is_draft_worker else parallel.attn_dcp_rank
@@ -660,8 +662,7 @@ class AscendAttnBackend(AttentionBackend):
                 )
             else:
                 self.needs_cpu_seq_lens = False
-        self.attn_cp_size = get_parallel().attn_cp_size
-        if self.use_flash_attn and self.attn_cp_size <= 1:
+        if self.use_flash_attn:
             self.needs_cpu_seq_lens = False
 
         # head num padding
@@ -1285,7 +1286,7 @@ class AscendAttnBackend(AttentionBackend):
     ) -> _AttentionPath:
         if self.use_quant_flash_attn:
             return _AttentionPath.QUANT_FLASH_ATTN
-        if self.use_flash_attn and self.attn_cp_size <= 1:
+        if self.use_flash_attn:
             return _AttentionPath.FLASH_ATTN
         if self.use_flash_mla and (
             graph or forward_mode.is_target_verify() or forward_mode.is_idle()
