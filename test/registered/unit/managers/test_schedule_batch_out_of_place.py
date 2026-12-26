@@ -12,6 +12,11 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.overlap_utils import (  # noqa: E402
+    FutureMap,
+    RelayPayload,
+    resolve_forward_inputs,
+)
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
     ScheduleBatch,
@@ -22,8 +27,14 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (  #
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.runtime_context import (  # noqa: E402
+    get_context,
+    publish,
+    reset_context,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
+from sglang.srt.server_args import ServerArgs  # noqa: E402
+from sglang.srt.speculative.eagle_info import EagleDraftInput  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -313,6 +324,125 @@ class TestMergeBatchOutOfPlace(unittest.TestCase):
         self.assertIsNot(self_batch.top_logprobs_nums, self_top_before)
         _assert_snapshot_not_mutated(self, self_snapshot)
         _assert_snapshot_not_mutated(self, other_snapshot)
+
+
+def _decode_req(rid, prompt_len, output_len):
+    req = Req(rid, "", array("q", range(prompt_len)), SamplingParams())
+    req.output_ids.extend(range(output_len))
+    return req
+
+
+def _decode_batch(reqs, pool, spec_info, *, with_seq_lens_cpu=True):
+    pool = torch.tensor(pool, dtype=torch.int64)
+    seq_lens = torch.tensor([req.seqlen for req in reqs], dtype=torch.int64)
+    return ScheduleBatch(
+        reqs=reqs,
+        device="cpu",
+        model_config=types.SimpleNamespace(is_encoder_decoder=False),
+        spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        forward_mode=ForwardMode.DECODE,
+        req_pool_indices=pool,
+        req_pool_indices_cpu=pool.clone(),
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.clone() if with_seq_lens_cpu else None,
+        orig_seq_lens=seq_lens.to(torch.int32),
+        input_ids=pool * 10,
+        spec_info=spec_info(pool),
+    )
+
+
+def _draft_tensors(pool):
+    return EagleDraftInput(
+        topk_p=pool[:, None].float(),
+        topk_index=pool[:, None],
+        hidden_states=pool[:, None].float().repeat(1, 4),
+        bonus_tokens=pool * 10,
+    )
+
+
+class TestSortLongestKvFirst(unittest.TestCase):
+    # b, c and e have the same length: they keep their merged order on every rank.
+    RUNNING = [("a", 8, 2), ("b", 20, 10)]
+    INCOMING = [("c", 30, 0), ("d", 48, 2), ("e", 29, 1)]
+    EXPECTED = ["d", "b", "c", "e", "a"]
+
+    def _merged(self, spec_info, **kwargs):
+        running = [_decode_req(*args) for args in self.RUNNING]
+        incoming = [_decode_req(*args) for args in self.INCOMING]
+        batch = _decode_batch(running, [3, 5], spec_info, **kwargs)
+        batch.merge_batch(_decode_batch(incoming, [7, 8, 9], spec_info, **kwargs))
+        return batch
+
+    def test_reorder_keeps_every_row_with_its_request(self):
+        """After a merge, the rows go longest first and every row field and the
+        draft state move with their request; an in-flight copy keeps its rows."""
+        for with_seq_lens_cpu in (True, False):
+            with self.subTest(with_seq_lens_cpu=with_seq_lens_cpu):
+                batch = self._merged(
+                    _draft_tensors, with_seq_lens_cpu=with_seq_lens_cpu
+                )
+                inflight = batch.copy()
+                inflight_snapshot = _snapshot_mutable_fields(inflight)
+
+                batch.sort_longest_kv_first()
+
+                self.assertEqual([req.rid for req in batch.reqs], self.EXPECTED)
+                pool = batch.req_pool_indices
+                lens = torch.tensor([req.seqlen for req in batch.reqs])
+                self.assertEqual(pool.tolist(), [8, 5, 7, 9, 3])
+                self.assertTrue(torch.equal(batch.req_pool_indices_cpu, pool))
+                self.assertTrue(torch.equal(batch.seq_lens, lens))
+                self.assertTrue(torch.equal(batch.orig_seq_lens, lens.to(torch.int32)))
+                self.assertTrue(torch.equal(batch.input_ids, pool * 10))
+                if with_seq_lens_cpu:
+                    self.assertTrue(torch.equal(batch.seq_lens_cpu, lens))
+                else:
+                    self.assertIsNone(batch.seq_lens_cpu)
+                draft = batch.spec_info
+                self.assertTrue(torch.equal(draft.topk_index[:, 0], pool))
+                self.assertTrue(torch.equal(draft.topk_p[:, 0], pool.float()))
+                self.assertTrue(torch.equal(draft.hidden_states[:, 3], pool.float()))
+                self.assertTrue(torch.equal(draft.bonus_tokens, pool * 10))
+                self.assertEqual(
+                    [req.rid for req in inflight.reqs], ["a", "b", "c", "d", "e"]
+                )
+                _assert_snapshot_not_mutated(self, inflight_snapshot)
+
+    def test_overlap_relay_follows_the_reordered_rows(self):
+        """Overlap spec decoding relays the last round's draft outputs by slot:
+        a reordered batch reads each request's own bonus token, also when that
+        round's relay was deferred for in-place reuse."""
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=False)
+        )
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                future_map = FutureMap(
+                    device="cpu",
+                    spec_algo=SpeculativeAlgorithm.EAGLE,
+                    req_to_token_pool=types.SimpleNamespace(
+                        req_to_token=torch.zeros(16, 4)
+                    ),
+                )
+                batch = self._merged(lambda pool: EagleDraftInput(future_indices=pool))
+                last_round = batch.spec_info.future_indices
+                payload = RelayPayload(bonus_tokens=last_round * 10 + 1)
+                if deferred:
+                    future_map.defer_relay(last_round, payload, batch.spec_info)
+                else:
+                    future_map.stash(last_round, payload)
+
+                batch.sort_longest_kv_first()
+                resolve_forward_inputs(batch, future_map)
+
+                pool = batch.req_pool_indices
+                self.assertEqual([req.rid for req in batch.reqs], self.EXPECTED)
+                self.assertTrue(torch.equal(batch.spec_info.future_indices, pool))
+                self.assertTrue(
+                    torch.equal(batch.spec_info.bonus_tokens, pool * 10 + 1)
+                )
 
 
 class TestMixWithRunningOutOfPlace(unittest.TestCase):
