@@ -856,17 +856,22 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     major, minor = torch.cuda.get_device_capability()
     if kimi_k31:
-        return _kimi_k31_dsa_backends(view)
+        return _kimi_k31_dsa_backends(view, capability=(major, minor))
 
     kv_cache_dtype = view.kv_cache_dtype
     user_set_prefill = view.dsa_prefill_backend is not None
     user_set_decode = view.dsa_decode_backend is not None
     declared: Dict[str, Any] = {}
+    model_cfg = model_config_of(view)
     model_arch = hf_config.architectures[0]
-    is_glm_sm12_fp8 = (
-        model_arch == "GlmMoeDsaForCausalLM"
+    is_sm120_fp8_ds_mla = (
+        model_arch in _SM120_FP8_DS_MLA_ARCHS
         and major == 12
         and kv_cache_dtype == "fp8_e4m3"
+        and model_cfg.kv_lora_rank == 512
+        and model_cfg.qk_rope_head_dim == 64
+        and get_dsa_index_kpool(hf_config) <= 1
+        and not getattr(view, "enable_unified_memory", False)
         and not get_platform().is_hip
     )
 
@@ -885,15 +890,31 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             capability=(major, minor),
         )
 
-    if is_glm_sm12_fp8 and not hisparse_fp8_kpool:
+    if is_sm120_fp8_ds_mla and not hisparse_fp8_kpool:
         backend = "flashinfer_sparse_mla"
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
         if not user_set_decode:
             declared["dsa_decode_backend"] = backend
+        prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
+        decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
+        _check_dsa_backend_constraints(
+            kv_cache_dtype,
+            prefill,
+            decode,
+            hip=get_platform().is_hip,
+            dcp_size=getattr(view, "dcp_size", 1) or 1,
+            disaggregation_mode=getattr(view, "disaggregation_mode", "null"),
+            shared_kv=shared_kv,
+            kv_lora_rank=model_cfg.kv_lora_rank,
+            qk_rope_head_dim=model_cfg.qk_rope_head_dim,
+        )
         logger.warning(
-            "Set DSA backends for GLM FP8 KV Cache on SM120/SM121: "
-            f"prefill={backend}, decode={backend}."
+            "Set DSA backends for %s FP8 KV Cache on SM120/SM121: "
+            "prefill=%s, decode=%s.",
+            model_arch,
+            prefill,
+            decode,
         )
         return declared
 
@@ -992,20 +1013,51 @@ def _pin_dsa_backends(
     return declared
 
 
+_SM120_FP8_DS_MLA_ARCHS = frozenset(
+    {
+        "GlmMoeDsaForCausalLM",
+        "GlmMoeDsaForCausalLMNextN",
+        "Glm5NextForConditionalGeneration",
+        "Glm5NextForConditionalGenerationNextN",
+        "DeepseekV32ForCausalLM",
+        "DeepseekV3ForCausalLMNextN",
+    }
+)
+
 # Matches the reference fp8_ds_mla cache; trtllm's 576 B layout does not.
 _KIMI_K31_DSA_BACKEND = "flashmla_kv"
-_KIMI_K31_DSA_BACKENDS = ("flashmla_kv", "trtllm", "prims_ts")
+_KIMI_K31_DSA_BACKENDS = (
+    "flashmla_kv",
+    "flashinfer_sparse_mla",
+    "trtllm",
+    "prims_ts",
+)
 # ROCm: the Triton kernels dequantize the same fp8_ds_mla rows and run BF16 dots.
 _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
 
-def _kimi_k31_default_dsa_backend(view: Any) -> str:
+def _kimi_k31_default_dsa_backend(
+    view: Any, *, capability: Optional[tuple[int, int]] = None
+) -> str:
     # HiSparse and the unified memory pool admit only flashmla_kv among the
-    # K3.1 backends (the unified pages hold block-scaled FP8 rows).
+    # SM90/SM100 K3.1 backends (the unified pages hold block-scaled FP8 rows
+    # interleaved across layers). On SM120/SM121 flash_mla is unavailable and
+    # flashinfer_sparse_mla reads the same 656-byte fp8_ds_mla layout.
     platform = get_platform()
+    if capability is None and platform.is_cuda and not platform.is_hip:
+        import torch
+
+        capability = torch.cuda.get_device_capability()
+    if (
+        not getattr(view, "enable_unified_memory", False)
+        and not platform.is_hip
+        and capability is not None
+        and capability[0] == 12
+    ):
+        return "flashinfer_sparse_mla"
     if (
         not view.enable_hisparse
-        and not view.enable_unified_memory
+        and not getattr(view, "enable_unified_memory", False)
         and platform.is_sm100
         and platform.device_sm in (100, 103, 107)
     ):
@@ -1025,8 +1077,11 @@ def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
     return {}
 
 
-def _kimi_k31_dsa_backends(view: Any) -> dict:
-    if get_platform().is_hip:
+def _kimi_k31_dsa_backends(
+    view: Any, *, capability: Optional[tuple[int, int]] = None
+) -> dict:
+    platform = get_platform()
+    if platform.is_hip:
         if view.enable_hisparse:
             raise ValueError(
                 "Kimi-K3.1 does not support --enable-hisparse on ROCm yet."
@@ -1039,42 +1094,78 @@ def _kimi_k31_dsa_backends(view: Any) -> dict:
                 f"Kimi-K3.1 requires {option} {backend!r} on ROCm; got {value!r}."
             ),
         )
+    if capability is None and platform.is_cuda:
+        import torch
+
+        capability = torch.cuda.get_device_capability()
+    is_sm120 = capability is not None and capability[0] == 12
+    prefill_allowed = (
+        _KIMI_K31_DSA_BACKENDS + ("triton_sparse_mla",)
+        if is_sm120
+        else _KIMI_K31_DSA_BACKENDS
+    )
     fields = ("dsa_prefill_backend", "dsa_decode_backend")
     for field in fields:
         value = getattr(view, field)
-        if value is not None and value not in _KIMI_K31_DSA_BACKENDS:
+        allowed = (
+            prefill_allowed
+            if field == "dsa_prefill_backend"
+            else _KIMI_K31_DSA_BACKENDS
+        )
+        if value is not None and value not in allowed:
             option = "--" + field.replace("_", "-")
             raise ValueError(
-                f"Kimi-K3.1 supports {option} {' / '.join(_KIMI_K31_DSA_BACKENDS)}; "
-                f"got {value!r}."
+                f"Kimi-K3.1 supports {option} {' / '.join(allowed)}; got {value!r}."
             )
-    # Both phases read one KV pool (and PD peers exchange it), so an unset
-    # phase follows the set one.
-    chosen = {getattr(view, f) for f in fields} - {None}
-    if len(chosen) > 1:
-        raise ValueError(
-            "Kimi-K3.1 needs the same --dsa-prefill-backend and "
-            "--dsa-decode-backend (flashmla_kv and trtllm / prims_ts use "
-            f"different KV layouts); got {view.dsa_prefill_backend!r} and "
-            f"{view.dsa_decode_backend!r}."
-        )
-    backend = chosen.pop() if chosen else _kimi_k31_default_dsa_backend(view)
-    if backend in ("trtllm", "prims_ts"):
+    default_backend = _kimi_k31_default_dsa_backend(view, capability=capability)
+    prefill = view.dsa_prefill_backend
+    decode = view.dsa_decode_backend
+    if prefill == "triton_sparse_mla":
+        if decode is None:
+            decode = "flashinfer_sparse_mla"
+        elif decode != "flashinfer_sparse_mla":
+            raise ValueError(
+                "Kimi-K3.1 --dsa-prefill-backend 'triton_sparse_mla' requires "
+                "--dsa-decode-backend 'flashinfer_sparse_mla'; "
+                f"got {decode!r}."
+            )
+    else:
+        # Both phases read one KV pool (and PD peers exchange it), so an unset
+        # phase follows the set one.
+        chosen = {prefill, decode} - {None}
+        if len(chosen) > 1:
+            raise ValueError(
+                "Kimi-K3.1 needs the same --dsa-prefill-backend and "
+                "--dsa-decode-backend (flashmla_kv / flashinfer_sparse_mla and "
+                "trtllm / prims_ts use different KV layouts); "
+                f"got {view.dsa_prefill_backend!r} and {view.dsa_decode_backend!r}."
+            )
+        backend = chosen.pop() if chosen else default_backend
+        prefill = decode = backend
+    if decode in ("trtllm", "prims_ts"):
         logger.warning(
-            f"Kimi-K3.1 {backend} DSA uses FP8 q and an unscaled FP8 KV cache, not "
+            f"Kimi-K3.1 {decode} DSA uses FP8 q and an unscaled FP8 KV cache, not "
             "the reference fp8_ds_mla numerics. PD prefill and decode servers must "
             "both use a raw-FP8-KV backend (trtllm or prims_ts)."
         )
-    if view.enable_hisparse and backend != _KIMI_K31_DSA_BACKEND:
-        # The HiSparse FP8 backend allow-list (hisparse_hook) admits only
-        # flashmla_kv among the K3.1 backends.
+    if view.enable_hisparse and (
+        prefill not in (_KIMI_K31_DSA_BACKEND, "flashinfer_sparse_mla")
+        or decode != prefill
+    ):
+        # The HiSparse FP8 backend allow-list (hisparse_hook) admits
+        # flashmla_kv and flashinfer_sparse_mla among the K3.1 backends.
         raise ValueError(
-            f"Kimi-K3.1 HiSparse requires DSA backend {_KIMI_K31_DSA_BACKEND!r}; "
-            f"got {backend!r}."
+            "Kimi-K3.1 HiSparse requires DSA backend "
+            f"{_KIMI_K31_DSA_BACKEND!r} (or 'flashinfer_sparse_mla' on SM120/SM121); "
+            f"got prefill={prefill!r}, decode={decode!r}."
         )
-    declared = {f: backend for f in fields if getattr(view, f) is None}
+    declared = {}
+    if view.dsa_prefill_backend is None:
+        declared["dsa_prefill_backend"] = prefill
+    if view.dsa_decode_backend is None:
+        declared["dsa_decode_backend"] = decode
     logger.warning(
-        "Set DSA backends for Kimi-K3.1: prefill=%s, decode=%s.", backend, backend
+        "Set DSA backends for Kimi-K3.1: prefill=%s, decode=%s.", prefill, decode
     )
     return declared
 
