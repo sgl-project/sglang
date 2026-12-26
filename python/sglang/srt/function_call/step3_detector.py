@@ -116,6 +116,59 @@ class Step3Detector(BaseFormatDetector):
         parsed_value, _ = parse_arguments(param_value)
         return parsed_value
 
+    def _find_param_close(self, text: str, val_start: int) -> int:
+        """Find matching ``</steptml:parameter>``, returning ``-1`` if unclosed.
+
+        Single-level closing markers inside a parameter (``</steptml:invoke>``,
+        ``<｜tool_call_end｜>``, ``<｜tool_calls_end｜>``) are ignored. When a
+        nested ``<steptml:parameter>`` follows a call boundary before the first
+        ``</steptml:parameter>``, track nesting depth so a genuinely unclosed
+        parameter does not swallow the next tool call while balanced nested
+        examples remain intact.
+        """
+        first_close = text.find(self.PARAM_CLOSE, val_start)
+        if first_close == -1:
+            return -1
+
+        nested_open = self.PARAM_OPEN_RE.search(text, val_start, first_close)
+        if nested_open is None:
+            return first_close
+
+        call_end_before = text.find(self.tool_call_end, val_start, nested_open.start())
+        call_begin_before = text.find(
+            self.tool_call_begin, val_start, nested_open.start()
+        )
+        if call_end_before == -1 and call_begin_before == -1:
+            return first_close
+
+        depth = 2
+        pos = nested_open.end()
+        while True:
+            next_open = self.PARAM_OPEN_RE.search(text, pos)
+            next_close = text.find(self.PARAM_CLOSE, pos)
+            if next_close == -1:
+                return -1
+            if next_open is not None and next_open.start() < next_close:
+                depth += 1
+                pos = next_open.end()
+                continue
+            depth -= 1
+            if depth == 0:
+                return next_close
+            pos = next_close + len(self.PARAM_CLOSE)
+
+    def _find_call_recovery_pos(self, text: str, start: int) -> Optional[int]:
+        """Find the end of a malformed call or the next call/block boundary."""
+        candidates = []
+        invoke_close_idx = text.find(self.INVOKE_CLOSE, start)
+        if invoke_close_idx != -1:
+            candidates.append(invoke_close_idx + len(self.INVOKE_CLOSE))
+        for marker in (self.tool_call_end, self.tool_call_begin, self.eot_token):
+            idx = text.find(marker, start)
+            if idx != -1:
+                candidates.append(idx)
+        return min(candidates) if candidates else None
+
     def _scan_steptml_invoke(
         self,
         text: str,
@@ -126,15 +179,18 @@ class Step3Detector(BaseFormatDetector):
 
         Closing markers such as ``</steptml:invoke>``, ``<｜tool_call_end｜>``, and
         ``<｜tool_calls_end｜>`` inside an open ``<steptml:parameter>`` value are
-        ignored until the matching ``</steptml:parameter>``.
+        ignored until the matching ``</steptml:parameter>``. Outside an open
+        parameter, call and block boundaries stop the scan so a malformed call
+        cannot absorb subsequent calls or trailing text.
         """
         invoke_match = self.INVOKE_OPEN_RE.search(text, start)
         if not invoke_match:
             return None
 
-        call_end_before = text.find(self.tool_call_end, start)
-        if call_end_before != -1 and call_end_before < invoke_match.start():
-            return None
+        for marker in (self.tool_call_end, self.tool_call_begin, self.eot_token):
+            boundary_before = text.find(marker, start)
+            if boundary_before != -1 and boundary_before < invoke_match.start():
+                return None
 
         func_name = invoke_match.group(1)
         pos = invoke_match.end()
@@ -144,19 +200,33 @@ class Step3Detector(BaseFormatDetector):
             param_match = self.PARAM_OPEN_RE.search(text, pos)
             close_idx = text.find(self.INVOKE_CLOSE, pos)
 
-            if close_idx != -1 and (
-                param_match is None or close_idx < param_match.start()
-            ):
-                return func_name, params, close_idx + len(self.INVOKE_CLOSE)
+            candidates = []
+            if param_match is not None:
+                candidates.append((param_match.start(), "param", param_match))
+            if close_idx != -1:
+                candidates.append((close_idx, "invoke_close", None))
+            for marker in (self.tool_call_end, self.tool_call_begin, self.eot_token):
+                marker_idx = text.find(marker, pos)
+                if marker_idx != -1:
+                    candidates.append((marker_idx, "boundary", None))
 
-            if param_match is None:
+            if not candidates:
                 return None
 
-            param_name = param_match.group(1)
-            val_start = param_match.end()
-            val_end = text.find(self.PARAM_CLOSE, val_start)
+            cand_pos, kind, match_obj = min(candidates, key=lambda item: item[0])
+            if kind == "invoke_close":
+                return func_name, params, cand_pos + len(self.INVOKE_CLOSE)
+            if kind == "boundary":
+                return func_name, params, cand_pos
+
+            param_name = match_obj.group(1)
+            val_start = match_obj.end()
+            val_end = self._find_param_close(text, val_start)
             if val_end == -1:
-                return None
+                recovery = self._find_call_recovery_pos(text, val_start)
+                if recovery is None:
+                    return None
+                return func_name, params, recovery
 
             params[param_name] = self._convert_param_value(
                 func_name, param_name, text[val_start:val_end], tools
@@ -172,6 +242,23 @@ class Step3Detector(BaseFormatDetector):
             return None, {}
         func_name, params, _ = scanned
         return func_name, params
+
+    def _advance_past_call(self, rest: str, start: int) -> Optional[int]:
+        """Advance past a call's closing token, stopping at the next boundary if absent."""
+        candidates = []
+        call_end = rest.find(self.tool_call_end, start)
+        if call_end != -1:
+            candidates.append((call_end, len(self.tool_call_end)))
+        next_begin = rest.find(self.tool_call_begin, start)
+        if next_begin != -1:
+            candidates.append((next_begin, 0))
+        next_eot = rest.find(self.eot_token, start)
+        if next_eot != -1:
+            candidates.append((next_eot, 0))
+        if not candidates:
+            return None
+        pos, consume_len = min(candidates, key=lambda item: item[0])
+        return pos + consume_len
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
@@ -204,35 +291,39 @@ class Step3Detector(BaseFormatDetector):
 
                 pos = begin_idx + len(self.tool_call_begin)
                 sep_idx = rest.find(self.tool_sep, pos)
-                end_idx = rest.find(self.tool_call_end, pos)
+                next_pos = self._advance_past_call(rest, pos)
 
-                if sep_idx == -1 or (end_idx != -1 and end_idx < sep_idx):
-                    if end_idx == -1:
+                if sep_idx == -1 or (next_pos is not None and next_pos <= sep_idx):
+                    if next_pos is None:
                         return StreamingParseResult(normal_text=text, calls=[])
-                    pos = end_idx + len(self.tool_call_end)
+                    pos = next_pos
                     continue
 
                 type_part = rest[pos:sep_idx].strip()
                 after_sep = sep_idx + len(self.tool_sep)
                 if type_part != "function":
-                    end_idx = rest.find(self.tool_call_end, after_sep)
-                    if end_idx == -1:
+                    next_pos = self._advance_past_call(rest, after_sep)
+                    if next_pos is None:
                         return StreamingParseResult(normal_text=text, calls=[])
-                    pos = end_idx + len(self.tool_call_end)
+                    pos = next_pos
                     continue
 
                 scanned = self._scan_steptml_invoke(rest, after_sep, tools)
                 if scanned is None:
-                    return StreamingParseResult(normal_text=text, calls=[])
+                    next_pos = self._advance_past_call(rest, after_sep)
+                    if next_pos is None:
+                        return StreamingParseResult(normal_text=text, calls=[])
+                    pos = next_pos
+                    continue
 
                 func_name, params, after_invoke = scanned
-                call_end = rest.find(self.tool_call_end, after_invoke)
-                if call_end == -1:
+                next_pos = self._advance_past_call(rest, after_invoke)
+                if next_pos is None:
                     return StreamingParseResult(normal_text=text, calls=[])
 
                 action = {"name": func_name, "arguments": params}
                 calls.extend(self.parse_base_json(action, tools))
-                pos = call_end + len(self.tool_call_end)
+                pos = next_pos
 
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
@@ -274,7 +365,10 @@ class Step3Detector(BaseFormatDetector):
         self.prev_tool_call_arr[self.current_tool_id]["arguments"] = new_params
 
     def _finish_streaming_tool_call(
-        self, end_idx: int, calls: List[ToolCallItem]
+        self,
+        end_idx: int,
+        calls: List[ToolCallItem],
+        consume_len: Optional[int] = None,
     ) -> None:
         if self.streamed_args_for_tool[self.current_tool_id]:
             calls.append(
@@ -293,7 +387,9 @@ class Step3Detector(BaseFormatDetector):
             )
             self.streamed_args_for_tool[self.current_tool_id] = "{}"
 
-        self._buffer = self._buffer[end_idx + len(self.tool_call_end) :]
+        if consume_len is None:
+            consume_len = len(self.tool_call_end)
+        self._buffer = self._buffer[end_idx + consume_len :]
         self._reset_streaming_state()
         self.current_tool_id += 1
 
@@ -364,7 +460,7 @@ class Step3Detector(BaseFormatDetector):
             # Inside an invalid/non-function tool call: skip until its real end
             if self._skipping_tool_call:
                 if self._in_param:
-                    close_idx = self._buffer.find(self.PARAM_CLOSE)
+                    close_idx = self._find_param_close(self._buffer, 0)
                     if close_idx == -1:
                         break
                     self._buffer = self._buffer[close_idx + len(self.PARAM_CLOSE) :]
@@ -372,22 +468,44 @@ class Step3Detector(BaseFormatDetector):
                     continue
 
                 param_match = self.PARAM_OPEN_RE.search(self._buffer)
+                candidates = []
+                if param_match is not None:
+                    candidates.append((param_match.start(), "param", param_match))
                 end_idx = self._buffer.find(self.tool_call_end)
-                if param_match is not None and (
-                    end_idx == -1 or param_match.start() < end_idx
-                ):
-                    self._buffer = self._buffer[param_match.end() :]
+                if end_idx != -1:
+                    candidates.append((end_idx, "call_end", len(self.tool_call_end)))
+                for marker in (self.tool_call_begin, self.eot_token):
+                    marker_idx = self._buffer.find(marker)
+                    if marker_idx != -1:
+                        candidates.append((marker_idx, "boundary", 0))
+                if not candidates:
+                    break
+                pos, kind, extra = min(candidates, key=lambda item: item[0])
+                if kind == "param":
+                    self._buffer = self._buffer[extra.end() :]
                     self._in_param = True
                     continue
-                if end_idx != -1:
-                    self._buffer = self._buffer[end_idx + len(self.tool_call_end) :]
-                    self._reset_streaming_state()
-                    continue
-                break
+                self._buffer = self._buffer[pos + extra :]
+                self._reset_streaming_state()
+                continue
 
             # Inside a tool call, waiting for function name
             if not self._function_name_sent:
                 sep_idx = self._buffer.find(self.tool_sep)
+                pre_sep_bounds = []
+                end_idx = self._buffer.find(self.tool_call_end)
+                if end_idx != -1:
+                    pre_sep_bounds.append((end_idx, len(self.tool_call_end)))
+                for marker in (self.tool_call_begin, self.eot_token):
+                    marker_idx = self._buffer.find(marker)
+                    if marker_idx != -1:
+                        pre_sep_bounds.append((marker_idx, 0))
+                if pre_sep_bounds:
+                    b_pos, b_consume = min(pre_sep_bounds, key=lambda item: item[0])
+                    if sep_idx == -1 or b_pos < sep_idx:
+                        self._buffer = self._buffer[b_pos + b_consume :]
+                        self._reset_streaming_state()
+                        continue
                 if sep_idx == -1:
                     break
 
@@ -399,6 +517,23 @@ class Step3Detector(BaseFormatDetector):
                     continue
 
                 name_match = self.INVOKE_OPEN_RE.search(after_sep)
+                boundary_candidates = []
+                end_idx = after_sep.find(self.tool_call_end)
+                if end_idx != -1:
+                    boundary_candidates.append((end_idx, len(self.tool_call_end)))
+                for marker in (self.tool_call_begin, self.eot_token):
+                    marker_idx = after_sep.find(marker)
+                    if marker_idx != -1:
+                        boundary_candidates.append((marker_idx, 0))
+                if boundary_candidates:
+                    b_pos, b_consume = min(
+                        boundary_candidates, key=lambda item: item[0]
+                    )
+                    if name_match is None or b_pos < name_match.start():
+                        self._buffer = after_sep[b_pos + b_consume :]
+                        self._reset_streaming_state()
+                        continue
+
                 if not name_match:
                     break
 
@@ -438,7 +573,7 @@ class Step3Detector(BaseFormatDetector):
             # Inside <steptml:invoke>: only honor closing markers outside an open parameter
             if self._in_invoke:
                 if self._in_param:
-                    close_idx = self._buffer.find(self.PARAM_CLOSE)
+                    close_idx = self._find_param_close(self._buffer, 0)
                     if close_idx == -1:
                         break
 
@@ -461,6 +596,8 @@ class Step3Detector(BaseFormatDetector):
                 param_match = self.PARAM_OPEN_RE.search(self._buffer)
                 invoke_close_idx = self._buffer.find(self.INVOKE_CLOSE)
                 call_end_idx = self._buffer.find(self.tool_call_end)
+                next_begin_idx = self._buffer.find(self.tool_call_begin)
+                eot_idx = self._buffer.find(self.eot_token)
 
                 candidates = []
                 if param_match is not None:
@@ -469,6 +606,10 @@ class Step3Detector(BaseFormatDetector):
                     candidates.append((invoke_close_idx, "invoke_close", None))
                 if call_end_idx != -1:
                     candidates.append((call_end_idx, "call_end", None))
+                if next_begin_idx != -1:
+                    candidates.append((next_begin_idx, "boundary", None))
+                if eot_idx != -1:
+                    candidates.append((eot_idx, "boundary", None))
 
                 if not candidates:
                     break
@@ -484,20 +625,65 @@ class Step3Detector(BaseFormatDetector):
                     self._in_invoke = False
                     self._awaiting_tool_call_end = True
                     continue
+                if kind == "call_end":
+                    self._finish_streaming_tool_call(pos, calls)
+                    continue
 
-                # Fallback if tool_call_end arrived without </steptml:invoke>
-                self._finish_streaming_tool_call(pos, calls)
+                # Fallback if next call or block end arrived without </steptml:invoke>/<｜tool_call_end｜>
+                self._finish_streaming_tool_call(pos, calls, consume_len=0)
                 continue
 
-            # After </steptml:invoke>, waiting for <｜tool_call_end｜>
+            # After </steptml:invoke>, waiting for <｜tool_call_end｜> (or next boundary if missing)
             if self._awaiting_tool_call_end:
+                candidates = []
                 end_idx = self._buffer.find(self.tool_call_end)
-                if end_idx == -1:
+                if end_idx != -1:
+                    candidates.append((end_idx, len(self.tool_call_end)))
+                for marker in (self.tool_call_begin, self.eot_token):
+                    marker_idx = self._buffer.find(marker)
+                    if marker_idx != -1:
+                        candidates.append((marker_idx, 0))
+                if not candidates:
                     break
-                self._finish_streaming_tool_call(end_idx, calls)
+                pos, consume_len = min(candidates, key=lambda item: item[0])
+                self._finish_streaming_tool_call(pos, calls, consume_len=consume_len)
                 continue
 
             break
+
+        return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Recover at EOS when an open ``<steptml:parameter>`` was never closed."""
+        normal_text = ""
+        calls: List[ToolCallItem] = []
+
+        while self._in_tool_block and self._in_param:
+            if (
+                self.eot_token not in self._buffer
+                and self.tool_call_begin not in self._buffer
+            ):
+                break
+            prev_len = len(self._buffer)
+            recovery = self._find_call_recovery_pos(self._buffer, 0)
+            if recovery is None:
+                break
+
+            next_pos = self._advance_past_call(self._buffer, recovery)
+            if next_pos is None:
+                break
+
+            if self._function_name_sent and not self._skipping_tool_call:
+                self._finish_streaming_tool_call(next_pos, calls, consume_len=0)
+            else:
+                self._buffer = self._buffer[next_pos:]
+                self._reset_streaming_state()
+
+            res = self.parse_streaming_increment("", tools)
+            normal_text += res.normal_text
+            calls.extend(res.calls)
+            if len(self._buffer) >= prev_len:
+                break
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
