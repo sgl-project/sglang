@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set
 import dill
 import meteorjson
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
@@ -471,15 +472,26 @@ def _ngram_banned_tokens(
     if search_end <= search_start:
         return []
 
-    if ngram_size > 1:
-        current_prefix = sequence[-(ngram_size - 1) :]
+    if isinstance(sequence, array) and sequence.typecode == "q":
+        arr = np.frombuffer(sequence, dtype=np.int64)
+    elif isinstance(sequence, array) and sequence.typecode == "i":
+        arr = np.frombuffer(sequence, dtype=np.int32)
     else:
-        current_prefix = array("q")
-
-    banned_tokens: Set[int] = set()
-    for idx in range(search_start, search_end):
-        if ngram_size == 1 or sequence[idx : idx + ngram_size - 1] == current_prefix:
-            banned_tokens.add(sequence[idx + ngram_size - 1])
+        arr = np.asarray(sequence, dtype=np.int64)
+    if ngram_size == 1:
+        banned_tokens: Set[int] = set(arr[search_start:search_end].tolist())
+    else:
+        prefix_len = ngram_size - 1
+        prefix = arr[-prefix_len:]
+        window_starts = np.flatnonzero(arr[search_start:search_end] == prefix[0])
+        if window_starts.size == 0:
+            return []
+        matches = window_starts + search_start
+        for offset in range(1, prefix_len):
+            matches = matches[arr[matches + offset] == prefix[offset]]
+            if matches.size == 0:
+                return []
+        banned_tokens = set(arr[matches + prefix_len].tolist())
 
     whitelist_ids = params.get("whitelist_token_ids") or []
     try:
@@ -643,6 +655,18 @@ def apply_custom_logit_processor(
                 # The gather path scatters the return value back implicitly, so
                 # a processor that builds a fresh tensor must still land here.
                 logits.copy_(result)
+        elif (
+            rows_host
+            and not (first_row_only and rows_per_request > 1)
+            and rows_host[-1] - rows_host[0] + 1 == len(rows_host)
+            and all(b == a + 1 for a, b in zip(rows_host, rows_host[1:]))
+        ):
+            start = rows_host[0] * rows_per_request
+            stop = (rows_host[-1] + 1) * rows_per_request
+            selected = logits[start:stop]
+            result = entry.processor(selected, custom_params)
+            if result is not selected:
+                selected.copy_(result.to(logits.dtype))
         else:
             if first_row_only:
                 logit_rows = logit_rows * rows_per_request
