@@ -429,6 +429,45 @@ class NormQuantReadout:
     reads_before_dp_gather: bool = False
     reads_after_attn_tp_gather = False
     fp8_input: Optional[Fp8Input] = None
+    nvfp4_consumer: Optional[torch.nn.Module] = None
+    nvfp4_keep_bf16: bool = False
+
+    def _try_nvfp4_read(self, norm, x, residual, quant_format, post_residual_addition):
+        if (
+            quant_format != "nvfp4"
+            or self.nvfp4_consumer is None
+            or post_residual_addition is not None
+            or not isinstance(norm, (GemmaRMSNorm, RMSNorm))
+            or not getattr(norm, "has_weight", True)
+            or norm.weight.dtype != torch.bfloat16
+        ):
+            return None
+        from sglang.srt.layers.quantization.nvfp4_norm_quant_fusion import (
+            can_run_nvfp4_norm_quant,
+            get_nvfp4_input_scale,
+        )
+
+        if not can_run_nvfp4_norm_quant(self.nvfp4_consumer, x):
+            return None
+        if residual is not None and not can_run_nvfp4_norm_quant(
+            self.nvfp4_consumer, residual
+        ):
+            return None
+        from sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant import (
+            fused_rmsnorm_nvfp4_quant,
+        )
+
+        fp4_pair, normed = fused_rmsnorm_nvfp4_quant(
+            x,
+            norm.weight,
+            get_nvfp4_input_scale(self.nvfp4_consumer),
+            norm.variance_epsilon,
+            residual=residual,
+            add_one=isinstance(norm, GemmaRMSNorm),
+            return_normed=self.nvfp4_keep_bf16,
+        )
+        out = (normed, fp4_pair) if self.nvfp4_keep_bf16 else fp4_pair
+        return out, x if residual is None else residual
 
     def init_residual(self, hidden_states):
         return hidden_states
@@ -436,6 +475,11 @@ class NormQuantReadout:
     def read(self, residual, norm, quant_format="", post_residual_addition=None):
         if residual.shape[0] == 0:
             return residual, residual
+        fused = self._try_nvfp4_read(
+            norm, residual, None, quant_format, post_residual_addition
+        )
+        if fused is not None:
+            return fused
         return _norm_quant_kernel(quant_format)(norm, residual, None, None)
 
     def update_and_read(
@@ -451,6 +495,11 @@ class NormQuantReadout:
             return self.read(update.update(hidden_states, residual), norm, quant_format)
         if hidden_states.shape[0] == 0:
             return hidden_states, hidden_states
+        fused = self._try_nvfp4_read(
+            norm, hidden_states, residual, quant_format, post_residual_addition
+        )
+        if fused is not None:
+            return fused
         return _norm_quant_kernel(quant_format)(
             norm, hidden_states, residual, post_residual_addition
         )
