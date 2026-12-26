@@ -160,6 +160,7 @@ class MlxModelRunner:
     _trunk = None
     _enable_sampling = False
     _sanitize_nan = False
+    _return_original_logprob = False
     _deterministic_seeding = False
 
     def __init__(
@@ -187,6 +188,7 @@ class MlxModelRunner:
         # sampling_seed), like the pytorch backend.
         self._deterministic_seeding = deterministic_seeding
         self._sanitize_nan = envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+        self._return_original_logprob = envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
         # RNG state for unseeded sampled rows; split at every sampling
         # graph build, so runs are reproducible given the same seed and
         # request schedule.
@@ -1221,6 +1223,7 @@ class MlxModelRunner:
                 tokens=tokens,
                 spec=logprob_spec,
                 scaled=scaled,
+                return_original=self._return_original_logprob,
             )
             if logprob_spec is not None
             else None

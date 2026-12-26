@@ -488,6 +488,40 @@ class TestRunnerSelectTokens(CustomTestCase):
             self.assertNotIn(7, tokens.tolist())
             self.assertNotIn(7, [row[0] for row in lp.top_idx.tolist()])
 
+    def test_original_logprobs_do_not_change_sampling(self):
+        """Report pre-temperature logprobs after logit edits, but still
+        sample at the requested temperature with either flag setting."""
+        import torch
+
+        runner = self._runner(enable_sampling=True)
+        runner._req_sampling = {"a": _params(temperature=0.5, seed=42)}
+        caches = [[self._FakeCache(4)]]
+        logits = mx.array([[0.0, 1.0, 0.0]])
+        edits = mx.array([[2.0, 0.0, 0.0]])
+        spec = MlxLogprobSpec(top_ks=(2,), token_ids=((2, 0),))
+        baseline, _ = runner._select_tokens_with_logprobs(logits, ["a"], caches, edits)
+
+        for original in (False, True):
+            with self.subTest(original=original):
+                runner._return_original_logprob = original
+                tokens, lp = runner._select_tokens_with_logprobs(
+                    logits, ["a"], caches, edits, spec
+                )
+                self.assertEqual(tokens.tolist(), baseline.tolist())
+                ref = torch.log_softmax(
+                    torch.tensor([2.0, 1.0, 0.0]) / (1.0 if original else 0.5), dim=0
+                )
+                self.assertAlmostEqual(
+                    lp.chosen.item(), ref[tokens.item()].item(), places=5
+                )
+                self.assertEqual(lp.top_idx.tolist(), [[0, 1]])
+                torch.testing.assert_close(
+                    torch.tensor(lp.top_val[0].tolist()), ref[:2]
+                )
+                torch.testing.assert_close(
+                    torch.tensor(lp.token_ids_val[0].tolist()), ref[[2, 0]]
+                )
+
     def test_seed_is_gated_on_deterministic_inference(self):
         """Upstream seed contract: SamplingBatchInfo only populates
         sampling_seed under --enable-deterministic-inference, and then seeds

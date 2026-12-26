@@ -184,17 +184,24 @@ def compute_logprobs(
     tokens: mx.array,
     spec: MlxLogprobSpec,
     scaled: mx.array | None = None,
+    return_original: bool = False,
 ) -> MlxLazyLogprobs:
     """Lazy log-probabilities of this step's distribution.
 
-    Matches the pytorch sampler: the distribution is
+    Matches the pytorch sampler: the default distribution is
     ``log_softmax(edited_logits / temperature)`` — after grammar-mask /
     logit_bias / sanitization, before top-k/top-p/min-p filtering (the
     filters affect which token is drawn, not the reported logprobs).
+    With ``return_original``, logprobs are computed without temperature
+    scaling.
     """
-    if scaled is None:
-        scaled = scale_by_temperature(last_logits, params)
-    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    if return_original:
+        logits = last_logits.astype(mx.float32)
+    elif scaled is not None:
+        logits = scaled
+    else:
+        logits = scale_by_temperature(last_logits, params)
+    logp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
     chosen = mx.take_along_axis(logp, tokens[:, None], axis=-1).squeeze(-1)
 
