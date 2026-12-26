@@ -1,7 +1,7 @@
 # docker build -t sglang:xpu -f xpu.Dockerfile --build-arg http_proxy=${http_proxy} --build-arg https_proxy=${https_proxy} --build-arg no_proxy=${no_proxy} --no-cache .
 
 # Use Intel deep learning essentials base image with Ubuntu 24.04
-FROM intel/deep-learning-essentials:2026.1.3-devel-ubuntu24.04
+FROM intel/deep-learning-essentials:2026.2.0-devel-ubuntu24.04
 
 # Avoid interactive prompts during package install
 ENV DEBIAN_FRONTEND=noninteractive
@@ -20,43 +20,43 @@ ARG SG_LANG_KERNEL_SOURCE=wheel
 
 USER root
 
-# Pin Level-Zero UMD + IGC (rolling PPA once faulted libze on B580; see sgl-kernel-xpu#296).
-# Keep in lockstep with the host xe KMD; override via --build-arg.
-ARG COMPUTE_RUNTIME_VERSION=26.27.39122.11
-ARG IGC_VERSION=2.38.2+22051
-ARG GMM_VERSION=22.10.0
+# Versioned Intel GPU stack instead of the base image's rolling PPA (see sgl-kernel-xpu#296).
+# OMIX 0.5.0 (compute runtime 26.35) with IGC 2.43.9 swapped in for its own IGC 2.41.16: IGC 2.41.5-2.42.6
+# miscompile the sgl-kernel-xpu MLA dsv4 sparse decode and MXFP4 quant kernels. Same stack as sgl-kernel-xpu.
+ARG INTEL_OMIX_VERSION=0.5.0
 
-RUN apt-get update && apt-get install -y software-properties-common curl && \
-    add-apt-repository -y ppa:kobuk-team/intel-graphics && \
-    apt-get update && \
-    # Loader + media/metrics from the PPA; the GPU driver is pinned below.
+RUN rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources && \
+    apt-get update && apt-get install -y curl gpg && \
+    curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key | \
+        gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg && \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/intel-omix/${INTEL_OMIX_VERSION} unified" \
+        > /etc/apt/sources.list.d/intel-gpu-noble.list && \
+    # Fail here if the omix channel can't be fetched.
+    apt-get update -o APT::Update::Error-Mode=any && \
     apt-get install -y \
-        libze1 intel-metrics-discovery clinfo intel-gsc \
+        intel-gpu-compute intel-metrics-discovery clinfo \
         intel-media-va-driver-non-free libmfx-gen1 libvpl2 libvpl-tools libva-glx2 va-driver-all vainfo \
-        libze-dev \
         ffmpeg && \
-    cd /tmp && \
-    igc_url="https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION%%+*}" && \
-    cr_url="https://github.com/intel/compute-runtime/releases/download/${COMPUTE_RUNTIME_VERSION}" && \
-    # IGC first: libze-intel-gpu1 / intel-opencl-icd depend on its exact version.
-    curl -fsSL -O "${igc_url}/intel-igc-core-2_${IGC_VERSION}_amd64.deb" && \
-    curl -fsSL -O "${igc_url}/intel-igc-opencl-2_${IGC_VERSION}_amd64.deb" && \
-    curl -fsSL -O "${cr_url}/libze-intel-gpu1_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" && \
-    curl -fsSL -O "${cr_url}/intel-opencl-icd_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" && \
-    curl -fsSL -O "${cr_url}/intel-ocloc_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb" && \
-    curl -fsSL -O "${cr_url}/libigdgmm12_${GMM_VERSION}_amd64.deb" && \
-    apt-get install -y --allow-downgrades \
-        ./intel-igc-core-2_${IGC_VERSION}_amd64.deb \
-        ./intel-igc-opencl-2_${IGC_VERSION}_amd64.deb \
-        ./libigdgmm12_${GMM_VERSION}_amd64.deb \
-        ./libze-intel-gpu1_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb \
-        ./intel-opencl-icd_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb \
-        ./intel-ocloc_${COMPUTE_RUNTIME_VERSION}-0_amd64.deb && \
-    rm -f /tmp/*.deb && \
-    # Hold so later apt upgrades can't pull the rolling PPA version back.
-    apt-mark hold libze-intel-gpu1 intel-opencl-icd intel-ocloc libigdgmm12 \
-        intel-igc-core-2 intel-igc-opencl-2 && \
     rm -rf /var/lib/apt/lists/*
+
+# Upstream IGC release debs in place of OMIX's libigc2/libigdfcl2. Empty libigc2/libigdfcl2 packages that depend on
+# them keep the compute runtime's apt dependencies (libigc2 >= 2.41.5) satisfied for the apt-get installs below.
+ARG IGC_VERSION=2.43.9
+ARG IGC_BUILD=23453
+RUN set -eux; mkdir /tmp/igc; cd /tmp/igc; \
+    for p in intel-igc-core-2 intel-igc-opencl-2 intel-igc-core-devel intel-igc-opencl-devel; do \
+        curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/${p}_${IGC_VERSION}+${IGC_BUILD}_amd64.deb"; done; \
+    dpkg -r --force-depends libigc2 libigdfcl2; \
+    dpkg -i ./*.deb; \
+    for pair in libigc2:intel-igc-core-2 libigdfcl2:intel-igc-opencl-2; do \
+        n=${pair%%:*}; d=${pair#*:}; mkdir -p "shim_$n/DEBIAN"; \
+        printf 'Package: %s\nVersion: %s-igcshim\nArchitecture: amd64\nMaintainer: none\nDepends: %s (= %s)\nDescription: empty, %s is provided by %s\n' \
+            "$n" "${IGC_VERSION}" "$d" "${IGC_VERSION}" "$n" "$d" > "shim_$n/DEBIAN/control"; \
+        dpkg-deb --build "shim_$n" "$n.deb"; dpkg -i "$n.deb"; done; \
+    apt-mark hold libigc2 libigdfcl2 intel-igc-core-2 intel-igc-opencl-2; \
+    apt-get check; \
+    ldconfig; ldconfig -p | grep -E 'libigc\.so\.2 ' | grep -q /usr/local/lib; \
+    cd /; rm -rf /tmp/igc
 
 
 RUN apt-get update && apt-get install -y \
@@ -78,7 +78,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
 WORKDIR /sgl-workspace
 
-RUN uv pip install --no-cache torch==2.14.0+xpu torchvision==0.29.0+xpu torchaudio==2.11.0+xpu --index-url https://download.pytorch.org/whl/xpu && \
+RUN uv pip install --no-cache torch==2.16.0+xpu torchvision==0.29.2+xpu torchaudio==2.11.1+xpu --index-url https://download.pytorch.org/whl/xpu && \
     uv pip install --no-cache msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser einops tabulate
 
 # SG_LANG_KERNEL_SOURCE=source points the sglang-kernel-xpu dependency at the kernel repo.
