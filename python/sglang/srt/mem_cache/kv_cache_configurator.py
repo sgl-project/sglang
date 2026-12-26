@@ -4653,6 +4653,35 @@ class KVCacheConfigurator:
         else:
             decode_slots_per_req = 1
 
+        use_request_sized_pool = get_schedule().max_mamba_cache_size is None and (
+            get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix
+        )
+        # A default speculative request count must leave the configured KV share.
+        auto_fit_spec_state = False
+        if (
+            use_request_sized_pool
+            and reserves_spec_state
+            and get_schedule()._max_running_requests_explicitly_set is False
+        ):
+            request_slots = (
+                max(1, get_schedule().max_running_requests // self.attn_dp_size) + 1
+            )
+            required_state_bytes = (
+                (request_slots + decode_pre_alloc_size)
+                * (stage_per_req + extra_per_slot)
+                + fixed_state_bytes
+                + self._spec_intermediate_bytes(
+                    request_slots + spec_pre_alloc_rows, stage_per_req, pp_layer_scale
+                )
+            )
+            mamba_budget_bytes = (
+                total_rest_memory
+                * get_schedule().mamba_full_memory_ratio
+                / (1 + get_schedule().mamba_full_memory_ratio)
+                * (1 << 30)
+            )
+            auto_fit_spec_state = required_state_bytes >= mamba_budget_bytes
+
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
@@ -4676,8 +4705,10 @@ class KVCacheConfigurator:
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif (
-            get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix
-        ) and get_schedule().max_running_requests is not None:
+            use_request_sized_pool
+            and get_schedule().max_running_requests is not None
+            and not auto_fit_spec_state
+        ):
             get_context().override(
                 "mamba_pool.from_max_running_requests",
                 max_mamba_cache_size=max(
@@ -4750,6 +4781,12 @@ class KVCacheConfigurator:
                 budget_for_solve = (
                     mamba_budget_bytes - spec_pre_alloc_rows * per_req * D
                 )
+                if auto_fit_spec_state:
+                    # In-transfer requests need main state even before they verify.
+                    budget_for_solve -= (
+                        decode_pre_alloc_size * (per_req + extra_per_slot)
+                        + fixed_state_bytes
+                    )
                 max_mamba_cache_size = int(
                     (budget_for_solve - per_req * (1 + D) - extra_per_slot)
                     // (per_req * (1 + D / ratio) + extra_per_slot)
