@@ -33,6 +33,7 @@ from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
+    DPRoutingUnavailable,
     LoadBalanceMethod,
 )
 from sglang.srt.managers.io_struct import (
@@ -619,6 +620,43 @@ class TestHealthCheckScheduler(CustomTestCase):
         ctl.round_robin_scheduler(_req())
         self.assertEqual(ctl.round_robin_counter, 2)
         self.assertEqual(ctl.health_round_robin_counter, 1)
+
+
+class TestPinnedDispatchBudget(CustomTestCase):
+    def test_automatic_pick_sees_pinned_work_before_next_snapshot(self):
+        for method in ("total_requests_scheduler", "total_tokens_scheduler"):
+            with self.subTest(method=method):
+                ctl = _make_controller(num_dp_ranks=2)
+                schedule = getattr(ctl, method)
+                schedule(_req(routed_dp_rank=0, input_ids=[1, 2, 3]))
+                schedule(_req(input_ids=[4]))
+                self.assertEqual([w.send_pyobj.call_count for w in ctl.workers], [1, 1])
+                self.assertEqual(ctl.dp_budget.total_requests, [1, 1])
+                if method == "total_tokens_scheduler":
+                    self.assertEqual(ctl.dp_budget.total_tokens, [3, 1])
+
+    def test_pinned_embedding_rows_affect_token_budget(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.dp_budget.total_tokens = [0, 1]
+        ctl.total_tokens_scheduler(_req(routed_dp_rank=0, input_embeds=[[0.0]] * 4))
+        ctl.total_tokens_scheduler(_req(input_ids=[1]))
+        self.assertEqual(ctl.dp_budget.total_tokens, [4, 2])
+        ctl.workers[1].send_pyobj.assert_called_once()
+
+    def test_pinned_elastic_slot_outside_launch_budget(self):
+        ctl = _make_controller(num_dp_ranks=2, max_dp_size=4)
+        ctl.add_elastic_workers(slot_offset=2, slot_count=2)
+        ctl.total_tokens_scheduler(_req(routed_dp_rank=3, input_ids=[1]))
+        ctl.workers[3].send_pyobj.assert_called_once()
+        self.assertEqual(ctl.dp_budget.total_requests, [0, 0])
+
+    def test_rejected_pin_does_not_change_budget(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl._draining_slots = {0}
+        with self.assertRaises(DPRoutingUnavailable):
+            ctl.total_tokens_scheduler(_req(routed_dp_rank=0, input_ids=[1]))
+        self.assertEqual(ctl.dp_budget.total_tokens, [0, 0])
+        self.assertEqual(ctl.dp_budget.total_requests, [0, 0])
 
 
 class TestTotalRequestsScheduler(CustomTestCase):
