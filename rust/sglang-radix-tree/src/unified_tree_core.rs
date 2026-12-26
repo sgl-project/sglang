@@ -3486,10 +3486,41 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
+        self.evict_host_leaf_up_to_(
+            node_id,
+            None,
+            tracker,
+            device_frees,
+            host_frees,
+            cache_actions,
+        );
+    }
+
+    /// Evict a host leaf, trimming only the page-aligned tail when `max_tokens` allows.
+    pub(crate) fn evict_host_leaf_up_to_(
+        &mut self,
+        node_id: NodeIdx_,
+        max_tokens: Option<usize>,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut DeviceFrees,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
         assert!(
             self.is_evictable_host_leaf_(self.arena.node(node_id)),
             "node {node_id} is not an H-leaf"
         );
+        if let Some(remaining) = max_tokens
+            && self.try_trim_host_leaf_tail_(node_id, remaining, tracker, host_frees)
+        {
+            if let Some(heap) = self.full_evict_host_heap.as_mut() {
+                let key = self
+                    .eviction_strategy
+                    .get_priority(self.arena.node(node_id));
+                heap.push(Reverse((key, node_id)));
+            }
+            return;
+        }
         self.record_remove_event_(node_id, StorageMedium::Cpu);
         for i in 0..self.components.len() {
             let component_type = self.components[i].component_type();
@@ -3514,6 +3545,97 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             host_frees,
             cache_actions,
         );
+    }
+
+    fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {
+        if !self.enable_hicache
+            || self.is_host_memory_buffer_only
+            || self.enable_storage
+            || self.enable_external_cache_linker
+            || self.ongoing_backup_leaf == Some(node_id)
+            || self.components.len() != 1
+            || !self.components[0].supports_host_tail_trim()
+        {
+            return false;
+        }
+        let node = self.arena.node(node_id);
+        if !self.is_evictable_host_leaf_(node)
+            || node.rotation_base.is_some()
+            || node.write_through_pending_id.is_some()
+            || node.write_back_queued
+            || node.external_cache_stored
+        {
+            return false;
+        }
+        let node_len = node.key.atom_len();
+        node_len > self.page_size
+            && node_len.is_multiple_of(self.page_size)
+            && node.host_value_len(FULL) == node_len
+    }
+
+    /// Trim a page-aligned host tail covering `remaining_tokens` in place; return `false` if ineligible.
+    fn try_trim_host_leaf_tail_(
+        &mut self,
+        node_id: NodeIdx_,
+        remaining_tokens: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+    ) -> bool {
+        if remaining_tokens == 0 || !self.can_trim_host_leaf_tail_(node_id) {
+            return false;
+        }
+        let node_len = self.arena.node(node_id).key.atom_len();
+        if remaining_tokens >= node_len {
+            return false;
+        }
+        let trim_len = remaining_tokens.div_ceil(self.page_size) * self.page_size;
+        if trim_len >= node_len {
+            return false;
+        }
+        let keep_len = node_len - trim_len;
+        let keep_pages = keep_len / self.page_size;
+
+        self.record_remove_event_from_page_(node_id, keep_pages, StorageMedium::Cpu);
+
+        let node_handle = self.arena.node(node_id).id;
+        if let Some(hashes) = self.namespaced_event_hashes.get_mut(&node_handle) {
+            hashes.truncate(keep_pages);
+            if hashes.capacity() > keep_pages.saturating_mul(2) {
+                hashes.shrink_to_fit();
+            }
+        }
+
+        let tlru_bookkeeping = self.tlru_bookkeeping;
+        let node = self.arena.node_mut(node_id);
+        let backing_len = if node.host_value_backing_len == 0 {
+            node_len
+        } else {
+            node.host_value_backing_len
+        };
+        let value = node.take_host_value(FULL);
+        let tail = value.narrow(0, keep_len as i64, trim_len as i64).copy();
+        let (head, new_backing_len) = if backing_len > keep_len.saturating_mul(2) {
+            (value.narrow(0, 0, keep_len as i64).copy(), 0)
+        } else {
+            (value.narrow(0, 0, keep_len as i64), backing_len)
+        };
+
+        node.key.truncate_prefix(keep_len);
+        if let Some(hashes) = node.hash_value.as_mut() {
+            hashes.truncate(keep_pages);
+            if hashes.capacity() > keep_pages.saturating_mul(2) {
+                hashes.shrink_to_fit();
+            }
+        }
+        if tlru_bookkeeping {
+            node.tlru_cached_prefix_len -= trim_len;
+        }
+        node.set_host_value(FULL, head);
+        node.host_value_backing_len = new_backing_len;
+
+        host_frees.entry(FULL).or_default().push(tail);
+        *tracker.entry(FULL).or_insert(0) += trim_len;
+        true
     }
 
     /// Release a node's device KV once its host copy exists; the node stays in the
@@ -4253,6 +4375,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Queue one BlockRemoved carrying all the node's page hashes; hashes lazily if needed.
     fn record_remove_event_(&mut self, node_id: NodeIdx_, medium: StorageMedium) {
+        self.record_remove_event_from_page_(node_id, 0, medium);
+    }
+
+    /// Queue one BlockRemoved for pages `[start_page..]` of `node_id`.
+    fn record_remove_event_from_page_(
+        &mut self,
+        node_id: NodeIdx_,
+        start_page: usize,
+        medium: StorageMedium,
+    ) {
         if !self.enable_kv_cache_events {
             return;
         }
@@ -4266,13 +4398,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
         let node = self.arena.node(node_id);
         let num_pages = node.key.atom_len().div_ceil(self.page_size);
+        if start_page >= num_pages {
+            return;
+        }
         let block_hashes: Vec<i64> = if namespaced {
-            self.namespaced_event_hashes[&node.id][..num_pages]
+            self.namespaced_event_hashes[&node.id][start_page..num_pages]
                 .iter()
                 .map(crate::node::hash_digest_to_int64)
                 .collect()
         } else {
-            node.hash_value.as_ref().expect("hashed above")[..num_pages]
+            node.hash_value.as_ref().expect("hashed above")[start_page..num_pages]
                 .iter()
                 .map(|hash| crate::node::hash_str_to_int64(hash))
                 .collect()
@@ -6406,10 +6541,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> Result<(), NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         self.assert_component_enabled_(component_type);
-        self.arena
-            .node_mut(node_id)
-            .state_mut_(ValueSlotIdx::host(component_type))
-            .value = value;
+        let node = self.arena.node_mut(node_id);
+        node.state_mut_(ValueSlotIdx::host(component_type)).value = value;
+        if component_type == FULL {
+            node.host_value_backing_len = 0;
+        }
         Ok(())
     }
 

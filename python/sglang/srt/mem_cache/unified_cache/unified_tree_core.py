@@ -2440,11 +2440,17 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
+        *,
+        max_tokens: Optional[int] = None,
     ) -> None:
-        """Atomically evict all components on a host leaf.
-
-        All freed tokens are accumulated into *tracker*."""
+        """Evict a host leaf, trimming only the page-aligned tail when ``max_tokens`` allows."""
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
+
+        if max_tokens is not None and self._try_trim_host_leaf_tail(
+            node, max_tokens, tracker, host_frees
+        ):
+            self.components_by_type[BASE_COMPONENT_TYPE].on_host_leaf_added(node)
+            return
 
         self.kv_events.record_remove(node, medium=StorageMedium.CPU)
         for comp in self.components:
@@ -2463,6 +2469,79 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._iteratively_delete_tombstone_leaf(
             node, tracker, device_frees, host_frees, cache_actions=cache_actions
         )
+
+    def _can_trim_host_leaf_tail(self, node: UnifiedTreeNode) -> bool:
+        if (
+            not self.enable_hicache
+            or self.is_host_memory_buffer_only
+            or self.enable_storage
+            or self.enable_external_cache_linker
+            or self._ongoing_backup_leaf == node.id
+            or len(self.components) != 1
+            or not self.components[0].supports_host_tail_trim()
+        ):
+            return False
+        if (
+            not self._is_host_leaf(node)
+            or node.rotation_base is not None
+            or node.load_back_pending_id is not None
+            or node.write_through_pending_id is not None
+            or node.write_back_queued
+            or node.external_cache_stored
+        ):
+            return False
+        node_len = len(node.key)
+        host_val = node.component_data[BASE_COMPONENT_TYPE].host_value
+        return (
+            node_len > self.page_size
+            and node_len % self.page_size == 0
+            and host_val is not None
+            and len(host_val) == node_len
+        )
+
+    def _try_trim_host_leaf_tail(
+        self,
+        node: UnifiedTreeNode,
+        remaining_tokens: int,
+        tracker: dict[ComponentType, int],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+    ) -> bool:
+        """Trim a page-aligned host tail covering ``remaining_tokens`` in place; return False if ineligible."""
+        if remaining_tokens <= 0 or not self._can_trim_host_leaf_tail(node):
+            return False
+        node_len = len(node.key)
+        if remaining_tokens >= node_len:
+            return False
+        ps = self.page_size
+        trim_len = ((remaining_tokens + ps - 1) // ps) * ps
+        if trim_len >= node_len:
+            return False
+        keep_len = node_len - trim_len
+        keep_pages = keep_len // ps
+
+        self.kv_events.record_remove(
+            node, medium=StorageMedium.CPU, start_page=keep_pages
+        )
+
+        node.key = node.key.truncate_prefix(keep_len)
+        if node.hash_value is not None:
+            del node.hash_value[keep_pages:]
+        if node.event_hash_value is not None:
+            del node.event_hash_value[keep_pages:]
+        if self.tlru_bookkeeping:
+            node._tlru_cached_prefix_len -= trim_len
+
+        cd = node.component_data[BASE_COMPONENT_TYPE]
+        host_val = cd.host_value
+        assert host_val is not None
+        tail = host_val[keep_len:].clone()
+        head = host_val[:keep_len]
+        if head.untyped_storage().nbytes() > keep_len * head.element_size() * 2:
+            head = head.clone()
+        cd.host_value = head
+        host_frees[BASE_COMPONENT_TYPE].append(tail)
+        tracker[BASE_COMPONENT_TYPE] += trim_len
+        return True
 
     def demote(self, node_id: NodeId) -> DemoteResult:
         """Release a node's device KV once its host copy exists; the node stays in the
@@ -3008,7 +3087,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 comp_xfers[comp.component_type] = transfers
         return StorageBackupSpec(
             host_value=node.component_data[BASE_COMPONENT_TYPE].host_value,
-            token_ids=node.key.token_ids,
+            token_ids=node.key.raw_token_ids(),
             hash_value=node.hash_value,
             prefix_keys=prefix_keys,
             comp_xfers=comp_xfers,

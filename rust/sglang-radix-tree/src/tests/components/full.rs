@@ -3552,3 +3552,274 @@ fn load_back_commit_without_device_indices_leaves_the_node_evicted() {
     assert!(tc.arena.node(c).evicted());
     assert_eq!(tc.full_evictable_size(), 0);
 }
+
+fn paged_hicache_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    tc.set_hicache_enabled();
+    tc
+}
+
+fn seed_host_leaf(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    parent: NodeIdx_,
+    key: Vec<i64>,
+    host_slots: &[i64],
+    tick: i64,
+) -> NodeIdx_ {
+    let node = tc.arena.alloc_child(parent, key, 0, None).unwrap();
+    tc.arena
+        .set_host_value(node, FULL, Tensor::from_slice(host_slots));
+    tc.arena.node_mut(node).last_access_counter = tick;
+    node
+}
+
+#[test]
+fn host_drive_trims_leaf_tail_and_reuses_persistent_heap() {
+    let mut tc = paged_hicache_core(4);
+    let root = tc.arena.root();
+    let victim = seed_host_leaf(
+        &mut tc,
+        root,
+        (1..=16).collect(),
+        &(101..=116).collect::<Vec<_>>(),
+        10,
+    );
+    let younger = seed_host_leaf(
+        &mut tc,
+        root,
+        vec![91, 92, 93, 94],
+        &[201, 202, 203, 204],
+        20,
+    );
+    tc.evictable_host_leaves.add(victim);
+    tc.evictable_host_leaves.add(younger);
+    let victim_handle = tc.arena.node(victim).id;
+
+    tc.evict_device_start(FULL, 100);
+
+    let step1 = tc.drive_host_eviction(FULL, 5);
+    assert_eq!(step1.tracker[&FULL], 8);
+    assert!(step1.device_frees.is_empty());
+    assert!(step1.host_frees[&FULL][0].equal(&Tensor::from_slice(&[
+        109i64, 110, 111, 112, 113, 114, 115, 116
+    ])));
+    let node = tc.arena.node(victim);
+    assert_eq!(node.id, victim_handle);
+    assert_eq!(node.key, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(node.last_access_counter, 10);
+    assert!(node.host_value(FULL).equal(&Tensor::from_slice(&[
+        101i64, 102, 103, 104, 105, 106, 107, 108
+    ])));
+
+    let step2 = tc.drive_host_eviction(FULL, 4);
+    assert_eq!(step2.tracker[&FULL], 4);
+    assert!(step2.host_frees[&FULL][0].equal(&Tensor::from_slice(&[105i64, 106, 107, 108])));
+    assert_eq!(tc.arena.node(victim).key, vec![1, 2, 3, 4]);
+
+    let step3 = tc.drive_host_eviction(FULL, 4);
+    assert_eq!(step3.tracker[&FULL], 4);
+    assert!(step3.host_frees[&FULL][0].equal(&Tensor::from_slice(&[101i64, 102, 103, 104])));
+    assert!(!tc.evictable_host_leaves.contains(victim));
+    assert!(tc.evictable_host_leaves.contains(younger));
+
+    tc.evict_device_end(FULL);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_drive_evicts_leaf_then_trims_exposed_parent_tail() {
+    let mut tc = paged_hicache_core(2);
+    let root = tc.arena.root();
+    let parent = seed_host_leaf(
+        &mut tc,
+        root,
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        &[101, 102, 103, 104, 105, 106, 107, 108],
+        5,
+    );
+    let child = seed_host_leaf(
+        &mut tc,
+        parent,
+        vec![9, 10, 11, 12],
+        &[201, 202, 203, 204],
+        6,
+    );
+    tc.evictable_host_leaves.add(child);
+
+    let step = tc.drive_host_eviction(FULL, 6);
+    assert_eq!(step.tracker[&FULL], 6);
+    assert_eq!(step.host_frees[&FULL].len(), 2);
+    assert!(step.host_frees[&FULL][0].equal(&Tensor::from_slice(&[201i64, 202, 203, 204])));
+    assert!(step.host_frees[&FULL][1].equal(&Tensor::from_slice(&[107i64, 108])));
+    assert_eq!(tc.arena.node(parent).key, vec![1, 2, 3, 4, 5, 6]);
+    assert!(tc.evictable_host_leaves.contains(parent));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_drive_tail_trim_respects_guards() {
+    for mode in [
+        "storage",
+        "linker",
+        "buffer_only",
+        "pending_write",
+        "sharded_base0",
+        "sharded_base2",
+    ] {
+        let mut tc = paged_hicache_core(2);
+        let root = tc.arena.root();
+        let leaf = seed_host_leaf(&mut tc, root, vec![1, 2, 3, 4], &[10, 11, 12, 13], 1);
+        tc.evictable_host_leaves.add(leaf);
+
+        match mode {
+            "storage" => tc.set_enable_storage(true),
+            "linker" => tc.set_enable_external_cache_linker(true).unwrap(),
+            "buffer_only" => tc.set_host_memory_buffer_only(),
+            "pending_write" => tc.arena.node_mut(leaf).write_through_pending_id = Some(999),
+            "sharded_base0" => tc.arena.node_mut(leaf).rotation_base = Some(0),
+            "sharded_base2" => tc.arena.node_mut(leaf).rotation_base = Some(2),
+            _ => unreachable!(),
+        }
+
+        let step = tc.drive_host_eviction(FULL, 2);
+        assert_eq!(step.tracker[&FULL], 4, "mode={mode}");
+        assert!(!tc.evictable_host_leaves.contains(leaf), "mode={mode}");
+    }
+}
+
+#[test]
+fn host_drive_repeated_tail_trims_update_events_tlru_and_compact_storage() {
+    let page_size = 4usize;
+    let total_pages = 64usize;
+    let total_tokens = total_pages * page_size;
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size,
+            enable_kv_cache_events: true,
+            eviction_policy: "tlru".to_string(),
+            tlru_tail_budget: 8,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    tc.set_hicache_enabled();
+
+    let key: Vec<i64> = (1..=total_tokens as i64).collect();
+    let dev_slots: Vec<i64> = (1000..1000 + total_tokens as i64).collect();
+    let host_slots: Vec<i64> = (5000..5000 + total_tokens as i64).collect();
+    let ns = crate::node::KeyNamespaceRef::new(Some("lora-a"), Some("salt-1"));
+    tc.insert(&crate::unified_tree_core::InsertParams {
+        rotation_base: None,
+        key: &key,
+        namespace: ns,
+        value: Tensor::from_slice(&dev_slots),
+        mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
+        prev_prefix_len: 0,
+        swa_evicted_seqlen: 0,
+        swa_branching_seqlen: None,
+        inserted_len: 0,
+        priority: 0,
+        session_id: None,
+        track_adopted_ranges: false,
+    });
+    let leaf_handle = tc
+        .match_prefix(&MatchPrefixParams {
+            key: &key,
+            namespace: ns,
+        })
+        .best_match_node_id;
+    tc.commit_backup(leaf_handle, Tensor::from_slice(&host_slots), HashMap::new())
+        .unwrap();
+    tc.mark_write_through_pending(vec![leaf_handle], leaf_handle)
+        .unwrap();
+    tc.finish_write_through(vec![leaf_handle], leaf_handle)
+        .unwrap();
+    let cpu_stored_hashes: Vec<i64> = tc
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            KvCacheEvent::BlockStored {
+                block_hashes,
+                medium: StorageMedium::Cpu,
+                ..
+            } => Some(block_hashes),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(cpu_stored_hashes.len(), total_pages);
+
+    tc.demote(leaf_handle).unwrap();
+    tc.take_events();
+
+    let leaf_idx = tc.arena.resolve(leaf_handle).unwrap();
+    let initial_host_ptr = tc.arena.node(leaf_idx).host_value(FULL).data_ptr();
+    let mut compaction_pages = Vec::new();
+    for remaining_pages in (1..total_pages).rev() {
+        let keep_len = remaining_pages * page_size;
+        let step = tc.drive_host_eviction(FULL, page_size);
+        assert_eq!(step.tracker[&FULL], page_size);
+        assert!(step.host_frees[&FULL][0].equal(&Tensor::from_slice(
+            &host_slots[keep_len..keep_len + page_size]
+        )));
+
+        let events = tc.take_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            KvCacheEvent::BlockRemoved {
+                block_hashes,
+                medium: StorageMedium::Cpu,
+                extra_key,
+            } => {
+                assert_eq!(block_hashes, &vec![cpu_stored_hashes[remaining_pages]]);
+                assert_eq!(extra_key.as_deref(), Some("lora-a"));
+            }
+            other => panic!("expected CPU BlockRemoved, got {other:?}"),
+        }
+
+        let node = tc.arena.node(leaf_idx);
+        assert_eq!(node.key.len(), keep_len);
+        assert!(node.key.capacity() <= keep_len * 2);
+        assert_eq!(node.tlru_cached_prefix_len, keep_len);
+        assert_eq!(node.tlru_history_len, total_tokens);
+        if remaining_pages >= total_pages / 2 {
+            assert_eq!(node.host_value(FULL).data_ptr(), initial_host_ptr);
+        }
+        if node.host_value_backing_len == 0 {
+            compaction_pages.push(remaining_pages);
+        } else {
+            assert!(node.host_value_backing_len <= keep_len * 2);
+        }
+        let hashes = node.hash_value.as_ref().unwrap();
+        assert_eq!(hashes.len(), remaining_pages);
+        assert!(hashes.capacity() <= remaining_pages * 2);
+        let event_hashes = &tc.namespaced_event_hashes[&leaf_handle];
+        assert_eq!(event_hashes.len(), remaining_pages);
+        assert!(event_hashes.capacity() <= remaining_pages * 2);
+    }
+    assert_eq!(compaction_pages, vec![31, 15, 7, 3, 1]);
+
+    let final_step = tc.drive_host_eviction(FULL, page_size);
+    assert_eq!(final_step.tracker[&FULL], page_size);
+    assert!(final_step.host_frees[&FULL][0].equal(&Tensor::from_slice(&host_slots[..page_size])));
+    let final_events = tc.take_events();
+    assert_eq!(final_events.len(), 1);
+    match &final_events[0] {
+        KvCacheEvent::BlockRemoved {
+            block_hashes,
+            medium: StorageMedium::Cpu,
+            ..
+        } => assert_eq!(block_hashes, &vec![cpu_stored_hashes[0]]),
+        other => panic!("expected CPU BlockRemoved, got {other:?}"),
+    }
+    assert!(!tc.evictable_host_leaves.contains(leaf_idx));
+    tc.sanity_check(&[], &[]);
+}

@@ -965,6 +965,10 @@ class TreeComponent(ABC):
         Default no-op for components without host storage."""
         pass
 
+    def supports_host_tail_trim(self) -> bool:
+        """Whether a host leaf of this component supports in-place tail trimming."""
+        return False
+
     def storage_and_sub_pool(self):
         """The storage this component's values are rows of, and the sub-pool
         among them it holds."""

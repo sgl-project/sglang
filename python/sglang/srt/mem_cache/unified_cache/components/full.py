@@ -264,7 +264,12 @@ class FullComponent(TreeComponent):
                 if x not in self.tree_core.evictable_host_leaves:
                     continue
                 self.tree_core._evict_host_leaf(
-                    x, tracker, device_frees, host_frees, cache_actions=cache_actions
+                    x,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions=cache_actions,
+                    max_tokens=num_tokens - tracker[ct],
                 )
         finally:
             if not (
@@ -272,6 +277,9 @@ class FullComponent(TreeComponent):
                 and not self.tree_core.enable_session_radix_cache
             ):
                 self._host_eviction_heap = None
+
+    def supports_host_tail_trim(self) -> bool:
+        return type(self) is FullComponent
 
     def acquire_component_lock(
         self,

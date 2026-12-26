@@ -278,11 +278,22 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
             if !tree_core.evictable_host_leaves.contains(x) {
                 continue;
             }
-            tree_core.evict_host_leaf_(x, tracker, device_frees, host_frees, cache_actions);
+            tree_core.evict_host_leaf_up_to_(
+                x,
+                Some(num_tokens - tracker[&ct]),
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
         }
         if !tree_core.component_state(FULL).is_evict_device_ongoing {
             tree_core.full_evict_host_heap = None;
         }
+    }
+
+    fn supports_host_tail_trim(&self) -> bool {
+        true
     }
 
     fn acquire_component_lock(
