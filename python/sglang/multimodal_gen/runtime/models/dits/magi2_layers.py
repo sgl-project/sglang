@@ -17,6 +17,10 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
 )
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_modality_rmsnorm,
+    fused_swiglu7_interleaved,
+)
 
 # Coordinate columns are (t, h, w, T, H, W, ref_T, ref_H, ref_W).
 MAGI2_COORD_COLUMNS = 9
@@ -139,6 +143,9 @@ def apply_partial_rope(
 
 def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
     """Interleaved spelling; the MoE kernel uses the chunked one. Not interchangeable."""
+    fused = fused_swiglu7_interleaved(x, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT)
+    if fused is not None:
+        return fused
     # fp32 in, input dtype out: bf16 spacing is coarse at the +/-7.0 clamp.
     dtype = x.dtype
     x = x.float()
@@ -277,6 +284,16 @@ class Magi2ModalityRMSNorm(nn.Module):
         *,
         out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        fused = fused_modality_rmsnorm(
+            x,
+            self.weight,
+            modality_ids,
+            num_modality=self.num_modality,
+            eps=self.eps,
+            out_dtype=out_dtype,
+        )
+        if fused is not None:
+            return fused
         dtype = out_dtype or x.dtype
         x = x.float()
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
