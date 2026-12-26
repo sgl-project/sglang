@@ -209,6 +209,8 @@ class TritonAttnBackend(AttentionBackend):
 
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
     draft_bf16_dot: bool = False
+    # Set for gfx950 GQA DSpark drafts by triton_draft_hip.init_draft_backend.
+    skip_proposal_kv_save: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
@@ -2012,6 +2014,8 @@ class TritonAttnBackend(AttentionBackend):
         dtype."""
         if _is_hip:
             _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
+            if save_kv_cache and _hip.skips_proposal_kv_save(self, forward_batch):
+                save_kv_cache = False
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
         if (
             k is not None
@@ -2306,6 +2310,7 @@ class TritonAttnBackend(AttentionBackend):
         if (
             verify_fwd is not None
             and score_mod is None
+            and not return_lse
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),

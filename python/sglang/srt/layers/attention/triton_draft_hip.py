@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
-from sglang.srt.runtime_context import get_exec
+from sglang.kernels.ops.attention.verify_gqa_window_hip import (
+    is_gfx950_device,
+    verify_gqa_window_hip_fwd,
+)
+from sglang.srt.layers.attention.triton_backend_hip import is_minimax_m31_dspark_draft
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.aiter import use_aiter
 
@@ -55,6 +61,55 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         # Each layer applies its own window there, so the backend builds no
         # window rail.
         backend.sliding_window_size = None
+    _init_dspark_gqa_fastpath(backend, model_runner)
+
+
+def _init_dspark_gqa_fastpath(
+    backend: TritonAttnBackend, model_runner: ModelRunner
+) -> None:
+    """Enable ROCm split-KV windowed verify and skip dead proposal KV writes for
+    non-M3.1 gfx950 GQA DSpark drafts."""
+    # TritonAttnBackend gates draft init on a homogeneous is_gfx95_supported();
+    # gfx950-only kernels also check this rank's device.
+    if (
+        not model_runner.spec_algorithm.is_dspark()
+        or backend.use_mla
+        or not backend.use_verify_shared_kv
+        or not is_gfx950_device(model_runner.gpu_id)
+        or is_minimax_m31_dspark_draft(model_runner.model_config.hf_config)
+    ):
+        return
+
+    verify_kernel = functools.partial(
+        verify_gqa_window_hip_fwd,
+        allow_sliding_window=True,
+        bf16_dot=backend.draft_bf16_dot,
+        runner_cache={},
+    )
+    base_verify_fwd = backend.verify_shared_kv_fwd
+
+    def _dspark_verify_fwd(q, k, v, o, k_buffer, *args, **kwargs):
+        # Keep non-windowed non-FP8 shapes on base_verify_fwd where it is faster;
+        # FP8 caches under draft_bf16_dot need verify_kernel's BF16 dot, and
+        # windowed or non-power-of-two GQA shapes decline in base_verify_fwd.
+        needs_bf16_dot_fp8 = (
+            backend.draft_bf16_dot and k_buffer.dtype == torch.float8_e4m3fn
+        )
+        if not needs_bf16_dot_fp8 and base_verify_fwd(
+            q, k, v, o, k_buffer, *args, **kwargs
+        ):
+            return True
+        return verify_kernel(q, k, v, o, k_buffer, *args, **kwargs)
+
+    backend.verify_shared_kv_fwd = torch.compiler.disable(_dspark_verify_fwd)
+    # Direct-KV Triton proposal attends to (k, v) in registers, and verify
+    # reinjects every committed row from target hidden states before any
+    # future read, so writing speculative proposal rows to the KV pool is dead.
+    backend.skip_proposal_kv_save = (
+        backend.dcp_size == 1
+        and get_parallel().attn_dcp_size == 1
+        and not get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 def check_dcp_mla_draft(draft_hf_config) -> None:
