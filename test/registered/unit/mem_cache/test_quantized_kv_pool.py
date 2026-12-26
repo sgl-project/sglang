@@ -221,7 +221,9 @@ class TestQuantizedKVPool(unittest.TestCase):
         storage = StaticKVStorage(
             None, allocator, draft_token_to_kv_pool=draft, num_hidden_layers=2
         )
-        with self.assertRaisesRegex(ValueError, "FP4 KV scales"):
+        with self.assertRaisesRegex(
+            ValueError, "KV scales of a speculative draft pool"
+        ):
             setup_state_kv_args(
                 KVArgs(), storage, draft_token_to_kv_pool=draft, total_kv_layers=2
             )
