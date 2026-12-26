@@ -13,7 +13,7 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 @pytest.fixture
 def native_bmm(monkeypatch):
     was_enabled = ops.is_batch_invariant_mode_enabled()
-    had_bmm = ops._original_torch_bmm is not None
+    had_bmm = ops._batch_invariant_BMM_ENABLED
     ops.disable_batch_invariant_mode()
     original = torch.bmm
     try:
@@ -35,7 +35,8 @@ def native_bmm(monkeypatch):
 
 def _assert_mode(enabled, enable_bmm, native_bmm):
     assert ops.is_batch_invariant_mode_enabled() is enabled
-    assert torch.bmm is (ops.bmm_batch_invariant if enable_bmm else native_bmm)
+    assert ops._batch_invariant_BMM_ENABLED is enable_bmm
+    assert torch.bmm is native_bmm
     a = torch.tensor([[2.0]], device="cpu")
     b = torch.tensor([[3.0]], device="cpu")
     assert torch.mm(a, b).item() == (5.0 if enabled else 6.0)
