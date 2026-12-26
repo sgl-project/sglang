@@ -415,11 +415,13 @@ class KDAKernelDispatcher:
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
-        if lower_bound is not None and not isinstance(
-            self.decode_kernel, TritonKDAKernel
+        if lower_bound is not None and not (
+            isinstance(self.decode_kernel, TritonKDAKernel)
+            or getattr(self.decode_kernel, "supports_lower_bound", False)
         ):
             raise NotImplementedError(
-                f"lower_bound (safe gate) is only supported by TritonKDAKernel; "
+                f"lower_bound (safe gate) is only supported by TritonKDAKernel "
+                f"or kernels advertising supports_lower_bound; "
                 f"got {self.decode_kernel.__class__.__name__}."
             )
         return self.decode_kernel.decode(
