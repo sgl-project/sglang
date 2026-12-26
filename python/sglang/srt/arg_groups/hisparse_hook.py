@@ -58,6 +58,26 @@ def validate_hisparse_dsa_backend(
     view = resolved_view(server_args)
     backend = getattr(view, attr)
     kv_cache_dtype = view.kv_cache_dtype
+    if (
+        kv_cache_dtype == "bfloat16"
+        and view.dsa_prefill_backend == view.dsa_decode_backend == "tilelang"
+        and view.disaggregation_mode == "decode"
+        and not view.enable_pd_role_switch
+        and view.speculative_algorithm is None
+        and view.tp_size == 1
+        and get_platform().is_cuda
+        and get_platform().is_sm100
+    ):
+        from sglang.srt.configs.model_config import get_dsa_index_kpool
+
+        # GLM's KPool tail extends the BF16 page table beyond a full tile.
+        hf_config = model_config_of(server_args).hf_config
+        if (
+            hf_config.architectures[0] == "Glm5NextForConditionalGeneration"
+            and get_dsa_index_kpool(hf_config) > 1
+        ):
+            return
+
     allowed_backends = _hisparse_allowed_backends(kv_cache_dtype)
     if not allowed_backends:
         # No backend reads this KV layout here, so naming the (empty) allow-set
