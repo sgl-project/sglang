@@ -5701,8 +5701,10 @@ class Scheduler(
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
         consensus_now = (
-            self.request_receiver.leader_clock_s
-            if self.schedule_planner.needs_consensus_clock and self.waiting_queue
+            header.clock_s
+            if self.schedule_planner.needs_consensus_clock
+            and self.waiting_queue
+            and (header := self.request_receiver.last_header) is not None
             else None
         )
         self.waiting_queue.reorder(

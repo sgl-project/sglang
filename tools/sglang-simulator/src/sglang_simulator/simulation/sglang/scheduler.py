@@ -291,10 +291,11 @@ class C_SchedulerRequestReceiver(BaseHook):
         pull_raw = target._pull_raw_reqs
 
         def pull_and_sample(self):
-            requests = pull_raw(self)
+            raw = pull_raw(self)
+            requests = raw[0] if isinstance(raw, tuple) else raw
             policy = cls.output_length_policy
             if not requests or policy is None:
-                return requests
+                return raw
             from sglang.srt.managers.io_struct import (
                 BatchTokenizedGenerateReqInput,
                 TokenizedGenerateReqInput,
@@ -317,7 +318,7 @@ class C_SchedulerRequestReceiver(BaseHook):
                             max_length=self.model_config.context_len
                         )
                         req.sampling_params = params
-            return requests
+            return raw
 
         target._pull_raw_reqs = pull_and_sample
         if Envs.simulation_mode() == "BLOCKING":

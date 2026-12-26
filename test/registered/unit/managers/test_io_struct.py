@@ -371,6 +371,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
     def test_request_receiver_resolves_wire_codec_once_at_init(self):
         from types import SimpleNamespace
 
+        from sglang.srt.managers.scheduler_components import request_frame as rf
         from sglang.srt.managers.scheduler_components import request_receiver as rr
         from sglang.srt.runtime_context import get_context
 
@@ -381,7 +382,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             patch.object(
                 rr, "uses_multimodal_ipc", wraps=rr.uses_multimodal_ipc
             ) as mock_uses,
-            patch.object(rr, "request_batch_wire", side_effect=AssertionError),
+            patch.object(rf, "request_batch_wire", side_effect=AssertionError),
         ):
             py_receiver = rr.SchedulerRequestReceiver(
                 recv_from_tokenizer=None,
@@ -428,10 +429,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=None),
                 patch.object(
                     rr,
-                    "_broadcast_req_frame",
-                    side_effect=lambda reqs, clock_ns, *, groups, codec=None, exchange=None: (
+                    "broadcast_req_frame",
+                    side_effect=lambda reqs, header, *, groups, codec=None, exchange=None: (
                         seen_codecs.append((codec, exchange is not None))
-                        or (reqs, clock_ns)
+                        or (reqs, header)
                     ),
                 ),
             ):
@@ -450,10 +451,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=object()),
                 patch.object(
                     rr,
-                    "_broadcast_req_frame",
-                    side_effect=lambda reqs, clock_ns, *, groups, codec=None, exchange=None: (
+                    "broadcast_req_frame",
+                    side_effect=lambda reqs, header, *, groups, codec=None, exchange=None: (
                         seen_codecs.append((codec, exchange is not None))
-                        or (reqs, clock_ns)
+                        or (reqs, header)
                     ),
                 ),
             ):

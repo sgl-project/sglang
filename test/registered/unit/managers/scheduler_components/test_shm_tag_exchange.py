@@ -15,8 +15,10 @@ import torch.distributed
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components import shm_tag_exchange
-from sglang.srt.managers.scheduler_components.request_receiver import (
-    _broadcast_req_frame,
+from sglang.srt.managers.scheduler_components.request_frame import (
+    EMPTY_HEADER,
+    RequestHeader,
+    broadcast_req_frame,
 )
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import ShmTagExchange
 from sglang.srt.mem_cache.storage_events import StorageEventReducer
@@ -167,19 +169,19 @@ def _exchange_rounds(rank: int, init_file: str) -> None:
                 assert rows == [[seq, 10 * seq], [seq, 10 * seq + 1]], (seq, rows)
             tp_group = SimpleNamespace(rank=rank, ranks=[0, 1], cpu_group=group)
             for idx, reqs in enumerate(([], [{"rid": "a", "input_ids": [1, 2]}, "b"])):
-                sent_tag = _DIGEST + idx
-                got, got_tag = _broadcast_req_frame(
+                sent_header = RequestHeader(clock_ns=_DIGEST + idx)
+                got, got_header = broadcast_req_frame(
                     reqs if rank == 0 else None,
-                    sent_tag if rank == 0 else 0,
+                    sent_header if rank == 0 else EMPTY_HEADER,
                     groups=[tp_group],
                     exchange=exchange,
                 )
-                assert (got, got_tag) == (reqs, sent_tag), (
+                assert (got, got_header) == (reqs, sent_header), (
                     rank,
                     reqs,
-                    sent_tag,
+                    sent_header,
                     got,
-                    got_tag,
+                    got_header,
                 )
         finally:
             exchange.close()
