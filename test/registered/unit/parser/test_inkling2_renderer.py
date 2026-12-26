@@ -342,6 +342,7 @@ def test_held_reasoning_streams_only_at_the_thinking_boundary(
             sent = sum(len(previous) for previous in chunks[: index + 1])
             finish_reason = finish if index == len(chunks) - 1 else None
             lines = adapter.stream_chat_chunks(
+                chunk_id="chatcmpl-1",
                 content={
                     "output_ids": chunk if incremental else output_ids[:sent],
                     "meta_info": {
@@ -398,6 +399,7 @@ def test_abort_never_completes_an_open_tool_call(serving_context, served, increm
         parser_dict, lines = {}, []
         for ids, finish_reason in steps:
             lines += adapter.stream_chat_chunks(
+                chunk_id="chatcmpl-1",
                 content={
                     "output_ids": ids,
                     "meta_info": {
