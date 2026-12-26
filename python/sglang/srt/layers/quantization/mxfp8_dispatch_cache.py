@@ -53,11 +53,28 @@ class Mxfp8DispatchCache:
         factory = gemm_module._cute_dsl_gemm_mxfp8_runner
         # This process-wide patch only memoizes the stateless
         # runner factory. The factory arguments include SM, PDL and output dtype.
-        if factory not in _cached_runner_factories:
+        if factory not in _cached_runner_factories and not hasattr(
+            factory, "cache_info"
+        ):
             factory = lru_cache(maxsize=16)(factory)
             gemm_module._cute_dsl_gemm_mxfp8_runner = factory
             _cached_runner_factories.add(factory)
         self.runner_factory = factory
+
+        # b12x requires per-call 32-byte data_ptr alignment checks, so keep its
+        # validation uncached (`backend != "cute-dsl"` below) and only memoize
+        # its stateless runner factory until FlashInfer decorates it upstream.
+        b12x_factory = getattr(gemm_module, "_b12x_gemm_mxfp8_runner", None)
+        if callable(b12x_factory):
+            if b12x_factory not in _cached_runner_factories and not hasattr(
+                b12x_factory, "cache_info"
+            ):
+                b12x_factory = lru_cache(maxsize=16)(b12x_factory)
+                gemm_module._b12x_gemm_mxfp8_runner = b12x_factory
+                _cached_runner_factories.add(b12x_factory)
+            self.b12x_runner_factory = b12x_factory
+        else:
+            self.b12x_runner_factory = None
 
     def __call__(self, a, b, a_scale, b_scale, out_dtype, use_8x4_sf_layout, backend):
         kwargs = dict(
