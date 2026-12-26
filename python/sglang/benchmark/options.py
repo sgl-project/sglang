@@ -194,7 +194,8 @@ class LoraArgs(OptionGroup):
         elif self.lora_request_distribution == "distinct":
             yield from itertools.cycle(names)
         elif self.lora_request_distribution == "skewed":
-            rng = np.random.RandomState(seed)
+            # Separate LoRA draws from get_request's globally seeded NumPy stream.
+            rng = np.random.default_rng([seed, 1])
             weights = np.array([self.lora_zipf_alpha**-i for i in range(len(names))])
             probs = weights / np.sum(weights)
             while True:
