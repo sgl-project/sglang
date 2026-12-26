@@ -1432,6 +1432,10 @@ class Envs:
     # 288 GB MI355 in nightly-4-gpu-mi35x-minimax-m3). Worth setting only when the
     # scaled fraction is itself too small to hold the model weights.
     SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION = EnvBool(False)
+    # gfx950 DSA prefill with 64 heads over a raw fp8 KV pool: run the Gluon sparse MLA
+    # kernel (gluon_sparse_mla_prefill.py) instead of the Triton fp8 h64 one where its
+    # shape checks pass. Set to 0 to fall back to Triton.
+    SGLANG_USE_GLUON_SPARSE_MLA_PREFILL = EnvBool(True)
     # Select the AITER MLA kernel for decode: "asm" (aiter.mla.mla_decode_fwd),
     # "gluon" (aiter mla_gluon where prefer_mla_gluon_decode holds, else ASM) or
     # "triton" (aiter.ops.triton.attention.mla.mla_decode_fwd, not sglang's

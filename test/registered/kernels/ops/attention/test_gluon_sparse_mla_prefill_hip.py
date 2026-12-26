@@ -1,0 +1,283 @@
+"""The 64-head FP8 sparse MLA prefill path on gfx950: the Gluon kernel, the Triton
+h64 kernel it falls back to, and the gates that pick between them."""
+
+import pytest
+import torch
+
+import sglang.kernels.ops.attention.dsa.triton_sparse_mla as tsm
+from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+    _use_prefill_fp8_h64,
+    triton_sparse_mla_fwd,
+)
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.test.ci.ci_register import register_amd_ci
+
+register_amd_ci(est_time=150, suite="base-b-test-1-gpu-small-amd-mi35x")
+
+pytestmark = pytest.mark.skipif(
+    not is_hip() or not is_gfx95_supported(),
+    reason="the 64-head fp8 prefill kernels are gfx950-only",
+)
+
+_HEADS, _DV, _DR = 64, 512, 64
+_ROWS = 256  # the fewest rows the h64 path takes (_PREFILL_FP8_H64_MIN_ROWS)
+_VERIFY_ROWS = 320  # a 64-request target-verify batch at 5 draft tokens
+_POOL = 1 << 14
+_SM_SCALE = (_DV + _DR) ** -0.5
+# Both kernels round P to e4m3 for PV, which alone caps the SNR against the fp32
+# reference near 32 dB on these inputs; both measure 31-33 dB.
+_MIN_SNR_DB = 28.0
+
+
+def _gluon_module():
+    """The Gluon kernel's module, or a skip on a Triton that cannot build it."""
+    if not tsm._gluon_prefill_importable():
+        pytest.skip("this Triton cannot build the Gluon sparse MLA prefill kernel")
+    if tsm._GLUON_PREFILL_STATE["errors"]:
+        # without this every later case only reports "took triton", which says
+        # nothing about why the kernel turned itself off
+        pytest.fail(
+            f"the Gluon prefill turned itself off: {tsm._GLUON_PREFILL_STATE['errors']}"
+        )
+    return pytest.importorskip(
+        "sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill"
+    )
+
+
+def _inputs(topk, q_dtype, seed=0):
+    """GLM-5.x prefill rows over a raw fp8 KV pool of 576-byte rows, with a row that
+    has no key, a row with a -1 tail and a row whose -1s sit between its keys."""
+    torch.manual_seed(seed)
+
+    def rand(*shape, dtype):
+        return (torch.randn(*shape, device="cuda") * 0.5).clamp_(-4, 4).to(dtype)
+
+    kv = rand(_POOL, 1, _DV + _DR, dtype=torch.float8_e4m3fn)
+    q_nope = rand(_ROWS, _HEADS, _DV, dtype=q_dtype)
+    q_rope = rand(_ROWS, _HEADS, _DR, dtype=q_dtype)
+    idx = torch.randint(0, _POOL, (_ROWS, topk), device="cuda", dtype=torch.int32)
+    idx[0] = -1
+    idx[1, topk // 2 :] = -1
+    idx[2, ::2] = -1
+    return q_nope, q_rope, kv, idx
+
+
+def _verify_inputs(topk, seed=0):
+    """A target-verify batch, which the row-count routing sends to these kernels too:
+    q is left in the head-major layout the draft gather produces, q is fp8 as the
+    decode path quantizes it, and every row keeps a -1 tail of its own length."""
+    torch.manual_seed(seed)
+
+    def head_major(dim):
+        q = (torch.randn(_HEADS, _VERIFY_ROWS, dim, device="cuda") * 0.5).clamp_(-4, 4)
+        return q.to(torch.float8_e4m3fn).transpose(0, 1)
+
+    kv = (torch.randn(_POOL, 1, _DV + _DR, device="cuda") * 0.5).clamp_(-4, 4)
+    kv = kv.to(torch.float8_e4m3fn)
+    q_nope, q_rope = head_major(_DV), head_major(_DR)
+    idx = torch.randint(
+        0, _POOL, (_VERIFY_ROWS, topk), device="cuda", dtype=torch.int32
+    )
+    # a verify row always sees its own prefix, so none of them come out empty
+    lengths = torch.randint(64, topk + 1, (_VERIFY_ROWS,), device="cuda")
+    idx = torch.where(torch.arange(topk, device="cuda") < lengths[:, None], idx, -1)
+    return q_nope, q_rope, kv, idx.to(torch.int32).contiguous()
+
+
+def _reference(q_nope, q_rope, kv, idx):
+    """fp32 (out, natural-log lse) a row at a time, so the gather stays small. A row
+    with no key gives 0 and -inf, which is what both kernels promise."""
+    q = torch.cat([q_nope.float(), q_rope.float()], -1)
+    out = torch.zeros(q.shape[0], _HEADS, _DV, device=q.device)
+    lse = torch.full((q.shape[0], _HEADS), float("-inf"), device=q.device)
+    for t in range(q.shape[0]):
+        slots = idx[t][idx[t] >= 0].long()
+        if slots.numel() == 0:
+            continue
+        keys = kv[slots, 0].float()
+        scores = q[t] @ keys.T * _SM_SCALE
+        out[t] = torch.softmax(scores, -1) @ keys[:, :_DV]
+        lse[t] = torch.logsumexp(scores, -1)
+    return out, lse
+
+
+def _snr_db(ref, out):
+    noise = (out.float() - ref).pow(2).mean()
+    return float(10 * torch.log10(ref.pow(2).mean() / noise))
+
+
+@pytest.fixture
+def gluon_state():
+    """The launch guard is module state; put it back so one test cannot disable the
+    Gluon kernel for the rest of the file."""
+    saved = {
+        "launched": set(tsm._GLUON_PREFILL_STATE["launched"]),
+        "errors": dict(tsm._GLUON_PREFILL_STATE["errors"]),
+    }
+    yield tsm._GLUON_PREFILL_STATE
+    tsm._GLUON_PREFILL_STATE.update(saved)
+
+
+@pytest.mark.parametrize("topk", [1024, 2048, 4096])
+@pytest.mark.parametrize(
+    "q_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16_q", "fp8_q"]
+)
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+def test_prefill_fp8_h64_matches_reference(topk, q_dtype, gluon, monkeypatch):
+    """Both 64-head kernels attend over the same keys as an fp32 reference and report
+    the same natural-log LSE, at every top-k the Gluon kernel accepts."""
+    if gluon:
+        _gluon_module()
+    q_nope, q_rope, kv, idx = _inputs(topk, q_dtype, seed=topk)
+    took = []
+    triton_h64 = tsm._triton_sparse_mla_fwd_prefill_fp8_h64
+    run_gluon = tsm._run_gluon_sparse_mla_prefill
+
+    def spy_triton(*args, **kwargs):
+        took.append("triton")
+        return triton_h64(*args, **kwargs)
+
+    def spy_gluon(*args, **kwargs):
+        took.append("gluon")
+        return run_gluon(*args, **kwargs)
+
+    monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_prefill_fp8_h64", spy_triton)
+    monkeypatch.setattr(tsm, "_run_gluon_sparse_mla_prefill", spy_gluon)
+
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+        out, lse = triton_sparse_mla_fwd(
+            q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV, return_lse=True
+        )
+
+    assert took == (["gluon"] if gluon else ["triton"])
+    assert out.shape == (1, _ROWS, _HEADS, _DV) and lse.shape == (_ROWS, _HEADS)
+    # the fully masked row reads nothing at all
+    assert torch.all(out[0, 0] == 0) and torch.all(torch.isneginf(lse[0]))
+    ref, ref_lse = _reference(q_nope, q_rope, kv, idx)
+    keep = torch.arange(_ROWS, device=out.device) != 0
+    assert _snr_db(ref[keep], out[0][keep]) > _MIN_SNR_DB
+    torch.testing.assert_close(lse[keep], ref_lse[keep], rtol=0, atol=2e-2)
+
+
+def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
+    """A Triton whose Gluon cannot build this kernel only finds out when it compiles,
+    so the first failure has to land on the Triton h64 kernel and stay there."""
+    gluon_state.update(launched=set(), errors={})
+    gluon_mod = _gluon_module()
+    q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=1)
+    calls = []
+
+    def explode(*args, **kwargs):
+        calls.append("compile")
+        raise AttributeError("'gluon.language.amd.cdna4' has no attr 'mfma_scaled'")
+
+    monkeypatch.setattr(gluon_mod, "gluon_sparse_mla_prefill", explode)
+
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(True):
+        first = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
+        second = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
+
+    assert calls == ["compile"]  # the second call does not try Gluon again
+    assert 1024 not in gluon_state["launched"]
+    assert "mfma_scaled" in gluon_state["errors"][1024]  # the reason survives
+    # a build failure at one top-k leaves the other specializations alone
+    other = _inputs(2048, torch.bfloat16, seed=2)
+    assert (
+        tsm._gluon_sparse_mla_prefill(*other[:3], other[3].unsqueeze(1), 2048)
+        is not None
+    )
+    ref, _ = _reference(q_nope, q_rope, kv, idx)
+    keep = torch.arange(_ROWS, device=first.device) != 0
+    assert _snr_db(ref[keep], first[0][keep]) > _MIN_SNR_DB
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+def test_verify_shaped_batch_takes_the_same_kernels(gluon, monkeypatch):
+    """The routing is keyed on row count, not on prefill, so a target-verify batch of
+    at least 256 rows lands on these kernels as well. It arrives with a head-major q
+    and a per-row -1 tail, and has to come out matching the same fp32 reference."""
+    if gluon:
+        _gluon_module()
+    q_nope, q_rope, kv, idx = _verify_inputs(2048, seed=4)
+    assert q_nope.stride(0) == _DV  # head-major, not a packed [T, H, D] buffer
+    took = []
+    triton_h64 = tsm._triton_sparse_mla_fwd_prefill_fp8_h64
+    run_gluon = tsm._run_gluon_sparse_mla_prefill
+
+    def spy_triton(*args, **kwargs):
+        took.append("triton")
+        return triton_h64(*args, **kwargs)
+
+    def spy_gluon(*args, **kwargs):
+        took.append("gluon")
+        return run_gluon(*args, **kwargs)
+
+    monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_prefill_fp8_h64", spy_triton)
+    monkeypatch.setattr(tsm, "_run_gluon_sparse_mla_prefill", spy_gluon)
+
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+        out, lse = triton_sparse_mla_fwd(
+            q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV, return_lse=True
+        )
+
+    assert took == (["gluon"] if gluon else ["triton"])
+    ref, ref_lse = _reference(q_nope, q_rope, kv, idx)
+    assert _snr_db(ref, out[0]) > _MIN_SNR_DB
+    # a short verify row leaves fp8 q's error on the LSE instead of averaging it away
+    torch.testing.assert_close(lse, ref_lse, rtol=0, atol=5e-2)
+
+
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+def test_verify_batch_replays_in_a_cuda_graph(gluon):
+    """Those batches are captured, so replaying one has to keep reading the current
+    index rows. The warm-up is what makes the capture safe: compiling the kernel, or
+    discovering inside the capture that it has to fall back, would poison it."""
+    if gluon:
+        _gluon_module()
+    q_nope, q_rope, kv, idx = _verify_inputs(2048, seed=5)
+    # the replay only sees new rows because both kernels take this tensor as it is;
+    # any dtype or layout fix-up would copy it and freeze the captured values
+    assert idx.dtype == torch.int32 and idx.is_contiguous()
+
+    def run():
+        return triton_sparse_mla_fwd(
+            q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV
+        )
+
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            run()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = run()
+
+        for seed in (6, 7):
+            idx.copy_(_verify_inputs(2048, seed=seed)[3])
+            graph.replay()
+            torch.cuda.synchronize()
+            ref, _ = _reference(q_nope, q_rope, kv, idx)
+            assert _snr_db(ref, out[0]) > _MIN_SNR_DB
+
+
+def test_h64_gates_reject_a_strided_kv_pool():
+    """Both h64 kernels read a KV row at ``row * kv.shape[-1]``, so a view whose rows
+    are further apart than they are wide must take neither of them."""
+    gluon_mod = _gluon_module()
+    q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=2)
+    wide = torch.empty(_POOL, 1, 2 * (_DV + _DR), device="cuda", dtype=kv.dtype)
+    strided = wide[:, :, : _DV + _DR]
+    assert strided.shape == kv.shape and strided.stride(0) != strided.shape[-1]
+
+    assert _use_prefill_fp8_h64(q_nope, q_rope, kv, idx, _DV, False)
+    assert not _use_prefill_fp8_h64(q_nope, q_rope, strided, idx, _DV, False)
+    assert not gluon_mod.supports_gluon_sparse_mla_prefill(
+        q_nope, q_rope, strided, idx.unsqueeze(1)
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

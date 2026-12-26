@@ -20,7 +20,12 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
-from sglang.srt.utils import get_device_core_count, is_gfx95_supported, print_info_once
+from sglang.srt.utils import (
+    get_device_core_count,
+    is_gfx95_supported,
+    print_info_once,
+    print_warning_once,
+)
 
 _ASYNC_COPY_OFF_ARCHES = frozenset({"gfx950"})
 _IS_FNUZ = is_fp8_fnuz()
@@ -891,6 +896,242 @@ def _triton_sparse_mla_fwd_single(
             lse_out_ptr=lse,
             STORE_LSE=return_lse,
         )
+    return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
+
+
+# ---------------------------------------------------------------------------
+# Long-prefill FP8 kernel for 64 heads on raw 576 B rows (GLM-5.2 at TP1)
+# grid=(seq,), one CTA owns every head of one query row
+# ---------------------------------------------------------------------------
+
+# Measured on MI355X, 64 heads, top-2048: 3.2 ms vs 5.1 ms for the split-dim kernel
+# at 8192 rows and 1.6x faster down to 256; at <= 128 rows the split-K plan wins.
+_PREFILL_FP8_H64_MIN_ROWS = 256
+_PREFILL_FP8_H64_BLOCK_N = 64
+
+
+@triton.jit
+def _sparse_mla_prefill_fp8_h64_kernel(
+    q_nope_ptr,  # [seq, H, D_V]    bf16/fp8
+    q_rope_ptr,  # [seq, H, D_TAIL] bf16/fp8
+    kv_ptr,  # [num_pages, 1, DIM] fp8
+    idx_ptr,  # [seq, topk] int32
+    o_ptr,  # [seq, H, D_V] bf16
+    lse_ptr,
+    qk_scale,
+    topk,
+    STRIDE_QN_T,
+    STRIDE_QN_H,
+    STRIDE_QR_T,
+    STRIDE_QR_H,
+    H: tl.constexpr,
+    D_V: tl.constexpr,
+    D_TAIL: tl.constexpr,
+    DIM: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PIPE_STAGES: tl.constexpr,
+    STORE_LSE: tl.constexpr,
+):
+    """One D_V-wide dot for the NoPE part instead of four 128-wide groups, with the
+    P@V accumulator folded into the MFMA C operand and the gather software-pipelined.
+    """
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.arange(0, H)
+    d = tl.arange(0, D_V)
+    dt = tl.arange(0, D_TAIL)
+    fp8: tl.constexpr = kv_ptr.dtype.element_ty
+    q = tl.load(
+        q_nope_ptr + t * STRIDE_QN_T + h[:, None] * STRIDE_QN_H + d[None, :]
+    ).to(fp8)
+    q_tail = tl.load(
+        q_rope_ptr + t * STRIDE_QR_T + h[:, None] * STRIDE_QR_H + dt[None, :]
+    ).to(fp8)
+
+    # Finite so that an all-masked tile (m_blk = -inf) leaves alpha at 1, not NaN.
+    m_i = tl.full([H], -1.0e30, tl.float32)
+    l_i = tl.zeros([H], tl.float32)
+    acc = tl.zeros([H, D_V], tl.float32)
+    n = tl.arange(0, BLOCK_N)
+    idx_row = idx_ptr + t * topk
+    for k0 in tl.range(0, topk, BLOCK_N, num_stages=PIPE_STAGES):
+        slot = tl.load(idx_row + k0 + n)
+        valid = slot >= 0
+        kv_base = kv_ptr + tl.where(valid, slot, 0).to(tl.int64)[:, None] * DIM
+        kv = tl.load(kv_base + d[None, :])
+        kv_tail = tl.load(kv_base + D_V + dt[None, :])
+        s = tl.dot(q, tl.trans(kv))
+        s = tl.dot(q_tail, tl.trans(kv_tail), s)
+        s = tl.where(valid[None, :], s * qk_scale, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.exp2(m_i - m_new)
+        p = tl.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = tl.dot((p * FP8_MAX).to(fp8), kv, acc * alpha[:, None])
+        m_i = m_new
+
+    has_data = l_i > 0.0
+    l_safe = tl.where(has_data, l_i, 1.0)
+    acc = acc * (1.0 / (l_safe * FP8_MAX))[:, None]
+    tl.store(
+        o_ptr + t * H * D_V + h[:, None] * D_V + d[None, :],
+        acc.to(o_ptr.dtype.element_ty),
+    )
+    if STORE_LSE:
+        lse = tl.where(has_data, (m_i + tl.log2(l_safe)) * _LN2, float("-inf"))
+        tl.store(lse_ptr + t * H + h, lse)
+
+
+def _use_prefill_fp8_h64(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    d_v: int,
+    bf16_dot: bool,
+) -> bool:
+    kv_dtype = torch.float8_e4m3fn if kv.dtype == torch.uint8 else kv.dtype
+    return (
+        not bf16_dot
+        and is_gfx95_supported()
+        and kv_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        and q_nope.dtype in (torch.bfloat16, kv_dtype)
+        and q_rope.dtype == q_nope.dtype
+        and q_nope.shape[0] >= _PREFILL_FP8_H64_MIN_ROWS
+        and q_nope.shape[1] == 64
+        and d_v == 512
+        and q_rope.shape[-1] == 64
+        and kv.shape[-1] == d_v + 64
+        # the kernel addresses KV rows with DIM=kv.shape[-1] as the row stride
+        and kv.stride(0) == kv.shape[-1]
+        and kv.stride(-1) == 1
+        and indices.shape[-1] % _PREFILL_FP8_H64_BLOCK_N == 0
+    )
+
+
+def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices, topk):
+    """The Gluon prefill kernel when it is enabled, usable and takes these shapes."""
+    from sglang.srt.environ import envs
+
+    # the JIT specializes on TILES = topk // 64, so a build failure only rules out
+    # the top-k it was compiled for
+    if (
+        topk in _GLUON_PREFILL_STATE["errors"]
+        or not envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.get()
+        or not _gluon_prefill_importable()
+    ):
+        return None
+    from sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill import (
+        gluon_sparse_mla_prefill,
+        supports_gluon_sparse_mla_prefill,
+    )
+
+    if not supports_gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
+        return None
+    return gluon_sparse_mla_prefill
+
+
+@functools.cache
+def _gluon_prefill_importable() -> bool:
+    try:
+        from sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill import (
+            gluon_prefill_layouts,
+        )
+
+        # Importing only needs triton.experimental.gluon; the layouts are what need
+        # PaddedSharedLayout, DistributedLinearLayout and AMDMFMALayout(tiles_per_warp=),
+        # so build them here rather than on the first prefill.
+        gluon_prefill_layouts()
+    except Exception as e:  # Triton without Gluon's cdna4 async copies or layouts
+        print_info_once(f"Gluon sparse MLA prefill unavailable, using Triton: {e}")
+        return False
+    return True
+
+
+# The JIT only reaches mfma_scaled, the cdna4 async copies and the schedule_hint launch
+# argument when it compiles, which a probe cannot see, so the first launch of each
+# specialization is guarded. Both entries are keyed on top-k: "launched" holds the
+# top-k values that have compiled, "errors" maps a top-k to why its build failed.
+_GLUON_PREFILL_STATE = {"launched": set(), "errors": {}}
+
+
+def _run_gluon_sparse_mla_prefill(
+    gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse, topk
+):
+    """Run the Gluon prefill, or return None if this top-k never compiled."""
+    launched = _GLUON_PREFILL_STATE["launched"]
+    try:
+        res = gluon_prefill(
+            q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
+        )
+    except Exception as e:
+        # Only the first launch of a specialization can fail over a missing Gluon API;
+        # once it has run, a failure is a real runtime error and belongs to the caller.
+        if topk in launched:
+            raise
+        _GLUON_PREFILL_STATE["errors"][topk] = f"{type(e).__name__}: {e}"
+        # a default-on kernel that turns itself off is worth more than a log line
+        # nobody reads, and the reason is the only clue the next reader gets
+        print_warning_once(
+            f"Gluon sparse MLA prefill did not compile at top-k {topk}, "
+            f"using Triton: {e}"
+        )
+        return None
+    if topk not in launched:
+        launched.add(topk)
+    return res
+
+
+def _triton_sparse_mla_fwd_prefill_fp8_h64(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    if kv.dtype == torch.uint8:
+        kv = kv.view(torch.float8_e4m3fn)
+    seq, H, _ = q_nope.shape
+    q_nope, stride_qn_t, stride_qn_h = _row_strides(q_nope)
+    q_rope, stride_qr_t, stride_qr_h = _row_strides(q_rope)
+    idx = indices.squeeze(1) if indices.dim() == 3 else indices
+    if idx.dtype != torch.int32:
+        idx = idx.to(torch.int32)
+    idx = idx.contiguous()
+    out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
+    lse = (
+        torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
+        if return_lse
+        else out
+    )
+    _sparse_mla_prefill_fp8_h64_kernel[(seq,)](
+        q_nope,
+        q_rope,
+        kv,
+        idx,
+        out,
+        lse,
+        float(sm_scale) * _LOG2E,
+        idx.shape[-1],
+        stride_qn_t,
+        stride_qn_h,
+        stride_qr_t,
+        stride_qr_h,
+        H=H,
+        D_V=d_v,
+        D_TAIL=q_rope.shape[-1],
+        DIM=kv.shape[-1],
+        FP8_MAX=_FP8_MAX,
+        BLOCK_N=_PREFILL_FP8_H64_BLOCK_N,
+        PIPE_STAGES=2,
+        STORE_LSE=return_lse,
+        # 8 warps with the two-stage pipeline miscompiles on Triton 3.7 (cosine 0.99).
+        num_warps=4,
+        num_stages=1,
+        matrix_instr_nonkdim=16,
+    )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 
 
@@ -2108,6 +2349,21 @@ def triton_sparse_mla_fwd(
                 d_v=d_v,
                 return_lse=return_lse,
             )
+    if not kv_mxfp4 and _use_prefill_fp8_h64(
+        q_nope, q_rope, kv, indices, d_v, bf16_dot
+    ):
+        gluon_prefill = _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices, topk)
+        if gluon_prefill is not None:
+            res = _run_gluon_sparse_mla_prefill(
+                gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse, topk
+            )
+            if res is not None:
+                if return_lse:
+                    return res[0].unsqueeze(0), res[1]
+                return res.unsqueeze(0)
+        return _triton_sparse_mla_fwd_prefill_fp8_h64(
+            q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
+        )
     if not kv_mxfp4 and base_ctas > num_cu and is_gfx95_supported():
         from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
             sparse_mla_prefill_gfx950,
