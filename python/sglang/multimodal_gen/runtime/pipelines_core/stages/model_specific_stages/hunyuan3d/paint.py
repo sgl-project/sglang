@@ -494,25 +494,61 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
         ]
 
     @staticmethod
+    def _pil_image_to_array(image: Image.Image, size: int) -> np.ndarray:
+        if image.size != (size, size):
+            image = image.resize((size, size), Image.Resampling.BICUBIC)
+        if image.mode == "L":
+            image = image.point(lambda value: 255 if value > 1 else 0).convert("RGB")
+        pixels = np.asarray(image)
+        if pixels.ndim == 3 and pixels.shape[-1] == 4:
+            pixels_f = pixels.astype(np.float32) / 255.0
+            alpha = pixels_f[..., 3:]
+            return (pixels_f[..., :3] * alpha + (1.0 - alpha)).astype(np.float32)
+        if pixels.dtype == np.uint8:
+            return np.ascontiguousarray(pixels)
+        return np.ascontiguousarray(pixels.astype(np.float32) / 255.0)
+
+    @classmethod
     def _pil_views_to_tensor(
+        cls,
         images: list[Image.Image],
         size: int,
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        tensors = []
-        for image in images:
-            image = image.resize((size, size), Image.Resampling.BICUBIC)
-            if image.mode == "L":
-                image = image.point(lambda value: 255 if value > 1 else 0).convert(
-                    "RGB"
+        if len(images) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            max_workers = min(len(images), os.cpu_count() or 4, 16)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                arrays = list(
+                    executor.map(
+                        lambda img: cls._pil_image_to_array(img, size), images
+                    )
                 )
-            pixels = np.asarray(image, dtype=np.float32) / 255
-            if pixels.shape[-1] == 4:
-                alpha = pixels[..., 3:]
-                pixels = pixels[..., :3] * alpha + (1 - alpha)
-            tensor = torch.from_numpy(pixels).permute(2, 0, 1).contiguous()
-            tensors.append(tensor)
+        else:
+            arrays = [cls._pil_image_to_array(image, size) for image in images]
+        return cls._arrays_to_view_tensor(arrays, device, dtype)
+
+    @staticmethod
+    def _arrays_to_view_tensor(
+        arrays: list[np.ndarray],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if all(arr.dtype == np.uint8 for arr in arrays):
+            stacked = torch.from_numpy(np.stack(arrays)).to(
+                device=device, non_blocking=(device.type == "cuda")
+            )
+            return (
+                stacked.permute(0, 3, 1, 2).to(dtype=dtype).div_(255.0).unsqueeze(0)
+            )
+        tensors = [
+            torch.from_numpy(arr.astype(np.float32, copy=False))
+            .permute(2, 0, 1)
+            .contiguous()
+            for arr in arrays
+        ]
         return torch.stack(tensors).unsqueeze(0).to(device=device, dtype=dtype)
 
     @staticmethod
@@ -590,14 +626,27 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             assert isinstance(vae, AutoencoderKL)
             self.vae = vae
             vae_dtype = _module_dtype(vae)
-            reference_tensor = self._pil_views_to_tensor(
-                reference_images, render_size, device, vae_dtype
+            from concurrent.futures import ThreadPoolExecutor
+
+            all_images = [*reference_images, *normal_maps, *position_maps]
+            max_workers = min(len(all_images), os.cpu_count() or 4, 16)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                all_arrays = list(
+                    executor.map(
+                        lambda img: self._pil_image_to_array(img, render_size),
+                        all_images,
+                    )
+                )
+            n_ref = len(reference_images)
+            n_norm = len(normal_maps)
+            reference_tensor = self._arrays_to_view_tensor(
+                all_arrays[:n_ref], device, vae_dtype
             )
-            normal_tensor = self._pil_views_to_tensor(
-                normal_maps, render_size, device, vae_dtype
+            normal_tensor = self._arrays_to_view_tensor(
+                all_arrays[n_ref : n_ref + n_norm], device, vae_dtype
             )
-            position_tensor = self._pil_views_to_tensor(
-                position_maps, render_size, device, vae_dtype
+            position_tensor = self._arrays_to_view_tensor(
+                all_arrays[n_ref + n_norm :], device, vae_dtype
             )
             reference_latents = self._encode_images(
                 vae, reference_tensor, vae_generator
@@ -670,7 +719,9 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
         )
 
     @torch.no_grad()
-    def _denoise(self, inputs: PaintDenoisingInputs) -> torch.Tensor:
+    def _denoise(
+        self, inputs: PaintDenoisingInputs, batch: Req | None = None
+    ) -> torch.Tensor:
         scheduler = self.scheduler
         latents = inputs.latents
         step_kwargs = _scheduler_step_kwargs(scheduler, inputs.generator)
@@ -704,6 +755,7 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
                 with set_forward_context(
                     current_timestep=step_index,
                     attn_metadata=None,
+                    forward_batch=batch,
                 ):
                     noise_prediction = transformer(
                         latent_input,
@@ -736,6 +788,20 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             self.vae = vae
             scaling_factor = vae.config.arch_config.scaling_factor
             decoded = vae.decode(latents / scaling_factor)
+        if decoded.is_cuda and decoded.ndim == 4 and decoded.shape[1] == 3:
+            imgs_u8 = (
+                decoded.float()
+                .mul(0.5)
+                .add_(0.5)
+                .clamp_(0.0, 1.0)
+                .mul_(255.0)
+                .round_()
+                .to(torch.uint8)
+                .permute(0, 2, 3, 1)
+                .cpu()
+                .numpy()
+            )
+            return [Image.fromarray(imgs_u8[i]) for i in range(imgs_u8.shape[0])]
         return self.image_processor.postprocess(decoded, output_type="pil")
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
@@ -744,7 +810,7 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             batch.extra["multiview_textures"] = []
             return batch
         inputs = self._prepare_denoising_inputs(batch)
-        batch.extra["multiview_textures"] = self._decode(self._denoise(inputs))
+        batch.extra["multiview_textures"] = self._decode(self._denoise(inputs, batch))
         return batch
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
