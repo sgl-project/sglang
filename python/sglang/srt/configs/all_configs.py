@@ -90,6 +90,7 @@ from sglang.srt.configs.nemotron_shortcut import (  # noqa: F401  registers its 
     NemotronShortcutLayout,
 )
 from sglang.srt.configs.olmo3 import Olmo3Config
+from sglang.srt.configs.ouro import OuroConfig
 from sglang.srt.configs.qwen3_5 import (
     Qwen3_5Config,
     Qwen3_5MoeConfig,
@@ -140,6 +141,7 @@ __all__ = [
     "Step3TextConfig",
     "Step3VisionEncoderConfig",
     "Olmo3Config",
+    "OuroConfig",
     "MuseGlimmerConfig",
     "MuseGlimmerAssistantConfig",
     "MuseSparkConfig",
