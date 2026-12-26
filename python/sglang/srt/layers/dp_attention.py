@@ -761,7 +761,7 @@ def _dp_decode_push_comm(
     """The communicator to push one DP slot per peer on, or None to decline.
 
     The size limit is the kernel's own 32 rows (448 KB per peer), not the
-    one-shot cutoff of the dense all-reduce, which sends all four slots.
+    one-shot cutoff of the dense all-reduce, which sends every slot.
 
     All ranks must agree on the operation and the fixed pair-to-slot mapping.
     Never branch on live request counts, data values or pointer alignment.
@@ -774,17 +774,17 @@ def _dp_decode_push_comm(
     rows = batch.batch_size
     dp = get_flags().dp
     if (
-        parallel.tp_size != 8
-        or parallel.attn_dp_size != 4
+        parallel.tp_size not in (8, 16)
+        or parallel.attn_dp_size != parallel.tp_size // 2
         or parallel.attn_tp_size != 2
         or start != (parallel.tp_rank // 2) * rows
         or parallel.attn_tp_rank != parallel.tp_rank % 2
         or not 0 < rows <= 32
-        or batch.global_dp_buffer_len != 4 * rows
+        or batch.global_dp_buffer_len != parallel.attn_dp_size * rows
         or dp.buffer_dtype != torch.bfloat16
         or dp.buffer_hidden_size != 7168
         or tokens.dtype != dp.buffer_dtype
-        or tokens.shape != (rows if dispatch else 4 * rows, 7168)
+        or tokens.shape != (rows if dispatch else parallel.attn_dp_size * rows, 7168)
         or not tokens.is_contiguous()
         or not isinstance(ca, CustomAllReduceV2)
         or ca.rank != parallel.tp_rank
@@ -833,6 +833,10 @@ def try_dp_decode_push_norm(
         return None
     ca = _dp_decode_push_comm(batch, tokens, dispatch)
     if ca is None or ca._rmsnorm_partials is None:
+        return None
+    # One partial per 32-vector segment of every row the norm writes.
+    out_rows = batch.global_dp_buffer_len if dispatch else batch.batch_size
+    if out_rows * (7168 // 8 // 32) > ca._rmsnorm_partials.numel():
         return None
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.layers.layernorm import RMSNorm

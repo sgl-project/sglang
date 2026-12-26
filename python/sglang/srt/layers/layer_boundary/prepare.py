@@ -262,7 +262,7 @@ def _dp_gather_sum_read(
         reduced = try_dp_decode_push(forward_batch, hidden_states, residual)
         if reduced is not None:
             # The push returns a new dense pre-norm tensor. Its owning pair
-            # keeps the local rows while the FFN reads all four slots.
+            # keeps the local rows while the FFN reads every slot.
             local = reduced.narrow(
                 0, forward_batch.dp_decode_slot_start, forward_batch.batch_size
             )

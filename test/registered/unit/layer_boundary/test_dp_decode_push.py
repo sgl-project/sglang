@@ -1,4 +1,4 @@
-"""DP-aware CARv2 boundary routing; the device test checks the TP8 reduction."""
+"""DP-aware CARv2 boundary routing; the device test checks the TP8 and TP16 reductions."""
 
 import unittest
 from functools import partial
@@ -58,6 +58,62 @@ class TestDpDecodePush(CustomTestCase):
             self.assertIs(comm(batch, hidden[:32], True), ca)
             self.assertIs(comm(batch, hidden, False), ca)
             self.assertEqual(sizes, [448 * 1024] * 2)
+
+    def test_tp16_slots_and_norm_scratch(self):
+        dp = SimpleNamespace(buffer_hidden_size=7168, buffer_dtype=torch.bfloat16)
+        ca = SimpleNamespace(
+            rank=5,
+            fits_push_slot=lambda n: True,
+            _rmsnorm_partials=torch.empty(4096),
+        )
+        parallel = SimpleNamespace(
+            tp_size=16,
+            tp_rank=5,
+            attn_tp_rank=1,
+            attn_dp_size=8,
+            attn_tp_size=2,
+            tp_group=SimpleNamespace(ca_comm=ca),
+        )
+        with (
+            dp_attention.envs.SGLANG_DP_DECODE_CARV2_PUSH.override(True),
+            dp_attention.envs.SGLANG_DP_DECODE_CARV2_NORM.override("both"),
+            patch.object(dp_attention, "get_parallel", return_value=parallel),
+            patch.object(
+                dp_attention, "get_flags", return_value=SimpleNamespace(dp=dp)
+            ),
+            patch.object(dp_attention, "CustomAllReduceV2", SimpleNamespace),
+            patch("sglang.srt.utils.is_gfx1250_supported", return_value=True),
+            patch(
+                "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                side_effect=RuntimeError("scratch fits"),
+            ),
+            patch("sglang.srt.layers.layernorm.RMSNorm", SimpleNamespace),
+        ):
+            rmsnorm = SimpleNamespace(_forward_method=None, forward_aiter=None)
+            for rows in (10, 32):
+                batch = SimpleNamespace(
+                    batch_size=rows,
+                    global_dp_buffer_len=8 * rows,
+                    dp_decode_slot_start=2 * rows,
+                )
+                full = torch.empty((8 * rows, 7168), dtype=torch.bfloat16)
+                comm = dp_attention._dp_decode_push_comm
+                self.assertIs(comm(batch, full[:rows], True), ca)
+                self.assertIs(comm(batch, full, False), ca)
+                norm = partial(
+                    dp_attention.try_dp_decode_push_norm, batch, residual=full[:rows]
+                )
+                # 256 rows x 28 segments exceed the scratch; every other case fits.
+                if rows == 32:
+                    self.assertIsNone(norm(full[:rows], norm=rmsnorm, dispatch=True))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "scratch fits"):
+                        norm(full[:rows], norm=rmsnorm, dispatch=True)
+                with self.assertRaisesRegex(RuntimeError, "scratch fits"):
+                    norm(full, norm=rmsnorm, dispatch=False)
+                parallel.attn_dp_size = 4
+                self.assertIsNone(comm(batch, full[:rows], True))
+                parallel.attn_dp_size = 8
 
     def test_slot_limit_ignores_dense_one_shot_cutoff(self):
         slot = 32 * 7168 * 2

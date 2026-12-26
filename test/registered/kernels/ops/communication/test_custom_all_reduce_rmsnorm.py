@@ -87,6 +87,13 @@ def _gather(t: torch.Tensor) -> list[torch.Tensor]:
     return out
 
 
+def _rank_order_sum(t: torch.Tensor) -> torch.Tensor:
+    total = 0.0
+    for part in _gather(t):
+        total = total + part.float()
+    return total.to(t.dtype)
+
+
 def _inputs(rows: int, seed: int, hidden: int = H):
     coord, _ = _init()
     g = torch.Generator(device="cuda").manual_seed(seed)
@@ -168,13 +175,16 @@ def test_fused_interleaves_with_plain_all_reduce():
 @pytest.mark.parametrize("rows", [1, 8, 10, 32])
 def test_dp_decode_push(rows: int):
     coord, comm = _init()
-    if coord.world_size != 8:
-        pytest.skip("DP4 x attention TP2 requires TP8")
+    if coord.world_size not in (8, 16):
+        pytest.skip("DP x attention TP2 requires TP8 or TP16")
+    slots = coord.world_size // 2
     x, residual, gamma = _inputs(rows, rows)
-    y, _, _ = _inputs(4 * rows, rows + 1)
+    y, _, _ = _inputs(slots * rows, rows + 1)
     if not comm.fits_push_slot(x.nbytes):
         pytest.skip("DP slot does not fit the push plane")
     slot = slice(coord.rank // 2 * rows, (coord.rank // 2 + 1) * rows)
+    # a partial per 32-vector segment; the caller declines the norm above this
+    norm_dispatch = slots * rows * (H // 256) <= comm._rmsnorm_partials.numel()
 
     def run():
         # Odd number of push kernels exercises both epochs under replay.
@@ -184,7 +194,9 @@ def test_dp_decode_push(rows: int):
             dp_decode_push(comm.obj, y),
             dp_decode_push_norm(
                 comm.obj, x, residual, gamma, EPS, comm._rmsnorm_partials, dispatch=True
-            ),
+            )
+            if norm_dispatch
+            else None,
             dp_decode_push_norm(
                 comm.obj,
                 y,
@@ -199,20 +211,26 @@ def test_dp_decode_push(rows: int):
     def check(dispatch, dense, combine, fused_dispatch, fused_combine):
         packed = torch.zeros_like(y)
         packed[slot] = x if coord.rank % 2 else x + residual
-        assert torch.equal(dispatch, comm.custom_all_reduce(packed))
-        assert torch.equal(combine, dense[slot])
-        for (out, local), ref, expected in (
-            (fused_dispatch, dispatch.float(), dispatch[slot]),
-            (fused_combine, combine.float() + residual.float(), combine + residual),
-        ):
+        assert torch.equal(dispatch, _rank_order_sum(packed))
+        assert torch.equal(combine, _rank_order_sum(y)[slot])
+        # above the one-shot sizes the all-reduce rounds partial sums to bf16 too
+        spread = sum(v.float().abs() for v in _gather(y))[slot]
+        assert ((dense[slot].float() - combine.float()).abs() <= spread / 128).all()
+        fused = [
+            (fused_combine, combine.float() + residual.float(), combine + residual)
+        ]
+        if norm_dispatch:
+            fused.append((fused_dispatch, dispatch.float(), dispatch[slot]))
+        for (out, local), ref, expected in fused:
             assert torch.equal(local, expected)
             normalized = ref * torch.rsqrt(ref.square().mean(-1, keepdim=True) + EPS)
             torch.testing.assert_close(
                 out.float(), normalized * gamma.float(), rtol=5e-3, atol=1e-6
             )
-        assert all(
-            torch.equal(v, fused_dispatch[0]) for v in _gather(fused_dispatch[0])
-        )
+        if norm_dispatch:
+            assert all(
+                torch.equal(v, fused_dispatch[0]) for v in _gather(fused_dispatch[0])
+            )
 
     check(*run())
     graph = torch.cuda.CUDAGraph()
