@@ -70,6 +70,10 @@ from sglang.srt.runtime_context import (
 )
 
 
+def _is_sm12x_cuda_device() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+
+
 def _validate_flashinfer_kda_prefill(
     *,
     chunk_size: int,
@@ -292,11 +296,20 @@ class KDAKernelDispatcher:
         elif prefill_backend.is_flashinfer():
             if not is_cuda():
                 raise ValueError("KDA FlashInfer prefill backend requires CUDA")
-            from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
-                FlashInferKDAPrefillKernel,
-            )
+            if _is_sm12x_cuda_device():
+                from sglang.srt.layers.attention.linear.kernels.kda_b12x_prefill import (
+                    FlashInferB12xKDAPrefillKernel,
+                )
 
-            self.extend_kernel = FlashInferKDAPrefillKernel()
+                self.extend_kernel = FlashInferB12xKDAPrefillKernel(
+                    triton_fallback=triton_kernel
+                )
+            else:
+                from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
+                    FlashInferKDAPrefillKernel,
+                )
+
+                self.extend_kernel = FlashInferKDAPrefillKernel()
         elif prefill_backend.is_cutedsl():
             if not is_cuda():
                 raise ValueError("KDA CuTe DSL backend requires CUDA")
