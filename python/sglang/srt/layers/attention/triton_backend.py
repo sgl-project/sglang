@@ -36,6 +36,10 @@ from sglang.srt.layers.dcp import (
     create_triton_kv_indices_for_dcp_triton,
     get_dcp_lens,
 )
+from sglang.srt.layers.dp_attention import (
+    get_cuda_graph_max_batch_size,
+    get_eager_max_batch_size,
+)
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4MXBlock16KVCacheMethod,
 )
@@ -198,6 +202,14 @@ class ForwardMetadata:
         return rail.out_cache_loc
 
 
+def _padded_max_batch_size(pool_size: int) -> int:
+    return max(
+        pool_size,
+        get_eager_max_batch_size(pool_size),
+        get_cuda_graph_max_batch_size(pool_size),
+    )
+
+
 class TritonAttnBackend(AttentionBackend):
     # CUDA-graph replay rebuilds metadata from preallocated kv_indptr/kv_indices
     # buffers; it never reads seq_lens_cpu / seq_lens_sum.
@@ -298,7 +310,8 @@ class TritonAttnBackend(AttentionBackend):
 
         # Parse args
         self.skip_prefill = skip_prefill
-        max_bs = model_runner.req_to_token_pool.size
+        max_bs = _padded_max_batch_size(model_runner.req_to_token_pool.size)
+        self.max_bs = max_bs
         self.sliding_window_size = model_runner.sliding_window_size
         self.is_gfx950_m31_draft = self.verify_reads_window_kv_only = False
         if _is_hip:
@@ -1349,6 +1362,30 @@ class TritonAttnBackend(AttentionBackend):
             mask_indptr = self.mask_indptr
             mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
             mask_indptr = mask_indptr[: bs + 1]
+            if custom_mask is not None:
+                if forward_batch.seq_lens_sum is not None:
+                    mask_numel = num_tokens_per_req * (
+                        forward_batch.seq_lens_sum + bs * num_tokens_per_req
+                    )
+                elif custom_mask.numel() == 0 or (
+                    forward_batch._original_batch_size is not None
+                    and forward_batch._original_batch_size < bs
+                ):
+                    mask_numel = int(mask_indptr[bs].item())
+                else:
+                    mask_numel = 0
+                if custom_mask.numel() < mask_numel:
+                    custom_mask = torch.cat(
+                        [
+                            custom_mask,
+                            torch.ones(
+                                (mask_numel - custom_mask.numel(),),
+                                dtype=custom_mask.dtype,
+                                device=custom_mask.device,
+                            ),
+                        ],
+                        dim=0,
+                    )
             max_extend_len = num_tokens_per_req
             num_kv_splits = None
             attn_logits = None
@@ -2330,7 +2367,7 @@ class TritonAttnBackend(AttentionBackend):
                 sinks=sinks,
                 window_kv_offsets=window_kv_offsets,
                 xai_temperature_len=layer.xai_temperature_len,
-                max_bs=self.req_to_token_pool.size,
+                max_bs=self.max_bs,
                 **verify_options,
             )
         ):
@@ -3273,7 +3310,7 @@ class TritonMultiStepDraftBackend:
     ):
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
-        max_bs = model_runner.req_to_token_pool.size * self.topk
+        max_bs = _padded_max_batch_size(model_runner.req_to_token_pool.size) * self.topk
         self.kv_indptr = torch.zeros(
             (
                 self.speculative_num_steps,

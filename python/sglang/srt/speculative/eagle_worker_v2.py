@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import logging
 import time
 from typing import Callable, List, Optional
@@ -188,6 +189,80 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     if isinstance(graph_runner, PrefillCudaGraphRunner):
         return graph_runner.max_num_tokens
     return 0
+
+
+def _build_eager_draft_metadata_batch(
+    forward_batch: ForwardBatch,
+    *,
+    draft_runner,
+    topk: int,
+    speculative_num_steps: int,
+) -> Optional[ForwardBatch]:
+    raw_bs = forward_batch.batch_size
+    if forward_batch.global_num_tokens_cpu is None:
+        padded_bs = 0 if forward_batch.forward_mode.is_idle() else raw_bs
+    else:
+        (
+            dp_padding_mode,
+            _,
+            _,
+            _,
+            num_tokens,
+            _,
+        ) = forward_batch.resolve_mlp_sync_padding(draft_runner)
+        if forward_batch.is_extend_in_batch and dp_padding_mode.is_max_len():
+            padded_bs = 0 if forward_batch.forward_mode.is_idle() else raw_bs
+        else:
+            padded_bs = num_tokens // forward_batch.spec_info.num_tokens_per_req
+
+    if padded_bs <= 0:
+        return None
+    if padded_bs == raw_bs and not forward_batch.forward_mode.is_idle():
+        return forward_batch
+
+    seq_len_fill_value = draft_runner.attn_backend.get_cuda_graph_seq_len_fill_value()
+    metadata_batch = copy.copy(forward_batch)
+    metadata_batch.forward_mode = ForwardMode.DECODE
+    metadata_batch.batch_size = padded_bs
+    metadata_batch.spec_info = copy.copy(forward_batch.spec_info)
+
+    def _pad(tensor: torch.Tensor, target_size: int, fill_value: int = 0):
+        if tensor.shape[0] >= target_size:
+            return tensor
+        pad = tensor.new_full(
+            (target_size - tensor.shape[0], *tensor.shape[1:]), fill_value
+        )
+        return torch.cat([tensor, pad], dim=0)
+
+    padded_tokens = padded_bs * topk
+    metadata_batch.req_pool_indices = _pad(forward_batch.req_pool_indices, padded_bs, 0)
+    metadata_batch.seq_lens = _pad(
+        forward_batch.seq_lens, padded_bs, seq_len_fill_value
+    )
+    if forward_batch.seq_lens_cpu is not None:
+        metadata_batch.seq_lens_cpu = _pad(
+            forward_batch.seq_lens_cpu, padded_bs, seq_len_fill_value
+        )
+    if forward_batch.seq_lens_sum is not None:
+        metadata_batch.seq_lens_sum = (
+            forward_batch.seq_lens_sum + (padded_bs - raw_bs) * seq_len_fill_value
+        )
+    if forward_batch.positions is not None:
+        metadata_batch.positions = _pad(
+            forward_batch.positions, padded_tokens, seq_len_fill_value
+        )
+    if forward_batch.input_ids is not None:
+        metadata_batch.input_ids = _pad(forward_batch.input_ids, padded_tokens, 0)
+    if forward_batch.out_cache_loc is not None:
+        metadata_batch.out_cache_loc = _pad(
+            forward_batch.out_cache_loc,
+            padded_tokens * speculative_num_steps,
+            0,
+        )
+    if forward_batch.encoder_lens is not None:
+        metadata_batch.encoder_lens = _pad(forward_batch.encoder_lens, padded_bs, 0)
+    metadata_batch.spec_info.pad_batch(_pad, padded_bs)
+    return metadata_batch
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
@@ -868,14 +943,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # eagle_sample sees -inf. Copy out at the boundary.
                     draft_probs = draft_probs.clone()
             else:
-                if (
-                    not forward_batch.forward_mode.is_idle()
-                    and self.speculative_num_steps > 1
-                ):
+                if self.speculative_num_steps > 1:
                     # Skip attention backend init for 1-step draft,
                     # `draft_forward` only does sample in this case.
-                    self.draft_attn_backend.init_forward_metadata(forward_batch)
-                    forward_batch.mark_forward_metadata_ready()
+                    metadata_batch = _build_eager_draft_metadata_batch(
+                        forward_batch,
+                        draft_runner=self.draft_runner,
+                        topk=self.topk,
+                        speculative_num_steps=self.speculative_num_steps,
+                    )
+                    if metadata_batch is not None:
+                        self.draft_attn_backend.init_forward_metadata(metadata_batch)
+                        forward_batch.mark_forward_metadata_ready()
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.draft_forward(
                         forward_batch,

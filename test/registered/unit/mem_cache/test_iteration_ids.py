@@ -459,6 +459,18 @@ class TestIterationIds(CustomTestCase):
         )
         self.assertTrue(torch.equal(derived.read_table().ids, reference))
 
+    def test_empty_batch_write_ids_slice(self):
+        """An idle iteration plan (bs=0) slices write_ids to an empty tensor."""
+        empty = torch.empty((0,), dtype=torch.int64, device=_DEV)
+        plan = self.target.plan(
+            req_pool_indices=empty,
+            seq_lens=empty,
+            seq_lens_cpu=empty.clone(),
+            write_virtual=empty,
+        )
+        sliced = plan.write_ids(self.target, cols=slice(0, 1))
+        self.assertEqual(sliced.numel(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

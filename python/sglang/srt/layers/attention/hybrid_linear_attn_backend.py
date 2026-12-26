@@ -81,6 +81,25 @@ _REPLAY_USE_PTX = torch.version.hip is None
 _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
+def _pad_retrieve_tree_links(
+    retrieve_next_token: torch.Tensor,
+    retrieve_next_sibling: torch.Tensor,
+    bs: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if retrieve_next_token.shape[0] < bs:
+        pad = retrieve_next_token.new_full(
+            (bs - retrieve_next_token.shape[0], *retrieve_next_token.shape[1:]),
+            -1,
+        )
+        retrieve_next_token = torch.cat([retrieve_next_token, pad], dim=0)
+        retrieve_next_sibling = torch.cat([retrieve_next_sibling, pad], dim=0)
+    return (
+        retrieve_next_token,
+        retrieve_next_sibling,
+        torch.empty_like(retrieve_next_token),
+    )
+
+
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
     supports_retained_recurrent_state: bool = False
@@ -456,7 +475,13 @@ class MambaAttnBackendBase(AttentionBackend):
                     )
                     # None during dummy run
                     if retrieve_next_token is not None:
-                        retrieve_parent_token = torch.empty_like(retrieve_next_token)
+                        (
+                            retrieve_next_token,
+                            retrieve_next_sibling,
+                            retrieve_parent_token,
+                        ) = _pad_retrieve_tree_links(
+                            retrieve_next_token, retrieve_next_sibling, bs
+                        )
             else:
                 query_start_loc = torch.empty(
                     (bs + 1,), dtype=torch.int32, device=self.device

@@ -543,3 +543,43 @@ def test_replicated_draft_metadata_and_writes_share_physical_ids():
         assert indices.data_ptr() == address
         torch.testing.assert_close(indices, batch.out_cache_loc)
         torch.testing.assert_close(stored[indices], values)
+
+
+@pytest.mark.parametrize("raw_bs", (0, 1))
+@pytest.mark.parametrize("has_seq_lens_sum", (True, False))
+def test_eager_target_verify_pads_custom_mask_for_dp_padded_batch(
+    raw_bs, has_seq_lens_sum
+):
+    """Eager TARGET_VERIFY pads short/empty custom_mask to mask_indptr[bs] under DP padding."""
+    batch_size = 2
+    width = 4
+    backend = _make_backend(batch_size, capture_width=width)
+    backend.num_draft_tokens = width
+
+    seq_lens = torch.tensor([8, 1] if raw_bs == 1 else [1, 1], dtype=torch.int64)
+    raw_mask_len = raw_bs * width * (int(seq_lens[0]) + width) if raw_bs > 0 else 0
+    raw_mask = torch.zeros((raw_mask_len,), dtype=torch.bool)
+    if raw_mask_len > 0:
+        raw_mask[::2] = True
+
+    spec_info = SpecInput(SpecInputType.EAGLE_VERIFY)
+    spec_info.draft_token_num = width
+    spec_info.num_tokens_per_req = width
+    spec_info.custom_mask = raw_mask
+
+    forward_batch = _make_forward_batch(batch_size, spec_info)
+    forward_batch.seq_lens = seq_lens
+    forward_batch.seq_lens_cpu = seq_lens if has_seq_lens_sum else None
+    forward_batch.seq_lens_sum = int(seq_lens.sum()) if has_seq_lens_sum else None
+    forward_batch._original_batch_size = raw_bs
+    forward_batch.input_ids = torch.zeros(batch_size * width, dtype=torch.int64)
+    forward_batch.out_cache_loc = torch.zeros(batch_size * width, dtype=torch.int64)
+
+    backend.init_forward_metadata(forward_batch)
+
+    meta = backend.forward_metadata
+    expected_len = int(meta.mask_indptr[batch_size].item())
+    assert meta.custom_mask.numel() == expected_len
+    if raw_mask_len > 0:
+        assert torch.equal(meta.custom_mask[:raw_mask_len], raw_mask)
+    assert bool(meta.custom_mask[raw_mask_len:].all())
