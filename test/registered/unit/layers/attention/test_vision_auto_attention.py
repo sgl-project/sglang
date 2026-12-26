@@ -718,9 +718,19 @@ def test_physical_batches_keep_their_layout(stubbed):
 def test_auto_measures_against_the_platform_default(monkeypatch, capability, expected):
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
     monkeypatch.setattr(vision, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(vision, "is_fa3_available", lambda: True)
     assert vision._default_backend("auto") == expected
     assert vision._default_backend(None) == expected
     assert vision._default_backend("sdpa") == "sdpa"
+
+
+@pytest.mark.parametrize("has_fa3", [True, False])
+def test_auto_offers_fa3_only_when_its_kernels_load(monkeypatch, has_fa3):
+    """Without FA3 kernels `auto` must not offer fa3 as a candidate."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(vision_auto, "is_fa3_available", lambda: has_fa3)
+    names = vision_auto.candidate_backends(incumbent="triton_attn", head_dim=64)
+    assert ("fa3" in names) == has_fa3
 
 
 if __name__ == "__main__":

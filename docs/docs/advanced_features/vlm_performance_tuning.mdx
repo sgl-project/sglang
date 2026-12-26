@@ -114,7 +114,7 @@ Only processors that opt into the media-artifact pipeline (`uses_preprocess_cach
 
 When `--mm-attention-backend` is unset, CUDA selects the platform default:
 
-- **Hopper (SM90):** `fa3`
+- **Hopper (SM90):** `fa3`, or `fa2` when the FA3 kernels are not available (`sgl-fa3` has no aarch64 wheel, so GH200 uses `fa2`)
 - **Blackwell (SM100 / SM103 / SM120 / SM121):** `fa4` (`fa3` is unsupported on Blackwell and raises an error if forced)
 - **Other CUDA GPUs:** `triton_attn` (ROCm MI3xx with AITER uses `aiter_attn`; Ascend NPU uses `ascend_attn`)
 

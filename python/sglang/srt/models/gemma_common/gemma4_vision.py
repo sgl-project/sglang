@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import Gemma4VisionConfig
 
+from sglang.kernels.ops.attention.flash_attention_v3 import is_fa3_available
 from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
 from sglang.srt.layers.clippable_linear import (
     ClippableGateUpParallelLinear,
@@ -201,7 +202,7 @@ class Gemma4VisionAttention(nn.Module):
             return "sdpa" if override == "auto" else override
         if is_cuda():
             major, _ = get_device_capability()
-            if major == 9:
+            if major == 9 and is_fa3_available():
                 return "fa3"
             return "triton_attn"
         if is_hip():

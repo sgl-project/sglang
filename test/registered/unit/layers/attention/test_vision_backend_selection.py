@@ -337,6 +337,30 @@ def test_cuda_default_backend_by_capability(monkeypatch, capability, expected):
     assert backend == expected
 
 
+@pytest.mark.parametrize(
+    ("has_fa3", "head_size", "expected"),
+    [
+        (True, 72, "fa3"),
+        (False, 72, "fa2"),  # GH200: sgl-fa3 has no aarch64 wheel
+        (False, None, "fa2"),
+        (False, 100, "triton_attn"),  # FA2 needs a multiple of 8
+        (False, 264, "triton_attn"),  # and at most 256
+    ],
+)
+def test_hopper_default_backend(monkeypatch, has_fa3, head_size, expected):
+    """Without FA3 kernels the default must be a backend that can run there."""
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(vision, "is_fa3_available", lambda: has_fa3)
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(None, None, head_size)
+
+    assert backend == expected
+
+
 def test_consumer_blackwell_explicit_backend_override(monkeypatch):
     """The SM120 default must not override an explicitly requested backend."""
     monkeypatch.setattr(vision, "is_cuda", lambda: True)
