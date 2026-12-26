@@ -1,12 +1,12 @@
 ---
 title: Ling-3.3-flash
-description: "Deploy Ling-3.3-flash, a 560B FP8 vision-language MoE, with SGLang on NVIDIA GB300, B200 or H200 GPUs. Configure DSpark, HiCache and disaggregated serving."
+description: "Deploy Ling-3.3-flash with SGLang on NVIDIA GB300, B300, B200 or H200 GPUs. Compare standard and DSpark decoding for this FP8 vision-language MoE and configure HiCache or disaggregated serving."
 tag: NEW
 modalities: [text]
-capabilities: [vlm, mllm, moe, reasoning, tool-calling]
+capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 ---
 
-<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -14,26 +14,48 @@ capabilities: [vlm, mllm, moe, reasoning, tool-calling]
 
 <Accordion title="Install SGLang and prepare the checkpoints">
 
-Pull the Day-0 image on your NVIDIA GPU host. Select **Docker** to launch from the host or run the **Python** command inside the image.
+Use a Linux host with NVIDIA drivers and the [NVIDIA Container Toolkit](/docs/get-started/install#method-3-using-docker). The model-specific image includes [Ling-3.3-flash support](https://github.com/sgl-project/sglang/pull/61523) for both x86-64 and Arm64.
 
-```bash Command
-docker pull lmsysorg/sglang:ling-3.3-flash
-```
+- **Target** — `inclusionAI/Ling-3.3-flash`. Allow about 567 GB of disk space for the weights.
+- **DSpark draft** — `inclusionAI/Ling-3.3-flash-dspark`. Check access to this separate repository before selecting DSpark. If access requires authentication, set `HF_TOKEN` in your host shell. Keep the variable reference in the widget so the shell supplies the value.
 
-The server loads `inclusionAI/Ling-3.3-flash`. Review the checkpoint code before launch because `BailingMM2Processor` requires `--trust-remote-code`.
+Review the checkpoint code before launch. The multimodal processor (`BailingMM2Processor`) requires `--trust-remote-code`.
+
+<Tabs>
+  <Tab title="Docker">
+    Pull the image on the host, then run the command from the **Docker** tab below.
+
+    ```bash
+    docker pull lmsysorg/sglang:ling-3.3-flash
+    ```
+  </Tab>
+  <Tab title="Python inside Docker">
+    Start a shell in the same image, then run the **Python** command below inside that shell.
+
+    ```bash
+    docker run --rm -it --gpus all --shm-size 32g --network host \
+      -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+      -e HF_TOKEN --entrypoint bash lmsysorg/sglang:ling-3.3-flash
+    ```
+  </Tab>
+</Tabs>
 
 </Accordion>
 
-Start with **Spec Decode → Off** for standard decoding or select **DSpark** to use the draft model. Both modes were verified on 4× GB300 at TP4. The 8× B200 and 8× H200 TP8 recipes have not been tested on hardware.
+Choose your GPU and a decoding mode. Both modes use the same tensor parallelism (TP) on a given platform.
+
+- **Spec Decode → Off** loads only the target. Start here to leave more memory for the KV cache.
+- **Spec Decode → DSpark** adds the draft model. On four GB300 GPUs it raised output throughput from 124.9 to 201.7 tokens/s for one request with 1,024 input tokens.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/inclusionAI/ling-3.3-flash.jsx";
+import { benchmarks } from "/src/snippets/configs/inclusionAI/ling-3.3-flash-benchmarks.jsx";
 
-<Deployment config={config} />
+<Deployment config={config} benchmarks={benchmarks} />
 
 ## Playground
 
-Use the Playground to add HiCache or split prefill and decode. The verification badges cover single-node serving without these overrides.
+The Playground inherits your hardware and decoding mode. Adjust attention parallelism, expert placement, parsers, HiCache or prefill and decode workers, then review the command diff. Changing the Deployment selection resets these overrides. The GB300 verification badge covers the two single-node Deployment recipes. Treat Playground changes as unverified.
 
 import { Playground } from "/src/snippets/_playground.jsx";
 
@@ -41,31 +63,71 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 ## 1. Model introduction
 
-Ling-3.3-flash is a 560B-parameter FP8 mixture-of-experts model for text and image inputs. Its 72 language layers combine Kimi Delta Attention (KDA) with compressed sparse attention (CSA). The recipes use `--reasoning-parser auto` and `--tool-call-parser auto` to detect the parsers from the chat template.
+[Ling-3.3-flash](https://huggingface.co/inclusionAI/Ling-3.3-flash) is a multimodal mixture-of-experts model with approximately **564B parameters, 25B active per token**. It accepts text, images and video and generates text. The target uses the MIT license.
 
-The native context window is **1M tokens (1,048,576)**. For very long prompts, size the KV cache pool and tensor parallelism for the combined prompt and output lengths at your expected concurrency.
+- **Language model.** Each group of eight layers combines seven Kimi Delta Attention (KDA) layers with one compressed sparse attention (CSA) layer, for 63 KDA and 9 CSA layers in total. After four dense layers, each MoE layer selects 8 of 512 routed experts per token and runs one shared expert.
+- **Vision.** A 27-layer vision transformer encodes images and video. Three-axis multimodal rotary position embeddings (M-RoPE) represent time, height and width.
+- **Weights.** The roughly 567 GB checkpoint uses FP8 E4M3 with 128 × 128 weight blocks. The vision encoder, routing gates, CSA indexer and `kv_b_proj` use BF16. The [DSpark draft](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark) has three BF16 layers.
+- **Generation.** The [checkpoint defaults](https://huggingface.co/inclusionAI/Ling-3.3-flash/blob/main/generation_config.json) are `temperature=1.0`, `top_p=0.95` and `top_k=20`. SGLang uses them when the request omits these fields.
 
 ## 2. Configuration tips
 
-**GB300 (SM103)** requires `--bf16-gemm-backend torch` to keep BF16 matrix multiplication on the Torch path. Keep deterministic and batch-invariant inference disabled. This setting is independent of the FlashInfer draft attention backend.
+### Hardware coverage
 
-**Spec Decode → DSpark** loads `inclusionAI/Ling-3.3-flash-dspark` with FlashInfer draft attention.
-The recipe uses `--speculative-dspark-block-size 4 --speculative-num-draft-tokens 5` to reduce the draft block size by 20% because the checkpoint defaults (`5` / `6`) yielded 2.6% lower geometric mean throughput across eight 4× GB300 workloads with nearly identical acceptance length.
+<table style={{width: "100%", textAlign: "left"}}>
+  <colgroup><col style={{width: "30%"}} /><col style={{width: "15%"}} /><col style={{width: "55%"}} /></colgroup>
+  <thead><tr><th>GPU</th><th style={{textAlign: "right"}}>TP</th><th>Standard and DSpark</th></tr></thead>
+  <tbody>
+    <tr><td>4× GB300</td><td style={{textAlign: "right"}}>4</td><td>Verified on one host</td></tr>
+    <tr><td>4× B300</td><td style={{textAlign: "right"}}>4</td><td>Unverified on B300</td></tr>
+    <tr><td>8× B200</td><td style={{textAlign: "right"}}>8</td><td>Unverified on B200</td></tr>
+    <tr><td>8× H200</td><td style={{textAlign: "right"}}>8</td><td>Unverified on H200</td></tr>
+  </tbody>
+</table>
+
+### Parallelism and memory
+
+- **Context.** SGLang reads the native 1M-token limit (1,048,576) from the [model configuration](https://huggingface.co/inclusionAI/Ling-3.3-flash/blob/main/config.json). Size the KV pool for simultaneous prompts and outputs, leaving room for KDA state, vision inputs, CUDA graphs and the optional draft. If capacity is tight, lower concurrency or increase TP. CSA uses 64-token pages and BF16 KV.
+- **Matrix multiplication.** On GB300 (SM103), keep `--bf16-gemm-backend torch` to use the tested BF16 kernels. The B300 recipe uses the same setting. Leave deterministic and batch-invariant inference disabled.
+- **Experts.** Expert parallelism (EP) and attention data parallelism must each divide TP. For `EP > 1`, the expert width per shard, `1,280 / (TP / EP)`, must be a multiple of 128 channels. TP8 supports EP 1, 4 or 8. EP 2 is disabled at TP8 because 320 channels per shard would split an FP8 block. The Playground disables DeepGEMM because Blackwell requires 512-channel alignment and H200 (Hopper) at TP8 requires EP 4 or 8. Keep the default MoE backend or select Triton.
+- **Attention.** Keep context parallelism off so each TP rank retains the CSA index keys. The Playground disables DP-Attention for DSpark because that combination also requires `--enable-dp-lm-head`.
+
+### Thinking mode
+
+Thinking is on by default. Both `--reasoning-parser auto` and `--tool-call-parser auto` resolve to `ling3`. The chat API returns reasoning in `message.reasoning_content`, the final answer in `message.content` and function calls in `message.tool_calls`.
+
+For a direct answer, send `"chat_template_kwargs": {"enable_thinking": false}` in the request body. With the OpenAI Python client, pass `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`.
+
+### DSpark
+
+DSpark uses FlashInfer for draft attention and needs no SGLang environment overrides. The recipe sets `--speculative-dspark-block-size 4 --speculative-num-draft-tokens 5`. The smaller block cuts draft work from five proposals to four per step. In a comparison across eight GB300 workloads, the checkpoint defaults (5 and 6) yielded 2.6% lower geometric mean throughput with nearly identical acceptance length.
+
+Check the native `/generate` response to see whether the target accepts draft tokens. An average `spec_accept_length` above one includes accepted proposals in addition to the target's own token.
+
+```python
+import requests
+
+response = requests.post(
+    "http://localhost:30000/generate",
+    json={"text": "Describe a solar eclipse.", "sampling_params": {"max_new_tokens": 128}},
+    timeout=120,
+)
+response.raise_for_status()
+meta = response.json()["meta_info"]
+print(meta["spec_verify_ct"], meta["spec_accept_length"])
+```
 
 ### Benchmarks on 4× GB300 at TP4
 
-On the full OpenAI GSM8K test set, standard decoding answered **1,275 of 1,319 questions correctly (96.66%)** and DSpark answered **1,273 of 1,319 (96.51%)**. Both runs used greedy decoding with thinking off, a 768-token output limit and 32 concurrent requests.
+The measurements used a source build of [SGLang's Ling support](https://github.com/sgl-project/sglang/pull/61523) with the release weights. For the benchmark runs only, append `--chunked-prefill-size 8192 --max-running-requests 32 --mem-fraction-static 0.90` to the selected command.
 
-All 56 functional checks passed across the test runs. They covered reasoning on and off, streaming and non-streaming responses, single and parallel tool calls, tool results returned in reverse order, and questions about one or two images.
+**GSM8K.** With greedy decoding, thinking off, 32 concurrent requests and a 768-token limit, standard decoding answered **1,275/1,319 (96.66%)** correctly and DSpark answered **1,273/1,319 (96.51%)**. Four standard requests and three DSpark requests reached the length limit. Neither run had request errors. The original evaluation required a final integer on a separate `####` line. **Reproduce** provides an `sgl-eval` cross-check with matching generation settings. Its prompts and scoring differ.
 
-Both modes retrieved the exact eight-digit value from uncached 16K, 32K and 64K prompts. Only standard decoding was tested at 128K, where it returned the correct value in 4.28 seconds end to end. These tests did not cover the full 1M context window.
+**Streaming throughput.** Each request generated 512 tokens with zero cached input tokens. The table reports aggregate **output** tokens/s across four GPUs. The Deployment card reports **input plus output** tokens/s per GPU. DSpark's geometric mean speedup across the eight workloads was **1.36×**.
 
-To reproduce the benchmark settings, add `--chunked-prefill-size 8192 --max-running-requests 32 --mem-fraction-static 0.90` to the generated command. The DSpark runs used `--speculative-dspark-block-size 4 --speculative-num-draft-tokens 5`.
-
-Each streaming request generated 512 tokens with no cached input tokens. The table shows aggregate output tokens per second across all four GPUs, averaged geometrically over four paired rounds. DSpark's geometric mean speedup across the eight workloads was **1.36×**.
-
-<table style={{width: "100%", textAlign: "left"}}>
-  <thead><tr><th>Input tokens</th><th>Concurrency</th><th>Target (tok/s)</th><th>DSpark (tok/s)</th><th>Speedup</th></tr></thead>
+<table style={{width: "100%", textAlign: "right"}}>
+  <colgroup><col style={{width: "22%"}} /><col style={{width: "17%"}} /><col style={{width: "20%"}} /><col style={{width: "21%"}} /><col style={{width: "20%"}} /></colgroup>
+  <thead><tr><th>Input tokens</th><th>Clients</th><th>Target</th><th>DSpark</th><th>Speedup</th></tr></thead>
   <tbody>
     <tr><td>1K</td><td>1</td><td>124.9</td><td>201.7</td><td>1.61×</td></tr>
     <tr><td>1K</td><td>8</td><td>729.1</td><td>925.5</td><td>1.27×</td></tr>
@@ -78,18 +140,269 @@ Each streaming request generated 512 tokens with no cached input tokens. The tab
   </tbody>
 </table>
 
+At concurrency one, DSpark averaged 2.43, 2.54 and 2.47 tokens per verification at 1K, 8K and 32K input tokens, respectively. Acceptance depends on the prompt. At 32K with four clients, the gain fell to 1.18×.
+
+<Accordion title="Run the streaming benchmark">
+
+Use an idle server with the benchmark settings above. Run this client inside the SGLang image once per decoding mode. It flushes the prefix cache before each burst. The input lengths share concurrency values, so the Deployment modal cannot select every workload.
+
+The client uses SGLang's native streaming benchmark API with fixed-length, seeded travel prompts, greedy decoding and EOS ignored. It warms each shape with 48 output tokens, then measures four rounds. At concurrency one, each round makes three serial requests. Other points use one simultaneous burst per round. The script recreates the workload with fresh prompts.
+
+```bash
+python3 - <<'PY'
+import asyncio
+import random
+import time
+from statistics import geometric_mean, mean
+
+from transformers import AutoTokenizer
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_requests import (
+    RequestFuncInput, async_request_sglang_generate, flush_server_cache,
+)
+
+model = "inclusionAI/Ling-3.3-flash"
+url = "http://localhost:30000"
+tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=False)
+args = TrafficArgs(temperature=0, cache_report=True)
+shapes = [(1024, 1), (1024, 8), (1024, 16), (1024, 32),
+          (8192, 1), (8192, 4), (32768, 1), (32768, 4)]
+cities = "Rome Kyoto Paris Singapore Madrid London Athens Boston Sydney".split()
+question = ("Write a detailed travel guide with many full paragraphs about the cities "
+            "listed in the notes.\n{notes}\nDescribe each place in detail. "
+            "Continue for at least 1500 words.")
+template = tokenizer.apply_chat_template(
+    [{"role": "user", "content": question}], tokenize=False,
+    enable_thinking=False, add_generation_prompt=True,
+)
+
+def encode(text):
+    return tokenizer.encode(text, add_special_tokens=False)
+
+head, tail = map(encode, template.split("{notes}"))
+
+def request(n, c, i, trial, out):
+    rng = random.Random(trial * 100000000 + n * 10000 + c * 100 + i)
+    notes = "".join(
+        f"{rng.randrange(10000)}: Visit {rng.choice(cities)} for {rng.randrange(2, 9)} days. "
+        "Explore architecture, local art, parks and food.\n" for _ in range(n // 16)
+    )
+    ids = head + encode(notes)[:n - len(head) - len(tail)] + tail
+    assert len(ids) == n
+    return RequestFuncInput(
+        prompt=ids, api_url=url + "/generate", prompt_len=n, output_len=out,
+        model=model, lora_name=None, image_data=None, extra_request_body={}, args=args,
+    )
+
+async def run():
+    results = {shape: [] for shape in shapes}
+    for trial in range(5):
+        out = 512 if trial else 48
+        for n, c in shapes:
+            for sample in range(3 if trial and c == 1 else 1):
+                batch = [request(n, c, i + sample, trial, out) for i in range(c)]
+                flush_server_cache(url, "sglang")
+                start = time.perf_counter()
+                rows = await asyncio.gather(*(async_request_sglang_generate(r) for r in batch))
+                elapsed = time.perf_counter() - start
+                for r in rows:
+                    assert r.success and r.prompt_len == n and r.cached_tokens == 0
+                    assert r.output_len_reported and r.output_len == out
+                if trial:
+                    results[n, c].append((
+                        c * out / elapsed, mean(r.ttft for r in rows) * 1000,
+                        mean((r.latency - r.ttft) / (out - 1) for r in rows) * 1000,
+                    ))
+    print("input concurrency output_tok/s TTFT_ms TPOT_ms total_tok/s/GPU")
+    for (n, c), samples in results.items():
+        rate, ttft, tpot = map(geometric_mean, zip(*samples))
+        print(n, c, rate, ttft, tpot, rate * (n + 512) / (4 * 512))
+
+asyncio.run(run())
+PY
+```
+
+Each burst uses wall time for throughput and request means for time to first token (TTFT) and time per output token (TPOT). TPOT excludes the first token. Rows summarize bursts with geometric means. The card calculates per-GPU throughput from the displayed output rate, multiplied by `(input tokens + 512) / (4 × 512)`.
+
+</Accordion>
+
+**Functional coverage.** All 56 checks passed across reasoning, streaming, single and parallel tools, reordered tool results and one- and two-image inputs. Both modes retrieved the exact eight-digit value from uncached 16K, 32K and 64K prompts. Standard decoding also retrieved it at 128K in 4.28 seconds. These tests did not cover the full 1M window.
+
+For repeated prefixes, see [HiCache](#hicache). To run prefill and decode on separate hosts, see [disaggregated serving](#prefill-and-decode-disaggregation).
+
 ## 3. Advanced usage
+
+The Python examples use `requests` with the server on port 30000 and both automatic parsers enabled.
+
+### Reasoning
+
+<Accordion title="Read reasoning and the final answer separately">
+
+```python
+import requests
+
+response = requests.post(
+    "http://localhost:30000/v1/chat/completions",
+    json={
+        "model": "inclusionAI/Ling-3.3-flash",
+        "messages": [{"role": "user", "content": "What is 37 times 19? Return only the resulting integer in your final answer."}],
+        "chat_template_kwargs": {"enable_thinking": True},
+        "max_tokens": 1024,
+    },
+    timeout=120,
+)
+response.raise_for_status()
+choice = response.json()["choices"][0]
+print(choice["message"].get("reasoning_content"))
+print(choice["message"]["content"], choice["finish_reason"])
+```
+
+For streaming requests, read `delta.reasoning_content` and `delta.content` separately as chunks arrive.
+
+</Accordion>
+
+### Tool calling
+
+<Accordion title="Run parallel lookups and send the observations back">
+
+Keep the assistant message intact. Return each observation with the matching `tool_call_id`, even if the calls finish in reverse order.
+
+```python
+import json
+import requests
+
+cities = {"Paris": "49318", "Kyoto": "20765"}
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "lookup_code",
+        "description": "Return the code of one city from the current register.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string", "enum": list(cities)}},
+            "required": ["city"],
+        },
+    },
+}]
+messages = [{"role": "user", "content": "Look up the codes for Paris and Kyoto in parallel."}]
+
+def chat():
+    response = requests.post(
+        "http://localhost:30000/v1/chat/completions",
+        json={
+            "model": "inclusionAI/Ling-3.3-flash", "messages": messages,
+            "tools": tools, "parallel_tool_calls": True,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+        timeout=120,
+    )
+    response.raise_for_status()
+    choice = response.json()["choices"][0]
+    message = choice["message"]
+    print(choice["finish_reason"], message.get("reasoning_content"), message.get("content"))
+    print(message.get("tool_calls"))
+    return message
+
+assistant = chat()
+messages.append(assistant)
+for call in reversed(assistant.get("tool_calls") or []):
+    fn = call["function"]
+    if fn["name"] != "lookup_code":
+        raise ValueError("Unknown tool")
+    city = json.loads(fn["arguments"])["city"]
+    messages.append({"role": "tool", "tool_call_id": call["id"], "content": cities[city]})
+if assistant.get("tool_calls"):
+    messages.append({"role": "user", "content": "List the Paris and Kyoto codes in that order."})
+    chat()
+```
+
+</Accordion>
+
+### Image understanding
+
+<Accordion title="Read a number from an image generated with Pillow">
+
+Install `pillow` in your client environment and make the DejaVu Sans Bold font available.
+
+```python
+import base64
+import io
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
+image = Image.new("RGB", (512, 512), "white")
+draw = ImageDraw.Draw(image)
+draw.ellipse((65, 65, 447, 447), fill="red")
+font = ImageFont.truetype("DejaVuSans-Bold.ttf", 124)
+draw.text((256, 256), "47", font=font, fill="white", anchor="mm")
+buffer = io.BytesIO()
+image.save(buffer, "PNG")
+data = base64.b64encode(buffer.getvalue()).decode()
+content = [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}},
+    {"type": "text", "text": "For each image in order give only the color, geometric shape, and printed number in English. One line per image."},
+]
+response = requests.post(
+    "http://localhost:30000/v1/chat/completions",
+    json={
+        "model": "inclusionAI/Ling-3.3-flash",
+        "messages": [{"role": "user", "content": content}],
+        "chat_template_kwargs": {"enable_thinking": False},
+        "max_tokens": 160,
+    },
+    timeout=120,
+)
+response.raise_for_status()
+choice = response.json()["choices"][0]
+print(choice["message"]["content"], choice["finish_reason"])
+```
+
+</Accordion>
+
+For multiple images, include one `image_url` part per image in order. The [model card](https://huggingface.co/inclusionAI/Ling-3.3-flash) also describes `video_url` inputs. The GB300 checks covered images only.
 
 ### HiCache
 
-Select **HiCache → Enable** to add `--enable-hierarchical-cache`. Keep **Host memory (L2)** for local reuse, or select **File (L3)** for local disk. For **Mooncake (L3)**, [start a Mooncake store](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake) with TCP transport and allocated storage, then set the master and metadata endpoints in the Playground. The generated command adds `--hicache-storage-backend mooncake`.
+Select **HiCache → Enable** to add `--enable-hierarchical-cache`. The Playground pairs it with `--mamba-radix-cache-strategy extra_buffer` for recurrent state and `--enable-cache-report` to inspect cache hits.
+
+- **Host memory (L2)** keeps evicted prefixes in host RAM. Allow enough space for KV pages and KDA checkpoints.
+- **File (L3)** writes to `/tmp/hicache` by default. Mount that directory if you need it to survive container removal.
+- **Mooncake (L3)** uses a [Mooncake store](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake). Set the master and metadata endpoints in the Playground. Docker uses host networking to reach the services.
 
 <Tip>
-For prompt-prefix reuse with **HiCache + DSpark** near 64-token page or 256-token tracking boundaries, add `--hybrid-cache-checkpoints-level 3` to publish the prefill checkpoint before decoding. In separate cache tests, this restored both previously missed prefixes on File L3. With standard decoding, L2, File L3 and Mooncake Direct each restored 12/12 test prefixes.
+With DSpark, add `--hybrid-cache-checkpoints-level 3` for prompt reuse near 64-token page or 256-token tracking boundaries. It publishes prefill checkpoints before decoding. In separate cache tests this restored both previously missed File L3 prefixes. With standard decoding, L2, File L3 and Mooncake Direct each restored 12/12 test prefixes.
 </Tip>
+
+<Accordion title="Start Mooncake services on one host">
+
+Run each command in its own terminal on a trusted host with Mooncake installed. This example allocates a 4 GiB TCP segment. Increase it for your prefix working set.
+
+```bash Metadata server
+python3 -m mooncake.http_metadata_server --host 127.0.0.1 --port 8290
+```
+
+```bash Master
+mooncake_master --port 50171 --metrics_port 9024
+```
+
+```bash Storage client
+mooncake_client --host=127.0.0.1 --port=50172 \
+  --master_server_address=127.0.0.1:50171 \
+  --metadata_server=http://127.0.0.1:8290/metadata \
+  --protocol=tcp --device_names= --global_segment_size=4294967296 \
+  --enable_http_server=true --http_port=8291
+```
+
+Wait for all three services to start, then launch the generated Mooncake command. For a shared store, replace loopback addresses with reachable service addresses.
+
+</Accordion>
 
 ### Prefill and decode disaggregation
 
-Use two hosts with matching GPU layouts and [Mooncake transfer](/docs/advanced_features/pd_disaggregation) configured. For GB300, allocate four GPUs per host. If you use RDMA, expose the network devices to both containers. In **PD Disagg**, select **Prefill** on the first host (`--disaggregation-mode prefill`, port 30000) and **Decode** on the second (`--disaggregation-mode decode`, port 30100). Enable HiCache only on prefill.
+Prepare two hosts with matching GPU layouts and [Mooncake transfer](/docs/advanced_features/pd_disaggregation) configured. For GB300, allocate four GPUs per host. If you use RDMA, expose the network devices to both containers.
 
-Replace the host placeholders in the generated `sgl-router` command with the workers’ reachable addresses. Start the router and wait for `/readiness` on port 8000 to return HTTP 200 before sending requests to that port.
+1. In **PD Disagg**, select **Prefill** and start the first worker on port `30001`. Enable HiCache here if needed.
+2. Select **Decode** and run the second worker on port `30101`. The Playground removes HiCache from this role.
+3. Replace the worker host placeholders in the generated `sgl-router` command with reachable addresses. Start the router on port `30000`. Keep its model ID identical to the workers' served model name.
+
+Wait for `curl -f http://localhost:30000/readiness` to succeed on the router host. Send chat requests to the router on port `30000`.
