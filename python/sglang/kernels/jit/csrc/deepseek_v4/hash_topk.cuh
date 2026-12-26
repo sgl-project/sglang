@@ -82,9 +82,17 @@ __global__ void mask_topk_ids_padded_region(const TopKParams __grid_constant__ p
   const uint32_t lane_id = tid % device::kWarpThreads;
   if (warp_id >= params.num_tokens || lane_id >= params.topk) return;
   device::PDLWaitPrimary<true>();
-  const uint32_t num = (params.ntn_ptr != nullptr)  //
-                           ? static_cast<uint32_t>(params.ntn_ptr[0])
-                           : static_cast<uint32_t>(params.ntn_value);
+  const int32_t ntn = (params.ntn_ptr != nullptr)  //
+                          ? params.ntn_ptr[0]
+                          : params.ntn_value;
+  if (ntn < 0 || static_cast<uint32_t>(ntn) > params.num_tokens) {
+#ifndef USE_ROCM
+    __trap();
+#else
+    __builtin_trap();
+#endif
+  }
+  const uint32_t num = static_cast<uint32_t>(ntn);
   if (warp_id >= num) params.topk_ids[warp_id * params.stride + lane_id] = -1;
   device::PDLTriggerSecondary<true>();
 }
@@ -182,13 +190,19 @@ struct MaskKernel {
       RuntimeCheck(is_type<int32_t>(num_token_non_padded.dtype()), "num_token_non_padded on CUDA must be int32");
       ntn_ptr = static_cast<const int32_t*>(num_token_non_padded.data_ptr());
     } else if (ntn_dev == kDLCPU) {
+      int64_t value = 0;
       if (is_type<int32_t>(num_token_non_padded.dtype())) {
-        ntn_value = *static_cast<const int32_t*>(num_token_non_padded.data_ptr());
+        value = *static_cast<const int32_t*>(num_token_non_padded.data_ptr());
       } else if (is_type<int64_t>(num_token_non_padded.dtype())) {
-        ntn_value = static_cast<int32_t>(*static_cast<const int64_t*>(num_token_non_padded.data_ptr()));
+        value = *static_cast<const int64_t*>(num_token_non_padded.data_ptr());
       } else {
         RuntimeCheck(false, "num_token_non_padded on CPU must be int32 or int64");
       }
+      RuntimeCheck(
+          value >= 0 && value <= N.unwrap(),
+          "num_token_non_padded must be in [0, num_tokens], got ",
+          value);
+      ntn_value = static_cast<int32_t>(value);
     } else {
       RuntimeCheck(false, "num_token_non_padded must be on CPU or CUDA");
     }
