@@ -11,6 +11,11 @@ from sglang.srt.utils import get_device_core_count
 
 
 @triton.jit
+def _bitwise_or(a, b):
+    return a | b
+
+
+@triton.jit
 def apply_token_bitmask_inplace_kernel(
     logits_ptr,
     bitmask_ptr,
@@ -21,6 +26,7 @@ def apply_token_bitmask_inplace_kernel(
     bitmask_strides,
     NUM_SMS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    FAST_BLOCK_PATHS: tl.constexpr = False,
 ):
     """Apply a bitmask to logits in-place using Triton. The bitmask is a 01 bitwise compressed tensor,
     where 0 means the token is masked and 1 means the token is not masked. After applying the bitmask,
@@ -70,15 +76,48 @@ def apply_token_bitmask_inplace_kernel(
         packed_bitmask = tl.load(
             bitmask_ptr + batch_id * bitmask_strides + bitmask_offsets,
             packed_bitmask_mask,
+            other=-1,
         )
-        bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
-        bitmask = bitmask.reshape(BLOCK_SIZE)
+        # Skip blocks where every bit is allowed (all int32 words equal -1),
+        # and store -inf directly when every valid word is zero (BF16/FP16 win;
+        # FP32 already hits peak store width without cross-warp reductions).
+        if FAST_BLOCK_PATHS:
+            if tl.max((packed_bitmask != -1).to(tl.int32), axis=0) != 0:
+                valid_bits = tl.where(packed_bitmask_mask, packed_bitmask, 0)
+                if tl.reduce(valid_bits, axis=0, combine_fn=_bitwise_or) == 0:
+                    if block_offset + BLOCK_SIZE <= vocab_size:
+                        tl.store(
+                            logits_ptr + batch_id * logits_strides + offsets,
+                            -float("inf"),
+                        )
+                    else:
+                        tl.store(
+                            logits_ptr + batch_id * logits_strides + offsets,
+                            -float("inf"),
+                            vocab_mask,
+                        )
+                else:
+                    bitmask = (
+                        (packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1
+                    ) == 0
+                    bitmask = bitmask.reshape(BLOCK_SIZE)
 
-        tl.store(
-            logits_ptr + batch_id * logits_strides + offsets,
-            -float("inf"),
-            vocab_mask & bitmask,
-        )
+                    tl.store(
+                        logits_ptr + batch_id * logits_strides + offsets,
+                        -float("inf"),
+                        vocab_mask & bitmask,
+                    )
+        else:
+            bitmask = (
+                (packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1
+            ) == 0
+            bitmask = bitmask.reshape(BLOCK_SIZE)
+
+            tl.store(
+                logits_ptr + batch_id * logits_strides + offsets,
+                -float("inf"),
+                vocab_mask & bitmask,
+            )
 
 
 def apply_token_bitmask_inplace_triton(
@@ -126,6 +165,7 @@ def apply_token_bitmask_inplace_triton(
         grid = (num_rows * num_blocks,)
         NUM_SMS = triton.next_power_of_2(grid[0])
 
+    fast_block_paths = logits.element_size() <= 2
     apply_token_bitmask_inplace_kernel[grid](
         logits,
         bitmask,
@@ -136,6 +176,9 @@ def apply_token_bitmask_inplace_triton(
         bitmask_shape[1],
         NUM_SMS,
         BLOCK_SIZE,
-        num_warps=BLOCK_SIZE // 32 // (16 // logits.element_size()),
+        FAST_BLOCK_PATHS=fast_block_paths,
+        num_warps=(
+            4 if fast_block_paths else BLOCK_SIZE // 32 // (16 // logits.element_size())
+        ),
         num_stages=3,
     )
