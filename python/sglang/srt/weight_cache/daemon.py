@@ -92,6 +92,7 @@ from .utils import cleanup_stale_daemon_files, load_format_identity
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.server_args import ServerArgs
 
 # Per-connection timeout for the serial serve loop. A client exchange is tiny
@@ -186,6 +187,25 @@ class WeightCacheDaemonArgs:
             timeout=args.timeout,
             force=args.force,
         )
+
+
+def _builds_host_ple_table(model_config: "ModelConfig") -> bool:
+    """Whether the engine would build Qwen4-Exp's PLE table in host memory.
+
+    The weight cache does not carry it. A config without PLE layers builds none.
+    Only the class the model resolves to counts: one built on the native Qwen4-Exp
+    implementation builds the table, under whatever name it is registered; an
+    external class registered under the Qwen4-Exp name does not.
+    """
+    if not get_exec().offload.ple_offload_embedding or not getattr(
+        model_config.hf_text_config, "ple_layer_ids", None
+    ):
+        return False
+    from sglang.srt.model_loader.utils import get_model_architecture
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    model_cls, _ = get_model_architecture(model_config)
+    return issubclass(model_cls, Qwen4ExpForConditionalGeneration)
 
 
 class WeightCacheDaemon:
@@ -373,6 +393,9 @@ class WeightCacheDaemon:
         from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
         from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
         from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            prepare_model_config_for_construction,
+        )
 
         from .config import build_load_spec, path_checkpoint_id
 
@@ -418,6 +441,16 @@ class WeightCacheDaemon:
         # which would produce a different hash than what the engine computes
         # from the original config.
         try:
+            # Write the launch settings into the HF config as the engine does, before
+            # both identify the model.
+            prepare_model_config_for_construction(
+                model_config, is_draft_worker=False, device=current_platform.device_type
+            )
+            if _builds_host_ple_table(model_config):
+                raise ValueError(
+                    "--ple-offload-embedding keeps the PLE table in host memory, "
+                    "which the weight cache does not carry"
+                )
             spec = build_load_spec(
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
