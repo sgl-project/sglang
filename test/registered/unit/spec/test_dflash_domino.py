@@ -258,6 +258,27 @@ class TestDFlashDominoRuntimeValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "does not match its TP rank"):
             self._validate(tp_size=2, modules=modules)
 
+    def test_npu_device_is_accepted(self):
+        self._validate(device=torch.device("npu"))
+
+    def test_non_cuda_non_npu_device_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "requires CUDA or NPU"):
+            self._validate(device=torch.device("cpu"))
+
+    def test_prefix_gru_npu_loop_matches_whole_sequence(self):
+        from sglang.srt.speculative.domino_utils import _domino_gru_cell
+
+        prefix_gru = nn.GRU(8, 4, batch_first=True, bias=True, dtype=torch.bfloat16)
+        inputs = torch.randn(4, 17, 8, dtype=torch.bfloat16)  # block 16 + bonus
+        expected, _ = prefix_gru(inputs)
+
+        state = inputs.new_zeros(inputs.shape[0], prefix_gru.hidden_size)
+        for t in range(inputs.shape[1]):
+            state = _domino_gru_cell(prefix_gru, inputs[:, t, :], state)
+        actual = state.unsqueeze(0)
+
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -242,8 +242,8 @@ def validate_domino_runtime(
     embed_proj: nn.Sequential,
 ) -> None:
     """Validate the deliberately narrow correctness-first Domino runtime."""
-    if device.type != "cuda":
-        raise ValueError(f"DFLASH Domino currently requires CUDA, got {device}.")
+    if device.type not in ("cuda", "npu"):
+        raise ValueError(f"DFLASH Domino currently requires CUDA or NPU, got {device}.")
     tp_size = int(tp_size)
     if tp_size < 1:
         raise ValueError(f"DFLASH Domino requires TP>=1, got TP={tp_size}.")
@@ -556,7 +556,21 @@ def domino_greedy_rollout(
         candidate_weight = F.embedding(candidate_ids, embed_proj[2].weight)
 
     prefix_ids = torch.stack((bonus_tokens, first_ids), dim=1)
-    _, gru_hidden = prefix_gru(target_embedding(prefix_ids))
+    prefix_embedding = target_embedding(prefix_ids)
+    if prefix_embedding.device.type == "npu":
+        # Ascend NPU's fused DynamicGRUV2 forward has no FP32 engine; run the
+        # short prefix sequence through aten.gru_cell one token at a time
+        # instead, which is numerically identical and supported on NPU.
+        gru_state = prefix_embedding.new_zeros(
+            prefix_embedding.shape[0], prefix_gru.hidden_size
+        )
+        for token_index in range(prefix_embedding.shape[1]):
+            gru_state = _domino_gru_cell(
+                prefix_gru, prefix_embedding[:, token_index, :], gru_state
+            )
+        gru_hidden = gru_state.unsqueeze(0)
+    else:
+        _, gru_hidden = prefix_gru(prefix_embedding)
 
     for index in range(1, num_proposals):
         step_hidden = z[:, index, :]
