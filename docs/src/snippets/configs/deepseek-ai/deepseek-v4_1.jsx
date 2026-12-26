@@ -57,17 +57,18 @@ export const config = {
     MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/dsv4.1-1017", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1017" },
     A3_1214_MODEL_PATH: { target: "command", label: "A3 ModelSlim path", default: "/path/to/DeepSeek-V4.1-Flash-1214-w4a8", showWhen: (s) => s.hw === "a3" && s.variant === "flash-1214" },
     A5_1214_MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/DeepSeek-V4.1-Flash-1214", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1214" },
+    ASCEND_1214_PORT: { target: "command", label: "Server and cURL port", default: "8001", showWhen: (s) => (s.hw === "a3" || s.hw === "a5") && s.variant === "flash-1214" },
     NODE0_IP: { target: "command", label: "A5 node IP", default: "127.0.0.1", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1017" },
     NODE_RANK: { target: "command", label: "A5 node rank", default: "0", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1017" },
     HCCL_INTERFACE: { target: "command", label: "A5 HCCL interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     GLOO_INTERFACE: { target: "command", label: "A5 GLOO interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     CURL_HOST: { target: "curl",    label: "Server host",       default: "localhost"       },
-    CURL_PORT: { target: "curl",    label: "Server port",       default: "30000"           },
+    CURL_PORT: { target: "curl",    label: "Server port",       default: "30000", showWhen: (s) => !((s.hw === "a3" || s.hw === "a5") && s.variant === "flash-1214") },
   },
 
   curl: (sel) => {
     const ascend1214 = (sel.hw === "a3" || sel.hw === "a5") && sel.variant === "flash-1214";
-    const port = ascend1214 || sel.hw === "a3" ? "8001" : "{{CURL_PORT}}";
+    const port = ascend1214 ? "{{ASCEND_1214_PORT}}" : sel.hw === "a3" ? "8001" : "{{CURL_PORT}}";
     const model = ascend1214 || sel.hw === "a5" ? "dsv41" : sel.hw === "a3" ? "{{A3_MODEL_PATH}}" : "{{MODEL_NAME}}";
     return `curl http://{{CURL_HOST}}:${port}/v1/chat/completions \\
 -H 'Content-Type: application/json' \\
@@ -1136,7 +1137,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--device npu",
         "--watchdog-timeout 9000",
         "--host 127.0.0.1",
-        "--port 8001",
+        "--port {{ASCEND_1214_PORT}}",
         "--mem-fraction-static 0.84",
         "--max-running-requests 128",
         "--chunked-prefill-size 16384",
@@ -1209,7 +1210,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--model-path {{A5_1214_MODEL_PATH}}",
         "--served-model-name dsv41",
         "--host 127.0.0.1",
-        "--port 8001",
+        "--port {{ASCEND_1214_PORT}}",
         "--tp-size 8",
         "--page-size 128",
         "--trust-remote-code",

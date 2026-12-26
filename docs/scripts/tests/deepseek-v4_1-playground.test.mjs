@@ -104,7 +104,8 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
     assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
     assert.ok(command.includes("--served-model-name dsv41"));
     assert.ok(command.includes("--port 8001"));
-    assert.ok(config.curl(sel).includes(":8001/v1/chat/completions"));
+    const curl = config.curl(sel).replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => inputs[key]);
+    assert.ok(curl.includes(":8001/v1/chat/completions"));
     assert.ok(config.curl(sel).includes('"model": "dsv41"'));
     if (hw === "a3") {
       assert.ok(command.includes("--speculative-draft-model-path " + inputs.A3_1214_MODEL_PATH));
@@ -112,6 +113,22 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
     }
   });
 }
+
+test("Flash-1214 Ascend launch and cURL use the same configured port", () => {
+  for (const [hw, quant] of [["a3", "w4a8"], ["a5", "fp4"]]) {
+    const sel = { ...selection, hw, variant: "flash-1214", quant };
+    const recipe = config.cells.find(({ match }) =>
+      Object.entries(sel).every(([key, value]) => match[key] === value),
+    );
+    const inputs = Object.fromEntries(Object.entries(config.placeholders)
+      .map(([key, spec]) => [key, spec.default]));
+    inputs.ASCEND_1214_PORT = "8123";
+    const command = renderCommandLines(recipe, recipe.flags, recipe.env, sel, inputs, null, "python");
+    const curl = config.curl(sel).replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => inputs[key]);
+    assert.ok(command.includes("--port 8123"));
+    assert.ok(curl.includes(":8123/v1/chat/completions"));
+  }
+});
 
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
