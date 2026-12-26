@@ -33,6 +33,31 @@ def test_descriptor_does_not_follow_a_rebound_parameter():
         clear_b_tma_desc_cache()
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="the larger descriptor cache is CUDA-only",
+)
+def test_descriptors_survive_alternating_batch_tiles():
+    """Batch sizes that alternate between two tiles must keep hitting the cache
+    for every expert weight of a 94-layer MoE model, not rebuild on each switch."""
+    weights = [
+        torch.empty(2, 128, 128, dtype=torch.bfloat16, device="cuda")
+        for _ in range(94 * 2)
+    ]
+    block_ns = (128, 64)
+    clear_b_tma_desc_cache()
+    try:
+        warm = [
+            [_get_b_tma_desc_cached(weight, block_n, 128) for weight in weights]
+            for block_n in block_ns
+        ]
+        for block_n, descs in zip(block_ns, warm):
+            for weight, desc in zip(weights, descs):
+                assert _get_b_tma_desc_cached(weight, block_n, 128) is desc
+    finally:
+        clear_b_tma_desc_cache()
+
+
 if __name__ == "__main__":
     args = ["-x" if arg == "-f" else arg for arg in sys.argv[1:]]
     sys.exit(pytest.main([__file__, *args]))
