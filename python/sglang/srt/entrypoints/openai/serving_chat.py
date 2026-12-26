@@ -4729,6 +4729,7 @@ class OpenAIServingChat(OpenAIServingBase):
             tool_calls = None
             answer_started = False
             inline_reasoning_prefix = ""
+            reasoning_promoted_to_content = False
             if encoding_output is not None:
                 reasoning_text, text, tool_calls, finish_reason = (
                     encoding_output.parse_chat_response(
@@ -4751,8 +4752,14 @@ class OpenAIServingChat(OpenAIServingBase):
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
                     )
-                    reasoning_text, text = parser.parse_non_stream(text)
+                    reasoning_text, text = parser.parse_non_stream(
+                        text, finish_reason=finish_reason
+                    )
                     answer_started = self._answer_started(parser)
+                    # Text reclassified from truncated reasoning is not an answer:
+                    # a `<tool_call>` the model quoted while planning must not
+                    # become a real tool_calls response.
+                    reasoning_promoted_to_content = parser.reasoning_promoted_to_content
                 except Exception as e:
                     logger.error(f"Reasoning parsing error: {e}")
                     return self.create_error_response(
@@ -4775,6 +4782,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 encoding_output is None
                 and self._tool_call_parsing_active(request)
                 and not answer_started
+                and not reasoning_promoted_to_content
                 and not (inline_reasoning_prefix and not text)
             ):
                 history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
