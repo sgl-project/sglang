@@ -174,6 +174,11 @@ repos:
         entry: python3 scripts/lint/check_indirect_imports.py
         language: system
         files: ^(python|test)/.*\.py$
+      - id: check-set-embed-device-neutral
+        name: reject torch.cuda calls in model set_embed* methods
+        entry: python3 scripts/lint/check_set_embed_device_neutral.py
+        language: system
+        files: ^python/sglang/srt/models/.*\.py$
       - id: check-srt-utils-imports
         name: reject srt domain imports in sglang.srt.utils and sglang.utils imports in the runtime
         entry: python3 scripts/lint/check_srt_utils_imports.py
