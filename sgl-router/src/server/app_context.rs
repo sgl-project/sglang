@@ -93,6 +93,7 @@ pub struct AppContext {
     /// `/internal/kv_snapshot` a 404. See [`KvEventIndex::snapshot_source`].
     pub kv_index: Option<Arc<KvEventIndex>>,
     readiness: AtomicU8,
+    pub orchestration: Option<Arc<crate::orchestration::Runtime>>,
 }
 
 impl AppContext {
@@ -159,7 +160,22 @@ impl AppContext {
             engine_reported_load: EngineReportedLoadTable::new(),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
+            orchestration: None,
         }
+    }
+
+    pub async fn with_orchestration(mut self) -> anyhow::Result<Self> {
+        if let Some(config) = self.config.server.orchestration.clone() {
+            self.orchestration = Some(
+                crate::orchestration::start(
+                    config,
+                    self.registry.clone(),
+                    ModelId(self.config.model.id.clone()),
+                )
+                .await?,
+            );
+        }
+        Ok(self)
     }
 
     /// Readiness conditions 3 and 4, via
@@ -277,6 +293,7 @@ impl AppContext {
             engine_reported_load: EngineReportedLoadTable::new(),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
+            orchestration: None,
         }
     }
 }

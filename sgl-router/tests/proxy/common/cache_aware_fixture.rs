@@ -88,7 +88,7 @@ fn radix_config() -> Config {
 }
 
 /// Workers registered as introspection would, with `openai` as their OpenAI-layer settings.
-fn registry_of(
+pub(crate) fn registry_of(
     workers: &[(&MockWorker, WorkerMode)],
     openai: Option<Arc<OpenAiSettings>>,
 ) -> WorkerRegistry {

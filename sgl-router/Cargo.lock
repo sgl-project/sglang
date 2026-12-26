@@ -3827,6 +3827,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sgl-kv-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "data-encoding",
+ "http",
+ "ring",
+ "serde",
+ "serde_json",
+ "sgl-kv-indexer",
+ "sha2",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeromq",
+]
+
+[[package]]
 name = "sgl-router"
 version = "0.1.0"
 dependencies = [
@@ -3857,6 +3876,7 @@ dependencies = [
  "prost",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rmp",
  "rmp-serde",
  "rustc-hash 2.1.3",
@@ -3864,6 +3884,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sgl-kv-indexer",
+ "sgl-kv-orchestrator",
  "sglang-api-types",
  "sglang-processor",
  "sha2",

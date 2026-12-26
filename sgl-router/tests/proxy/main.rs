@@ -24,6 +24,7 @@ mod grpc_routing;
 mod h2c_forward;
 mod header_forwarding;
 mod inbound_h2c;
+mod kv_orchestration;
 mod messages_api;
 mod mm_prefetch;
 mod openai_generate;
