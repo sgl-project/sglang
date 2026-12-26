@@ -189,6 +189,28 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     return 0
 
 
+def owned_hot_rows(
+    local_head: torch.Tensor, hot_token_id: torch.Tensor, rank: int
+) -> torch.Tensor:
+    """[len(hot_token_id), hidden] rows of the hot ids this vocab shard owns, zeros elsewhere.
+
+    ``local_head`` is rank ``rank``'s contiguous shard of a vocab-parallel lm_head (all
+    shards the same size). Summing the results of all ranks yields ``full_head[hot_token_id]``.
+    """
+    per_rank = local_head.shape[0]
+    rows = local_head.new_zeros((hot_token_id.numel(), local_head.shape[1]))
+    mine = (hot_token_id >= rank * per_rank) & (hot_token_id < (rank + 1) * per_rank)
+    rows[mine] = local_head[hot_token_id[mine] - rank * per_rank]
+    return rows
+
+
+def rank_hot_slice(rows: torch.Tensor, rank: int, tp_size: int) -> torch.Tensor:
+    """Rank ``rank``'s equal share of the reduced hot rows; the TP all-gather of the draft
+    logits concatenates the shares in rank order, restoring hot_token_id order."""
+    k = rows.shape[0] // tp_size
+    return rows[rank * k : (rank + 1) * k]
+
+
 class EagleDraftWorker(EagleDraftWorkerBase):
     # A class default: StandaloneDraftWorker skips this __init__.
     draft_lm_head_nvfp4: bool = False
@@ -451,7 +473,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if self.hot_token_id is not None and head is not None:
                 head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
-                head.data = head.data[self.hot_token_id]
+                head.data = self._local_hot_rows(head, target_lm_head)
 
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
@@ -487,6 +509,36 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_model=self.target_worker.model_runner.model,
             hot_token_id=self.hot_token_id,
         )
+
+    def _local_hot_rows(self, head: torch.Tensor, target_lm_head) -> torch.Tensor:
+        """This rank's lm_head rows for the draft's hot vocab.
+
+        A vocab-parallel head holds one contiguous id range per TP rank, and the draft
+        logits all-gather concatenates the ranks' columns in rank order. The hot rows are
+        collected from their owning shards with one all-reduce (each row is nonzero on
+        exactly one rank, so the sum is exact), then rank r keeps the r-th equal slice,
+        so column i of the gathered logits is hot_token_id[i] whatever shards the ids
+        come from.
+        """
+        hot = self.hot_token_id
+        tp_size = (
+            getattr(target_lm_head, "tp_size", 1) if target_lm_head is not None else 1
+        )
+        if tp_size == 1 or head.shape[0] * tp_size != getattr(
+            target_lm_head, "num_embeddings_padded", -1
+        ):
+            return head.data[hot]
+        if hot.numel() % tp_size:
+            raise ValueError(
+                f"--speculative-token-map: {hot.numel()} ids do not split evenly over "
+                f"{tp_size} TP ranks"
+            )
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        rank = target_lm_head.shard_indices.padded_org_vocab_start_index // head.shape[0]
+        rows = owned_hot_rows(head.data, hot, rank)
+        torch.distributed.all_reduce(rows, group=get_tp_group().device_group)
+        return rank_hot_slice(rows, rank, tp_size).clone()
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
