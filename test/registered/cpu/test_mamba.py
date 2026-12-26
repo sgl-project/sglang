@@ -661,12 +661,13 @@ def test_fused_kda_recurrent_verify_chain_preserves_committed_state():
     torch.testing.assert_close(state, committed, atol=0, rtol=0)
 
 
-def test_fused_kda_recurrent_verify_tree_uses_parent_state():
+@pytest.mark.parametrize("parent_dtype", [torch.int32, torch.int64])
+def test_fused_kda_recurrent_verify_tree_uses_parent_state(parent_dtype):
     q, k, v, a, b, A_log, dt_bias, state, state_indices, cu_seqlens = _make_kda_inputs(
         num_seqs=2, steps=4, num_heads=4
     )
     committed = state.clone()
-    parents = torch.tensor([[0, 0, 1, 0], [0, 0, 0, 2]], dtype=torch.int32)
+    parents = torch.tensor([[0, 0, 1, 0], [0, 0, 0, 2]], dtype=parent_dtype)
     scratch = torch.zeros(2, 4, 4, 128, 128)
     scratch_ref = scratch.clone()
     scratch_indices = torch.tensor([0, 1], dtype=torch.int32)
@@ -881,8 +882,9 @@ def _conv1d_verify_reference(
     return out
 
 
-@pytest.mark.parametrize("use_tree", [False, True])
-def test_causal_conv1d_update_cpu_verify(use_tree):
+@pytest.mark.parametrize("link_dtype", [None, torch.int32, torch.int64])
+@pytest.mark.parametrize("window_contiguous", [False, True])
+def test_causal_conv1d_update_cpu_verify(link_dtype, window_contiguous):
     from sgl_kernel.mamba import causal_conv1d_update_cpu
 
     torch.manual_seed(101)
@@ -900,16 +902,21 @@ def test_causal_conv1d_update_cpu_verify(use_tree):
     inter_window = torch.zeros(
         4, seqlen, width - 1, dim, dtype=torch.bfloat16
     ).transpose(-1, -2)
+    if window_contiguous:
+        # the layout of the state pool
+        inter_window = inter_window.contiguous()
 
     retrieve_next_token = None
     retrieve_next_sibling = None
-    if use_tree:
+    retrieve_parent_token = None
+    if link_dtype is not None:
         retrieve_next_token = torch.tensor(
-            [[1, 2, -1, -1], [1, -1, -1, -1]], dtype=torch.int32
+            [[1, 2, -1, -1], [1, 2, -1, -1]], dtype=link_dtype
         )
         retrieve_next_sibling = torch.tensor(
-            [[-1, 3, -1, -1], [-1, 2, 3, -1]], dtype=torch.int32
+            [[-1, 3, -1, -1], [-1, -1, 3, -1]], dtype=link_dtype
         )
+        retrieve_parent_token = torch.full((batch, seqlen), -1, dtype=link_dtype)
 
     conv_states_ref = conv_states.clone()
     inter_window_ref = inter_window.clone()
@@ -936,11 +943,31 @@ def test_causal_conv1d_update_cpu_verify(use_tree):
         intermediate_state_indices=inter_indices[:batch],
         retrieve_next_token=retrieve_next_token,
         retrieve_next_sibling=retrieve_next_sibling,
+        retrieve_parent_token=retrieve_parent_token,
     )
     assert out.shape == x.shape
     torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(conv_states, conv_states_ref, atol=0, rtol=0)
     torch.testing.assert_close(inter_window, inter_window_ref, atol=0, rtol=0)
+    if link_dtype is not None:
+        assert retrieve_parent_token.tolist() == [[0, 0, 1, 0], [0, 0, 1, 1]]
+
+
+def test_causal_conv1d_update_cpu_verify_rejects_parents_without_links():
+    from sgl_kernel.mamba import causal_conv1d_update_cpu
+
+    batch, dim, seqlen, width = 1, 64, 2, 4
+    weight = torch.randn(dim, width, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="requires retrieve_next_token"):
+        causal_conv1d_update_cpu(
+            torch.randn(batch, dim, seqlen, dtype=torch.bfloat16),
+            torch.randn(batch, dim, width - 1, dtype=torch.bfloat16),
+            torch.ops.sgl_kernel.causal_conv1d_weight_pack(weight),
+            None,
+            activation="silu",
+            conv_state_indices=None,
+            retrieve_parent_token=torch.zeros(batch, seqlen, dtype=torch.int64),
+        )
 
 
 def _make_kda_prefill_inputs(

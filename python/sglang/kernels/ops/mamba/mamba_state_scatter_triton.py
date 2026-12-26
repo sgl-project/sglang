@@ -13,7 +13,13 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.srt.utils import is_cpu
 from sglang.srt.utils.device import get_device_core_count
+
+_is_cpu = is_cpu()
+
+if _is_cpu:
+    import sgl_kernel  # noqa: F401
 
 
 def _require_entry_contiguous(
@@ -375,6 +381,11 @@ def fused_mamba_state_scatter_with_mask(
         raise ValueError(
             f"dst and src must be on the same device. {dst.device=} {src.device=}"
         )
+    if _is_cpu and dst.is_cpu:
+        torch.ops.sgl_kernel.mamba_state_scatter_with_mask_cpu(
+            dst, src, dst_indices_raw, step_indices_raw, src_indices_raw
+        )
+        return
     if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
         raise ValueError(
             "fused_mamba_state_scatter_with_mask only supports CUDA/XPU tensors."
@@ -547,6 +558,11 @@ def fused_conv_window_scatter_with_mask(
     if total_requests == 0 or dst.numel() == 0:
         return
 
+    if _is_cpu and dst.is_cpu and src.is_cpu:
+        torch.ops.sgl_kernel.mamba_state_scatter_with_mask_cpu(
+            dst, src, dst_indices_raw, step_indices_raw, src_indices_raw
+        )
+        return
     if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
         raise ValueError(
             "fused_conv_window_scatter_with_mask requires dst and src to be "
@@ -743,7 +759,7 @@ def _conv_multi_build_meta(pairs, block_size: int):
 
 
 def _conv_multi_eligible(pairs) -> bool:
-    if not (0 < len(pairs) <= _CONV_MULTI_MAX_TYPES):
+    if _is_cpu or not (0 < len(pairs) <= _CONV_MULTI_MAX_TYPES):
         return False
     layers = pairs[0][0].shape[0]
     for dst, src in pairs:

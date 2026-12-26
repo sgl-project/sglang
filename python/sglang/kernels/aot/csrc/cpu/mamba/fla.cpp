@@ -2914,7 +2914,7 @@ at::Tensor chunk_kda_cpu(
 // cu_seqlens: [num_seqs + 1] INT32
 // intermediate_states_buffer (optional): [num_scratch_slots, cache_steps, Hv, D, Dv] FP32
 // intermediate_state_indices (optional): [num_seqs] INT32
-// retrieve_parent_token (optional): [num_seqs, cache_steps] INT32
+// retrieve_parent_token (optional): [num_seqs, cache_steps] INT32 or INT64
 at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const at::Tensor& A_log,
     const at::Tensor& dt_bias,
@@ -3011,12 +3011,19 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
 
   const int32_t* retrieve_parent_ptr = nullptr;
   int64_t retrieve_stride = 0;
+  // Outlives the kernel call: the conv verify kernel fills the table in the
+  // dtype of the draft tree links, so an int64 one is converted here
+  at::Tensor parents;
   if (retrieve_parent_token.has_value()) {
-    const auto& parents = *retrieve_parent_token;
-    CHECK_DIM(2, parents);
-    CHECK_EQ(parents.size(0), num_seqs);
-    TORCH_CHECK(parents.size(1) >= active_cache_steps, "retrieve_parent_token dim 1 is smaller than cache_steps");
-    CHECK_INPUT_SHAPE_DTYPE<true>(parents, {num_seqs, parents.size(1)}, at::kInt);
+    const auto& rpt = *retrieve_parent_token;
+    const auto rpt_type = rpt.scalar_type();
+    TORCH_CHECK(
+        rpt_type == at::kInt || rpt_type == at::kLong, "retrieve_parent_token must be int32 or int64, got ", rpt_type);
+    CHECK_DIM(2, rpt);
+    CHECK_EQ(rpt.size(0), num_seqs);
+    TORCH_CHECK(rpt.size(1) >= active_cache_steps, "retrieve_parent_token dim 1 is smaller than cache_steps");
+    CHECK_INPUT_SHAPE_DTYPE<true>(rpt, {num_seqs, rpt.size(1)}, rpt_type);
+    parents = rpt_type == at::kLong ? rpt.to(at::kInt) : rpt;
     retrieve_parent_ptr = parents.data_ptr<int32_t>();
     retrieve_stride = parents.stride(0);
   }
