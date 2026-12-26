@@ -20,13 +20,16 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
 from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.rotary_embedding.utils import rotary_embedding_cpu
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.cpu_graph_runner import (
     CPUGraphRunner,
     _make_compile_wrapper,
     _mark_dynamic,
     cpu_graph_patch_boundary_classes,
+    validate_cpu_graph_dp_support,
 )
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -74,6 +77,13 @@ def _make_cpu_graph_runner():
     runner.enable_torch_compile = False
     runner.is_encoder_decoder = False
     return runner
+
+
+def _make_dummy_attn_backend():
+    return SimpleNamespace(
+        init_forward_metadata=lambda fb: None,
+        init_forward_metadata_replay_cpu_graph=lambda fb: None,
+    )
 
 
 def _make_cpu_prefill_forward_batch(num_tokens=6, batch_size=2):
@@ -176,6 +186,94 @@ class TestCPUGraph(CustomTestCase):
 
     def test_cpu_prefill_backend_defaults_to_disabled(self):
         self.assertEqual(default_prefill_backend(), Backend.DISABLED)
+
+    def test_intel_amx_swa_cpu_graph_buffer_isolated_from_eager(self):
+        model_runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            req_to_token_pool=SimpleNamespace(row_width=64, size=2),
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(
+                    routes_to=lambda space: space == IdSpaceKind.SLIDING_WINDOW,
+                    layer_ids=lambda: [0],
+                ),
+                get_value_buffer=lambda layer_id: torch.empty((1, 4)),
+            ),
+            runner_ids=SimpleNamespace(ids_in=lambda _, locs: locs + 10),
+            use_mla_backend=False,
+            model_config=SimpleNamespace(context_len=64, num_attention_heads=2),
+        )
+        exec_ctx = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=CudaGraphConfig(
+                    prefill=PhaseConfig(bs=[4]), decode=PhaseConfig(bs=[4])
+                )
+            )
+        )
+        with patch.multiple(
+            "sglang.srt.layers.attention.intel_amx_backend",
+            get_parallel=lambda: SimpleNamespace(attn_tp_size=1),
+            get_spec=lambda: SimpleNamespace(speculative_num_draft_tokens=0),
+            get_schedule=lambda: SimpleNamespace(max_prefill_tokens=32),
+            get_exec=lambda: exec_ctx,
+        ):
+            backend = IntelAMXAttnBackend(model_runner)
+            backend.init_cpu_graph_state(max_bs=1, max_num_tokens=4)
+
+        buf = backend._cpu_graph_swa_out_cache_loc
+        self.assertEqual((backend.max_context_len, buf.numel()), (64, 64))
+        snapshot = buf.clone()
+
+        # Eager path stays zero-copy and never touches the pinned graph buffer.
+        eager_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=1,
+            out_cache_loc=torch.arange(65),
+        )
+        backend.init_forward_metadata(eager_batch)
+        self.assertTrue(torch.equal(buf, snapshot))
+        self.assertTrue(
+            torch.equal(backend.swa_out_cache_loc, eager_batch.out_cache_loc + 10)
+        )
+
+        # CPU graph replay writes in-place into the pinned buffer.
+        replay_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=1,
+            out_cache_loc=torch.tensor([3, 5]),
+        )
+        backend.init_forward_metadata_replay_cpu_graph(replay_batch)
+        self.assertEqual(backend.swa_out_cache_loc.data_ptr(), buf.data_ptr())
+        self.assertTrue(torch.equal(buf[:2], torch.tensor([13, 15])))
+
+    def test_cpu_graph_plain_dp_support_allows_replica_dp(self):
+        validate_cpu_graph_dp_support(
+            attn_dp_enabled=False,
+            require_mlp_tp_gather=False,
+            require_mlp_sync=False,
+            require_gathered_buffer=False,
+            require_attn_tp_gather=False,
+        )
+
+    def test_cpu_graph_plain_dp_support_rejects_dp_attention_and_gather(self):
+        unsupported_options = (
+            "attn_dp_enabled",
+            "require_mlp_tp_gather",
+            "require_mlp_sync",
+            "require_gathered_buffer",
+            "require_attn_tp_gather",
+        )
+        for option in unsupported_options:
+            with self.subTest(option=option):
+                kwargs = {
+                    "attn_dp_enabled": False,
+                    "require_mlp_tp_gather": False,
+                    "require_mlp_sync": False,
+                    "require_gathered_buffer": False,
+                    "require_attn_tp_gather": False,
+                }
+                kwargs[option] = True
+                with self.assertRaises(AssertionError):
+                    validate_cpu_graph_dp_support(**kwargs)
 
     def test_cpu_graph_boundary_patch_is_reentrant_and_restores(self):
         import msgspec.structs
@@ -357,6 +455,71 @@ class TestCPUGraph(CustomTestCase):
             f"Unexpected graph break(s) detected: {explanation.break_reasons}",
         )
 
+    def test_gemma_cpu_ops_have_fake_tensor_implementations(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        op_names = (
+            "gemma4_fused_routing_cpu",
+            "gemma_routing_post_topk_cpu",
+            "gemma_qkv_rmsnorm_cpu",
+            "gemma_rmsnorm_residual_scalar_cpu",
+            "gemma_dual_rmsnorm_residual_scalar_cpu",
+        )
+        missing_ops = [
+            name for name in op_names if not hasattr(torch.ops.sgl_kernel, name)
+        ]
+        if missing_ops:
+            self.skipTest(f"CPU kernel does not provide Gemma ops: {missing_ops}")
+
+        cpu_graph_runner_module.register_fake_ops(tp_size=1)
+        with FakeTensorMode():
+            gating_output = torch.empty((2, 8), dtype=torch.bfloat16)
+            expert_scale = torch.empty((8,), dtype=torch.bfloat16)
+            weights, ids = torch.ops.sgl_kernel.gemma4_fused_routing_cpu(
+                gating_output, expert_scale, 2
+            )
+            self.assertEqual(weights.shape, (2, 2))
+            self.assertEqual(weights.dtype, torch.float32)
+            self.assertEqual(ids.shape, (2, 2))
+            self.assertEqual(ids.dtype, torch.int32)
+
+            topk_logits = torch.empty((2, 2), dtype=torch.bfloat16)
+            topk_ids = torch.empty((2, 2), dtype=torch.int64)
+            weights, ids = torch.ops.sgl_kernel.gemma_routing_post_topk_cpu(
+                topk_logits, topk_ids, expert_scale
+            )
+            self.assertEqual(weights.shape, (2, 2))
+            self.assertEqual(weights.dtype, torch.float32)
+            self.assertEqual(ids.shape, (2, 2))
+            self.assertEqual(ids.dtype, torch.int32)
+
+            q = torch.empty((2, 32), dtype=torch.bfloat16)
+            k = torch.empty((2, 16), dtype=torch.bfloat16)
+            v = torch.empty_like(k)
+            q_weight = torch.empty((8,), dtype=torch.bfloat16)
+            k_weight = torch.empty_like(q_weight)
+            self.assertIsNone(
+                torch.ops.sgl_kernel.gemma_qkv_rmsnorm_cpu(
+                    q, k, v, q_weight, k_weight, 4, 2, 8, 1e-6
+                )
+            )
+
+            input = torch.empty((2, 16), dtype=torch.bfloat16)
+            weight = torch.empty((16,), dtype=torch.bfloat16)
+            residual = torch.empty_like(input)
+            scalar = torch.ones((1,), dtype=torch.float32)
+            output = torch.ops.sgl_kernel.gemma_rmsnorm_residual_scalar_cpu(
+                input, weight, residual, scalar, 1e-6
+            )
+            self.assertEqual(output.shape, input.shape)
+            self.assertEqual(output.dtype, input.dtype)
+
+            output = torch.ops.sgl_kernel.gemma_dual_rmsnorm_residual_scalar_cpu(
+                input, weight, input, weight, weight, residual, scalar, 1e-6, 1e-6, 1e-6
+            )
+            self.assertEqual(output.shape, input.shape)
+            self.assertEqual(output.dtype, input.dtype)
+
     def test_cpu_graph_dynamic_shapes_have_no_unexpected_recompilation(self):
         model = _MiniTransformerBlock()
 
@@ -418,6 +581,51 @@ class TestCPUGraph(CustomTestCase):
                     1,
                     f"Unexpected recompile on decode batch size {bs}: count={compile_count[0]}",
                 )
+
+    def test_dynamic_decode_initializes_metadata_before_marking_swa_locations(self):
+        runner = _make_cpu_graph_runner()
+        runner.disable_padding, runner.max_bs = True, 2
+        runner.graphs = runner.graphs_cross = {}
+        runner.dynamic_decode_max_bs = 8
+        events, axes = [], []
+        backend = SimpleNamespace(swa_out_cache_loc=None)
+        swa_out_cache_loc = torch.empty(4, dtype=torch.int64)
+        backend.init_forward_metadata_replay_cpu_graph = lambda batch: (
+            setattr(backend, "swa_out_cache_loc", swa_out_cache_loc),
+            events.append("metadata"),
+        )
+        runner.model_runner = SimpleNamespace(attn_backend=backend)
+        runner.decode_dynamic_graphs = {True: lambda *args: events.append("graph")}
+        runner.decode_dynamic_batch_templates = {}
+        batch = _make_cpu_prefill_forward_batch(num_tokens=3, batch_size=1)
+        batch.forward_mode, batch.batch_size = ForwardMode.DECODE, 3
+        mark = lambda tensor, dim, max_value=None: (
+            (events.append("mark"), axes.append((dim, max_value)))
+            if tensor is backend.swa_out_cache_loc
+            else None
+        )
+        with patch.object(cpu_graph_runner_module, "_mark_dynamic_axis", mark):
+            runner.execute(batch)
+        self.assertEqual(events, ["metadata", "mark", "graph"])
+        self.assertEqual(axes, [(0, 8)])
+        prefill = []
+        with patch.object(
+            cpu_graph_runner_module,
+            "_mark_dynamic",
+            side_effect=lambda *args, max_value=None: (
+                prefill.append(max_value)
+                if len(args) == 1 and args[0] is backend.swa_out_cache_loc
+                else None
+            ),
+        ):
+            runner._mark_dynamic_prefill_metadata()
+        self.assertEqual(prefill, [1024])
+        with (
+            patch.object(cpu_graph_runner_module, "_mark_dynamic"),
+            patch.object(cpu_graph_runner_module, "_mark_dynamic_axis", mark),
+        ):
+            runner._mark_dynamic_token_axis(batch)
+        self.assertEqual(axes[-1], (0, 1024))
 
     def test_cpu_graph_default_decode_buckets_are_generated(self):
         args = self._resolve_cpu_graph_args()
@@ -676,7 +884,6 @@ class TestCPUGraph(CustomTestCase):
                         self.assertIs(p_cap.runner, d_cap.runner)
 
     def test_cpu_graph_compile_backend_can_be_customized(self):
-        from sglang.srt.environ import envs
         from sglang.srt.model_executor.cpu_graph_runner import patch_model
 
         class ToyModel(torch.nn.Module):
@@ -1023,8 +1230,7 @@ class TestCPUGraph(CustomTestCase):
 
         # 2. Assert full _execute_prefill_graph with eager logits tail returns requested logprobs
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda fb: None),
-            model=SimpleNamespace(),
+            attn_backend=_make_dummy_attn_backend(), model=SimpleNamespace()
         )
 
         fake_input_logprobs = torch.randn(300)
@@ -1122,7 +1328,7 @@ class TestCPUGraph(CustomTestCase):
         runner = _make_cpu_graph_runner()
         runner._prefill_uses_eager_logits_tail = False
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda fb: None),
+            attn_backend=_make_dummy_attn_backend(),
         )
         received_kwargs = []
 
@@ -1237,7 +1443,7 @@ class TestCPUGraph(CustomTestCase):
         )
         runner.prepare_replay = lambda forward_batch, skip: captured_forward_batch
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda batch: None),
+            attn_backend=_make_dummy_attn_backend(),
         )
 
         forward_batch = SimpleNamespace(
@@ -1347,7 +1553,7 @@ class TestCPUGraph(CustomTestCase):
         runner.graphs = {2: skip_compiled}
         runner.graphs_cross = {2: cross_compiled}
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda batch: None),
+            attn_backend=_make_dummy_attn_backend(),
         )
 
         prepared_batches = {
@@ -1427,7 +1633,7 @@ class TestCPUGraph(CustomTestCase):
         )
         runner.prepare_replay = lambda forward_batch, skip: captured_forward_batch
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda batch: None),
+            attn_backend=_make_dummy_attn_backend(),
         )
 
         forward_batch = SimpleNamespace(
@@ -1485,7 +1691,7 @@ class TestCPUGraph(CustomTestCase):
         runner.graphs = {2: compiled_forward}
         runner.graphs_cross = {}
         runner.model_runner = SimpleNamespace(
-            attn_backend=SimpleNamespace(init_forward_metadata=lambda batch: None),
+            attn_backend=_make_dummy_attn_backend(),
         )
 
         replay_input_ids = torch.tensor([3, 4], dtype=torch.int64)

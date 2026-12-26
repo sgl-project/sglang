@@ -723,6 +723,49 @@ def register_fake_ops(tp_size: int):
         gate_out = q_gate.new_empty((seq_len * num_head, head_dim))
         return q_out, k_out, gate_out
 
+    if hasattr(torch.ops.sgl_kernel, "gemma4_fused_routing_cpu"):
+
+        @register_cpu_compile_fake("gemma4_fused_routing_cpu")
+        def _gemma4_fused_routing_cpu_fake(gating_output, per_expert_scale, topk):
+            output_shape = (gating_output.shape[0], topk)
+            return (
+                gating_output.new_empty(output_shape, dtype=torch.float32),
+                gating_output.new_empty(output_shape, dtype=torch.int32),
+            )
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_routing_post_topk_cpu"):
+
+        @register_cpu_compile_fake("gemma_routing_post_topk_cpu")
+        def _gemma_routing_post_topk_cpu_fake(topk_logits, topk_ids, per_expert_scale):
+            return (
+                topk_logits.new_empty(topk_logits.shape, dtype=torch.float32),
+                topk_ids.new_empty(topk_ids.shape, dtype=torch.int32),
+            )
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_qkv_rmsnorm_cpu"):
+
+        @register_cpu_compile_fake("gemma_qkv_rmsnorm_cpu")
+        def _gemma_qkv_rmsnorm_cpu_fake(
+            q, k, v, q_weight, k_weight, num_q_heads, num_kv_heads, head_dim, eps
+        ):
+            return None
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_rmsnorm_residual_scalar_cpu"):
+
+        @register_cpu_compile_fake("gemma_rmsnorm_residual_scalar_cpu")
+        def _gemma_rmsnorm_residual_scalar_cpu_fake(
+            input, weight, residual, scalar, eps
+        ):
+            return torch.empty_like(input)
+
+    if hasattr(torch.ops.sgl_kernel, "gemma_dual_rmsnorm_residual_scalar_cpu"):
+
+        @register_cpu_compile_fake("gemma_dual_rmsnorm_residual_scalar_cpu")
+        def _gemma_dual_rmsnorm_residual_scalar_cpu_fake(
+            x1, weight1, x2, weight2, weight3, residual, scalar, eps1, eps2, eps3
+        ):
+            return torch.empty_like(x1)
+
     @register_cpu_compile_fake("shm_allgather")
     def _(data, dim):
         return torch.cat([data] * _CPU_COMPILE_FAKE_TP_SIZE, dim=dim)
@@ -1181,6 +1224,32 @@ def register_fake_ops(tp_size: int):
     _CPU_COMPILE_FAKE_OPS_REGISTERED = True
 
 
+def validate_cpu_graph_dp_support(
+    *,
+    attn_dp_enabled: bool,
+    require_mlp_tp_gather: bool,
+    require_mlp_sync: bool,
+    require_gathered_buffer: bool,
+    require_attn_tp_gather: bool,
+) -> None:
+    assert not require_mlp_tp_gather, (
+        "CPUGraphRunner does not support MLP TP gather yet."
+    )
+    assert not require_mlp_sync, "CPUGraphRunner does not support MLP sync yet."
+    assert not require_gathered_buffer, (
+        "CPUGraphRunner does not support gathered buffer yet."
+    )
+    assert not require_attn_tp_gather, (
+        "CPUGraphRunner does not support attn TP gather yet."
+    )
+    assert not attn_dp_enabled, "CPUGraphRunner does not support DP attention yet."
+
+
+def _is_primary_capture_rank() -> bool:
+    parallel = get_parallel()
+    return (getattr(parallel, "dp_rank", 0) or 0) == 0 and parallel.tp_rank == 0
+
+
 class CPUGraphRunner:
     """CPU torch.compile runner for decode and prefill buckets.
 
@@ -1280,20 +1349,17 @@ class CPUGraphRunner:
         assert not self.enable_two_batch_overlap, (
             "CPUGraphRunner does not support two batch overlap yet."
         )
-        assert not self.require_mlp_tp_gather, (
-            "CPUGraphRunner does not support MLP TP gather yet."
-        )
-        assert not self.require_mlp_sync, (
-            "CPUGraphRunner does not support MLP sync yet."
-        )
-        assert not self.require_gathered_buffer, (
-            "CPUGraphRunner does not support gathered buffer yet."
+        validate_cpu_graph_dp_support(
+            attn_dp_enabled=get_parallel().attn_dp_enabled,
+            require_mlp_tp_gather=self.require_mlp_tp_gather,
+            require_mlp_sync=self.require_mlp_sync,
+            require_gathered_buffer=self.require_gathered_buffer,
+            require_attn_tp_gather=self.require_attn_tp_gather,
         )
         assert model_runner.spec_algorithm.is_none(), (
             "CPUGraphRunner does not support speculative inference yet."
         )
 
-        assert self.dp_size == 1, "CPUGraphRunner does not support DP yet."
         assert self.pp_size == 1, "CPUGraphRunner does not support PP yet."
 
         decode_disabled = check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
@@ -1516,11 +1582,11 @@ class CPUGraphRunner:
     def _capture(self) -> None:
         capture_range = (
             tqdm.tqdm(list(reversed(self.capture_bs)))
-            if get_parallel().tp_rank == 0
+            if _is_primary_capture_rank()
             else reversed(self.capture_bs)
         )
         for bs in capture_range:
-            if get_parallel().tp_rank == 0:
+            if _is_primary_capture_rank():
                 avail_mem = get_free_cpu_memory() / (1 << 30)
                 capture_range.set_description(
                     f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
@@ -1723,6 +1789,14 @@ class CPUGraphRunner:
                 continue
             dim = value.ndim - 1 if name == "mrope_positions" else 0
             _mark_dynamic_axis(value, dim, max_value=self.dynamic_decode_max_bs)
+        attn_backend = getattr(
+            getattr(self, "model_runner", None), "attn_backend", None
+        )
+        swa_out_cache_loc = getattr(attn_backend, "swa_out_cache_loc", None)
+        if swa_out_cache_loc is not None:
+            _mark_dynamic_axis(
+                swa_out_cache_loc, 0, max_value=self.dynamic_decode_max_bs
+            )
 
     def _refresh_dynamic_forward_batch_metadata(
         self,
@@ -1930,7 +2004,9 @@ class CPUGraphRunner:
                 forward_batch,
                 include_extend_metadata=False,
             )
-            self.model_runner.attn_backend.init_forward_metadata(captured_forward_batch)
+            self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+                captured_forward_batch
+            )
             return captured_forward_batch
 
         raw_num_token = raw_bs * self.captured_req_width
@@ -1987,7 +2063,9 @@ class CPUGraphRunner:
             include_extend_metadata=False,
         )
 
-        self.model_runner.attn_backend.init_forward_metadata(captured_forward_batch)
+        self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+            captured_forward_batch
+        )
         return captured_forward_batch
 
     def execute(
@@ -2033,10 +2111,10 @@ class CPUGraphRunner:
                         dynamic_forward_batch = self._prepare_dynamic_decode_batch(
                             forward_batch, skip
                         )
-                        self._mark_dynamic_decode_inputs(dynamic_forward_batch)
-                        self.model_runner.attn_backend.init_forward_metadata(
+                        self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
                             dynamic_forward_batch
                         )
+                        self._mark_dynamic_decode_inputs(dynamic_forward_batch)
                         with forward_context(
                             ForwardContext(attn_backend=self.model_runner.attn_backend),
                             forward_batch=dynamic_forward_batch,
@@ -2220,6 +2298,14 @@ class CPUGraphRunner:
             1,
             max_value=self.dynamic_prefill_max_tokens,
         )
+        attn_backend = getattr(
+            getattr(self, "model_runner", None), "attn_backend", None
+        )
+        swa_out_cache_loc = getattr(attn_backend, "swa_out_cache_loc", None)
+        if swa_out_cache_loc is not None:
+            _mark_dynamic_axis(
+                swa_out_cache_loc, 0, max_value=self.dynamic_prefill_max_tokens
+            )
 
     def _mark_dynamic_prefill_metadata(self) -> None:
         backend = self.model_runner.attn_backend
@@ -2231,6 +2317,9 @@ class CPUGraphRunner:
                     getattr(metadata, "mamba_cache_indices", None),
                     max_value=self.prefill_max_bs + 1,
                 )
+        swa_out_cache_loc = getattr(backend, "swa_out_cache_loc", None)
+        if swa_out_cache_loc is not None:
+            _mark_dynamic(swa_out_cache_loc, max_value=self.dynamic_prefill_max_tokens)
 
     # ------------------------------------------------------------------
     # Prefill (EXTEND) graph: capture / warmup
@@ -2277,7 +2366,9 @@ class CPUGraphRunner:
             forward_batch=forward_batch,
         ):
             try:
-                self.model_runner.attn_backend.init_forward_metadata(forward_batch)
+                self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+                    forward_batch
+                )
                 if self.enable_torch_compile and forward_batch.batch_size >= 2:
                     self._mark_dynamic_prefill_metadata()
                 with _disable_cpu_graph_custom_op_aliasing_check(), torch.no_grad():
@@ -2523,11 +2614,11 @@ class CPUGraphRunner:
     def capture_prefill(self) -> None:
         capture_range = (
             tqdm.tqdm(list(reversed(self.capture_num_tokens)))
-            if get_parallel().tp_rank == 0
+            if _is_primary_capture_rank()
             else reversed(self.capture_num_tokens)
         )
         for num_tokens in capture_range:
-            if get_parallel().tp_rank == 0:
+            if _is_primary_capture_rank():
                 capture_range.set_description(
                     f"Capturing prefill num_tokens ({num_tokens=})"
                 )
