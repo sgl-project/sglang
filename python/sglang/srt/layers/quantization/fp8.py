@@ -326,9 +326,19 @@ class Fp8Config(QuantizationConfig):
                 raise ValueError(
                     "The block-wise quantization only supports fp8-serialized checkpoint for now."
                 )
+            if not isinstance(weight_block_size, (list, tuple)):
+                raise ValueError(
+                    "weight_block_size must be a list or tuple of 2 positive "
+                    f"integers, but got {weight_block_size!r}."
+                )
             if len(weight_block_size) != 2:
                 raise ValueError(
                     f"The quantization block size of weight must have 2 dimensions, but got {len(weight_block_size)} dimensions."
+                )
+            if any(type(size) is not int or size <= 0 for size in weight_block_size):
+                raise ValueError(
+                    "weight_block_size must contain 2 positive integers, "
+                    f"but got {weight_block_size!r}."
                 )
             if activation_scheme != "dynamic":
                 raise ValueError(
