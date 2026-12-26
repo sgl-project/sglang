@@ -7,6 +7,12 @@ import logging
 
 import torch
 
+from sglang.kernels.ops.communication.attn_tp_push_comm import (
+    FLAG_STRIDE_I32,
+    attn_tp_push_all_gather,
+    attn_tp_push_reduce_scatter,
+    warmup_attn_tp_push_kernel,
+)
 from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.srt.utils import is_cuda
 
@@ -14,30 +20,127 @@ logger = logging.getLogger(__name__)
 
 # Arbitrary; covers decode (graph max bs x verify tokens) with room, larger rows take NCCL.
 _MAX_GATHERED_ROWS = 4096
+# Cap CTAs at <= SM count so all CTAs fit concurrently when no unrelated stream
+# or parallel CUDA graph branch saturates the GPU. Blackwell (SM100+) benefits
+# from 96 CTAs to saturate NVLink 5.0 / HBM3e at 2K-4K rows.
+_MAX_PUSH_CTAS = 64
+_MAX_PUSH_CTAS_SM100 = 96
+
+
+class _PushCommUnavailable(RuntimeError):
+    """Both ranks agreed to skip push comm before symmetric rendezvous."""
+
+
+def _tp_min(group, *values: int) -> list[int]:
+    # Use the CPU group so a CUDA allocation failure cannot prevent the vote.
+    status = torch.tensor(values, dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(
+        status, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+    )
+    return status.tolist()
 
 
 class _AttnTpPushComm:
-    """Each rank stores the peer's rows into the peer's buffer, synchronizes
-    with a GPU barrier, reads the peer's rows, and synchronizes on a second
-    barrier channel before returning so the slot is safe to reuse immediately
-    across arbitrary layer parities and back-to-back CUDA graph replays."""
+    """Double-buffered single-kernel symmetric-memory push comm for TP2.
+
+    A single JIT CUDA kernel tracks a per-CTA generation counter in GPU memory
+    to alternate between two symmetric buffer slots per op kind, needing only
+    one per-CTA system-scope release/acquire signal and no exit barrier across
+    arbitrary layer parities and back-to-back CUDA graph replays. Aligned
+    inputs take the 16-byte vectorized path and unaligned or non-multiple-of-8
+    inputs take the scalar bf16 path inside the same kernel/protocol so ranks
+    never diverge. If JIT compilation is unavailable, both ranks fall back to
+    the two-barrier PyTorch implementation.
+    """
 
     def __init__(self, *, group, max_rows: int, hidden: int, device):
-        import torch.distributed._symmetric_memory as symm_mem
-
         self.rank = group.rank_in_group
         self.peer = 1 - self.rank
         self.max_rows = max_rows
         self.hidden = hidden
         self.device = torch.device(device)
-        shape = (max_rows // 2, hidden)
+        self._late_reader_cycles = 0
+
+        props = torch.cuda.get_device_properties(self.device)
+        max_ctas = _MAX_PUSH_CTAS_SM100 if props.major >= 10 else _MAX_PUSH_CTAS
+        local_ctas = min(props.multi_processor_count, max_ctas)
+        local_fused_ok = False
+        local_gens = {}
+        try:
+            warmup_attn_tp_push_kernel()
+            local_gens = {
+                kind: torch.zeros((local_ctas,), dtype=torch.int32, device=self.device)
+                for kind in ("gather", "scatter")
+            }
+            local_fused_ok = True
+        except Exception as exc:
+            local_gens.clear()
+            logger.warning(
+                "Attention TP2 fused push kernel unavailable (%s); "
+                "falling back to PyTorch push comm",
+                exc,
+            )
+        fused, self.num_ctas = _tp_min(group, int(local_fused_ok), local_ctas)
+        self._fused_available = bool(fused)
+        if not self._fused_available:
+            local_gens.clear()
+
+        buf_shape = (
+            (2, max_rows // 2, hidden)
+            if self._fused_available
+            else (max_rows // 2, hidden)
+        )
+        # Allocate both ops before the first collective rendezvous. A later
+        # local OOM would otherwise leave the peer waiting inside rendezvous.
+        flag_shape = (self.num_ctas, FLAG_STRIDE_I32)
+        buffers = {}
+        flags = {}
+        try:
+            import torch.distributed._symmetric_memory as symm_mem
+
+            for kind in ("gather", "scatter"):
+                buffers[kind] = symm_mem.empty(
+                    buf_shape, dtype=torch.bfloat16, device=self.device
+                )
+                if self._fused_available:
+                    flags[kind] = symm_mem.empty(
+                        flag_shape, dtype=torch.int32, device=self.device
+                    )
+                    flags[kind].zero_()
+            ready = True
+        except Exception as exc:
+            logger.warning("Attention TP2 workspace allocation failed: %s", exc)
+            ready = False
+
+        if not _tp_min(group, int(ready))[0]:
+            raise _PushCommUnavailable("symmetric workspace unavailable on a TP rank")
+
+        # From here on, a local fallback would split the pair across backends.
         group_name = group.device_group.group_name
         self.slots = {}
-        for kind in ("gather", "scatter"):
-            local = symm_mem.empty(shape, dtype=torch.bfloat16, device=self.device)
+        self._fused_slots = {}
+        for kind, local in buffers.items():
             handle = symm_mem.rendezvous(local, group_name)
-            peer = handle.get_buffer(self.peer, shape, torch.bfloat16)
-            self.slots[kind] = (local, peer, handle)
+            peer = handle.get_buffer(self.peer, buf_shape, torch.bfloat16)
+            if self._fused_available:
+                self.slots[kind] = (local[0], peer[0], handle)
+                local_flags = flags[kind]
+                flag_handle = symm_mem.rendezvous(local_flags, group_name)
+                peer_flags = flag_handle.get_buffer(self.peer, flag_shape, torch.int32)
+                # Ensure both ranks' flag zeroing completes before any peer write.
+                flag_handle.barrier(channel=0)
+                self._fused_slots[kind] = (
+                    local,
+                    peer,
+                    local_flags,
+                    peer_flags,
+                    local_gens[kind][: self.num_ctas],
+                    flag_handle,
+                )
+            else:
+                self.slots[kind] = (local, peer, handle)
+        if self._fused_available:
+            torch.cuda.current_stream(self.device).synchronize()
 
     def takes(self, full: torch.Tensor, shard: torch.Tensor) -> bool:
         return (
@@ -68,6 +171,23 @@ class _AttnTpPushComm:
         return local[:rows], handle
 
     def all_gather_into_tensor(self, output: torch.Tensor, shard: torch.Tensor):
+        if self._fused_available:
+            local_buf, peer_buf, local_flags, peer_flags, local_gen, _ = (
+                self._fused_slots["gather"]
+            )
+            attn_tp_push_all_gather(
+                output,
+                shard,
+                local_buf,
+                peer_buf,
+                local_flags,
+                peer_flags,
+                local_gen,
+                rank=self.rank,
+                num_ctas=self.num_ctas,
+                late_reader_cycles=self._late_reader_cycles,
+            )
+            return
         rows = shard.shape[0]
         received, handle = self._exchange("gather", shard)
         output[self.peer * rows : (self.peer + 1) * rows].copy_(received)
@@ -75,6 +195,23 @@ class _AttnTpPushComm:
         output[self.rank * rows : (self.rank + 1) * rows].copy_(shard)
 
     def reduce_scatter_tensor(self, output: torch.Tensor, partial: torch.Tensor):
+        if self._fused_available:
+            local_buf, peer_buf, local_flags, peer_flags, local_gen, _ = (
+                self._fused_slots["scatter"]
+            )
+            attn_tp_push_reduce_scatter(
+                output,
+                partial,
+                local_buf,
+                peer_buf,
+                local_flags,
+                peer_flags,
+                local_gen,
+                rank=self.rank,
+                num_ctas=self.num_ctas,
+                late_reader_cycles=self._late_reader_cycles,
+            )
+            return
         rows = output.shape[0]
         received, handle = self._exchange(
             "scatter", partial[self.peer * rows : (self.peer + 1) * rows]
@@ -111,7 +248,7 @@ def initialize_attn_tp_push_comm(*, hidden_size: int, uses_megamoe: bool) -> Non
             hidden=hidden_size,
             device=device,
         )
-    except Exception as exc:
+    except _PushCommUnavailable as exc:
         logger.warning(
             "Attention TP2 symmetric-memory push comm init failed (%s); falling back to NCCL",
             exc,
