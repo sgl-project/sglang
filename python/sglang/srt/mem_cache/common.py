@@ -489,6 +489,14 @@ def backup_kv_cache(
         return True
     assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
+        # Unified snapshots carry the request-owned ring alongside state slots.
+        if (
+            state is not None
+            and req.kv.holds_mamba
+            and token_to_kv_pool_allocator.storage is None
+        ):
+            storage = kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator)
+            storage.prepare_cpu_backup(req)
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
     if req.seqlen <= 1:
