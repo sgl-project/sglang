@@ -248,6 +248,54 @@ class TestK2V3Detector(CustomTestCase):
         self.assertEqual(result.calls, [])
         self.assertEqual(result.normal_text, wire)
 
+    def test_literal_group_tags_in_prose_keep_the_real_group(self):
+        # A sentence naming the group tags must not swallow the canonical
+        # group after it; both parsing modes must keep the call.
+        group = (
+            "<ifm|tool_calls>\n"
+            "<ifm|tool_call>get_weather"
+            "<ifm|arg_key>city</ifm|arg_key>"
+            "<ifm|arg_value>Tokyo</ifm|arg_value>"
+            "</ifm|tool_call>\n"
+            "</ifm|tool_calls>"
+        )
+        for prose in (
+            "The wrapper uses <ifm|tool_calls> and </ifm|tool_calls> tags.\n",
+            "A group opens with <ifm|tool_calls> in the template.\n",
+        ):
+            with self.subTest(prose=prose):
+                wire = prose + group
+                result = K2V3Detector().detect_and_parse(wire, self.tools)
+                self.assertEqual(result.normal_text, prose)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"city": "Tokyo"}
+                )
+
+                detector = K2V3Detector()
+                calls = []
+                for char in wire:
+                    calls.extend(
+                        detector.parse_streaming_increment(char, self.tools).calls
+                    )
+                calls.extend(detector.finish(self.tools).calls)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(json.loads(calls[0].parameters), {"city": "Tokyo"})
+
+    def test_malformed_canonical_group_still_surfaces_intact(self):
+        # Skipping literal group mentions must not erode the atomic failure
+        # of a real canonical group: its wire text stays intact.
+        wire = (
+            "prefix\n<ifm|tool_calls>\n"
+            "<ifm|tool_call>get_weather"
+            "<ifm|arg_key>city</ifm|arg_key>"
+            "</ifm|tool_call>\n"
+            "</ifm|tool_calls>suffix"
+        )
+        result = K2V3Detector().detect_and_parse(wire, self.tools)
+        self.assertEqual(result.calls, [])
+        self.assertEqual(result.normal_text, wire)
+
     def test_unknown_tool_respects_forwarding_policy(self):
         wire = "<ifm|tool_call>unknown</ifm|tool_call>"
         with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(False):
