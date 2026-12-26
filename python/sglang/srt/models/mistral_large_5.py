@@ -67,6 +67,7 @@ from sglang.srt.models.pixtral import (
     VisionEncoderArgs,
     VisionLanguageAdapter,
     VisionTransformer,
+    load_pixtral_vision_encoder_weight,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -410,12 +411,31 @@ def _load_mistral_large_5_weights(
         text_config.n_routed_experts
     )
     head_sharded = gdp_head_sharded_params(model, text_config)
+    vision_encoder_params = {
+        k.removeprefix("vision_encoder."): v
+        for k, v in vision_params.items()
+        if k.startswith("vision_encoder.")
+    }
     loaded: set[str] = set()
     for name, tensor in weights:
         if name.startswith(_VISION_PREFIXES):
             if vision_params and "fake_quantizer" not in name:
-                default_weight_loader(vision_params[name], tensor)
-                loaded.add("vision." + name)
+                if name.startswith("vision_encoder."):
+                    target_name = load_pixtral_vision_encoder_weight(
+                        vision_encoder_params,
+                        name.removeprefix("vision_encoder."),
+                        tensor,
+                    )
+                    if target_name is not None:
+                        loaded.add("vision.vision_encoder." + target_name)
+                else:
+                    param = vision_params[name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    with torch.no_grad():
+                        weight_loader(param, tensor)
+                    loaded.add("vision." + name)
             continue
         for mapped, mapped_tensor in mapper.map(name, tensor):
             load_nemotron_shortcut_weight(
