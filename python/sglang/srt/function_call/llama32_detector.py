@@ -116,29 +116,45 @@ class Llama32Detector(BaseFormatDetector):
             normal_text=normal_text + trailing_text, calls=calls
         )
 
+    @staticmethod
+    def _convert_python_dict_streaming(text: str) -> str:
+        """Convert single-quoted Python dict keys/values outside JSON strings."""
+        double_quoted = r'"(?:\\.|[^"\\])*(?:"|$)'
+        converted = re.sub(
+            rf"({double_quoted})|'([^']*)':",
+            lambda m: m.group(1) if m.group(1) is not None else f'"{m.group(2)}":',
+            text,
+        )
+        converted = re.sub(
+            rf"({double_quoted})|:\s*'([^']*)'",
+            lambda m: m.group(1) if m.group(1) is not None else f': "{m.group(2)}"',
+            converted,
+        )
+        return converted
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         """Override to handle Python dict format in streaming."""
-        # First try with converted Python dict
         self._buffer += new_text
-        converted_buffer = self._buffer
-
-        # Convert Python dict syntax to JSON
-        converted_buffer = re.sub(r"'([^']*)':", r'"\1":', converted_buffer)
-        converted_buffer = re.sub(r":\s*'([^']*)'", r': "\1"', converted_buffer)
-
-        # Temporarily replace buffer for parsing
         original_buffer = self._buffer
-        self._buffer = converted_buffer
 
+        if self.bot_token in self._buffer:
+            prefix, payload = self._buffer.split(self.bot_token, maxsplit=1)
+            converted_buffer = (
+                prefix + self.bot_token + self._convert_python_dict_streaming(payload)
+            )
+        elif self._buffer.lstrip().startswith("{"):
+            converted_buffer = self._convert_python_dict_streaming(self._buffer)
+        else:
+            converted_buffer = self._buffer
+
+        self._buffer = converted_buffer
         try:
-            result = super().parse_streaming_increment("", tools)
-            return result
-        except:
-            # Fall back to original buffer
+            return super().parse_streaming_increment("", tools)
+        except Exception:
             self._buffer = original_buffer
-            return super().parse_streaming_increment(new_text, tools)
+            return super().parse_streaming_increment("", tools)
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(

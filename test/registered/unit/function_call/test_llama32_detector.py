@@ -149,6 +149,44 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(params["city"], "Tokyo")
         self.assertEqual(params["unit"], "celsius")
 
+    def test_streaming_preserves_single_quotes_in_json_and_normal_text(self):
+        detector = Llama32Detector()
+        chunks = [
+            "Status: 'ok'. ",
+            '<|python_tag|>{"name": "search", ',
+            '"arguments": {"query": "error: \'not found\'"}}',
+        ]
+        all_calls = []
+        all_normal_text = ""
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            all_calls.extend(result.calls)
+            all_normal_text += result.normal_text
+
+        self.assertEqual(all_normal_text, "Status: 'ok'. ")
+        func_calls = [c for c in all_calls if c.name]
+        self.assertEqual(len(func_calls), 1)
+        self.assertEqual(func_calls[0].name, "search")
+        full_params = "".join(c.parameters for c in all_calls if c.parameters)
+        self.assertEqual(json.loads(full_params), {"query": "error: 'not found'"})
+
+    def test_streaming_python_dict_tool_call(self):
+        detector = Llama32Detector()
+        chunks = [
+            "<|python_tag|>{'name': 'get_weather', ",
+            "'arguments': {'city': 'Beijing'}}",
+        ]
+        all_calls = []
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            all_calls.extend(result.calls)
+
+        func_calls = [c for c in all_calls if c.name]
+        self.assertEqual(len(func_calls), 1)
+        self.assertEqual(func_calls[0].name, "get_weather")
+        full_params = "".join(c.parameters for c in all_calls if c.parameters)
+        self.assertEqual(json.loads(full_params), {"city": "Beijing"})
+
 
 if __name__ == "__main__":
     import unittest
