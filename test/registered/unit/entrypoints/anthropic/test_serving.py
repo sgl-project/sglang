@@ -355,6 +355,17 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(converted.routed_dp_rank, 3)
         self.assertEqual(converted.disagg_prefill_dp_rank, 2)
 
+    def test_messages_preserves_priority(self):
+        for stream in (False, True):
+            for priority in (None, 0, -1, 5):
+                with self.subTest(stream=stream, priority=priority):
+                    fields = {} if priority is None else {"priority": priority}
+                    request = self._anthropic_request(stream=stream, **fields)
+                    converted = self._serving()._convert_to_chat_completion_request(
+                        request
+                    )
+                    self.assertEqual(converted.priority, priority)
+
     def test_messages_preserves_cache_salt_through_native_conversion(self):
         for stream in (False, True):
             for overrides, expected in (
