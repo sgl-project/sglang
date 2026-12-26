@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
+from sglang.srt.configs.loop_plan import build_loop_plan
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.access import from_pp
@@ -25,6 +26,7 @@ from sglang.srt.layers.utils.looped_layers import (
     LayerCallContract,
     LayerCallSite,
     LoopedLayerList,
+    SequentialLoopExecution,
     StackLoop,
     loopable_call_contract,
     plan_local_windows,
@@ -895,6 +897,86 @@ class TestStartupValidation(CustomTestCase):
 class TestMakeLayers(CustomTestCase):
     def _layer_fn(self, idx, prefix):
         return ToyLayer(idx, [])
+
+    def test_custom_execution_controls_only_the_core(self):
+        class BlendPasses:
+            def execute(self, *, plan, state, forward_batch, run_pass):
+                first = run_pass(state, 0)
+                second = run_pass(state, 1)
+                return first + forward_batch.scale * second
+
+        layers = make_layers(
+            4,
+            self._layer_fn,
+            loop_plan=build_loop_plan(4, 1, 3, 2),
+            loop_execution=BlendPasses(),
+        )
+        plain = make_layers(4, self._layer_fn)
+        self.assertEqual(list(layers.state_dict()), list(plain.state_dict()))
+        self.assertIs(type(layers[1:]), nn.ModuleList)
+        self.assertIs(layers[-1], layers.physical(3))
+
+        def run_layer(layer, visit, x):
+            trace.append((layer.idx, visit.visit_id))
+            return x + layer.weight + visit.pass_idx
+
+        for scale in (2, 0):
+            trace = []
+            out = layers.run_loop(
+                torch.tensor(0.0),
+                forward_batch=SimpleNamespace(scale=scale),
+                run_layer=run_layer,
+            )
+            self.assertEqual(out.item(), 3 + scale * 5 + 1)
+            self.assertEqual(trace, [(0, 0), (1, 1), (2, 2), (1, 3), (2, 4), (3, 5)])
+
+    def test_pass_boundaries_are_local_to_each_forward(self):
+        def restart(state, batch):
+            return state + [batch.marker]
+
+        layers = make_layers(
+            1,
+            self._layer_fn,
+            loop_plan=build_loop_plan(1, 0, 1, 3),
+            loop_execution=SequentialLoopExecution(restart),
+        )
+
+        def run(marker):
+            return layers.run_loop(
+                [],
+                forward_batch=SimpleNamespace(marker=marker),
+                run_layer=lambda layer, visit, state: state + [visit.pass_idx],
+            )
+
+        self.assertEqual(run("a"), [0, "a", 1, "a", 2])
+        self.assertEqual(run("b"), [0, "b", 1, "b", 2])
+
+    def test_invalid_pass_cannot_alias_the_last_pass(self):
+        class InvalidPass:
+            def execute(self, *, plan, state, forward_batch, run_pass):
+                return run_pass(state, -1)
+
+        layers = make_layers(
+            1,
+            self._layer_fn,
+            loop_plan=build_loop_plan(1, 0, 1, 2),
+            loop_execution=InvalidPass(),
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid loop pass"):
+            layers.run_loop(
+                None, forward_batch=_batch(), run_layer=lambda *args: self.fail()
+            )
+
+    def test_native_plan_rejects_incompatible_stacks(self):
+        plan = build_loop_plan(4, 1, 3, 2)
+        with self.assertRaisesRegex(ValueError, "training-free"):
+            make_layers(4, self._layer_fn, loop_plan=plan, loop=_loop(_config()))
+        with self.assertRaisesRegex(NotImplementedError, "pipeline"):
+            make_layers(4, self._layer_fn, loop_plan=plan, pp_rank=0, pp_size=2)
+        with self.assertRaisesRegex(ValueError, "depth"):
+            make_layers(3, self._layer_fn, loop_plan=plan)
+        with self.assertRaisesRegex(ValueError, "requires a loop plan"):
+            make_layers(4, self._layer_fn, loop_execution=SequentialLoopExecution())
 
     def test_loop_gives_a_looped_list_with_the_same_names(self):
         plain = make_layers(4, self._layer_fn, prefix="model.layers")

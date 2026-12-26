@@ -15,10 +15,8 @@
 
 Native models call PlannedLayerList.run_loop explicitly. A LoopExecution
 controls the core and a model callback supplies each visit's layer arguments.
-Training-free windows intercept the existing forward as follows.
 
-
-When a loop is configured, ``make_layers`` hands its plain ``nn.ModuleList``
+When a training-free loop is configured, ``make_layers`` hands its plain ``nn.ModuleList``
 to :func:`with_loop_windows`, which returns a :class:`LoopedLayerList` in its
 place if a window lies on this rank. It holds the same physical layers, and
 the model keeps driving them with its own loop::
