@@ -12,17 +12,23 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-def _budget(*, deterministic, free_bytes):
-    """`mqa_logits_budget_bytes` on a stubbed 192 GiB device at
-    mem_fraction_static 0.9, with `free_bytes` reported free; also whether
-    free memory was queried."""
-    total = 192 * 2**30
-    props = types.SimpleNamespace(total_memory=total)
+def _budget(
+    *,
+    deterministic,
+    free_bytes,
+    total_gb=192,
+    mem_fraction_static=0.9,
+    is_integrated=False,
+):
+    """`mqa_logits_budget_bytes` on a stubbed device, with `free_bytes`
+    reported free; also whether free memory was queried."""
+    total = total_gb * 2**30
+    props = types.SimpleNamespace(total_memory=total, is_integrated=is_integrated)
     mem_get_info = mock.Mock(return_value=(free_bytes, total))
     device_module = types.SimpleNamespace(
         get_device_properties=lambda index: props, mem_get_info=mem_get_info
     )
-    schedule = types.SimpleNamespace(mem_fraction_static=0.9)
+    schedule = types.SimpleNamespace(mem_fraction_static=mem_fraction_static)
     exec_config = types.SimpleNamespace(
         deterministic=types.SimpleNamespace(
             enable_deterministic_inference=deterministic
@@ -60,6 +66,57 @@ def test_deterministic_inference_budget_ignores_free_memory():
     ((budget, queried),) = results
     assert not queried
     assert budget == _budget(deterministic=False, free_bytes=64 * 2**30)[0]
+
+
+def test_integrated_gpu_caps_static_and_runtime_budget():
+    """Integrated/unified-memory GPUs share DRAM with the host OS, so both
+    recorded auto-KV reservation (mem_fraction_static=None) and 1M-context
+    prefill chunking must cap the fp32 MQA-logits scratch budget."""
+    cap = mqa_logits_utils.MQA_LOGITS_MAX_BYTES_UMA
+    discrete, _ = _budget(
+        deterministic=False,
+        free_bytes=32 * 2**30,
+        total_gb=128,
+        mem_fraction_static=0.85,
+        is_integrated=False,
+    )
+    uma_roomy, _ = _budget(
+        deterministic=False,
+        free_bytes=32 * 2**30,
+        total_gb=128,
+        mem_fraction_static=0.85,
+        is_integrated=True,
+    )
+    uma_auto_kv, queried_det = _budget(
+        deterministic=True,
+        free_bytes=32 * 2**30,
+        total_gb=128,
+        mem_fraction_static=None,
+        is_integrated=True,
+    )
+    uma_tight, queried_tight = _budget(
+        deterministic=False,
+        free_bytes=64 * 2**20,
+        total_gb=128,
+        mem_fraction_static=0.85,
+        is_integrated=True,
+    )
+
+    assert discrete > cap
+    assert uma_roomy == cap
+    assert uma_auto_kv == cap
+    assert not queried_det
+    assert queried_tight
+    assert uma_tight < cap
+
+    row_bytes = mqa_logits_utils.mqa_logits_row_bytes(1_048_576)
+    assert row_bytes == 4 * 2**20
+    assert (
+        mqa_logits_utils.mqa_logits_rows_per_chunk(
+            num_rows=1024, row_bytes=row_bytes, budget_bytes=uma_roomy
+        )
+        == 64
+    )
 
 
 if __name__ == "__main__":
