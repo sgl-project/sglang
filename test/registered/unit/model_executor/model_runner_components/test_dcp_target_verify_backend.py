@@ -9,6 +9,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.layers.attention import attention_registry as registry  # noqa: E402
 from sglang.srt.layers.attention.cutedsl_mla_backend import (  # noqa: E402
     CuteDslMLABackend,
     CuteDslMLAPrefillBackend,
@@ -82,6 +83,86 @@ class TestDcpTargetVerifyBackend(CustomTestCase):
         _require(hybrid, mode="prefill", dcp=False)
         _require(hybrid, mode="prefill", unified=False)
         _require(hybrid, mode="prefill", algorithm="NONE")
+
+
+def _check_flashinfer(
+    *,
+    prefill="flashinfer",
+    decode="flashinfer",
+    mode="prefill",
+    dcp=True,
+    algorithm="NGRAM",
+    use_mla=True,
+    is_draft_worker=False,
+    stamped=True,
+):
+    runner = SimpleNamespace(
+        use_mla_backend=use_mla,
+        is_draft_worker=is_draft_worker,
+        server_args=SimpleNamespace(),
+        prefill_attention_backend_str=prefill if stamped else None,
+        decode_attention_backend_str=decode if stamped else None,
+    )
+    with (
+        patch.object(
+            registry,
+            "get_parallel",
+            return_value=SimpleNamespace(dcp_enabled=dcp),
+        ),
+        patch.object(
+            registry,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_algorithm=algorithm,
+                speculative_attention_mode=mode,
+            ),
+        ),
+        patch.object(registry, "resolved_view", side_effect=lambda args: args),
+        patch.object(
+            registry,
+            "attention_backends_of",
+            return_value=(prefill, decode),
+        ),
+    ):
+        registry._check_flashinfer_mla_dcp_target_verify(runner)
+
+
+class TestFlashInferMlaDcpTargetVerify(CustomTestCase):
+    def test_flashinfer_mla_dcp_speculative_is_refused(self):
+        # The reported combination: single flashinfer backend, either mode.
+        for mode in ("prefill", "decode"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(
+                    ValueError, "FlashInfer MLA does not support"
+                ):
+                    _check_flashinfer(mode=mode)
+
+    def test_hybrid_verifying_on_another_backend_is_allowed(self):
+        # FlashInfer only on the non-verify side: DCP decode and plain
+        # prefill both work, so these must not be rejected.
+        _check_flashinfer(prefill="flashinfer", decode="cutedsl_mla", mode="decode")
+        _check_flashinfer(prefill="cutedsl_mla", decode="flashinfer", mode="prefill")
+
+    def test_hybrid_verifying_on_flashinfer_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "FlashInfer MLA does not support"):
+            _check_flashinfer(
+                prefill="flashinfer", decode="cutedsl_mla", mode="prefill"
+            )
+        with self.assertRaisesRegex(ValueError, "FlashInfer MLA does not support"):
+            _check_flashinfer(prefill="cutedsl_mla", decode="flashinfer", mode="decode")
+
+    def test_unstamped_runner_falls_back_to_configured_pair(self):
+        with self.assertRaisesRegex(ValueError, "FlashInfer MLA does not support"):
+            _check_flashinfer(stamped=False)
+        _check_flashinfer(
+            prefill="flashinfer", decode="cutedsl_mla", mode="decode", stamped=False
+        )
+
+    def test_only_mla_dcp_speculative_target_runs_are_checked(self):
+        _check_flashinfer(dcp=False)
+        _check_flashinfer(algorithm=None)
+        _check_flashinfer(use_mla=False)
+        _check_flashinfer(is_draft_worker=True)
 
 
 if __name__ == "__main__":
