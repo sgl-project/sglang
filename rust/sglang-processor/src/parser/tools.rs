@@ -115,6 +115,21 @@ pub fn tool_constraint(
         return Ok(None);
     };
     let parser = dynamo_tool_parser_name(parser);
+    if parser == "beam" {
+        if *tool_choice == ToolChoice::Auto
+            && parallel_tool_calls != Some(false)
+            && !tools.iter().any(|t| t.strict.unwrap_or(false))
+        {
+            tool_detector("beam", &tool_values(Some(tools)))
+                .map_err(ProcessorError::InvalidRequest)?;
+            return Ok(None);
+        }
+        return Err(ProcessorError::InvalidRequest(
+            "tool-call parser `beam` does not yet support constrained tool grammars \
+             (parallel_tool_calls=false, strict tools, or forced tool_choice)"
+                .into(),
+        ));
+    }
     let config = get_tool_parser_map()
         .get(parser)
         .ok_or_else(|| format!("tool-call parser `{parser}` is not supported by Dynamo"))?;
@@ -217,16 +232,30 @@ where
     S: Stream<Item = Annotated<CreateChatCompletionStreamResponse>> + Send + 'static,
 {
     let tool_values = tool_values(tools.as_deref());
-    let Some(_) = tool_detector(parser, &tool_values) else {
-        let parser = dynamo_tool_parser_name(parser).to_owned();
-        return Box::pin(apply_tool_calling_jail(
-            Some(parser),
-            tool_choice,
-            tools,
-            uses_tool_call_structural_tag,
-            stream,
-        ));
-    };
+    match tool_detector(parser, &tool_values) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let parser = dynamo_tool_parser_name(parser).to_owned();
+            return Box::pin(apply_tool_calling_jail(
+                Some(parser),
+                tool_choice,
+                tools,
+                uses_tool_call_structural_tag,
+                stream,
+            ));
+        }
+        Err(message) => {
+            return Box::pin(async_stream::stream! {
+                yield Annotated {
+                    data: None,
+                    id: None,
+                    event: None,
+                    comment: None,
+                    error: Some(message),
+                };
+            });
+        }
+    }
     let parser = parser.to_owned();
     Box::pin(async_stream::stream! {
         let mut detectors: HashMap<u32, Box<dyn ToolDetector>> = HashMap::new();
@@ -234,9 +263,11 @@ where
         futures::pin_mut!(stream);
         while let Some(mut item) = stream.next().await {
             for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
-                let detector = detectors
-                    .entry(choice.index)
-                    .or_insert_with(|| tool_detector(&parser, &tool_values).expect("checked"));
+                let detector = detectors.entry(choice.index).or_insert_with(|| {
+                    tool_detector(&parser, &tool_values)
+                        .expect("validated before streaming")
+                        .expect("checked")
+                });
                 let text = match choice.delta.content.take() {
                     Some(ChatCompletionMessageContent::Text(text)) => text,
                     _ => String::new(),
@@ -262,7 +293,10 @@ where
                     });
                     choice.delta.tool_calls = Some(calls.collect());
                 }
-                if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
+                if choice.finish_reason == Some(FinishReason::Stop)
+                    && called.contains(&choice.index)
+                    && !detector.has_incomplete_calls()
+                {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
                 }
             }
@@ -278,7 +312,7 @@ pub async fn parse_tool_calls(
     text: &str,
     tools: Option<&[ToolDefinition]>,
 ) -> Result<(Vec<ToolCallResponse>, Option<String>), String> {
-    let Some(detector) = tool_detector(parser, &tool_values(tools)) else {
+    let Some(detector) = tool_detector(parser, &tool_values(tools))? else {
         let parser = dynamo_tool_parser_name(parser);
         return try_tool_call_parse_aggregate_finalize(text, Some(parser), tools)
             .await

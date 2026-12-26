@@ -493,10 +493,16 @@ pub fn lower_chat(
     }
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
+    if tool_call_parser == Some("beam") && tools.is_some() && !parallel_tool_calls {
+        return Err(Unsupported("tool_grammar"));
+    }
     let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
         (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
-            tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
-            Some((parser.to_owned(), definitions.clone()))
+            match tool_detector(parser, definitions) {
+                Ok(Some(_)) => Some((parser.to_owned(), definitions.clone())),
+                Ok(None) => return Err(Unsupported("tool_parser")),
+                Err(_) => return Err(Unsupported("tool_grammar")),
+            }
         }
         _ => None,
     };
@@ -1257,7 +1263,7 @@ impl ChatResponder {
         }
         let mut calls = Vec::new();
         if let Some((parser, tools)) = tools
-            && let Some(detector) = tool_detector(parser, tools)
+            && let Ok(Some(detector)) = tool_detector(parser, tools)
             && detector.has_tool_call(&text)
         {
             (text, calls) = detector.parse_non_stream(&text);
@@ -1405,7 +1411,9 @@ impl ChatResponder {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector(&tools.0, &tools.1).expect("checked when lowering")
+                tool_detector(&tools.0, &tools.1)
+                    .expect("checked when lowering")
+                    .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
@@ -1509,7 +1517,11 @@ impl ChatResponder {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
                     self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
-                let tool_calls = self.has_tool_calls.contains(&index);
+                let tool_calls = self.has_tool_calls.contains(&index)
+                    && !self
+                        .tool_detectors
+                        .get(&index)
+                        .is_some_and(|d| d.has_incomplete_calls());
                 chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
                     "tool_calls".into()
                 } else {
