@@ -34,6 +34,7 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.spec_sampling_mask import capture_eagle_sampling_mask
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
@@ -801,6 +802,9 @@ def run_eagle_verify(
             accept.accept_lens,
             accept.accept_index,
         )
+        capture_eagle_sampling_mask(
+            batch, logits_output, predict, accept_index, accept_lens
+        )
         if (c := target_worker.model_runner.canary_manager) is not None:
             c.on_verify_accept(
                 logits_output=logits_output,
@@ -843,6 +847,14 @@ def run_eagle_verify(
         accept.tokens,
         accept.accept_lens,
         accept.accept_index,
+    )
+    capture_eagle_sampling_mask(
+        batch,
+        logits_output,
+        predict,
+        accept_index,
+        accept_lens,
+        next_token_logits=logits,
     )
     fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -12,6 +13,7 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
+from sglang.srt.speculative.eagle_utils import is_eagle_sampling_verify_available
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -23,7 +25,8 @@ def validate_spec_sampling_mask_request(
 ) -> Optional[str]:
     """Reject configurations whose committed tokens are not exact samples from
     the captured target distribution."""
-    if not spec_algorithm.is_dflash_family():
+    is_eagle = spec_algorithm.is_eagle() and not spec_algorithm.is_frozen_kv_mtp()
+    if not (spec_algorithm.is_dflash_family() or is_eagle):
         return "return_sampling_mask is not supported with speculative decoding."
 
     if req.sampling_params.min_p > 0:
@@ -35,20 +38,30 @@ def validate_spec_sampling_mask_request(
             "acceptance."
         )
 
-    if spec_algorithm.is_dflash():
+    if spec_algorithm.is_dflash() or is_eagle:
         if (
             get_spec().speculative_accept_threshold_single != 1.0
             or get_spec().speculative_accept_threshold_acc != 1.0
         ):
             return (
-                "return_sampling_mask with DFlash requires acceptance thresholds "
-                "of 1.0."
+                f"return_sampling_mask with {spec_algorithm.name} requires acceptance "
+                "thresholds of 1.0."
             )
+
+    if spec_algorithm.is_dflash():
         # Without the kernel DFlash verifies non-greedy rows by greedy argmax.
         if req.sampling_params.top_k > 1 and not is_dflash_sampling_verify_available():
             return (
                 "return_sampling_mask with non-greedy DFlash decoding requires "
                 "sampling verification support."
+            )
+
+    if is_eagle:
+        # On CPU/XPU (and HIP without rejection sampling) EAGLE forces greedy verify.
+        if req.sampling_params.top_k > 1 and not is_eagle_sampling_verify_available():
+            return (
+                f"return_sampling_mask with non-greedy {spec_algorithm.name} decoding "
+                "requires sampling verification support."
             )
 
     return None
@@ -175,4 +188,50 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             support_logprobs=support_logprobs,
             statuses=statuses,
             num_accept_tokens=num_accept_tokens,
+        )
+
+
+def capture_eagle_sampling_mask(
+    batch,
+    logits_output,
+    predict: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_lens: torch.Tensor,
+    *,
+    next_token_logits: torch.Tensor | None = None,
+) -> None:
+    """Populate ``logits_output.sampling_mask_output`` for EAGLE/EAGLE3/NEXTN verify."""
+    sampling_info = batch.sampling_info
+    if (
+        batch.forward_mode.is_idle()
+        or sampling_info is None
+        or sampling_info.sampling_mask_batch_indices is None
+    ):
+        return
+
+    bs = len(batch.seq_lens)
+    max_accept = accept_index.shape[1]
+    safe_accept_idx = accept_index.long().clamp_min(0)
+    source_logits = (
+        logits_output.next_token_logits
+        if next_token_logits is None
+        else next_token_logits
+    )
+    gathered_logits = source_logits[safe_accept_idx.reshape(-1)]
+    accept_tokens = torch.where(accept_index >= 0, predict[safe_accept_idx], 0)
+    greedy_mask = (
+        None if sampling_info.facts.all_greedy else (sampling_info.top_ks <= 1)
+    )
+    capture = SpeculativeSamplingMaskCapture.from_logits(
+        sampling_info,
+        next_token_logits=gathered_logits,
+        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+        draft_token_num=max_accept,
+        bs=bs,
+        greedy_mask=greedy_mask,
+    )
+    if capture is not None:
+        logits_output.sampling_mask_output = capture.build_output(
+            accept_tokens=accept_tokens,
+            accept_lens=accept_lens,
         )
