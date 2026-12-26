@@ -41,6 +41,10 @@ class FanOutCommunicator(Generic[T]):
         self._result_fan_out: Optional[int] = None
         # Replies from DP ranks at or above this are from retired ranks.
         self._live_senders: Optional[int] = None
+        # Replies still owed to cancelled queueing calls. They carry no
+        # correlation id, so handle_recv discards this many arrivals before
+        # crediting any reply to the next call.
+        self._stale_replies_to_discard = 0
         self._queueing_lock = asyncio.Lock()
 
         assert mode in ["queueing", "watching"]
@@ -71,6 +75,17 @@ class FanOutCommunicator(Generic[T]):
                     await asyncio.sleep(self._STRAGGLER_POLL_S)
                 return result_values
             finally:
+                if obj is not None and not self._result_event.is_set():
+                    # Cancelled (or failed) after dispatch but before every
+                    # reply arrived: the recipients still owe replies, and
+                    # without this debt they would complete the next queued
+                    # call with this call's stale results. A completed call
+                    # owes nothing here -- replies a set_fan_out shrink left
+                    # outstanding are absorbed above, and one that never
+                    # arrives must not eat a fresh reply.
+                    owed = self._result_fan_out - len(self._result_values)
+                    if owed > 0:
+                        self._stale_replies_to_discard += owed
                 self._result_event = self._result_values = None
                 self._result_senders = self._result_fan_out = None
 
@@ -123,6 +138,27 @@ class FanOutCommunicator(Generic[T]):
 
     def handle_recv(self, recv_obj: T, sender: Optional[int] = None):
         if (
+            sender is not None
+            and self._live_senders is not None
+            and sender >= self._live_senders
+        ):
+            # Retired ranks were never counted in the stale-reply debt
+            # (it is measured against the shrunk fan-out), so their replies
+            # must not consume it.
+            logger.debug("Dropping a reply from retired DP rank %d", sender)
+            return
+        if self._stale_replies_to_discard > 0:
+            # A reply owed to a cancelled call, arriving before the next
+            # call's replies on the FIFO transport. Discard it whether or
+            # not the next call has started waiting yet, so the debt is
+            # settled exactly once.
+            self._stale_replies_to_discard -= 1
+            logger.debug(
+                "Dropping stale communicator response from a cancelled call: %s",
+                type(recv_obj).__name__,
+            )
+            return
+        if (
             self._result_values is None
             or self._result_event is None
             or self._result_fan_out is None
@@ -131,13 +167,6 @@ class FanOutCommunicator(Generic[T]):
                 "Dropping communicator response without active waiter: %s",
                 type(recv_obj).__name__,
             )
-            return
-        if (
-            sender is not None
-            and self._live_senders is not None
-            and sender >= self._live_senders
-        ):
-            logger.debug("Dropping a reply from retired DP rank %d", sender)
             return
         self._result_values.append(recv_obj)
         self._result_senders.append(sender)
