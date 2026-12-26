@@ -453,8 +453,8 @@ def _warn_rocm_explicit_fa_on_sdpa() -> None:
 
     if not current_platform.is_rocm():
         return
-    # Same device rule as the ROCm default in ServerArgs: no AITER on gfx1151.
-    if current_platform.is_gfx1151() or importlib.util.find_spec("aiter") is None:
+    # Same device rule as the ROCm default in ServerArgs: no AITER on gfx115x.
+    if current_platform.is_gfx115() or importlib.util.find_spec("aiter") is None:
         hint = "Select torch_sdpa to make the choice explicit."
     else:
         hint = "Select aiter for the ROCm AITER attention kernels."

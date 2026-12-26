@@ -216,6 +216,12 @@ class Platform:
         return False
 
     @classmethod
+    def is_gfx115(cls) -> bool:
+        """True on AMD RDNA 3.5 (gfx115x, e.g. gfx1150, gfx1151). Overridden
+        on RocmPlatform; every other platform is False."""
+        return False
+
+    @classmethod
     def is_cuda_static(cls) -> bool:
         return cls._enum == PlatformEnum.CUDA
 

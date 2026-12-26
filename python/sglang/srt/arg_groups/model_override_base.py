@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import is_mps
+from sglang.srt.utils.device import is_gfx115_supported, is_mps
 
 logger = logging.getLogger(__name__)
 
@@ -459,7 +459,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         ):
             return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
-            return "aiter"
+            # AITER attention is CDNA/wave64. RDNA 3.5 (gfx115x) uses Triton.
+            return "triton" if is_gfx115_supported() else "aiter"
         elif is_mps():
             return "torch_native"
         else:
@@ -484,6 +485,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         elif get_platform().is_sm100:
             return "flashinfer"
         elif get_platform().is_hip:
+            if is_gfx115_supported():
+                return "triton"
             head_num = model_config.get_num_kv_heads(cfg.tp_size)
             # TODO current aiter only support head number 16 or 128 head number
             if head_num == 128 or head_num == 16:

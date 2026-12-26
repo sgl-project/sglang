@@ -106,7 +106,10 @@ def _rank_chunk_padding_loader(weight_loader, *, tp_size: int):
 _is_gfx1250 = is_gfx1250_supported()
 
 if _is_hip:
-    from aiter.ops.triton.quant import dynamic_mxfp4_quant
+    try:
+        from aiter.ops.triton.quant import dynamic_mxfp4_quant
+    except ImportError:
+        dynamic_mxfp4_quant = None
 else:
     dynamic_mxfp4_quant = None
 

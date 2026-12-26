@@ -10,23 +10,14 @@ load time to the ExLlama-shuffled [N, K/8] layout read by the GEMM below.
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.ops.quantization._w4a16_config import skinny_gemm_config
+from sglang.srt.utils import use_gfx115_kernels
 
 GPTQ_TRITON_SUPPORTED_GROUP_SIZES = {-1, 32, 64, 128, 256}
-
-
-@functools.cache
-def _is_gfx1151() -> bool:
-    if not torch.cuda.is_available() or torch.version.hip is None:
-        return False
-    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
-    return arch.startswith("gfx1151")
 
 
 @triton.jit
@@ -212,7 +203,7 @@ def gptq_w4a16_skinny_gemm(
         )
 
     block_m, block_n, block_k, num_warps, num_stages = skinny_gemm_config(
-        m, k, n, use_tuned=effective_group_size == 128 and _is_gfx1151()
+        m, k, n, use_tuned=effective_group_size == 128 and use_gfx115_kernels()
     )
     block_k = min(block_k, effective_group_size)
 

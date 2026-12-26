@@ -7,7 +7,13 @@ from typing import List, Optional, Tuple
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_musa
+from sglang.srt.utils import (
+    is_cuda,
+    is_gfx95_supported,
+    is_gfx115_supported,
+    is_hip,
+    is_musa,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -15,8 +21,10 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_musa = is_musa()
 
-IS_CUSTOM_AR_AVAILABLE = _is_cuda or _is_hip or _is_musa
-IS_QUICK_AR_AVAILABLE = _is_hip
+# gfx115x sgl-kernel builds omit the CDNA-oriented custom/quick all-reduce ops.
+_is_gfx115 = is_gfx115_supported()
+IS_CUSTOM_AR_AVAILABLE = (_is_cuda or _is_hip or _is_musa) and not _is_gfx115
+IS_QUICK_AR_AVAILABLE = _is_hip and not _is_gfx115
 
 try:
     import sgl_kernel.allreduce as _custom_ar

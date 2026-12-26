@@ -12,7 +12,13 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.device import get_device_sm, is_cpu, is_mps, is_sail
+from sglang.srt.utils.device import (
+    get_device_sm,
+    is_cpu,
+    is_gfx115_supported,
+    is_mps,
+    is_sail,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +38,9 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
         elif get_platform().is_xpu:
             overrides["attention_backend"] = "intel_xpu"
         elif get_platform().is_hip:
-            overrides["attention_backend"] = "aiter"
+            overrides["attention_backend"] = (
+                "triton" if is_gfx115_supported() else "aiter"
+            )
         elif not (is_mps() and use_mlx()):
             # Exempt MLX only -- it owns attention in its own runner.  macOS
             # without MLX still falls through to triton and fails fast below,
