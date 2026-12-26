@@ -147,6 +147,8 @@ _EXPORTS: dict[str, str] = {
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
+    "can_use_wan_rmsnorm_silu_cat_pad": "norm.wan_rmsnorm_silu_triton",
+    "wan_rmsnorm_silu_cat_pad": "norm.wan_rmsnorm_silu_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
     "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
@@ -431,6 +433,7 @@ for _symbol in (
     "group_norm_silu_4d",
     "group_norm_silu_rows",
     "wan_rmsnorm_silu",
+    "wan_rmsnorm_silu_cat_pad",
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("wan_norm_silu_post", KernelBackend.JIT)

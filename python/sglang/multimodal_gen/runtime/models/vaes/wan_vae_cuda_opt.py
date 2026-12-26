@@ -3,7 +3,10 @@
 Qwen-Image VAE, which is the Wan 2.1 VAE under other class names).
 
 Fuses every decoder ``WanRMS_norm -> SiLU`` chain into one Triton kernel on
-the channels_last_3d layout. Wrappers are installed once at VAE load and
+the channels_last_3d layout, and on the same gate fuses that kernel with the
+conv-input build of the causal convolution that follows it
+(``FusedWanRMSNormSiLU.cat_pad_input``, first-sight verified bit-exact against
+the two-kernel chain). Wrappers are installed once at VAE load and
 dispatch on a decode-scoped :class:`VaeFastPathGate`: ``quality="lossless"``
 and ``quality="high"`` run the fused kernel (not bitwise-identical to aten,
 hence gated). The ``"exact"`` path preserves aten's normalization reduction
@@ -31,10 +34,13 @@ try:
         can_use_nearest_upsample_nhwc,
         can_use_wan_norm_silu_post,
         can_use_wan_rmsnorm_silu,
+        can_use_wan_rmsnorm_silu_cat_pad,
+        cat_pad_channels_last_3d,
         conv_bias_epilogue,
         nearest_upsample_nhwc,
         wan_norm_silu_post,
         wan_rmsnorm_silu,
+        wan_rmsnorm_silu_cat_pad,
     )
 
     _HAS_TRITON = True
@@ -45,6 +51,10 @@ except ImportError:  # pragma: no cover
 def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     bits = torch.int16 if a.dtype == torch.bfloat16 else torch.int32
     return a.dtype == b.dtype and torch.equal(a.view(bits), b.view(bits))
+
+
+def _pair_bits_equal(a: tuple[torch.Tensor, ...], b: tuple[torch.Tensor, ...]) -> bool:
+    return _bits_equal(a[0], b[0]) and _bits_equal(a[1], b[1])
 
 
 class FusedWanRMSNormSiLU(nn.Module):
@@ -64,6 +74,11 @@ class FusedWanRMSNormSiLU(nn.Module):
         self._sgl_gate = gate
         self._post_gate = BitExactFusionGate(
             "Wan norm+SiLU post-ops", per_signature=True
+        )
+        # Same kernel fused with the following causal conv's input build
+        # (``cat_pad_input``); verified against that two-kernel chain.
+        self._cat_pad_gate = BitExactFusionGate(
+            "Wan norm+SiLU cat-pad", per_signature=True
         )
 
     def forward(
@@ -132,6 +147,73 @@ class FusedWanRMSNormSiLU(nn.Module):
         # WanRMS_norm.forward (channel-first) + SiLU, same ops in the same
         # order, so the off-path stays bit-identical.
         return F.silu(F.normalize(x, dim=1) * self.scale * self.gamma + self.bias)
+
+    def cat_pad_input(
+        self,
+        x: torch.Tensor,
+        padding: tuple[int, ...],
+        cache: torch.Tensor | None,
+        keep_cache_t: int = 0,
+        conv_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+        """``cat_pad_channels_last_3d(self(x, conv_bias), cache, padding,
+        keep_cache_t)`` in one kernel, or ``None`` when the fused path does
+        not apply.
+
+        Only reached when the quality gate turns the Triton RMSNorm+SiLU on
+        (``"lossless"`` / ``"high"``), so the chain it must match bit for bit
+        is that kernel followed by the conv-input build: the fused pass runs
+        the same per-pixel arithmetic and only writes the padded,
+        cache-prefixed conv input (plus the compact next-chunk cache) instead
+        of the normalized frame. Each shape/cache/bias signature is verified
+        once against the chain; a mismatch or launch failure disables the
+        fusion.
+        """
+        if not self._sgl_gate.enabled or torch.compiler.is_compiling():
+            return None
+        bias = self.bias if isinstance(self.bias, torch.Tensor) else None
+        if not can_use_wan_rmsnorm_silu_cat_pad(
+            x, self.gamma, bias, conv_bias, cache, padding, keep_cache_t
+        ):
+            return None
+        sig = (
+            x.device,
+            x.dtype,
+            tuple(x.shape),
+            conv_bias is not None,
+            tuple(padding),
+            keep_cache_t,
+            None if cache is None else int(cache.shape[2]),
+        )
+        if not self._cat_pad_gate.can_attempt(sig):
+            return None
+        verified = self._cat_pad_gate.is_verified(sig)
+        try:
+            out = wan_rmsnorm_silu_cat_pad(
+                x,
+                self.gamma,
+                bias,
+                rms_scale=self.scale,
+                conv_bias=conv_bias,
+                cache=cache,
+                padding=padding,
+                keep_cache_t=keep_cache_t,
+            )
+            if verified:
+                return out
+            ref_y = wan_rmsnorm_silu(
+                x, self.gamma, bias, rms_scale=self.scale, conv_bias=conv_bias
+            )
+            ref = cat_pad_channels_last_3d(ref_y, cache, padding, keep_cache_t)
+        except Exception as exc:
+            self._cat_pad_gate.on_exception(exc, logger=logger)
+            return None
+        if ref is None:
+            return None
+        equal = _pair_bits_equal if keep_cache_t > 0 else _bits_equal
+        return self._cat_pad_gate.accept_or_fallback(
+            out, ref, sig=sig, equal=equal, logger=logger
+        )
 
 
 class GatedChannelsLastUpsample(nn.Module):
