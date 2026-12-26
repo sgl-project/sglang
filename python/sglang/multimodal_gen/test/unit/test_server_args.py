@@ -952,6 +952,23 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         self.assertEqual(server_args.residency_mode("transformer"), COMPONENT_OFFLOAD)
         self.assertEqual(server_args.residency_mode("vae"), COMPONENT_OFFLOAD)
 
+    def test_removed_sampling_flags_are_not_component_overrides(self):
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+
+        parser = FlexibleArgumentParser()
+        SamplingParams.add_cli_args(parser)
+        for argv in (
+            ["--sr-num-steps", "4"],
+            ["--moba-config-path", "a.json"],
+            ["--moba-config-path=a.json"],
+        ):
+            with (
+                self.subTest(argv=argv),
+                self.assertRaisesRegex(SystemExit, "unrecognized arguments"),
+            ):
+                args, unknown = parser.parse_known_args(argv)
+                ServerArgs.from_cli_args(args, unknown)
+
     def test_serve_cli_preserves_config_and_dynamic_unknown_args(self):
         from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
             add_multimodal_gen_serve_args,
