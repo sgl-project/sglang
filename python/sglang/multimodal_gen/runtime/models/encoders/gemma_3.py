@@ -9,6 +9,10 @@ from typing import Any, Iterable, Optional, Set, Tuple
 import torch
 from torch import nn
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
+from sglang.kernels.ops.diffusion.rope.rope_rotate_half_bitexact import (
+    fused_rope_rotate_half_bitexact,
+)
 from sglang.multimodal_gen.configs.models.encoders.base import BaseEncoderOutput
 from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_conditioning
@@ -33,6 +37,12 @@ from sglang.multimodal_gen.runtime.utils.common import add_prefix
 from sglang.srt.models.siglip import SiglipVisionModel
 
 logger = logging.getLogger(__name__)
+
+_GEMMA3_ENCODER_ROPE = BitExactFusionGate("Gemma3 encoder RoPE", per_signature=True)
+
+
+def _rope_pair_equal(fused, eager) -> bool:
+    return torch.equal(fused[0], eager[0]) and torch.equal(fused[1], eager[1])
 
 
 def get_attention_sliding_window_size(config):
@@ -260,30 +270,83 @@ class Gemma3Attention(nn.Module):
             dim=self.head_dim, eps=config.text_config.rms_norm_eps
         )
 
-    def _apply_rotary_pos_emb(self, positions, q, k):
+    def _rope_tables(
+        self, positions: torch.Tensor, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 full-width ``(cos, sin)`` rows for ``positions``.
+
+        Matches the eager chain (``index_select`` -> ``chunk`` -> repeat both
+        halves -> cast to the activation dtype) and depends only on the
+        positions, so all layers sharing a rotary embedding reuse one table.
+        """
         positions_flat = positions.flatten().to(
             device=self.rotary_pos_emb.cos_sin_cache.device, dtype=torch.long
         )
         cos_sin = self.rotary_pos_emb.cos_sin_cache.index_select(0, positions_flat)
         cos, sin = cos_sin.chunk(2, dim=-1)
         # match HF Gemma3: expand half-dim freqs to full head dim before rotate_half
-        cos = torch.cat((cos, cos), dim=-1).to(device=q.device, dtype=q.dtype)
-        sin = torch.cat((sin, sin), dim=-1).to(device=q.device, dtype=q.dtype)
-        cos = cos.unsqueeze(1)
-        sin = sin.unsqueeze(1)
-        num_tokens = positions_flat.shape[0]
+        cos = torch.cat((cos, cos), dim=-1).to(device=device, dtype=dtype)
+        sin = torch.cat((sin, sin), dim=-1).to(device=device, dtype=dtype)
+        return cos.contiguous(), sin.contiguous()
+
+    def _apply_rotary_pos_emb(self, positions, q, k, rope_tables=None):
+        num_tokens = positions.flatten().shape[0]
 
         q = q.reshape(num_tokens, -1, self.head_dim)
         k = k.reshape(num_tokens, -1, self.head_dim)
-        q = q * cos + _rotate_half(q) * sin
-        k = k * cos + _rotate_half(k) * sin
-        return q, k
+
+        def eager():
+            cos, sin = (
+                rope_tables
+                if rope_tables is not None
+                else self._rope_tables(positions, q.device, q.dtype)
+            )
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+            return q * cos + _rotate_half(q) * sin, k * cos + _rotate_half(k) * sin
+
+        if (
+            q.is_cuda
+            and q.dtype is torch.bfloat16
+            and k.dtype is torch.bfloat16
+            and q.is_contiguous()
+            and k.is_contiguous()
+            and self.head_dim % 2 == 0
+        ):
+            cos, sin = (
+                rope_tables
+                if rope_tables is not None
+                else self._rope_tables(positions, q.device, q.dtype)
+            )
+            heads, kv_heads = q.shape[1], k.shape[1]
+            if (
+                cos.dtype is torch.bfloat16
+                and cos.device == q.device
+                and cos.shape == sin.shape == (num_tokens, self.head_dim)
+            ):
+                sig = (q.device, num_tokens, heads, kv_heads, self.head_dim)
+                return _GEMMA3_ENCODER_ROPE.run(
+                    lambda: (
+                        fused_rope_rotate_half_bitexact(
+                            q.view(num_tokens, 1, heads, self.head_dim), cos, sin
+                        ).view(num_tokens, heads, self.head_dim),
+                        fused_rope_rotate_half_bitexact(
+                            k.view(num_tokens, 1, kv_heads, self.head_dim), cos, sin
+                        ).view(num_tokens, kv_heads, self.head_dim),
+                    ),
+                    eager,
+                    sig=sig,
+                    equal=_rope_pair_equal,
+                    logger=logger,
+                )
+        return eager()
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        rope_tables: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -298,7 +361,7 @@ class Gemma3Attention(nn.Module):
         k = self.k_norm(k)
 
         # Apply RoPE
-        q, k = self._apply_rotary_pos_emb(positions, q, k)
+        q, k = self._apply_rotary_pos_emb(positions, q, k, rope_tables)
         q = q.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
         k = k.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
 
@@ -411,6 +474,7 @@ class Gemma3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         attention_mask: torch.Tensor | None = None,
+        rope_tables: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
         # Gemma3 uses "sandwich norm":
@@ -428,6 +492,7 @@ class Gemma3DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             attention_mask=attention_mask,
+            rope_tables=rope_tables,
         )
 
         hidden_states = self.post_attention_layernorm(hidden_states)
@@ -566,15 +631,28 @@ class Gemma3TextModel(nn.Module):
 
         all_hidden_states: tuple[Any, ...] | None = () if output_hidden_states else None
 
+        # One BF16 rope table per distinct rotary embedding, shared by every
+        # layer; the eager path rebuilt the same cos/sin rows in each layer.
+        rope_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for layer in self.layers:
             if all_hidden_states is not None:
                 all_hidden_states += (hidden_states,)
 
+            tables = None
+            if hidden_states.is_cuda and hidden_states.dtype is torch.bfloat16:
+                key = id(layer.self_attn.rotary_pos_emb)
+                tables = rope_tables.get(key)
+                if tables is None:
+                    tables = layer.self_attn._rope_tables(
+                        position_ids, hidden_states.device, hidden_states.dtype
+                    )
+                    rope_tables[key] = tables
             hidden_states, residual = layer(
                 position_ids,
                 hidden_states,
                 residual,
                 attention_mask=attention_mask,
+                rope_tables=tables,
             )
 
         hidden_states = self.norm(hidden_states)
