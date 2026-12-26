@@ -120,11 +120,16 @@ class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
 
             mock_torch.reset_mock()
             with flag.override(True):
-                BuildRingCommitInjectLayout.execute(req_pool_indices=fake_npu, **kwargs)
                 BuildRingCommitInjectLayout.execute(
                     req_pool_indices=fake_cuda, **kwargs
                 )
-            self.assertEqual(mock_triton.call_count, 2)
+            mock_triton.assert_not_called()
+            mock_torch.assert_called_once()
+
+            mock_torch.reset_mock()
+            with flag.override(True):
+                BuildRingCommitInjectLayout.execute(req_pool_indices=fake_npu, **kwargs)
+            mock_triton.assert_called_once()
             mock_torch.assert_not_called()
 
     def test_ring_inject_loc_dispatch_guards(self):

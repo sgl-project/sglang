@@ -427,7 +427,7 @@ class TargetHiddenKvInjector:
         # Prefill also uses this method, with a separate final-position mask.
         if (
             envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.get()
-            and positions.device.type in ("cuda", "npu")
+            and positions.device.type == "npu"
             and final_pos is None
             and commit_lens is not None
             and cache_loc_2d is not None
