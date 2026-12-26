@@ -2463,17 +2463,20 @@ class AiterAttnBackend(AttentionBackend):
         return q_pad
 
     def _resolve_fp8_kv_scale_float(self, layer: RadixAttention, k_descale) -> float:
-        cached = getattr(layer, "_aiter_kv_scale_float", None)
-        if cached is not None:
-            return cached
-        if k_descale is None:
-            val = 1.0
-        elif isinstance(k_descale, torch.Tensor):
-            val = float(k_descale.item())
-        else:
-            val = float(k_descale)
-        layer._aiter_kv_scale_float = val
-        return val
+        if k_descale is None or k_descale is self.k_scale:
+            return 1.0
+        if k_descale is layer.k_scale and layer.k_scale_float is not None:
+            return layer.k_scale_float
+        if (
+            isinstance(k_descale, torch.Tensor)
+            and k_descale.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "AITER MLA needs a host FP8 KV scale before graph capture. "
+                "Run KV scale postprocessing before capturing the graph."
+            )
+        return float(k_descale)
 
     def _resolve_mla_gluon_min_kv_seq_len(self, forward_batch: ForwardBatch) -> int:
         try:
