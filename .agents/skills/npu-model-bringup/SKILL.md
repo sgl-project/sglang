@@ -25,7 +25,7 @@ Use the client's native subagents. **PM chooses whether to inherit history for e
 
 Give each worker **one objective**, its guide section by absolute path, relevant coordinator or container paths, verified target and revision if known, writable scope, test, stop point and applicable constraints below. Do not require rereading the entire skill. Require: **no further delegation; at most 200 words plus evidence paths**, covering outcome, tested scope, blocker and next action. Keep raw outputs in files. Verify the worker ID, result, hashes and a decisive measurement or failure before accepting. Do not redo its investigation.
 
-- PM owns `STATE.md`, `ENDSTATE.md`, `reports/gates.md`, `BOTTLENECKS.md` and final decisions. E0 creates the initial `CONTEXT.md`, then PM owns it. PM runs the S1 collector. Workers write separate `trials/<trial-id>/` subdirectories or explicitly assigned patches. Only PM integrates shared files. Record worker ID, scope, evidence and pending jobs in the checkpoint. Give simple checks to the current owner instead of spawning more workers.
+- PM owns `STATE.md`, `ENDSTATE.md`, `reports/gates.md`, `BOTTLENECKS.md` and final decisions. E0 creates the initial `CONTEXT.md`, then PM owns it. PM runs the S1 collector. Workers write separate trial directories or assigned patches. **Before waiting**, update `current_trial`, `workers`, `in_flight` and `next_action` in the target checkpoint. On completion or failure record the receipt and reconcile live jobs before clearing `in_flight`.
 - Parallelize independent, read-only or CPU tasks within resource limits. **One owner at a time** for a source edit, shared build cache, device set, service, port or AISBench tools directory. Only PM may assign device work. Recheck container ID, mounts, code revision, device health/occupancy and ports before each job. Never reset, preempt, modify the host, shrink the device set silently or touch unrelated tasks. Transfer a live service only by explicit acknowledgement of its PID, group, port, logs and container ID. Closing a worker does not stop a remote job.
 - Use strict SSH and native Docker by ID. No secrets, environment dumps or unapproved checkpoint code. After local installation and verification, MindIE-Agent is **only for KB lookup**. In S1, on failures and before S4/S5 changes, the assigned worker checks MindIE KB plus both coordinator KBs. Record queries, pinned refs, matches and gaps; reuse unchanged evidence.
 - Never lower precision, workload or gates. Ask only for missing required inputs, permission changes, user budget decisions or explicit waivers. Stop at the requested boundary; do not dispatch the next stage early.
@@ -52,7 +52,7 @@ python3 -I -B "$RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --run "$RUN" --o
 
 Resolve `invalid`; follow up only on gaps for `partial`. To recover missing notes from a verified unchanged scan use its original trial and `--resume-summary-sha256 "$SAVED_SHA256"`. No rescan for handoff.
 
-Give **three specialist workers** the same summary, static contract and pinned paths. Run concurrently when possible, otherwise in sequence. No device use or model edits. Each writes separate notes:
+Give **three specialist workers** the same summary, static contract and pinned paths. Run concurrently when possible. No device use or model edits. Each writes findings as they go. Stop when each baseline gap has evidence and a concrete S2 test. Skip duplicate surveys and defer tuning research.
 
 1. **Architecture** — [model contract](references/model-contract.md#follow-up-only-where-needed): text path, loader, quantization, driver and independent reference feasibility.
 2. **Knowledge** — [KB and history](references/model-contract.md#related-prs): actual KB and PR/commit searches, applicable fixes, gaps and boundary tests.
@@ -74,8 +74,8 @@ Use the [official AISBench cases](assets/README.md#adapt-the-scripts) and [scori
 
 | Phase | Every formal request | Strict p95 | Maximize |
 | --- | --- | --- | --- |
-| P only | 16,384 input, 1 output, radix off, cached=0 | TTFT < 6,000 ms | input tokens/s |
-| D only | 16,384 input, 1,024 output, radix on, native single-prefix prewarm, cached=input exactly | TPOT < 20 ms | output tokens/s |
+| P only | ~16K input, 1 output, radix off, cached=0 | TTFT < 6,000 ms | input tokens/s |
+| D only | ~16K input, 1,024 output, radix on, native single-prefix prewarm, cached=actual input | TPOT < 20 ms | output tokens/s |
 
 Run the ready pair first. A partial hit invalidates D, not P. No fabricated counters, combined rates or promotion of incomplete pairs. Joint recommendations require the same deployment and concurrency apart from phase flags.
 

@@ -14,7 +14,7 @@ The architecture worker drafts the model and reference findings in its assigned 
 
 ## Related PRs
 
-The knowledge worker owns the shared lookup. Query the installed MindIE KB by architecture, software revision and precision (`evidence.local.cli` from E0; `kb query`, then `kb explain` on one pinned ref). Search both coordinator checkouts with `git grep` and record conditions, applicable hits, failures and `knowledge_gap` entries. Give PM your own trial note to index in `KNOWLEDGE_LOG.md`. No host registration or remote MindIE commands.
+The knowledge worker owns KB and PR lookup. Search both coordinator checkouts with `git grep -il` first, then read only relevant sections. Use E0 `evidence.local.cli` for `kb query --navigation-only` and `kb explain` on one pinned ref. On `KB_TOKEN_BUDGET_TOO_SMALL`, use the reported `minimum_tokens` if in scope or record the gap. Check the inner JSON status and any spill, not just shell exit. Save each finding, conditions, failures and misses to your trial note for `KNOWLEDGE_LOG.md`; do not duplicate the operator ABI survey.
 
 Choose a public model family or a generic architecture/feature name on the coordinator. Keep internal names, paths, logs and checkpoint data out of the query. Under local-only restrictions add `--local-only` to skip GitHub entirely.
 

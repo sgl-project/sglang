@@ -4,7 +4,7 @@ Read this during S1 CONTRACT and before kernel work in S2, S4 or S5. Do not assu
 
 ## Operator worker output
 
-Draft your assigned rows under the trial directory for PM to integrate into `OPERATOR_CATALOG.md`. In S1 start from the collector's static facts and the pinned text path, not a presumed final architecture. Mark open assumptions. Reuse the knowledge worker's lookup; focus on the operator-specific sources and installed ABI. Only PM reconciles the three analyses. Do not run device tests in S1.
+In S1, group repeated layers by implementation and precision. Draft one row per distinct text path in your trial directory, with installed ABI, assumptions and the smallest unresolved test. Knowledge owns KB and PR lookup; use its notes when available, do not repeat that search or wait for it. Defer speculative and performance-only alternatives to S4/S5. No device tests in S1. PM integrates the rows into `OPERATOR_CATALOG.md`.
 
 ### 1. Derive required operations from the contract
 
