@@ -1420,6 +1420,22 @@ def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
     return major, minor
 
 
+@lru_cache(maxsize=1)
+def get_xpu_arch() -> Optional[str]:
+    """The sgl-kernel-xpu backend this XPU loads: "xe2" (BMG), "xe3p" (CRI) or None."""
+    if not is_xpu():
+        return None
+    try:
+        from sgl_kernel import is_xe2_arch, is_xe3_arch
+
+        if is_xe2_arch():
+            return "xe2"
+        return "xe3p" if is_xe3_arch() else None
+    except (ImportError, RuntimeError):
+        # sgl_kernel has no build for this architecture, or predates these probes.
+        return None
+
+
 def get_compiler_backend(mode=None) -> str:
     # OOT platforms provide their own compile backend.
     if current_platform.is_out_of_tree():
