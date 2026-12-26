@@ -63,7 +63,7 @@ from sglang.srt.configs.loop_plan import LoopPlan
 from sglang.srt.layers.utils.looped_layers import (
     LayerCallContract,
     LoopWindow,
-    RunLoopPass,
+    RunPass,
     loopable_call_contract,
     plan_local_windows,
 )
@@ -215,7 +215,7 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
         plan: LoopPlan,
         state: torch.Tensor,
         forward_batch: ForwardBatch,
-        run_pass: RunLoopPass[torch.Tensor],
+        run_pass: RunPass[torch.Tensor],
     ) -> torch.Tensor:
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 

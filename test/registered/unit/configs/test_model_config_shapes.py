@@ -48,7 +48,7 @@ class TestModelConfigShapes(CustomTestCase):
         return model_config
 
     def test_expanded_attention_depth_is_counted_once(self):
-        """A full-stack target needs one KV slot per visit with either wrapper range."""
+        """A full-stack target needs one KV slot per step with either wrapper range."""
         from sglang.srt.model_executor.model_runner_components.layer_setup import (
             resolve_layer_indices,
         )

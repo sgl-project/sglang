@@ -594,18 +594,18 @@ class Inkling2CausalLLM(nn.Module):
             if layer.controllers is not None and layer.controller_weights is None:
                 layer.controller_weights = stack_controller_weights(layer.controllers)
 
-    def _capture(self, captures, visit, state):
-        if captures is not None and visit in self.layers_to_capture:
+    def _capture(self, captures, step_id, state):
+        if captures is not None and step_id in self.layers_to_capture:
             captures.append(state.partial.to(self.lm_head.weight.dtype))
 
     def _run_loop(self, state, positions, forward_batch, captures):
-        def run_layer(layer, visit, loop_state):
-            self._capture(captures, visit.visit_id, loop_state.residual)
+        def run_layer(layer, step, loop_state):
+            self._capture(captures, step.step_id, loop_state.residual)
             layer(
                 loop_state.residual,
                 positions,
                 forward_batch,
-                pass_idx=visit.pass_idx,
+                pass_idx=step.pass_idx,
                 messages=loop_state.messages,
             )
             return loop_state
@@ -649,9 +649,9 @@ class Inkling2ForConditionalGeneration(nn.Module):
             config.text_config,
             quant_config,
         )
-        # Conv states are kept per layer visit, so the runner's layer range spans
-        # every visit even when looped passes share their KV cache layers.
-        self.start_layer, self.end_layer = 0, config.text_config.num_layer_visits
+        # Conv states are kept per layer step, so the runner's layer range spans
+        # every step even when looped passes share their KV cache layers.
+        self.start_layer, self.end_layer = 0, config.text_config.num_layer_steps
         self.llm = (
             None
             if self.encoder_only
@@ -724,16 +724,16 @@ class Inkling2ForConditionalGeneration(nn.Module):
         return self.llm is not None and bool(self.llm.layers_to_capture)
 
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
-        num_visits = self.llm.config.num_layer_visits
+        num_steps = self.llm.config.num_layer_steps
         if (
             not layer_ids
             or layer_ids != sorted(set(layer_ids))
             or layer_ids[0] < 0
-            or layer_ids[-1] != num_visits
+            or layer_ids[-1] != num_steps
         ):
             raise ValueError(
-                "Inkling2 draft feature layer visits must be sorted, unique, and end "
-                f"with {num_visits}, the post-final-norm hidden state, got {layer_ids}"
+                "Inkling2 draft feature layer steps must be sorted, unique, and end "
+                f"with {num_steps}, the post-final-norm hidden state, got {layer_ids}"
             )
         self.llm.layers_to_capture = list(layer_ids)
 

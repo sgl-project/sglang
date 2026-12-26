@@ -14,7 +14,7 @@
 """Execute native decoder plans and training-free loop windows.
 
 Native models call LoopedLayerList.run_loop explicitly. A LoopExecution
-controls the core and a model callback supplies each visit's layer arguments.
+controls the core and a model callback supplies each step's layer arguments.
 
 When a training-free loop is configured, ``make_layers`` hands its plain ``nn.ModuleList``
 to :func:`with_loop_windows`, which returns a :class:`LoopedLayerList` in its
@@ -58,13 +58,13 @@ from typing import (
 import msgspec
 import torch
 
-from sglang.srt.configs.loop_plan import LayerVisit, LoopPlan, build_loop_plan
+from sglang.srt.configs.loop_plan import LayerStep, LoopPlan, build_loop_plan
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 _State = TypeVar("_State")
-RunLoopPass = Callable[[_State, int], _State]
+RunPass = Callable[[_State, int], _State]
 
 
 class LoopExecution(Protocol[_State]):
@@ -81,11 +81,11 @@ class LoopExecution(Protocol[_State]):
         plan: LoopPlan,
         state: _State,
         forward_batch: ForwardBatch,
-        run_pass: RunLoopPass[_State],
+        run_pass: RunPass[_State],
     ) -> _State: ...
 
 
-class SequentialLoopExecution(Generic[_State]):
+class SequentialExecution(Generic[_State]):
     """Run every pass once, optionally transforming the state between passes."""
 
     def __init__(
@@ -99,7 +99,7 @@ class SequentialLoopExecution(Generic[_State]):
         plan: LoopPlan,
         state: _State,
         forward_batch: ForwardBatch,
-        run_pass: RunLoopPass[_State],
+        run_pass: RunPass[_State],
     ) -> _State:
         for pass_idx in range(plan.num_passes):
             if pass_idx and self.between_passes is not None:
@@ -117,7 +117,7 @@ class LoopWindow(msgspec.Struct, frozen=True, kw_only=True):
     hands_off_to_pp: bool = False
 
 
-class WindowBuilder(Protocol):
+class LoopWindowBuilder(Protocol):
     """Supply the call contract and bind a policy per local window."""
 
     @property
@@ -214,7 +214,7 @@ def plan_local_windows(
 
 def with_loop_windows(
     modules: torch.nn.ModuleList,
-    loop: WindowBuilder,
+    loop: LoopWindowBuilder,
     *,
     num_hidden_layers: int,
     start_layer: int,
@@ -241,7 +241,7 @@ def with_loop_windows(
                 plan=build_loop_plan(width, 0, width, 1),
                 execution=loop.bind_window(window),
                 offset=window.start,
-                calls=_LayerCalls(
+                calls=_LayerCallAdapter(
                     _window_signature(modules, window),
                     loop.should_loop,
                     loop.contract,
@@ -286,8 +286,8 @@ def _window_signature(
     return _CallSignature(signatures.pop())
 
 
-class _LayerCalls(msgspec.Struct, frozen=True):
-    """Adapt the original decoder call signature to the per-visit callback."""
+class _LayerCallAdapter(msgspec.Struct, frozen=True):
+    """Adapt the original decoder call signature to the per-step callback."""
 
     signature: _CallSignature
     should_loop: Callable[[ForwardBatch], bool]
@@ -311,14 +311,14 @@ class _LayerCalls(msgspec.Struct, frozen=True):
             # The window ran whole at its first call site.
             return hidden_states
 
-        def run_layer(layer, visit, state):
+        def run_layer(layer, step, state):
             call_args, call_kwargs = self.signature.with_hidden_states(
                 args, kwargs, state
             )
             output = layer(*call_args, **call_kwargs)
             if isinstance(output, (tuple, list)):
                 raise NotImplementedError(
-                    f"layer {loop.offset + visit.layer_id} returned a {type(output).__name__}; "
+                    f"layer {loop.offset + step.layer_id} returned a {type(output).__name__}; "
                     "a looped layer must return only its hidden states"
                 )
             return output
@@ -345,13 +345,13 @@ class BoundLoop(msgspec.Struct, Generic[_State], frozen=True):
 
     plan: LoopPlan
     execution: LoopExecution[_State] = msgspec.field(
-        default_factory=SequentialLoopExecution
+        default_factory=SequentialExecution
     )
     offset: int = 0
-    calls: _LayerCalls | None = None
+    calls: _LayerCallAdapter | None = None
 
     @property
-    def depth(self) -> int:
+    def physical_depth(self) -> int:
         return len(self.plan.prelude) + len(self.plan.passes[0]) + len(self.plan.coda)
 
     def run(
@@ -360,28 +360,28 @@ class BoundLoop(msgspec.Struct, Generic[_State], frozen=True):
         state: _State,
         *,
         forward_batch: ForwardBatch,
-        run_layer: Callable[[torch.nn.Module, LayerVisit, _State], _State],
+        run_layer: Callable[[torch.nn.Module, LayerStep, _State], _State],
     ) -> _State:
         """Run the prelude and coda once around the policy-controlled core."""
         plan = self.plan
 
-        def run_visits(state, visits):
-            for visit in visits:
+        def run_steps(state, steps):
+            for step in steps:
                 state = run_layer(
-                    stack.physical(self.offset + visit.layer_id), visit, state
+                    stack.physical(self.offset + step.layer_id), step, state
                 )
             return state
 
         def run_pass(state, pass_idx):
             if type(pass_idx) is not int or not 0 <= pass_idx < plan.num_passes:
                 raise ValueError(f"Invalid loop pass {pass_idx}")
-            return run_visits(state, plan.passes[pass_idx])
+            return run_steps(state, plan.passes[pass_idx])
 
-        state = run_visits(state, plan.prelude)
+        state = run_steps(state, plan.prelude)
         state = self.execution.execute(
             plan=plan, state=state, forward_batch=forward_batch, run_pass=run_pass
         )
-        return run_visits(state, plan.coda)
+        return run_steps(state, plan.coda)
 
 
 class LoopedLayerList(torch.nn.ModuleList, Generic[_State]):
@@ -406,12 +406,16 @@ class LoopedLayerList(torch.nn.ModuleList, Generic[_State]):
             if isinstance(loop.execution, torch.nn.Module):
                 raise TypeError("Loop execution must be a non-module policy")
             if loop.calls is None:
-                if len(self._loops) != 1 or loop.offset or loop.depth != len(layers):
+                if (
+                    len(self._loops) != 1
+                    or loop.offset
+                    or loop.physical_depth != len(layers)
+                ):
                     raise ValueError(
                         "An explicit loop plan must match the full stack depth"
                     )
                 continue
-            end = loop.offset + loop.depth
+            end = loop.offset + loop.physical_depth
             if loop.offset < 0 or end > len(layers):
                 raise ValueError("Loop range exceeds the physical stack")
             for index in range(loop.offset, end):
@@ -427,9 +431,9 @@ class LoopedLayerList(torch.nn.ModuleList, Generic[_State]):
         state: _State,
         *,
         forward_batch: ForwardBatch,
-        run_layer: Callable[[torch.nn.Module, LayerVisit, _State], _State],
+        run_layer: Callable[[torch.nn.Module, LayerStep, _State], _State],
     ) -> _State:
-        """Drive an explicit plan using the model's per-visit invocation."""
+        """Drive an explicit plan using the model's per-step invocation."""
         if self._window_of:
             raise RuntimeError("Window loops run through layer indexing")
         return self._loops[0].run(
@@ -499,11 +503,11 @@ __all__ = [
     "LayerCallContract",
     "LayerCallSite",
     "LoopExecution",
-    "RunLoopPass",
-    "SequentialLoopExecution",
+    "RunPass",
+    "SequentialExecution",
     "LoopWindow",
     "LoopedLayerList",
-    "WindowBuilder",
+    "LoopWindowBuilder",
     "loopable_call_contract",
     "plan_local_windows",
     "with_loop_windows",

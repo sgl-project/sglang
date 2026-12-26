@@ -28,7 +28,7 @@ from sglang.srt.layers.utils.looped_layers import (
     LayerCallContract,
     LayerCallSite,
     LoopedLayerList,
-    SequentialLoopExecution,
+    SequentialExecution,
     loopable_call_contract,
     plan_local_windows,
     with_loop_windows,
@@ -629,7 +629,7 @@ class TestLayerList(CustomTestCase):
         trace = layers.run_loop(
             [],
             forward_batch=_batch(),
-            run_layer=lambda layer, visit, state: state + [(layer.idx, visit.pass_idx)],
+            run_layer=lambda layer, step, state: state + [(layer.idx, step.pass_idx)],
         )
         self.assertEqual(trace, [(0, 0), (1, 0), (2, 0), (1, 1), (2, 1), (3, 0)])
         with self.assertRaisesRegex(ValueError, "full stack depth"):
@@ -949,9 +949,9 @@ class TestMakeLayers(CustomTestCase):
         self.assertIs(type(layers[1:]), nn.ModuleList)
         self.assertIs(layers[-1], layers.physical(3))
 
-        def run_layer(layer, visit, x):
-            trace.append((layer.idx, visit.visit_id))
-            return x + layer.weight + visit.pass_idx
+        def run_layer(layer, step, x):
+            trace.append((layer.idx, step.step_id))
+            return x + layer.weight + step.pass_idx
 
         for scale in (2, 0):
             trace = []
@@ -1018,16 +1018,14 @@ class TestMakeLayers(CustomTestCase):
         layers = make_layers(
             1,
             self._layer_fn,
-            loop=BoundLoop(
-                build_loop_plan(1, 0, 1, 3), SequentialLoopExecution(restart)
-            ),
+            loop=BoundLoop(build_loop_plan(1, 0, 1, 3), SequentialExecution(restart)),
         )
 
         def run(marker):
             return layers.run_loop(
                 [],
                 forward_batch=SimpleNamespace(marker=marker),
-                run_layer=lambda layer, visit, state: state + [visit.pass_idx],
+                run_layer=lambda layer, step, state: state + [step.pass_idx],
             )
 
         self.assertEqual(run("a"), [0, "a", 1, "a", 2])

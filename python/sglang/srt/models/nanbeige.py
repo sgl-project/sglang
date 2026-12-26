@@ -30,7 +30,7 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
-from sglang.srt.layers.utils.looped_layers import BoundLoop, SequentialLoopExecution
+from sglang.srt.layers.utils.looped_layers import BoundLoop, SequentialExecution
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -166,7 +166,7 @@ class NanbeigeAttention(nn.Module):
         )
 
         self.attn = nn.ModuleList()
-        for pass_idx in range(len(plan.passes)):
+        for pass_idx in range(plan.num_passes):
             self.attn.append(
                 RadixAttention(
                     self.num_heads,
@@ -320,7 +320,7 @@ class NanbeigeModel(nn.Module):
             stage_facts=partial(decoder_layer_type.stage_facts, config),
             loop=BoundLoop(
                 self.loop_plan,
-                SequentialLoopExecution(
+                SequentialExecution(
                     between_passes=partial(
                         residual_batch.restart_pass,
                         norm=None if config.skip_loop_final_norm else norm,
@@ -354,14 +354,14 @@ class NanbeigeModel(nn.Module):
 
         aux_hidden_states = AuxHiddenStateList()
 
-        def run_layer(layer, visit, hidden_states):
+        def run_layer(layer, step, hidden_states):
             return layer(
                 positions,
                 hidden_states,
                 forward_batch,
-                visit.pass_idx,
+                step.pass_idx,
                 capture_output=aux_hidden_states.capture
-                if visit.visit_id in self.layers_to_capture
+                if step.step_id in self.layers_to_capture
                 else None,
             )
 
@@ -371,13 +371,13 @@ class NanbeigeModel(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
-        # The final visit has no successor to capture its output on entry.
+        # The final step has no successor to capture its output on entry.
         hidden_states = residual_batch.final_norm(
             hidden_states,
             forward_batch,
             self.norm,
             capture=aux_hidden_states.capture
-            if self.loop_plan.num_visits in self.layers_to_capture
+            if self.loop_plan.num_steps in self.layers_to_capture
             else None,
             skip_empty=True,
         )

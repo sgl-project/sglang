@@ -118,14 +118,14 @@ def _resolve_capture_only_aux_hidden_state(
 
 
 def _capture_depth(model_config: ModelConfig) -> int | None:
-    """Capture IDs index visits, even when passes share KV slots."""
+    """Capture IDs index steps, even when passes share KV slots."""
     text = model_config.hf_text_config
     depth = getattr(text, "num_hidden_layers", None)
     if depth is None:
         return None
     builder = get_full_stack_loop_builder(model_config.hf_config.architectures)
     plan = builder(text) if builder is not None else getattr(text, "loop_plan", None)
-    return plan.num_visits if isinstance(plan, LoopPlan) else int(depth)
+    return plan.num_steps if isinstance(plan, LoopPlan) else int(depth)
 
 
 def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> None:

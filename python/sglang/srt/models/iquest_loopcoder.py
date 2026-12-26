@@ -179,7 +179,7 @@ class LoopCoderAttention(nn.Module):
         )
 
         self.attn = nn.ModuleList()
-        for pass_idx in range(len(plan.passes)):
+        for pass_idx in range(plan.num_passes):
             sliding_window = -1 if pass_idx == 0 else window
             self.attn.append(
                 RadixAttention(
@@ -363,12 +363,10 @@ class IQuestLoopCoderModel(nn.Module):
         else:
             hidden_states = self.embed_tokens(input_ids)
 
-        def run_layer(layer, visit, hidden_states):
-            gate_proj = (
-                self.gate_projections[visit.layer_id] if visit.pass_idx else None
-            )
+        def run_layer(layer, step, hidden_states):
+            gate_proj = self.gate_projections[step.layer_id] if step.pass_idx else None
             return layer(
-                positions, hidden_states, forward_batch, visit.pass_idx, gate_proj
+                positions, hidden_states, forward_batch, step.pass_idx, gate_proj
             )
 
         hidden_states = self.layers.run_loop(
@@ -409,7 +407,7 @@ class IQuestLoopCoderForCausalLM(nn.Module):
 
     @staticmethod
     def sliding_layer_window_size(config):
-        if len(build_iquest_loop_plan(config).passes) > 1:
+        if build_iquest_loop_plan(config).num_passes > 1:
             return _loop_window(config)
         return None
 

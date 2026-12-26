@@ -24,7 +24,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.looped_layers import (
     BoundLoop,
     LoopedLayerList,
-    WindowBuilder,
+    LoopWindowBuilder,
     with_loop_windows,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -45,7 +45,7 @@ def make_layers(
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
     kv_source_layers: Optional[Sequence[int]] = None,
-    loop: BoundLoop | WindowBuilder | None = None,
+    loop: BoundLoop | LoopWindowBuilder | None = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make a list of layers with the given layer function.
 
@@ -60,7 +60,7 @@ def make_layers(
     terminal read when it is not a plain final norm (see layer_stack).
 
     Pass a BoundLoop for explicit execution over the full stack or a
-    WindowBuilder for indexed execution on this rank's local windows.
+    LoopWindowBuilder for indexed execution on this rank's local windows.
     Ranks without a local window keep a plain module list.
     """
     # circular imports
@@ -140,7 +140,7 @@ def make_pp_layers(
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
     kv_source_layers: Optional[Sequence[int]] = None,
-    loop: BoundLoop | WindowBuilder | None = None,
+    loop: BoundLoop | LoopWindowBuilder | None = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 

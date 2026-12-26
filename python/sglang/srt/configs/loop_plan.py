@@ -20,10 +20,10 @@ from typing import Any
 import msgspec
 
 
-class LayerVisit(msgspec.Struct, frozen=True):
-    """One execution of a physical layer, numbered in forward order."""
+class LayerStep(msgspec.Struct, frozen=True):
+    """One planned execution of a physical layer, numbered in forward order."""
 
-    visit_id: int
+    step_id: int
     layer_id: int
     pass_idx: int
 
@@ -31,18 +31,18 @@ class LayerVisit(msgspec.Struct, frozen=True):
 class LoopPlan(msgspec.Struct, frozen=True):
     """Execution order and the unshared state layout for a repeated decoder core."""
 
-    prelude: tuple[LayerVisit, ...]
-    passes: tuple[tuple[LayerVisit, ...], ...]
-    coda: tuple[LayerVisit, ...]
-    layer_ids_by_slot: tuple[int, ...]
+    prelude: tuple[LayerStep, ...]
+    passes: tuple[tuple[LayerStep, ...], ...]
+    coda: tuple[LayerStep, ...]
+    slot_to_layer: tuple[int, ...]
 
     @property
     def num_passes(self) -> int:
         return len(self.passes)
 
     @property
-    def num_visits(self) -> int:
-        return len(self.layer_ids_by_slot)
+    def num_steps(self) -> int:
+        return len(self.slot_to_layer)
 
     def state_slot(self, layer_id: int, pass_idx: int) -> int:
         """Keep first-pass and coda slots at their checkpoint indices."""
@@ -53,7 +53,7 @@ class LoopPlan(msgspec.Struct, frozen=True):
         if pass_idx == 0:
             return layer_id
         offset = layer_id - core[0].layer_id
-        if not (0 < pass_idx < len(self.passes) and 0 <= offset < len(core)):
+        if not (0 < pass_idx < self.num_passes and 0 <= offset < len(core)):
             raise ValueError(f"Invalid layer {layer_id} on pass {pass_idx}")
         return depth + (pass_idx - 1) * len(core) + offset
 
@@ -68,18 +68,16 @@ def build_loop_plan(
             f"Invalid loop [{core_start}, {core_end}) x {num_passes} at depth {depth}"
         )
     core = tuple(range(core_start, core_end))
-    prelude = tuple(LayerVisit(i, i, 0) for i in range(core_start))
+    prelude = tuple(LayerStep(i, i, 0) for i in range(core_start))
     passes = tuple(
         tuple(
-            LayerVisit(layer_id + pass_idx * len(core), layer_id, pass_idx)
+            LayerStep(layer_id + pass_idx * len(core), layer_id, pass_idx)
             for layer_id in core
         )
         for pass_idx in range(num_passes)
     )
     extra_layers = core * (num_passes - 1)
-    coda = tuple(
-        LayerVisit(i + len(extra_layers), i, 0) for i in range(core_end, depth)
-    )
+    coda = tuple(LayerStep(i + len(extra_layers), i, 0) for i in range(core_end, depth))
     return LoopPlan(prelude, passes, coda, tuple(range(depth)) + extra_layers)
 
 
