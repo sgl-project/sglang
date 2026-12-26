@@ -30,6 +30,7 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
+from sglang.srt.layers.utils.looped_layers import SequentialLoopExecution
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -315,13 +316,19 @@ class NanbeigeModel(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(decoder_layer_type.stage_facts, config),
+            loop_plan=build_nanbeige_loop_plan(config),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
-        self.loop_plan = build_nanbeige_loop_plan(config)
+        self.layers.execution = SequentialLoopExecution(
+            between_passes=partial(
+                residual_batch.restart_pass,
+                norm=None if config.skip_loop_final_norm else self.norm,
+            )
+        )
         # For EAGLE3 / DFLASH: capture *before* unrolled layer id (ids already +1'd).
         self.layers_to_capture = []
 
@@ -346,23 +353,21 @@ class NanbeigeModel(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        for pass_idx, visits in enumerate(self.loop_plan.passes):
-            if pass_idx:
-                hidden_states = residual_batch.restart_pass(
-                    hidden_states,
-                    forward_batch,
-                    norm=None if self.config.skip_loop_final_norm else self.norm,
-                )
-            for visit in visits:
-                hidden_states = self.layers[visit.layer_id](
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    pass_idx,
-                    capture_output=aux_hidden_states.capture
-                    if visit.visit_id in self.layers_to_capture
-                    else None,
-                )
+
+        def run_layer(layer, visit, hidden_states):
+            return layer(
+                positions,
+                hidden_states,
+                forward_batch,
+                visit.pass_idx,
+                capture_output=aux_hidden_states.capture
+                if visit.visit_id in self.layers_to_capture
+                else None,
+            )
+
+        hidden_states = self.layers.run_loop(
+            hidden_states, forward_batch=forward_batch, run_layer=run_layer
+        )
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
@@ -372,7 +377,7 @@ class NanbeigeModel(nn.Module):
             forward_batch,
             self.norm,
             capture=aux_hidden_states.capture
-            if self.loop_plan.num_visits in self.layers_to_capture
+            if self.layers.loop_plan.num_visits in self.layers_to_capture
             else None,
             skip_empty=True,
         )
