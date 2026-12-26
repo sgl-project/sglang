@@ -597,6 +597,28 @@ class SWAPrefillBudget(PrefillBudget):
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+        self._locked_window_tokens = 0
+        self._post_lock_window_evictable: int | None = None
+
+    @contextmanager
+    def lock_prefix(self, last_node):
+        evictable_before = 0 if self.req_ring else self._window_evictable()
+        prev_locked = self._locked_window_tokens
+        prev_evictable = self._post_lock_window_evictable
+        lock = self.tree_cache.lock(last_node)
+        try:
+            evictable_after = 0 if self.req_ring else self._window_evictable()
+            self._locked_window_tokens = prev_locked + max(
+                0, evictable_before - evictable_after
+            )
+            self._post_lock_window_evictable = (
+                None if self.req_ring else evictable_after
+            )
+            yield
+        finally:
+            self._locked_window_tokens = prev_locked
+            self._post_lock_window_evictable = prev_evictable
+            self.tree_cache.unlock(lock)
 
     def _can_write_tokens(self, need: int) -> bool:
         return super()._can_write_tokens(need) and self.remaining_window_tokens >= need
@@ -631,13 +653,19 @@ class SWAPrefillBudget(PrefillBudget):
             + self._tail_credit()
         )
 
-    @property
-    def remaining_window_tokens(self):
-        evictable = 0 if self.req_ring else self._window_evictable()
+    def _remaining_window_tokens(self, evictable: int | None = None):
+        if self.req_ring:
+            evictable = 0
+        elif evictable is None:
+            evictable = self._window_evictable()
         global_swa_available_size = self.allocator.swa_available_size()
         if is_cp_sharded_padded():
             global_swa_available_size = from_cp_sharded(global_swa_available_size)
         return global_swa_available_size + evictable - self.swa_offset
+
+    @property
+    def remaining_window_tokens(self):
+        return self._remaining_window_tokens()
 
     def swa_tokens(
         self,
@@ -665,7 +693,9 @@ class SWAPrefillBudget(PrefillBudget):
     def swa_never_fits(self, extend_input_len, max_new_tokens, **kwargs):
         needed = self.swa_tokens(extend_input_len, max_new_tokens, **kwargs)
         size_swa = self._window_capacity()
-        return needed > size_swa if self.req_ring else needed >= size_swa
+        if self.req_ring:
+            return needed > size_swa
+        return needed >= max(0, size_swa - self._locked_window_tokens)
 
     def _chunk_cap(
         self,
@@ -673,13 +703,16 @@ class SWAPrefillBudget(PrefillBudget):
         window_host_hit_lengths=None,
         *,
         prefix_tokens=None,
+        remaining_window_tokens=None,
     ):
         # Only the sliding window stays locked between chunks, so a smaller
         # chunk can bound the transient SWA footprint of a longer prompt.
         headroom = self.swa_tokens(
             0, max_new_tokens, window_host_hit_lengths=window_host_hit_lengths
         )
-        cap = int(self.remaining_window_tokens) - headroom
+        if remaining_window_tokens is None:
+            remaining_window_tokens = self.remaining_window_tokens
+        cap = int(remaining_window_tokens) - headroom
         cap = max(0, cap // self.page_size * self.page_size)
         if is_cp_sharded_padded() and cap > 0:
             # Keep SWA availability at the caller; the helper only aligns tokens.
@@ -721,11 +754,10 @@ class SWAPrefillBudget(PrefillBudget):
             chunk_limit=chunk_limit,
             window_host_hit_lengths=window_host_hit_lengths,
         )
-        fits = (
-            needed <= self.remaining_window_tokens
-            if self.req_ring
-            else needed < self.remaining_window_tokens
-        )
+        post_lock_evictable = self._post_lock_window_evictable
+        self._post_lock_window_evictable = None
+        remaining = self._remaining_window_tokens(post_lock_evictable)
+        fits = needed <= remaining if self.req_ring else needed < remaining
         if fits:
             return True, chunk_limit
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
@@ -741,6 +773,7 @@ class SWAPrefillBudget(PrefillBudget):
                 max_new_tokens,
                 window_host_hit_lengths,
                 prefix_tokens=prefix_tokens,
+                remaining_window_tokens=remaining,
             )
             # A retry can change a match, release pages, or restore a
             # smaller host prefix. Only a fresh request at full capacity
@@ -751,7 +784,7 @@ class SWAPrefillBudget(PrefillBudget):
                 and not self.req_ring
                 and prefix_tokens == 0
                 and not _single_window_tokens(window_host_hit_lengths)
-                and self.remaining_window_tokens == self._window_capacity()
+                and remaining == self._window_capacity()
             )
             if chunk_align:
                 # A cap below the truncation alignment would cut the chunk

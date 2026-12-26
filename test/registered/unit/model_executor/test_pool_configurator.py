@@ -1464,5 +1464,600 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 self.assertEqual(smaller.max_total_num_tokens, tokens - page)
 
 
+class TestHybridSWADefaultFloor(CustomTestCase):
+    BUDGET_5090 = 5_693_882_368
+
+    def _make_inkling_runner(
+        self,
+        *,
+        explicit_ratio=None,
+        disable_radix_cache=False,
+        max_running_requests=None,
+        max_total_tokens=None,
+        context_length=None,
+        chunked_prefill_size=4096,
+        kv_cache_dtype="auto",
+        full_layers=8,
+        swa_layers=40,
+        sliding_window_size=1023,
+        page_size=128,
+        default_ratio=0.1,
+    ):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.server_args import ServerArgs
+
+        mr = _make_model_runner(
+            self,
+            num_kv_heads=8,
+            head_dim=128,
+            v_head_dim=128,
+            num_layers=full_layers + swa_layers,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(full_layers)),
+            swa_attention_layer_ids=list(range(full_layers, full_layers + swa_layers)),
+            swa_num_kv_heads=8,
+            swa_head_dim=128,
+            swa_v_head_dim=128,
+            sliding_window_size=sliding_window_size,
+            page_size=page_size,
+        )
+        mr.kv_cache_dtype_str = kv_cache_dtype
+
+        sa = ServerArgs(
+            model_path="dummy",
+            swa_full_tokens_ratio=explicit_ratio,
+            page_size=page_size,
+            disable_radix_cache=disable_radix_cache,
+            chunked_prefill_size=chunked_prefill_size,
+            max_running_requests=max_running_requests,
+            max_total_tokens=max_total_tokens,
+            context_length=context_length,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        sa.resolve_once()
+        if explicit_ratio is None:
+            declare_resolution(
+                sa, "inkling_overrides", swa_full_tokens_ratio=default_ratio
+            )
+        get_context().set_server_args(sa)
+        mr.server_args = sa
+        return mr
+
+    @staticmethod
+    def _make_swa_scheduler_stack(
+        full_tokens,
+        swa_tokens,
+        *,
+        page_size=128,
+        sliding_window_size=1023,
+        chunk_size=4096,
+        max_req_len=None,
+    ):
+        from unittest.mock import MagicMock
+
+        import torch
+
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            PrefillAdder,
+        )
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.unified_cache.components import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.tree_slots import tree_slots_of
+
+        kvcache = MagicMock(
+            spec=BaseSWAKVPool,
+            full_kv_pool=None,
+            swa_kv_pool=None,
+            swa_req_ring_size=None,
+        )
+        allocator = SWATokenToKVPoolAllocator(
+            size=full_tokens,
+            size_swa=swa_tokens,
+            page_size=page_size,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=kvcache,
+            need_sort=False,
+        )
+        kvcache.full_to_swa_index_mapping = allocator.full_to_swa_index_mapping
+        kvcache.translate_loc_from_full_to_swa.side_effect = lambda loc: (
+            kvcache.full_to_swa_index_mapping[loc]
+        )
+        req_pool = ReqToTokenPool(
+            size=4,
+            row_width=max(full_tokens, 1),
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                tree_core_backend="python",
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=page_size,
+                sliding_window_size=sliding_window_size,
+                tree_slots=tree_slots_of(
+                    (ComponentType.FULL, ComponentType.SWA),
+                    window=sliding_window_size,
+                ),
+            )
+        )
+        adder = PrefillAdder(
+            page_size=page_size,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=SimpleNamespace(reqs=[]),
+            new_token_ratio=0.7,
+            rem_input_tokens=16_384,
+            rem_chunk_tokens=chunk_size,
+            max_running_requests=16,
+        )
+        sched = SimpleNamespace(
+            disaggregation_mode=None,
+            dllm_config=None,
+            max_new_tokens_limit=None,
+            max_req_len=max_req_len or full_tokens,
+            max_total_num_tokens=full_tokens,
+            kv_shard_widening=1,
+            page_size=page_size,
+            logical_page_size=page_size,
+            sliding_window_size=sliding_window_size,
+            chunked_prefill_size=chunk_size,
+            truncation_align_size=None,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+        )
+        return allocator, cache, adder, sched
+
+    def test_budget_scaling_bf16_mxfp8_and_large_gpu(self):
+        import torch
+
+        from sglang.srt.runtime_context import override_platform
+
+        mr = self._make_inkling_runner()
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            config = _make_configurator(mr).calculate_pool_sizes(self.BUDGET_5090, 128)
+        used = _actual_memory_used(mr, config)
+        self.assertLessEqual(used, self.BUDGET_5090)
+        self.assertGreater(used, self.BUDGET_5090 * 0.995)
+        self.assertGreaterEqual(config.full_max_total_num_tokens, 8 * 9216)
+        self.assertGreaterEqual(config.swa_max_total_num_tokens, 8 * 2304)
+
+        mr_mxfp8 = self._make_inkling_runner(kv_cache_dtype="mxfp8")
+        with (
+            mock_cpu_env(kv_size=1, swa_eviction_interval=128),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dt: 2 if dt == torch.bfloat16 else 1,
+            ),
+            override_platform(is_sm120=True, is_sm90=False, is_sm100=False),
+        ):
+            cfg_mxfp8 = _make_configurator(mr_mxfp8)
+            config_mxfp8 = cfg_mxfp8.calculate_pool_sizes(self.BUDGET_5090, 128)
+        used_mxfp8 = (
+            config_mxfp8.full_max_total_num_tokens * cfg_mxfp8._full_row_bytes()
+            + config_mxfp8.swa_max_total_num_tokens * cfg_mxfp8._swa_cell_bytes()
+        )
+        self.assertLessEqual(used_mxfp8, self.BUDGET_5090)
+        self.assertGreater(used_mxfp8, self.BUDGET_5090 * 0.995)
+        self.assertGreater(config_mxfp8.full_max_total_num_tokens, 131_072)
+        self.assertGreaterEqual(config_mxfp8.swa_max_total_num_tokens, 12 * 2304)
+
+        mr_large = self._make_inkling_runner(chunked_prefill_size=8192)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            large = _make_configurator(mr_large).calculate_pool_sizes(
+                100 * (1 << 30), 128
+            )
+        self.assertEqual(large.full_max_total_num_tokens, 2_184_448)
+        self.assertEqual(large.swa_max_total_num_tokens, 218_368)
+
+    def test_explicit_ratio_and_override_skip_floor(self):
+        from sglang.srt.runtime_context import (
+            get_context,
+            is_swa_ratio_caller_supplied,
+        )
+
+        for ratio, expected_full, expected_swa in (
+            (0.1, 115_840, 11_520),
+            (0.3, 69_504, 20_736),
+        ):
+            with self.subTest(ratio=ratio):
+                mr = self._make_inkling_runner(explicit_ratio=ratio)
+                self.assertTrue(is_swa_ratio_caller_supplied())
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    config = _make_configurator(mr).calculate_pool_sizes(
+                        self.BUDGET_5090, 128
+                    )
+                self.assertEqual(config.full_max_total_num_tokens, expected_full)
+                self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
+
+        mr_default = self._make_inkling_runner(explicit_ratio=None)
+        self.assertFalse(is_swa_ratio_caller_supplied())
+        get_context().override("test", swa_full_tokens_ratio=0.1)
+        self.assertTrue(is_swa_ratio_caller_supplied())
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            perm = _make_configurator(mr_default).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(perm.full_max_total_num_tokens, 115_840)
+        self.assertEqual(perm.swa_max_total_num_tokens, 11_520)
+
+    def test_radix_disabled_and_max_running_requests_caps(self):
+        mr_radix = self._make_inkling_runner(disable_radix_cache=False)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            with_radix = _make_configurator(mr_radix).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+
+        mr_no_radix = self._make_inkling_runner(disable_radix_cache=True)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            no_radix = _make_configurator(mr_no_radix).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertLess(
+            no_radix.swa_max_total_num_tokens,
+            with_radix.swa_max_total_num_tokens,
+        )
+        self.assertGreater(
+            no_radix.full_max_total_num_tokens,
+            with_radix.full_max_total_num_tokens,
+        )
+        self.assertLessEqual(
+            _actual_memory_used(mr_no_radix, no_radix), self.BUDGET_5090
+        )
+
+        mr_low_reqs = self._make_inkling_runner(max_running_requests=4)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            low_reqs = _make_configurator(mr_low_reqs).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(low_reqs.full_max_total_num_tokens, 115_840)
+        self.assertEqual(low_reqs.swa_max_total_num_tokens, 11_520)
+
+    def test_prefix_hit_request_admits_when_idle(self):
+        from array import array
+
+        import torch
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+        )
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        cases = (
+            ("capped_14336_split_nodes", self.BUDGET_5090, 14_336, (1_024, 1_920)),
+            ("uncapped_1152mib", 1_152 * (1 << 20), None, (1_024,)),
+        )
+        for label, budget, max_tokens_cap, prefix_inserts in cases:
+            with self.subTest(case=label):
+                mr = self._make_inkling_runner()
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    cfg = _make_configurator(mr)
+                    pool_cfg = cfg.calculate_pool_sizes(budget, 128)
+                    if max_tokens_cap is not None:
+                        pool_cfg = cfg.calculate_pool_sizes_from_max_tokens(
+                            max_tokens_cap, 128
+                        )
+                    self.assertLessEqual(_actual_memory_used(mr, pool_cfg), budget)
+
+                    allocator, cache, adder, _ = self._make_swa_scheduler_stack(
+                        pool_cfg.full_max_total_num_tokens,
+                        pool_cfg.swa_max_total_num_tokens,
+                    )
+                    prompt = array("q", range(10_000, 10_000 + 5_120))
+                    prev_len = 0
+                    for plen in prefix_inserts:
+                        zeros = torch.tensor([0], dtype=torch.int64)
+                        lens = torch.tensor([plen], dtype=torch.int64)
+                        kv_ids = allocator.alloc_extend(
+                            prefix_lens=zeros,
+                            prefix_lens_cpu=zeros,
+                            seq_lens=lens,
+                            seq_lens_cpu=lens,
+                            last_loc=torch.tensor([-1], dtype=torch.int64),
+                            extend_num_tokens=plen,
+                        )
+                        self.assertIsNotNone(kv_ids)
+                        res = cache.insert(
+                            InsertParams(key=RadixKey(prompt[:plen]), value=kv_ids)
+                        )
+                        if res.prefix_len > 0:
+                            allocator.free(kv_ids[: res.prefix_len])
+                        prev_len = plen
+
+                    req = Req(
+                        rid=f"idle-hit-{label}",
+                        origin_input_text="",
+                        origin_input_ids=prompt,
+                        sampling_params=SamplingParams(max_new_tokens=128),
+                    )
+                    req.init_next_round_input(cache)
+                    self.assertEqual(req.prefix_len, prev_len)
+                    res = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertNotEqual(res, AddReqResult.NO_TOKEN)
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertGreater(req.extend_len, 0)
+
+    def test_explicit_context_length_preserves_long_request_admission(self):
+        from array import array
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        mr_ctx = self._make_inkling_runner(context_length=98_304)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            ctx_cfg = _make_configurator(mr_ctx).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(ctx_cfg.full_max_total_num_tokens, 115_840)
+        self.assertEqual(ctx_cfg.swa_max_total_num_tokens, 11_520)
+
+        prompt_ids = array("q", range(97_281))
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            _, cache, adder, sched = self._make_swa_scheduler_stack(
+                ctx_cfg.full_max_total_num_tokens,
+                ctx_cfg.swa_max_total_num_tokens,
+                max_req_len=98_304,
+            )
+            req = Req(
+                rid="long-ctx-ok",
+                origin_input_text="",
+                origin_input_ids=prompt_ids,
+                sampling_params=SamplingParams(max_new_tokens=1_000, ignore_eos=True),
+            )
+            Scheduler.init_req_max_new_tokens(sched, req)
+            self.assertEqual(req.sampling_params.max_new_tokens, 1_000)
+            req.init_next_round_input(cache)
+            res = adder.add_one_req(
+                req, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertNotEqual(res, AddReqResult.NO_TOKEN)
+            self.assertIn(req, adder.can_run_list)
+
+    def test_pp_stages_derive_identical_swa_capacity(self):
+        for context_length in (None, 24_576):
+            with self.subTest(context_length=context_length):
+                stage0_budget = 640 * (1 << 20)
+                stage1_budget = 600 * (1 << 20)
+                mr0 = self._make_inkling_runner(
+                    full_layers=3,
+                    swa_layers=8,
+                    chunked_prefill_size=8192,
+                    context_length=context_length,
+                )
+                mr1 = self._make_inkling_runner(
+                    full_layers=5,
+                    swa_layers=8,
+                    chunked_prefill_size=8192,
+                    context_length=context_length,
+                )
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    cfg0 = _make_configurator(mr0)
+                    cfg1 = _make_configurator(mr1)
+                    s0 = cfg0.calculate_pool_sizes(stage0_budget, 128)
+                    s1 = cfg1.calculate_pool_sizes(stage1_budget, 128)
+                    synced_full = min(s0.max_total_num_tokens, s1.max_total_num_tokens)
+                    if s0.max_total_num_tokens != synced_full:
+                        s0 = cfg0.calculate_pool_sizes_from_max_tokens(synced_full, 128)
+                    if s1.max_total_num_tokens != synced_full:
+                        s1 = cfg1.calculate_pool_sizes_from_max_tokens(synced_full, 128)
+
+                self.assertEqual(
+                    s0.full_max_total_num_tokens, s1.full_max_total_num_tokens
+                )
+                self.assertEqual(
+                    s0.swa_max_total_num_tokens, s1.swa_max_total_num_tokens
+                )
+                self.assertLessEqual(_actual_memory_used(mr0, s0), stage0_budget)
+                self.assertLessEqual(_actual_memory_used(mr1, s1), stage1_budget)
+
+    def test_budget_shrink_and_max_tokens_cap_stay_within_budget(self):
+        cases = (
+            (98_304, [4_614 * (1 << 20), 4_613 * (1 << 20)]),
+            (
+                None,
+                [
+                    30 * (1 << 30),
+                    28_130 * (1 << 20),
+                    28_120 * (1 << 20),
+                    28_110 * (1 << 20),
+                    self.BUDGET_5090,
+                    self.BUDGET_5090 - (1 << 20),
+                ],
+            ),
+        )
+        for context_length, budgets in cases:
+            with self.subTest(context_length=context_length):
+                mr = self._make_inkling_runner(context_length=context_length)
+                prev = None
+                for budget in budgets:
+                    with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                        cur = _make_configurator(mr).calculate_pool_sizes(budget, 128)
+                    self.assertLessEqual(_actual_memory_used(mr, cur), budget)
+                    if prev is not None:
+                        self.assertLessEqual(
+                            cur.full_max_total_num_tokens,
+                            prev.full_max_total_num_tokens,
+                        )
+                        self.assertLessEqual(
+                            cur.swa_max_total_num_tokens,
+                            prev.swa_max_total_num_tokens,
+                        )
+                    prev = cur
+
+        mr = self._make_inkling_runner()
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            cfg = _make_configurator(mr)
+            base = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+            for numerator in (900, 250):
+                capped_tokens = (
+                    base.max_total_num_tokens * numerator // 1000 // 128 * 128
+                )
+                capped = cfg.calculate_pool_sizes_from_max_tokens(capped_tokens, 128)
+                self.assertLessEqual(_actual_memory_used(mr, capped), self.BUDGET_5090)
+
+    def test_max_total_tokens_unchunked_radix_off_and_small_cap_guards(self):
+        from array import array
+
+        import torch
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+        )
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # Explicit max_total_tokens (e.g. paged_experts.sizing) skips floor.
+        mr_mtt = self._make_inkling_runner(max_total_tokens=9_216)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            mtt_cfg = _make_configurator(mr_mtt).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(mtt_cfg.full_max_total_num_tokens, 115_840)
+        self.assertEqual(mtt_cfg.swa_max_total_num_tokens, 11_520)
+
+        # Unchunked prefill (--chunked-prefill-size -1) skips floor.
+        mr_unchunked = self._make_inkling_runner(chunked_prefill_size=-1)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            unchunked_cfg = _make_configurator(mr_unchunked).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(unchunked_cfg.full_max_total_num_tokens, 115_840)
+        self.assertEqual(unchunked_cfg.swa_max_total_num_tokens, 11_520)
+
+        # Radix off budgets unretired in-flight chunks so chunk 2 never stalls.
+        mr_no_radix = self._make_inkling_runner(disable_radix_cache=True)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            no_radix_small = _make_configurator(
+                mr_no_radix
+            ).calculate_pool_sizes_from_max_tokens(8_192, 128)
+        self.assertEqual(no_radix_small.swa_max_total_num_tokens, 8_192)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            alloc, _, adder, _ = self._make_swa_scheduler_stack(
+                no_radix_small.full_max_total_num_tokens,
+                no_radix_small.swa_max_total_num_tokens,
+                page_size=128,
+                chunk_size=4_096,
+            )
+            zeros = torch.tensor([0], dtype=torch.int64)
+            chunk1 = torch.tensor([3_968], dtype=torch.int64)
+            alloc.alloc_extend(
+                prefix_lens=zeros,
+                prefix_lens_cpu=zeros,
+                seq_lens=chunk1,
+                seq_lens_cpu=chunk1,
+                last_loc=torch.tensor([-1], dtype=torch.int64),
+                extend_num_tokens=3_968,
+            )
+            avail = adder.memory_budget.available_chunk_tokens(4_096)
+            self.assertIsNotNone(avail)
+            self.assertGreaterEqual(avail, 6_144 - 3_968)
+
+        # Idle prefix lock admits with a shrunk chunk when full_tokens caps the floor.
+        mr_gpt = self._make_inkling_runner(
+            full_layers=12,
+            swa_layers=12,
+            sliding_window_size=127,
+            page_size=64,
+            chunked_prefill_size=8_192,
+            default_ratio=0.8,
+        )
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=64):
+            gpt_small = _make_configurator(mr_gpt).calculate_pool_sizes_from_max_tokens(
+                8_192, 64
+            )
+            self.assertEqual(gpt_small.swa_max_total_num_tokens, 8_192)
+            alloc, cache, adder, _ = self._make_swa_scheduler_stack(
+                gpt_small.full_max_total_num_tokens,
+                gpt_small.swa_max_total_num_tokens,
+                page_size=64,
+                sliding_window_size=127,
+                chunk_size=8_192,
+            )
+            prompt = array("q", range(20_000, 20_000 + 8_100))
+            zeros = torch.tensor([0], dtype=torch.int64)
+            hit = torch.tensor([128], dtype=torch.int64)
+            kv_ids = alloc.alloc_extend(
+                prefix_lens=zeros,
+                prefix_lens_cpu=zeros,
+                seq_lens=hit,
+                seq_lens_cpu=hit,
+                last_loc=torch.tensor([-1], dtype=torch.int64),
+                extend_num_tokens=128,
+            )
+            cache.insert(InsertParams(key=RadixKey(prompt[:128]), value=kv_ids))
+            req = Req(
+                rid="gpt-oss-idle-hit",
+                origin_input_text="",
+                origin_input_ids=prompt,
+                sampling_params=SamplingParams(max_new_tokens=1),
+            )
+            req.init_next_round_input(cache)
+            with patch.object(
+                cache, "window_evictable_size", wraps=cache.window_evictable_size
+            ) as hit_reads:
+                res = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+            self.assertNotEqual(res, AddReqResult.NO_TOKEN)
+            self.assertIn(req, adder.can_run_list)
+            self.assertGreater(req.extend_len, 0)
+            # Post-lock evictable count is reused in check_prefill (2 lock reads + 1 commit check).
+            self.assertLessEqual(hit_reads.call_count, 3)
+
+            # Cold miss (prefix_len == 0) skips prefix-lock eviction reads.
+            cold_alloc, cold_cache, cold_adder, _ = self._make_swa_scheduler_stack(
+                gpt_small.full_max_total_num_tokens,
+                gpt_small.swa_max_total_num_tokens,
+                page_size=64,
+                sliding_window_size=127,
+                chunk_size=8_192,
+            )
+            cold_req = Req(
+                rid="gpt-oss-cold-miss",
+                origin_input_text="",
+                origin_input_ids=array("q", range(30_000, 30_000 + 256)),
+                sampling_params=SamplingParams(max_new_tokens=1),
+            )
+            cold_req.init_next_round_input(cold_cache)
+            self.assertEqual(cold_req.prefix_len, 0)
+            with patch.object(
+                cold_cache,
+                "window_evictable_size",
+                wraps=cold_cache.window_evictable_size,
+            ) as cold_reads:
+                cold_adder.add_one_req(
+                    cold_req, has_chunked_req=False, truncation_align_size=None
+                )
+            self.assertLessEqual(cold_reads.call_count, 2)
+
+        # Radix off + small chunk budgets retained window alongside overlap lag.
+        mr_small_chunk = self._make_inkling_runner(
+            disable_radix_cache=True, chunked_prefill_size=512
+        )
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            small_cfg = _make_configurator(mr_small_chunk).calculate_pool_sizes(
+                460 * (1 << 20), 128
+            )
+        self.assertGreaterEqual(small_cfg.swa_max_total_num_tokens, 2_304)
+
+
 if __name__ == "__main__":
     unittest.main()

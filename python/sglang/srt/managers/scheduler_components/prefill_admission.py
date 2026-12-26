@@ -823,18 +823,33 @@ class PrefillAdder:
         return new_len, _rem_tokens
 
     @contextmanager
-    def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
+    def _lock_node(
+        self,
+        last_node: TreeNode,
+        *,
+        lock_host: bool = False,
+        track_window_lock: bool = False,
+    ):
         host_lock_params = (
             self.tree_cache.inc_host_lock_ref(last_node).to_dec_params()
             if lock_host
             else None
         )
         try:
-            lock = self.tree_cache.lock(last_node)
-            try:
-                yield None
-            finally:
-                self.tree_cache.unlock(lock)
+            lock_cm = (
+                getattr(getattr(self, "memory_budget", None), "lock_prefix", None)
+                if track_window_lock
+                else None
+            )
+            if lock_cm is not None:
+                with lock_cm(last_node):
+                    yield None
+            else:
+                lock = self.tree_cache.lock(last_node)
+                try:
+                    yield None
+                finally:
+                    self.tree_cache.unlock(lock)
         finally:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
@@ -1020,7 +1035,7 @@ class PrefillAdder:
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        with self._lock_node(req.last_node, track_window_lock=req.prefix_len > 0):
             admission = self._select_prefill_admission(
                 req,
                 block=block,
