@@ -5595,6 +5595,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     tokenizer=self.tokenizer_manager.tokenizer,
                     prefix=request._response_parser_prefix,
                     constrained=constrained,
+                    response_unwrapped=self.reasoning_parser == "kimi_k3"
+                    and request.separate_reasoning,
                     answer_or_tools=request._answer_or_tools_constrained,
                     strip_answer_framing=not (
                         self.reasoning_parser == "kimi_k3"

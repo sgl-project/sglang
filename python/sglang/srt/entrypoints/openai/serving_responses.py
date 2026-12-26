@@ -3311,6 +3311,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                response_unwrapped=self.reasoning_parser == "kimi_k3",
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
