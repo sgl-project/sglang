@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 
 class MingImagePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "MingImagePipeline"
+    supports_model_checksum = False
     _required_config_modules = [
         "text_encoder",
         "tokenizer",
