@@ -1114,6 +1114,74 @@ def extend_attention_fwd(
         k_extend = k_extend.to(torch.float8_e4m3fn)
         v_extend = v_extend.to(torch.float8_e4m3fn)
 
+    if (
+        _is_gfx95
+        and Lq == Lk == Lv == 128
+        and bf16_dot
+        and sliding_window_size <= 0
+        and is_causal
+        and custom_mask is None
+        and score_mod is None
+        and aux_tensors is None
+        and block_boundaries is None
+        and page_size == 1
+        and 1 <= batch_size <= 64
+        and q_extend.shape[0] > 0
+        and kv_indices.numel() >= 8192
+        and (k_scale is None or (isinstance(k_scale, (int, float)) and k_scale == 1.0))
+        and (v_scale is None or (isinstance(v_scale, (int, float)) and v_scale == 1.0))
+        and logit_cap <= 0
+        and xai_temperature_len <= 0
+        and sinks is None
+        and lse_extend is None
+        and not skip_prefix
+        and not skip_extend
+        and not identity_kv_indices
+        and head_num == 8 * k_extend.shape[1]
+        and q_extend.dtype
+        == k_extend.dtype
+        == v_extend.dtype
+        == o_extend.dtype
+        == torch.bfloat16
+        and k_buffer.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+        and v_buffer.dtype == k_buffer.dtype
+        and all(
+            t.is_contiguous()
+            for t in (
+                q_extend,
+                k_extend,
+                v_extend,
+                k_buffer,
+                v_buffer,
+                kv_indices,
+                kv_indptr,
+                qo_indptr,
+                o_extend,
+            )
+        )
+    ):
+        from sglang.kernels.ops.attention.ergo_append_splitkv import (
+            choose_ergo_append_splits,
+            ergo_append_splitkv,
+        )
+
+        num_splits = choose_ergo_append_splits(batch_size, q_extend.shape[0], head_num)
+        if num_splits > 1 and q_extend.shape[0] * head_num * num_splits * 128 < 2**31:
+            ergo_append_splitkv(
+                q_extend,
+                k_extend,
+                v_extend,
+                k_buffer,
+                v_buffer,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                o_extend,
+                sm_scale,
+                num_splits=num_splits,
+            )
+            return
+
     # Get block sizes and configuration for the generic fallback.
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
         _get_block_sizes_for_extend_attention(Lq, Lv)
