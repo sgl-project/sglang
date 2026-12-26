@@ -540,6 +540,14 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
     return config or None
 
 
+def _dsv32_assistant_generation_header(thinking_mode: ThinkingMode) -> str:
+    return "<｜Assistant｜>" + (
+        encoding_dsv32.thinking_start_token
+        if thinking_mode == ThinkingMode.THINKING
+        else encoding_dsv32.thinking_end_token
+    )
+
+
 _QWEN4_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "preserve_thinking")
 _QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR = (
     "Request-supplied chat_template is not supported with Qwen4Tokenizer."
@@ -3699,6 +3707,9 @@ class OpenAIServingChat(OpenAIServingBase):
             messages, assistant_prefix = self._handle_last_assistant_message(
                 messages, request
             )
+            # The strip may empty the list; remember it, because the empty
+            # system message inserted below for the tool host would mask it.
+            messages_emptied = not messages
 
             # An empty system message hosts the tools the prompt renders, which
             # a web-search wrap-up turn trims to the ones the model may call.
@@ -3715,6 +3726,20 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # Append assistant prefix if continue_final_message is enabled
             if assistant_prefix:
+                if messages_emptied:
+                    # The strip emptied the list, so nothing rendered the
+                    # assistant generation header. Emit it explicitly or the
+                    # prefix would continue bare text, not an assistant turn.
+                    header_ids = self.tokenizer_manager.tokenizer.encode(
+                        _dsv32_assistant_generation_header(thinking_mode)
+                    )
+                    if (
+                        header_ids
+                        and header_ids[0]
+                        == self.tokenizer_manager.tokenizer.bos_token_id
+                    ):
+                        header_ids = header_ids[1:]
+                    prompt_ids = prompt_ids + header_ids
                 prompt_ids = self._append_assistant_prefix_to_prompt_ids(
                     prompt_ids, assistant_prefix
                 )
