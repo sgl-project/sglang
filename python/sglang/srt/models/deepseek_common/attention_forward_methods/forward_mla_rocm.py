@@ -290,7 +290,7 @@ def rocm_absorb_q_bmm(
         )
     else:
         if (_use_aiter_gfx95 and attn.w_kc.dtype == torch.float8_e4m3fn) or (
-            is_capture_mode and attn.w_kc.dtype == torch.float8_e4m3fnuz
+            _use_aiter and is_capture_mode and attn.w_kc.dtype == torch.float8_e4m3fnuz
         ):
             # fp8 Triton kernel: always on gfx950,
             # cudagraph-only on gfx942 (hides launch overhead)
