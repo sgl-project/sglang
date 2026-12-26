@@ -139,11 +139,9 @@ def check_watermark_server_args(server_args: Any) -> None:
 # Python frontend (with `--enable-trace`, its request spans; the scheduler's
 # own spans alone would be an incomplete trace).
 RUST_SERVER_UNSUPPORTED_ARGS = (
-    "ssl_keyfile",
-    "ssl_certfile",
-    "ssl_ca_certs",
+    # The other SSL arguments configure the --ssl-port listener
+    # (`handle_ssl_validation`).
     "ssl_keyfile_password",
-    "enable_ssl_refresh",
     "allowed_local_media_paths",
     "enable_trace",
     "completion_template",

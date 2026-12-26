@@ -1,6 +1,6 @@
 ---
 name: processor-model-parity
-description: Add or verify a model's chat prompt rendering and tokenization in rust/sglang-processor so it matches SGLang's Python serving path exactly (same prompt text, same token ids). Use when adding a model to sglang-processor, porting a model's rendering from sgl-router, bumping Dynamo's renderer, or debugging a processor-vs-Python prompt mismatch.
+description: Add or verify Rust sglang-processor chat prompt and token parity vs Python or sgl-router.
 ---
 
 # Processor model parity

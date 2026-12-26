@@ -74,6 +74,7 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
         piecewise_graph=False,
         hicache_device_kernels=False,
         supports_pynccl=False,
+        supported_speculative_algorithms=frozenset({"EAGLE", "EAGLE3", "STANDALONE"}),
     )
 
     def get_dispatch_key_name(self) -> str:

@@ -640,8 +640,9 @@ class Envs:
     # ===================================================================
     # Runtime simulations
     # ===================================================================
-    # Benchmark mode: changes only the accepted length; verify still runs every op real
-    # serving runs, at real cost (SGLANG_SIMULATE_ACC_GREEDY is the opt-out).
+    # Benchmark mode: forces the accepted length c (DSpark: the stop row then draws from
+    # max(p - c/(c+1) q, 0)); verify still runs every op real serving runs, at real cost
+    # (SGLANG_SIMULATE_ACC_GREEDY is the opt-out).
     SGLANG_SIMULATE_ACC_LEN = EnvFloat(-1)
     SGLANG_SIMULATE_ACC_METHOD = EnvStr("match-expected")
     SGLANG_SIMULATE_ACC_TOKEN_MODE = EnvStr("fixed")
@@ -1414,6 +1415,9 @@ class Envs:
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
+    # Opt-in static unit-scale FP8 Q for eligible unified prefill;
+    # validate accuracy before enabling.
+    SGLANG_ENABLE_AITER_FP8_PREFILL_Q = EnvBool(False)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)
     # Smaller MegaMoEV2 capacity for decode steps; a step with an extend on any
     # DP rank keeps SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR. Must hold one rank's
@@ -1461,6 +1465,9 @@ class Envs:
     # Its fp8 Q scale: 1 casts Q unscaled (as the gfx950 asm path does),
     # 0 takes a dynamic per-tensor scale at the cost of a reduction per layer.
     SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q = EnvBool(True)
+    # Under DCP with --dcp-replicate-q-proj, run its RoPE, fp8 Q row and owned
+    # KV write as one AITER kernel instead of the pool path's separate launches.
+    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE = EnvBool(False)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 

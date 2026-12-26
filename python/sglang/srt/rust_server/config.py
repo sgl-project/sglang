@@ -170,6 +170,30 @@ def _build_server_args(
             if get_serving().enable_http2
             else None
         ),
+        tls=(
+            ext.TlsConfig(
+                port=get_serving().ssl_port,
+                certfile=get_serving().ssl_certfile,
+                keyfile=get_serving().ssl_keyfile,
+                client_auth=(
+                    ext.TlsClientAuth(
+                        ca_certs=get_serving().ssl_ca_certs,
+                        allowed_client_identities=list(
+                            get_serving().ssl_allowed_client_identities
+                        ),
+                    )
+                    if get_serving().ssl_client_auth == "required"
+                    else None
+                ),
+                refresh=get_serving().enable_ssl_refresh,
+            )
+            if get_serving().ssl_port is not None
+            else None
+        ),
+        plaintext_listener_routes={
+            "all": ext.PlaintextListenerRoutes.All,
+            "probe": ext.PlaintextListenerRoutes.Probe,
+        }[get_serving().plaintext_listener_routes],
         grpc_port=get_serving().grpc_port,
         grpc_response_timeout_secs=get_serving().grpc_response_timeout_secs,
         api_key=get_serving().api_key,

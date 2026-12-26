@@ -51,6 +51,8 @@ def _server_args(ext, port: int):
         host="127.0.0.1",
         port=port,
         http2=None,
+        tls=None,
+        plaintext_listener_routes=ext.PlaintextListenerRoutes.All,
         grpc_port=None,
         grpc_response_timeout_secs=300,
         api_key=None,
