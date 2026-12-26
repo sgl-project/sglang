@@ -339,6 +339,7 @@ class TestCloverConfig(CustomTestCase):
             {"linear_attn_verify_backend": "cutedsl"},
             {"enable_linear_replayssm_spec": True},
             {"speculative_draft_model_path": "another-model"},
+            {"speculative_use_rejection_sampling": True},
             {"enable_watermark": True},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):

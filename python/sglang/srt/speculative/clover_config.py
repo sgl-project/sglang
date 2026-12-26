@@ -23,6 +23,10 @@ def configure_clover(server_args):
         raise ValueError("CLOVER shares the target model; do not specify a draft model")
     if cfg.speculative_adaptive:
         raise ValueError("CLOVER does not support adaptive speculation")
+    if cfg.speculative_use_rejection_sampling:
+        raise ValueError(
+            "CLOVER does not support --speculative-use-rejection-sampling"
+        )
     if cfg.enable_lora or cfg.enable_two_batch_overlap or cfg.enable_torch_compile:
         raise ValueError(
             "CLOVER does not support LoRA, two-batch overlap or torch.compile"
