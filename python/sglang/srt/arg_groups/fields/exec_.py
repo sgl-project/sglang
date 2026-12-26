@@ -600,8 +600,10 @@ class ExecMamba(msgspec.Struct):
     mamba_backend: A[
         str,
         Arg(
-            help="Choose the kernel backend for Mamba SSM operations. Default is 'triton'. Options: 'triton' (default), 'flashinfer' (requires FlashInfer with Mamba support).",
-            choices=["triton", "flashinfer"],
+            help="Choose the kernel backend for Mamba SSM operations. Default is 'triton'. Options: 'triton' (default), 'flashinfer' (requires FlashInfer with Mamba support)."
+            " Ascend uses 'sgl_kernel_npu' and accepts 'triton' as a compatibility alias.",
+            choices=["triton", "flashinfer", "sgl_kernel_npu"],
+            resolvable=True,
         ),
     ] = "triton"
     mamba_ssm_dtype: A[

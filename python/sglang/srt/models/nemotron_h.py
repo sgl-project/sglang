@@ -106,6 +106,7 @@ from sglang.srt.utils import (
     get_current_device_stream_fast,
     is_cpu,
     is_cuda,
+    is_npu,
     is_sm100_supported,
     is_sm120,
 )
@@ -315,7 +316,7 @@ class NemotronHMoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=(
                 True
-                if _is_cpu
+                if _is_cpu or is_npu()
                 else self.experts.should_fuse_routed_scaling_factor_in_topk
             ),
         )
@@ -698,7 +699,7 @@ class NemotronHMambaDecoderLayer(NemotronHAttnLikeDecoderLayer):
             hidden_states=hidden_states,
             output=None,
             forward_batch=forward_batch,
-            use_triton_causal_conv=True,
+            use_triton_causal_conv=not is_npu(),
         )
 
     def _forward_mixer(
@@ -1294,7 +1295,7 @@ class NemotronHForCausalLM(nn.Module):
             self,
             chunk_size=self.config.mamba_chunk_size,
             cache_params=self.config.mamba2_cache_params,
-            use_triton_causal_conv=True,
+            use_triton_causal_conv=not is_npu(),
             max_tokens=max_prefill_buffer_tokens() or None,
         )
         if cases:

@@ -254,6 +254,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "disable_overlap_schedule",
                     "num_continuous_decode_steps",
                     "disable_radix_cache",
+                    "mamba_backend",
                     "uses_mamba_radix_cache",
                     "decode_state_free_radix_default",
                     "mamba_radix_cache_strategy",
@@ -2946,6 +2947,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 )
 
             platform = dict(
+                is_npu=False,
                 is_cuda=True,
                 is_hip=False,
                 is_sm90=True,
