@@ -117,23 +117,23 @@ python -m sglang.benchmark.server_traffic \
   --max-concurrency 100
 ```
 
-**Single Batch Performance**
-
-You can also benchmark the performance of processing a single batch offline.
-
-```bash Command
-python -m sglang.benchmark.server_batch \
-  --model <model-path> \
-  --batch-size 8 \
-  --input-len 1024 \
-  --output-len 1024
-```
-
-You can run more granular benchmarks:
+Use these settings to vary concurrency in the `server_traffic` examples above.
 
 - **Low Concurrency**: `--num-prompts 10 --max-concurrency 1`
 - **Medium Concurrency**: `--num-prompts 80 --max-concurrency 16`
 - **High Concurrency**: `--num-prompts 500 --max-concurrency 100`
+
+**Single Batch Performance**
+
+To measure a single static batch directly on the model, set `MODEL_PATH` to your local model path or Hugging Face model ID. This benchmark runs without a server.
+
+```bash Command
+python -m sglang.benchmark.model_batch \
+  --model-path "$MODEL_PATH" \
+  --batch-size 8 \
+  --input-len 1024 \
+  --output-len 1024
+```
 
 ## Reporting Results
 
