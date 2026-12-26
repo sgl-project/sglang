@@ -137,7 +137,7 @@ class Parallel(msgspec.Struct):
             "(one All-to-All exchange of output+LSE, then a local LSE combine), "
             "or 'fi_a2a' (FlashInfer MNNVL All-to-All kernel; requires "
             "Blackwell and a DCP group within one MNNVL domain). Unset resolves "
-            "to 'fi_a2a' where supported, else 'a2a' on CUDA/ROCm/XPU, else 'ag_rs'.",
+            "to 'fi_a2a' where supported, else 'a2a' on CUDA/ROCm/XPU/NPU, else 'ag_rs'.",
             choices=["ag_rs", "a2a", "fi_a2a"],
             resolvable=True,
         ),
@@ -189,10 +189,16 @@ class Parallel(msgspec.Struct):
         bool,
         "Split DSA (DeepSeek Sparse Attention) GPU KV/indexer cache layers across context-parallel ranks to reduce per-rank KV memory. Currently only supported with the mooncake transfer backend (mooncake / mooncake_tcp); mori/nixl support will be added later by the community.",
     ] = False
-    enable_cp_decode_attn_tp: A[
-        bool,
-        "Enable attention tensor-parallel weight slicing during decode under context parallel (cp_size>1). Slices the replicated attention linears to the local CP partition, eliminating redundant decode GEMMs.",
-    ] = False
+    cp_decode_attn_mode: A[
+        Optional[str],
+        Arg(
+            help="Decode and verify attention under prefill CP. Omit to keep "
+            "the default CP behavior. 'tp' shards attention weights. 'dp' "
+            "shards query rows and replicates KV on SM90 DeepSeek-V4.1. "
+            "DSpark draft attention still uses TP in 'dp' mode.",
+            choices=("tp", "dp"),
+        ),
+    ] = None
     enable_kv_cache_sharding: A[
         bool,
         "Shard at-rest KV cache storage at page granularity across the group "
@@ -276,9 +282,9 @@ class Parallel(msgspec.Struct):
     dense_dwdp_size: A[
         Optional[int],
         "DWDP group size for the dense weights (attention projections, shared "
-        "experts): each rank keeps 1/N and gathers a layer over NVLink before it "
-        "runs. Kimi-K3 PD prefill with attention DP only; must divide the "
-        "attention-DP size.",
+        "experts): each rank keeps 1/N and gathers a layer via NVLink (CUDA) or "
+        "CANN VMM (Ascend NPU) before it runs. Kimi-K3 PD prefill with attention "
+        "DP only; must divide the attention-DP size.",
     ] = None
     enable_layernorm_sp: A[
         bool,
@@ -478,6 +484,7 @@ class Parallel(msgspec.Struct):
     moe_dp_group = Derived(doc="The MoE data-parallel group.")
     moe_tp_group = Derived(doc="The MoE tensor-parallel group.")
     attn_tp_group = Derived(doc="The attention tensor-parallel group.")
+    dp_lane_group = Derived(doc="The attention DP lane group, or None when disabled.")
     attn_cp_group = Derived(doc="The attention context-parallel group.")
     shared_experts_tp_group = Derived(doc=("The shared-expert tensor-parallel group."))
     dcp_group = Derived(doc="The decode context-parallel group.")

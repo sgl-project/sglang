@@ -13,11 +13,10 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.utils.process_group import broadcast_pyobj, point_to_point_pyobj
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -88,11 +87,10 @@ def _transport_worker(rank, store_path):
 class TestPyobjTransportsOnGloo(CustomTestCase):
     def test_objects_arrive_as_sent_and_empty_list_or_dict_in_one_message(self):
         with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(
+            fork_ranks(
                 _transport_worker,
                 args=(os.path.join(tmp, "store"),),
                 nprocs=2,
-                join=True,
             )
 
 

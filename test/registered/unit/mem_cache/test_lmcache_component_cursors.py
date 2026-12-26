@@ -10,6 +10,7 @@ from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     InsertResult,
+    MatchPrefixParams,
     MatchResult,
 )
 from sglang.srt.mem_cache.kv.plan import (
@@ -17,6 +18,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_WINDOW,
     TreeSlot,
 )
+from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -95,6 +97,41 @@ def _cache_and_request(cache_class, *, swa_enabled, swa_cursor=0):
     if swa_enabled:
         req.kv.set_evicted_seqlen(FIRST, swa_cursor)
     return cache, req, flow
+
+
+def test_retry_rearms_cow_without_losing_admission_scope(cache_class):
+    """Rebuilding a retry as a direct match lost the pending loan and slot policy."""
+    cache, req, flow = _cache_and_request(cache_class, swa_enabled=False)
+    flow.local_hit_tokens = 2
+    flow.cancelled = False
+    flow.load.result = None
+    flow.mamba_value = torch.tensor([1])
+    scope = MatchScope(previous_kv=req.kv, had_state_slot=False)
+    params = MatchPrefixParams(
+        key=flow.key,
+        req=req,
+        cow_mamba=True,
+        defer_cow_slot=True,
+        probe_external=False,
+        match_scope=scope,
+    )
+    local = MatchResult(
+        device_prefix_len=8,
+        last_device_node=42,
+        last_host_node=None,
+        best_match_node=None,
+    )
+    with mock.patch.object(
+        UnifiedRadixCache, "match_prefix", return_value=local
+    ) as match:
+        cache.match_prefix(params)
+
+    forwarded = match.call_args.args[0]
+    assert forwarded.match_scope is scope
+    assert forwarded.defer_cow_slot and not forwarded.probe_external
+    assert not forwarded.cow_mamba and params.cow_mamba
+    assert req.kv.mamba_cow_src_index is flow.mamba_value
+    assert req.kv.mamba_pool_idx is None
 
 
 @pytest.mark.parametrize("swa_cursor", [0, 6])

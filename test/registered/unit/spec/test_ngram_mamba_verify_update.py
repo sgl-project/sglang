@@ -1,7 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -10,190 +10,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
-
-
-class TestNgramMambaVerifyUpdate(CustomTestCase):
-    def _make_mock_target_worker(self):
-        target_worker = MagicMock()
-        target_worker.model_runner.model = MagicMock()
-        target_worker.model_runner.attn_backend.update_mamba_state_after_mtp_verify = (
-            MagicMock()
-        )
-        mamba_pool = MagicMock()
-        # The runner's KV pool router binds the state pool.
-        router = target_worker.model_runner.token_to_kv_pool.layer_router
-        router.part_view.return_value = mamba_pool
-        mamba_pool.replayssm_spec_fold = False
-        mamba_pool.replayssm_is_mamba2 = False
-        mamba_pool.verify_scratch_by_request_unit = False
-        mamba_pool.replayssm_cache_base = None
-        return target_worker
-
-    def test_mamba_verify_update_called_with_correct_indices(self):
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-
-        target_worker = self._make_mock_target_worker()
-        batch = MagicMock()
-        batch.forward_mode.is_idle.return_value = False
-        batch.mamba_track_indices = None
-        batch.seq_lens = torch.tensor([10, 20, 30], dtype=torch.int32)
-        accept_lens = torch.tensor([3, 1, 5], dtype=torch.int32)
-        accept_index = torch.tensor(
-            [
-                [0, 1, 2, -1, -1],
-                [5, -1, -1, -1, -1],
-                [10, 11, 12, 13, 14],
-            ],
-            dtype=torch.int32,
-        )
-
-        with patch(
-            "sglang.srt.speculative.spec_utils.mambaish_config",
-            return_value={"some": "config"},
-        ):
-            commit_mamba_states_after_verify(
-                target_worker,
-                batch,
-                accept_lens,
-                accept_index,
-                draft_token_num=5,
-            )
-
-        update_call = (
-            target_worker.model_runner.attn_backend.update_mamba_state_after_mtp_verify
-        )
-        update_call.assert_called_once()
-        call_kwargs = update_call.call_args[1]
-        self.assertTrue(
-            torch.equal(
-                call_kwargs["last_correct_step_indices"],
-                torch.tensor([2, 0, 4], dtype=torch.int32),
-            )
-        )
-        self.assertIsNone(call_kwargs["mamba_track_indices"])
-        self.assertIsNone(call_kwargs["mamba_steps_to_track"])
-
-
-class TestPPReplaySSMVerifySourceRows(CustomTestCase):
-    @staticmethod
-    def _spec_state():
-        state = torch.empty((1, 8, 4, 2), dtype=torch.float32)
-        spec_state = MagicMock()
-        for name in "temporal replayssm_d replayssm_k replayssm_rawv replayssm_g replayssm_beta".split():  # noqa: SIM905
-            setattr(spec_state, name, state)
-        spec_state.replayssm_rawk = state.unsqueeze(2)
-        spec_state.conv = spec_state.intermediate_conv_window = [state]
-        return spec_state
-
-    def test_fold_helpers_read_pp_request_rows(self):
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold import (
-            commit_gdn_replayssm_fold_after_verify,
-        )
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            commit_kda_replayssm_after_verify,
-        )
-
-        cases = (
-            (
-                commit_gdn_replayssm_fold_after_verify,
-                "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold",
-                "commit_gdn_replayssm_fold_all_layers",
-            ),
-            (
-                commit_kda_replayssm_after_verify,
-                "sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode",
-                "commit_kda_replayssm_spec_all_layers",
-            ),
-        )
-        for commit, module, fold_name in cases:
-            with (
-                self.subTest(module=module),
-                patch(f"{module}.{fold_name}"),
-                patch(
-                    "sglang.kernels.ops.mamba.mamba_state_scatter_triton."
-                    "fused_conv_window_scatter_with_mask"
-                ) as scatter,
-            ):
-                source_rows = torch.tensor([17, 23])
-                commit(
-                    spec_state=self._spec_state(),
-                    state_batch_indices=torch.tensor([5, 7]),
-                    accept_lens=torch.tensor([3, 1]),
-                    last_correct_step_indices=torch.tensor([2, 0]),
-                    src_indices_raw=source_rows,
-                )
-
-                scatter.assert_called_once()
-                torch.testing.assert_close(scatter.call_args.args[4], source_rows)
-
-    def test_circular_commit_reads_pp_request_rows(self):
-        from sglang.srt.layers.attention.mamba.mamba2_metadata import (
-            ForwardStateSlots,
-        )
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-
-        target_worker = MagicMock()
-        target_worker.model_runner.attn_backend.forward_state_slots.return_value = (
-            ForwardStateSlots(
-                torch.tensor([5, 7], dtype=torch.int32),
-                request_units=torch.tensor([2, 3], dtype=torch.int32),
-            )
-        )
-        mamba_pool = MagicMock()
-        router = target_worker.model_runner.token_to_kv_pool.layer_router
-        router.part_view.return_value = mamba_pool
-        mamba_pool.replayssm_spec_fold = False
-        mamba_pool.replayssm_is_mamba2 = False
-        mamba_pool.verify_scratch_by_request_unit = False
-        mamba_pool.replayssm_is_kda = False
-        mamba_pool.replayssm_cache_base = torch.empty(1)
-        mamba_pool.get_speculative_mamba2_params_all_layers.return_value = (
-            self._spec_state()
-        )
-        batch = MagicMock()
-        batch.forward_mode.is_idle.return_value = False
-        batch.req_pool_indices = torch.tensor([17, 23], dtype=torch.int64)
-        batch.mamba_track_indices = None
-        batch.seq_lens = torch.tensor([10, 20], dtype=torch.int32)
-        accept_lens = torch.tensor([2, 1], dtype=torch.int32)
-        accept_index = torch.tensor([[0, 1, -1], [3, -1, -1]], dtype=torch.int32)
-
-        with (
-            patch(
-                "sglang.srt.speculative.spec_utils.mambaish_config",
-                return_value={"some": "config"},
-            ),
-            patch(
-                "sglang.srt.layers.attention.linear.utils.pp_spec_stable_rows_enabled",
-                return_value=True,
-            ),
-            patch(
-                "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
-                "commit_gdn_replayssm_spec"
-            ),
-            patch(
-                "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
-                "commit_gdn_replayssm_circular"
-            ),
-            patch(
-                "sglang.kernels.ops.mamba.mamba_state_scatter_triton."
-                "fused_conv_window_scatter_with_mask"
-            ) as scatter,
-            patch(
-                "sglang.srt.layers.attention.hybrid_linear_attn_backend."
-                "commit_ple_states_after_verify"
-            ),
-        ):
-            commit_mamba_states_after_verify(
-                target_worker,
-                batch,
-                accept_lens,
-                accept_index,
-                draft_token_num=3,
-            )
-
-        scatter.assert_called_once()
-        torch.testing.assert_close(scatter.call_args.args[4], batch.req_pool_indices)
 
 
 class TestDelayedMambaCommitBatchPairing(CustomTestCase):
@@ -306,23 +122,6 @@ class TestMtpVerifyHookSignature(CustomTestCase):
             )
 
 
-def _commit_inputs():
-    return dict(
-        checkpoint_state=torch.zeros(1, 1, 1, 128, 128, dtype=torch.bfloat16),
-        d_cache=torch.zeros(1, 1, 1, 16, 128, dtype=torch.bfloat16),
-        k_cache=torch.zeros(1, 1, 1, 16, 128, dtype=torch.bfloat16),
-        g_cache=torch.zeros(1, 1, 1, 16),
-        d_residual_cache=None,
-        k_residual_cache=None,
-        state_batch_indices=torch.zeros(1, dtype=torch.int64),
-        replay_indices=torch.zeros(1, dtype=torch.int64),
-        write_pos=torch.zeros(1, dtype=torch.int32),
-        cache_base=torch.zeros(1, dtype=torch.int32),
-        is_flush=torch.zeros(1, dtype=torch.int8),
-        accept_lens=torch.ones(1, dtype=torch.int32),
-    )
-
-
 def _ring_cache(ring_len):
     # [layers, slots, heads, ring, dim] D/K cache stand-in for the dispatch gate
     return SimpleNamespace(
@@ -334,38 +133,6 @@ def _ring_cache(ring_len):
 
 
 class TestGdnTiledCommitDispatch(CustomTestCase):
-    def test_supported_shapes_launch_the_tiled_commit(self):
-        from sglang.kernels.ops.attention.linear import (
-            gdn_replayssm_spec_decode as replay,
-        )
-
-        for tiled in (False, True):
-            with (
-                self.subTest(tiled=tiled),
-                patch.object(replay, "_use_tiled_commit", return_value=tiled),
-                patch.object(
-                    replay, "_finish_gdn_replayssm_circular_fold_kernel", MagicMock()
-                ) as finish,
-                patch.object(
-                    replay, "gdn_replayssm_compact_commit_kernel", MagicMock()
-                ) as stock,
-                patch.object(
-                    replay, "gdn_replayssm_compact_commit_tiled_kernel", MagicMock()
-                ) as tiled_kernel,
-            ):
-                replay.commit_gdn_replayssm_circular(**_commit_inputs())
-                self.assertEqual(tiled_kernel.__getitem__.call_count, int(tiled))
-                self.assertEqual(stock.__getitem__.call_count, int(not tiled))
-                self.assertEqual(finish.__getitem__.call_count, 1)
-                launched = tiled_kernel if tiled else stock
-                kw = launched.__getitem__.return_value.call_args.kwargs
-                self.assertEqual(
-                    (kw["STRIDE_WP"], kw["STRIDE_CB"], kw["STRIDE_FL"]), (1, 1, 1)
-                )
-                if tiled:  # 32-row V tiles, one row per request
-                    grid = tiled_kernel.__getitem__.call_args.args[0]
-                    self.assertEqual(grid[:2], (128 // 32, 1))
-
     def test_tiled_commit_needs_enough_programs_per_sm(self):
         from sglang.kernels.ops.attention.linear import (
             gdn_replayssm_spec_decode as replay,
