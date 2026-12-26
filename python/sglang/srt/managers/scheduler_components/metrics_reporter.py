@@ -1580,6 +1580,8 @@ class SchedulerMetricsReporter:
             self.scheduler.running_batch.reqs, priority_enabled
         )
         self.stats.gen_throughput = 0
+        if not self.scheduler.running_batch.reqs:
+            self.stats.decode_sum_seq_lens = 0
         # The cap can change while idle, through /set_internal_state.
         self._calculate_utilization()
         self._update_queue_stats(priority_enabled)

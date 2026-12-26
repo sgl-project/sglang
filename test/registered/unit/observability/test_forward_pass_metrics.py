@@ -979,6 +979,22 @@ class TestIdleMetrics(CustomTestCase):
             ),
         )
 
+    def test_idle_clears_decode_sum_seq_lens_only_when_empty(self):
+        """A pause can retain requests, but a drained batch must report zero tokens."""
+        self.reporter.current_scheduler_metrics_enabled = True
+        self.reporter.stats.decode_sum_seq_lens = 300
+        published = []
+        self.reporter.metrics_collector.log_stats = lambda stats: published.append(
+            stats.decode_sum_seq_lens
+        )
+
+        self.scheduler.running_batch.reqs = [types.SimpleNamespace(seqlen=300)]
+        self.reporter._maybe_log_idle_metrics()
+        self.scheduler.running_batch.reqs.clear()
+        self.reporter._maybe_log_idle_metrics()
+
+        self.assertEqual(published, [300, 0])
+
     def test_idle_publishes_refreshed_kv_metrics(self):
         self.reporter.current_scheduler_metrics_enabled = True
         self.scheduler.disagg_decode_prealloc_queue = types.SimpleNamespace(
