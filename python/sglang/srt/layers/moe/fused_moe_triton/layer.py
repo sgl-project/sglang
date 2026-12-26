@@ -1091,6 +1091,22 @@ class FusedMoE(torch.nn.Module):
         if shard_id != "w2":
             raise ValueError(f"shard_id must be 'w2', got {shard_id}")
 
+        if getattr(self, "_experimental_dualcol", False):
+            if is_bias or load_full or self.use_presharded_weights:
+                raise ValueError("DualCol requires unsharded, bias-free checkpoints")
+            # Packed weights and E8M0 scales both shard their [H, K] view along H.
+            if expert_data.ndim != 2 or loaded_weight.shape != (
+                expert_data.shape[0] * self.moe_tp_size,
+                expert_data.shape[1],
+            ):
+                raise ValueError(
+                    "DualCol FC2 checkpoint must match the full output shape"
+                )
+            size = expert_data.shape[0]
+            loaded_weight = _maybe_copy_weight_view_before_h2d(loaded_weight)
+            expert_data.copy_(loaded_weight.narrow(0, size * self.moe_tp_rank, size))
+            return
+
         # Index the loaded weight for tp sharding.
         # down_proj: "RowParallel" so tp sharding on input_dim
         # Narrow parameter and load.
