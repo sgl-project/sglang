@@ -128,6 +128,8 @@ def generate_test_cases():
 
 
 TEST_CASES = generate_test_cases()
+# With multiple AWQ groups per K tile, each group needs its own packed zero points.
+TEST_CASES.append((1, 128, 256, 4, 2, torch.float16, 32, False, scalar_types.uint4))
 
 
 @pytest.mark.parametrize(

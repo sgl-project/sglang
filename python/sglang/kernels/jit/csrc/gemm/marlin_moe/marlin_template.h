@@ -931,16 +931,22 @@ __global__ void Marlin(
   bool s_sh_wr_pred = threadIdx.x < s_sh_stage;
 
   // Zero-points
-  int zp_gl_rd;
-  if constexpr (has_zp) {
-    if constexpr (group_blocks == -1) {
-      zp_gl_rd = zp_sh_stride * slice_col + threadIdx.x;
+  auto zp_slice_offset = [&]() -> int {
+    if constexpr (!has_zp) {
+      return 0;
+    } else if constexpr (group_blocks == -1) {
+      return zp_sh_stride * slice_col + threadIdx.x;
+    } else if constexpr (zp_tb_groups == 1) {
+      return zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + zp_sh_stride * slice_col + threadIdx.x;
     } else {
-      zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + zp_sh_stride * slice_col + threadIdx.x;
+      // A K tile spans several groups. Each row starts at the global packed width.
+      int group = slice_row * zp_tb_groups + threadIdx.x / zp_sh_stride;
+      return group * zp_gl_stride + slice_col * zp_sh_stride + threadIdx.x % zp_sh_stride;
     }
-  }
+  };
+  int zp_gl_rd = zp_slice_offset();
   auto zp_sh_wr = threadIdx.x;
-  bool zp_sh_wr_pred = threadIdx.x < zp_sh_stride;
+  bool zp_sh_wr_pred = threadIdx.x < zp_sh_stage;
 
   // We use a different scale layout for grouped and column-wise quantization as
   // we scale a `half2` tile in column-major layout in the former and in
@@ -2158,19 +2164,15 @@ __global__ void Marlin(
           slice_k_start_shared_fetch = slice_k_start;
           slice_n_offset = act_s_col_tb_stride * slice_col;
         } else {
+          zp_gl_rd = zp_slice_offset();
           if constexpr (group_blocks == -1) {
             s_gl_rd = s_sh_stride * slice_col + threadIdx.x;
-            zp_gl_rd = zp_sh_stride * slice_col + threadIdx.x;
           } else if constexpr (group_blocks >= thread_k_blocks) {
             s_gl_rd =
                 s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + s_sh_stride * slice_col + threadIdx.x;
-            zp_gl_rd =
-                zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + zp_sh_stride * slice_col + threadIdx.x;
           } else {
             s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks + threadIdx.x / s_sh_stride) +
                       s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
-            zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks + threadIdx.x / zp_sh_stride) +
-                       zp_sh_stride * slice_col + threadIdx.x % zp_sh_stride;
           }
         }
         start_pipes();
