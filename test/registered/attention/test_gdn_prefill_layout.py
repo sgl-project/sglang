@@ -12,6 +12,7 @@ from sglang.kernels.ops.attention.fla.l2norm import (
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import (
     RMSNorm,
+    _layer_norm_fwd,
     rms_norm_gated,
 )
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
@@ -225,6 +226,45 @@ class TestGdnPrefillLayout(CustomTestCase):
                     norm.weight.data.copy_(weight)
                     native = norm.forward_native(x, z)
                     torch.testing.assert_close(native, actual, rtol=1e-2, atol=1e-2)
+
+    def test_skipping_stats_keeps_output_and_requested_stats(self):
+        # return_stats=False must not change a single output bit, and
+        # return_stats=True must still hand back the per-row mean and rstd.
+        torch.manual_seed(0)
+        eps = 1e-6
+        _, (_, strided_z, _, _) = self._projection_views(torch.bfloat16)
+        x = torch.randn(
+            self.TOKENS * self.NUM_V_HEADS,
+            self.HEAD_DIM,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        weight = torch.randn(self.HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        bias = torch.randn(self.HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        for is_rms_norm in (True, False):
+            for z in (strided_z, strided_z.contiguous().view_as(x), None):
+                with self.subTest(is_rms_norm=is_rms_norm, z=z is not None):
+                    kwargs = dict(z=z, is_rms_norm=is_rms_norm)
+                    args = (x, weight, None if is_rms_norm else bias, eps)
+                    out, mean, rstd = _layer_norm_fwd(*args, **kwargs)
+                    lean_out, lean_mean, lean_rstd = _layer_norm_fwd(
+                        *args, return_stats=False, **kwargs
+                    )
+
+                    torch.testing.assert_close(lean_out, out, rtol=0, atol=0)
+                    self.assertIsNone(lean_mean)
+                    self.assertIsNone(lean_rstd)
+
+                    xf = x.float()
+                    ref_mean = xf.mean(dim=-1)
+                    if is_rms_norm:
+                        self.assertIsNone(mean)
+                        centered = xf
+                    else:
+                        torch.testing.assert_close(mean, ref_mean, atol=1e-5, rtol=0)
+                        centered = xf - ref_mean[:, None]
+                    ref_rstd = torch.rsqrt(centered.square().mean(dim=-1) + eps)
+                    torch.testing.assert_close(rstd, ref_rstd, rtol=1e-4, atol=0)
 
     def test_fused_prepare_matches_reference(self):
         # Production passes a [T, qkv_dim] transpose of [qkv_dim, T].

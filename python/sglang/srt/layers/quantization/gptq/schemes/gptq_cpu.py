@@ -73,6 +73,14 @@ class GPTQIntelAMXLinearScheme(GPTQLinearScheme):
             **kwargs,
         )
 
+    def _is_output_aligned(self, output_partition_sizes: list[int]) -> bool:
+        # Only qzeros packs output channels. Symmetric INT4 regenerates it at load time.
+        if self.quant_config.weight_bits == 4 and self.quant_config.is_sym:
+            return True
+
+        pack_factor = self.quant_config.pack_factor.numerator
+        return all(size % pack_factor == 0 for size in output_partition_sizes)
+
     def _scale_and_zero_layout(
         self, input_size: int, input_size_per_partition: int
     ) -> tuple[int, int]:
