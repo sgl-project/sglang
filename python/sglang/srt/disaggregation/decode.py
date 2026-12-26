@@ -585,6 +585,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     Store the requests that are preallocating.
     """
 
+    # Set in __init__; a stand-in built without it does no local prefill.
+    local_prefill: bool = False
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
 
@@ -680,6 +682,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.token_to_kv_pool, token_to_kv_pool_allocator
             ),
         )
+        # The scheduler then also prefills requests marked disagg_local_prefill.
+        self.local_prefill = get_disagg().disaggregation_decode_enable_local_prefill
         self.transfer_backend = transfer_backend
         # Queue for requests pending pre-allocation
         self.queue = IndexedReqList(
@@ -1566,6 +1570,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             }
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
+            if self.local_prefill:
+                running_loras.update(
+                    req.lora_id for req in self.scheduler.disagg_decode_prebuilt_queue
+                )
 
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
@@ -2375,16 +2383,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> DecodeLoad:
         running = self.scheduler.running_batch.reqs
         transfers = sum(not r.host_staged for r in self.transfer_queue.queue.items())
+        local_reqs = 0
+        local_chunk_tokens = 0
+        if self.local_prefill:
+            # After a MIXED or EXTEND step the decoding rows sit in last_batch
+            # until the next merge; they still hold slots. A local chunked
+            # prefill keeps the pages of its remaining chunks.
+            local_reqs = len(
+                self.scheduler.disagg_decode_prebuilt_queue
+            ) + _num_local_prefill_reqs_joining(
+                last_batch=self.scheduler.last_batch,
+                chunked_req=self.scheduler.chunked_req,
+            )
+            if (chunked_req := self.scheduler.chunked_req) is not None:
+                local_chunk_tokens = (
+                    len(chunked_req.full_untruncated_fill_ids) - chunked_req.extend_end
+                )
         return DecodeLoad(
             active=len(running)
             + transfers
             + len(self.scheduler.waiting_queue)
+            + local_reqs
             + extra_reserved_reqs,
             prebuilt=self._prebuilt_req_count(),
             running=running,
             retracted=self.retracted_queue if credit is not None else (),
             credit=credit,
             restore_tokens=restore_tokens,
+            local_chunk_tokens=local_chunk_tokens,
         )
 
     def _admission_budget(
@@ -3230,6 +3256,25 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
+def _prebuilt_reqs(
+    *, prebuilt_queue: Optional[IndexedReqList], waiting_queue: ReqList
+) -> ReqList:
+    """Where transferred requests wait for a slot: their own list when the
+    server also prefills locally, else waiting_queue."""
+    return waiting_queue if prebuilt_queue is None else prebuilt_queue
+
+
+def _num_local_prefill_reqs_joining(
+    *, last_batch: Optional[ScheduleBatch], chunked_req: Optional[Req]
+) -> int:
+    joining = set()
+    if last_batch is not None and last_batch.forward_mode.is_extend():
+        joining.update(last_batch.reqs)
+    if chunked_req is not None:
+        joining.add(chunked_req)
+    return len(joining)
+
+
 _NO_SPAN = contextlib.nullcontext()
 
 
@@ -3266,9 +3311,12 @@ class SchedulerDisaggregationDecodeMixin:
             )
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
-            batch = self.ngram_embedding_manager.prepare_for_forward(
-                batch, chunked_req=self.chunked_req
-            )
+            if self.disagg_decode_prebuilt_queue is None:
+                # The local-prefill delegation to get_next_batch_to_run has
+                # already applied this.
+                batch = self.ngram_embedding_manager.prepare_for_forward(
+                    batch, chunked_req=self.chunked_req
+                )
             self.cur_batch_for_debug = batch
             self._flush_staging_scatters()
 
@@ -3330,9 +3378,12 @@ class SchedulerDisaggregationDecodeMixin:
                 process_after_launch = bool(self.inflight_steps)
                 self.running_batch = plan.running_batch
                 batch = plan.batch_to_run
-                batch = self.ngram_embedding_manager.prepare_for_forward(
-                    batch, chunked_req=self.chunked_req
-                )
+                if self.disagg_decode_prebuilt_queue is None:
+                    # The local-prefill delegation to get_next_batch_to_run
+                    # has already applied this.
+                    batch = self.ngram_embedding_manager.prepare_for_forward(
+                        batch, chunked_req=self.chunked_req
+                    )
                 self.cur_batch_for_debug = batch
                 self._flush_staging_scatters()
 
@@ -3390,9 +3441,22 @@ class SchedulerDisaggregationDecodeMixin:
     ) -> NextBatchPlan:
         """Merge prebuilt requests and select the next decode batch."""
         # Process pending prebuilt batch: output processing + filter + merge
-        new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
+        num_joining_reqs = (
+            0
+            if self.disagg_decode_prebuilt_queue is None
+            else _num_local_prefill_reqs_joining(
+                last_batch=self.last_batch, chunked_req=self.chunked_req
+            )
+        )
+        new_prebuilt_batch = self.get_new_prebuilt_batch(
+            running_batch=running_batch, num_joining_reqs=num_joining_reqs
+        )
         if new_prebuilt_batch:
-            assert self.chunked_req is None
+            # Only a local prefill leaves a chunked request on a decode server.
+            assert (
+                self.chunked_req is None
+                or self.disagg_decode_prebuilt_queue is not None
+            )
             self.batch_result_processor.process_batch_result_prebuilt(
                 new_prebuilt_batch
             )
@@ -3414,6 +3478,13 @@ class SchedulerDisaggregationDecodeMixin:
                         running_batch.hisparse_coordinator = self.hisparse_coordinator
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
+
+        if self.disagg_decode_prebuilt_queue is not None:
+            # Local prefill runs through the aggregated scheduling path, which
+            # merges the last prefill batch, runs the next chunk or decodes.
+            return self.get_next_batch_to_run(
+                running_batch=running_batch, last_batch=self.last_batch
+            )
 
         ret = None
         if not running_batch.is_empty():
@@ -3448,9 +3519,11 @@ class SchedulerDisaggregationDecodeMixin:
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
     def get_new_prebuilt_batch(
-        self, running_batch: ScheduleBatch
+        self, running_batch: ScheduleBatch, num_joining_reqs: int = 0
     ) -> Optional[ScheduleBatch]:
-        batch = self._get_new_prebuilt_batch(running_batch)
+        batch = self._get_new_prebuilt_batch(
+            running_batch=running_batch, num_joining_reqs=num_joining_reqs
+        )
         if batch is None:
             return None
         nonblocking = self._nonblocking_admit_in_scope(batch)
@@ -3598,7 +3671,7 @@ class SchedulerDisaggregationDecodeMixin:
             self.metrics_collector.increment_transfer_failed_reqs()
 
     def _get_new_prebuilt_batch(
-        self: Scheduler, running_batch: ScheduleBatch
+        self: Scheduler, running_batch: ScheduleBatch, num_joining_reqs: int = 0
     ) -> Optional[ScheduleBatch]:
         """Create a schedulebatch for fake completed prefill"""
         if self.grammar_manager.has_waiting_grammars():
@@ -3606,13 +3679,19 @@ class SchedulerDisaggregationDecodeMixin:
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        if len(self.waiting_queue) == 0:
+        prebuilt_reqs = _prebuilt_reqs(
+            prebuilt_queue=self.disagg_decode_prebuilt_queue,
+            waiting_queue=self.waiting_queue,
+        )
+        if len(prebuilt_reqs) == 0:
             return None
 
         if self.enable_priority_scheduling:
-            self.waiting_queue.reorder(
+            # Transferred requests' prefix metadata belongs to prealloc and
+            # retraction; sort by priority without matching.
+            prebuilt_reqs.reorder(
                 self.schedule_planner.calc_priority(
-                    self.waiting_queue, running_batch.reqs
+                    prebuilt_reqs, running_batch.reqs, match_prefix=False
                 )
             )
 
@@ -3622,7 +3701,8 @@ class SchedulerDisaggregationDecodeMixin:
             self._start_host_restores()
             restores_ready = self._host_restores_ready()
 
-        curr_batch_size = running_batch.batch_size()
+        # Local prefill requests joining the running batch this step hold slots too.
+        curr_batch_size = running_batch.batch_size() + num_joining_reqs
 
         batch_size = min(self.req_to_token_pool.size, self.get_max_running_requests())
 
@@ -3636,10 +3716,10 @@ class SchedulerDisaggregationDecodeMixin:
             if num_not_used_batch <= 0:
                 return None
 
-        # pop req from waiting queue
+        # pop req from the prebuilt queue
         can_run_list: List[Req] = []
 
-        for req in self.waiting_queue:
+        for req in prebuilt_reqs:
             # A request restored from host memory waits until its copy has finished.
             if len(can_run_list) < num_not_used_batch and (
                 not host_restore
@@ -3695,7 +3775,12 @@ class SchedulerDisaggregationDecodeMixin:
         every rank that shares it (`_host_restores_ready`), so the scheduler does
         not wait for a copy on the host; under PP, admission waits for it there."""
         reqs = [
-            req for req in self.waiting_queue if req.kv.retraction_backup is not None
+            req
+            for req in _prebuilt_reqs(
+                prebuilt_queue=self.disagg_decode_prebuilt_queue,
+                waiting_queue=self.waiting_queue,
+            )
+            if req.kv.retraction_backup is not None
         ]
         if not reqs:
             return
@@ -3735,7 +3820,12 @@ class SchedulerDisaggregationDecodeMixin:
         (`finish_restore_kv_cache`) waits for the copy on the host, as the
         synchronous restore did, so every stage admits the same requests."""
         pending = [
-            req for req in self.waiting_queue if req.kv.restore_done_event is not None
+            req
+            for req in _prebuilt_reqs(
+                prebuilt_queue=self.disagg_decode_prebuilt_queue,
+                waiting_queue=self.waiting_queue,
+            )
+            if req.kv.restore_done_event is not None
         ]
         if not pending:
             return set()
@@ -3779,7 +3869,11 @@ class SchedulerDisaggregationDecodeMixin:
         self.disagg_decode_transfer_queue.publish_pending_metadata()
 
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
-        self.disagg_decode_prealloc_queue.move_resumed(self.waiting_queue)
+        prebuilt_reqs = _prebuilt_reqs(
+            prebuilt_queue=self.disagg_decode_prebuilt_queue,
+            waiting_queue=self.waiting_queue,
+        )
+        self.disagg_decode_prealloc_queue.move_resumed(prebuilt_reqs)
         # if there are still retracted requests, we do not allocate new requests;
         # transfers already hold their pages and are still polled, so they can finish
         has_retracted = len(self.disagg_decode_prealloc_queue.retracted_queue) > 0
@@ -3802,7 +3896,7 @@ class SchedulerDisaggregationDecodeMixin:
                     self._preallocate_new_requests()
             # The requests whose KV has arrived.
             transferred_reqs = self.disagg_decode_transfer_queue.move_transferred(
-                self.waiting_queue
+                prebuilt_reqs
             )
             if self.enable_hisparse:
                 for req in transferred_reqs:

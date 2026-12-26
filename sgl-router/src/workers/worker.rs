@@ -55,6 +55,9 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
+    /// A decode engine prefills router-marked requests itself
+    /// (`--disaggregation-decode-enable-local-prefill`).
+    pub decode_local_prefill: bool,
     pub media_url_policy: Option<MediaUrlPolicy>,
     pub server_info_missing: bool,
 }
@@ -75,6 +78,7 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            decode_local_prefill: false,
             media_url_policy: None,
             server_info_missing: false,
         }
@@ -318,6 +322,7 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
+    decode_local_prefill: bool,
     media_url_policy: Option<MediaUrlPolicy>,
     server_info_missing: bool,
 }
@@ -342,6 +347,7 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             prefill_answers_alone,
+            decode_local_prefill,
             media_url_policy,
             server_info_missing,
         } = profile.into();
@@ -377,6 +383,7 @@ impl Worker {
             openai,
             supports_inline_system,
             prefill_answers_alone,
+            decode_local_prefill,
             media_url_policy,
             server_info_missing,
         }
@@ -410,6 +417,12 @@ impl Worker {
     /// itself, as reported by its `/server_info`.
     pub fn prefill_answers_alone(&self) -> bool {
         self.prefill_answers_alone
+    }
+
+    /// Whether this decode engine prefills router-marked requests itself, as
+    /// reported by its `/server_info`.
+    pub fn decode_local_prefill(&self) -> bool {
+        self.decode_local_prefill
     }
 
     pub fn services(&self) -> BTreeSet<String> {

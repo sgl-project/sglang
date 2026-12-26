@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    is_decode_only,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -698,7 +699,7 @@ def apply_cuda_graph_disaggregation_roles(server_args: Any):
                     cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
                 ),
             )
-    elif cfg.disaggregation_mode == "decode":
+    elif is_decode_only(cfg):
         if (Phase.PREFILL, "backend") not in server_args._cuda_graph_config_locked:
             declare_resolution(
                 server_args,

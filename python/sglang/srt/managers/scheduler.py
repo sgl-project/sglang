@@ -83,6 +83,7 @@ except ImportError:
     initialize_mamba_selective_state_update_backend = None
 import traceback
 
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
@@ -401,7 +402,11 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    decode_retraction_strategy,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -614,6 +619,8 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    # Set by `maybe_init_disagg_decode_prebuilt_queue`; read on every role.
+    disagg_decode_prebuilt_queue: Optional[IndexedReqList] = None
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
@@ -1952,6 +1959,7 @@ class Scheduler(
         )
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
+        self.disagg_decode_prebuilt_queue = None
 
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
@@ -2061,6 +2069,7 @@ class Scheduler(
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
             )
+            self.maybe_init_disagg_decode_prebuilt_queue()
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             # *2 for the headroom.
@@ -2275,6 +2284,24 @@ class Scheduler(
             self.tree_cache, self.truncation_align_size
         )
 
+    def maybe_init_disagg_decode_prebuilt_queue(self):
+        """The transferred requests of a decode server that also prefills
+        locally; waiting_queue then holds only the requests prefilled here."""
+        if get_disagg().disaggregation_decode_enable_local_prefill:
+            self.disagg_decode_prebuilt_queue = IndexedReqList(
+                ListKind.PD_PREBUILT, abort=self._abort_prebuilt
+            )
+
+    def _abort_prebuilt(self, recv_req: AbortReq) -> None:
+        # Like a waiting PD decode request: its transferred KV is checkpointed.
+        for req in [
+            r for r in self.disagg_decode_prebuilt_queue if recv_req.matches(r.rid)
+        ]:
+            self.request_retirer.abort(
+                req, finished_reason=recv_req.finished_reason, checkpoint=True
+            )
+            logger.debug(f"Abort prebuilt queue request. {req.rid=}")
+
     def check_truncation_align_fits_chunk(self):
         """A chunk shorter than the alignment truncates to zero tokens, so a prompt
         longer than the chunk would wait in the queue forever."""
@@ -2282,8 +2309,8 @@ class Scheduler(
         chunk = self.chunked_prefill_size
         if align is None or chunk is None or chunk >= align:
             return
-        if self.disaggregation_mode == DisaggregationMode.DECODE:
-            # A decode server never prefills a prompt.
+        if is_decode_only(get_disagg()):
+            # A decode server without local prefill never prefills a prompt.
             return
         attn_dp_size = get_parallel().attn_dp_size
         dp_note = (
@@ -3477,6 +3504,9 @@ class Scheduler(
             get_chunked_req=lambda: self.chunked_req,
             get_request_lists=self.request_lists,
             get_disagg_decode_prealloc_queue=lambda: self.disagg_decode_prealloc_queue,
+            get_decode_local_prefill=lambda: (
+                self.disagg_decode_prebuilt_queue is not None
+            ),
             get_disagg_prefill_bootstrap_queue=lambda: (
                 self.disagg_prefill_bootstrap_queue
             ),
@@ -4066,6 +4096,7 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
+                disagg_local_prefill=recv_req.disagg_local_prefill,
                 kv_hints=recv_req.kv_hints,
                 vocab_size=self.model_config.token_id_vocab_size,
                 priority=recv_req.priority,
@@ -4102,7 +4133,22 @@ class Scheduler(
 
             if self.disaggregation_mode != DisaggregationMode.NULL:
                 # Invalid request for disaggregated mode
-                if (
+                error_msg = None
+                if req.disagg_local_prefill:
+                    if self.disagg_decode_prebuilt_queue is None:
+                        error_msg = (
+                            f"Invalid request: disagg_local_prefill requires a "
+                            f"decode server with "
+                            f"--disaggregation-decode-enable-local-prefill. {req.rid=}"
+                        )
+                    elif recv_req.mm_inputs is not None:
+                        # A decode server skips its vision tower; the router
+                        # keeps media requests on the regular PD path.
+                        error_msg = (
+                            f"Invalid request: disagg_local_prefill does not "
+                            f"support multimodal inputs. {req.rid=}"
+                        )
+                elif (
                     recv_req.bootstrap_room is None
                     and self.transfer_backend != TransferBackend.FAKE
                     and not self._lacks_decode_peer(req)
@@ -4111,6 +4157,7 @@ class Scheduler(
                         f"Invalid request: Disaggregated request received without "
                         f"bootstrap room id. {req.rid=}"
                     )
+                if error_msg is not None:
                     logger.error(error_msg)
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.request_retirer.retire_unadmitted(req)
@@ -4842,7 +4889,10 @@ class Scheduler(
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
-        if self.disaggregation_mode == DisaggregationMode.NULL:
+        if self.disaggregation_mode == DisaggregationMode.NULL or (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and req.disagg_local_prefill
+        ):
             # A rejected append cannot borrow the session's row. Waiting for
             # another row to run its abort stub can keep the session busy forever.
             if (
@@ -5008,7 +5058,10 @@ class Scheduler(
 
         if (timeout_s := envs.SGLANG_REQ_WAITING_TIMEOUT.get()) > 0:
             deadline = time.perf_counter() - timeout_s
-            for req in self.waiting_queue:
+            for req in (
+                *self.waiting_queue,
+                *(self.disagg_decode_prebuilt_queue or ()),
+            ):
                 entry_time = req.time_stats.wait_queue_entry_time
                 if 0 < entry_time < deadline:
                     aborts.append(
@@ -6299,6 +6352,8 @@ class Scheduler(
                 self.disagg_prefill_bootstrap_queue.room_waiters
             )
         lists[ListKind.PD_SENDING] = self.disagg_prefill_transfer_queue
+        if self.disagg_decode_prebuilt_queue is not None:
+            lists[ListKind.PD_PREBUILT] = self.disagg_decode_prebuilt_queue
         if self.dllm_config is not None:
             # It also holds the requests the current round runs.
             lists[ListKind.DLLM] = self.dllm_manager.waiting_queue
@@ -6448,6 +6503,33 @@ class Scheduler(
     def _resolve_decode_pressure(
         self, pressure: DecodePressure, *, result_processed: bool
     ) -> ScheduleBatch:
+        if (
+            not result_processed
+            and self.inflight_steps
+            and self.disagg_decode_prebuilt_queue is not None
+        ):
+            # A decode server that prefills locally reaches here through the
+            # aggregated path, which cannot settle at its call site; snapshot
+            # retraction must capture recurrent state and token history at the
+            # same step, like the non-delegated overlap path in
+            # get_next_disagg_decode_batch_to_run. An in-flight step only
+            # exists under overlap, so this stays off the non-overlap loop.
+            strategy = decode_retraction_strategy(
+                allocator=self.token_to_kv_pool_allocator,
+                backend=get_disagg().disaggregation_decode_retraction_backup,
+            )
+            if strategy == "snapshot":
+                offload = self.decode_offload_manager
+                with (
+                    offload.defer_incremental_offloads(self.running_reqs)
+                    if offload is not None
+                    else nullcontext()
+                ):
+                    assert len(self.inflight_steps) == 1
+                    self._process_previous_decode_step()
+                    return self._resolve_decode_pressure(
+                        pressure, result_processed=True
+                    )
         batch = pressure.batch
         if result_processed:
             batch.filter_batch()
@@ -7499,7 +7581,7 @@ class Scheduler(
 
         lists = self.request_lists()
         if for_health_check:
-            busy_lists = {ListKind.CHUNKED, ListKind.WAITING}
+            busy_lists = {ListKind.CHUNKED, ListKind.WAITING, ListKind.PD_PREBUILT}
             if not self.pause_state.paused:
                 busy_lists.add(ListKind.PD_RETRACTED)
         else:
@@ -7923,9 +8005,13 @@ class Scheduler(
                 # the sender before that KV is freed.
                 self.release_prefill_sender(req, abort_sender=True)
             # Without the initiator's reason the tokenizer falls back to a
-            # generic abort message.
+            # generic abort message. A transferred request keeps its KV in the
+            # cache; one this decode server prefills itself holds none yet and
+            # ends its cache attempt like an aggregated request.
             self.request_retirer.abort(
-                req, finished_reason=recv_req.finished_reason, checkpoint=is_decode
+                req,
+                finished_reason=recv_req.finished_reason,
+                checkpoint=is_decode and not req.disagg_local_prefill,
             )
             logger.debug(f"Abort queued request. {req.rid=}")
 
@@ -8061,6 +8147,8 @@ class Scheduler(
             # Transferred requests wait for a slot holding their row and KV;
             # retract them too, so their KV is rebuilt under the new weights.
             retract_reqs += [r for r in self.waiting_queue if r.kv.holds_kv]
+            if self.disagg_decode_prebuilt_queue is not None:
+                retract_reqs += list(self.disagg_decode_prebuilt_queue)
 
         # The chunked, a staged or a dLLM request may also sit in a batch.
         retract_reqs = list(dict.fromkeys(retract_reqs))
@@ -8083,10 +8171,14 @@ class Scheduler(
             if req in reqs_to_abort:
                 # retract_all recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)
-            elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            elif (
+                self.disaggregation_mode == DisaggregationMode.DECODE
+                and not req.disagg_local_prefill
+            ):
                 req.time_stats.set_retract_time()
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
+                # A request this decode server prefilled is prefilled again here.
                 self._add_request_to_queue(req)
 
     def _publish_paused_state(self):

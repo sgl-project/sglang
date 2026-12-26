@@ -213,7 +213,8 @@ pub(super) async fn fetch_event_config_with_mode(
     let is_decode = body
         .disaggregation_mode
         .as_deref()
-        .is_some_and(|m| m.eq_ignore_ascii_case("decode"));
+        .is_some_and(|m| m.eq_ignore_ascii_case("decode"))
+        && !body.disaggregation_decode_enable_local_prefill;
 
     let block = match body.kv_events {
         Some(b) => b,
@@ -309,6 +310,10 @@ struct ServerInfoResponse {
     /// PD role reported by SGLang (`"prefill"`, `"decode"`, `"null"`).
     #[serde(default)]
     disaggregation_mode: Option<String>,
+    /// A decode engine that prefills router-marked requests itself; its KV
+    /// blocks feed routing, so it subscribes like a prefill worker.
+    #[serde(default)]
+    disaggregation_decode_enable_local_prefill: bool,
 }
 
 /// Whether a worker's `/server_info` `speculative_algorithm` means it hashes KV

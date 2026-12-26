@@ -89,6 +89,11 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "top-level `null` or `-1` as unset.",
     ),
     "conversation_id": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
+    "disagg_local_prefill": (
+        RustServer.KNOWN_GAP,
+        "PD decode local prefill: the router marks the request on the raw "
+        "body; the Rust server does not plumb it to the scheduler yet.",
+    ),
     "decision_layout": (
         RustServer.REFUSED,
         "Python uses it to set the attention mask for packed Decision reads.",

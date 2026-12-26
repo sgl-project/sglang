@@ -985,6 +985,7 @@ class TestPrepareServerArgs(CustomTestCase):
                 speculative_num_draft_tokens=6,
                 moe_a2a_backend="megamoe",
                 disaggregation_mode="decode",
+                disaggregation_decode_enable_local_prefill=False,
             )
 
         # A Hopper MXFP4 worker can verify 64 requests eagerly even when its

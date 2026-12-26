@@ -1981,6 +1981,11 @@ def pre_capture_activation_reserve_mb(gpu_mem: float | None) -> float:
         activation_tokens = max(
             running_requests * (get_spec().speculative_num_draft_tokens or 1), 2048
         )
+        if get_disagg().disaggregation_decode_enable_local_prefill:
+            # Local prefill runs chunks of up to chunked_prefill_size tokens.
+            activation_tokens = max(
+                activation_tokens, schedule.chunked_prefill_size or 0
+            )
     elif schedule.chunked_prefill_size > 0:
         activation_tokens = max(schedule.chunked_prefill_size, 2048)
     else:

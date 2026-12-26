@@ -67,6 +67,7 @@ def make_model_runner(
     disaggregation_mode="null",
     max_running_requests=None,
     disaggregation_decode_extra_slots=0,
+    disaggregation_decode_enable_local_prefill=False,
     enable_unified_memory=False,
     enable_hisparse=False,
     hisparse_host_to_device_ratio=1,
@@ -141,6 +142,9 @@ def make_model_runner(
         disaggregation_mode=disaggregation_mode,
         max_running_requests=max_running_requests,
         disaggregation_decode_extra_slots=disaggregation_decode_extra_slots,
+        disaggregation_decode_enable_local_prefill=(
+            disaggregation_decode_enable_local_prefill
+        ),
         enable_unified_memory=enable_unified_memory,
         enable_hisparse=enable_hisparse,
         hisparse_config=(

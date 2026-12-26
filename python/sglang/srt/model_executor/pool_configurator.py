@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import is_decode_only, resolving_view
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
 )
@@ -1487,18 +1487,13 @@ def compute_swa_request_cap(
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
+    cap = per_request * num_reqs
     if decode_node:
-        return (
-            per_request * num_reqs
-            + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
-        )
-    else:
+        cap += (window + page_size) * get_disagg().disaggregation_decode_extra_slots
+    if not is_decode_only(get_disagg()):
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
-        return (
-            per_request * num_reqs
-            + chunks_in_flight * get_schedule().chunked_prefill_size
-            + page_size
-        )
+        cap += chunks_in_flight * get_schedule().chunked_prefill_size + page_size
+    return cap
 
 
 class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):

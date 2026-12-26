@@ -202,6 +202,14 @@ pub struct ServerArgs {
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
 
+    /// PD: send a request only to a decode worker whose KV cache holds its
+    /// prefix, marked `disagg_local_prefill`, when the uncached suffix is at
+    /// most N tokens; that worker prefills the suffix itself. Builds the local
+    /// KV-event tree from the engines' --kv-events-config publishers; the decode
+    /// engines need --disaggregation-decode-enable-local-prefill. Legacy chat
+    /// routing only.
+    #[arg(long, value_name = "N")]
+    pub pd_local_prefill_max_uncached_tokens: Option<u64>,
     /// Do not prefetch chat images in the router. By default the router
     /// downloads every http(s) `image_url` of a chat request once, rewrites it
     /// to a `data:` URL and sends that body to every engine (prefill and decode
@@ -824,6 +832,7 @@ impl Cli {
                 decode_dispatch_limit: self.server.decode_dispatch_limit,
                 stream_after_prefill: self.server.pd_stream_after_prefill,
                 one_token_on_prefill_only: self.server.pd_one_token_on_prefill_only,
+                local_prefill_max_uncached_tokens: self.server.pd_local_prefill_max_uncached_tokens,
                 mm_prefetch: MmPrefetchConfig {
                     enabled: !self.server.disable_mm_prefetch,
                     timeout_secs: self.server.mm_prefetch_timeout_secs,

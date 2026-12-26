@@ -72,6 +72,9 @@ class SchedulerLoadInquirer:
     get_storage_metrics_collector: (
         Callable[[], StorageMetricsCollector | None] | None
     ) = None
+    # Whether this PD decode server also prefills locally; waiting_queue then
+    # holds prompts still to compute.
+    get_decode_local_prefill: Callable[[], bool] = lambda: False
     get_gpu_cache_eviction_age_s: Callable[[], float | None] | None = None
     get_prefetch_load_stats: Callable[[], PrefetchLoadStats] | None = None
 
@@ -98,7 +101,7 @@ class SchedulerLoadInquirer:
     def get_num_waiting_uncached_tokens(self) -> int:
         """Estimate input tokens waiting for prefill compute."""
         mode = current_disaggregation_mode()
-        if mode == DisaggregationMode.DECODE:
+        if mode == DisaggregationMode.DECODE and not self.get_decode_local_prefill():
             return 0
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
         cache_miss_rate = 1.0 - self.get_recent_cache_hit_rate()
@@ -162,6 +165,12 @@ class SchedulerLoadInquirer:
             # waiting-queue requests have already pre-allocated decode-side KV
             # slots, so they are already included in num_used_tokens.
             pending_token_queues = [decode_prealloc_queue, decode_retracted_queue]
+            prebuilt_queue = lists.get(ListKind.PD_PREBUILT)
+            if prebuilt_queue is not None:
+                # With local prefill, transferred requests wait there and
+                # waiting_queue holds the requests this server still prefills.
+                waiting_queues.append(prebuilt_queue)
+                pending_token_queues.append(self.get_waiting_queue())
             # KV not yet arrived from the prefill side.
             awaiting_kv_tokens = sum(
                 req.seqlen

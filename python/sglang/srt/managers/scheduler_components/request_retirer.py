@@ -187,7 +187,9 @@ class RequestRetirer:
         if isinstance(req.to_finish, FINISH_ABORT):
             return RetractionAction.ABORT
         disagg = get_disagg()
-        if disagg.disaggregation_mode != "decode":
+        # A request this decode server prefilled itself is prefilled again
+        # here, like an aggregated one, instead of resuming by rebootstrap.
+        if disagg.disaggregation_mode != "decode" or req.disagg_local_prefill:
             action = req.reprefill_action()
             if (
                 action is RetractionAction.RESTART_GENERATION

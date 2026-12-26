@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
-from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.model_override_base import (
+    is_decode_only,
+    model_config_of,
+    resolving_view,
+)
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.connector import ConnectorType
@@ -300,8 +304,9 @@ def validate_mega_moe_token_budget(
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
-    if cfg.disaggregation_mode == "decode":
-        # decode node will skip the check because decode bs is not relevant with --chunk-prefill-size
+    if is_decode_only(cfg):
+        # A decode node that does not prefill locally skips the check because
+        # decode bs is not relevant with --chunked-prefill-size.
         return
 
     if cfg.pp_size > 1 and cfg.enable_dynamic_chunking:

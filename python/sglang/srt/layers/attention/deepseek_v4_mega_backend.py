@@ -7,6 +7,7 @@ import torch
 from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
@@ -39,7 +40,7 @@ def max_packed_query_rows(*, max_running_requests: int, rows_per_request: int) -
     graphs = get_exec().graph.cuda_graph_config
     max_bs = max(max_running_requests, graphs.decode.max_bs or 0)
     rows = get_eager_max_batch_size(max_bs) * rows_per_request
-    if get_disagg().disaggregation_mode == "decode":
+    if is_decode_only(get_disagg()):
         return rows
     return max(
         rows,

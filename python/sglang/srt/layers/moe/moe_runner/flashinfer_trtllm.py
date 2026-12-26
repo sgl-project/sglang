@@ -19,6 +19,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 
 # Import to register custom ops for torch.compile compatibility
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
     is_tensor_in_symmetric_mempool,
@@ -1576,7 +1577,7 @@ def reserve_trtllm_mxfp4_moe_workspace(
     # Kernel tests load weights without a published server config.
     if not get_context().is_config_namespace_published("disagg"):
         return
-    if get_disagg().disaggregation_mode == "decode":
+    if is_decode_only(get_disagg()):
         return
     # No-combine experts (Ergo) skip FlashInfer's finalize, which is the only
     # step that takes this workspace, so it would only shrink the KV pool.

@@ -164,9 +164,11 @@ def split_cached_prefix_by_tier(
     return device, host, storage
 
 
-def unresumable_abort_message(*, is_bidir: bool = False) -> str:
-    if get_disagg().disaggregation_mode == "decode":
-        if is_bidir:
+def unresumable_abort_message(req: Req) -> str:
+    # A request the decode server prefilled itself resumes by re-prefill, like
+    # an aggregated one, not by a rebootstrap.
+    if get_disagg().disaggregation_mode == "decode" and not req.disagg_local_prefill:
+        if req.bidir_prefix_len >= 0:
             return (
                 "Retracted request aborted: the rebootstrap recomputes the KV from "
                 "token ids, which cannot rebuild bidir_prefix_len attention. Retry later."
@@ -211,7 +213,7 @@ def retract_all(
             if not isinstance(req.to_finish, FINISH_ABORT):
                 req.request_finish(
                     FINISH_ABORT(
-                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        unresumable_abort_message(req),
                         status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                     )
                 )
@@ -245,9 +247,10 @@ def retract_victim(
         return True
     if isinstance(req.to_finish, FINISH_ABORT):
         return False
-    # No backup or rebuild exists and the device KV is already freed.
-    if get_disagg().disaggregation_mode != "decode":
-        message = unresumable_abort_message()
+    # No backup or rebuild exists and the device KV is already freed. A
+    # request the decode server prefilled itself fails like an aggregated one.
+    if get_disagg().disaggregation_mode != "decode" or req.disagg_local_prefill:
+        message = unresumable_abort_message(req)
         status_code = HTTPStatus.SERVICE_UNAVAILABLE
     elif get_disagg().disaggregation_decode_retraction_backup == "host_pool":
         message = "Retraction host KV pool exhausted. Aborting the request."
