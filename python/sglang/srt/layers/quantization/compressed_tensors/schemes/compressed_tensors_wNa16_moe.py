@@ -14,6 +14,10 @@ from sglang.srt.hardware_backend.gpu.quantization.gptq_kernels import (
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUWNA16Int4MoEMethod,
 )
+from sglang.srt.hardware_backend.xpu.moe.wna16 import (
+    prepare_xpu_wna16_moe_weights,
+    xpu_wna16_moe_runner_backend,
+)
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
@@ -534,7 +538,9 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
 
     Inherits weight creation from CompressedTensorsWNA16MoE but converts
     weights to the uint8-packed format expected by the Triton fused MoE kernel
-    instead of the Marlin-specific format.
+    instead of the Marlin-specific format. On XPU the runner resolves to the
+    XPU runner core (sgl_kernel's int4 grouped GEMM) when the layer qualifies;
+    see ``hardware_backend/xpu/moe/wna16.py``.
     """
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -561,13 +567,20 @@ class CompressedTensorsWNA16TritonMoE(CompressedTensorsWNA16MoE):
         w2_scale = w2_scale.transpose(1, 2).contiguous()
         layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
 
+        if getattr(self, "_xpu_w4a16_moe", False):
+            prepare_xpu_wna16_moe_weights(layer)
+
         layer.is_triton_converted = True
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
+        backend = xpu_wna16_moe_runner_backend(self, layer, moe_runner_config)
+        if backend is None:
+            backend = MoeRunnerBackend.TRITON
+        self._xpu_w4a16_moe = backend.is_intel_xpu()
+        self.runner = MoeRunner(backend, moe_runner_config)
 
     def get_triton_quant_info(self, layer):
         from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
