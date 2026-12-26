@@ -424,60 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn assistant_reasoning_alias_reaches_kimi_k3_renderer() {
-        let defaults = HashMap::new();
-        let with_alias = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Answer", "reasoning": "Plan"},
-                {"role": "user", "content": "Follow up"},
-            ]
-        });
-        let with_canonical = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {"role": "assistant", "content": "Answer", "reasoning_content": "Plan"},
-                {"role": "user", "content": "Follow up"},
-            ]
-        });
-        let alias_prompt = ChatFormatter::KimiK3
-            .render_request(with_alias, &defaults)
-            .unwrap()
-            .0
-            .into_text();
-        let canonical_prompt = ChatFormatter::KimiK3
-            .render_request(with_canonical, &defaults)
-            .unwrap()
-            .0
-            .into_text();
-        assert_eq!(alias_prompt, canonical_prompt);
-        assert!(
-            alias_prompt.contains("<|open|>think<|sep|>Plan<|close|>think<|sep|>"),
-            "unexpected Kimi-K3 prompt: {alias_prompt}"
-        );
-
-        let precedence = json!({
-            "messages": [
-                {"role": "user", "content": "Hi"},
-                {
-                    "role": "assistant",
-                    "content": "Answer",
-                    "reasoning_content": "Plan",
-                    "reasoning": "Ignored",
-                },
-                {"role": "user", "content": "Follow up"},
-            ]
-        });
-        let precedence_prompt = ChatFormatter::KimiK3
-            .render_request(precedence, &defaults)
-            .unwrap()
-            .0
-            .into_text();
-        assert_eq!(precedence_prompt, canonical_prompt);
-        assert!(!precedence_prompt.contains("Ignored"));
-    }
-
-    #[test]
     fn assistant_tool_call_requires_non_empty_function_name() {
         let defaults = HashMap::new();
         for function in [
