@@ -194,6 +194,71 @@ class TestTokenizerGpuRequestGate(CustomTestCase):
         with _patched_cuda_allocator(reserved_mb=512, allocated_mb=128) as empty_cache:
             self.assertEqual(asyncio.run(scenario()), 0)
 
+    def test_token_space_image_cache_background_keeps_gpu_slot_on_cancel(self):
+        """Cancelling a TokenSpaceSGLangProcessor request mid-cached-image-miss must
+        keep _TokenizerGpuRequestGate held until _ImageCache.background finishes."""
+        from sglang.srt.multimodal.cache import MultimodalPreprocessCache
+        from sglang.srt.multimodal.token_space_mm_process._image_cache import (
+            _ImageCache,
+        )
+
+        gate = _TokenizerGpuRequestGate(
+            slots=1,
+            device_id=0,
+            idle_trim_delay_s=0.02,
+            idle_trim_threshold_bytes=128 << 20,
+        )
+        cache = _ImageCache(MultimodalPreprocessCache(max_size_bytes=1 << 20))
+        self.addCleanup(gate.shutdown)
+        self.addCleanup(cache.shutdown)
+
+        class _GatedTokenSpaceProcessor(TokenSpaceSGLangProcessor):
+            def __init__(self, gpu_gate):
+                self._gpu_mm_request_gate = gpu_gate
+
+        proc = _GatedTokenSpaceProcessor(gate)
+
+        async def scenario():
+            bg_started = asyncio.Event()
+            release_bg = asyncio.Event()
+            second_entered = asyncio.Event()
+
+            async def cached_miss():
+                bg_started.set()
+                await release_bg.wait()
+
+            async def owner():
+                async with gpu_mm_request_slot(proc):
+                    await cache.background(cached_miss())
+
+            async def waiter():
+                async with gpu_mm_request_slot(proc):
+                    second_entered.set()
+
+            owner_task = asyncio.create_task(owner())
+            await bg_started.wait()
+            owner_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await owner_task
+
+            waiter_task = asyncio.create_task(waiter())
+            await asyncio.sleep(0.05)
+            # Shielded _ImageCache background task still owns the GPU slot.
+            self.assertEqual(gate._active, 1)
+            self.assertFalse(second_entered.is_set())
+            self.assertIsNone(gate._trim_timer)
+            trim_calls_while_shielded = empty_cache.call_count
+
+            release_bg.set()
+            await asyncio.wait_for(waiter_task, timeout=2.0)
+            self.assertTrue(second_entered.is_set())
+            return trim_calls_while_shielded
+
+        with _patched_cuda_allocator(reserved_mb=512, allocated_mb=128) as empty_cache:
+            self.assertEqual(asyncio.run(scenario()), 0)
+            time.sleep(0.06)
+            empty_cache.assert_called_once_with()
+
     def test_disable_idle_trim_enforces_cap_without_calling_empty_cache(self):
         gate = _TokenizerGpuRequestGate(
             slots=1,
@@ -1020,6 +1085,57 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
         # Held request failed materialization and relays MMInputsProcessError.
         self.assertIsInstance(relayed[1].mm_inputs, MMInputsProcessError)
         self.assertIsInstance(held_bad_req.mm_inputs, MMInputsProcessError)
+
+    def test_session_create_req_preserves_mm_inputs_process_error_on_bos_append(self):
+        """Real Session.create_req / _strip_bos_token must not crash when a
+        BOS-prefixed session append turn carries MMInputsProcessError, and must
+        leave MMInputsProcessError intact for pp_size >= 3 relay."""
+        from sglang.srt.managers.io_struct import SessionParams
+        from sglang.srt.managers.req_types import FINISH_LENGTH
+        from sglang.srt.session.session_controller import Session
+
+        session = Session(capacity_of_str_len=1024, session_id="sess-err")
+        fake_tokenizer = SimpleNamespace(bos_token_id=1)
+
+        turn1 = _make_tokenized_req("turn-1", None)
+        turn1.input_ids = [1, 10, 11]
+        turn1.session_params = SessionParams(id="sess-err")
+        req1 = session.create_req(turn1, fake_tokenizer, vocab_size=100)
+        req1.output_ids = [12]
+        req1.finished_reason = FINISH_LENGTH(length=1)
+
+        err = MMInputsProcessError("rank 0: host room exhausted")
+        turn2 = _make_tokenized_req("turn-2", err)
+        turn2.input_ids = [1, 20, 21]
+        turn2.session_params = SessionParams(id="sess-err", rid="turn-1")
+
+        # Exercise PP1 receiving a relayed MMInputsProcessError in a 3-stage PP
+        # pipeline and running real Session.create_req inside handle_generate_request.
+        created = []
+
+        class _SessionPP1Scheduler(_StubScheduler):
+            def handle_generate_request(self, recv_req, *, mm_input_error=None):
+                new_req = session.create_req(recv_req, fake_tokenizer, vocab_size=100)
+                created.append((new_req, mm_input_error))
+
+        pp1 = _SessionPP1Scheduler()
+        pp1.mm_feature_receive_budget = ReceiveFeatureBudget(
+            device_index=0, gpu_budget_bytes=1024
+        )
+        with (
+            get_parallel().override(pp_size=3, pp_rank=1, attn_tp_size=1, tp_size=1),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            pp1._process_input_request(turn2)
+
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0][1], err.message)
+        self.assertEqual(turn2.input_ids, [20, 21])
+        self.assertIs(turn2.mm_inputs, err)
+        self.assertEqual(list(created[0][0].origin_input_ids), [1, 10, 11, 12, 20, 21])
 
     def test_broadcast_mm_inputs_process_rejects_gpu_feature_transports(self):
         from sglang.srt.server_args import ServerArgs

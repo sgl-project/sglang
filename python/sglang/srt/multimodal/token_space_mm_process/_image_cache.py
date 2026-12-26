@@ -9,6 +9,9 @@ from copy import deepcopy
 import torch
 
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache
+from sglang.srt.multimodal.multimodal_processor_mixin import (
+    attach_task_to_active_gpu_mm_slot,
+)
 from sglang.srt.multimodal.transport.host_copy import clone_host_tensor, copy_to_host
 
 logger = logging.getLogger(__name__)
@@ -74,6 +77,7 @@ class _ImageCache:
         task = asyncio.create_task(coro)
         with self._lock:
             self._tasks.add(task)
+        attach_task_to_active_gpu_mm_slot(task)
         task.add_done_callback(done)
         return asyncio.shield(task)
 

@@ -727,7 +727,7 @@ def _partition_dp_image_miss_chunks(
             chunks.append((start, n))
             break
         if remaining_patches <= max_aggregate and _slice_fits(
-            n, remaining_patches, max(patches[start:n])
+            n, remaining_patches, max(patches[start:n]) if pinned is None else 0
         ):
             chunks.append((start, n))
             break
