@@ -191,6 +191,11 @@ class ConfigManager:
             )
         return config
 
+    @classmethod
+    def get_afd_config(cls) -> dict | None:
+        afd = cls._get_raw_config().get("afd")
+        return dict(afd) if afd is not None else None
+
     @staticmethod
     def select_ml_database_path(
         predictor_config: dict, disaggregation_mode: Optional[str] = None
@@ -249,6 +254,33 @@ class ConfigManager:
             if raw_stage_paths is not None
             else None
         )
+
+        afd_config = cls.get_afd_config()
+        if afd_config is not None:
+            pred_name = predictor_config.get("name", "aisimulate")
+            if pred_name != "aisimulate":
+                raise ValueError(
+                    f"AFD configuration requires predictor.name='aisimulate', got {pred_name!r}"
+                )
+            from sglang_simulator.time_predictor.afd import AFDTimePredictor
+
+            return AFDTimePredictor(
+                model,
+                hw=hw,
+                config=sched_config,
+                afd_config=afd_config,
+                database_path=cls.resolve_config_relative_path(
+                    predictor_config.get("database_path")
+                ),
+                database_mode=predictor_config.get("database_mode", "SILICON"),
+                backend_version=predictor_config.get("backend_version"),
+                hbm_bw_Bps=predictor_config.get("hbm_bw_Bps"),
+                link_bw_Bps=predictor_config.get("link_bw_Bps"),
+                fixture_duration_ns=predictor_config.get("fixture_duration_ns"),
+                write_events=bool(predictor_config.get("write_events", False)),
+                deployment_overrides=predictor_config.get("deployment_overrides"),
+                disaggregation_mode=disaggregation_mode,
+            )
 
         if predictor_config.get("name") == "aisimulate":
             from sglang_simulator.time_predictor.aisimulate import (

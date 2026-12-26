@@ -19,6 +19,7 @@ setup(
     package_dir={"": "src"},
     py_modules=["usercustomize"],
     package_data={
+        "sglang_simulator.afd.modeling": ["model_families.json"],
         "sglang_simulator.tools.collect_baseline": ["README.md"],
         "sglang_simulator.tools.train_ml_time_predictor": [
             "README.md",
