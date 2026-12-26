@@ -208,12 +208,15 @@ class DsparkDraftSampler:
     def _step_logits(self, base_logits: torch.Tensor) -> torch.Tensor:
         if self.step_logits is None:
             # The runner's warmup calls the tail eagerly before capture.
-            # torch.cuda's capture query raises on XPU builds.
-            capturing = (
-                torch.xpu.is_current_stream_capturing()
-                if _is_xpu
-                else torch.cuda.is_current_stream_capturing()
+            # Query the active accelerator module so XPU and Ascend NPU builds
+            # never call torch.cuda's capture query.
+            device_mod = (
+                getattr(torch, base_logits.device.type, None)
+                if base_logits.device.type not in ("cpu", "meta")
+                else None
             )
+            query = getattr(device_mod, "is_current_stream_capturing", None)
+            capturing = bool(query()) if callable(query) else False
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)
             self.step_logits = torch.empty(

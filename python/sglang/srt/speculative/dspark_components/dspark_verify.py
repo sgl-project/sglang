@@ -129,6 +129,32 @@ def candidate_request_length_bound(
     return longest + pending_verify_tokens
 
 
+def _device_stream_module(device: torch.device):
+    if device.type == "npu":
+        return getattr(torch, "npu", None)
+    if device.type == "cuda":
+        return torch.cuda
+    return None
+
+
+def _is_current_stream_capturing(device: Optional[torch.device] = None) -> bool:
+    if device is not None:
+        mod = _device_stream_module(device)
+    elif _is_npu:
+        mod = getattr(torch, "npu", None)
+    else:
+        mod = torch.cuda if torch.cuda.is_available() else None
+    if mod is None:
+        return False
+    query = getattr(mod, "is_current_stream_capturing", None)
+    if not callable(query):
+        return False
+    is_available = getattr(mod, "is_available", None)
+    if callable(is_available) and not is_available():
+        return False
+    return bool(query())
+
+
 class ShardVerify(msgspec.Struct, frozen=True):
     """SGLANG_INKLING2_DSPARK_SHARDED_VERIFY: the target's LogitsProcessor, which leaves a target verify's logits on
     this rank's vocab shard (defer_verify_gather, set before graph capture), and the row alignment hint for the
@@ -221,8 +247,9 @@ class TargetVerifyExecutor:
             and envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN.get()
             else None
         )
-        self._commit_proj_stream: Optional[torch.cuda.Stream] = None
-        self._commit_proj_done: Optional[torch.cuda.Event] = None
+        self._commit_proj_stream = None
+        self._commit_proj_done = None
+        self._commit_proj_device_mod = None
         self._pending_commit_kv: Optional[tuple] = None
         self._num_commit_proj_overlapped = 0
 
@@ -246,11 +273,14 @@ class TargetVerifyExecutor:
         model = injector.draft_model
         hidden = logits_output.hidden_states
         pool = injector.draft_model_runner.token_to_kv_pool
+        stream_mod = (
+            _device_stream_module(hidden.device) if hidden is not None else None
+        )
         if (
             not hasattr(model, "precompute_ctx_kv")
             or hidden is None
-            or not hidden.is_cuda
-            or torch.cuda.is_current_stream_capturing()
+            or stream_mod is None
+            or _is_current_stream_capturing(hidden.device)
             or hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
             or getattr(model, "fc_tp_columns", None) is not None
             or getattr(model, "quantizable", False)
@@ -269,13 +299,14 @@ class TargetVerifyExecutor:
         positions = verify_window.positions_2d.reshape(-1).to(torch.int64)
         if hidden.shape[0] > positions.shape[0]:
             hidden = hidden[: positions.shape[0]]
-        main = torch.cuda.current_stream()
+        main = stream_mod.current_stream(hidden.device)
         if self._commit_proj_stream is None:
-            self._commit_proj_stream = torch.cuda.Stream(device=hidden.device)
-            self._commit_proj_done = torch.cuda.Event()
+            self._commit_proj_stream = stream_mod.Stream(device=hidden.device)
+            self._commit_proj_done = stream_mod.Event()
+            self._commit_proj_device_mod = stream_mod
         side = self._commit_proj_stream
         side.wait_stream(main)
-        with torch.cuda.stream(side), torch.inference_mode():
+        with stream_mod.stream(side), torch.inference_mode():
             kv = model.precompute_ctx_kv(
                 target_hidden=hidden, positions=positions, stacked=stacked
             )
@@ -570,7 +601,8 @@ class TargetVerifyExecutor:
         extra = {}
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
-            main = torch.cuda.current_stream()
+            stream_mod = self._commit_proj_device_mod or torch.cuda
+            main = stream_mod.current_stream(hidden.device)
             main.wait_event(self._commit_proj_done)
             for t in pending:
                 t.record_stream(main)
@@ -966,8 +998,8 @@ class DsparkVerifyEpilogue:
             self.verify_lens_buf[:bs],
             self.inject_gate_buf,
         )
-        if committed_engram and (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        if committed_engram and _is_current_stream_capturing(
+            forward_batch.req_pool_indices.device
         ):
             self.folds_engram_commit = True
         if self._post_fold:
@@ -1057,8 +1089,8 @@ class DsparkVerifyEpilogue:
         if self.commit_ctx is None:
             return
         if self.future_relay is None:
-            assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            assert not _is_current_stream_capturing(
+                req_pool_indices.device
             ), "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
