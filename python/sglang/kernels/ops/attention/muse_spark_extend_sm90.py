@@ -41,6 +41,13 @@ class _Mod:
 _mod = functools.cache(_Mod)
 
 
+def prebuild(dev) -> None:
+    """Build what the first extend_attention call builds: the NVRTC module and its
+    split workspace. Prefill graphs run this kernel only in eager breaks, so a start
+    that runs no eager prefill before serving builds it here."""
+    _mod(dev)
+
+
 def extend_attention(
     qkv,
     cache_loc,
