@@ -132,27 +132,35 @@ void fused_experts_int4_w4a8_kernel_impl(
             BLOCK_N,
             use_brgemm,
             do_unpack);
-        tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
-            A,
-            B_e + nb1 * nc_bytes1,
-            C1,
-            dqB_tmp2,
-            C32,
-            As,
-            Azp,
-            Bs_e + nb1 * scale_stride_nc1,
-            Bmeta_e + nb1 * meta_stride_nc1,
-            nullptr,
-            m_size,
-            BLOCK_N,
-            K,
-            group_size,
-            K,
-            BLOCK_N,
-            use_brgemm,
-            do_unpack);
+        if (activation != CPUActMethod::relu2) {
+          tinygemm_kernel_int4_w4a8<float, false, is_sym1>(
+              A,
+              B_e + nb1 * nc_bytes1,
+              C1,
+              dqB_tmp2,
+              C32,
+              As,
+              Azp,
+              Bs_e + nb1 * scale_stride_nc1,
+              Bmeta_e + nb1 * meta_stride_nc1,
+              nullptr,
+              m_size,
+              BLOCK_N,
+              K,
+              group_size,
+              K,
+              BLOCK_N,
+              use_brgemm,
+              do_unpack);
+        }
 
-        apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
+        if (activation == CPUActMethod::relu2) {
+          for (int64_t m = 0; m < m_size; ++m) {
+            relu2_stub(ic1 + (offsets[mb] + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, BLOCK_N);
+          }
+        } else {
+          apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, activation);
+        }
       });
 
       if (is_brgemm_used) {

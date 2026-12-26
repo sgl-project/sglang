@@ -60,8 +60,11 @@ def _canonicalize_auto_round_layer_name(name: str) -> str:
     for prefix in (
         "model.language_model.",
         "language_model.model.",
+        "language_model.backbone.",
         "language_model.",
+        "model.backbone.",
         "model.",
+        "backbone.",
     ):
         if name.startswith(prefix):
             name = name[len(prefix) :]
