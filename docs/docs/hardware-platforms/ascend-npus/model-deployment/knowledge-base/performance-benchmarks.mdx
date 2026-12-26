@@ -1,0 +1,93 @@
+---
+title: Performance Benchmarks
+description: A reproducible measurement protocol for SGLang on Ascend NPUs, the metrics to report, and the readings collected so far.
+---
+
+# Performance Benchmarks
+
+Numbers are only useful if they are reproducible. This page fixes the protocol
+first, then records what has actually been measured. Model-specific numbers live
+next to the model page; this page holds the protocol and the cross-model table.
+
+## Measurement protocol
+
+Every number in this page must be produced with:
+
+- **Warm-up**: 20 requests discarded before counting.
+- **Load**: `--num-prompts 200`, `--request-rate inf` for throughput, and a
+  fixed request rate for latency-under-load.
+- **Shape**: fixed input length and output length (state them; do not use
+  random lengths).
+- **Seed**: fixed, so sampling is deterministic.
+- **Report**: `TTFT p50/p99`, `TPOT (ITL) p50/p99`, `output tok/s`,
+  `total tok/s`.
+
+Command:
+
+```bash
+python -m sglang.bench_serving \
+  --backend sglang \
+  --host 127.0.0.1 --port 30000 \
+  --dataset-name random \
+  --random-input-len 1024 --random-output-len 256 \
+  --num-prompts 200 --request-rate inf --seed 0
+```
+
+## What to hold constant per row
+
+| Field | Example |
+| --- | --- |
+| Hardware | A2 · 1×910B, 64 GB HBM |
+| Software | CANN 9.0.0, torch_npu 2.7.1.post4 |
+| Model + quant | Qwen3-8B, BF16 |
+| Parallelism | TP=1 |
+| Input / output len | 1024 / 256 |
+| Concurrency | 256 |
+
+## Collected readings
+
+### Kernel-level sanity (single card)
+
+These are low-level checks that the compute path is healthy, not model
+throughput. They are cheap to reproduce and useful as a smoke test.
+
+| Test | Shape | Result | Environment |
+| --- | --- | --- | --- |
+| Matmul in managed stream | 2048×2048 BF16, 50-iter avg | **≈ 0.25 ms/iter** | A2 · 1×910B, CANN 9.0.0, torch_npu 2.7.1.post4 |
+| Stream registry reuse | get_or_create ×2 same stream | identical handle (no leak) | same |
+
+### Model-level throughput
+
+Populate this table from the per-model pages once a model has been measured
+with the protocol above. Until a row is filled, the model page should say
+"not yet benchmarked" rather than quoting a number.
+
+| Model | Hardware | Quant | Concurrency | Output tok/s | TTFT p99 (ms) | Source |
+| --- | --- | --- | --- | --- | --- | --- |
+| _pending_ | — | — | — | — | — | — |
+
+> Guiding principle: an empty cell is honest; a copied marketing number that
+> was measured on different hardware is a lie. Fill only with numbers produced
+> by the protocol above.
+
+## Reading the results
+
+- Compare rows **only** when hardware, model, quant and shape match.
+- Watch `TTFT` for prefill health and `TPOT` for decode health separately;
+  a regression in one is a different bug from the other.
+- Chart the throughput vs concurrency curve as you raise
+  `--max-running-requests`; the knee is your operating point.
+
+```mermaid
+xychart-beta
+    title "Throughput vs concurrency (template)"
+    x-axis [32, 64, 128, 256, 512]
+    y-axis "output tok/s" 0 --> 4000
+    line [900, 1600, 2600, 3300, 3400]
+```
+
+Replace the template series with your measured points before publishing.
+
+## Update cadence
+
+Every model page that gains measurements must add its row here in the same PR.

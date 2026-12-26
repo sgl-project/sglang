@@ -1,0 +1,67 @@
+---
+title: SGLang-NPU Deployment Knowledge Base
+description: A searchable index of deployment best practices, quantization guidance, hardware tuning and benchmarks for running SGLang on Ascend NPUs.
+---
+
+# SGLang-NPU Deployment Knowledge Base
+
+This knowledge base organizes the Ascend NPU deployment material that is
+scattered across the model tutorials and best-practice pages into one
+searchable structure. Each page is written so that it can be read on its own,
+and all pages are cross-linked from the tables below.
+
+Use the **Find your entry point** table to jump to the page that matches your
+task, then follow the links to the concrete model page for launch commands.
+
+## Find your entry point
+
+| If you want to … | Read |
+| --- | --- |
+| Deploy a specific model (Qwen, DeepSeek, GLM, Kimi, MiMo …) | [Model support matrix](./model-matrix) |
+| Follow the end-to-end deployment flow and tune launch flags | [Deployment guide](./deployment-guide) |
+| Decide on a quantization scheme (W8A8 / W4A16 / AWQ / GPTQ) | [Quantization guide](./quantization-guide) |
+| Tune a multi-card / multi-node job (TP, PP, EP, HBM, HCCL) | [Hardware tuning](./hardware-tuning) |
+| Diagnose OOM, accuracy drift, low throughput or HCCL errors | [Troubleshooting](./troubleshooting) |
+| Compare throughput / latency across configurations | [Performance benchmarks](./performance-benchmarks) |
+| Add or update a model page and keep this index fresh | [Maintenance](./maintenance) |
+
+## Knowledge map
+
+```mermaid
+graph LR
+  A[Model support matrix] --> B[Deployment guide]
+  B --> C[Quantization guide]
+  B --> D[Hardware tuning]
+  C --> E[Performance benchmarks]
+  D --> E
+  B --> F[Troubleshooting]
+  B --> E
+  F --> G[Maintenance]
+  E --> G
+```
+
+## How the pages relate to the existing docs
+
+- `model-deployment/best-practices/*.mdx` — one page per model with concrete,
+  copy-paste launch commands for a specific hardware shape.
+- `model-deployment/tutorials/*.mdx` — longer walkthroughs for selected models.
+- `model-deployment/knowledge-base/*` (this section) — the cross-model,
+  cross-cutting layer: how to choose, tune, measure and debug across all
+  models. It links out to the per-model pages instead of duplicating them.
+
+## Conventions used here
+
+- **Hardware shapes** are written as `A2 · 8×910B` or `A3 · 8×910C`; single-card
+  numbers are labelled explicitly.
+- **Flags** are written exactly as they are passed to
+  `python -m sglang.launch_server`, so they can be copied verbatim.
+- **Benchmarks** state the exact command, batch shape and warm-up policy, so
+  numbers are reproducible rather than marketing figures.
+
+## Keeping this current
+
+Each page carries an `Update cadence` note. New model pages under
+`best-practices/` must be added to the [Model support matrix](./model-matrix)
+and, when they include measurements, to
+[Performance benchmarks](./performance-benchmarks). See
+[Maintenance](./maintenance) for the checklist.

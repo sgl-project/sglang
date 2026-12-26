@@ -1,0 +1,86 @@
+---
+title: Deployment Guide
+description: End-to-end flow for launching an SGLang server on Ascend NPUs, with the launch flags that matter and how to tune them.
+---
+
+# Deployment Guide
+
+This page is the model-agnostic deployment flow. For a specific model, take the
+command from its page under `model-deployment/best-practices/` and use this page
+to understand each flag and to tune it.
+
+## 1. Environment prerequisites
+
+- CANN toolkit + driver installed for the target chip (A2 / 910B or A3 / 910C).
+- `torch` and `torch_npu` matching the CANN version.
+- SGLang installed from source (`pip install -e "python"` or the repo's
+  install script) so the `ascend` backend is present.
+- One process uses `ASCEND_RT_VISIBLE_DEVICES` to pin cards, exactly like
+  `CUDA_VISIBLE_DEVICES` on GPU.
+
+Verify the environment before launching anything:
+
+```bash
+npu-smi info            # all cards healthy
+python -c "import torch, torch_npu; print(torch.npu.is_available(), torch.npu.device_count())"
+```
+
+## 2. Minimal launch
+
+```bash
+python -m sglang.launch_server \
+  --model-path <hf-or-local-path> \
+  --device npu \
+  --tp-size 8 \
+  --port 30000
+```
+
+`--device npu` selects the Ascend backend. Everything else has the same meaning
+as on GPU.
+
+## 3. Flags that change throughput and memory
+
+| Flag | What it does | Typical guidance |
+| --- | --- | --- |
+| `--tp-size` | Tensor parallel degree | Largest power-of-two ≤ cards per node that fits the weights; cross-node TP needs high-bandwidth links |
+| `--mem-fraction-static` | Fraction of HBM reserved for weights + KV cache | 0.75–0.85 for inference; lower if you hit fragmentation |
+| `--max-running-requests` | Concurrency cap | Start at 128–256; raise until latency SLO breaks |
+| `--max-total-tokens` | KV cache token budget | Derived from HBM and `--mem-fraction-static`; raise for long context |
+| `--page-size` | KV page size | 128 is a good default on NPU |
+| `--attention-backend` | Attention kernel | `ascend` for the NPU kernels |
+| `--quantization` | Weight/activation quant | See [Quantization guide](./quantization-guide) |
+| `--enable-torch-compile` | Compile hot graphs | Try after the model runs correctly |
+| `--cuda-graph-max-bs` | Cap graph-capture batch size (graph mode) | See [Troubleshooting](./troubleshooting) when graph capture OOMs |
+
+> Flag names and accepted values evolve quickly. Treat this table as guidance
+> and confirm against `python -m sglang.launch_server --help` for your pinned
+> version.
+
+## 4. Recommended sequence
+
+1. **Correctness first** — BF16, default flags, one request. Confirm the answer.
+2. **Memory** — raise `--mem-fraction-static` until it fits, then leave headroom.
+3. **Concurrency** — raise `--max-running-requests` and watch p99 latency.
+4. **Graph / compile** — enable graph capture or `--enable-torch-compile`.
+5. **Quantize** — only after the BF16 path is stable, and re-check accuracy.
+
+## 5. Health and smoke test
+
+```bash
+curl -s http://127.0.0.1:30000/health
+curl -s http://127.0.0.1:30000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"default","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":16}'
+```
+
+## 6. Where to go next
+
+- Pick quantization: [Quantization guide](./quantization-guide)
+- Scale to many cards / nodes: [Hardware tuning](./hardware-tuning)
+- Measure it: [Performance benchmarks](./performance-benchmarks)
+- Something broke: [Troubleshooting](./troubleshooting)
+
+## Update cadence
+
+Reviewed whenever a new CANN / torch_npu major version changes the recommended
+flags.

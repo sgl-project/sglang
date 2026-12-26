@@ -1,0 +1,75 @@
+---
+title: Quantization Guide
+description: Choosing a quantization scheme for SGLang on Ascend NPUs, the accuracy/throughput trade-off, and how to validate it.
+---
+
+# Quantization Guide
+
+Quantization is the first lever to make a model fit, and the main lever to raise
+throughput. It is also the easiest way to silently lose accuracy, so this page
+pairs every option with a validation step.
+
+## When to quantize
+
+| Situation | Action |
+| --- | --- |
+| BF16 fits with headroom | Keep BF16; quantization buys speed, not need |
+| BF16 OOMs on the target shape | Weight-only (W4A16 / AWQ / GPTQ) first |
+| Fits but throughput is the bottleneck | W8A8 (int8 or fp8) on activations if kernels support it |
+| Long-context KV cache dominates HBM | Quantize KV cache / shrink page size before weights |
+
+## Scheme overview
+
+| Scheme | Weights | Activations | Typical use | Acc risk |
+| --- | --- | --- | --- | --- |
+| BF16 / FP16 | 16-bit | 16-bit | Baseline | none |
+| W8A16 | int8 | 16-bit | Fit larger models, small acc loss | low |
+| W8A8 (int8 / fp8) | int8/fp8 | int8/fp8 | Throughput, if the NPU kernels are available for the model | medium |
+| W4A16 (AWQ / GPTQ) | 4-bit | 16-bit | Aggressive fit, strong weight quant | medium–high |
+| KV-cache quant | — | — | Long context, memory bound | medium |
+
+> The exact `--quantization` value depends on the backend and version (for
+> example `w8a8_int8`, `w8a8_fp8`, `awq`, `gptq`). Confirm with
+> `--help`; if a scheme is listed but has no NPU kernel for your model, the
+> server will either fall back or error — see [Troubleshooting](./troubleshooting).
+
+## Choosing per model size
+
+- **≤ 14B dense**: BF16 on one card is usually enough; quantize only for
+  concurrency, prefer W8A8.
+- **32B–72B dense**: TP across 4–8 cards at BF16, or 1–2 cards with W4A16.
+- **Larger MoE (DeepSeek / Kimi / GLM / MiMo)**: keep BF16 or W8A8; MoE weight
+  quant is sensitive — validate against the model's own best-practice page.
+
+## Mandatory validation before you trust a quantized run
+
+1. Run the **same prompts** through the BF16 model and the quantized model.
+2. Compare answers and, where available, log-probs / generation on a fixed seed.
+3. Check a task metric that matters to you (perplexity on a held-out slice, or
+   a small eval set) — not just one cherry-picked prompt.
+4. Only then benchmark throughput. A faster wrong answer is a regression.
+
+A repeatable harness:
+
+```bash
+python -m sglang.bench_serving --backend sglang \
+  --dataset-path <fixed-set.jsonl> \
+  --num-prompts 200 --request-rate inf --seed 0
+```
+
+Run it once against BF16 and once against the quantized server and diff the
+outputs and the reported accuracy fields.
+
+## Accuracy drift: what to expect
+
+- W8A8 int8/fp8 on well-behaved models: usually well within normal eval noise.
+- W4A16: expect a small but real drop; for reasoning / math models re-run the
+  model's own accuracy guard.
+- Any scheme: if a specific layer (attention vs FFN vs MoE router) is quantized
+  differently, verify that the serving path and the eval path use the *same*
+  quant config.
+
+## Update cadence
+
+Reviewed when new quant kernels land in the backend; re-validate the "per model
+size" table against the current best-practice pages.

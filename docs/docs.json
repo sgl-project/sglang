@@ -1252,6 +1252,19 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b"
                         ]
+                      },
+                      {
+                        "group": "Knowledge Base",
+                        "pages": [
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/index",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/model-matrix",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/deployment-guide",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/quantization-guide",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/hardware-tuning",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/troubleshooting",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/performance-benchmarks",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/knowledge-base/maintenance"
+                        ]
                       }
                     ]
                   },
