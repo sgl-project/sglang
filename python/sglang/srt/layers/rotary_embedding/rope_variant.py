@@ -155,7 +155,7 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
 
         k = self.original_max_position_embeddings
         long_prompt_offset = (
-            torch.any(positions > k).float() * torch.full_like(positions, k)
+            torch.any(positions >= k).float() * torch.full_like(positions, k)
         ).long()
         idx = (
             torch.add(positions, long_prompt_offset)
