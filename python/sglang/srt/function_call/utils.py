@@ -614,6 +614,24 @@ def extract_types_from_schema(schema: Any) -> list[str]:
     return list(types) if types else ["string"]
 
 
+def is_python_none(value: str, schema: Any, root_schema: Optional[dict] = None) -> bool:
+    """Whether ``value`` is a null that the model wrote as Python's ``None``.
+
+    Templates that render arguments with ``| string``, such as those of Qwen3.5 and
+    Nemotron 3, show null to the model this way. A schema that accepts the string
+    ``"None"`` keeps it."""
+    if value != "None" or not isinstance(schema, dict):
+        return False
+    validator = Draft202012Validator(
+        root_schema if root_schema is not None else schema, registry=Registry()
+    ).evolve(schema=schema)
+    try:
+        allows_null = schema.get("nullable") is True or validator.is_valid(None)
+        return allows_null and not validator.is_valid(value)
+    except Exception:
+        return False
+
+
 def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
     """
     Infer the primary type of a parameter from JSON Schema.

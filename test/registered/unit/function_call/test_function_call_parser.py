@@ -2469,6 +2469,39 @@ null
             params["optional_items_to_process"], [True, None, {"enabled": False}]
         )
 
+    def test_python_none_is_null_unless_the_schema_accepts_the_string(self):
+        """Templates such as Qwen3.5's render null as None, so the model writes it too."""
+        properties = {
+            "flag": {"type": ["boolean", "null"]},
+            "openapi_flag": {"type": "boolean", "nullable": True},
+            "count": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            "ref": {"$ref": "#/$defs/Flag"},
+            "level": {"anyOf": [{"enum": ["None", "Low"]}, {"type": "null"}]},
+            "label": {"type": ["string", "null"]},
+            "untyped": {},
+        }
+        tool = function_tool(
+            name="f",
+            parameters={
+                "type": "object",
+                "properties": properties,
+                "$defs": {"Flag": {"type": ["boolean", "null"]}},
+            },
+        )
+        arguments = "".join(
+            f"<parameter={name}>\nNone\n</parameter>\n" for name in properties
+        )
+        text = f"<tool_call>\n<function=f>\n{arguments}</function>\n</tool_call>"
+        expected = dict.fromkeys(["flag", "openapi_flag", "count", "ref"])
+        expected |= dict.fromkeys(["level", "label", "untyped"], "None")
+
+        result = self.detector.detect_and_parse(text, [tool])
+        self.assertEqual(json.loads(result.calls[0].parameters), expected)
+
+        calls = self.detector.parse_streaming_increment(text, [tool]).calls
+        streamed = "".join(call.parameters or "" for call in calls)
+        self.assertEqual(json.loads(streamed), expected)
+
     # ==================== Structural tag (xgrammar builtin) ====================
     # Qwen3 Coder uses the new builtin structural tag path. supports_structural_tag()
     # is True so required/named tool_choice routes through FunctionCallParser
