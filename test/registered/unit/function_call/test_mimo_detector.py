@@ -66,6 +66,10 @@ class TestMiMoDetector(unittest.TestCase):
             if res.normal_text:
                 normal_parts.append(res.normal_text)
             calls.extend(res.calls)
+        end_res = detector.finish(self.tools)
+        if end_res.normal_text:
+            normal_parts.append(end_res.normal_text)
+        calls.extend(end_res.calls)
         return "".join(normal_parts), calls
 
     def test_closing_tags_inside_parameter_value_non_streaming_and_streaming(self):
@@ -163,6 +167,69 @@ class TestMiMoDetector(unittest.TestCase):
                 self.assertEqual(normal, "Preface.\n")
                 self.assertEqual([c.tool_index for c in calls], [0, 1])
                 self.assertEqual([json.loads(c.parameters) for c in calls], expected)
+
+    def test_missing_parameter_close_does_not_absorb_next_call_and_recovers_value(self):
+        two_calls = (
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=path>a.txt</parameter>\n"
+            "<parameter=text>hello\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=path>b.txt</parameter>\n"
+            "<parameter=text>bye</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        expected_two = [
+            {"path": "a.txt", "text": "hello"},
+            {"path": "b.txt", "text": "bye"},
+        ]
+        res_two = MiMoDetector().detect_and_parse(two_calls, self.tools)
+        self.assertEqual(res_two.normal_text, "")
+        self.assertEqual(
+            [json.loads(c.parameters) for c in res_two.calls], expected_two
+        )
+
+        for chunk_size in (1, 4, len(two_calls)):
+            with self.subTest(case="two_calls", chunk_size=chunk_size):
+                chunks = _tokenize_mimo_chunks(
+                    two_calls, chunk_size, split_inner_special=True
+                )
+                normal, calls = self._run_streaming(chunks)
+                self.assertEqual(normal, "")
+                self.assertEqual([c.tool_index for c in calls], [0, 1])
+                self.assertEqual(
+                    [json.loads(c.parameters) for c in calls], expected_two
+                )
+
+        single_broken = (
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=path>a.txt</parameter>\n"
+            "<parameter=text>hello\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        res_one = MiMoDetector().detect_and_parse(single_broken, self.tools)
+        self.assertEqual(res_one.normal_text, "")
+        self.assertEqual(
+            [json.loads(c.parameters) for c in res_one.calls],
+            [{"path": "a.txt", "text": "hello"}],
+        )
+        for chunk_size in (1, 4, len(single_broken)):
+            with self.subTest(case="single_broken", chunk_size=chunk_size):
+                chunks = _tokenize_mimo_chunks(
+                    single_broken, chunk_size, split_inner_special=True
+                )
+                normal, calls = self._run_streaming(chunks)
+                self.assertEqual(normal, "")
+                self.assertEqual(
+                    [json.loads(c.parameters) for c in calls],
+                    [{"path": "a.txt", "text": "hello"}],
+                )
 
 
 if __name__ == "__main__":

@@ -156,33 +156,49 @@ class MiMoDetector(BaseFormatDetector):
         self.tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
         self.func_regex = re.compile(r"<function=([^>]+)>(.*?)</function>", re.DOTALL)
         self.param_regex = re.compile(
-            r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL
+            r"<parameter=([^>]+)>(.*?)(?:(</parameter>)|(?=<parameter=[^>]+>)|$)",
+            re.DOTALL,
         )
         self._func_open_re = re.compile(r"<function=([^>]+)>")
         self._func_close_token = "</function>"
         self._param_open_re = re.compile(r"<parameter=[^>]+>")
         self._param_close_token = "</parameter>"
 
-    def _find_outside_parameter(self, text: str, marker: str, start: int = 0) -> int:
-        """Find first ``marker`` at or after ``start`` outside an open ``<parameter=...>``."""
+    def _find_outside_parameter(
+        self, text: str, marker: str, start: int = 0, *, final: bool = True
+    ) -> int:
+        """Find first ``marker`` at or after ``start`` outside a closed ``<parameter=...>``."""
         idx = start
-        in_param = False
         while idx <= len(text):
-            if in_param:
-                close_pos = text.find(self._param_close_token, idx)
-                if close_pos == -1:
-                    return -1
-                idx = close_pos + len(self._param_close_token)
-                in_param = False
-            else:
-                marker_pos = text.find(marker, idx)
-                if marker_pos == -1:
-                    return -1
-                open_match = self._param_open_re.search(text, idx)
-                if open_match is None or marker_pos < open_match.start():
+            marker_pos = text.find(marker, idx)
+            if marker_pos == -1:
+                return -1
+            open_match = self._param_open_re.search(text, idx)
+            if open_match is None or marker_pos < open_match.start():
+                return marker_pos
+
+            param_body = open_match.end()
+            close_pos = text.find(self._param_close_token, param_body)
+            next_param = self._param_open_re.search(text, param_body)
+            if next_param is not None and (
+                close_pos == -1 or next_param.start() < close_pos
+            ):
+                if marker_pos < next_param.start():
                     return marker_pos
-                idx = open_match.end()
-                in_param = True
+                idx = next_param.start()
+                continue
+
+            if close_pos == -1:
+                if final:
+                    return marker_pos
+                after_marker = text[marker_pos + len(marker) :].lstrip()
+                if after_marker.startswith(self.bot_token) and (
+                    self.eot_token in after_marker[len(self.bot_token) :]
+                ):
+                    return marker_pos
+                return -1
+
+            idx = close_pos + len(self._param_close_token)
         return -1
 
     def has_tool_call(self, text: str) -> bool:
@@ -239,55 +255,87 @@ class MiMoDetector(BaseFormatDetector):
         Streaming parsing: buffer until complete tool call block.
         """
         self._buffer += new_text
-        current_text = self._buffer
+        return self._drain_streaming_buffer(tools, final=False)
 
-        start = current_text.find(self.bot_token)
-        if start == -1:
-            if self.current_tool_id > 0:
-                # Already processing tool calls, keep buffering
-                # (more tool calls might come, don't discard text yet)
-                return StreamingParseResult(normal_text="")
-            else:
-                # No tool calls seen yet, return as normal text
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Flush any complete tool call remaining at end-of-stream (e.g. missing ``</parameter>``)."""
+        if not self._buffer or self.bot_token not in self._buffer:
+            return StreamingParseResult()
+        return self._drain_streaming_buffer(tools, final=True)
+
+    def _drain_streaming_buffer(
+        self, tools: List[Tool], *, final: bool
+    ) -> StreamingParseResult:
+        normal_parts: list[str] = []
+        all_calls = []
+
+        while self._buffer:
+            current_text = self._buffer
+            start = current_text.find(self.bot_token)
+            if start == -1:
+                if self.current_tool_id >= 0:
+                    # Already processing tool calls, keep buffering
+                    # (more tool calls might come, don't discard text yet)
+                    break
                 self._buffer = ""
-                return StreamingParseResult(normal_text=current_text)
+                normal_parts.append(current_text)
+                break
 
-        # Find end token AFTER the start token, ignoring occurrences inside <parameter=...>
-        end = self._find_outside_parameter(
-            current_text, self.eot_token, start + len(self.bot_token)
+            if start > 0:
+                prefix = current_text[:start]
+                if self.current_tool_id == -1 or prefix.strip():
+                    normal_parts.append(prefix)
+                self._buffer = current_text[start:]
+                current_text = self._buffer
+                start = 0
+
+            # Find end token AFTER the start token, ignoring occurrences inside closed <parameter=...>
+            end = self._find_outside_parameter(
+                current_text,
+                self.eot_token,
+                len(self.bot_token),
+                final=final,
+            )
+            if end == -1:
+                break
+
+            # Parse the complete tool call block
+            result = self.detect_and_parse(
+                current_text[: end + len(self.eot_token)], tools
+            )
+            if result.normal_text:
+                normal_parts.append(result.normal_text)
+
+            if result.calls:
+                # Valid tool call - initialize tracking if first one
+                if self.current_tool_id == -1:
+                    self.current_tool_id = 0
+                    self.prev_tool_call_arr = []
+                    self.streamed_args_for_tool = [""]
+
+                for call in result.calls:
+                    while len(self.prev_tool_call_arr) <= self.current_tool_id:
+                        self.prev_tool_call_arr.append({})
+                    while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                        self.streamed_args_for_tool.append("")
+
+                    self.prev_tool_call_arr[self.current_tool_id] = {
+                        "name": call.name,
+                        "arguments": (
+                            json.loads(call.parameters) if call.parameters else {}
+                        ),
+                    }
+                    self.streamed_args_for_tool[self.current_tool_id] = call.parameters
+                    call.tool_index = self.current_tool_id
+                    self.current_tool_id += 1
+                    all_calls.append(call)
+
+            self._buffer = current_text[end + len(self.eot_token) :]
+
+        return StreamingParseResult(
+            normal_text="".join(normal_parts),
+            calls=all_calls,
         )
-        if end == -1:
-            # Incomplete tool call, return text before start and keep buffering
-            normal_text = current_text[:start]
-            self._buffer = current_text[start:]
-            return StreamingParseResult(normal_text=normal_text)
-
-        # Parse the complete tool call block
-        result = self.detect_and_parse(current_text[: end + len(self.eot_token)], tools)
-
-        if result.calls:
-            # Valid tool call - initialize tracking if first one
-            if self.current_tool_id == -1:
-                self.current_tool_id = 0
-                self.prev_tool_call_arr = []
-                self.streamed_args_for_tool = [""]
-
-            while len(self.prev_tool_call_arr) <= self.current_tool_id:
-                self.prev_tool_call_arr.append({})
-            while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                self.streamed_args_for_tool.append("")
-
-            call = result.calls[0]
-            self.prev_tool_call_arr[self.current_tool_id] = {
-                "name": call.name,
-                "arguments": json.loads(call.parameters) if call.parameters else {},
-            }
-            self.streamed_args_for_tool[self.current_tool_id] = call.parameters
-            call.tool_index = self.current_tool_id
-            self.current_tool_id += 1
-
-        self._buffer = current_text[end + len(self.eot_token) :]
-        return result
 
     def _parse_tool_call(
         self, tool_call_body: str, tools: List[Tool]
@@ -315,6 +363,8 @@ class MiMoDetector(BaseFormatDetector):
         for param_match in self.param_regex.finditer(func_body):
             param_name = param_match.group(1).strip()
             param_value = param_match.group(2)
+            if param_match.group(3) is None and param_value.endswith("\n"):
+                param_value = param_value[:-1]
             params[param_name] = _convert_param_value(
                 param_value, param_name, func_name, tools
             )
