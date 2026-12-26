@@ -62,6 +62,8 @@ class HiCacheStorageConfig:
     kv_sharded_store: bool = False
     # Page-interleaved storage elects writers according to page placement.
     storage_writer_override: Optional[bool] = None
+    # Logical dtype, even when several FP8 formats share a uint8 host buffer.
+    kv_cache_dtype: Optional[torch.dtype] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -442,6 +444,9 @@ class HiCacheStorage(ABC):
     # must back up on every rank, even where is_storage_writer elects one
     # writer for rank-replicated KV such as MLA.
     requires_rank_local_backup = False
+    # Optional per-backup handler for TP writers. Its submit() returns how many
+    # tokens this batch adds to the contiguous prefix, even after a local miss.
+    begin_shared_backup = None
     # Where HiCache does elect one writer, the backend keys MHA draft and
     # draft-SWA pools by rank, so every rank backs them up (see
     # HybridCacheController.should_backup).
@@ -776,6 +781,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         return self._backend.consumes_kv_hints()
 
     @property
+    def begin_shared_backup(self):
+        return self._backend.begin_shared_backup
+
+    @property
     def requires_rank_local_backup(self) -> bool:
         return self._backend.requires_rank_local_backup
 
@@ -810,8 +819,8 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         self._backend.register_mem_host_pool_v2(host_pool, host_pool_name)
 
-    def on_host_pools_registered(self) -> None:
-        self._backend.on_host_pools_registered()
+    def on_host_pools_registered(self, **kwargs) -> None:
+        self._backend.on_host_pools_registered(**kwargs)
 
     def batch_exists_v2(
         self,

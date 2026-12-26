@@ -121,6 +121,30 @@ page is a hit only when all of its chunks are present. It supports a single
 MHA or MLA KV pool; composite caches, speculative decoding, and DCP are not
 supported.
 
+### One Mooncake object per TP page (PiecePut)
+
+When all attention TP ranks write the same pages, the Mooncake backend
+can store each page in one object. Each rank writes its K/V range with
+[`batch_piece_put`](https://github.com/kvcache-ai/Mooncake/pull/5806)
+and restores both buffers from a single snapshot. The page becomes readable
+when all ranges commit. This reduces primary KV keys by 75% at TP2, 87.5%
+at TP4 and 93.75% at TP8. KV bytes and auxiliary objects are unchanged.
+
+Each TP group selects the layout at attach time after checking for matching
+keys and probing registered writes and reads. Prefill and decode offload
+derive the same keys from the checkpoint revision, resolved model settings
+(including RoPE), logical KV dtype and page format. Compatible Hub and local
+snapshot paths can share pages. Set `extra_backend_tag` to isolate tenants.
+
+PiecePut requires 2–128 attention TP writers, a TCP or RDMA memory Store,
+default placement (`replica_num=1`, `dfs_replica_num=0`) and equal-width K/V
+in `page_first` or `page_first_direct`. Mamba is the only supported auxiliary
+pool. Detach storage before adding pools to a shared layout.
+The backend keeps native storage for incompatible bindings or layouts,
+unverified weights, standalone or SSD storage, group semantics, MLA, sharded
+or unified keys, split heads, pipeline or context parallelism, speculative
+decoding and pools with additional scale buffers.
+
 ## Install Mooncake
 
 **Method 1: with pip**
