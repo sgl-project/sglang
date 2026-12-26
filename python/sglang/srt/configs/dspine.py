@@ -192,8 +192,8 @@ def normalize_dspine_config(source: dict) -> dict:
 
 
 def validate_dspine_runtime(cfg, draft_config) -> None:
-    if not cfg.device.startswith("cuda"):
-        raise ValueError("DSPINE currently requires NVIDIA CUDA")
+    if not cfg.device.startswith(("cuda", "xpu")):
+        raise ValueError("DSPINE currently requires NVIDIA CUDA or Intel XPU")
     if cfg.tp_size < 1:
         raise ValueError("DSPINE requires TP >= 1")
     if cfg.dp_size != 1 or cfg.pp_size != 1 or cfg.attn_dp_size != 1:

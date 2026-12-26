@@ -2306,7 +2306,7 @@ class CandidateSelector(nn.Module):
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
         serves greedy and sampling batches alike."""
-        if scores.is_cuda:
+        if scores.is_cuda or scores.is_xpu:
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
                 scores=scores,

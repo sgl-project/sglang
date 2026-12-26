@@ -780,8 +780,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             from sglang.srt.arg_groups.model_override_base import resolved_view
             from sglang.srt.configs.dspine import validate_dspine_runtime
 
-            if not is_cuda():
-                raise ValueError("DSPINE currently requires NVIDIA CUDA")
+            if not (is_cuda() or is_xpu()):
+                raise ValueError("DSPINE currently requires NVIDIA CUDA or Intel XPU")
             validate_dspine_runtime(resolved_view(server_args), self.draft_model.config)
             # Keep the prefill anchor and sampled commit identical across TP.
             # They draw independently of the proposal walk's shared uniforms.
