@@ -337,6 +337,17 @@ def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> 
     return on_bpreshuffle_gfx95 and m >= 2
 
 
+def use_aiter_block_fp8_bpreshuffle_gfx950(n: int, k: int) -> bool:
+    # The (16, 16) shuffle needs N % 16 == 0 and K % 32 == 0. CK also
+    # requires whole N/K tiles. Its default instance tiles N by 64 and K
+    # by 128, so N can end in half of a 128-wide scale block.
+    return (
+        n % 64 == 0
+        and k % 128 == 0
+        and not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
+    )
+
+
 def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
     if _FORCE_CK_W8A8:
         return False
@@ -2308,9 +2319,9 @@ def aiter_w8a8_block_fp8_linear(
     # already emitted an fp32-scale operand keeps the fp32 GEMM below.
     mx_w_scale = getattr(weight, "_mxscale_w_scale", None)
     if is_e8m0_scale(input_scale) or (mx_w_scale is not None and input_scale is None):
-        if mx_w_scale is None:
+        if mx_w_scale is None or not bpreshuffled:
             raise RuntimeError(
-                "e8m0-scaled fp8 activation reached a linear without an e8m0 "
+                "E8M0 block-FP8 GEMM requires a preshuffled weight and E8M0 "
                 f"weight scale (weight {tuple(weight.shape)})"
             )
         out_dtype = torch.bfloat16 if input_scale is not None else input_2d.dtype
@@ -2328,19 +2339,29 @@ def aiter_w8a8_block_fp8_linear(
         return output.to(dtype=out_dtype).view(*output_shape)
 
     n, k = weight.shape
-    # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
-    use_bp_gemm = _use_aiter_bpreshuffle_gfx95 or bpreshuffled
+    use_bp_gemm = bpreshuffled
 
     # decode-sized M on gfx950: the 1x128 activation quant fused into the GEMM
-    if _use_aiter_bpreshuffle_gfx95 and input_scale is None and bias is None:
+    if (
+        _use_aiter_bpreshuffle_gfx95
+        and bpreshuffled
+        and input_scale is None
+        and bias is None
+    ):
         from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm
 
-        out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+        out = smallm.try_smallm_fp8_bs_linear(
+            input_2d, weight, weight_scale, bpreshuffled=bpreshuffled
+        )
         if out is not None:
             return out.view(*output_shape)
 
     if _use_aiter_bpreshuffle_gfx95:
-        use_triton = use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
+        use_triton = not bpreshuffled and use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
+        if not bpreshuffled and not use_triton:
+            return triton_w8a8_block_fp8_linear(
+                input, weight, block_size, weight_scale, input_scale, bias
+            )
     elif _use_aiter_gfx95:
         # gfx95 on ROCm < 7.2: keep the (faster) CK path at/below the per-shape
         # CK-safe M bound; above it, ck_gemm_a8w8_blockscale returns NaN, so use
@@ -2376,10 +2397,6 @@ def aiter_w8a8_block_fp8_linear(
         x_scale = input_scale
         if use_bp_gemm and not use_triton:
             x_scale = materialize_bpreshuffle_fp8_scale(x_scale)
-        # On ROCm >= 7.2, scale is in bpreshuffle's transposed layout.
-        # Triton needs a row-major view, so adjust strides only. No copy.
-        elif use_triton and _use_aiter_bpreshuffle_gfx95:
-            x_scale = view_aiter_fused_rms_transposed_fp8_scale(x_scale)
     else:
         materialize_bpreshuffle_scale = use_bp_gemm and not use_triton
         # No-copy bpreshuffle scale: emit it already transposed and stride-reinterpret
@@ -2406,12 +2423,28 @@ def aiter_w8a8_block_fp8_linear(
     else:
         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
 
+    gemm_kwargs = {}
+    if (
+        _use_aiter_bpreshuffle_gfx95
+        and use_triton
+        and block_size == [128, 128]
+        and q_input.shape[0] == 1
+    ):
+        from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
+
+        config, _ = get_gemm_config("GEMM-A8W8_BLOCKSCALE", 1, n, k)
+        # Some pipelined schedules fail pointer canonicalization at M=1.
+        if config["num_stages"] > 2:
+            config = {**config, "num_stages": 1}
+        gemm_kwargs["config"] = config
+
     output = gemm_a8w8_blockscale_op(
         q_input,
         weight,
         x_scale,
         weight_scale,
         dtype=output_dtype,
+        **gemm_kwargs,
     )
 
     if bias is not None:
@@ -2491,9 +2524,12 @@ def triton_w8a8_block_fp8_linear(
         # gfx942 runs the cached BF16 weight on BF16 activations at every M, as
         # the group32 activation quant only exists to feed the FP8 kernel.
         return torch.nn.functional.linear(input, weight_bf16, bias)
+    conventional_gfx950 = (
+        _is_gfx95_supported and block_size == [128, 128] and not act_scale_ue8m0
+    )
     if input_scale is not None:
         # Pre-quantized input: ``input`` is already fp8 and ``input_scale`` is
-        # its per-group scale (row-major (M, cdiv(K, 128))). Produced on HIP by
+        # its logical (M, cdiv(K, block_k)) per-group scale. Produced on HIP by
         # fused act/rmsnorm+quant ops (e.g. fused_clamp_act_mul) that feed the
         # GEMM directly. Skip re-quantization and emit bf16.
         q_input = input.view(-1, input.shape[-1])
@@ -2510,9 +2546,19 @@ def triton_w8a8_block_fp8_linear(
                 input_2d, block_size[1], scale_ue8m0=True
             )
         else:
-            q_input, x_scale = per_token_group_quant_fp8(
-                input_2d, block_size[1], column_major_scales=False
-            )
+            k = input_2d.shape[-1]
+            if conventional_gfx950 and k % 128:
+                # The quantizer needs full groups. Zero-fill the last group
+                # and keep its scale. The GEMM masks K at its original width.
+                padded = torch.nn.functional.pad(input_2d, (0, -k % 128))
+                q_input, x_scale = per_token_group_quant_fp8(
+                    padded, 128, column_major_scales=False
+                )
+                q_input = q_input[:, :k].contiguous()
+            else:
+                q_input, x_scale = per_token_group_quant_fp8(
+                    input_2d, block_size[1], column_major_scales=False
+                )
 
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 

@@ -109,6 +109,8 @@ class TestDenseBpreshuffleScaleNoCopy(CustomTestCase):
     # ---------------------------------------------------------- end-to-end GEMM
 
     def _make_weight(self):
+        from aiter.ops.shuffle import shuffle_weight
+
         finfo = torch.finfo(torch.float8_e4m3fn)
         w = (torch.rand(_N, _K, device=self.device, dtype=torch.float32) - 0.5) * 2
         weight = (w * finfo.max).clamp(finfo.min, finfo.max).to(torch.float8_e4m3fn)
@@ -122,7 +124,7 @@ class TestDenseBpreshuffleScaleNoCopy(CustomTestCase):
             * 1e-2
             + 1e-3
         )
-        return weight, weight_scale
+        return shuffle_weight(weight, (16, 16)), weight_scale
 
     def test_dense_linear_paths_bit_exact(self):
         weight, weight_scale = self._make_weight()
@@ -154,7 +156,7 @@ class TestDenseBpreshuffleScaleNoCopy(CustomTestCase):
                     ) as spy_triton,
                 ):
                     out_new = fp8_utils.aiter_w8a8_block_fp8_linear(
-                        x, weight, _BLOCK, weight_scale
+                        x, weight, _BLOCK, weight_scale, bpreshuffled=True
                     )
                 spy_bpreshuffle.assert_called_once()
                 spy_triton.assert_not_called()
@@ -174,7 +176,7 @@ class TestDenseBpreshuffleScaleNoCopy(CustomTestCase):
                     ),
                 ):
                     out_old = fp8_utils.aiter_w8a8_block_fp8_linear(
-                        x, weight, _BLOCK, weight_scale
+                        x, weight, _BLOCK, weight_scale, bpreshuffled=True
                     )
 
                 self.assertEqual(out_new.shape, out_old.shape)
@@ -215,10 +217,15 @@ class TestDenseBpreshuffleScaleNoCopy(CustomTestCase):
                 self.assertEqual(fp8_utils.fp8_input_quant_format(weight, m), fmt)
                 q, scale = quant(x)
                 out_bf16 = fp8_utils.aiter_w8a8_block_fp8_linear(
-                    x, weight, _BLOCK, weight_scale
+                    x, weight, _BLOCK, weight_scale, bpreshuffled=True
                 )
                 out_tuple = fp8_utils.aiter_w8a8_block_fp8_linear(
-                    q, weight, _BLOCK, weight_scale, input_scale=scale
+                    q,
+                    weight,
+                    _BLOCK,
+                    weight_scale,
+                    input_scale=scale,
+                    bpreshuffled=True,
                 )
                 self.assertTrue(torch.equal(out_tuple, out_bf16))
 

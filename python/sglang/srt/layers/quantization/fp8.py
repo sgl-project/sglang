@@ -220,7 +220,7 @@ if _use_aiter or _use_hip_int4:
 if _use_aiter:
     from sglang.srt.layers.quantization.fp8_utils import (
         aiter_w8a8_block_fp8_linear,
-        use_aiter_triton_gemm_w8a8_tuned_gfx950,
+        use_aiter_block_fp8_bpreshuffle_gfx950,
     )
 
 
@@ -1128,7 +1128,7 @@ class Fp8LinearMethod(LinearMethodBase):
         ):
             n, k = layer.weight.shape
             if (
-                not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
+                use_aiter_block_fp8_bpreshuffle_gfx950(n, k)
                 if _use_aiter_bpreshuffle_gfx95
                 else use_aiter_bpreshuffle_gemm(n)
             ):
@@ -1793,9 +1793,12 @@ class Fp8LinearMethod(LinearMethodBase):
             extra_kwargs = (
                 {"weight_bf16": cached_weight} if cached_weight is not None else {}
             )
-            # The layer records the gfx942 preshuffle; the weight tensor can be a copy
-            # without its attributes (CPU offload), so read the flag from the layer.
-            if _use_aiter_gfx942 and getattr(layer, "aiter_bpreshuffled", False):
+            # CPU offload can replace the parameter without its tensor attributes.
+            if (
+                _use_aiter
+                and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
+                and getattr(layer, "aiter_bpreshuffled", False)
+            ):
                 extra_kwargs["bpreshuffled"] = True
             if isinstance(x, tuple):
                 return self.w8a8_block_fp8_linear(
