@@ -139,17 +139,22 @@ def broadcast_placement(
     payload_size = sum(field_sizes)
     dispatch_size = layer_count * num_logical if has_static_dispatch else 0
     required = payload_size + dispatch_size
-    if required > buffer.numel():
+    fits = required <= buffer.numel()
+    if not fits:
         # The root already owns the packed payload.
         size = required if rank else dispatch_size
         buffer = _allocate_large_plan(size, rank, group, header[:1])
     if rank != 0:
         payload = buffer[:payload_size]
 
-    local_dispatch = None
-    if has_static_dispatch:
-        local_dispatch = buffer[-dispatch_size:].view(layer_count, num_logical)
-        # The rank-specific picks and common tables occupy disjoint storage.
+    local_dispatch = (
+        buffer[-dispatch_size:].view(layer_count, num_logical)
+        if has_static_dispatch
+        else None
+    )
+    if fits and local_dispatch is not None:
+        # Overlap the disjoint transfers only for small plans. Large
+        # broadcasts contend with the root's scatter on the same links.
         work = group.broadcast(payload, 0)
         try:
             group.scatter(local_dispatch, static_rows_by_rank or [], 0).wait()
@@ -157,6 +162,8 @@ def broadcast_placement(
             work.wait()
     else:
         dist.broadcast(payload, src=0, group=group)
+        if local_dispatch is not None:
+            dist.scatter(local_dispatch, static_rows_by_rank, src=0, group=group)
     layer_ids, physical, logical = payload.split(field_sizes)
     return PlacementRows(
         layers=tuple(layer_ids.tolist()),
