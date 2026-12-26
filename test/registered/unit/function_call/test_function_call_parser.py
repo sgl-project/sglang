@@ -4652,6 +4652,92 @@ class TestLfm2Detector(unittest.TestCase):
             self.assertEqual(json.loads(calls[0].parameters), {"query": payload})
             self.assertLess(elapsed, 1.0)
 
+    def test_unrecoverable_block_with_unescaped_quote_does_not_merge_or_drop_trailing(
+        self,
+    ):
+        """An unrecoverable block (ambiguous unescaped quote in a non-final arg)
+        must drop only that block without merging a subsequent block or holding
+        back trailing text at end of stream."""
+        # Two blocks: first is unrecoverable, second must parse cleanly.
+        two_blocks = (
+            "<|tool_call_start|>[search(query='don't stop', unit='a')]<|tool_call_end|>"
+            "<|tool_call_start|>[search(query='hello')]<|tool_call_end|>"
+        )
+        ns = self.detector.detect_and_parse(two_blocks, self.tools)
+        self.assertEqual(len(ns.calls), 1)
+        self.assertEqual(json.loads(ns.calls[0].parameters), {"query": "hello"})
+
+        detector = Lfm2Detector()
+        calls, normal = [], ""
+        for i in range(0, len(two_blocks), 4):
+            res = detector.parse_streaming_increment(two_blocks[i : i + 4], self.tools)
+            calls.extend(res.calls)
+            normal += res.normal_text
+        fin = detector.finish(self.tools)
+        calls.extend(fin.calls)
+        normal += fin.normal_text
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].parameters), {"query": "hello"})
+        self.assertEqual(calls[0].tool_index, 0)
+        self.assertEqual(normal, "")
+
+        # Single unrecoverable block followed by assistant text in streaming.
+        with_trailing = (
+            "<|tool_call_start|>[search(query='don't stop', unit='a')]<|tool_call_end|>"
+            "Saved the file."
+        )
+        detector = Lfm2Detector()
+        calls, normal = [], ""
+        for i in range(0, len(with_trailing), 4):
+            res = detector.parse_streaming_increment(
+                with_trailing[i : i + 4], self.tools
+            )
+            calls.extend(res.calls)
+            normal += res.normal_text
+        fin = detector.finish(self.tools)
+        calls.extend(fin.calls)
+        normal += fin.normal_text
+        self.assertEqual(calls, [])
+        self.assertEqual(normal, "Saved the file.")
+
+        # Valid call containing both <|tool_call_start|> and <|tool_call_end|>
+        # inside its string literal still parses in both modes.
+        both_tokens = (
+            '<|tool_call_start|>[search(query="see <|tool_call_start|> and '
+            '<|tool_call_end|> here")]<|tool_call_end|>Done.'
+        )
+        ns_both = self.detector.detect_and_parse(both_tokens, self.tools)
+        self.assertEqual(len(ns_both.calls), 1)
+        self.assertEqual(
+            json.loads(ns_both.calls[0].parameters),
+            {"query": "see <|tool_call_start|> and <|tool_call_end|> here"},
+        )
+        detector = Lfm2Detector()
+        calls, normal = [], ""
+        for i in range(0, len(both_tokens), 4):
+            res = detector.parse_streaming_increment(both_tokens[i : i + 4], self.tools)
+            calls.extend(res.calls)
+            normal += res.normal_text
+        fin = detector.finish(self.tools)
+        calls.extend(fin.calls)
+        normal += fin.normal_text
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].parameters),
+            {"query": "see <|tool_call_start|> and <|tool_call_end|> here"},
+        )
+        self.assertEqual(normal, "Done.")
+
+        # Unclosed block at end of stream is discarded rather than leaked.
+        detector = Lfm2Detector()
+        res = detector.parse_streaming_increment(
+            "<|tool_call_start|>[search(query='incomplete'", self.tools
+        )
+        self.assertEqual(res.normal_text, "")
+        fin = detector.finish(self.tools)
+        self.assertEqual(fin.calls, [])
+        self.assertEqual(fin.normal_text, "")
+
     # ==================== structure_info tests ====================
 
     def test_supports_structural_tag(self):

@@ -314,7 +314,9 @@ def _normalize_leading_zero_ints(text: str) -> str:
     return "".join(out)
 
 
-def _recovery_candidates(content: str) -> List[Tuple[str, bool]]:
+def _recovery_candidates(
+    content: str, *, allow_quote_recovery: bool = True
+) -> List[Tuple[str, bool]]:
     """Progressive rewrites for content that failed to parse.
 
     Each rewrite is a no-op on already-valid text; the first candidate whose
@@ -325,20 +327,24 @@ def _recovery_candidates(content: str) -> List[Tuple[str, bool]]:
     """
     escaped = _escape_ctrl_chars_in_strings(_normalize_leading_zero_ints(content))
     candidates: List[Tuple[str, bool]] = [(escaped, False)]
-    requoted, requote_changed = _escape_nested_quotes_in_strings(escaped)
-    if requote_changed:
-        candidates.append((_escape_ctrl_chars_in_strings(requoted), False))
+    if allow_quote_recovery:
+        requoted, requote_changed = _escape_nested_quotes_in_strings(escaped)
+        if requote_changed:
+            candidates.append((_escape_ctrl_chars_in_strings(requoted), False))
     for text, _ in list(candidates):
         renamed, kw_renamed = _rename_reserved_kwargs(text)
         if kw_renamed:
             candidates.append((renamed, True))
-            # A call can stack both quirks; renaming first lets requote
-            # validate candidates the keyword SyntaxError otherwise blocks.
-            requoted_after, requote_after_changed = _escape_nested_quotes_in_strings(
-                renamed
-            )
-            if requote_after_changed:
-                candidates.append((_escape_ctrl_chars_in_strings(requoted_after), True))
+            if allow_quote_recovery:
+                # A call can stack both quirks; renaming first lets requote
+                # validate candidates the keyword SyntaxError otherwise blocks.
+                requoted_after, requote_after_changed = (
+                    _escape_nested_quotes_in_strings(renamed)
+                )
+                if requote_after_changed:
+                    candidates.append(
+                        (_escape_ctrl_chars_in_strings(requoted_after), True)
+                    )
     return candidates
 
 
@@ -880,7 +886,14 @@ class Lfm2Detector(BaseFormatDetector):
         if _scan_quote_state(stripped, 0, len(stripped)) in ("'''", '"""'):
             return False
 
-        for candidate, _ in _recovery_candidates(stripped):
+        # Never run quote-boundary rewriting or partial-call salvage across a
+        # subsequent <|tool_call_start|>; an unrecoverable first block would
+        # otherwise swallow the following block into one string argument.
+        allow_quote_recovery = self.bot_token not in stripped
+
+        for candidate, _ in _recovery_candidates(
+            stripped, allow_quote_recovery=allow_quote_recovery
+        ):
             try:
                 module = safe_ast_parse(candidate)
             except (SyntaxError, ValueError):
@@ -889,7 +902,8 @@ class Lfm2Detector(BaseFormatDetector):
                 return True
 
         if (
-            stripped.endswith(("]", ")"))
+            allow_quote_recovery
+            and stripped.endswith(("]", ")"))
             and _has_balanced_brackets(stripped)
             and _salvage_calls_from_unparsable_block(stripped)
         ):
@@ -914,7 +928,8 @@ class Lfm2Detector(BaseFormatDetector):
         while pos != -1:
             candidate = text[start:pos]
             if self._is_complete_tool_block(candidate) or (
-                _scan_quote_state(text, start, pos) is None
+                self.bot_token not in candidate
+                and _scan_quote_state(text, start, pos) is None
                 and not _contains_broken_string_literal(candidate)
             ):
                 return pos
@@ -1040,6 +1055,43 @@ class Lfm2Detector(BaseFormatDetector):
             result.normal_text = normal_text_before + (result.normal_text or "")
 
         return result
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Flush buffered text or unrecoverable blocks when the stream ends."""
+        if not self._buffer:
+            return StreamingParseResult()
+        normal_parts: List[str] = []
+        calls: List[ToolCallItem] = []
+        while self._buffer:
+            bot_pos = self._buffer.find(self.bot_token)
+            if bot_pos == -1:
+                normal_parts.append(self._strip_special_tokens(self._buffer))
+                self._buffer = ""
+                break
+            if bot_pos > 0:
+                normal_parts.append(self._strip_special_tokens(self._buffer[:bot_pos]))
+                self._buffer = self._buffer[bot_pos:]
+            body_start = len(self.bot_token)
+            eot_pos = self._find_eot_token(self._buffer, body_start)
+            if eot_pos == -1:
+                # Fall back to raw marker lookup before the next block so an
+                # unrecoverable call neither merges subsequent blocks nor holds
+                # back trailing text at end of stream.
+                next_bot = self._buffer.find(self.bot_token, body_start)
+                search_end = next_bot if next_bot != -1 else len(self._buffer)
+                eot_pos = self._buffer.rfind(self.eot_token, body_start, search_end)
+            if eot_pos == -1:
+                # Unclosed block at end of stream: discard without leaking markup.
+                self._buffer = ""
+                break
+            block_content = self._buffer[body_start:eot_pos]
+            self._buffer = self._buffer[eot_pos + len(self.eot_token) :]
+            for call in self._parse_tool_calls_content(block_content, tools):
+                self.current_tool_id += 1
+                call.tool_index = self.current_tool_id
+                calls.append(call)
+        self._eot_search_pos = 0
+        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
     def supports_structural_tag(self) -> bool:
         """
