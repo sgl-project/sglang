@@ -596,9 +596,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         self._allocator = params.token_to_kv_pool_allocator
         if params.token_to_kv_pool_allocator:
             device = torch.device(params.token_to_kv_pool_allocator.device)
-            # A bare "cuda" means the process's current device, not cuda:0.
+            # A bare "cuda" or "npu" means the process's current device, not :0.
             if device.type == "cuda" and device.index is None:
                 device = torch.device("cuda", torch.cuda.current_device())
+            elif device.type == "npu" and device.index is None:
+                device = torch.device("npu", torch.npu.current_device())
             self.device = device
         else:
             self.device = torch.device("cpu")
