@@ -88,5 +88,42 @@ def test_dsa_cache_move(source_slots, use_fp4_indexer):
     torch.testing.assert_close(pool.get_index_k_with_scale_buffer(0), expected)
 
 
+@pytest.mark.parametrize("fp4, vmm", [(False, False), (False, True), (True, False)])
+def test_mla_move_cycle(fp4, vmm):
+    from unittest.mock import patch
+
+    from sglang.srt.mem_cache import memory_pool as mp
+
+    cls = mp.MLATokenToKVPoolFP4 if fp4 else mp.MLATokenToKVPool
+    pool = cls(
+        size=256,
+        page_size=64,
+        dtype=torch.float4_e2m1fn_x2 if fp4 else torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        layer_num=2,
+        device="cuda",
+        enable_memory_saver=False,
+        post_capture_active=vmm,
+    )
+    buffers = pool.kv_buffer + (pool.kv_scale_buffer or [])
+    for buf in buffers:
+        buf.view(torch.uint8).random_(256)
+    # Splitting after 128 would overwrite slot 129 before the final read.
+    for n, calls in ((128, 1), (129, 0)):
+        src = torch.arange(1, n + 1, device="cuda", dtype=torch.int32)
+        dst = src.roll(-1).long()
+        expected = [buf.view(torch.uint8).clone() for buf in buffers]
+        for buf in expected:
+            buf[dst] = buf[src]
+        with patch.object(
+            mp, "copy_all_layer_kv_cache_func", wraps=mp.copy_all_layer_kv_cache_func
+        ) as move:
+            pool.move_kv_cache(dst, src)
+            assert move.call_count == calls
+        for buf, want in zip(buffers, expected, strict=True):
+            assert torch.equal(buf.view(torch.uint8), want)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

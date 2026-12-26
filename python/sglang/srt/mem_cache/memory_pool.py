@@ -5808,6 +5808,50 @@ class MLATokenToKVPool(KVCache, MLAKVView):
 
     def _clear_buffers(self):
         del self.kv_buffer
+        self.__dict__.pop("_mla_move_plan", None)
+
+    def _mla_move_buffers(self):
+        # Shared layers have zero-row placeholders. FP4 scales have their own stride.
+        return [
+            buf
+            for group in (self.kv_buffer, self.kv_scale_buffer or ())
+            for buf in group
+            if buf.shape[0]
+        ]
+
+    @cached_property
+    def _mla_move_plan(self):
+        # Build once on first use. Native mode keeps the indexing loop.
+        if (
+            not _is_cuda
+            or self.mla_seg_page_layout
+            or envs.SGLANG_NATIVE_MOVE_KV_CACHE.get()
+        ):
+            return None
+        buffers = self._mla_move_buffers()
+        if not buffers or not all(b.is_cuda and b.is_contiguous() for b in buffers):
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+
+        # Keep HiCache's data_ptrs intact, including the placeholder layers.
+        dev = buffers[0].device
+        strides = [b.stride(0) * b.element_size() for b in buffers]
+        width = max(strides)
+        tile = 512 if width >= 8192 else 256 if width >= 4096 else 128
+        return (
+            torch.tensor(
+                [b.data_ptr() for b in buffers], dtype=torch.uint64, device=dev
+            ),
+            torch.tensor(strides, dtype=torch.int64, device=dev),
+            {
+                "bytes_per_tile": tile,
+                "byte_tiles": triton.cdiv(width, tile),
+                "num_warps": 8 if tile == 512 else 4,
+                "num_locs_upper": 128 if tile == 128 else 64,
+                "snapshot": True,
+            },
+        )
 
     def get_kv_size_bytes(self):
         assert hasattr(self, "kv_buffer")
@@ -6273,13 +6317,32 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         if tgt_loc.numel() == 0:
             return
 
-        tgt_loc_flat = tgt_loc.view(-1).long()
-        src_loc_flat = src_loc.view(-1).long()
-        for kv_cache in self.kv_buffer:
-            # Layers that read another layer's latent rows hold 0-row placeholders.
-            if kv_cache.shape[0] == 0:
-                continue
-            kv_cache[tgt_loc_flat] = kv_cache[src_loc_flat]
+        tgt = tgt_loc.reshape(-1).long()
+        src = src_loc.reshape(-1).long()
+        n = tgt.numel()
+        plan = self._mla_move_plan
+        if plan is not None:
+            ptrs, strides, cfg = plan
+            if (
+                n == src.numel()
+                and n <= cfg["num_locs_upper"]
+                and tgt.device == src.device == ptrs.device
+            ):
+                copy_all_layer_kv_cache_func(
+                    ptrs,
+                    strides,
+                    tgt.contiguous(),
+                    src.contiguous(),
+                    n,
+                    next_power_of_2(n),
+                    cfg,
+                )
+                return
+
+        # Splitting a cycle across launches can overwrite a later source.
+        # Indexing also preserves broadcasting and shape errors for unequal lengths.
+        for buf in self._mla_move_buffers():
+            buf[tgt] = buf[src]
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         indices = maybe_dcp_kernel_indices(
@@ -6370,7 +6433,7 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
                 ]
 
     def _clear_buffers(self):
-        del self.kv_buffer
+        super()._clear_buffers()
         del self.kv_scale_buffer
 
     def get_key_buffer(self, layer_id: int):
@@ -6482,16 +6545,6 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
                 cache_k_nope_fp4_sf,
                 cache_k_rope_fp4_sf,
             )
-
-    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
-        super().move_kv_cache(tgt_loc, src_loc)
-        if tgt_loc.numel() == 0:
-            return
-
-        tgt_loc_flat = tgt_loc.view(-1).long()
-        src_loc_flat = src_loc.view(-1).long()
-        for kv_scale in self.kv_scale_buffer:
-            kv_scale[tgt_loc_flat] = kv_scale[src_loc_flat]
 
 
 class DSATokenToKVPool(MLATokenToKVPool):

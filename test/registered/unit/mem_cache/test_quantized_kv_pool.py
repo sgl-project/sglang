@@ -48,6 +48,42 @@ class TestQuantizedKVPool(unittest.TestCase):
             self.assertTrue(torch.equal(data[tgt_loc], want_data))
             self.assertTrue(torch.equal(scale[tgt_loc], want_scale))
 
+    def test_mla_move_skips_empty_layers(self):
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+        pool = MLATokenToKVPool(8, 1, torch.bfloat16, 16, 16, 2, "cpu", False)
+        pool.kv_buffer[0] = pool.kv_buffer[0][:0]
+        pool.kv_buffer[1][1].fill_(7)
+        pool.move_kv_cache(torch.tensor([2]), torch.tensor([1]))
+        self.assertEqual(pool.kv_buffer[0].shape[0], 0)
+        self.assertTrue(torch.equal(pool.kv_buffer[1][2], pool.kv_buffer[1][1]))
+        empty = MLATokenToKVPool(8, 1, torch.bfloat16, 16, 16, 0, "cpu", False)
+        empty.move_kv_cache(torch.tensor([2]), torch.tensor([1]))
+        self.assertEqual(empty.data_ptrs.numel(), 0)
+
+    def test_mla_move_broadcast_and_mismatch(self):
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPoolFP4
+
+        pool = MLATokenToKVPoolFP4(8, 1, torch.bfloat16, 16, 16, 1, "cpu", False)
+        tgt = torch.arange(1, 5)
+        buffers = pool.kv_buffer + pool.kv_scale_buffer
+        for buf in buffers:
+            buf[7].fill_(3)
+        pool.move_kv_cache(tgt, torch.tensor([7]))
+        for buf in buffers:
+            self.assertTrue(torch.equal(buf[tgt], buf[7].expand_as(buf[tgt])))
+        with self.assertRaises(RuntimeError):
+            pool.move_kv_cache(tgt, torch.tensor([5, 6]))
+
+    def test_mla_move_rejects_short_indices(self):
+        from sglang.kernels.ops.kvcache.cache_move import copy_all_layer_kv_cache_func
+
+        full = torch.arange(4)
+        ptrs = torch.empty(0, dtype=torch.uint64)
+        for dst, src in ((full[:2], full), (full, full[:2])):
+            with self.assertRaisesRegex(ValueError, "at least num_locs"):
+                copy_all_layer_kv_cache_func(ptrs, full[:0], dst, src, 4, 4, {})
+
 
 if __name__ == "__main__":
     unittest.main()
