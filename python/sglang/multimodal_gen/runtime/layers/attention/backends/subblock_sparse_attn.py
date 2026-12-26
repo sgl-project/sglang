@@ -592,7 +592,14 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_attn_backend,
         )
+        from sglang.multimodal_gen.runtime.platforms import current_platform
 
+        selected_backend = (
+            AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+            if not causal
+            and getattr(current_platform, "prefers_sm120_cudnn_sdpa", lambda: False)()
+            else AttentionBackendEnum.FA
+        )
         backend = get_attn_backend(
             self.head_size,
             torch.bfloat16,
@@ -600,7 +607,7 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
                 AttentionBackendEnum.FA,
                 AttentionBackendEnum.TORCH_SDPA,
             },
-            selected_attention_backend=AttentionBackendEnum.FA,
+            selected_attention_backend=selected_backend,
         )
         return backend.get_impl_cls()(
             num_heads=self.num_heads,

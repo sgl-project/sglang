@@ -884,6 +884,17 @@ class CudaPlatformBase(Platform):
         return "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn.FlashAttentionBackend"
 
     @classmethod
+    def prefers_sm120_cudnn_sdpa(cls) -> bool:
+        # cuDNN is faster on the RTX PRO 5000/6000. Keep the Torch SDPA
+        # default on GeForce, where video consistency regresses.
+        if not cls.is_sm120():
+            return False
+        device_name = cls.get_device_name()
+        return "Blackwell" in device_name and any(
+            sku in device_name for sku in ("RTX PRO 5000", "RTX PRO 6000")
+        )
+
+    @classmethod
     def get_attn_backend_cls_str(
         cls,
         selected_backend: AttentionBackendEnum | None,
@@ -906,12 +917,9 @@ class CudaPlatformBase(Platform):
             target_backend = cls._resolve_default_attn_backend()
             if (
                 target_backend == AttentionBackendEnum.TORCH_SDPA
-                and cls.is_sm120()
                 and dtype in (torch.float16, torch.bfloat16)
-                and "RTX PRO 6000 Blackwell" in cls.get_device_name()
+                and cls.prefers_sm120_cudnn_sdpa()
             ):
-                # cuDNN is faster on the RTX PRO 6000. Keep the Torch SDPA
-                # default on GeForce, where video consistency regresses.
                 # DYNAMIC_CUDNN_SDPA keeps Torch SDPA as the fallback for
                 # causal/GQA calls and for shapes cuDNN has no kernel for.
                 return _DYNAMIC_CUDNN_SDPA_BACKEND_CLS_STR
