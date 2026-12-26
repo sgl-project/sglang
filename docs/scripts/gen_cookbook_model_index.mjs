@@ -617,7 +617,7 @@ const buildProviderEyebrowCss = (models, docsDir) => {
   for (const vendor of [...pathsByVendor.keys()].sort()) {
     const mark = marks[vendor];
     const hrefs = [...new Set(pathsByVendor.get(vendor))].sort();
-    const width = Math.min(16 * (mark.ratio || 1), 28).toFixed(1).replace(/\.0$/, "");
+    const width = Math.min(16 * (mark.ratio || 1), 36).toFixed(1).replace(/\.0$/, "");
     const sel = hrefs.map((h) => `[data-current-path="${h}"]`).join(", ");
     lines.push(`html:is(${sel}) .eyebrow::before { content: "" }`);
     lines.push(`html:is(${sel}) { --sg-eyebrow-w: ${width}px }`);

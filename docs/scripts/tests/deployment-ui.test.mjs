@@ -1339,7 +1339,16 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sg-bench-table tbody td\s*\{\s*text-align:\s*left !important\b/);
   assert.match(cssSource, /body\[style\*="position: fixed"\]\[style\*="overflow: hidden"\]\s*\{\s*overflow:\s*visible !important\b/);
   assert.match(cssSource, /#mobile-nav\s*\{\s*width:\s*calc\(min\(22rem, 100vw - 4rem\) \+ var\(--bleed\)\) !important\b/);
-  assert.match(cssSource, /@media \(max-width: 639\.98px\), \(max-height: 480px\) and \(pointer: coarse\)\s*\{\s*\[data-assistant-bar\]\s*\{\s*display:\s*none !important\b/);
+  assert.match(cssSource, /@media \(max-width: 639\.98px\), \(max-height: 480px\) and \(pointer: coarse\)\s*\{\s*html:has\(#assistant-entry-mobile\) \[data-assistant-bar\]\s*\{\s*display:\s*none !important\b/);
+  assert.match(cssSource, /#assistant-entry-mobile > svg\s*\{\s*color:\s*var\(--sgm-tint\)/);
+  assert.match(cssSource, /@starting-style\s*\{\s*#chat-assistant-sheet\[role="dialog"\]\s*\{\s*opacity:\s*0 !important\b/);
+  assert.match(cssSource, /@media \(max-width: 1023\.98px\)\s*\{\s*#body-content\s*\{\s*display:\s*flex !important\b/);
+  assert.match(cssSource, /#mobile-nav li :is\(a, button\)\s*\{\s*min-height:\s*44px/);
+  assert.match(cssSource, /\.sgd-builder-copy::after\s*\{[^}]*inset:\s*-9px/);
+  assert.match(cssSource, /\.sgd-builder-topology-toggle::after\s*\{\s*inset:\s*-4px -6px -20px/);
+  assert.doesNotMatch(cssSource, /#navigation-items a\.text-primary\s*\{\s*box-shadow:\s*inset 3px 0/);
+  assert.match(cssSource, /\.sgc-provider-shelf > \.sgc-dir-head\s*\{\s*align-items:\s*center/);
+  assert.match(cssSource, /\.sg-pop-slot\[data-variant="hero"\]/);
   assert.match(cssSource, /\.sgd-builder-copy\s*\{\s*position:\s*relative[^}]*width:\s*28px[^}]*height:\s*28px/);
   assert.match(cssSource, /\.sgc-provider-name\s*\{\s*display:\s*flex[^}]*flex:\s*1 1 auto/);
   assert.match(cssSource, /#chat-assistant-sheet\[role="dialog"\]\s*\{[^}]*transition:\s*opacity 180ms ease !important/);

@@ -14,7 +14,9 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
 
 {/* One hero per model, rotating. The Cookbook landing page renders the same
     list as a compact strip. Edit the list, not this page. */}
-<PopularModels models={popularModels} variant="hero" />
+<div className="sg-pop-slot" data-variant="hero">
+  <PopularModels models={popularModels} variant="hero" />
+</div>
 
 <div className="not-prose sg-home-gh-row">
   <a

@@ -218,7 +218,7 @@ export const PopularModels = ({
     minWidth: 0,
     opacity: i === active ? 1 : 0,
     pointerEvents: i === active ? "auto" : "none",
-    transition: reduceMotion ? "none" : "opacity 0.3s ease",
+    transition: reduceMotion || instantTrack ? "none" : "opacity 0.3s ease",
   });
 
   const tagChip = (t) => (

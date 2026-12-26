@@ -926,6 +926,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
         <div className="sgc-dir-head">
           <h2 className="sgc-dir-title">Providers</h2>
           <span className="sgc-dir-count">{providers.length}</span>
+          <span className="sgc-dir-status sgc-provider-order">Most recipes first</span>
         </div>
         <ul className="sgc-provider-grid" ref={shelfGridRef}>
           {providers.map((p) => (
