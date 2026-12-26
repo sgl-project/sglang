@@ -17,7 +17,7 @@
 import fnmatch
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -531,30 +531,47 @@ _GLOB_CHARS_RE = re.compile(r"[*?\[]")
 @dataclass
 class _Qwen3OmniQuantNameMapper(WeightsMapper):
     vision_depth: int = 0
-    # the fused text and audio QKV layers SGLang builds; no checkpoint name
-    # spelled `attn.qkv` refers to them
-    non_vision_qkv_names: List[str] = field(default_factory=list)
+    # {fused text or audio QKV layer SGLang builds: its q/k/v_proj names in the
+    # checkpoint}; no checkpoint name spelled `qkv` refers to these layers
+    non_vision_qkv_shards: Dict[str, List[str]] = field(default_factory=dict)
 
     def _renamed(self, key: str) -> Optional[str]:
-        return super()._map_name(_VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1))
+        key = _VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1)
+        # An entry may name a whole tower without the prefix's trailing dot
+        # (`thinker.visual*`, `thinker.audio_tower`).
+        for prefix, new_prefix in self.orig_to_new_prefix.items():
+            tower = prefix.removesuffix(".")
+            rest = key.removeprefix(tower)
+            if key.startswith(tower) and (not rest or _GLOB_CHARS_RE.match(rest)):
+                return new_prefix.removesuffix(".") + rest
+        return super()._map_name(key)
 
     def _narrows(self, key: str) -> bool:
-        """Whether `key` is a glob on `attn.qkv` whose rename reaches text or
-        audio QKV.
+        """Whether `key` is a glob whose rename reaches text or audio QKV that
+        the glob did not name in the checkpoint.
 
-        In a glob a wildcard before `attn.qkv` can also cover `self_`, so the
-        renamed `*attn.qkv_proj` would reach the text model's fused QKV, though
-        in the checkpoint the glob named only vision QKV.
+        - `*attn.qkv`: a wildcard before `attn.qkv` can also cover `self_`, so
+          the renamed `*attn.qkv_proj` would reach the text model's fused QKV,
+          though in the checkpoint the glob named only vision QKV.
+        - `thinker.model.*.self_attn.qkv*`: the checkpoint stores q/k/v_proj, so
+          the glob named nothing, but under the renamed prefix it would reach
+          the fused `self_attn.qkv_proj`.
         """
-        if (
-            key.startswith("re:")
-            or not _GLOB_CHARS_RE.search(key)
-            or not _VISION_QKV_NAME_RE.search(key)
-        ):
+        if key.startswith("re:") or not _GLOB_CHARS_RE.search(key):
             return False
+        is_vision_spelling = _VISION_QKV_NAME_RE.search(key) is not None
         renamed = self._renamed(key)
-        return renamed is not None and any(
-            fnmatch.fnmatchcase(name, renamed) for name in self.non_vision_qkv_names
+        if renamed is None or (not is_vision_spelling and renamed == key):
+            return False
+        reached = [
+            shards
+            for name, shards in self.non_vision_qkv_shards.items()
+            if fnmatch.fnmatchcase(name, renamed)
+        ]
+        if is_vision_spelling:
+            return bool(reached)
+        return bool(reached) and not any(
+            fnmatch.fnmatchcase(shard, key) for shards in reached for shard in shards
         )
 
     def _map_name(self, key: str) -> Optional[str]:
@@ -584,8 +601,8 @@ class _Qwen3OmniQuantNameMapper(WeightsMapper):
         ]
         if blocks and len(blocks) == self.vision_depth:
             return ["visual.blocks.*.attn.qkv_proj"]
-        # With no vision block the glob named no checkpoint module (only the
-        # vision tower spells `attn.qkv`), so it selects nothing here either.
+        # With no vision block the glob named no QKV in the checkpoint (only the
+        # vision tower stores it fused), so it selects nothing here either.
         return [f"visual.blocks.{i}.attn.qkv_proj" for i in blocks]
 
     def keeps_unmapped_glob(self, glob: str) -> bool:
@@ -618,11 +635,26 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         text_layers = thinker_config.text_config.num_hidden_layers
         return _Qwen3OmniQuantNameMapper(
             vision_depth=thinker_config.vision_config.depth,
-            non_vision_qkv_names=[
-                f"model.language_model.layers.{i}.self_attn.qkv_proj"
-                for i in range(text_layers)
-            ]
-            + [f"audio_tower.layers.{i}.attn.qkv_proj" for i in range(audio_layers)],
+            non_vision_qkv_shards={
+                f"{sglang}.{i}.{attn}.qkv_proj": [
+                    f"{ckpt}.{i}.self_attn.{shard}_proj" for shard in "qkv"
+                ]
+                for sglang, attn, ckpt, num_layers in (
+                    (
+                        "model.language_model.layers",
+                        "self_attn",
+                        "thinker.model.layers",
+                        text_layers,
+                    ),
+                    (
+                        "audio_tower.layers",
+                        "attn",
+                        "thinker.audio_tower.layers",
+                        audio_layers,
+                    ),
+                )
+                for i in range(num_layers)
+            },
             orig_to_new_substr=audio_attn,
             orig_to_new_prefix={
                 "thinker.model.": "model.language_model.",

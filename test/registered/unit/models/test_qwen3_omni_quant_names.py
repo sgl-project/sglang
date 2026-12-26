@@ -25,6 +25,7 @@ from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.gptq.gptq import _CheckpointTensorManifest
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
 from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
     _parse_nvfp4_excludes,
@@ -212,6 +213,24 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             # names no checkpoint module (the text model spells q/k/v_proj),
             # so it selects nothing rather than the text model's fused QKV
             "thinker.model.*attn.qkv*": [],
+            "thinker.model.*.self_attn.qkv*": [],
+            "thinker.model.*.self_attn.qkv_proj": [],
+            "thinker.model.*qkv*": [],
+            "thinker.audio_tower.*qkv*": [],
+            "thinker.model*qkv*": [],
+            "thinker.audio_tower.layers.*.attn.*": [],
+            # names the q/k/v_proj shards, so it still reaches the fused layer
+            "thinker.model.*.self_attn.q*": ["model.language_model.*.self_attn.q*"],
+            "thinker.model.layers.0.*": ["model.language_model.layers.0.*"],
+            "thinker.audio_tower.*": ["audio_tower.*"],
+            # a tower named without its trailing dot
+            "thinker.audio_tower*": ["audio_tower*"],
+            "thinker.visual*": ["visual*"],
+            "thinker.visual": ["visual"],
+            "thinker.model*": ["model.language_model*"],
+            "thinker.visual_other*": ["thinker.visual_other*"],
+            # already spelled for SGLang's names: kept, as without the mapper
+            "*self_attn.qkv*": ["*self_attn.qkv*"],
             # already confined to vision: renamed as written
             "*blocks.*.attn.qkv": ["*blocks.*.attn.qkv_proj"],
             "*blocks.1?.attn.qkv": ["*blocks.1?.attn.qkv_proj"],
@@ -226,7 +245,12 @@ class TestQwen3OmniQuantNames(CustomTestCase):
         other matchers read `*` and `[...]` differently (compressed-tensors
         literally), so it reaches them as it would without this mapper."""
         mapper = _omni_mapper()
-        narrowed = ["*attn.qkv", "*.[01].attn.qkv", "thinker.model.*attn.qkv*"]
+        narrowed = [
+            "*attn.qkv",
+            "*.[01].attn.qkv",
+            "thinker.model.*attn.qkv*",
+            "thinker.model.*.self_attn.qkv*",
+        ]
         self.assertEqual(mapper.apply_list(narrowed), narrowed)
         specs = {glob: {"scheme": i} for i, glob in enumerate(narrowed)}
         self.assertEqual(mapper.apply_dict(specs), specs)
@@ -378,19 +402,74 @@ class TestQwen3OmniQuarkRequantExcludes(CustomTestCase):
                     self.assertIsNotNone(scheme(name))
 
     def test_glob_naming_no_checkpoint_module_keeps_text_qkv_quantized(self):
-        """`thinker.model.*attn.qkv*` names nothing in the checkpoint (the text
-        model stores q/k/v_proj), so neither its rename nor its spelling may
-        reach the text model's fused `self_attn.qkv_proj`."""
-        glob = "thinker.model.*attn.qkv*"
-        excludes = self._excludes([glob])
-        self.assertNotIn("re:" + fnmatch.translate(glob), excludes)
-        for name in (
-            "model.language_model.layers.0.self_attn.qkv_proj",
-            "visual.blocks.0.attn.qkv_proj",
-            "audio_tower.layers.0.attn.qkv_proj",
+        """These globs name nothing in the checkpoint (the text model stores
+        q/k/v_proj), so neither their rename nor their spelling may reach the
+        text model's fused `self_attn.qkv_proj`."""
+        for glob in (
+            "thinker.model.*attn.qkv*",
+            "thinker.model.*.self_attn.qkv*",
+            "thinker.model.*qkv*",
+        ):
+            excludes = self._excludes([glob])
+            self.assertNotIn("re:" + fnmatch.translate(glob), excludes)
+            for name in (
+                "model.language_model.layers.0.self_attn.qkv_proj",
+                "visual.blocks.0.attn.qkv_proj",
+                "audio_tower.layers.0.attn.qkv_proj",
+            ):
+                with self.subTest(glob=glob, name=name):
+                    self.assertFalse(should_ignore_layer(name, ignore=excludes))
+
+    def test_glob_naming_text_shards_excludes_text_qkv(self):
+        excludes = self._excludes(["thinker.model.*.self_attn.q*"])
+        self.assertTrue(
+            should_ignore_layer(
+                "model.language_model.layers.0.self_attn.qkv_proj", ignore=excludes
+            )
+        )
+
+    def test_modelopt_tower_globs_without_a_dot(self):
+        """Exclude list of YihongJin/Qwen3-Omni-30B-A3B-Instruct-NVFP4-W4A16-max."""
+        quant_config = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            exclude_modules=[
+                "code2wav*",
+                "talker*",
+                "thinker.audio_tower*",
+                "thinker.lm_head",
+                "thinker.visual*",
+                "*mlp.gate*",
+                "*lm_head*",
+            ],
+        )
+        quant_config.apply_weight_name_mapper(_omni_mapper())
+        for name, excluded in (
+            ("audio_tower.conv_out", True),
+            ("audio_tower.proj1", True),
+            ("visual.blocks.0.attn.qkv_proj", True),
+            ("visual.merger_list.0.mlp.2", True),
+            ("lm_head", True),
+            ("model.language_model.layers.0.mlp.gate", True),
+            ("model.language_model.layers.0.self_attn.qkv_proj", False),
+            ("model.language_model.layers.0.self_attn.o_proj", False),
+            ("model.language_model.layers.0.mlp.experts", False),
         ):
             with self.subTest(name=name):
-                self.assertFalse(should_ignore_layer(name, ignore=excludes))
+                self.assertEqual(bool(quant_config.is_layer_excluded(name)), excluded)
+
+    def test_glob_naming_no_checkpoint_module_in_modelopt(self):
+        """ModelOpt expands `*` too, but maps names through `apply_list`."""
+        name = "model.language_model.layers.0.self_attn.qkv_proj"
+        for glob, excluded in (
+            ("thinker.model.*.self_attn.qkv*", False),
+            ("thinker.model.*.self_attn.q*", True),
+        ):
+            quant_config = ModelOptFp4Config(
+                is_checkpoint_nvfp4_serialized=True, exclude_modules=[glob]
+            )
+            quant_config.apply_weight_name_mapper(_omni_mapper())
+            with self.subTest(glob=glob):
+                self.assertEqual(bool(quant_config.is_layer_excluded(name)), excluded)
 
     def test_layer_quant_config_glob_keys_keep_their_order(self):
         """A `layer_quant_config` key is an fnmatch glob tried in order: a
