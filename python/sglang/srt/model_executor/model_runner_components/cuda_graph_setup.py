@@ -729,6 +729,37 @@ def capture_prefill_graph(
         for num_tokens in prefill_config.bs
         if num_tokens <= max_capture_tokens
     )
+    if (
+        not model_runner.is_draft_worker
+        and model_runner.spec_algorithm.is_dflash()
+        and len(capture_num_tokens) > 8
+        and (Phase.PREFILL, "bs")
+        not in getattr(model_runner.server_args, "_cuda_graph_config_locked", set())
+        and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+    ):
+        from sglang.srt.arg_groups.cuda_graph_hook import (
+            DFLASH_TIGHT_VRAM_PREFILL_GRAPH_TRIM_GB,
+            trim_prefill_cuda_graph_batch_sizes,
+        )
+
+        avail_mem_gb = get_available_gpu_memory(
+            model_runner.device,
+            model_runner.gpu_id,
+            distributed=parallel.tp_size > 1,
+            cpu_group=parallel.tp_group.cpu_group if parallel.tp_size > 1 else None,
+        )
+        if avail_mem_gb < DFLASH_TIGHT_VRAM_PREFILL_GRAPH_TRIM_GB:
+            trimmed = trim_prefill_cuda_graph_batch_sizes(capture_num_tokens)
+            if len(trimmed) < len(capture_num_tokens):
+                log_info_on_rank0(
+                    logger,
+                    f"Trimming auto-generated prefill CUDA graph buckets from "
+                    f"{len(capture_num_tokens)} to {len(trimmed)} ({trimmed}) "
+                    f"because only {avail_mem_gb:.2f} GB GPU memory is available "
+                    f"before capture (< {DFLASH_TIGHT_VRAM_PREFILL_GRAPH_TRIM_GB:.1f} GB) "
+                    f"and DFLASH draft CUDA graphs need remaining headroom.",
+                )
+                capture_num_tokens = trimmed
     # Resolve the context- and request-capacity-bounded buckets once before
     # constructing the runner so every backend consumes the same config.
     prefill_config.bs = capture_num_tokens

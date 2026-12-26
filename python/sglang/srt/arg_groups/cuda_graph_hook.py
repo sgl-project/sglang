@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Sequence, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -606,6 +606,93 @@ def finalize_cuda_graph_prefill_max_context(server_args: Any) -> None:
             cfg.cuda_graph_config,
             Phase.PREFILL,
             max_context_size=max_context_size,
+        ),
+    )
+
+
+# When a DFLASH target worker has less than this headroom (GB) before prefill
+# CUDA graph capture — or runs on a tight-VRAM GPU (<= 40 GB) — trim the
+# auto-generated prefill bucket ladder so dozens of fine-grained prefill graphs
+# do not exhaust the 1.0 GB safety guard required for DFLASH draft graph capture.
+DFLASH_TIGHT_VRAM_PREFILL_GRAPH_TRIM_GB = 3.5
+DFLASH_TIGHT_VRAM_GPU_MEM_MB = 40 * 1024
+
+
+def trim_prefill_cuda_graph_batch_sizes(capture_sizes: Sequence[int]) -> list[int]:
+    """Compact auto-generated prefill CUDA graph buckets under tight VRAM.
+
+    Keeps common power-of-two sizes (including 128 and 1024 when present) and
+    preserves the largest bucket so chunked-prefill coverage is unchanged.
+    """
+    sorted_sizes = sorted({int(s) for s in capture_sizes})
+    if len(sorted_sizes) <= 8:
+        return sorted_sizes
+    max_size = sorted_sizes[-1]
+    kept = [s for s in sorted_sizes if s >= 16 and (s & (s - 1)) == 0]
+    if not kept or kept[-1] != max_size:
+        kept.append(max_size)
+    return sorted(set(kept))
+
+
+def trim_dflash_tight_vram_prefill_buckets(server_args: Any):
+    """Trim auto-generated prefill graph buckets for DFLASH under tight VRAM.
+
+    Runs after speculative decoding resolution and before mem_fraction_static
+    sizing. Explicit prefill bucket configurations are always preserved.
+    """
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang.srt.utils import get_device_memory_capacity
+
+    cfg = resolving_view(server_args)
+    if not SpeculativeAlgorithm.from_string(cfg.speculative_algorithm).is_dflash():
+        return
+    if cfg.disaggregation_mode == "decode":
+        return
+    prefill_cfg = cfg.cuda_graph_config.prefill
+    decode_cfg = cfg.cuda_graph_config.decode
+    if (
+        prefill_cfg.backend == Backend.DISABLED
+        or decode_cfg.backend == Backend.DISABLED
+        or not prefill_cfg.bs
+        or len(prefill_cfg.bs) <= 8
+    ):
+        return
+    locked = getattr(server_args, "_cuda_graph_config_locked", set())
+    if (Phase.PREFILL, "bs") in locked:
+        return
+
+    gpu_mem_mb = get_device_memory_capacity(cfg.device)
+    if gpu_mem_mb is None:
+        return
+    tight_gpu = gpu_mem_mb <= DFLASH_TIGHT_VRAM_GPU_MEM_MB
+    tight_static_headroom = (
+        cfg.mem_fraction_static is not None
+        and gpu_mem_mb * (1.0 - float(cfg.mem_fraction_static))
+        < DFLASH_TIGHT_VRAM_PREFILL_GRAPH_TRIM_GB * 1024
+    )
+    if not (tight_gpu or tight_static_headroom):
+        return
+
+    trimmed = trim_prefill_cuda_graph_batch_sizes(prefill_cfg.bs)
+    if len(trimmed) >= len(prefill_cfg.bs):
+        return
+    logger.info(
+        "Trimming auto-generated prefill CUDA graph buckets from %d to %d (%s) "
+        "under tight VRAM budget (gpu_mem=%.1f GiB, mem_fraction_static=%s) "
+        "to preserve headroom for DFLASH draft CUDA graph capture.",
+        len(prefill_cfg.bs),
+        len(trimmed),
+        trimmed,
+        gpu_mem_mb / 1024.0,
+        cfg.mem_fraction_static,
+    )
+    declare_resolution(
+        server_args,
+        "_trim_dflash_tight_vram_prefill_buckets",
+        cuda_graph_config=with_phase(
+            cfg.cuda_graph_config,
+            Phase.PREFILL,
+            bs=trimmed,
         ),
     )
 
