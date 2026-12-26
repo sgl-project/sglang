@@ -1247,6 +1247,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-parsers-v2"
+version = "0.11.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f91bee480e674d91226ea02ec617413620a6cce502e28a5db2bbbd938420500a"
+dependencies = [
+ "anyhow",
+ "dynamo-structural-tag",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "dynamo-protocols"
 version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1266,9 +1284,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "12.0.2"
+version = "12.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cb486413859028173150e2c2760af606926c1ea4cd5a68e316ede05e130db6a"
+checksum = "5c4a98da9649c26da43c3b63be2e6dd0afc6fb09334a6b214b90d116caf1f633"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1287,9 +1305,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-structural-tag"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbf893c5612fde63f2e72183ebbc2553b13971af8fae20584c6bfc800f33d0dc"
+checksum = "37b6fb04992269af61a1a12198ebc25f4bb7ffe4873c60b7f56e5c2e75fd0c5b"
 dependencies = [
  "anyhow",
  "jsonschema 0.64.1",
@@ -1300,9 +1318,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokenizers"
-version = "5.0.0"
+version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5c569b8239b8dd5be09d01a976b7782c6404c42b2f97ec39945c6ffb8473515"
+checksum = "820f6002c63698e91c4d51dafa968e0e047155a4809a79bf6f6b68d0405c2c79"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1313,7 +1331,6 @@ dependencies = [
  "fastokens",
  "moka",
  "prost",
- "rayon",
  "rustc-hash 1.1.0",
  "sentencepiece",
  "serde",
@@ -4499,6 +4516,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "sgl-deepseek-recipe"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4627,9 +4657,9 @@ name = "sglang-processor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-stream",
  "dynamo-multimodal",
  "dynamo-parsers",
+ "dynamo-parsers-v2",
  "dynamo-protocols",
  "dynamo-renderer",
  "dynamo-tokenizers",
@@ -5711,6 +5741,12 @@ dependencies = [
  "phf_codegen",
  "rand 0.8.7",
 ]
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

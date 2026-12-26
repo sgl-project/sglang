@@ -12,10 +12,10 @@ use dynamo_parsers::ToolDefinition;
 use dynamo_parsers::tool_calling::jail::Annotated;
 use dynamo_protocols::types::{
     ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
-    ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
-    ChatCompletionToolChoiceOption, CreateChatCompletionStreamResponse, FinishReason, Role,
+    ChatCompletionStreamResponseDelta, ChatCompletionToolChoiceOption,
+    CreateChatCompletionStreamResponse, FinishReason, Role,
 };
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -29,8 +29,8 @@ pub use self::reasoning::{
     GEMMA4_REASONING_START, ReasoningStreamSplitter, is_gemma4_reasoning_parser, split_reasoning,
 };
 pub use self::tools::{
-    ToolConstraint, chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
-    parse_tool_calls, tool_call_stream, tool_constraint,
+    ToolCallOptions, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
+    dynamo_tool_parser_name, parse_tool_calls, tool_call_stream, tool_constraint,
 };
 use self::tools::{post_tool_terminal_markers, tool_call_delta};
 
@@ -84,11 +84,6 @@ pub enum ChatEvent {
     },
 }
 
-/// Mutable parser state for one generated choice.
-struct ChoiceResponseProcessor {
-    reasoning: ReasoningStreamSplitter,
-}
-
 /// Request-scoped chat response processor.
 ///
 /// Parser names, tool definitions, structural-tag decisions, and mutable
@@ -97,10 +92,11 @@ struct ChoiceResponseProcessor {
 pub struct ChatResponseProcessor {
     tool_parser: Option<String>,
     tools: Option<Vec<ToolDefinition>>,
-    tool_choice: Option<ChatCompletionToolChoiceOption>,
-    uses_tool_call_structural_tag: bool,
+    tool_options: ToolCallOptions,
     parallel_tool_calls: bool,
-    choices: Vec<ChoiceResponseProcessor>,
+    reasoning_parser: Option<String>,
+    reasoning_options: ReasoningOptions,
+    choice_count: usize,
 }
 
 impl ChatResponseProcessor {
@@ -116,64 +112,66 @@ impl ChatResponseProcessor {
         Self {
             tool_parser,
             tools,
-            tool_choice,
-            uses_tool_call_structural_tag,
+            tool_options: ToolCallOptions {
+                choice: tool_choice,
+                uses_structural_tag: uses_tool_call_structural_tag,
+            },
             parallel_tool_calls,
-            choices: (0..choice_count)
-                .map(|_| ChoiceResponseProcessor {
-                    reasoning: ReasoningStreamSplitter::new(
-                        reasoning_parser.as_deref(),
-                        ReasoningOptions::default(),
-                    ),
-                })
-                .collect(),
+            reasoning_parser,
+            reasoning_options: ReasoningOptions::default(),
+            choice_count,
         }
     }
 
     pub fn with_reasoning_state(mut self, reasoning_state: Option<bool>) -> Self {
-        for choice in &mut self.choices {
-            choice.reasoning.options.force_reasoning = reasoning_state;
-        }
+        self.reasoning_options.force_reasoning = reasoning_state;
         self
     }
 
     /// Interpret decoded output and emit semantic chat events.
     ///
     /// OpenAI-shaped values are used only as a private adapter to Dynamo's
-    /// stateful tool-call jail. They are removed before events leave this
+    /// streaming tool parsers. They are removed before events leave this
     /// crate, so response identity, model metadata, usage policy, and wire
     /// framing remain outside this semantic processor.
     ///
     /// Host errors in `input` pass through unchanged; errors raised here are
     /// converted from [`ProcessorError`].
     pub fn process_stream<S, E>(
-        mut self,
+        self,
         input: S,
     ) -> Pin<Box<dyn Stream<Item = Result<ChatEvent, E>> + Send>>
     where
         S: Stream<Item = Result<DecodedChatEvent, E>> + Send + 'static,
         E: Serialize + DeserializeOwned + From<ProcessorError> + Send + 'static,
     {
-        let count = self.choices.len();
-        let raw = async_stream::stream! {
-            let mut prompt_tokens = 0u32;
-            let mut completion_tokens = 0u64;
-            let mut role_emitted = vec![false; count];
-
-            futures::pin_mut!(input);
-            while let Some(item) = input.next().await {
+        let count = self.choice_count;
+        let reasoning = self.tool_options.reasoning_parser(
+            self.reasoning_parser.as_deref(),
+            self.reasoning_options.force_reasoning,
+        );
+        let mut splitters: Vec<_> = (0..count)
+            .map(|_| ReasoningStreamSplitter::new(reasoning, self.reasoning_options.clone()))
+            .collect();
+        let mut prompt_tokens = 0u32;
+        let mut completion_tokens = 0u64;
+        let mut role_emitted = vec![false; count];
+        // The final sentinel emits usage even for an empty input stream.
+        let raw = input
+            .map(Some)
+            .chain(stream::iter([None]))
+            .map(move |item| {
+                let error_chunk = |error: E| Annotated {
+                    data: None,
+                    id: None,
+                    event: None,
+                    comment: None,
+                    error: serde_json::to_string(&error).ok(),
+                };
                 let decoded = match item {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        yield Annotated {
-                            data: None,
-                            id: None,
-                            event: None,
-                            comment: None,
-                            error: serde_json::to_string(&error).ok(),
-                        };
-                        continue;
-                    }
+                    Some(Ok(decoded)) => decoded,
+                    Some(Err(error)) => return (None, error_chunk(error)),
+                    None => return (None, annotated_usage(prompt_tokens, completion_tokens)),
                 };
 
                 if prompt_tokens == 0 {
@@ -182,92 +180,57 @@ impl ChatResponseProcessor {
                 completion_tokens = completion_tokens.saturating_add(decoded.completion_tokens);
 
                 if decoded.choice >= count {
-                    yield Annotated {
-                        data: None,
-                        id: None,
-                        event: None,
-                        comment: None,
-                        error: serde_json::to_string(&E::from(ProcessorError::Internal(
-                            format!("output choice {} is out of range", decoded.choice),
-                        ))).ok(),
-                    };
-                    continue;
+                    return (
+                        None,
+                        error_chunk(E::from(ProcessorError::Internal(format!(
+                            "output choice {} is out of range",
+                            decoded.choice
+                        )))),
+                    );
                 }
 
-                if !role_emitted[decoded.choice] {
+                let frame = |role, content, reasoning, logprobs| ChatChoiceStream {
+                    token_ids: None,
+                    index: decoded.choice as u32,
+                    delta: chat_delta(content, role, reasoning),
+                    finish_reason: None,
+                    logprobs,
+                };
+                let role = (!role_emitted[decoded.choice]).then(|| {
                     role_emitted[decoded.choice] = true;
-                    yield annotated_choices(vec![ChatChoiceStream {
-                        token_ids: None,
-                        index: decoded.choice as u32,
-                        delta: chat_delta(None, Some(Role::Assistant), None, None),
-                        finish_reason: None,
-                        logprobs: None,
-                    }]);
-                }
+                    annotated_choices(vec![frame(Some(Role::Assistant), None, None, None)])
+                });
 
-                let choice = &mut self.choices[decoded.choice];
-                let index = decoded.choice as u32;
-                let (reasoning_text, normal_text) =
-                    choice.reasoning.split(&decoded.text, &decoded.token_ids);
-                let mut remaining_logprobs = decoded.logprobs;
+                let splitter = &mut splitters[decoded.choice];
+                let mut logprobs = decoded.logprobs;
                 let mut emitted = Vec::with_capacity(3);
-                if !reasoning_text.is_empty() {
-                    emitted.push(ChatChoiceStream {
-                        token_ids: None,
-                        index,
-                        delta: chat_delta(None, None, None, Some(reasoning_text)),
-                        finish_reason: None,
-                        logprobs: remaining_logprobs.take(),
-                    });
-                }
-                if !normal_text.is_empty() {
-                    emitted.push(ChatChoiceStream {
-                        token_ids: None,
-                        index,
-                        delta: chat_delta(Some(normal_text), None, None, None),
-                        finish_reason: None,
-                        logprobs: remaining_logprobs.take(),
-                    });
-                }
-
+                let mut emit =
+                    |(reasoning, normal): (String, String),
+                     probs: &mut Option<ChatChoiceLogprobs>| {
+                        if !reasoning.is_empty() {
+                            emitted.push(frame(None, None, Some(reasoning), probs.take()));
+                        }
+                        if !normal.is_empty() {
+                            emitted.push(frame(None, Some(normal), None, probs.take()));
+                        }
+                    };
+                emit(
+                    splitter.split(&decoded.text, &decoded.token_ids),
+                    &mut logprobs,
+                );
                 if decoded.finish_reason.is_some() {
-                    let (reasoning_tail, normal_tail) = choice.reasoning.finish();
-                    if !reasoning_tail.is_empty() {
-                        emitted.push(ChatChoiceStream {
-                            token_ids: None,
-                            index,
-                            delta: chat_delta(None, None, None, Some(reasoning_tail)),
-                            finish_reason: None,
-                            logprobs: None,
-                        });
-                    }
-                    if !normal_tail.is_empty() {
-                        emitted.push(ChatChoiceStream {
-                            token_ids: None,
-                            index,
-                            delta: chat_delta(Some(normal_tail), None, None, None),
-                            finish_reason: None,
-                            logprobs: None,
-                        });
-                    }
+                    emit(splitter.finish(), &mut None);
                 }
-
-                let finish_reason = decoded.finish_reason.map(to_dynamo_finish_reason);
-                match emitted.last_mut() {
-                    Some(last) => last.finish_reason = finish_reason,
-                    None => emitted.push(ChatChoiceStream {
-                        token_ids: None,
-                        index,
-                        delta: chat_delta(None, None, None, None),
-                        finish_reason,
-                        logprobs: remaining_logprobs,
-                    }),
+                if emitted.is_empty() {
+                    emitted.push(frame(None, None, None, logprobs));
                 }
-                yield annotated_choices(emitted);
-            }
-
-            yield annotated_usage(prompt_tokens, completion_tokens);
-        };
+                emitted
+                    .last_mut()
+                    .expect("at least one frame")
+                    .finish_reason = decoded.finish_reason.map(to_dynamo_finish_reason);
+                (role, annotated_choices(emitted))
+            })
+            .flat_map(|(role, chunk)| stream::iter(role.into_iter().chain([chunk])));
 
         let post_tool_terminal_markers = post_tool_terminal_markers(self.tool_parser.as_deref());
         let parsed: Pin<
@@ -275,9 +238,9 @@ impl ChatResponseProcessor {
         > = if let Some(parser) = self.tool_parser {
             tool_call_stream(
                 &parser,
-                self.tool_choice,
+                self.tool_options.choice,
                 self.tools,
-                self.uses_tool_call_structural_tag,
+                self.tool_options.uses_structural_tag,
                 raw,
             )
         } else {
@@ -285,79 +248,76 @@ impl ChatResponseProcessor {
         };
         let parallel_tool_calls = self.parallel_tool_calls;
 
-        Box::pin(async_stream::stream! {
-            // Each choice's first tool call; with `parallel_tool_calls=false` only its
-            // deltas pass, which detectors may split into a name and argument fragments.
-            let mut first_tool_call: Vec<Option<u32>> = vec![None; count];
-            futures::pin_mut!(parsed);
-            while let Some(mut item) = parsed.next().await {
-                if let Some(response) = item.data.take() {
-                    if response.choices.is_empty()
-                        && let Some(usage) = response.usage
+        // With parallel calls disabled, keep every fragment of each choice's first call.
+        let mut first_tool_call: Vec<Option<u32>> = vec![None; count];
+        Box::pin(parsed.flat_map(move |mut item| {
+            let mut events = Vec::new();
+            if let Some(response) = item.data.take() {
+                if response.choices.is_empty()
+                    && let Some(usage) = response.usage
+                {
+                    events.push(Ok(ChatEvent::Usage {
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: u64::from(usage.completion_tokens),
+                    }));
+                    return stream::iter(events);
+                }
+                for choice in response.choices {
+                    let index = choice.index as usize;
+                    let first = first_tool_call.get(index).copied().flatten();
+                    let had_tool_calls = first.is_some();
+                    let mut tool_calls = choice
+                        .delta
+                        .tool_calls
+                        .map(|calls| calls.into_iter().map(tool_call_delta).collect::<Vec<_>>());
+                    if !parallel_tool_calls && let Some(calls) = tool_calls.as_mut() {
+                        let first = first.or(calls.first().map(|call| call.index));
+                        calls.retain(|call| Some(call.index) == first);
+                        if calls.is_empty() {
+                            tool_calls = None;
+                        }
+                    }
+                    if let Some(call) = tool_calls.as_ref().and_then(|calls| calls.first())
+                        && let Some(seen) = first_tool_call.get_mut(index)
                     {
-                        yield Ok(ChatEvent::Usage {
-                            prompt_tokens: usage.prompt_tokens,
-                            completion_tokens: u64::from(usage.completion_tokens),
-                        });
+                        seen.get_or_insert(call.index);
+                    }
+                    let mut content = match choice.delta.content {
+                        Some(ChatCompletionMessageContent::Text(text)) => Some(text),
+                        _ => None,
+                    };
+                    if had_tool_calls
+                        && content
+                            .as_ref()
+                            .is_some_and(|text| post_tool_terminal_markers.contains(&text.trim()))
+                    {
+                        content = None;
+                    }
+                    if choice.delta.role.is_some()
+                        && content.is_none()
+                        && choice.delta.reasoning_content.is_none()
+                        && tool_calls.is_none()
+                        && choice.finish_reason.is_none()
+                    {
+                        events.push(Ok(ChatEvent::Role { choice: index }));
                         continue;
                     }
-                    for choice in response.choices {
-                        let index = choice.index as usize;
-                        let first = first_tool_call.get(index).copied().flatten();
-                        let had_tool_calls = first.is_some();
-                        let mut tool_calls = choice.delta.tool_calls.map(|calls| {
-                            calls.into_iter().map(tool_call_delta).collect::<Vec<_>>()
-                        });
-                        if !parallel_tool_calls
-                            && let Some(calls) = tool_calls.as_mut()
-                        {
-                            let first = first.or(calls.first().map(|call| call.index));
-                            calls.retain(|call| Some(call.index) == first);
-                            if calls.is_empty() {
-                                tool_calls = None;
-                            }
-                        }
-                        if let Some(call) = tool_calls.as_ref().and_then(|calls| calls.first())
-                            && let Some(seen) = first_tool_call.get_mut(index)
-                        {
-                            seen.get_or_insert(call.index);
-                        }
-                        let mut content = match choice.delta.content {
-                            Some(ChatCompletionMessageContent::Text(text)) => Some(text),
-                            _ => None,
-                        };
-                        if had_tool_calls
-                            && content.as_ref().is_some_and(|text| {
-                                post_tool_terminal_markers.contains(&text.trim())
-                            })
-                        {
-                            content = None;
-                        }
-                        if choice.delta.role.is_some()
-                            && content.is_none()
-                            && choice.delta.reasoning_content.is_none()
-                            && tool_calls.is_none()
-                            && choice.finish_reason.is_none()
-                        {
-                            yield Ok(ChatEvent::Role { choice: index });
-                            continue;
-                        }
-                        yield Ok(ChatEvent::Delta {
-                            choice: index,
-                            content,
-                            reasoning_content: choice.delta.reasoning_content,
-                            tool_calls,
-                            finish_reason: choice.finish_reason.map(from_dynamo_finish_reason),
-                            logprobs: choice.logprobs,
-                        });
-                    }
-                } else if let Some(error) = item.error {
-                    let error = serde_json::from_str(&error)
-                        .unwrap_or_else(|_| E::from(ProcessorError::Internal(error)));
-                    yield Err(error);
+                    events.push(Ok(ChatEvent::Delta {
+                        choice: index,
+                        content,
+                        reasoning_content: choice.delta.reasoning_content,
+                        tool_calls,
+                        finish_reason: choice.finish_reason.map(from_dynamo_finish_reason),
+                        logprobs: choice.logprobs,
+                    }));
                 }
+            } else if let Some(error) = item.error {
+                let error = serde_json::from_str(&error)
+                    .unwrap_or_else(|_| E::from(ProcessorError::Internal(error)));
+                events.push(Err(error));
             }
-        })
+            stream::iter(events)
+        }))
     }
 }
 
@@ -365,13 +325,12 @@ impl ChatResponseProcessor {
 fn chat_delta(
     content: Option<String>,
     role: Option<Role>,
-    tool_calls: Option<Vec<ChatCompletionMessageToolCallChunk>>,
     reasoning_content: Option<String>,
 ) -> ChatCompletionStreamResponseDelta {
     ChatCompletionStreamResponseDelta {
         content: content.map(ChatCompletionMessageContent::Text),
         function_call: None,
-        tool_calls,
+        tool_calls: None,
         role,
         refusal: None,
         reasoning_content,
@@ -403,29 +362,16 @@ fn annotated_usage(
     prompt_tokens: u32,
     completion_tokens: u64,
 ) -> Annotated<CreateChatCompletionStreamResponse> {
-    Annotated {
-        data: Some(CreateChatCompletionStreamResponse {
-            id: String::new(),
-            choices: Vec::new(),
-            created: 0,
-            model: String::new(),
-            service_tier: None,
-            system_fingerprint: None,
-            object: String::new(),
-            usage: Some(dynamo_protocols::types::CompletionUsage {
-                prompt_tokens,
-                completion_tokens: u32::try_from(completion_tokens).unwrap_or(u32::MAX),
-                total_tokens: prompt_tokens
-                    .saturating_add(u32::try_from(completion_tokens).unwrap_or(u32::MAX)),
-                prompt_tokens_details: None,
-                completion_tokens_details: None,
-            }),
-        }),
-        id: None,
-        event: None,
-        comment: None,
-        error: None,
-    }
+    let completion_tokens = u32::try_from(completion_tokens).unwrap_or(u32::MAX);
+    let mut chunk = annotated_choices(Vec::new());
+    chunk.data.as_mut().expect("response").usage = Some(dynamo_protocols::types::CompletionUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        prompt_tokens_details: None,
+        completion_tokens_details: None,
+    });
+    chunk
 }
 
 fn to_dynamo_finish_reason(reason: ChatFinishReason) -> FinishReason {
@@ -449,7 +395,6 @@ fn from_dynamo_finish_reason(reason: FinishReason) -> ChatFinishReason {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::stream;
 
     fn processor(
         tool_parser: Option<&str>,
@@ -477,6 +422,70 @@ mod tests {
             prompt_tokens: 5,
             completion_tokens: 1,
         })
+    }
+
+    #[test]
+    fn forced_tools_use_the_sampled_format_in_both_modes() {
+        use serde_json::json;
+        let tools = [ToolDefinition {
+            name: "weather".into(),
+            parameters: Some(json!({"type":"object","properties":{"city":{"type":"string"}}})),
+            strict: None,
+        }];
+        let array = r#"[{"name":"weather","parameters":{"city":"Paris"}}]"#;
+        let native = "<tool_call>weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>";
+        let named = json!({"type":"function","function":{"name":"weather"}});
+        for (parser, reasoning, text) in [
+            ("minimax-m2", Some("minimax"), array),
+            ("glm47", None, native),
+        ] {
+            for choice in [json!("required"), named.clone()] {
+                let choice = Some(serde_json::from_value(choice).unwrap());
+                let options = ToolCallOptions {
+                    choice,
+                    uses_structural_tag: parser == "glm47",
+                };
+                let parse = options.parse_tool_calls(parser, text, Some(&tools));
+                let (calls, normal) = futures::executor::block_on(parse).unwrap();
+                assert_eq!(normal.unwrap_or_default(), "");
+                assert_eq!(calls.len(), 1);
+                let call = &calls[0].function;
+                assert_eq!(call.name, "weather");
+                assert_eq!(call.arguments, r#"{"city":"Paris"}"#);
+
+                let processor = ChatResponseProcessor::new(
+                    Some(parser.into()),
+                    reasoning.map(String::from),
+                    Some(tools.to_vec()),
+                    options.choice,
+                    options.uses_structural_tag,
+                    true,
+                    1,
+                );
+                let (a, b) = text.split_at(text.len() / 2);
+                let input = stream::iter([chunk(0, a, false), chunk(0, b, true)]);
+                let events = futures::executor::block_on(
+                    processor.process_stream(input).collect::<Vec<_>>(),
+                );
+                let [
+                    Ok(ChatEvent::Role { .. }),
+                    Ok(ChatEvent::Delta {
+                        tool_calls: Some(deltas),
+                        reasoning_content: None,
+                        finish_reason: Some(ChatFinishReason::ToolCalls),
+                        ..
+                    }),
+                    Ok(ChatEvent::Usage { .. }),
+                ] = &events[..]
+                else {
+                    panic!("unexpected {parser} stream: {events:?}");
+                };
+                assert_eq!(deltas.len(), 1);
+                assert!(deltas[0].id.is_some());
+                assert_eq!(deltas[0].name.as_ref(), Some(&call.name));
+                assert_eq!(deltas[0].arguments.as_ref(), Some(&call.arguments));
+            }
+        }
     }
 
     #[test]
@@ -712,27 +721,36 @@ mod tests {
     }
 
     #[test]
-    fn qwen_tool_calls_drop_split_terminal_special_tokens() {
-        let events = futures::executor::block_on(
-            processor(Some("qwen"), None, 1)
-                .process_stream(stream::iter(vec![
-                    chunk(
-                        0,
-                        "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{}}\n</tool_call>",
-                        false,
-                    ),
-                    chunk(0, "<|im_end|>", true),
-                ]))
-                .collect::<Vec<_>>(),
-        );
-
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            Ok(ChatEvent::Delta {
-                content: Some(text),
-                ..
-            }) if text.contains("<|im_end|>")
-        )));
+    fn split_terminal_markers_preserve_pending_prose() {
+        let mut guided = processor(Some("glm47"), None, 1);
+        guided.tool_options.choice = Some(ChatCompletionToolChoiceOption::Required);
+        guided.tools = Some(vec![ToolDefinition {
+            name: "get_weather".into(),
+            parameters: None,
+            strict: None,
+        }]);
+        let native = r#"<tool_call>{"name":"get_weather","arguments":{}}</tool_call>"#;
+        let array = r#"[{"name":"get_weather","parameters":{}}]"#;
+        for (chat, call, marker) in [
+            (processor(Some("qwen"), None, 1), native, "<|im_end|>"),
+            (guided, array, "<|user|>"),
+        ] {
+            let input = stream::iter([
+                chunk(0, call, false),
+                chunk(0, "after<", false),
+                chunk(0, marker, true),
+            ]);
+            let events =
+                futures::executor::block_on(chat.process_stream(input).collect::<Vec<_>>());
+            let content = events
+                .into_iter()
+                .filter_map(|event| match event.unwrap() {
+                    ChatEvent::Delta { content, .. } => content,
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(content, "after<", "{marker}");
+        }
     }
 
     #[test]
