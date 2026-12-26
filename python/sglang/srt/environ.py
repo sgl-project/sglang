@@ -70,6 +70,62 @@ def _drop_frozen_reads() -> None:
         _frozen_reads.clear()
 
 
+_BYTE_MULTIPLIERS = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "kib": 1024,
+    "m": 1024 * 1024,
+    "mb": 1024 * 1024,
+    "mib": 1024 * 1024,
+    "g": 1024 * 1024 * 1024,
+    "gb": 1024 * 1024 * 1024,
+    "gib": 1024 * 1024 * 1024,
+}
+_BYTE_SIZE_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([A-Za-z]*)\s*$")
+
+
+def parse_byte_size(value: Any, name: str = "byte limit") -> int:
+    """Parse a byte budget: plain bytes or a binary suffix (24MiB, 1GiB).
+
+    Returns 0 for unset/empty/zero (feature disabled). Raises ValueError for
+    malformed or negative values.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"{name}: expected a byte size, got bool {value!r}")
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"{name}: byte size must be >= 0, got {value}")
+        return value
+    text = str(value).strip()
+    if not text:
+        return 0
+    match = _BYTE_SIZE_RE.fullmatch(text)
+    if match is None:
+        raise ValueError(
+            f"{name}: invalid byte size {value!r}; expected bytes or a binary "
+            "suffix such as 24MiB"
+        )
+    number = float(match.group(1))
+    unit = match.group(2).lower()
+    if unit not in _BYTE_MULTIPLIERS:
+        raise ValueError(
+            f"{name}: unsupported byte unit {match.group(2)!r} in {value!r}"
+        )
+    if number < 0:
+        raise ValueError(f"{name}: byte size must be >= 0, got {value!r}")
+    if "." in match.group(1):
+        result = int(number * _BYTE_MULTIPLIERS[unit])
+    else:
+        result = int(match.group(1)) * _BYTE_MULTIPLIERS[unit]
+    if result == 0 and number > 0:
+        raise ValueError(f"{name}: byte size {value!r} resolves to 0 bytes")
+    return result
+
+
 class EnvField:
     _allow_set_name = True
     # An empty value reads as unset for a type where "" cannot parse; a string
@@ -211,6 +267,12 @@ class EnvInt(EnvField):
             return int(value)
         except ValueError:
             raise ValueError(f'"{value}" is not a valid integer value')
+
+
+class EnvByteSize(EnvField):
+    @functools.lru_cache(maxsize=16)
+    def parse(self, value: str) -> int:
+        return parse_byte_size(value, self.name)
 
 
 class _DeprecatedEnvFallback:
@@ -1547,6 +1609,13 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Split NPU all-reduce inputs over this budget along dim 0. Accepts bytes
+    # or binary suffixes (24MiB, 1GiB); unset/0 disables sharding (default).
+    SGLANG_NPU_ALLREDUCE_MAX_BYTES = EnvByteSize(0)
+    # Same dim-0 split for NPU all-gather inputs; the gathered temp buffer peaks
+    # at world_size * this input budget. Attention-TP delegates here when set,
+    # avoiding nested chunking and a second scratch allocation.
+    SGLANG_NPU_ALLGATHER_MAX_BYTES = EnvByteSize(0)
 
     # ===================================================================
     # Quantization

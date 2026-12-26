@@ -33,6 +33,25 @@ class TestArch35Collectives(CustomTestCase):
         self.assertFalse(ops.reduce_scatter_as_all_reduce(group, out, x, [1, 3]))
         group.all_reduce.assert_not_called()
 
+    @patch.object(ops, "get_parallel")
+    def test_explicit_allgather_budget_delegates_chunking(self, parallel):
+        group = Mock()
+        parallel.return_value = Mock(
+            attn_tp_group=group, attn_tp_size=2, moe_ep_size=2
+        )
+        group.all_gather_into_tensor.side_effect = lambda out, x: out.copy_(
+            torch.cat([x, x + 100])
+        )
+        x = torch.arange(10, dtype=torch.float32).view(5, 2)
+        out = torch.empty(10, 2)
+        with ops.envs.SGLANG_NPU_ALLGATHER_MAX_BYTES.override(16):
+            ops.attn_tp_all_gather(out, x)
+
+        torch.testing.assert_close(out, torch.cat([x, x + 100]))
+        self.assertEqual(group.all_gather_into_tensor.call_count, 1)
+        self.assertIs(group.all_gather_into_tensor.call_args.args[0], out)
+        self.assertIs(group.all_gather_into_tensor.call_args.args[1], x)
+
     @patch.object(ops, "_ATTN_TP_ALLGATHER_MAX_BYTES", 32)
     @patch("sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True)
     @patch.object(ops, "get_parallel")
