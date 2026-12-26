@@ -11,8 +11,12 @@ from torch import nn
 from sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120 import (
     nvfp4_swiglu_quant_bf16_lowm,
 )
+from sglang.kernels.ops.communication.all_reduce import Communicator
 from sglang.kernels.ops.communication.inkling2_comm import (
     ROUTED_EXCHANGE_MIN_ROWS,
+    ROUTED_PARTIAL_AR_MAX_EXPERTS,
+    ROUTED_PARTIAL_AR_MAX_TOPK,
+    ROUTED_PARTIAL_AR_WORLD_SIZES,
     all_reduce,
     multicast_all_reduce,
     multicast_all_reduce_input,
@@ -22,6 +26,8 @@ from sglang.kernels.ops.communication.inkling2_comm import (
     prepare_prefill_exchange,
     prepare_routed_exchange,
     routed_exchange,
+    routed_partial_all_reduce,
+    routed_partial_all_reduce_fits,
 )
 from sglang.kernels.ops.gemm import inkling2_grouped_sm120 as grouped_sm120
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
@@ -74,6 +80,9 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -1405,16 +1414,24 @@ class Inkling2Experts(nn.Module):
     ):
         group = get_parallel().moe_ep_group
         _, sorted_ids, num_local, exchange = route
-        if (
-            self.ep_size > 1
-            and envs.SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE.get()
-            and src2dst.numel() >= PARTIAL_COMBINE_MIN_TOKENS * top_k
-        ):
-            partial_sums = routed_partial(
-                down, offsets, src2dst, top_k, nvfp4_scales=nvfp4_scales
+        if self.ep_size > 1 and envs.SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE.get():
+            fused = _try_routed_partial_all_reduce(
+                group,
+                down,
+                offsets,
+                src2dst,
+                top_k,
+                out_dtype,
+                nvfp4_scales=nvfp4_scales,
             )
-            out = group.all_reduce(partial_sums).to(out_dtype)
-            return out if combine else RoutedOutput(out, None, 0)
+            if fused is not None:
+                return fused if combine else RoutedOutput(fused, None, 0)
+            if src2dst.numel() >= PARTIAL_COMBINE_MIN_TOKENS * top_k:
+                partial_sums = routed_partial(
+                    down, offsets, src2dst, top_k, nvfp4_scales=nvfp4_scales
+                )
+                out = group.all_reduce(partial_sums).to(out_dtype)
+                return out if combine else RoutedOutput(out, None, 0)
         if exchange is not None:
             routed_rows(down, offsets, nvfp4_scales=nvfp4_scales, exchange=exchange)
             return exchange.combine(src2dst, sorted_ids, num_local, top_k)
@@ -1425,6 +1442,82 @@ class Inkling2Experts(nn.Module):
         if not combine:
             return RoutedOutput(down, src2dst, top_k)
         return unweighted_post_reorder(down, src2dst, top_k)
+
+
+def _try_routed_partial_all_reduce(
+    group, down, offsets, src2dst, top_k, out_dtype, *, nvfp4_scales=None
+):
+    """Run the fused CUDA routed_partial + Lamport push all-reduce on
+    ``group``'s ``CustomAllReduceV2`` push plane when eligible, else return
+    None. Eligibility depends only on rank-invariant shapes, dtypes, and
+    communicator configuration so all ranks always take the same branch."""
+    if (
+        torch.version.hip
+        or torch.compiler.is_compiling()
+        or is_in_tc_piecewise_cuda_graph()
+        or out_dtype != torch.bfloat16
+    ):
+        return None
+    ca_comm = getattr(group, "ca_comm", None)
+    if ca_comm is None or getattr(ca_comm, "disabled", True):
+        return None
+    if torch.cuda.is_current_stream_capturing() and "obj" not in getattr(
+        ca_comm, "__dict__", ()
+    ):
+        return None
+    comm = getattr(ca_comm, "obj", None)
+    if not isinstance(comm, Communicator):
+        return None
+    push = comm.push
+    if push is None or comm.world_size not in ROUTED_PARTIAL_AR_WORLD_SIZES:
+        return None
+    forced_algo = getattr(ca_comm, "forced_algo", None)
+    if forced_algo is not None:
+        if not forced_algo.is_push():
+            return None
+        algo = forced_algo.algo_name
+    else:
+        algo = "auto"
+    if (
+        not down.is_cuda
+        or not down.is_contiguous()
+        or down.dim() != 2
+        or down.shape[1] <= 0
+        or down.shape[1] % 128 != 0
+        or not offsets.is_cuda
+        or not offsets.is_contiguous()
+        or offsets.dtype != torch.int32
+        or not src2dst.is_cuda
+        or not src2dst.is_contiguous()
+        or src2dst.dtype != torch.int32
+    ):
+        return None
+    if nvfp4_scales is not None:
+        if down.dtype != torch.float32:
+            return None
+    elif down.dtype not in (torch.float32, torch.bfloat16):
+        return None
+    experts = offsets.numel() - 1
+    if not (1 <= experts <= ROUTED_PARTIAL_AR_MAX_EXPERTS):
+        return None
+    if not (1 <= top_k <= ROUTED_PARTIAL_AR_MAX_TOPK):
+        return None
+    if src2dst.numel() % top_k != 0:
+        return None
+    tokens = src2dst.numel() // top_k
+    if not routed_partial_all_reduce_fits(
+        tokens, down.shape[1], comm.world_size, push.slot_bytes, algo
+    ):
+        return None
+    return routed_partial_all_reduce(
+        comm,
+        down,
+        offsets,
+        src2dst,
+        top_k,
+        nvfp4_scales=nvfp4_scales,
+        algo=algo,
+    )
 
 
 PREFILL_EXCHANGE_MAX_TOKENS = 32768
