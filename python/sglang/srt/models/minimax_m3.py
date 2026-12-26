@@ -171,6 +171,7 @@ _FP8_KV_DTYPES = (
 # rotary_dim required by the fused qknorm+rope JIT kernel: rotary_dim/2 must
 # equal the CUDA warp size (32) so each warp norms+ropes one head in one pass.
 _M3_FUSED_QKNORM_ROPE_ROTARY_DIM = 64
+_M3_NPU_MXFP8_VERIFY_ROWS = (8, 64, 256, 512)
 # Positions in the group list built by `_qknorm_groups`.
 _QKNORM_GROUP_MAIN_Q = 0
 _QKNORM_GROUP_INDEX_Q = 2
@@ -190,11 +191,17 @@ if _is_hip:
     from sglang.srt.models.minimax_common.amd import minimax_m3_hip as _hip
 
 if _is_npu:
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope_pos_cache_half_npu
 
     from sglang.srt.hardware_backend.npu.utils import (
+        is_npu_arch35,
         process_shared_expert,
         wait_share_stream,
+    )
+    from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimLinearMethod
+    from sglang.srt.layers.quantization.modelslim.schemes.modelslim_mxfp8 import (
+        ModelSlimMXFP8Scheme,
     )
 
 _aiter = None
@@ -1239,6 +1246,19 @@ class MiniMaxM3Attention(nn.Module):
         )
         self._fused_qkv_index = None
         self._fused_main_size = self.q_size + 2 * self.kv_size
+        self._can_share_npu_mxfp8_input = (
+            _is_npu
+            and self.is_sparse_attention_layer
+            and self.hidden_size == 6144
+            and all(
+                type(proj) is QKVParallelLinear
+                and type(proj.quant_method) is ModelSlimLinearMethod
+                and type(proj.scheme) is ModelSlimMXFP8Scheme
+                and proj.input_size == self.hidden_size
+                and not proj.gather_output
+                for proj in (self.qkv_proj, self.index_qkv_proj)
+            )
+        )
         if _is_hip:
             _hip.init_attention(self)
 
@@ -1766,7 +1786,28 @@ class MiniMaxM3Attention(nn.Module):
             )
             return hidden_states, forward_batch, None
 
-        qkv, _ = self.qkv_proj(hidden_states)
+        projection_input = hidden_states
+        if (
+            self._can_share_npu_mxfp8_input
+            and forward_batch.forward_mode.is_target_verify()
+            and is_npu_arch35()
+            and not get_forward().sp_active
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] in _M3_NPU_MXFP8_VERIFY_ROWS
+            and hidden_states.shape[1] == self.hidden_size
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and not self.qkv_proj._forward_pre_hooks
+            and not self.qkv_proj._forward_hooks
+            and not self.index_qkv_proj._forward_pre_hooks
+            and not self.index_qkv_proj._forward_hooks
+        ):
+            qx, scales = npu_quant_ops.dynamic_mx_quant(
+                hidden_states, dst_type=torch.float8_e4m3fn
+            )
+            projection_input = (qx, scales)
+
+        qkv, _ = self.qkv_proj(projection_input)
         q, k, v = split_qkv_rmsnorm_rope_pos_cache_half_npu(
             input_tensor=qkv,
             positions=positions.reshape(-1),
@@ -1781,7 +1822,7 @@ class MiniMaxM3Attention(nn.Module):
             cast_norm_to_bf16=True,
         )
         if self.is_sparse_attention_layer:
-            idx_qkv, _ = self.index_qkv_proj(hidden_states)
+            idx_qkv, _ = self.index_qkv_proj(projection_input)
             # Index attention disables the V head on all M3 sparse layers, so
             # index_qkv_proj emits a 2-way [q|k] tensor.
             idx_q, idx_k, idx_v = self._split_index_qkv(idx_qkv)
