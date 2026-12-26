@@ -231,6 +231,54 @@ class TestMiMoDetector(unittest.TestCase):
                     [{"path": "a.txt", "text": "hello"}],
                 )
 
+        sibling_broken = (
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=path>a.txt\n"
+            "<parameter=text>hello</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        res_sibling = MiMoDetector().detect_and_parse(sibling_broken, self.tools)
+        self.assertEqual(
+            [json.loads(c.parameters) for c in res_sibling.calls],
+            [{"path": "a.txt", "text": "hello"}],
+        )
+
+    def test_parameter_mentions_and_quoted_tool_calls_preserved_in_closed_args(self):
+        def make_call(path: str, text: str) -> str:
+            return (
+                f"<tool_call>\n<function=write_file>\n"
+                f"<parameter=path>{path}</parameter>\n"
+                f"<parameter=text>{text}</parameter>\n"
+                f"</function>\n</tool_call>"
+            )
+
+        cases = [
+            "Use <parameter=x> here",
+            "Example: " + make_call("x", "1"),
+            "Syntax:\n<parameter=k>v</parameter>",
+        ]
+        for text_val in cases:
+            payload = make_call("a.txt", text_val)
+            expected = {"path": "a.txt", "text": text_val}
+
+            with self.subTest(text_val=text_val, mode="non-streaming"):
+                res = MiMoDetector().detect_and_parse(payload, self.tools)
+                self.assertEqual(res.normal_text, "")
+                self.assertEqual(len(res.calls), 1)
+                self.assertEqual(json.loads(res.calls[0].parameters), expected)
+
+            for chunk_size in (1, 5, len(payload)):
+                with self.subTest(text_val=text_val, chunk_size=chunk_size):
+                    chunks = _tokenize_mimo_chunks(
+                        payload, chunk_size, split_inner_special=True
+                    )
+                    normal, calls = self._run_streaming(chunks)
+                    self.assertEqual(normal, "")
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(json.loads(calls[0].parameters), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

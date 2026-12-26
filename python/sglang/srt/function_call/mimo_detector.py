@@ -156,13 +156,88 @@ class MiMoDetector(BaseFormatDetector):
         self.tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
         self.func_regex = re.compile(r"<function=([^>]+)>(.*?)</function>", re.DOTALL)
         self.param_regex = re.compile(
-            r"<parameter=([^>]+)>(.*?)(?:(</parameter>)|(?=<parameter=[^>]+>)|$)",
+            r"<parameter=([^>]+)>(.*?)</parameter>",
             re.DOTALL,
         )
         self._func_open_re = re.compile(r"<function=([^>]+)>")
         self._func_close_token = "</function>"
-        self._param_open_re = re.compile(r"<parameter=[^>]+>")
+        self._param_open_re = re.compile(r"<parameter=([^>]+)>")
         self._param_close_token = "</parameter>"
+        self._mimo_token_re = re.compile(
+            r"<tool_call>|</tool_call>|<function=[^>]+>|</function>|<parameter=[^>]+>|</parameter>"
+        )
+
+    def _has_spare_param_close(self, text: str, nested_param_body: int) -> bool:
+        """Return True if ``<parameter=...>`` at ``nested_param_body`` closes and still leaves an outer ``</parameter>``."""
+        first_close = text.find(self._param_close_token, nested_param_body)
+        if first_close == -1:
+            return False
+        after_first = first_close + len(self._param_close_token)
+        next_tok = self._mimo_token_re.search(text, after_first)
+        return next_tok is not None and next_tok.group(0) == self._param_close_token
+
+    def _scan_parameter_value_end(
+        self, text: str, param_body: int
+    ) -> tuple[int, int, bool]:
+        """Return ``(val_end, next_cursor, is_closed)`` for ``<parameter=...>`` body starting at ``param_body``."""
+        nested_tool_calls = 0
+        nested_funcs = 0
+        nested_params = 0
+        first_unmatched_func_close = -1
+        first_unmatched_eot_close = -1
+
+        for match in self._mimo_token_re.finditer(text, param_body):
+            tok = match.group(0)
+            pos = match.start()
+            in_nested_block = nested_tool_calls > 0 or nested_funcs > 0
+
+            if tok == self._param_close_token:
+                if nested_params > 0:
+                    nested_params -= 1
+                else:
+                    return pos, match.end(), True
+            elif tok == self.bot_token:
+                nested_tool_calls += 1
+            elif tok == self.eot_token:
+                if nested_tool_calls > 0:
+                    nested_tool_calls -= 1
+                    if nested_tool_calls == 0 and nested_funcs == 0:
+                        nested_params = 0
+                elif first_unmatched_eot_close == -1:
+                    first_unmatched_eot_close = pos
+            elif tok.startswith("<function="):
+                nested_funcs += 1
+            elif tok == self._func_close_token:
+                if nested_funcs > 0:
+                    nested_funcs -= 1
+                    if nested_tool_calls == 0 and nested_funcs == 0:
+                        nested_params = 0
+                elif first_unmatched_func_close == -1:
+                    first_unmatched_func_close = pos
+            else:
+                if in_nested_block:
+                    nested_params += 1
+                elif (
+                    pos > param_body
+                    and text[pos - 1] == "\n"
+                    and first_unmatched_func_close == -1
+                    and first_unmatched_eot_close == -1
+                ):
+                    if self._has_spare_param_close(text, match.end()):
+                        nested_params += 1
+                    else:
+                        return pos, pos, False
+
+        if first_unmatched_func_close != -1 and (
+            first_unmatched_eot_close == -1
+            or first_unmatched_func_close < first_unmatched_eot_close
+        ):
+            val_end = first_unmatched_func_close
+        elif first_unmatched_eot_close != -1:
+            val_end = first_unmatched_eot_close
+        else:
+            val_end = len(text)
+        return val_end, val_end, False
 
     def _find_outside_parameter(
         self, text: str, marker: str, start: int = 0, *, final: bool = True
@@ -178,27 +253,31 @@ class MiMoDetector(BaseFormatDetector):
                 return marker_pos
 
             param_body = open_match.end()
-            close_pos = text.find(self._param_close_token, param_body)
-            next_param = self._param_open_re.search(text, param_body)
-            if next_param is not None and (
-                close_pos == -1 or next_param.start() < close_pos
-            ):
-                if marker_pos < next_param.start():
-                    return marker_pos
-                idx = next_param.start()
+            val_end, next_idx, is_closed = self._scan_parameter_value_end(
+                text, param_body
+            )
+            if is_closed:
+                idx = next_idx
                 continue
 
-            if close_pos == -1:
-                if final:
-                    return marker_pos
-                after_marker = text[marker_pos + len(marker) :].lstrip()
-                if after_marker.startswith(self.bot_token) and (
-                    self.eot_token in after_marker[len(self.bot_token) :]
-                ):
-                    return marker_pos
-                return -1
+            if marker_pos < val_end:
+                idx = val_end
+                continue
 
-            idx = close_pos + len(self._param_close_token)
+            if next_idx < len(text) and text.startswith("<parameter=", next_idx):
+                if marker_pos < next_idx:
+                    return marker_pos
+                idx = next_idx
+                continue
+
+            if final:
+                return marker_pos
+            after_marker = text[marker_pos + len(marker) :].lstrip()
+            if after_marker.startswith(self.bot_token) and (
+                self.eot_token in after_marker[len(self.bot_token) :]
+            ):
+                return marker_pos
+            return -1
         return -1
 
     def has_tool_call(self, text: str) -> bool:
@@ -360,14 +439,23 @@ class MiMoDetector(BaseFormatDetector):
         func_body = tool_call_body[func_open.end() : func_end]
 
         params = {}
-        for param_match in self.param_regex.finditer(func_body):
-            param_name = param_match.group(1).strip()
-            param_value = param_match.group(2)
-            if param_match.group(3) is None and param_value.endswith("\n"):
+        idx = 0
+        while idx < len(func_body):
+            open_match = self._param_open_re.search(func_body, idx)
+            if open_match is None:
+                break
+            param_name = open_match.group(1).strip()
+            param_body = open_match.end()
+            val_end, next_idx, is_closed = self._scan_parameter_value_end(
+                func_body, param_body
+            )
+            param_value = func_body[param_body:val_end]
+            if not is_closed and param_value.endswith("\n"):
                 param_value = param_value[:-1]
             params[param_name] = _convert_param_value(
                 param_value, param_name, func_name, tools
             )
+            idx = max(next_idx, param_body)
 
         return {"name": func_name, "parameters": params}
 
