@@ -226,3 +226,44 @@ The benchmark results will be saved as plots and data files in the specified out
 - `benchmark_torch_compile_fused_moe.py`: A tool for benchmarking the performance of the fused MoE kernel with `torch.compile` and original fused MoE kernel.
 
 Usage is similar to `benchmark_vllm_vs_sglang_fused_moe_triton.py`, note that `torch.compile` does not support `fp8_w8a8` and `int8_w8a8` fused_moe_kernel. Both tools now support EP mode with `--ep-size` parameter.
+
+### EP-invariant combine for Qwen3 MoE
+
+Enable the opt-in serving path with a BF16 Qwen3 MoE checkpoint. For example:
+
+```bash
+SGLANG_QWEN3_EP_INVARIANT_COMBINE=1 python -m sglang.launch_server \
+    --model-path Qwen/Qwen3-30B-A3B --dtype bfloat16 \
+    --tp-size 4 --ep-size 4 --moe-runner-backend triton
+```
+
+Use the flag at every EP size, including one. This path requires CUDA, standard
+dispatch, TP equal to EP, and contiguous equal expert shards in ID order. Both
+the expert count and EP size must be powers of two. The hidden size must be
+divisible by EP. Expert remapping, EPLB and redundant experts are unsupported.
+
+The down projection writes weighted BF16 rows. A sparse Triton kernel visits
+local routes in expert order and builds the same FP32 tree as
+[Megatron-Core](https://github.com/NVIDIA/Megatron-LM/blob/e8c6d3529b139f8c3ea3135e0ab5c825ccd90dd4/megatron/core/transformer/moe/ep_invariant_combine.py).
+Ranks exchange slices of the local roots, add adjacent siblings in rank order
+and all-gather the rounded BF16 result. The layer boundary skips its usual sum.
+The guarantee covers combine given identical routing and weighted expert outputs.
+Changing TP can independently change attention or GEMM results.
+
+Run the Qwen3 MoE block test and the standalone benchmark from the repository root
+with this checkout installed. Neither requires model weights.
+
+```bash
+python test/registered/kernels/ops/moe/test_ep_invariant_combine.py
+for ep in 1 2 4 8; do
+    torchrun --standalone --nproc-per-node="$ep" \
+        benchmark/kernels/fused_moe_triton/benchmark_ep_invariant_combine.py
+done
+```
+
+Every rank compares its result bitwise with a dense single-rank tree.
+The benchmark fills nonlocal rows with NaNs to catch stray reads.
+The `rounded_mismatches` control rounds local roots before all-reduce.
+`combine_us` is the median of the slowest rank's CUDA event time per iteration
+in microseconds. It covers the sparse local tree and all communication,
+excluding routing, expert GEMMs and reference construction.
