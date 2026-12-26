@@ -48,6 +48,30 @@ def murmur3_mix(h: tl.uint32, k: tl.uint32) -> tl.uint32:
 
 
 @triton.jit
+def hash_seed_position_column(seed, pos, col):
+    """Hash a uint64 seed, uint32 position and uint32 column as four 4-byte blocks."""
+    h: tl.uint32 = 0  # hash accumulator
+
+    # Process seed_low
+    k: tl.uint32 = (seed & 0xFFFFFFFF).to(tl.uint32)
+    h = murmur3_mix(h, k)
+
+    # Process seed_high
+    k = ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    h = murmur3_mix(h, k)
+
+    # Process position block starting from seed32
+    h = murmur3_mix(h, pos)
+
+    # Process col block
+    h = murmur3_mix(h, col)
+
+    # Finalize (len=16 for seed + pos + col)
+    h ^= 16
+    return fmix32(h)
+
+
+@triton.jit
 def murmur_hash32_kernel(
     seed_ptr,
     positions_ptr,
@@ -77,25 +101,7 @@ def murmur_hash32_kernel(
     pos = tl.load(positions_ptr + row_idx).to(tl.uint32)
     col = tl.load(col_indices_ptr + col_offsets, mask=mask, other=0).to(tl.uint32)
 
-    h: tl.uint32 = 0  # hash accumulator
-
-    # Process seed_low
-    k: tl.uint32 = (seed & 0xFFFFFFFF).to(tl.uint32)
-    h = murmur3_mix(h, k)
-
-    # Process seed_high
-    k = ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    h = murmur3_mix(h, k)
-
-    # Process position block starting from seed32
-    h = murmur3_mix(h, pos)
-
-    # Process col block
-    h = murmur3_mix(h, col)
-
-    # Finalize (len=16 for seed + pos + col)
-    h ^= 16
-    h = fmix32(h)
+    h = hash_seed_position_column(seed, pos, col)
 
     # Store result as uint32
     tl.store(output_ptr + row_idx * num_cols + col_offsets, h, mask=mask)
