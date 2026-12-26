@@ -92,6 +92,21 @@ This document provides a list of commonly used environment variables and aims to
       <td>Under DCP, a DSA extend with more new tokens than this gathers <br/> the prefix KV whatever the byte comparison says, because the <br/> query path's FP32 merge grows with the new tokens.</td>
       <td><code>4096</code></td>
     </tr>
+    <tr>
+      <td><code>SGLANG_NPU_PYRAMID_PREFILL_TOPK</code></td>
+      <td>Opt-in approximate trim of trailing <code>-1</code> padding in DCP-remapped <br/> sparse top-k indices during pure prefill (extend) on middle layers <br/> (e.g. <code>1024</code> for <code>K=2048</code> with <code>DCP=2</code>). Set to <code>0</code> to disable.</td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_PYRAMID_START_LAYER</code></td>
+      <td>First layer index (inclusive) eligible for <code>SGLANG_NPU_PYRAMID_PREFILL_TOPK</code>; <br/> earlier shallow layers retain the full sparse top-k width.</td>
+      <td><code>24</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_PYRAMID_END_LAYER</code></td>
+      <td>Last layer index (inclusive) eligible for <code>SGLANG_NPU_PYRAMID_PREFILL_TOPK</code>; <br/> values <code>&lt; 0</code> dynamically resolve to <code>last_layer - 4</code> to protect final readout layers.</td>
+      <td><code>-1</code></td>
+    </tr>
   </tbody>
 </table>
 

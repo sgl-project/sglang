@@ -45,6 +45,7 @@ from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metada
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -54,6 +55,65 @@ if TYPE_CHECKING:
     from sglang.srt.utils import BumpAllocator
 
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
+
+
+def _npu_mla_last_layer_id() -> Optional[int]:
+    """Return the inclusive last layer id of the active KV pool, or None."""
+    try:
+        pool = get_token_to_kv_pool()
+    except Exception:
+        return None
+    if pool is None:
+        return None
+    end_layer = getattr(pool, "end_layer", None)
+    if end_layer is not None:
+        return int(end_layer)
+    layer_num = getattr(pool, "layer_num", None)
+    if layer_num is not None and layer_num > 0:
+        start_layer = int(getattr(pool, "start_layer", 0) or 0)
+        return start_layer + int(layer_num) - 1
+    return None
+
+
+def _maybe_trim_pyramid_dcp_prefill_topk(
+    topk_indices: torch.Tensor,
+    layer_id: int,
+    is_nextn: bool,
+    forward_batch: "ForwardBatch",
+    dcp_size: int,
+) -> torch.Tensor:
+    """Optionally trim trailing `-1` padding from DCP-remapped sparse top-k on
+    middle prefill layers (`SGLANG_NPU_PYRAMID_PREFILL_TOPK`).
+
+    After ``remap_dcp_sparse_indices``, each DCP rank holds roughly
+    ``K / dcp_size`` valid local indices packed at the front of the width-``K``
+    tensor, followed by ``-1`` padding. Trimming to ``pyr_k`` on middle pure
+    extend layers avoids redundant sparse-attention compute on padding while
+    keeping full width on shallow layers (``0..start-1``) and final readout
+    layers (``end+1..last``).
+    """
+    pyr_k = envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK.get()
+    if (
+        pyr_k <= 0
+        or is_nextn
+        or dcp_size <= 1
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+        or not isinstance(topk_indices, torch.Tensor)
+        or topk_indices.shape[-1] <= pyr_k
+    ):
+        return topk_indices
+
+    start_layer = envs.SGLANG_NPU_PYRAMID_START_LAYER.get()
+    end_layer = envs.SGLANG_NPU_PYRAMID_END_LAYER.get()
+    if end_layer < 0:
+        last_layer = _npu_mla_last_layer_id()
+        if last_layer is None:
+            return topk_indices
+        end_layer = last_layer - 4
+
+    if start_layer <= layer_id <= end_layer:
+        return topk_indices[..., :pyr_k].contiguous()
+    return topk_indices
 
 
 def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
@@ -914,6 +974,20 @@ def forward_dsa_core_npu(
     # the query gather, so a forward never takes both paths.
     dsa_token_shard_plan = get_dsa_token_shard_plan(forward_batch)
     if dsa_token_shard_plan is None:
+        if (
+            not dcp_gathers_kv
+            and envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK.get() > 0
+            and backend.uses_dcp_partial_attention(forward_batch)
+        ):
+            # Keep ``topk_indices`` unsliced so a following ``skip_topk`` layer
+            # outside the pyramid range retains full-width indices.
+            attn_topk_indices = _maybe_trim_pyramid_dcp_prefill_topk(
+                attn_topk_indices,
+                m.layer_id,
+                m.is_nextn,
+                forward_batch,
+                runtime_context.get_parallel().attn_dcp_size,
+            )
         attn_output = forward_mla_attention_npu(
             m,
             backend,
