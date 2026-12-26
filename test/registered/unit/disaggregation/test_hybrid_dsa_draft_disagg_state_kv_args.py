@@ -259,10 +259,12 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
     def test_try_ensure_parallel_info_isolates_bad_prefill_and_dense_one_sided_ring(
         self,
     ):
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
 
         from sglang.srt.disaggregation.common import conn as common_conn
         from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.runtime_context import get_context, get_parallel
 
         ring_wire = [["draft_ring", None], ["request_row", None]]
         corr_wire = [["corrector_ring", None], ["request_row", None]]
@@ -272,40 +274,71 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         dflash_kv = {"algorithm": "DFLASH", "num_draft_entries": 4}
 
         def _make_decode_mgr(*, spec_ring_layout, spec_kv_layout=None, wire=None):
-            mgr = CommonKVManager.__new__(CommonKVManager)
-            mgr.prefill_info_table = {}
-            mgr.transfer_backend = "mooncake"
-            mgr.supported_versions = {0: (0, 0)}
-            mgr.kv_args = KVArgs()
-            mgr.kv_args.page_size = 64
-            mgr.kv_args.engine_rank = 0
+            kv_args = KVArgs()
+            kv_args.kv_cache_dtype_str = "bfloat16"
+            kv_args.kv_layout = None
+            kv_args.watermark_policy = None
+            kv_args.kv_item_lens = []
+            kv_args.state_item_lens = []
+            kv_args.system_dp_rank = 0
+            kv_args.pp_rank = 0
+            kv_args.page_size = 64
+            kv_args.engine_rank = 0
             if wire == ring_wire:
-                mgr.kv_args.state_types = [StateType.DRAFT_RING, StateType.REQUEST_ROW]
-                mgr.kv_args.state_window_sizes = [None, None]
-                mgr.kv_args.state_sub_pools = [None, None]
+                kv_args.state_types = [StateType.DRAFT_RING, StateType.REQUEST_ROW]
+                kv_args.state_window_sizes = [None, None]
+                kv_args.state_sub_pools = [None, None]
             elif wire == corr_wire:
-                mgr.kv_args.state_types = [
+                kv_args.state_types = [
                     StateType.CORRECTOR_RING,
                     StateType.REQUEST_ROW,
                 ]
-                mgr.kv_args.state_window_sizes = [None, None]
-                mgr.kv_args.state_sub_pools = [None, None]
+                kv_args.state_window_sizes = [None, None]
+                kv_args.state_sub_pools = [None, None]
             else:
-                mgr.kv_args.state_types = []
-                mgr.kv_args.state_window_sizes = []
-                mgr.kv_args.state_sub_pools = []
-            mgr.kv_cache_dtype_str = "bfloat16"
-            mgr.kv_layout = None
-            mgr.dsv41_spec_layout = None
+                kv_args.state_types = []
+                kv_args.state_window_sizes = []
+                kv_args.state_sub_pools = []
+            with (
+                get_context().override_server_args(
+                    host="127.0.0.1",
+                    disaggregation_bootstrap_port=8998,
+                    disaggregation_transfer_backend="mooncake",
+                    disaggregation_decode_allocation_policy="early",
+                    speculative_algorithm=None,
+                    enable_kv_cache_sharding=False,
+                ),
+                get_parallel().override(
+                    attn_tp_size=1,
+                    attn_tp_rank=0,
+                    attn_cp_size=1,
+                    attn_cp_rank=0,
+                    attn_dcp_size=1,
+                    attn_dcp_rank=0,
+                    attn_dp_size=1,
+                    attn_dp_rank=0,
+                    dp_size=1,
+                    pp_size=1,
+                    pp_group=None,
+                    dist_init_addr=None,
+                    enable_kv_cache_sharding=False,
+                    enable_cp_tp_group_sharing=False,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+                    return_value="127.0.0.1",
+                ),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                    return_value=(1000, Mock()),
+                ),
+            ):
+                mgr = CommonKVManager(
+                    kv_args, DisaggregationMode.DECODE, SimpleNamespace()
+                )
+            self.addCleanup(mgr._zmq_ctx.destroy, linger=0)
             mgr.spec_kv_layout = spec_kv_layout
             mgr.spec_ring_layout = spec_ring_layout
-            mgr.attn_tp_size = 1
-            mgr.attn_cp_size = 1
-            mgr.pp_size = 1
-            mgr.pp_rank = 0
-            mgr.dcp_size = 1
-            mgr.is_mla_backend = False
-            mgr.is_hybrid_mla_backend = False
             mgr._resolve_rank_mapping = lambda _info: None
             return mgr
 
