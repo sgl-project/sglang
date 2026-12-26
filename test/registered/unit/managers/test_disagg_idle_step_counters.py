@@ -86,5 +86,45 @@ class TestPrefillOverlapShutdownVote(CustomTestCase):
         self.assertEqual(self._selections_after_shutdown(vote_pending=False), 0)
 
 
+class TestDecodeGangMoments(CustomTestCase):
+    """DP gather slot 0 adds the gang's batch at its launch cadence on every
+    step it launches (its own decode, or the idle batch it runs while the
+    others decode), from the third launch in a row that carried a gang batch:
+    the cadence times the step one or two launches back. A launch without
+    one, or after an idle gap, restarts the run."""
+
+    def test_gang_steps_are_sampled_from_the_third_in_a_row(self):
+        scheduler = SimpleNamespace(
+            decode_moment_gang_totals=[0.0] * 5,
+            _prev_gang_launch=None,
+            _gang_decode_run=0,
+        )
+        # Launches 31,250 us apart: (gang batch, after an idle gap).
+        steps = (
+            (12, False),
+            (12, False),
+            (12, False),
+            (16, False),
+            (None, False),
+            (20, False),
+            (20, False),
+            (24, False),
+            (24, True),
+        )
+        for i, (gang_reqs, after_idle_gap) in enumerate(steps):
+            batch = SimpleNamespace(
+                forward_iter=i + 1,
+                launch_ts=10.0 + i * 0.03125,
+                after_idle_gap=after_idle_gap,
+                dp_gang_decode_reqs=gang_reqs,
+            )
+            Scheduler._record_gang_step(scheduler, batch)
+        # Launches 3, 4 and 8 (gang batches 12, 16 and 24) are sampled.
+        self.assertEqual(
+            scheduler.decode_moment_gang_totals,
+            [3.0, 52.0, 93_750.0, 976.0, 1_625_000.0],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
