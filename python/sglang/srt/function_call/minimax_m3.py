@@ -34,6 +34,7 @@ class MinimaxM3Detector(BaseFormatDetector):
     INVOKE_PREFIX = MINIMAX_NS_TOKEN + '<invoke name="'
     INVOKE_SUFFIX = MINIMAX_NS_TOKEN + "</invoke>"
     PARAM_START_PREFIX = MINIMAX_NS_TOKEN + "<"
+    PARAM_CLOSING_PREFIX = MINIMAX_NS_TOKEN + "</"
     TAG_SPACING_CHARS = " \t\r\n"
     TAG_SPACING_RE = re.compile(re.escape(MINIMAX_NS_TOKEN) + r"[ \t\r\n]+(?=<)")
 
@@ -107,37 +108,51 @@ class MinimaxM3Detector(BaseFormatDetector):
 
             normal_parts.append(text[cursor:start])
 
-            end = text.find(self.TOOL_CALL_END, start)
-            if end == -1:
+            block_start = start + len(self.TOOL_CALL_START)
+            if self.TOOL_CALL_END not in text[block_start:]:
                 normal_parts.append(text[start:])
                 break
 
-            block = text[start + len(self.TOOL_CALL_START) : end]
-            cursor = end + len(self.TOOL_CALL_END)
-            calls.extend(self._parse_block(block, tools))
+            parsed = self._parse_tool_call_block(text, block_start, tools)
+            if parsed is None:
+                normal_parts.append(text[start:])
+                break
+
+            block_calls, cursor = parsed
+            calls.extend(block_calls)
 
         return "".join(normal_parts), calls
 
-    def _parse_block(self, block: str, tools: List[Tool]) -> List[ToolCallItem]:
+    def _parse_tool_call_block(
+        self, text: str, pos: int, tools: List[Tool]
+    ) -> Optional[Tuple[List[ToolCallItem], int]]:
         results: List[ToolCallItem] = []
-        cursor = 0
         while True:
-            start = block.find(self.INVOKE_PREFIX, cursor)
-            end = block.find(self.INVOKE_SUFFIX, start)
-            if start == -1 or end == -1:
-                break
+            pos = self._skip_tag_spacing(text, pos)
+            if text.startswith(self.TOOL_CALL_END, pos):
+                return results, pos + len(self.TOOL_CALL_END)
 
-            invoke_str = block[start:end]
-            cursor = end + len(self.INVOKE_SUFFIX)
+            if not text.startswith(self.INVOKE_PREFIX, pos):
+                invoke_start = text.find(self.INVOKE_PREFIX, pos)
+                block_end = text.find(self.TOOL_CALL_END, pos)
+                if block_end != -1 and (invoke_start == -1 or block_end < invoke_start):
+                    return results, block_end + len(self.TOOL_CALL_END)
+                if invoke_start == -1:
+                    return None
+                pos = invoke_start
 
-            name_end = invoke_str.find('">', len(self.INVOKE_PREFIX))
+            name_start = pos + len(self.INVOKE_PREFIX)
+            name_end = text.find('">', name_start)
             if name_end == -1:
-                continue
+                return None
 
-            func_name = invoke_str[len(self.INVOKE_PREFIX) : name_end]
-            body = invoke_str[name_end + len('">') :]
-            params = self._parse_parameter(
-                body, self._get_function_parameters_schema(func_name, tools)
+            func_name = text[name_start:name_end]
+            body_start = name_end + len('">')
+            params, pos = self._parse_container(
+                text,
+                body_start,
+                self._get_function_parameters_schema(func_name, tools),
+                close_tag="invoke",
             )
             action = {"name": func_name, "arguments": params}
             try:
@@ -158,7 +173,6 @@ class MinimaxM3Detector(BaseFormatDetector):
                     results.append(call)
             except Exception:
                 logger.warning("invalid tool call for %s dropped", func_name)
-        return results
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
@@ -280,12 +294,13 @@ class MinimaxM3Detector(BaseFormatDetector):
             # The value's first tag decides container vs scalar; if it has not
             # arrived yet, wait instead of streaming nested markup as a string.
             head = rest.lstrip(self.TAG_SPACING_CHARS)
-            if len(head) < len(self.PARAM_START_PREFIX) and (
+            if len(head) < len(self.PARAM_CLOSING_PREFIX) and (
                 self.PARAM_START_PREFIX.startswith(head)
+                or head == self.PARAM_START_PREFIX
             ):
                 return False
             # Spacing before a nested tag is markup; a string value keeps it.
-            if head.startswith(self.PARAM_START_PREFIX):
+            if self._starts_with_opening_tag(head, 0):
                 rest = head
 
         self._buffer = rest
@@ -294,7 +309,10 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_buffer = ""
         self._current_param_is_complex = self._schema_has_type(
             self._current_param_schema, ("object", "array")
-        ) or self._buffer.startswith(self.PARAM_START_PREFIX)
+        ) or (
+            not self._is_scalar_schema(self._current_param_schema)
+            and self._starts_with_opening_tag(self._buffer, 0)
+        )
         self._current_string_started = False
 
         prefix = "{}{}: ".format(
@@ -529,66 +547,128 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         parent_value[child_tag] = child_value
 
-    def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> dict:
-        if self._schema_has_type(
-            parameters_schema, ("array",)
-        ) and self._body_starts_with_item(body):
+    def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> Any:
+        value, _ = self._parse_container(body, 0, parameters_schema, close_tag=None)
+        return value
+
+    def _parse_container(
+        self,
+        text: str,
+        pos: int,
+        parameters_schema: Optional[Dict],
+        close_tag: Optional[str],
+    ) -> Tuple[Any, int]:
+        first_pos = self._skip_tag_spacing(text, pos)
+        if self._schema_has_type(parameters_schema, ("array",)) and (
+            self._starts_with_item_at(text, first_pos)
+            or (
+                not self._schema_has_type(parameters_schema, ("object",))
+                and not self._starts_with_opening_tag(text, first_pos)
+            )
+        ):
             root: Any = []
         else:
             root = {}
-        stack: List[Dict[str, Any]] = [
-            {
-                "tag": "",
-                "schema": parameters_schema,
-                "value": root,
-                "inferred_list": False,
-            }
-        ]
 
-        for chunk in body.split(MINIMAX_NS_TOKEN):
-            chunk = chunk.strip()
-            if not chunk:
-                continue
+        frame: Dict[str, Any] = {
+            "value": root,
+            "inferred_list": False,
+        }
+        untyped_parent = self._is_untyped_schema(parameters_schema)
+        pos = first_pos
 
-            if chunk.startswith("</"):
-                gt = chunk.find(">", 2)
-                tag = chunk[2:gt].strip() if gt != -1 else chunk[2:].strip()
-                if len(stack) == 1:
+        while True:
+            pos = self._skip_tag_spacing(text, pos)
+            if pos >= len(text):
+                if close_tag is None:
+                    return frame["value"], pos
+                raise ValueError(f"unclosed tag: {close_tag}")
+
+            if text.startswith(self.PARAM_CLOSING_PREFIX, pos):
+                gt = text.find(">", pos + len(self.PARAM_CLOSING_PREFIX))
+                if gt == -1:
+                    raise ValueError("unclosed closing tag")
+                tag = text[pos + len(self.PARAM_CLOSING_PREFIX) : gt].strip()
+                if close_tag is None:
                     raise ValueError(f"unexpected closing tag: {tag}")
-                if stack[-1]["tag"] != tag:
+                if tag != close_tag:
                     raise ValueError(
-                        f"mismatched closing tag: expected {stack[-1]['tag']}, got {tag}"
+                        f"mismatched closing tag: expected {close_tag}, got {tag}"
                     )
+                return frame["value"], gt + 1
 
-                frame = stack.pop()
-                self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
+            if text.startswith(self.PARAM_START_PREFIX, pos):
+                gt = text.find(">", pos + len(self.PARAM_START_PREFIX))
+                if gt == -1:
+                    raise ValueError("unclosed opening tag")
+                tag = text[pos + len(self.PARAM_START_PREFIX) : gt].strip()
+                value_pos = gt + 1
+                if untyped_parent:
+                    self._infer_untyped_container(frame, tag)
+                child_schema = self._get_child_schema(
+                    parameters_schema, tag, frame["value"]
+                )
+                child_value, pos = self._parse_element_value(
+                    text, value_pos, tag, child_schema
+                )
+                self._assign_child(frame["value"], tag, child_value)
                 continue
 
-            if chunk.startswith("<"):
-                gt = chunk.index(">")
-                tag = chunk[1:gt].strip()
-                text = chunk[gt + 1 :]
-                parent_frame = stack[-1]
-                if self._is_untyped_schema(parent_frame["schema"]):
-                    self._infer_untyped_container(parent_frame, tag)
-                child_schema = self._get_child_schema(
-                    parent_frame["schema"], tag, parent_frame["value"]
-                )
+            raise ValueError(f"unexpected content inside tag: {close_tag or 'root'}")
 
-                if text or self._is_scalar_schema(child_schema):
-                    value = self._convert_leaf_value(text, child_schema)
-                else:
-                    value = self._new_container_for_schema(child_schema)
-                stack.append(
-                    {
-                        "tag": tag,
-                        "schema": child_schema,
-                        "value": value,
-                        "inferred_list": False,
-                    }
-                )
+    def _parse_element_value(
+        self, text: str, pos: int, tag: str, child_schema: Any
+    ) -> Tuple[Any, int]:
+        end_token = self._parameter_end_token(tag)
+        if self._is_scalar_schema(child_schema):
+            end = text.find(end_token, pos)
+            if end == -1:
+                raise ValueError(f"unclosed tag: {tag}")
+            raw_value = text[pos:end]
+            return self._convert_leaf_value(raw_value, child_schema), end + len(
+                end_token
+            )
 
-        return stack[0]["value"]
+        is_container_schema = self._schema_has_type(child_schema, ("object", "array"))
+        has_scalar_schema = self._schema_has_type(child_schema, tuple(SCALAR_TYPES))
+        if is_container_schema and not has_scalar_schema:
+            return self._parse_container(text, pos, child_schema, close_tag=tag)
+
+        peek = self._skip_tag_spacing(text, pos)
+        if self._starts_with_opening_tag(text, peek):
+            return self._parse_container(text, peek, child_schema, close_tag=tag)
+
+        if is_container_schema and text.startswith(end_token, peek):
+            if "null" in self._schema_types(child_schema):
+                return self._convert_leaf_value(
+                    text[pos:peek], child_schema
+                ), peek + len(end_token)
+            return self._new_container_for_schema(child_schema), peek + len(end_token)
+
+        end = text.find(end_token, pos)
+        if end == -1:
+            raise ValueError(f"unclosed tag: {tag}")
+        raw_value = text[pos:end]
+        return self._convert_leaf_value(raw_value, child_schema), end + len(end_token)
+
+    def _skip_tag_spacing(self, text: str, pos: int) -> int:
+        while pos < len(text) and text[pos] in self.TAG_SPACING_CHARS:
+            pos += 1
+        return pos
+
+    def _starts_with_opening_tag(self, text: str, pos: int) -> bool:
+        return text.startswith(self.PARAM_START_PREFIX, pos) and not text.startswith(
+            self.PARAM_CLOSING_PREFIX, pos
+        )
+
+    def _starts_with_item_at(self, text: str, pos: int) -> bool:
+        pos = self._skip_tag_spacing(text, pos)
+        if not self._starts_with_opening_tag(text, pos):
+            return False
+        gt = text.find(">", pos + len(self.PARAM_START_PREFIX))
+        if gt == -1:
+            return False
+        return text[pos + len(self.PARAM_START_PREFIX) : gt].strip() == "item"
 
     def _is_untyped_schema(self, schema: Any) -> bool:
         # No schema to resolve XML children against, e.g. the members of a
@@ -610,10 +690,3 @@ class MinimaxM3Detector(BaseFormatDetector):
         elif frame["inferred_list"]:
             frame["value"] = {"item": value[0] if len(value) == 1 else value}
             frame["inferred_list"] = False
-
-    def _body_starts_with_item(self, body: str) -> bool:
-        for chunk in body.split(MINIMAX_NS_TOKEN):
-            chunk = chunk.strip()
-            if chunk:
-                return chunk.startswith("<item>")
-        return False

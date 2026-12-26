@@ -706,5 +706,211 @@ class TestMinimaxM3WithoutTools(CustomTestCase):
         self.assertEqual(parser.parse_non_stream(text), (text, []))
 
 
+class TestMinimaxM3EmbeddedTagsInStringArgs(CustomTestCase):
+    """MiniMax marker/closing tags inside string arguments must not truncate or drop calls."""
+
+    def setUp(self):
+        self.tools = [
+            function_tool(
+                name="write_file",
+                description="Write text content to a file",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["content"],
+                },
+            ),
+            *_make_tools(),
+        ]
+
+    def _stream_chunks(self, wire, tools, chunk_size):
+        detector = MinimaxM3Detector()
+        normal_text = ""
+        all_calls = []
+        for i in range(0, len(wire), chunk_size):
+            res = detector.parse_streaming_increment(wire[i : i + chunk_size], tools)
+            normal_text += res.normal_text
+            all_calls.extend(res.calls)
+        end_res = detector.finish(tools)
+        normal_text += end_res.normal_text
+        all_calls.extend(end_res.calls)
+        collected = _collect_streamed_tool_calls(all_calls)
+        return [
+            {"name": c["name"], "args": json.loads(c["parameters"])} for c in collected
+        ], normal_text
+
+    def test_embedded_markers_in_string_argument_match_streaming(self):
+        cases = {
+            "plain": "hello world",
+            "ns_only": f"prefix {NS} suffix",
+            "close_invoke": f"prefix {NS}</invoke> suffix",
+            "close_tool_call": f"prefix {NS}</tool_call> suffix",
+            "leading_close_tool_call": f"{NS}</tool_call> suffix",
+            "leading_open_tool_call": f"{NS}<tool_call> suffix",
+            "empty": "",
+        }
+        for label, content in cases.items():
+            wire = (
+                "Before "
+                + _wire(
+                    "<tool_call>",
+                    '<invoke name="write_file">',
+                    f"<content>{content}",
+                    "</content>",
+                    "</invoke>",
+                    "</tool_call>",
+                )
+                + " After"
+            )
+            expected = [{"name": "write_file", "args": {"content": content}}]
+            with self.subTest(case=label):
+                result = MinimaxM3Detector().detect_and_parse(wire, self.tools)
+                self.assertEqual(result.normal_text, "Before  After")
+                non_stream = [
+                    {"name": c.name, "args": json.loads(c.parameters)}
+                    for c in result.calls
+                ]
+                self.assertEqual(non_stream, expected)
+                for chunk_size in (1, 7, len(wire)):
+                    streamed, norm = self._stream_chunks(wire, self.tools, chunk_size)
+                    self.assertEqual(norm, "Before  After")
+                    self.assertEqual(streamed, expected)
+
+    def test_embedded_markers_in_nested_object_and_array(self):
+        city_value = f"NYC {NS}</tool_call> {NS}</invoke> {NS} end"
+        tag_value = f"{NS}</tool_call> tag"
+        wire = _wire(
+            "<tool_call>",
+            '<invoke name="create_event">',
+            f"<title>Hi {NS}</invoke>",
+            "</title>",
+            "<location>",
+            f"<city>{city_value}",
+            "</city>",
+            "<zip>10001",
+            "</zip>",
+            "</location>",
+            "<tags>",
+            f"<item>{tag_value}",
+            "</item>",
+            "<item>plain",
+            "</item>",
+            "</tags>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        expected = [
+            {
+                "name": "create_event",
+                "args": {
+                    "title": f"Hi {NS}</invoke>",
+                    "location": {"city": city_value, "zip": 10001},
+                    "tags": [tag_value, "plain"],
+                },
+            }
+        ]
+        result = MinimaxM3Detector().detect_and_parse(wire, self.tools)
+        non_stream = [
+            {"name": c.name, "args": json.loads(c.parameters)} for c in result.calls
+        ]
+        self.assertEqual(non_stream, expected)
+        for chunk_size in (1, 7, len(wire)):
+            with self.subTest(chunk_size=chunk_size):
+                streamed, _ = self._stream_chunks(wire, self.tools, chunk_size)
+                self.assertEqual(streamed, expected)
+
+    def test_multiple_invokes_and_blocks_with_embedded_markers_and_no_tools(self):
+        wire = (
+            "A"
+            + _wire(
+                "<tool_call>",
+                '<invoke name="write_file">',
+                "<path>a.py",
+                "</path>",
+                f"<content>x {NS}</invoke> {NS}</tool_call> y",
+                "</content>",
+                "</invoke>",
+                '<invoke name="write_file">',
+                "<path>b.py",
+                "</path>",
+                f"<content>z {NS} w",
+                "</content>",
+                "</invoke>",
+                "</tool_call>",
+            )
+            + "B"
+            + _wire(
+                "<tool_call>",
+                '<invoke name="write_file">',
+                "<path>c.py",
+                "</path>",
+                f"<content>{NS}</tool_call>",
+                "</content>",
+                "</invoke>",
+                "</tool_call>",
+            )
+            + "C"
+        )
+        expected = [
+            {
+                "name": "write_file",
+                "args": {
+                    "path": "a.py",
+                    "content": f"x {NS}</invoke> {NS}</tool_call> y",
+                },
+            },
+            {"name": "write_file", "args": {"path": "b.py", "content": f"z {NS} w"}},
+            {
+                "name": "write_file",
+                "args": {"path": "c.py", "content": f"{NS}</tool_call>"},
+            },
+        ]
+        for tools in (self.tools, []):
+            with self.subTest(has_tools=bool(tools)):
+                result = MinimaxM3Detector().detect_and_parse(wire, tools)
+                self.assertEqual(result.normal_text, "ABC")
+                non_stream = [
+                    {"name": c.name, "args": json.loads(c.parameters)}
+                    for c in result.calls
+                ]
+                self.assertEqual(non_stream, expected)
+                streamed, norm = self._stream_chunks(wire, tools, 7)
+                self.assertEqual(norm, "ABC")
+                self.assertEqual(streamed, expected)
+
+    def test_truncated_tool_call_after_embedded_closing_tag(self):
+        truncated = _wire(
+            "<tool_call>",
+            '<invoke name="write_file">',
+            "<path>a.py",
+            "</path>",
+            f"<content>hi {NS}</tool_call> bye",
+            "</content>",
+            "</invoke>",
+        )
+        result = MinimaxM3Detector().detect_and_parse(truncated, self.tools)
+        self.assertEqual(result.calls, [])
+        self.assertEqual(result.normal_text, truncated)
+
+        valid_prefix = _wire(
+            "<tool_call>",
+            '<invoke name="get_weather">',
+            "<city>Beijing",
+            "</city>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        combined = MinimaxM3Detector().detect_and_parse(
+            valid_prefix + truncated, self.tools
+        )
+        self.assertEqual(len(combined.calls), 1)
+        self.assertEqual(combined.calls[0].name, "get_weather")
+        self.assertEqual(json.loads(combined.calls[0].parameters), {"city": "Beijing"})
+        self.assertEqual(combined.normal_text, truncated)
+
+
 if __name__ == "__main__":
     unittest.main()
