@@ -47,6 +47,9 @@ _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
 # 1 MiB (Linux unprivileged fs.pipe-max-size default) avoids 64 KiB pipe wakeups
 # between the writer thread and ffmpeg's rawvideo demuxer.
 _FFMPEG_STDIN_PIPE_BYTES = 1024 * 1024
+# Skip GPU YUV conversion for tiny frames (< 48 KiB/frame RGB24) where CPU
+# swscale is already negligible and bit-exact with save_video_ffmpeg.
+_MIN_GPU_YUV_FRAME_PIXELS = 128 * 128
 _cuda_video_buffer_cache_lock = threading.Lock()
 _cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
 
@@ -548,7 +551,11 @@ class CudaVideoEncoder:
                     wav_path = f.name
             if audio_np is not None:
                 write_wav(audio_np)
-            use_yuv420p = height % 2 == 0 and width % 2 == 0
+            use_yuv420p = (
+                height % 2 == 0
+                and width % 2 == 0
+                and height * width >= _MIN_GPU_YUV_FRAME_PIXELS
+            )
             input_pix_fmt = "yuv420p" if use_yuv420p else "rgb24"
             frame_bytes = (
                 (height * width * 3) // 2 if use_yuv420p else height * width * 3
