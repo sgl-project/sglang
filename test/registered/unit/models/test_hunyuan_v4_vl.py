@@ -1,11 +1,17 @@
+import json
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
+from safetensors.torch import save_file
 
+from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
 from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.arg_groups.memory_hook import _req_to_token_table_mb
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
@@ -14,17 +20,35 @@ from sglang.srt.configs.hy_v4_dfly import (
     build_hyv4_dfly_draft_config,
     resolve_hyv4_dfly_spec,
 )
+from sglang.srt.configs.hy_v4_flash import (
+    INDEXPOOL_RING_SIZE,
+    HYV4FlashConfig,
+    parse_dfly_config,
+)
 from sglang.srt.configs.model_config import ModelConfig, is_deepseek_dsa
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.req import Req
-from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, ReqToTokenPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import hunyuan_v4_vl
+from sglang.srt.models.hunyuan_v4_dfly import (
+    DFlyDraftModel,
+    HYV4DFlyConfidenceHead,
+    HYV4DFlyFusion,
+    HYV4DFlyLogitCorrection,
+)
+from sglang.srt.models.hunyuan_v4_flash import _MRopePositionStore
 from sglang.srt.platforms.cuda import CudaSRTPlatform
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_utils import block_accept_tokens
@@ -33,7 +57,10 @@ from sglang.srt.speculative.dfly_utils import (
     DFlyProducerCapture,
     VLDFlyRequestState,
     build_dfly_sparse_indices,
+    dfly_full_width_lengths,
+    dfly_mrope_positions,
     dfly_source_rows,
+    dfly_sparse_attention_metadata,
     plan_dfly_block,
     split_dfly_drafts_for_verify,
 )
@@ -206,10 +233,14 @@ def _dfly_server_args(path, **overrides):
     return server_args
 
 
-def test_dfly_bundled_draft_and_strict_thinking(tmp_path, monkeypatch):
+@pytest.fixture
+def dfly_cuda_platform(monkeypatch):
     monkeypatch.setattr(
         "sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform()
     )
+
+
+def test_dfly_bundled_draft_and_strict_thinking(tmp_path, dfly_cuda_platform):
     HYV4VLConfig(
         text_config=_dfly_text_config().to_dict(), vision_config=VISION_OVERRIDES
     ).save_pretrained(tmp_path)
@@ -491,6 +522,330 @@ def test_dfly_fused_sparse_offsets_beyond_int32(
             )
             assert reads[plane, query] == expected_reads.tolist()
             assert writes[plane, query] == expected_writes.tolist()
+
+
+def test_dfly_flash_checkpoint_width_and_confidence(tmp_path, dfly_cuda_platform):
+    config = {
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "model_type": "hy_v4_flash",
+        "text_config": TEXT_OVERRIDES
+        | {
+            "qk_rope_head_dim": 64,
+            "index_head_dim": 128,
+            "compressed_indexer_group_topk": 2,
+        },
+        "vision_config": VISION_OVERRIDES | {"out_hidden_size": 64},
+        "dfly_num_hidden_layers": 1,
+        "dfly_block_size": 8,
+        "dfly_mask_token_id": 250,
+        "dfly_target_index_layer": [0],
+        "dfly_target_kv_layers": [0],
+        "dfly_use_mtp_fuse012": True,
+        "dfly_enable_logit_correction": True,
+        "dfly_logit_correction_rank": 16,
+        "dfly_logit_correction_num_slots": 7,
+        "dfly_sample_from_anchor": True,
+        "dfly_enable_confidence_head": True,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    save_file(
+        {"model.dfly_layers.confidence_head.proj.weight": torch.zeros(1, 64 + 16)},
+        tmp_path / "model.safetensors",
+    )
+    args = _dfly_server_args(str(tmp_path), tp_size=4)
+    handle_speculative_decoding(args)
+    assert resolution_result(args, "speculative_num_draft_tokens") == 8
+    text = HYV4FlashConfig.from_pretrained(tmp_path).text_config
+    spec = parse_dfly_config(text, model_path=tmp_path, tp_size=4).spec
+    assert (spec.verify_width, spec.query_width, spec.logit_correction_num_slots) == (
+        8,
+        7,
+        7,
+    )
+    assert spec.confidence_head_with_lc and spec.mtp_fusion == "fuse012"
+
+    with pytest.raises(ValueError, match="dsa-topk-backend"):
+        handle_speculative_decoding(
+            _dfly_server_args(str(tmp_path), dsa_topk_backend="torch")
+        )
+    with pytest.raises(ValueError, match="logit_correction_num_slots"):
+        parse_dfly_config(text, block_size=9)
+    text.dfly_enable_hidden_correction = True
+    with pytest.raises(ValueError, match="cannot both be set"):
+        parse_dfly_config(text)
+
+
+@pytest.fixture
+def cpu_draft_ops():
+    # This CPU reference must not dispatch RMSNorm to CUDA on GPU hosts.
+    previous = get_fused_op_backend()
+    set_fused_op_backend(KernelBackend.TORCH)
+    try:
+        yield
+    finally:
+        set_fused_op_backend(previous)
+
+
+def test_dfly_v2_fusion_logit_correction_and_confidence_parity(cpu_draft_ops):
+    torch.manual_seed(7)
+    grp = SimpleNamespace(
+        is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
+    )
+
+    def rms(x, w):
+        return F.rms_norm(x.float(), w.shape, w.float(), eps=1e-5).to(x.dtype)
+
+    with (
+        get_context().override_server_args(model_path="dummy", device="cpu", tp_size=1),
+        get_parallel().override(tp_rank=0, tp_size=1, tp_group=grp, pp_group=grp),
+    ):
+        cfg = SimpleNamespace(hidden_size=16, rms_norm_eps=1e-5, vocab_size=128)
+        for mode in ("slot0", "fuse012"):
+            fusion = HYV4DFlyFusion(cfg, mode=mode).to(torch.bfloat16)
+            with torch.no_grad():
+                for param in fusion.parameters():
+                    param.normal_(0, 0.2)
+            blocks = torch.randn(3, 7, 16, dtype=torch.bfloat16)
+            target_h = torch.randn(3, 16, dtype=torch.bfloat16)
+            actual = fusion(blocks.clone(), target_h)
+            cat_in = torch.cat(
+                (
+                    rms(blocks[:, 0], fusion.enorm.weight),
+                    rms(target_h, fusion.hnorm.weight),
+                ),
+                -1,
+            )
+            fused_ref = F.linear(cat_in, fusion.eh_proj.weight)
+            expected = blocks.clone()
+            expected[:, 0] += fusion.gate * fused_ref
+            if mode == "fuse012":
+                expected[:, 1] += fusion.gate1 * fused_ref
+                expected[:, 2] += fusion.gate2 * fused_ref
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(actual[:, 3:], blocks[:, 3:], rtol=0, atol=0)
+
+        H, R, LI, N, BS, V = 16, 8, 32, 7, 3, 256
+        spec = resolve_hyv4_dfly_spec(
+            _dfly_text_config(
+                dfly_block_size=8,
+                dfly_sample_from_anchor=True,
+                dfly_enable_logit_correction=True,
+                dfly_logit_correction_rank=R,
+                dfly_logit_correction_num_slots=N,
+                dfly_enable_lm_head_fp32=True,
+            )
+        )
+
+        draft = DFlyDraftModel()
+        embed_w, head_w = torch.randn(V, H), torch.randn(V, H)
+        draft.embed_tokens = lambda ids: embed_w[ids]
+        lc = HYV4DFlyLogitCorrection(
+            SimpleNamespace(hidden_size=H, rms_norm_eps=1e-5, vocab_size=V),
+            rank=R,
+            intermediate_size=LI,
+            num_slots=N,
+        )
+        gate_w, up_w = torch.randn(LI, 2 * H), torch.randn(LI, 2 * H)
+        down_w, out_w = torch.randn(R, LI), torch.randn(V, R)
+        head_w[17].copy_(head_w[V - 5])
+        out_w[17].copy_(out_w[V - 5])
+        with torch.no_grad():
+            lc.hidden_norm.weight.normal_()
+            lc.embed_norm.weight.normal_()
+            lc.gate_up_proj.weight[:LI].copy_(gate_w)
+            lc.gate_up_proj.weight[LI:].copy_(up_w)
+            lc.down_proj.weight.copy_(down_w)
+            lc.out_proj.weight.copy_(out_w)
+            lc.slot_scale.copy_(torch.linspace(0.5, 1.7, N))
+            draft.confidence_head = HYV4DFlyConfidenceHead(H + R)
+            draft.confidence_head.proj.weight.normal_()
+            draft.confidence_head.proj.bias.normal_()
+        draft.logit_correction = lc
+        draft.confidence_head_with_lc = True
+        draft.hidden_correction = None
+
+        lm_head = ParallelLMHead(V, H)
+        lm_head.weight.data.copy_(head_w)
+        hidden, bonus = torch.randn(BS, N, H), torch.tensor([3, 11, 29])
+        conf_actual = torch.zeros(BS, N)
+        actual_drafts = draft._propose_drafts(
+            hidden,
+            bonus,
+            spec=spec,
+            lm_head=lm_head,
+            vocab_size=V,
+            confidence_out=conf_actual,
+        )
+
+        prev_ref, drafts_ref, conf_ref = bonus.clone(), [], torch.zeros(BS, N)
+        base_ref = hidden @ head_w.T
+        for s in range(N):
+            sh = hidden[:, s]
+            comb = torch.cat(
+                (
+                    rms(sh, lc.hidden_norm.weight),
+                    rms(embed_w[prev_ref], lc.embed_norm.weight),
+                ),
+                -1,
+            )
+            low = (
+                F.linear(F.silu(F.linear(comb, gate_w)) * F.linear(comb, up_w), down_w)
+                * lc.slot_scale[s]
+            )
+            conf_ref[:, s] = torch.sigmoid(
+                draft.confidence_head.proj(torch.cat((sh, low), -1)).squeeze(-1)
+            )
+            prev_ref = (base_ref[:, s] + F.linear(low, out_w)).argmax(dim=-1)
+            drafts_ref.append(prev_ref)
+        assert torch.equal(actual_drafts, torch.stack(drafts_ref, dim=1))
+        torch.testing.assert_close(conf_actual, conf_ref, rtol=1e-5, atol=1e-5)
+
+
+def _dfly_target_meta(eager: bool):
+    pt = torch.stack(
+        [
+            torch.arange(1000, 1032, dtype=torch.int32),
+            torch.arange(2000, 2032, dtype=torch.int32),
+        ]
+    ).repeat_interleave(8, dim=0)
+    q_cu, s20 = (
+        torch.arange(17, dtype=torch.int32),
+        torch.full((16,), 20, dtype=torch.int32),
+    )
+    return DSAMetadata(
+        page_size=1,
+        cache_seqlens_int32=torch.tensor([20, 24], dtype=torch.int32),
+        max_seq_len_q=1,
+        max_seq_len_k=32,
+        cu_seqlens_q=q_cu,
+        cu_seqlens_k=torch.tensor([0, 20, 44], dtype=torch.int32),
+        seq_lens_sum=44,
+        page_table_1=pt,
+        real_page_table=pt,
+        dsa_cache_seqlens_int32=s20,
+        dsa_cu_seqlens_q=q_cu,
+        dsa_cu_seqlens_k=torch.arange(0, 321, 20, dtype=torch.int32),
+        dsa_seqlens_expanded=s20,
+        dsa_extend_seq_lens_list=[8, 8] if eager else [1] * 16,
+    )
+
+
+def test_dfly_v2_vl_slot_layout():
+    block = plan_dfly_block(
+        bonus_tokens=torch.tensor([9, 10]),
+        anchors=torch.tensor([24, 25]),
+        sampled=torch.tensor([True, True]),
+        verify_slots=torch.arange(14).view(2, 7) + 100,
+        mask_token_id=250,
+        max_context_len=32,
+        verify_width=8,
+    )
+    assert block.active.tolist() == [True, False]
+    assert (block.positions.shape, block.verify_positions.shape) == ((2, 7), (2, 8))
+
+    rope = dfly_mrope_positions(
+        positions=block.positions, active=block.active, deltas=torch.tensor([3, 9])
+    )
+    assert rope.view(3, 2, 7)[0].tolist() == [list(range(27, 34)), list(range(7))]
+    lengths, cu_lengths = dfly_full_width_lengths(
+        num_rows=14, index_topk=128, device="cpu"
+    )
+    for eager in (True, False):
+        narrowed = dfly_sparse_attention_metadata(
+            _dfly_target_meta(eager),
+            lengths=lengths,
+            cu_lengths=cu_lengths,
+            verify_width=8,
+            query_width=7,
+        )
+        assert narrowed.page_table_1.shape == (14, 32)
+        assert narrowed.page_table_1[:7, 0].tolist() == [1000] * 7
+        assert narrowed.page_table_1[7:, 0].tolist() == [2000] * 7
+        assert (
+            narrowed.cu_seqlens_q.tolist()
+            == narrowed.dsa_cu_seqlens_q.tolist()
+            == list(range(15))
+        )
+        assert narrowed.dsa_extend_seq_lens_list == [1] * 14
+
+
+def test_dfly_inactive_drafts_are_never_accepted():
+    cand = torch.tensor([[7, 21, 22, 23], [9, -1, -1, -1]], dtype=torch.int64)
+    tree = HostVerifyTree.from_block(cand)
+    next_tok, _, _ = tree.resolve()
+    assert next_tok.tolist() == [[1, 2, 3, -1], [-1, -1, -1, -1]]
+    assert tree.uncommitted_output_ids([[100], [200]]) == [
+        [100],
+        [100, 21],
+        [100, 21, 22],
+        [100, 21, 22, 23],
+        *([[200]] * 4),
+    ]
+    accept_len, next_bonus = compute_dflash_correct_drafts_and_bonus(
+        candidates=cand, target_predict=torch.tensor([[21, 22, 99, 5], [0, 0, 0, 6]])
+    )
+    accepted_toks, commit_lens = block_accept_tokens(cand, accept_len, next_bonus)
+    assert (commit_lens.tolist(), next_bonus.tolist()) == ([3, 1], [99, 0])
+    assert (accepted_toks >= 0).all()
+
+
+def test_dfly_indexpool_mrope_survives_inactive_verify_and_retraction():
+    with (
+        get_context().override_server_args(device="cpu"),
+        get_parallel().override(attn_dcp_rank=0),
+    ):
+        req_pool = ReqToTokenPool(3, 128, device="cpu", enable_memory_saver=False)
+        kv_pool = DSATokenToKVPool(
+            size=512,
+            page_size=64,
+            kv_lora_rank=16,
+            dtype=torch.bfloat16,
+            qk_rope_head_dim=64,
+            layer_num=2,
+            device="cpu",
+            index_head_dim=128,
+            enable_memory_saver=False,
+            kv_cache_dim=80,
+            max_running_requests=req_pool.req_to_token.shape[0],
+            indexpool_layer_ids=(0,),
+            indexpool_mrope=True,
+        )
+        rope = _MRopePositionStore((12, 10, 10))
+        be = SimpleNamespace(req_to_token_pool=req_pool, token_to_kv_pool=kv_pool)
+        mrope_ext = torch.stack(
+            [torch.arange(70), torch.arange(100, 170), torch.arange(200, 270)]
+        )
+        with forward_context(ForwardContext(attn_backend=be)):
+            rope.write(
+                mrope_ext,
+                SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=1,
+                    req_pool_indices=torch.tensor([2]),
+                    seq_lens=torch.tensor([70]),
+                    extend_seq_lens=torch.tensor([70]),
+                    out_cache_loc=torch.arange(64, 134),
+                ),
+            )
+            before_row2 = kv_pool.get_indexpool_mrope_buffer()[2].clone()
+            rope.write(
+                torch.tensor([999, 998, 997, 996]),
+                SimpleNamespace(
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    batch_size=1,
+                    req_pool_indices=torch.tensor([2]),
+                    seq_lens=torch.tensor([70]),
+                    out_cache_loc=torch.zeros(4, dtype=torch.int64),
+                ),
+            )
+        mrope_buf = kv_pool.get_indexpool_mrope_buffer()[2]
+        assert torch.equal(mrope_buf, before_row2)
+        assert mrope_buf[68 % INDEXPOOL_RING_SIZE].tolist() == [68, 168, 268]
+        assert mrope_buf[69 % INDEXPOOL_RING_SIZE].tolist() == [69, 169, 269]
+
+        saved = kv_pool.get_cpu_copy(torch.arange(64, 128), req_pool_index=2)
+        kv_pool.load_cpu_copy(saved, torch.arange(128, 192), req_pool_index=1)
+        assert torch.equal(kv_pool.get_indexpool_mrope_buffer()[1], before_row2)
 
 
 if __name__ == "__main__":

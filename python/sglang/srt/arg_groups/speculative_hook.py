@@ -524,17 +524,51 @@ def _handle_dflash(server_args: ServerArgs) -> None:
 DEFAULT_DFLY_BLOCK_SIZE = 6
 
 
-def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
-    from sglang.srt.hf_transformers import get_config
+def _resolve_dfly_verify_width_from_cli(
+    cfg, text_config: Any, hf_config=None
+) -> Optional[int]:
+    fallback = None
+    if (
+        cfg.speculative_dfly_block_size is None
+        and cfg.speculative_num_draft_tokens is None
+    ):
+        fallback = getattr(hf_config, "dfly_sample_from_anchor", None)
+    sample_from_anchor = getattr(text_config, "dfly_sample_from_anchor", fallback)
+    if sample_from_anchor is not None and type(sample_from_anchor) is not bool:
+        raise ValueError(
+            f"DFly dfly_sample_from_anchor must be boolean, got {sample_from_anchor!r}"
+        )
+    if cfg.speculative_dfly_block_size is not None:
+        block_size = int(cfg.speculative_dfly_block_size)
+        if block_size <= 0:
+            raise ValueError(
+                "DFLY requires --speculative-dfly-block-size to be positive, "
+                f"got {block_size}."
+            )
+        if cfg.speculative_num_draft_tokens not in (None, block_size):
+            raise ValueError(
+                "--speculative-num-draft-tokens and --speculative-dfly-block-size "
+                f"differ ({cfg.speculative_num_draft_tokens} vs {block_size}); "
+                "for DFLY they must match."
+            )
+        return block_size
+    if cfg.speculative_num_draft_tokens is not None:
+        return int(cfg.speculative_num_draft_tokens)
+    return None
 
-    hf_config = get_config(
-        cfg.model_path,
-        trust_remote_code=cfg.trust_remote_code,
-        revision=cfg.revision,
+
+def _dfly_block_size_from_checkpoint(hf_config, text_config) -> Optional[int]:
+    block_size = getattr(
+        text_config, "dfly_block_size", getattr(hf_config, "dfly_block_size", None)
     )
-    block_size = getattr(hf_config, "dfly_block_size", None)
     if block_size is not None:
-        return int(block_size)
+        if type(block_size) is not int:
+            raise ValueError(f"DFly dfly_block_size must be int, got {block_size!r}")
+        if not 2 <= block_size <= 17:
+            raise ValueError(
+                f"DFly requires dfly_block_size in [2, 17], got {block_size!r}"
+            )
+        return block_size
     spec = getattr(hf_config, "speculative_config", None)
     if isinstance(spec, dict) and spec.get("num_speculative_tokens") is not None:
         return int(spec["num_speculative_tokens"]) + 1
@@ -558,50 +592,50 @@ def _handle_dfly(server_args: ServerArgs) -> None:
 
 
 def _handle_flash_dfly(server_args: ServerArgs) -> None:
+    from sglang.srt.configs.hy_v4_flash import parse_dfly_config
+
     cfg = resolving_view(server_args)
     if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
         raise ValueError("DFLY does not support DP attention, PP or CP.")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("DFLY does not support PD disaggregation.")
     if cfg.enable_lora:
         raise ValueError("DFLY does not support LoRA.")
     if cfg.speculative_draft_model_path not in (None, cfg.model_path):
         raise ValueError("DFLY drafts live in the target checkpoint.")
     if cfg.speculative_draft_attention_backend is not None:
         raise ValueError("DFLY drafts run on the target attention backend.")
+    if not envs.SGLANG_DSA_FUSE_TOPK.get() or cfg.dsa_topk_backend == "torch":
+        raise ValueError(
+            "DFLY on Hy4-Flash requires fused DSA top-k (SGLANG_DSA_FUSE_TOPK=1 "
+            "and --dsa-topk-backend sgl-kernel or flashinfer) because "
+            "FlashIndexPool and build_draft_topk emit physical KV slots."
+        )
     for name in ("speculative_num_steps", "speculative_eagle_topk"):
         if getattr(cfg, name) not in (None, 1):
             raise ValueError(f"DFLY requires {name} == 1.")
         declare_resolution(server_args, "_handle_dfly", **{name: 1})
-    if cfg.speculative_dfly_block_size is not None:
-        block_size = int(cfg.speculative_dfly_block_size)
-        if block_size <= 0:
-            raise ValueError(
-                "DFLY requires --speculative-dfly-block-size to be positive, "
-                f"got {block_size}."
-            )
-        if cfg.speculative_num_draft_tokens not in (None, block_size):
-            raise ValueError(
-                "--speculative-num-draft-tokens and --speculative-dfly-block-size "
-                f"differ ({cfg.speculative_num_draft_tokens} vs {block_size}); "
-                "for DFLY they must match."
-            )
-        declare_resolution(
-            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
-        )
-    elif cfg.speculative_num_draft_tokens is None:
-        block_size = _dfly_block_size_from_checkpoint(cfg)
-        if block_size is None:
-            block_size = DEFAULT_DFLY_BLOCK_SIZE
+    hf_config = model_config_of(server_args).hf_config
+    text_config = getattr(hf_config, "text_config", hf_config)
+    verify_width = _resolve_dfly_verify_width_from_cli(cfg, text_config, hf_config)
+    if verify_width is None:
+        verify_width = _dfly_block_size_from_checkpoint(hf_config, text_config)
+        if verify_width is None:
+            verify_width = DEFAULT_DFLY_BLOCK_SIZE
             logger.warning(
                 "The checkpoint declares no DFly block size; defaulting to %d.",
-                block_size,
+                verify_width,
             )
-        declare_resolution(
-            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
-        )
+    declare_resolution(
+        server_args, "_handle_dfly", speculative_num_draft_tokens=verify_width
+    )
     if not 2 <= int(cfg.speculative_num_draft_tokens) <= 17:
         raise ValueError("DFLY requires a block size in [2, 17].")
+    if getattr(text_config, "dfly_num_hidden_layers", None) is not None:
+        parse_dfly_config(
+            text_config,
+            int(cfg.speculative_num_draft_tokens),
+            model_path=cfg.model_path,
+            tp_size=cfg.tp_size,
+        )
     if cfg.enable_mixed_chunk:
         declare_resolution(server_args, "_handle_dfly", enable_mixed_chunk=False)
         logger.warning("Mixed chunked prefill is disabled for DFLY.")
@@ -1521,17 +1555,11 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
     text_config = (
         hf_config.text_config if isinstance(hf_config, HYV4VLConfig) else hf_config
     )
-    num_draft_tokens = cfg.speculative_num_draft_tokens
-    if cfg.speculative_dfly_block_size is not None:
-        if num_draft_tokens not in (None, cfg.speculative_dfly_block_size):
-            raise ValueError(
-                "--speculative-num-draft-tokens and --speculative-dfly-block-size "
-                f"differ ({num_draft_tokens} vs {cfg.speculative_dfly_block_size}); "
-                "for DFLY they must match."
-            )
-        num_draft_tokens = cfg.speculative_dfly_block_size
+    num_draft_tokens = _resolve_dfly_verify_width_from_cli(cfg, text_config)
     spec = resolve_hyv4_dfly_spec(
-        text_config, speculative_num_draft_tokens=num_draft_tokens
+        text_config,
+        speculative_num_draft_tokens=num_draft_tokens,
+        model_path=cfg.model_path,
     )
     quantization_config = getattr(hf_config, "quantization_config", None)
     check_hyv4_dfly_quant_config(quantization_config)
@@ -1572,7 +1600,7 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
         "_handle_dfly",
         speculative_draft_model_path=cfg.model_path,
         speculative_draft_model_revision=cfg.revision,
-        speculative_num_draft_tokens=spec.query_width,
+        speculative_num_draft_tokens=spec.verify_width,
         speculative_num_steps=1,
         speculative_eagle_topk=1,
     )

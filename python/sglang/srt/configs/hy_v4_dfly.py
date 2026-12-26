@@ -10,13 +10,18 @@ top-k.
 from __future__ import annotations
 
 import copy
+import json
+import logging
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 import msgspec
 
 from sglang.srt.configs.hy_v4 import HYV4Config
 from sglang.srt.model_executor.cuda_graph_config import Backend
+
+logger = logging.getLogger(__name__)
 
 DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
 DFLY_ARCHITECTURE = "HYV4ForCausalLMDFly"
@@ -25,17 +30,22 @@ _FIXED_DFLY_FIELDS = {
     "enable_ihc": False,
     "mlp_type": "dense",
     "attn_causal": True,
-    "mtp_fusion": "slot0",
-    "enable_hidden_correction": True,
 }
+_VALID_MTP_FUSIONS = ("slot0", "fuse012")
 _MAX_NUM_SPECULATIVE_TOKENS = 16
 # The sparse MLA kernels take top-k widths in 128-index blocks.
 _TOPK_ALIGNMENT = 128
 # Draft layers write BF16 MLA KV into target layers; FP8 KV has no draft path yet.
 _SUPPORTED_KV_CACHE_DTYPES = ("auto", "bf16", "bfloat16")
 _FP8_FORMAT = "float-quantized"
+_PACK_QUANTIZED_FORMAT = "pack-quantized"
 _MXFP4_FORMAT = "mxfp4-pack-quantized"
-_CHECKPOINT_FORMATS = (_FP8_FORMAT, _MXFP4_FORMAT, "mixed-precision")
+_CHECKPOINT_FORMATS = (
+    _FP8_FORMAT,
+    _PACK_QUANTIZED_FORMAT,
+    _MXFP4_FORMAT,
+    "mixed-precision",
+)
 _FP8_BLOCK_WEIGHTS = dict(
     num_bits=8,
     type="float",
@@ -51,6 +61,28 @@ _FP8_GROUP_ACTIVATIONS = dict(
     group_size=128,
     symmetric=True,
     dynamic=True,
+)
+_FP8_TENSOR_ACTIVATIONS = dict(
+    num_bits=8,
+    type="float",
+    strategy="tensor",
+    symmetric=True,
+    dynamic=True,
+)
+_FP8_TOKEN_ACTIVATIONS = dict(
+    num_bits=8,
+    type="float",
+    strategy="token",
+    symmetric=True,
+    dynamic=True,
+)
+_W4A8_INT4_WEIGHTS = dict(
+    num_bits=4,
+    type="int",
+    strategy="group",
+    group_size=128,
+    symmetric=True,
+    dynamic=False,
 )
 _MXFP4_WEIGHTS = dict(
     num_bits=4,
@@ -78,6 +110,38 @@ def flatten_dfly_config_groups(groups: Mapping[str, Any]) -> dict[str, Any]:
     return flat
 
 
+def _dfly_tensor_shape(
+    model_path: Optional[str | Path], suffix: str
+) -> Optional[tuple[int, ...]]:
+    """Read one DFly tensor's shape from its safetensors JSON header."""
+    if not model_path:
+        return None
+    root = Path(model_path)
+    if not root.is_dir():
+        return None
+    target_name = f"{DFLY_CHECKPOINT_PREFIX}{suffix}"
+    index = root / "model.safetensors.index.json"
+    if index.is_file():
+        wmap = json.loads(index.read_text()).get("weight_map", {})
+        rel = wmap.get(target_name)
+        if rel is None:
+            return None
+        shard = (root / rel).resolve()
+        if not shard.is_relative_to(root.resolve()):
+            raise ValueError("Checkpoint index references a path outside its root")
+    else:
+        shard = root / "model.safetensors"
+    if not shard.is_file():
+        return None
+    with shard.open("rb") as f:
+        hdr_len = int.from_bytes(f.read(8), "little")
+        raw = f.read(hdr_len) if 0 < hdr_len <= 64 << 20 else b""
+    hdr = json.loads(raw) if hdr_len and len(raw) == hdr_len else {}
+    info = hdr.get(target_name)
+    shape = info.get("shape") if isinstance(info, dict) else None
+    return tuple(int(d) for d in shape) if shape is not None else None
+
+
 class DFlyLayout(NamedTuple):
     allow_window: bool
     allow_repeated_producers: bool
@@ -98,10 +162,33 @@ class HYV4DFlySpec(msgspec.Struct, frozen=True, kw_only=True):
     target_index_topk: int
     context_local_window: int
     intermediate_size: int
-    hidden_correction_intermediate_size: int
+    declared_intermediate_size: Optional[int] = None
+    rms_norm_eps: float = 1e-5
+    mtp_fusion: str = "slot0"
+    enable_hidden_correction: bool = True
+    hidden_correction_intermediate_size: Optional[int] = None
+    enable_logit_correction: bool = False
+    logit_correction_rank: Optional[int] = None
+    logit_correction_intermediate_size: Optional[int] = None
+    logit_correction_num_slots: Optional[int] = None
+    sample_from_anchor: bool = False
+    has_own_lm_head: bool = False
+    enable_lm_head_fp32: Optional[bool] = None
+    enable_confidence_head: bool = False
+    confidence_head_with_lc: bool = False
+    confidence_head_with_lc_explicit: bool = False
+    attn_post_proj_norm: Optional[bool] = None
 
     @property
     def query_width(self) -> int:
+        return (
+            self.num_speculative_tokens
+            if self.sample_from_anchor
+            else self.num_speculative_tokens + 1
+        )
+
+    @property
+    def verify_width(self) -> int:
         return self.num_speculative_tokens + 1
 
     @property
@@ -111,22 +198,36 @@ class HYV4DFlySpec(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def resolve_hyv4_dfly_spec(
-    text_config: Any, *, speculative_num_draft_tokens: Optional[int] = None
+    text_config: Any,
+    *,
+    speculative_num_draft_tokens: Optional[int] = None,
+    model_path: Optional[str | Path] = None,
 ) -> HYV4DFlySpec:
     """Validate the bundled draft against the reference contract.
 
-    ``speculative_num_draft_tokens`` is the server's per-step block width, the
-    bonus anchor plus the drafts; None takes ``dfly_block_size``.
+    ``speculative_num_draft_tokens`` is the server's per-step verify width, the
+    bonus anchor plus the drafts; None derives it from ``dfly_block_size``.
     """
     if not isinstance(text_config, HYV4Config):
         raise ValueError(
             "HYV4 DFly drafts are bundled only with HYV4 checkpoints; got text "
             f"config {type(text_config).__name__}"
         )
-    return parse_dfly_spec(text_config, speculative_num_draft_tokens, layout=_WINDOWED)
+    return parse_dfly_spec(
+        text_config,
+        speculative_num_draft_tokens,
+        layout=_WINDOWED,
+        model_path=model_path,
+    )
 
 
-def parse_dfly_spec(text_config, block_size, *, layout: DFlyLayout) -> HYV4DFlySpec:
+def parse_dfly_spec(
+    text_config,
+    verify_block_size: Optional[int],
+    *,
+    layout: DFlyLayout,
+    model_path: Optional[str | Path] = None,
+) -> HYV4DFlySpec:
     """Normalize the two checkpoint dialects while retaining their validation order."""
     packed = not layout.allow_window
     num_layers = _dfly_key(text_config, "num_hidden_layers")
@@ -136,7 +237,9 @@ def parse_dfly_spec(text_config, block_size, *, layout: DFlyLayout) -> HYV4DFlyS
         raise ValueError(
             f"HYV4 DFly requires a positive dfly_num_hidden_layers, got {num_layers!r}"
         )
-    _validate_draft_fields(text_config, packed)
+    v2_fields = _parse_and_validate_v2_fields(
+        text_config, packed=packed, model_path=model_path
+    )
     mask_token_id = _dfly_key(text_config, "mask_token_id")
     if not _is_int(mask_token_id) or not 0 <= mask_token_id < text_config.vocab_size:
         if packed:
@@ -155,16 +258,17 @@ def parse_dfly_spec(text_config, block_size, *, layout: DFlyLayout) -> HYV4DFlyS
             f"HYV4 DFly dfly_target_index_topk={topk!r} must be a "
             f"positive int equal to the target index_topk={text_config.index_topk!r}"
         )
-    if packed:
-        # The packed checkpoint loader infers the dense FFN width from its weights.
-        window = 0
-        ffn_size = text_config.intermediate_size
-        correction_size = (
-            _dfly_key(text_config, "hidden_correction_intermediate_size")
-            or text_config.hidden_size
+    declared_ffn = _dfly_key(text_config, "intermediate_size")
+    if declared_ffn is not None and (not _is_int(declared_ffn) or declared_ffn < 1):
+        raise ValueError(
+            f"HYV4 DFly dfly_intermediate_size must be a positive int, got {declared_ffn!r}"
         )
-    else:
-        window, ffn_size, correction_size = _windowed_sizes(text_config)
+    ffn_size = text_config.intermediate_size if declared_ffn is None else declared_ffn
+    if not packed and (not _is_int(ffn_size) or ffn_size < 1):
+        raise ValueError(
+            f"HYV4 DFly dfly_intermediate_size must be a positive int, got {ffn_size!r}"
+        )
+    window = 0 if packed else _parse_window_size(text_config)
 
     def layers(name):
         return _target_layers(text_config, name, num_layers, layout=layout)
@@ -190,43 +294,66 @@ def parse_dfly_spec(text_config, block_size, *, layout: DFlyLayout) -> HYV4DFlyS
                 "HYV4 DFly dfly_target_index_layer must name layers whose indexer_types "
                 f"entry is 'full'; layers {shared} reuse a previous layer's top-k"
             )
-    name = "speculative_num_draft_tokens"
-    if block_size is None and not packed:
-        block_size = _dfly_key(text_config, "block_size")
-        name = "dfly_block_size"
+    num_speculative_tokens = _resolve_num_speculative_tokens(
+        text_config,
+        verify_block_size=verify_block_size,
+        packed=packed,
+    )
+    lc_slots = v2_fields["logit_correction_num_slots"]
     if (
-        not packed and not _is_int(block_size)
-    ) or not 2 <= block_size <= _MAX_NUM_SPECULATIVE_TOKENS + 1:
-        if packed:
-            raise ValueError("DFly requires a draft block of 2..17 tokens")
+        v2_fields["enable_logit_correction"]
+        and lc_slots is not None
+        and lc_slots < num_speculative_tokens
+    ):
         raise ValueError(
-            f"HYV4 DFly requires {name} (anchor plus drafts) in "
-            f"[2, {_MAX_NUM_SPECULATIVE_TOKENS + 1}], got {block_size!r}"
+            f"DFly logit_correction_num_slots ({lc_slots}) is smaller than "
+            f"num_speculative_tokens ({num_speculative_tokens})"
         )
     return HYV4DFlySpec(
         num_hidden_layers=num_layers,
-        num_speculative_tokens=block_size - 1,
+        num_speculative_tokens=num_speculative_tokens,
         mask_token_id=mask_token_id,
         target_index_layers=index_layers,
         target_kv_layers=kv_layers,
         target_index_topk=topk,
         context_local_window=window,
         intermediate_size=ffn_size,
-        hidden_correction_intermediate_size=correction_size,
+        declared_intermediate_size=declared_ffn,
+        **v2_fields,
     )
 
 
-def _validate_draft_fields(config, packed):
-    # Flash accepts falsy iHC settings and checks slot zero first.
+def _resolve_num_speculative_tokens(
+    text_config,
+    *,
+    verify_block_size: Optional[int],
+    packed: bool,
+) -> int:
+    from_checkpoint = verify_block_size is None
+    width = (
+        _dfly_key(text_config, "block_size") if from_checkpoint else verify_block_size
+    )
+    if _is_int(width) and 2 <= width <= _MAX_NUM_SPECULATIVE_TOKENS + 1:
+        return width - 1
+    if packed:
+        kind = "draft" if from_checkpoint else "verify"
+        raise ValueError(f"DFly requires a {kind} block of 2..17 tokens")
+    name = "dfly_block_size" if from_checkpoint else "speculative_num_draft_tokens"
+    raise ValueError(
+        f"HYV4 DFly requires {name} (anchor plus drafts) in "
+        f"[2, {_MAX_NUM_SPECULATIVE_TOKENS + 1}], got {width!r}"
+    )
+
+
+def _parse_and_validate_v2_fields(
+    config, *, packed: bool, model_path: Optional[str | Path]
+) -> dict[str, Any]:
     flash_errors = {
-        "mtp_fusion": "DFly requires slot0 fusion",
-        "enable_hidden_correction": "DFly requires the hidden correction",
         "enable_ihc": "DFly requires dense FFNs without iHC",
         "mlp_type": "DFly requires dense FFNs without iHC",
         "attn_causal": "DFly requires causal attention",
     }
-    for name in flash_errors if packed else _FIXED_DFLY_FIELDS:
-        required = _FIXED_DFLY_FIELDS[name]
+    for name, required in _FIXED_DFLY_FIELDS.items():
         value = _dfly_key(config, name, required)
         if packed and name == "enable_ihc":
             value = bool(value)
@@ -239,36 +366,126 @@ def _validate_draft_fields(config, packed):
     if packed and _dfly_key(config, "context_local_window") not in (None, 0):
         raise ValueError("DFly context_local_window is not supported")
 
+    def flag(name, default=None, *, label=None):
+        value = _dfly_key(config, name, default)
+        if type(value) is bool or (value is None and default is None):
+            return value
+        raise ValueError(f"DFly {label or name} must be boolean, got {value!r}")
 
-def _windowed_sizes(text_config):
+    fuse012 = flag("use_mtp_fuse012", label="dfly_use_mtp_fuse012")
+    mtp_fusion = _dfly_key(config, "mtp_fusion")
+    if mtp_fusion is None:
+        mtp_fusion = "fuse012" if fuse012 else "slot0"
+    if mtp_fusion not in _VALID_MTP_FUSIONS:
+        raise ValueError(f"DFly requires slot0 or fuse012 fusion, got {mtp_fusion!r}")
+
+    enable_lc = flag(
+        "enable_logit_correction", False, label="dfly_enable_logit_correction"
+    )
+    enable_hc = flag("enable_hidden_correction", label="dfly_enable_hidden_correction")
+    if enable_hc is None:
+        enable_hc = not enable_lc
+    if enable_hc and enable_lc:
+        raise ValueError(
+            "DFly enable_logit_correction and enable_hidden_correction cannot "
+            "both be set"
+        )
+
+    hc_size = _dfly_key(config, "hidden_correction_intermediate_size")
+    if hc_size is None and enable_hc:
+        hc_size = config.hidden_size
+    if enable_hc and (not _is_int(hc_size) or hc_size < 1):
+        raise ValueError(
+            "DFly dfly_hidden_correction_intermediate_size must be a positive int, "
+            f"got {hc_size!r}"
+        )
+
+    lc_rank = lc_inter = lc_slots = None
+    if enable_lc:
+        lc_rank = _dfly_key(config, "logit_correction_rank")
+        lc_inter = _dfly_key(config, "logit_correction_intermediate_size")
+        if lc_inter is None:
+            lc_inter = config.hidden_size
+        lc_slots = _dfly_key(config, "logit_correction_num_slots")
+        for name, size in (
+            ("logit_correction_rank", lc_rank),
+            ("logit_correction_intermediate_size", lc_inter),
+            ("logit_correction_num_slots", lc_slots),
+        ):
+            if size is None and name == "logit_correction_num_slots":
+                continue
+            if not _is_int(size) or size < 1:
+                raise ValueError(f"DFly {name} must be positive, got {size!r}")
+
+    sample_from_anchor = flag("sample_from_anchor", False)
+    has_own_lm_head = flag("has_own_lm_head", False)
+    enable_confidence_head = flag("enable_confidence_head", False)
+    enable_lm_head_fp32 = flag("enable_lm_head_fp32")
+
+    attn_post_proj_norm = _dfly_key(config, "attn_post_proj_norm")
+    if attn_post_proj_norm is not None and type(attn_post_proj_norm) is not bool:
+        raise ValueError(
+            "DFly dfly_attn_post_proj_norm must be boolean or None, "
+            f"got {attn_post_proj_norm!r}"
+        )
+
+    rms_norm_eps = _dfly_key(config, "rms_norm_eps")
+    if rms_norm_eps is None:
+        rms_norm_eps = config.rms_norm_eps
+    if (
+        type(rms_norm_eps) is bool
+        or not isinstance(rms_norm_eps, (int, float))
+        or rms_norm_eps <= 0
+    ):
+        raise ValueError(
+            f"DFly dfly_rms_norm_eps must be positive, got {rms_norm_eps!r}"
+        )
+
+    conf_with_lc_raw = flag("confidence_head_with_lc")
+    if conf_with_lc_raw is None and enable_confidence_head and enable_lc:
+        if model_path is None:
+            model_path = getattr(config, "_name_or_path", None)
+        shape = _dfly_tensor_shape(model_path, "confidence_head.proj.weight")
+        conf_with_lc = bool(shape and shape[-1] == config.hidden_size + lc_rank)
+        if conf_with_lc:
+            logger.info(
+                "HYV4 DFly: inferred confidence_head_with_lc=True from %s.", shape
+            )
+    else:
+        conf_with_lc = bool(conf_with_lc_raw)
+    if enable_confidence_head and conf_with_lc and not enable_lc:
+        raise ValueError(
+            "DFly confidence_head_with_lc=True requires enable_logit_correction=True"
+        )
+
+    return dict(
+        rms_norm_eps=float(rms_norm_eps),
+        mtp_fusion=mtp_fusion,
+        enable_hidden_correction=enable_hc,
+        hidden_correction_intermediate_size=hc_size if enable_hc else None,
+        enable_logit_correction=enable_lc,
+        logit_correction_rank=lc_rank,
+        logit_correction_intermediate_size=lc_inter,
+        logit_correction_num_slots=lc_slots,
+        sample_from_anchor=sample_from_anchor,
+        has_own_lm_head=has_own_lm_head,
+        enable_lm_head_fp32=enable_lm_head_fp32,
+        enable_confidence_head=enable_confidence_head,
+        confidence_head_with_lc=conf_with_lc,
+        confidence_head_with_lc_explicit=conf_with_lc_raw is not None,
+        attn_post_proj_norm=attn_post_proj_norm,
+    )
+
+
+def _parse_window_size(text_config) -> int:
     window = _dfly_key(text_config, "context_local_window")
     if window is None:
-        window = 0
+        return 0
     if not _is_int(window) or window < 0:
         raise ValueError(
             f"HYV4 DFly dfly_context_local_window must be a non-negative int, got {window!r}"
         )
-    ffn_size = _dfly_key(text_config, "intermediate_size")
-    if ffn_size is None:
-        ffn_size = text_config.intermediate_size
-    correction_size = _dfly_key(
-        text_config, "hidden_correction_intermediate_size", text_config.hidden_size
-    )
-    for name, size in (
-        ("intermediate_size", ffn_size),
-        ("hidden_correction_intermediate_size", correction_size),
-    ):
-        if not _is_int(size) or size < 1:
-            raise ValueError(
-                f"HYV4 DFly dfly_{name} must be a positive int, got {size!r}"
-            )
-    post_proj_norm = _dfly_key(text_config, "attn_post_proj_norm")
-    if post_proj_norm is not None and type(post_proj_norm) is not bool:
-        raise ValueError(
-            "HYV4 DFly dfly_attn_post_proj_norm must be boolean or None, "
-            f"got {post_proj_norm!r}"
-        )
-    return window, ffn_size, correction_size
+    return window
 
 
 def build_hyv4_dfly_draft_config(text_config: Any, spec: HYV4DFlySpec) -> Any:
@@ -281,48 +498,91 @@ def build_hyv4_dfly_draft_config(text_config: Any, spec: HYV4DFlySpec) -> Any:
     config.n_routed_experts = 0
     config.n_shared_experts = 0
     config.num_nextn_predict_layers = 0
-    config.attn_post_proj_norm = _dfly_key(text_config, "attn_post_proj_norm")
+    config.rms_norm_eps = spec.rms_norm_eps
+    config.attn_post_proj_norm = spec.attn_post_proj_norm
     config.intermediate_size = spec.intermediate_size
     config.mlp_layer_types = ["dense"] * num_layers
     config.layer_types = [text_config.layer_types[i] for i in spec.target_kv_layers]
     # Every draft layer takes its top-k from the target, so none builds an indexer.
     config.indexer_types = ["shared"] * num_layers
     config.index_topk = spec.draft_index_topk
-    config.hidden_correction_intermediate_size = (
-        spec.hidden_correction_intermediate_size
-    )
     config.architectures = [DFLY_ARCHITECTURE]
     return config
 
 
+def check_dfly_tp_divisibility(
+    spec: HYV4DFlySpec,
+    *,
+    num_attention_heads: int,
+    vocab_size: int,
+    tp_size: int,
+    check_ffn: bool = True,
+) -> list[str]:
+    """Return TP divisibility violations for DFly draft heads, FFN, and vocab."""
+    checks: list[tuple[str, Optional[int]]] = [
+        ("num_attention_heads", num_attention_heads)
+    ]
+    if check_ffn:
+        checks.append(("intermediate_size", spec.intermediate_size))
+    if spec.enable_hidden_correction:
+        checks.append(
+            (
+                "dfly_hidden_correction_intermediate_size",
+                spec.hidden_correction_intermediate_size,
+            )
+        )
+    if spec.enable_logit_correction:
+        checks.append(
+            (
+                "dfly_logit_correction_intermediate_size",
+                spec.logit_correction_intermediate_size,
+            )
+        )
+        checks.append(("vocab_size", vocab_size))
+    return [
+        f"{name}={size} not divisible by TP {tp_size}"
+        for name, size in checks
+        if size is not None and size % tp_size
+    ]
+
+
 def check_hyv4_dfly_quant_config(quantization_config: Optional[dict]) -> None:
     """Accept an unquantized checkpoint or compressed-tensors groups that are
-    either W8A8 FP8 (static 128x128 weight blocks, dynamic group-128
-    activations) or weight-only MXFP4 (group 32, uint8 scales)."""
+    W8A8 FP8 (static 128x128 weight blocks with dynamic group-128/tensor/token
+    activations), W4A8 INT4 (group-128 packed int4 weights with dynamic 8-bit
+    token activations), or weight-only MXFP4 (group 32, uint8 scales)."""
     if quantization_config is None:
         return
     error = (
         "HYV4 DFly supports BF16 checkpoints or compressed-tensors W8A8 FP8 "
-        "(static 128x128 weight blocks, dynamic group-128 activations) and/or "
-        "weight-only MXFP4 (group 32, uint8 scales) groups with no "
-        f"kv_cache_scheme or transform_config; got {quantization_config!r}"
+        "(static 128x128 weight blocks, dynamic 8-bit activations), W4A8 INT4 "
+        "(group 128, dynamic token activations) and/or weight-only MXFP4 "
+        "(group 32, uint8 scales) groups with no kv_cache_scheme or "
+        f"transform_config; got {quantization_config!r}"
     )
     checkpoint_format = quantization_config.get("format")
     if (
         quantization_config.get("quant_method") != "compressed-tensors"
         or checkpoint_format not in _CHECKPOINT_FORMATS
         or quantization_config.get("kv_cache_scheme") is not None
-        or quantization_config.get("transform_config") is not None
+        or quantization_config.get("transform_config")
     ):
         raise ValueError(error)
-    groups = quantization_config.get("config_groups")
-    if not isinstance(groups, dict) or not groups:
+    raw_groups = quantization_config.get("config_groups")
+    if not isinstance(raw_groups, Mapping) or not raw_groups:
+        raise ValueError(error)
+    groups = flatten_dfly_config_groups(raw_groups)
+    if not groups:
         raise ValueError(error)
     for group in groups.values():
-        if not isinstance(group, dict) or group.get("output_activations") is not None:
+        if (
+            not isinstance(group, Mapping)
+            or group.get("output_activations") is not None
+        ):
             raise ValueError(error)
         if not (
             _is_block_fp8_group(group, checkpoint_format)
+            or _is_w4a8_int4_group(group, checkpoint_format)
             or _is_mxfp4_group(group, checkpoint_format)
         ):
             raise ValueError(error)
@@ -334,10 +594,8 @@ def has_hyv4_dfly_mxfp4_groups(quantization_config: Optional[dict]) -> bool:
     if quantization_config is None:
         return False
     checkpoint_format = quantization_config.get("format")
-    return any(
-        _is_mxfp4_group(group, checkpoint_format)
-        for group in quantization_config["config_groups"].values()
-    )
+    groups = flatten_dfly_config_groups(quantization_config["config_groups"])
+    return any(_is_mxfp4_group(group, checkpoint_format) for group in groups.values())
 
 
 def hyv4_dfly_cuda_graph_conflicts(
@@ -420,35 +678,56 @@ def check_hyv4_dfly_serving(
         unsupported.append(f"draft attention backend={draft_attention_backend!r}")
     if speculative_eagle_topk not in (None, 1):
         unsupported.append(f"speculative_eagle_topk={speculative_eagle_topk}")
-    for name, size in (
-        ("num_attention_heads", draft_config.num_attention_heads),
-        ("intermediate_size", draft_config.intermediate_size),
-        (
-            "dfly_hidden_correction_intermediate_size",
-            spec.hidden_correction_intermediate_size,
-        ),
-    ):
-        if size % tp_size:
-            unsupported.append(f"{name}={size} not divisible by TP {tp_size}")
+    unsupported.extend(
+        check_dfly_tp_divisibility(
+            spec,
+            num_attention_heads=draft_config.num_attention_heads,
+            vocab_size=draft_config.vocab_size,
+            tp_size=tp_size,
+        )
+    )
     if unsupported:
         raise ValueError(
-            "HYV4 DFly serves BF16 or compressed-tensors FP8/MXFP4 checkpoints "
+            "HYV4 DFly serves BF16 or compressed-tensors FP8/W4A8/MXFP4 checkpoints "
             "with TP only, breakable or eager prefill, a BF16 KV cache and a "
             "draft that inherits the target's KV dtype and quantization. "
             "Unsupported: " + ", ".join(unsupported) + "."
         )
 
 
-def _is_block_fp8_group(group: dict, checkpoint_format: Optional[str]) -> bool:
+def _is_block_fp8_group(
+    group: Mapping[str, Any], checkpoint_format: Optional[str]
+) -> bool:
     # A group's own format wins; a mixed-precision checkpoint states it per group.
+    act = group.get("input_activations")
     return (
         (group.get("format") or checkpoint_format) == _FP8_FORMAT
         and _matches(group.get("weights"), _FP8_BLOCK_WEIGHTS)
-        and _matches(group.get("input_activations"), _FP8_GROUP_ACTIVATIONS)
+        and (
+            _matches(act, _FP8_GROUP_ACTIVATIONS)
+            or _matches(act, _FP8_TENSOR_ACTIVATIONS)
+            or _matches(act, _FP8_TOKEN_ACTIVATIONS)
+        )
     )
 
 
-def _is_mxfp4_group(group: dict, checkpoint_format: Optional[str]) -> bool:
+def _is_w4a8_int4_group(
+    group: Mapping[str, Any], checkpoint_format: Optional[str]
+) -> bool:
+    act = group.get("input_activations")
+    return (
+        (group.get("format") or checkpoint_format) == _PACK_QUANTIZED_FORMAT
+        and _matches(group.get("weights"), _W4A8_INT4_WEIGHTS)
+        and isinstance(act, Mapping)
+        and act.get("num_bits") == 8
+        and act.get("type") in ("float", "int")
+        and act.get("strategy") == "token"
+        and act.get("symmetric") is True
+        and act.get("dynamic") is True
+    )
+
+
+def _is_mxfp4_group(group: Mapping[str, Any], checkpoint_format: Optional[str]) -> bool:
     weights = group.get("weights")
     return (
         (group.get("format") or checkpoint_format) == _MXFP4_FORMAT
@@ -459,7 +738,9 @@ def _is_mxfp4_group(group: dict, checkpoint_format: Optional[str]) -> bool:
 
 
 def _matches(args: Any, expected: dict) -> bool:
-    return isinstance(args, dict) and all(args.get(k) == v for k, v in expected.items())
+    return isinstance(args, Mapping) and all(
+        args.get(k) == v for k, v in expected.items()
+    )
 
 
 def _kv_dtype(name: str) -> str:
