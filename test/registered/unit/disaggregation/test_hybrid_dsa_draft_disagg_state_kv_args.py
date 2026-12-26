@@ -8,7 +8,12 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    MHATokenToKVPoolMXFP8,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -130,6 +135,64 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             self.assertEqual(kv_args.state_types[-4:], tail)
             self.assertEqual(kv_args.state_data_ptrs[-4:], ptrs)
             self.assertNotIn(StateType.CORRECTOR_RING, kv_args.state_types[:-4])
+
+    def test_hybrid_linear_pool_exports_full_kv_block_scales(self):
+        """A HybridLinearKVPool wrapping an MXFP8 or per-token FP4 full-attention
+        pool must register its full-attention KV scales under StateType.BLOCK_SCALE
+        with aligned global layer_ids; otherwise PD disaggregation drops the scales
+        silently for MXFP8 (e.g. Qwen3.5 --kv-cache-dtype mxfp8)."""
+        layer_ids = [3, 7, 3, 7]
+        scale_ptrs = [0xA000, 0xA100, 0xB000, 0xB100]
+        scale_lens = [4096] * 4
+        scale_item_lens = [256] * 4
+
+        from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
+
+        for pool_cls, extra_attrs in (
+            (
+                MHATokenToKVPoolMXFP8,
+                {
+                    "_mha_buffer_info": lambda: SimpleNamespace(
+                        scales=SimpleNamespace(layout=KVScaleLayout.MXFP8_INTERLEAVED)
+                    ),
+                },
+            ),
+            (
+                MHATokenToKVPool,
+                {
+                    "k_scale_buffer": [object(), object()],
+                    "_mha_buffer_info": lambda: SimpleNamespace(
+                        scales=SimpleNamespace(layout=KVScaleLayout.TOKEN)
+                    ),
+                },
+            ),
+        ):
+            with self.subTest(full_pool=pool_cls.__name__):
+                full_pool = object.__new__(pool_cls)
+                full_pool.get_kv_scale_buf_infos = lambda: (
+                    list(scale_ptrs),
+                    list(scale_lens),
+                    list(scale_item_lens),
+                )
+                for attr, val in extra_attrs.items():
+                    setattr(full_pool, attr, val)
+
+                hybrid = _hybrid_pool(full_pool, use_dsa=False)
+                hybrid.get_kv_layer_ids = lambda: list(layer_ids)
+                allocator = SimpleNamespace(
+                    storage=None, state=None, get_kvcache=lambda: hybrid
+                )
+                storage = StaticKVStorage(None, allocator, num_hidden_layers=8)
+                kv_args = KVArgs()
+                setup_state_kv_args(kv_args, storage, total_kv_layers=8)
+
+                self.assertEqual(
+                    kv_args.state_types, [StateType.MAMBA, StateType.BLOCK_SCALE]
+                )
+                self.assertEqual(kv_args.state_data_ptrs[1], scale_ptrs)
+                self.assertEqual(kv_args.state_data_lens[1], scale_lens)
+                self.assertEqual(kv_args.state_item_lens[1], scale_item_lens)
+                self.assertEqual(kv_args.state_layer_ids[1], layer_ids)
 
 
 if __name__ == "__main__":

@@ -1216,6 +1216,14 @@ def _static_state_entries(
                 slice_outer_counts,
                 layer_ids,
             )
+            if isinstance(
+                token_to_kv_pool, HybridLinearKVPool
+            ) and registers_plain_block_scales(owner_view):
+                add(
+                    StateType.BLOCK_SCALE,
+                    *owner_view.get_kv_scale_buf_infos(),
+                    layer_ids=token_to_kv_pool.get_kv_layer_ids(),
+                )
             # Hybrid DSA pools keep their index cache and kpool tail in the
             # full-attention sub-pool rather than in the Mamba state above.
             if getattr(token_to_kv_pool, "use_dsa", False):
