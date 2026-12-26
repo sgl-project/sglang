@@ -590,7 +590,12 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
     assert conv_state.ndim == 3 and conv_state.shape[1] == qkv_dim
     assert conv_weight.ndim == 2 and conv_weight.shape[0] == qkv_dim
     assert conv_state.shape[2] >= conv_weight.shape[1] - 1
-    assert conv_state_indices.shape == (batch,)
+    assert conv_state_indices.shape == (batch,), (
+        f"GDN fused decode got {batch} token rows but conv_state_indices has shape "
+        f"{tuple(conv_state_indices.shape)}; the decode token count must equal the "
+        f"batch size (a generation request reaching an embedding server can cause "
+        f"this, see sgl-project/sglang#61178)"
+    )
     assert conv_state_indices.dtype in (torch.int32, torch.int64)
     assert all(
         t.device == mixed_qkvz.device

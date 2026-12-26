@@ -1780,9 +1780,14 @@ class Scheduler(
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
         # With nothing decoding there is no decode to protect, and waiting only
-        # idles the GPU between chunks. DP attention keeps the synchronized
+        # idles the GPU between chunks. A non-generation (embedding/reward)
+        # scheduler never decodes at all. DP attention keeps the synchronized
         # cadence because peer ranks may still be decoding.
-        nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
+        nothing_decodes = (
+            not self.is_generation
+            or running_batch.is_empty()
+            or running_batch.is_prefill_only
+        )
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
             nothing_decodes and not self.require_mlp_sync
         ):
@@ -5429,8 +5434,12 @@ class Scheduler(
             # Run prefill first if possible
             ret = new_batch
         else:
-            # Run decode (skip for prefill-only batches)
-            if not running_batch.is_empty() and not running_batch.is_prefill_only:
+            # Run decode (skip for prefill-only batches and non-generation servers)
+            if (
+                not running_batch.is_empty()
+                and not running_batch.is_prefill_only
+                and self.is_generation
+            ):
                 decode_batch = self.update_running_batch(running_batch)
                 ret = (
                     decode_batch

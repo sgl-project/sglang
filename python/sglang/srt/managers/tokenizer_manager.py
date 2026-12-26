@@ -2338,6 +2338,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Please add `--is-embedding` when launching the server or try another model."
             )
 
+        # Validate generation requests on embedding/reward servers. Accepting one
+        # lets it decode (max_new_tokens > 0 -> is_prefill_only False), but the
+        # embedding branch of Scheduler.run_batch never resets batch.input_ids
+        # after prefill, so decode reuses the prompt-length input_ids and the
+        # hybrid GDN fused decode path crashes on
+        # `assert conv_state_indices.shape == (batch,)` (#61178).
+        if isinstance(obj, GenerateReqInput) and not self.is_generation:
+            raise ValueError(
+                "This model does not support generation requests. It is served as "
+                "an embedding model (--is-embedding); use /encode or /v1/embeddings "
+                "instead, or launch a generation model for /generate."
+            )
+
         # Validate Matryoshka embeddings
         if isinstance(obj, EmbeddingReqInput):
             self._validate_for_matryoshka_dim(obj)
