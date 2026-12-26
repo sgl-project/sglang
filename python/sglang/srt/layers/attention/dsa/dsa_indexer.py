@@ -121,7 +121,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
-from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95
+from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95, use_aiter_gfx942
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
@@ -180,6 +180,7 @@ _use_aiter = use_aiter()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = use_aiter_gfx942()
 _is_gfx1250_supported = is_gfx1250_supported()
 # Whether the aiter preshuffle paged-MQA path (page_size=64 + Preshuffle=True +
 # KVBlockSize=64) can be used. Falls back to the legacy page_size=1 / KVBlockSize=1
@@ -197,7 +198,7 @@ if _is_xpu:
 
 if _use_aiter:
     from aiter.ops.cache import indexer_k_quant_and_cache
-if _is_gfx95_supported:
+if _is_gfx95_supported or _use_aiter_gfx942:
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
 from sglang.srt.layers import deep_gemm_wrapper
@@ -216,6 +217,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner import get_is_capture_mode
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
     from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
         MLUDSAIndexerMetadata,
     )
@@ -428,13 +430,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             config is not None
             and getattr(config, "index_k_norm_type", "layer") == "rms"
         )
-        aiter_fused_fp8_requested = (
+        self.use_aiter_fused_fp8_writer = (
             _is_hip
             and _use_aiter
-            and not envs.SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER.get()
-        )
-        self.use_aiter_fused_fp8_writer = (
-            aiter_fused_fp8_requested
             and not self.skip_rope
             and not index_k_uses_rmsnorm
             and fused_fp8_writer_geometry_supported(
@@ -527,16 +525,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ):
             self.use_aiter_fused_fp8_writer = False
             self.k_norm = LayerNorm(self.head_dim, dtype=torch.bfloat16)
-        if (
-            aiter_fused_fp8_requested
-            and not self.use_aiter_fused_fp8_writer
-            and envs.SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER.is_set()
-        ):
-            logger.warning(
-                "SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER=0 but unsupported; "
-                "using the legacy ROCm indexer writer"
-            )
-        elif self.use_aiter_fused_fp8_writer:
+        if self.use_aiter_fused_fp8_writer:
             self._fused_fp8_rope_cache_key = None
             self._fused_fp8_cos_cache = None
             self._fused_fp8_sin_cache = None
@@ -2567,6 +2556,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
                     tp_split, row_hi - row_lo, self.index_topk, device
                 )
+            elif _use_aiter_gfx942:
+                # as gfx950's, with the buffer held to a byte bound
+                gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
+                    tp_split,
+                    row_hi - row_lo,
+                    self.index_topk,
+                    device,
+                    out=topk_result[:q_offset],
+                    max_bytes=dsa_indexer_hip.TP_SPLIT_GATHER_MAX_BYTES,
+                )
             else:
                 dst = torch.empty(
                     (row_hi - row_lo, self.index_topk), device=device, dtype=torch.int32
@@ -2692,7 +2691,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dcp_all_gather_rows_(topk_dst, row_per, row_slot)
             if topk_dst is not topk_result:
                 topk_result[:q_offset] = topk_dst[:q_offset]
-        if tp_split is not None and tp_split.gather and _use_aiter_gfx95:
+        if (
+            tp_split is not None
+            and tp_split.gather
+            and (_use_aiter_gfx95 or _use_aiter_gfx942)
+        ):
             dsa_indexer_hip.tp_split_gather_topk(
                 tp_split, gather_buf, topk_result[:q_offset]
             )
@@ -2885,12 +2888,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return _IndexerTpSplit(
                 group, shard_q_bounds[rank], shard_q_bounds[rank + 1], sizes, False
             )
-        if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
-            return None
-        # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
-        if (get_is_capture_mode() and not _is_gfx95_supported) or (
-            torch.cuda.is_current_stream_capturing()
+        if (
+            not (_is_cuda or _is_gfx95_supported or _use_aiter_gfx942)
+            or self.tp_split_min_rows is None
         ):
+            return None
+        # Breakable-graph replay (gfx950, gfx942) keeps the capture mode on,
+        # while this runs eagerly.
+        if (
+            get_is_capture_mode() and not (_is_gfx95_supported or _use_aiter_gfx942)
+        ) or torch.cuda.is_current_stream_capturing():
             return None
         group = get_parallel().attn_tp_group
         tp = group.world_size
@@ -2901,7 +2908,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # the top-k gather is all_gatherv, which runs on PyNCCL only; aiter's
             # (dsa_indexer_hip.tp_split_gather_topk) does not need it
             or (
-                not _use_aiter_gfx95
+                not (_use_aiter_gfx95 or _use_aiter_gfx942)
                 and (group.pynccl_comm is None or not group.pynccl_comm.available)
             )
         ):
@@ -3196,6 +3203,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         layer_id: int,
         return_indices: bool = True,
         use_cuda_graph: bool = True,
+        # Stored only by the ROCm NoPE prologue's fused FP4 front.
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ) -> Optional[torch.Tensor]:
         # A padded eager IDLE rank has no real requests and therefore no valid
         # DSA page-table rows to index. Return invalid rows with the physical DP
@@ -3320,7 +3329,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
         ):
             q_fp8, weights = self.rocm_nope_prologue.forward(
-                self, x, q_lora, forward_batch, layer_id, act_quant
+                self, x, q_lora, forward_batch, layer_id, act_quant, mla_rows=mla_rows
             )
         elif is_graph_dsa_split_op_surface(forward_batch):
             # Prefill under PCG/BCG (including CP) runs the whole indexer as one eager,

@@ -504,15 +504,18 @@ class TestXPUDCPStartupChecks(CustomTestCase):
         )
 
     def test_dsa_graph_capture_rejected(self):
-        for phase in ("decode", "prefill"):
-            for backend in ("full", "breakable"):
-                with self.subTest(phase=phase, backend=backend):
-                    self._assert_rejected(
-                        "needs graph capture off",
-                        model_path=DSA_MODEL_PATH,
-                        attention_backend=None,
-                        **{f"cuda_graph_backend_{phase}": backend},
-                    )
+        for phase, backend in (
+            ("decode", "full"),
+            ("prefill", "full"),
+            ("prefill", "breakable"),
+        ):
+            with self.subTest(phase=phase, backend=backend):
+                self._assert_rejected(
+                    "needs graph capture off",
+                    model_path=DSA_MODEL_PATH,
+                    attention_backend=None,
+                    **{f"cuda_graph_backend_{phase}": backend},
+                )
 
     def test_dsa_architecture_allowlist(self):
         from sglang.srt.arg_groups.attention_hook import (

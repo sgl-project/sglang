@@ -26,7 +26,7 @@ class TestDisaggregationNixlDcpDecode(
     prefill_tp_size = 2
     decode_tp_size = 2
     decode_base_gpu_id = 2
-    decode_dcp_size = 2
+    extra_xpu_decode_args = ("--dcp-size", "2")
     min_xpu_device_count = 4
     capture_per_side_logs = True
 

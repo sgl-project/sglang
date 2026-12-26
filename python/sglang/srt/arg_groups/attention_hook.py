@@ -39,6 +39,7 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_attention_backend_compatibility,
     handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
+    handle_xpu_attention_backend_compatibility,
 )
 from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
@@ -222,6 +223,20 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
 
     attn_tp_size = attn_tp_size_of(view)
     if is_dsa:
+        # The dsa backend is outside handle_xpu_attention_backend_compatibility,
+        # so drop the default decode graph here; an explicit one is refused.
+        if (
+            view.cuda_graph_config.decode.backend != Backend.DISABLED
+            and (Phase.DECODE, "backend") not in server_args._cuda_graph_config_locked
+        ):
+            declare_resolution(
+                server_args,
+                "_check_xpu_dcp",
+                cuda_graph_config=with_phase(
+                    view.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                ),
+            )
+            view = resolved_view(server_args)
         _check_xpu_dcp_dsa(view, model_config)
     elif use_mla_backend(server_args):
         _check_xpu_dcp_mla(view, model_config, attn_tp_size, dcp_size)
@@ -377,6 +392,7 @@ def handle_attention_backend_compatibility(server_args: Any):
         _check_xpu_dcp(server_args, model_config)
 
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
+    handle_xpu_attention_backend_compatibility(server_args)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 

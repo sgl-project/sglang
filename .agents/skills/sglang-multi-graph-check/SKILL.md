@@ -1,6 +1,6 @@
 ---
 name: sglang-multi-graph-check
-description: Investigate SGLang CUDA-graph lifetime and replay correctness for a serving configuration, including multiple graphs or variants sharing buffers, or inspect and re-judge archived graph-check runs. Use for explicit graph-lifetime or multi-graph investigations, not ordinary code reviews, routine benchmarks or general serving debugging.
+description: Investigate CUDA-graph lifetime, multi-graph shared-buffer replay, or archived graph runs.
 ---
 
 # SGLang multi-graph check

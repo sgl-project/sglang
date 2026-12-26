@@ -18,7 +18,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     BatchTokenizedEmbeddingReqInput,
     MMInputsProcessError,
@@ -142,7 +141,9 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
 
     def test_mixed_requests_reject_bad_pixels_before_vision(self):
         """#26751: grayscale/RGBA patch width must not kill a healthy encoder."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPatchEmbedder
+        from sglang.srt.models.gemma_common.gemma4_vision import (
+            Gemma4VisionPatchEmbedder,
+        )
 
         projection = Gemma4VisionPatchEmbedder(
             SimpleNamespace(
@@ -197,7 +198,7 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
 
     def test_patch_count_must_fill_the_pooling_kernel(self):
         """The Gemma 4 pooler raises unless patches are a multiple of k**2."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPooler
+        from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionPooler
 
         pooler = Gemma4VisionPooler(SimpleNamespace(hidden_size=8))
         for patches in (2, 6):
@@ -395,11 +396,7 @@ class TestShmPointerFailureCleanup(CustomTestCase):
 
 
 class TestModelSpecificDataShmWrap(CustomTestCase):
-    """The opt-in SHM wrap of ``model_specific_data`` (crop tiles).
-
-    The switch is read in the tokenizer process only; the scheduler detects
-    pointers by type, so a request wrapped here is always unwrapped there.
-    """
+    """The processor declares whether crop tiles can travel through SHM."""
 
     def setUp(self):
         from sglang.srt.managers import mm_utils
@@ -410,9 +407,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.addCleanup(self._restore)
         mm_utils._is_default_tensor_transport = False
         self.enterContext(get_context().override_server_args(skip_tokenizer_init=False))
-
-    def _gate(self, enabled):
-        self.enterContext(envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.override(enabled))
 
     def _restore(self):
         self.mm_utils._is_default_tensor_transport = self._saved_default
@@ -450,8 +444,15 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         obj = SimpleNamespace(mm_inputs=output_cls(mm_items=[item]))
         return self.mm_utils.wrap_shm_features(obj)
 
-    def test_wraps_only_large_tensors_when_enabled(self):
-        self._gate(True)
+    def test_default_processor_keeps_model_data_inline(self):
+        item = self._item()
+        tensor = torch.ones((1024, 1024))
+        item.set("big", tensor)
+        self._wrap(item, MultimodalProcessorOutput)
+        self._track(item)
+        self.assertTrue(torch.equal(item.model_specific_data["big"], tensor))
+
+    def test_ocr_wraps_only_large_tensors(self):
         item = self._item()
         item.set("tiny", torch.zeros(16))  # 64 bytes, below the threshold
         tiny = item.model_specific_data["tiny"]
@@ -465,7 +466,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertEqual(small.shape, item.model_specific_data["images_crop"].shape)
 
     def test_has_shm_features_sees_the_wrapped_crop(self):
-        self._gate(True)
         item = self._item()
         item.set("big", torch.zeros((1024, 1024)))
 
@@ -476,7 +476,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertTrue(self.mm_utils.has_shm_features([self._req(item)]))
 
     def test_copy_shares_the_dict_so_wrap_must_not_mutate_in_place(self):
-        self._gate(True)
         item = self._item()
         item.set("big", torch.zeros((1024, 1024)))
         clone = copy.copy(item)
@@ -495,7 +494,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         )
 
     def test_discard_releases_the_crop_segment(self):
-        self._gate(True)
         item = self._item()
         item.set("big", torch.zeros((1024, 1024)))
         self._wrap(item)
@@ -509,7 +507,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
 
     def test_placeholder_crop_ships_as_a_shape_only_view(self):
         """A crop-free page publishes no segment and no bulk bytes."""
-        self._gate(True)
         item = MultimodalDataItem(modality=Modality.IMAGE)
         item.set("feature", torch.zeros(1))
         item.set("images_crop", torch.zeros((1, 1, 3, 1024, 1024)))
@@ -584,7 +581,6 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertLess(media_crop.untyped_storage().nbytes(), 1024)
 
     def test_real_crops_are_not_treated_as_placeholders(self):
-        self._gate(True)
         item = MultimodalDataItem(modality=Modality.IMAGE)
         item.set("feature", torch.zeros(1))
         item.set("images_crop", torch.rand((1, 4, 3, 640, 640)))
@@ -640,8 +636,8 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features"
@@ -673,8 +669,8 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features",
