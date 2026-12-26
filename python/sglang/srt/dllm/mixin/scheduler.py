@@ -114,6 +114,7 @@ class SchedulerDllmMixin:
         self: Scheduler,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
+        num_waiting_uncached_tokens: Optional[int] = None,
     ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
@@ -131,6 +132,7 @@ class SchedulerDllmMixin:
                 prefill_stats=batch.prefill_stats,
                 can_run_cuda_graph=result.can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
+                num_waiting_uncached_tokens=num_waiting_uncached_tokens,
             )
             return
 
@@ -227,6 +229,7 @@ class SchedulerDllmMixin:
             prefill_stats=batch.prefill_stats,
             can_run_cuda_graph=result.can_run_cuda_graph,
             dp_cooperation_info=batch.dp_cooperation_info,
+            num_waiting_uncached_tokens=num_waiting_uncached_tokens,
         )
 
     def _finish_dllm_request_if_needed(
