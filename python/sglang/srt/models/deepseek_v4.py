@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import itertools
 import logging
 import time
 from array import array
@@ -231,13 +232,16 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
+    num_image_tokens,
     unpack_patches,
 )
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
     get_lora,
+    get_mm,
     get_parallel,
     get_platform,
     should_skip_vision_tower,
@@ -5223,6 +5227,9 @@ class DeepseekV4ForCausalLM(
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+        self.use_data_parallel = (
+            self.vision is not None and get_mm().mm_enable_dp_encoder
+        )
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5339,7 +5346,46 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
+        # Attention TP ranks see the same items, so all of them enter the all-gather.
+        if (
+            self.use_data_parallel
+            and len(items) > 1
+            and get_parallel().attn_tp_size > 1
+        ):
+            return self._get_image_feature_dp(items)
+        return self._encode_spans(items)
 
+    def _get_image_feature_dp(self, items):
+        parallel = get_parallel()
+        r = self.config.vision_downsample_ratio
+        grids = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
+        lengths = [
+            num_image_tokens((h + r - 1) // r, (w + r - 1) // r) for h, w in grids
+        ]
+        order, counts, _ = get_dp_encoder_lb_assignment(
+            sizes=[h * w for h, w in grids], num_gpus=parallel.attn_tp_size
+        )
+        bounds = [0, *itertools.accumulate(counts)]
+        shards = [order[a:b] for a, b in itertools.pairwise(bounds)]
+        capacity = max(sum(lengths[i] for i in shard) for shard in shards)
+        local = self.image_start.new_empty((capacity, self.config.hidden_size))
+        row = 0
+        for span in self._encode_spans(
+            [items[i] for i in shards[parallel.attn_tp_rank]]
+        ):
+            local[row : row + len(span)] = span
+            row += len(span)
+        gathered = parallel.attn_tp_group.all_gather(local, dim=0)
+        # The embedding cache clones what it keeps, so views are enough here.
+        spans = [None] * len(items)
+        for owner, shard in enumerate(shards):
+            row = owner * capacity
+            for i in shard:
+                spans[i] = gathered[row : row + lengths[i]]
+                row += lengths[i]
+        return spans
+
+    def _encode_spans(self, items):
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
         for item in items:
