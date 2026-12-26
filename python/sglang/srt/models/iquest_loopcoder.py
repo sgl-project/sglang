@@ -319,8 +319,6 @@ class IQuestLoopCoderModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
 
-        self.loop_plan = build_iquest_loop_plan(config)
-
         # Gate projections for Loop 2+ (one per layer)
         head_dim = config.hidden_size // config.num_attention_heads
         gate_projections = make_layers(
@@ -339,7 +337,7 @@ class IQuestLoopCoderModel(nn.Module):
             self.start_layer, self.end_layer = 0, config.num_hidden_layers
             self.gate_projections = gate_projections
 
-        layers = make_layers(
+        self.layers = make_layers(
             config.num_hidden_layers,
             lambda idx, prefix: LoopCoderDecoderLayer(
                 config=config,
@@ -348,14 +346,8 @@ class IQuestLoopCoderModel(nn.Module):
                 prefix=prefix,
             ),
             prefix=add_prefix("layers", prefix),
+            loop_plan=build_iquest_loop_plan(config),
         )
-        if isinstance(layers, tuple):
-            self.start_layer, self.end_layer, self.layers = layers
-        else:
-            self.start_layer, self.end_layer = 0, config.num_hidden_layers
-            self.layers = layers
-
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
         self,
@@ -369,14 +361,17 @@ class IQuestLoopCoderModel(nn.Module):
         else:
             hidden_states = self.embed_tokens(input_ids)
 
-        for visits in self.loop_plan.passes:
-            for visit in visits:
-                layer_id = visit.layer_id
-                gate_proj = self.gate_projections[layer_id] if visit.pass_idx else None
-                hidden_states = self.layers[layer_id](
-                    positions, hidden_states, forward_batch, visit.pass_idx, gate_proj
-                )
+        def run_layer(layer, visit, hidden_states):
+            gate_proj = (
+                self.gate_projections[visit.layer_id] if visit.pass_idx else None
+            )
+            return layer(
+                positions, hidden_states, forward_batch, visit.pass_idx, gate_proj
+            )
 
+        hidden_states = self.layers.run_loop(
+            hidden_states, forward_batch=forward_batch, run_layer=run_layer
+        )
         hidden_states = self.norm(hidden_states)
         return hidden_states
 
