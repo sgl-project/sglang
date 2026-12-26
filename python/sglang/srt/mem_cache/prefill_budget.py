@@ -324,11 +324,13 @@ class PrefillBudget:
     def remaining_window_tokens(self):
         return 0
 
-    def has_capacity(self) -> bool:
+    def has_capacity(self, *, projected: bool = False) -> bool:
         if is_cp_sharded_padded():
             # CP can reuse padding in already reserved pages when fresh capacity is zero.
-            return self.remaining_total >= 0 and self.remaining_current >= 0
-        return self.remaining_total > 0 and self.remaining_current > 0
+            return (
+                projected or self.remaining_total >= 0
+            ) and self.remaining_current >= 0
+        return (projected or self.remaining_total > 0) and self.remaining_current > 0
 
     def request_state_slots(self, req) -> int:
         if not self.has_state_slots:
@@ -414,10 +416,12 @@ class PrefillBudget:
     def state_slots_exhausted(self) -> bool:
         return not self.state_slots_fit(1)
 
-    def admits_more(self) -> bool:
+    def admits_more(self, *, projected: bool = False) -> bool:
         """Whether the pass may admit another request: capacity remains
         (`has_capacity`) and a state slot is left (`state_slots_exhausted`)."""
-        return self.has_capacity() and not self.state_slots_exhausted()
+        return (
+            self.has_capacity(projected=projected) and not self.state_slots_exhausted()
+        )
 
     def state_slots_fit(self, state_slots: int) -> bool:
         if not self.has_state_slots:
@@ -762,11 +766,17 @@ class SWAPrefillBudget(PrefillBudget):
             return False, None
         return True, min(chunk_limit, cap)
 
-    def has_capacity(self) -> bool:
+    def has_capacity(self, *, projected: bool = False) -> bool:
         if is_cp_sharded_padded():
             # CP can reuse padding in already reserved SWA pages with zero fresh capacity.
-            return super().has_capacity() and self.remaining_window_tokens >= 0
-        return super().has_capacity() and self.remaining_window_tokens > 0
+            return (
+                super().has_capacity(projected=projected)
+                and self.remaining_window_tokens >= 0
+            )
+        return (
+            super().has_capacity(projected=projected)
+            and self.remaining_window_tokens > 0
+        )
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
         available_tokens = int(self.remaining_total)
@@ -1259,8 +1269,8 @@ class ChainPrefillBudget(PrefillBudget):
             now=True,
         )
 
-    def has_capacity(self) -> bool:
-        return self._fits(0, self._no_window_tokens())
+    def has_capacity(self, *, projected: bool = False) -> bool:
+        return self._fits(0, self._no_window_tokens(), now=projected)
 
     def state_slots_fit(self, state_slots: int) -> bool:
         return not self.has_state_slots or self._fits(
@@ -1270,8 +1280,8 @@ class ChainPrefillBudget(PrefillBudget):
     def state_slots_exhausted(self) -> bool:
         return not self.state_slots_fit(1)
 
-    def admits_more(self) -> bool:
-        return self._one_memory_state(super().admits_more)
+    def admits_more(self, *, projected: bool = False) -> bool:
+        return self._one_memory_state(super().admits_more, projected=projected)
 
     def check_prefill(self, **request) -> tuple[bool, int | None]:
         return self._one_memory_state(self._check_prefill, **request)

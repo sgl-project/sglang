@@ -38,8 +38,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     TreeLock,
 )
-from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, match_kv_cache
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite, WindowRetirement
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.page_interleave import PageShardSpec
 from sglang.srt.mem_cache.prefill_budget import (
     ChainPrefillBudget,
@@ -51,6 +53,7 @@ from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
@@ -65,6 +68,7 @@ from sglang.srt.session.streaming_session import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.tree_slots import tree_slots_of
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
     largest_take,
@@ -2527,6 +2531,277 @@ class TestPrefillAdder(CustomTestCase):
                     ),
                     never_fits,
                 )
+
+    def _build_real_prefix_cache(self, *, kind: str, pool_size: int):
+        allocator = TokenToKVPoolAllocator(
+            size=pool_size,
+            dtype=torch.int64,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        req_pool = ReqToTokenPool(
+            size=16,
+            row_width=1024,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=req_pool,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
+        )
+        if kind == "radix":
+            cache = RadixCache(params)
+        else:
+            with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("python"):
+                cache = UnifiedRadixCache(params)
+        return allocator, req_pool, cache
+
+    @staticmethod
+    def _make_real_req(
+        rid: str,
+        input_ids: list[int],
+        *,
+        max_new_tokens: int,
+        output_len: int = 0,
+        ignore_eos: bool = False,
+    ) -> Req:
+        req = Req(
+            rid=rid,
+            origin_input_text="",
+            origin_input_ids=array("q", input_ids),
+            sampling_params=SamplingParams(
+                max_new_tokens=max_new_tokens, ignore_eos=ignore_eos
+            ),
+        )
+        req.output_ids = array("q", [0] * output_len)
+        req.refresh_fill_ids()
+        return req
+
+    @staticmethod
+    def _alloc_req_kv(
+        req: Req,
+        *,
+        allocator: TokenToKVPoolAllocator,
+        req_pool: ReqToTokenPool,
+        total_len: int,
+    ) -> None:
+        slot = req_pool.alloc([req])[0]
+        kv_indices = allocator.alloc(total_len)
+        assert kv_indices is not None
+        req_pool.write((slot, slice(0, total_len)), kv_indices)
+        req.kv = ReqKvInfo(req_pool_idx=slot, kv_allocated_len=total_len)
+
+    def test_projected_reopen_admits_shared_prefix_siblings_and_guards_peak(self):
+        """Projected reopen admits multiple shared-prefix siblings when staggered
+        decode peaks fit, refuses siblings whose newly pinned prefix or decode
+        peak exceeds current room, keeps unbounded requests upfront, and does not
+        start a new chunk when remaining_total is non-positive."""
+        clip = prefill_admission.CLIP_MAX_NEW_TOKENS
+        shared_prefix = list(range(100, 700))
+        evict_prefix = list(range(10_000, 10_300))
+
+        for kind in ("radix", "unified"):
+            with self.subTest(cache=kind):
+                allocator, req_pool, cache = self._build_real_prefix_cache(
+                    kind=kind, pool_size=2450
+                )
+                leader = self._make_real_req(
+                    "leader",
+                    [*shared_prefix, *range(9000, 9010)],
+                    max_new_tokens=300,
+                    output_len=250,
+                )
+                self._alloc_req_kv(
+                    leader, allocator=allocator, req_pool=req_pool, total_len=860
+                )
+                leader.extend_end = 610
+                self.assertEqual(cache.prefix_publish_version, 0)
+                checkpoint_kv_cache(leader, cache)
+                self.assertEqual(cache.prefix_publish_version, 1)
+                # Re-checkpointing the same span publishes nothing new.
+                checkpoint_kv_cache(leader, cache)
+                self.assertEqual(cache.prefix_publish_version, 1)
+
+                # Publish an unlocked evictable prefix (300 tokens).
+                evict_pub = self._make_real_req(
+                    "evict_pub", evict_prefix, max_new_tokens=10
+                )
+                self._alloc_req_kv(
+                    evict_pub, allocator=allocator, req_pool=req_pool, total_len=300
+                )
+                evict_pub.extend_end = 300
+                checkpoint_kv_cache(evict_pub, cache)
+                cache.unlock(evict_pub.lock)
+                evict_pub.lock = None
+                req_pool.free(evict_pub)
+                self.assertEqual(cache.prefix_publish_version, 2)
+                self.assertEqual(cache.evictable_size(), 300)
+
+                # Staggered running batch leaving 510 free+evictable (210 free + 300 evictable)
+                # and remaining_total = 510 - 570 = -60 at ratio=1.0.
+                running = [leader]
+                for idx, (prompt_len, out_len) in enumerate(
+                    ((100, 260), (100, 200), (100, 140), (100, 80))
+                ):
+                    base = 20_000 + idx * 500
+                    bg = self._make_real_req(
+                        f"bg{idx}",
+                        list(range(base, base + prompt_len)),
+                        max_new_tokens=300,
+                        output_len=out_len,
+                    )
+                    self._alloc_req_kv(
+                        bg,
+                        allocator=allocator,
+                        req_pool=req_pool,
+                        total_len=prompt_len + out_len,
+                    )
+                    bg.last_node = cache.root_node_handle()
+                    running.append(bg)
+                # Consume 300 tokens to leave exactly 210 free + 300 evictable = 510.
+                self.assertIsNotNone(allocator.alloc(0))
+                # Total allocated so far: 860 + 300 + 360 + 300 + 240 + 180 = 2240.
+                self.assertEqual(allocator.available_size(), 210)
+                running_batch = ScheduleBatch(reqs=running)
+
+                def new_adder(
+                    *, project_all_decodes: bool, rem_chunk_tokens: int = 512
+                ):
+                    return PrefillAdder(
+                        page_size=1,
+                        tree_cache=cache,
+                        token_to_kv_pool_allocator=allocator,
+                        running_batch=running_batch,
+                        new_token_ratio=1.0,
+                        rem_input_tokens=4096,
+                        rem_chunk_tokens=rem_chunk_tokens,
+                        project_all_decodes=project_all_decodes,
+                    )
+
+                sib1 = self._make_real_req(
+                    "sib1", [*shared_prefix, *range(30_000, 30_010)], max_new_tokens=80
+                )
+                sib2 = self._make_real_req(
+                    "sib2", [*shared_prefix, *range(31_000, 31_010)], max_new_tokens=80
+                )
+                # Non-projected ratio=1.0 refuses sib1 (remaining_total = -60 <= 0).
+                normal_adder = new_adder(project_all_decodes=False)
+                with cache.prefill_scan(
+                    normal_adder.memory_budget, num_candidates=1
+                ) as scan:
+                    with scan.match(sib1) as scope:
+                        res = normal_adder.add_one_req(
+                            sib1,
+                            match=scope,
+                            has_chunked_req=False,
+                            truncation_align_size=None,
+                        )
+                self.assertFalse(res.admitted)
+                self.assertEqual(res.scan_verdict, AddReqResult.NO_TOKEN)
+
+                # Projected reopen admits BOTH siblings in one pass.
+                proj_adder = new_adder(project_all_decodes=True)
+                with cache.prefill_scan(
+                    proj_adder.memory_budget, num_candidates=2
+                ) as scan:
+                    for sib in (sib1, sib2):
+                        with scan.match(sib) as scope:
+                            res = proj_adder.add_one_req(
+                                sib,
+                                match=scope,
+                                has_chunked_req=False,
+                                truncation_align_size=None,
+                            )
+                        self.assertTrue(res.admitted)
+                        self.assertEqual(res.scan_verdict, AddReqResult.CONTINUE)
+                self.assertEqual(proj_adder.can_run_list, [sib1, sib2])
+                for sib in (sib1, sib2):
+                    cache.unlock(sib.lock)
+                    sib.lock = None
+
+                # Pinning the 300-token evictable prefix drops remaining_current from 510 to 210,
+                # below the staggered decode peak (287), so sib_pin must be refused.
+                sib_pin = self._make_real_req(
+                    "sib_pin",
+                    [*evict_prefix, *range(32_000, 32_010)],
+                    max_new_tokens=80,
+                )
+                pin_adder = new_adder(project_all_decodes=True)
+                with cache.prefill_scan(
+                    pin_adder.memory_budget, num_candidates=1
+                ) as scan:
+                    with scan.match(sib_pin) as scope:
+                        res = pin_adder.add_one_req(
+                            sib_pin,
+                            match=scope,
+                            has_chunked_req=False,
+                            truncation_align_size=None,
+                        )
+                self.assertFalse(res.admitted)
+                self.assertEqual(res.scan_verdict, AddReqResult.NO_TOKEN)
+
+                # A sibling exceeding chunk_limit when remaining_total <= 0 must not start
+                # a new chunk that would park on the next pass.
+                sib_chunked = self._make_real_req(
+                    "sib_chunked",
+                    [*shared_prefix, *range(33_000, 33_016)],
+                    max_new_tokens=80,
+                )
+                chunk_adder = new_adder(project_all_decodes=True, rem_chunk_tokens=8)
+                with cache.prefill_scan(
+                    chunk_adder.memory_budget, num_candidates=1
+                ) as scan:
+                    with scan.match(sib_chunked) as scope:
+                        res = chunk_adder.add_one_req(
+                            sib_chunked,
+                            match=scope,
+                            has_chunked_req=False,
+                            truncation_align_size=None,
+                        )
+                self.assertFalse(res.admitted)
+                self.assertEqual(res.scan_verdict, AddReqResult.NO_TOKEN)
+
+                # A running request with tokens_left > CLIP_MAX_NEW_TOKENS is charged upfront
+                # instead of falsely freeing KV at CLIP_MAX_NEW_TOKENS.
+                bg_unbounded = self._make_real_req(
+                    "bg_unbounded",
+                    list(range(40_000, 40_100)),
+                    max_new_tokens=clip + 500,
+                    output_len=10,
+                )
+                bg_unbounded.last_node = cache.root_node_handle()
+                unbounded_batch = ScheduleBatch(reqs=[*running, bg_unbounded])
+                unbounded_adder = PrefillAdder(
+                    page_size=1,
+                    tree_cache=cache,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=unbounded_batch,
+                    new_token_ratio=1.0,
+                    rem_input_tokens=4096,
+                    rem_chunk_tokens=512,
+                    project_all_decodes=True,
+                )
+                sib_after = self._make_real_req(
+                    "sib_after",
+                    [*shared_prefix, *range(34_000, 34_010)],
+                    max_new_tokens=80,
+                )
+                with cache.prefill_scan(
+                    unbounded_adder.memory_budget, num_candidates=1
+                ) as scan:
+                    with scan.match(sib_after) as scope:
+                        res = unbounded_adder.add_one_req(
+                            sib_after,
+                            match=scope,
+                            has_chunked_req=False,
+                            truncation_align_size=None,
+                        )
+                self.assertFalse(res.admitted)
+                self.assertEqual(res.scan_verdict, AddReqResult.NO_TOKEN)
 
 
 if __name__ == "__main__":

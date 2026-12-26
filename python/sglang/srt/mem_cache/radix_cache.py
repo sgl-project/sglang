@@ -619,9 +619,11 @@ class RadixCache(BasePrefixCache):
             if window_evict_floor > 0
             else None
         )
-        radix_key, _, _ = self._insert_cache(
+        radix_key, _, existing_prefix_len = self._insert_cache(
             req, token_ids, key_limit=key_limit, split_prompt=True
         )
+        if len(radix_key) > existing_prefix_len:
+            self.prefix_publish_version += 1
 
         # The prefix indices could be updated, reuse it
         match_result = self.match_prefix(MatchPrefixParams(key=radix_key))
