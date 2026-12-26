@@ -1896,6 +1896,16 @@ class TritonAttnBackend(AttentionBackend):
             return output, lse
         return output
 
+    def _kv_descales(self, layer: RadixAttention, q: torch.Tensor):
+        # The pool divides K/V by the layer's KV-cache scales only when it casts
+        # them to its own dtype (e.g. FP8), so a cache in q's dtype is unscaled.
+        # The MLA path divides K by its scale itself before storing it.
+        if layer.k_scale is None or layer.v_scale is None:
+            return 1.0, 1.0
+        if not self.use_mla and self.token_to_kv_pool.dtype == q.dtype:
+            return 1.0, 1.0
+        return layer.k_scale_float, layer.v_scale_float
+
     def get_fused_kv_write_buffers(self, layer, forward_batch):
         """Where save_kv_cache would store this layer's K/V rows, for a prologue that
         stores them itself (ROCm); None on CUDA, as the base backend."""
@@ -2204,12 +2214,7 @@ class TritonAttnBackend(AttentionBackend):
                 "Block-bidirectional attention requires causal full-attention layers."
             )
 
-        if layer.k_scale is not None and layer.v_scale is not None:
-            k_descale = layer.k_scale_float
-            v_descale = layer.v_scale_float
-        else:
-            k_descale = 1.0
-            v_descale = 1.0
+        k_descale, v_descale = self._kv_descales(layer, q)
 
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
         # GQA-packed sliding-window kernel; reads the strided q/k/v directly.
@@ -2681,12 +2686,7 @@ class TritonAttnBackend(AttentionBackend):
         kv_indices = self.forward_metadata.kv_indices
         max_extend_len = self.forward_metadata.max_extend_len
 
-        if layer.k_scale is not None and layer.v_scale is not None:
-            k_descale = layer.k_scale_float
-            v_descale = layer.v_scale_float
-        else:
-            k_descale = 1.0
-            v_descale = 1.0
+        k_descale, v_descale = self._kv_descales(layer, q)
 
         k_buffer = self.kv_layers.read(layer.layer_id).key()
         v_buffer = self.kv_layers.read(layer.layer_id).value()
@@ -2916,12 +2916,7 @@ class TritonAttnBackend(AttentionBackend):
         # Convert prefix_lens to int32 for the kernel
         prefix_lens = prefix_lens.to(torch.int32)
 
-        if layer.k_scale is not None and layer.v_scale is not None:
-            k_descale = layer.k_scale_float
-            v_descale = layer.v_scale_float
-        else:
-            k_descale = 1.0
-            v_descale = 1.0
+        k_descale, v_descale = self._kv_descales(layer, q)
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
         if _is_hip:
@@ -3071,12 +3066,7 @@ class TritonAttnBackend(AttentionBackend):
                 return_lse,
             )
 
-        if layer.k_scale is not None and layer.v_scale is not None:
-            k_descale = layer.k_scale_float
-            v_descale = layer.v_scale_float
-        else:
-            k_descale = 1.0
-            v_descale = 1.0
+        k_descale, v_descale = self._kv_descales(layer, q)
 
         # Select the correctly-sized attn_logits buffer for this layer.
         # The triton kernel's // Lv stride trick requires attn_logits.shape[-1]
