@@ -196,7 +196,13 @@ _EXPORTS: dict[str, str] = {
     "timestep_embedding": "modulate.timestep_embedding_jit",
     "fused_temb_table_slices": "modulate.wan_temb_table_slices_triton",
     # Rotary embeddings and the QK-norm chains fused around them
+    "can_use_nomas_img_qk_norm_rope_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "can_use_nomas_qkv_norm_rope_pack_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "can_use_nomas_txt_qk_norm_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
+    "nomas_img_qk_norm_rope_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "nomas_qkv_norm_rope_pack_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
+    "nomas_txt_qk_norm_bitexact": "rope.nomas_dit_qk_norm_rope_bitexact",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
     "hunyuan_qkv_rope_pack": "rope.hunyuan_qkv_pack_triton",
     "joint_qkv_cat": "layout.joint_qkv_cat_triton",

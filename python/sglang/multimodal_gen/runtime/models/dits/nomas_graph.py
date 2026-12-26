@@ -32,9 +32,13 @@ class _SegmentPrediction(nn.Module):
         return self._attend(q, k, v, self.layer_indices[id(layer_cache)])
 
     @eager_on_graph(
-        output_factory=lambda self, q, k, v, *_: torch.empty_like(
-            q.transpose(1, 2), memory_format=torch.contiguous_format
-        ).transpose(1, 2)
+        output_factory=lambda self, q, k, v, *_: (
+            torch.empty_like(q, memory_format=torch.contiguous_format)
+            if self.model.attention_backend == "fa3"
+            else torch.empty_like(
+                q.transpose(1, 2), memory_format=torch.contiguous_format
+            ).transpose(1, 2)
+        )
     )
     def _attend(self, q, k, v, layer_index):
         attention, cache = self.attention.get()
