@@ -2413,6 +2413,7 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
+                keep_cpu_rows=forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(),
             )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:

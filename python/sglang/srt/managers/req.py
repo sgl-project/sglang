@@ -187,6 +187,8 @@ class ReqKvInfo:
     # past cache_protected_len at the tree's slots, freeing its own (or could
     # not tell); False only once an insert reported that it did not.
     row_rebound: Optional[bool] = None
+    # Exclusive end of the prefix deduplicated by the latest insert.
+    rebound_end: int = 0
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -332,12 +334,14 @@ class ReqKvInfo:
         cache_protected_len the row then names the tree's slots."""
         self.cache_inserted_len = max(self.cache_inserted_len, length)
         rebound = matched_len is None or matched_len > self.cache_protected_len
+        self.rebound_end = matched_len if rebound and matched_len is not None else 0
         self.row_rebound = bool(self.row_rebound) or rebound
 
     def clear_tree_prefix(self) -> None:
         """The tree owns none of the row and the request inserted none of it."""
         self.cache_protected_len = 0
         self.cache_inserted_len = 0
+        self.rebound_end = 0
 
     def shield_window_prefill(self, extend_end: int) -> None:
         """Prefill-aware windows: no window evicts [0, extend_end)."""
@@ -680,6 +684,7 @@ class Req(ReqDllmMixin):
         # capture routed experts
         self.return_routed_experts = return_routed_experts
         self.routed_experts_start_len = routed_experts_start_len
+        self.recomputed_routes: Optional[Tuple[int, torch.Tensor]] = None
         self.routed_experts: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, topk)
         )
@@ -1797,6 +1802,7 @@ class Req(ReqDllmMixin):
 
         self.prefix_len = 0
         self.routed_experts = None
+        self.recomputed_routes = None
         self.indexer_topk = None
         self.last_node = None
         self.session_cut = None

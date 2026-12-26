@@ -23,8 +23,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_resources
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
@@ -304,6 +305,70 @@ def _process_prefill(processor, batch, result):
         ),
     ):
         processor.process_batch_result_prefill(batch, result)
+
+
+class TestPrefillRoutedExperts(CustomTestCase):
+    def test_recomputed_routes_survive_slot_reuse(self):
+        """A repeated prompt returns its own recomputed routes after KV dedup,
+        even if another row was skipped and decode recycled the old slot."""
+        processor = _make_processor(self)
+        pool = SimpleNamespace(req_to_token=torch.tensor([[0, 1, 4, 5, 6]]))
+        processor = replace(processor, req_to_token_pool=pool)
+        params = SamplingParams(max_new_tokens=2)
+        params.normalize(None)
+        req = Req(
+            rid="repeat",
+            origin_input_text="",
+            origin_input_ids=[1, 2, 3, 4],
+            sampling_params=params,
+            return_routed_experts=True,
+            routed_experts_start_len=2,
+        )
+        req.kv.req_pool_idx = 0
+        req.prefix_len, req.extend_end = 1, 4
+        req.kv.protect_prefix(1)
+        req.kv.set_row_len(4)
+
+        # Only the first two recomputed rows match the old prompt.
+        def checkpoint(req, *, up_to):
+            req.kv.record_insert(up_to, matched_len=3)
+            pool.req_to_token[0, 1:3] = torch.tensor([2, 3])
+            req.kv.protect_prefix(up_to)
+
+        processor.tree_cache.checkpoint = checkpoint
+        other = _PrefillReq(rid="left", return_hidden_states=False)
+        processor = replace(processor, still_in_batch=lambda r: r is req)
+        batch, result = _prefill_batch_and_result(
+            [other, req],
+            CaptureHiddenMode.NULL,
+            None,
+            chunked_req=None,
+            next_tokens=[0, 5],
+        )
+        batch.return_hidden_states = False
+        batch.prefix_lens, batch.extend_lens, batch.extend_num_tokens = (
+            [0, 1],
+            [2, 3],
+            5,
+        )
+        capturer = BaseTopkCapturer(
+            9, 5, 1, 1, "cpu", "test", False, allocate_host_cache=False
+        )
+        host = torch.full((9, 1, 1), 87, dtype=torch.int32)
+        capturer.host_cache = SimpleNamespace(buffer=host)
+        rows = torch.tensor([10, 11, 113, 114, 115], dtype=torch.int32).view(5, 1, 1)
+        result.routed_experts_output = TopkCaptureOutput(
+            torch.tensor([7, 8, 1, 4, 5]), rows, capturer.host_cache
+        )
+        with get_resources().override(experts_capturer=capturer):
+            processor.process_batch_result_prefill(batch, result)
+            rows.fill_(-1)
+            pool.req_to_token[0, 4] = 4
+            host[4] = 42
+            req.output_ids.append(6)
+            processor._maybe_collect_routed_experts(req)
+        self.assertEqual(req.routed_experts.flatten().tolist(), [114, 115, 42])
+        self.assertEqual(host[3].item(), 87)
 
 
 class TestPrefillHiddenStateOffsets(CustomTestCase):
