@@ -101,6 +101,30 @@ pub(super) fn with_cached_tokens(mut item: ResponseItem, cached: u32) -> Respons
     item
 }
 
+/// `item` carrying speculative-decoding `request_stats` differentiated by `index`.
+pub(super) fn with_spec_stats(mut item: ResponseItem, index: usize) -> ResponseItem {
+    use crate::message::response::{ChunkExtras, RequestStats};
+
+    if let ResponseItem::Frame(output) | ResponseItem::Done(output) = &mut item {
+        let stats = serde_json::json!({
+            "spec_accept_rate": 0.5,
+            "spec_accept_length": 2.0,
+            "spec_cap_length": (index + 1) as f64,
+            "spec_block_accept_length": index as f64 + 0.5,
+            "spec_num_correct_drafts": 1,
+            "spec_num_proposed_drafts": 2,
+            "spec_verify_ct": 1,
+            "spec_correct_drafts_histogram": [0, 1],
+            "spec_cap_lens_histogram": [index, 1],
+        });
+        output
+            .extras
+            .get_or_insert_with(|| Box::new(ChunkExtras::default()))
+            .request_stats = Some(RequestStats(stats.as_object().unwrap().clone()));
+    }
+    item
+}
+
 /// A submitted legacy completion choice.
 pub(super) fn submitted(
     index: usize,

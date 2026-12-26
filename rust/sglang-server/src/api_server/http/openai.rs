@@ -374,5 +374,93 @@ fn batch_n_error(n: u64, cap: i64) -> Option<String> {
     exceeds.then(|| format!("n must be an integer in [1, {cap}], got {n}."))
 }
 
+const SPEC_METRIC_KEYS: [&str; 9] = [
+    "spec_accept_rate",
+    "spec_accept_length",
+    "spec_cap_length",
+    "spec_block_accept_length",
+    "spec_num_correct_drafts",
+    "spec_num_proposed_drafts",
+    "spec_verify_ct",
+    "spec_correct_drafts_histogram",
+    "spec_cap_lens_histogram",
+];
+
+/// Python `protocol.SpecTokensDetails`: per-choice speculative decoding
+/// statistics extracted from a finished request's `request_stats`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(super) struct SpecTokensDetails {
+    pub(super) spec_accept_rate: f64,
+    pub(super) spec_accept_length: f64,
+    pub(super) spec_cap_length: f64,
+    pub(super) spec_block_accept_length: f64,
+    pub(super) spec_num_correct_drafts: i64,
+    pub(super) spec_num_proposed_drafts: i64,
+    pub(super) spec_verify_ct: i64,
+    pub(super) spec_correct_drafts_histogram: Vec<i64>,
+    pub(super) spec_cap_lens_histogram: Vec<i64>,
+}
+
+/// Mirror Python `spec_tokens_details_from_meta_info`: returns `None` when the
+/// output carries none of the speculative decoding metric keys.
+pub(super) fn spec_tokens_details_from_output(output: &CoreOutput) -> Option<SpecTokensDetails> {
+    let stats = &output.extras.as_deref()?.request_stats.as_ref()?.0;
+    if !SPEC_METRIC_KEYS.iter().any(|&key| stats.contains_key(key)) {
+        return None;
+    }
+    let float = |key: &str| {
+        stats
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let int = |key: &str| {
+        stats
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
+    let histogram = |key: &str| {
+        stats
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().filter_map(serde_json::Value::as_i64).collect())
+            .unwrap_or_default()
+    };
+    Some(SpecTokensDetails {
+        spec_accept_rate: float("spec_accept_rate"),
+        spec_accept_length: float("spec_accept_length"),
+        spec_cap_length: float("spec_cap_length"),
+        spec_block_accept_length: float("spec_block_accept_length"),
+        spec_num_correct_drafts: int("spec_num_correct_drafts"),
+        spec_num_proposed_drafts: int("spec_num_proposed_drafts"),
+        spec_verify_ct: int("spec_verify_ct"),
+        spec_correct_drafts_histogram: histogram("spec_correct_drafts_histogram"),
+        spec_cap_lens_histogram: histogram("spec_cap_lens_histogram"),
+    })
+}
+
+/// Build the top-level `sglext` JSON object (`{"spec_tokens_details": ...}`)
+/// from per-choice details ordered by choice index, matching Python's
+/// `SglExt(spec_tokens_details=...)`: a list when `n > 1`, a single object
+/// otherwise, or `None` when no choice reported speculative decoding metrics.
+pub(super) fn sglext_spec_value(
+    details_by_choice: &[Option<SpecTokensDetails>],
+    multiple_samples: bool,
+) -> Option<serde_json::Value> {
+    let present: Vec<&SpecTokensDetails> = details_by_choice.iter().flatten().collect();
+    if present.is_empty() {
+        return None;
+    }
+    let spec_tokens_details = if multiple_samples {
+        serde_json::to_value(&present).expect("SpecTokensDetails serializes")
+    } else {
+        serde_json::to_value(present[0]).expect("SpecTokensDetails serializes")
+    };
+    Some(serde_json::json!({
+        "spec_tokens_details": spec_tokens_details,
+    }))
+}
+
 #[cfg(test)]
 pub(crate) mod test_utils;
