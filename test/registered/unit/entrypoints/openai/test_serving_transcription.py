@@ -515,5 +515,61 @@ class TestRealtimeTranscriptionSessionUpdates(CustomTestCase):
                 self.assertEqual(response["model"], expected_model)
 
 
+class TestRealtimeTranscriptionMalformedEvents(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def _run_events(self, payloads):
+        sent = []
+
+        class _WebSocket:
+            def __init__(self):
+                self._messages = [json.dumps(payload) for payload in payloads]
+
+            async def receive(self):
+                if self._messages:
+                    return {"type": "websocket.receive", "text": self._messages.pop(0)}
+                return {"type": "websocket.disconnect"}
+
+            async def send_text(self, text):
+                sent.append(json.loads(text))
+
+        connection = RealtimeConnection(
+            websocket=_WebSocket(),
+            tokenizer_manager=Mock(served_model_name="local-asr"),
+            adapter=Qwen3ASRAdapter(),
+        )
+        get_or_create_event_loop().run_until_complete(connection._run_loop())
+        return sent
+
+    def test_non_string_event_type_reports_error_and_keeps_session(self):
+        """A malformed event type produces an error event, not a closed session."""
+        sent = self._run_events([{"type": []}, {"type": "input_audio_buffer.clear"}])
+        self.assertEqual(
+            [event["type"] for event in sent],
+            ["error", "input_audio_buffer.cleared"],
+        )
+        self.assertEqual(sent[0]["error"]["code"], "unknown_event")
+        self.assertIsNone(sent[0]["error"]["event_id"])
+
+    def test_non_string_event_id_error_does_not_close_session(self):
+        """RealtimeError anchors event_id as a string; a non-string id must not fail."""
+        sent = self._run_events(
+            [
+                {"type": "input_audio_buffer.clear", "event_id": 123},
+                {"type": "input_audio_buffer.clear"},
+            ]
+        )
+        self.assertEqual(
+            [event["type"] for event in sent],
+            ["error", "input_audio_buffer.cleared"],
+        )
+        self.assertEqual(sent[0]["error"]["code"], "invalid_value")
+        self.assertEqual(sent[0]["error"]["param"], "event_id")
+        self.assertIsNone(sent[0]["error"]["event_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

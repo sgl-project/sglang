@@ -117,7 +117,10 @@ _CLIENT_EVENT_TYPES: Dict[str, type] = {
 def _parse_client_event(raw: Dict[str, Any]) -> Optional[BaseModel]:
     """Parse, returning None if type is unknown. Raises ValidationError on
     a malformed payload of a known type."""
-    cls = _CLIENT_EVENT_TYPES.get(raw.get("type"))
+    event_type = raw.get("type")
+    if not isinstance(event_type, str):
+        return None
+    cls = _CLIENT_EVENT_TYPES.get(event_type)
     if cls is None:
         return None
     return cls.model_validate(raw)
@@ -263,7 +266,11 @@ class RealtimeConnection:
                 )
                 continue
 
-            self._current_client_event_id = raw.get("event_id")
+            raw_event_id = raw.get("event_id")
+            # Error events echo event_id, which RealtimeError types as a string.
+            self._current_client_event_id = (
+                raw_event_id if isinstance(raw_event_id, str) else None
+            )
             try:
                 event = _parse_client_event(raw)
             except ValidationError as e:
