@@ -81,6 +81,41 @@ def test_window_mask_lets_a_chunk_read_only_its_past():
     assert torch.equal(layout.window_mask(kinds=kinds, chunks=chunks), expected)
 
 
+@pytest.mark.parametrize(
+    "major,fa4,backend,tile",
+    [
+        (10, True, "flash", (256, 128)),
+        (10, False, "flash", (128, 128)),
+        (10, True, "triton", (128, 128)),
+        (9, True, "flash", (128, 128)),
+    ],
+)
+def test_layout_mask_tile_fits_the_flex_kernel(monkeypatch, major, fa4, backend, tile):
+    """flash-attn-4 on sm_100 rejects a mask whose query tile is not a multiple of 256."""
+    build = layout.token_layout
+    monkeypatch.setattr(
+        layout, "token_layout", lambda **kw: build(**{**kw, "device": CPU})
+    )
+    monkeypatch.setattr(layers, "_upstream_fa4_available", lambda: fa4)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (major, 0))
+    mask = layout._layout_mask(
+        num_global=1, frames=2, tokens_per_frame=150, chunk_frames=1,
+        num_clean_frames=1, backend=backend, device=torch.device("cuda"),
+    )  # fmt: skip
+    assert mask.BLOCK_SIZE == tile
+
+
+def test_both_towers_build_their_mask_for_the_configured_backend(monkeypatch):
+    build, backends = layout._layout_mask, []
+    monkeypatch.setattr(
+        layout,
+        "_layout_mask",
+        lambda **kw: backends.append(kw["backend"]) or build(**kw),
+    )
+    _tiny_model(attention_backend="flash")(**_window_inputs(chunks=2))
+    assert backends == ["flash", "flash"]
+
+
 def test_expert_cross_mask_reads_clean_frames_before_its_chunk():
     # 2 chunks of 2 frames, 1 token per frame, 1 global token: KV is [global | clean 0 1 | noised 0 1 2 3].
     query_chunks = torch.tensor([0, 1])
