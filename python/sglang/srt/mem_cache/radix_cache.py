@@ -748,6 +748,8 @@ class RadixCache(BasePrefixCache):
             node = node.parent
         if not values:
             return self._empty_device_indices
+        if len(values) == 1 and values[0].is_contiguous():
+            return values[0]
         values.reverse()
         return torch.cat(values)
 
