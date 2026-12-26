@@ -473,5 +473,127 @@ def test_anima_modulation_reuse_respects_weight_epoch_and_budget():
             assert lookup(owner, owner.norms, embedded, temb) is None
 
 
+@torch.inference_mode()
+def test_sana_text_residual_replays_and_preserves_strides():
+    from sglang.kernels.kda_kernels import residual_gate_add_jit as rga
+    from sglang.kernels.ops.diffusion import add_transposed_residual
+
+    x = torch.randn(1, 2240, 8199, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    y = torch.randn(x.shape, device=x.device, dtype=x.dtype)
+
+    def check(actual, a, b):
+        expected = a + b
+        assert expected.stride() == actual.stride()
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    with patch.object(
+        rga, "_residual_gate_add_transposed", wraps=rga._residual_gate_add_transposed
+    ) as impl:
+        check(add_transposed_residual(x, y), x, y)
+        assert impl.call_count == 1
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = add_transposed_residual(x, y)
+        for _ in range(2):
+            x.normal_()
+            y.normal_()
+            x[:, 0] = -0.0
+            y[:, 0] = -0.0
+            x[:, 1] = float("inf")
+            y[:, 1] = -float("inf")
+            graph.replay()
+            check(out, x, y)
+        impl.reset_mock()
+        for a, b in [
+            (x.contiguous(), y),
+            (x, y[..., 0:1]),
+            (x[:, :-1], y[:, :-1]),
+            (x, torch._neg_view(y)),
+        ]:
+            check(add_transposed_residual(a, b), a, b)
+        impl.assert_not_called()
+
+
+@torch.no_grad()
+def test_sana_packed_value_cast_replay():
+    from sglang.kernels.ops.diffusion import try_unpack_sana_value
+    from sglang.multimodal_gen.runtime.models.dits.sana_video import _value_fp32
+
+    n = 8199
+    qkv = torch.randn(1, n, 3, 20, 112, device="cuda", dtype=torch.bfloat16)
+    value = qkv[:, :, 2].permute(0, 2, 3, 1)
+
+    def check(actual):
+        ref = value.float()
+        assert actual.dtype == torch.float32 and actual.stride() == ref.stride()
+        assert torch.equal(actual.view(torch.int32), ref.view(torch.int32))
+
+    check(try_unpack_sana_value(value))
+    check(_value_fp32(value))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = try_unpack_sana_value(value)
+    qkv.normal_()
+    # Every BF16 bit pattern, including negative zero, subnormals and NaNs.
+    codes = torch.arange(32 * 2240, device="cuda", dtype=torch.int32).to(torch.int16)
+    qkv[:, :32, 2].view(torch.int16).copy_(codes.view(1, 32, 20, 112))
+    graph.replay()
+    check(result)
+
+    assert try_unpack_sana_value(value.contiguous()) is None
+    assert try_unpack_sana_value(value[..., :64]) is None
+    assert try_unpack_sana_value(value[:, :, :, ::2]) is None
+    assert try_unpack_sana_value(value.float()) is None
+    assert try_unpack_sana_value(torch._neg_view(value)) is None
+    with torch.enable_grad():
+        assert try_unpack_sana_value(value) is None
+        check(_value_fp32(value))
+
+
+@torch.inference_mode()
+def test_sana_context_scale_replay():
+    from sglang.kernels.ops.diffusion import try_sana_context_scale
+    from sglang.multimodal_gen.runtime.models.dits import sana_video
+
+    n = 8199
+    ctx = torch.randn(1, 20, 112, n, device="cuda", dtype=torch.float32)
+    scale = torch.randn(1, 20, 1, n, device="cuda", dtype=torch.bfloat16)
+
+    def check(out):
+        ref = torch.mul(ctx, scale, out=torch.empty_like(ctx, dtype=torch.bfloat16))
+        assert out.stride() == ref.stride()
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+    check(try_sana_context_scale(ctx, scale))
+    assert try_sana_context_scale(ctx[..., :-1], scale[..., :-1]) is None
+    assert try_sana_context_scale(ctx, scale[..., ::2]) is None
+    assert try_sana_context_scale(ctx, torch._neg_view(scale)) is None
+    # Include a signed zero, subnormal, rounding ties and non-finite values.
+    edge = torch.tensor(
+        [
+            -2147483648,
+            0x00010000,
+            0x3F808000,
+            0x3F818000,
+            0x7F7FFFFF,
+            0x7F800000,
+            0x7FA12345,
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    ).view(torch.float32)
+    g = torch.cuda.CUDAGraph()
+    with patch.object(torch, "mul", side_effect=AssertionError):
+        with torch.cuda.graph(g):
+            out = sana_video._normalize_attention_output(ctx, scale, torch.bfloat16)
+    for _ in range(2):
+        ctx.normal_()
+        scale.normal_()
+        ctx[..., : edge.numel()] = edge
+        scale[..., : edge.numel()] = 1
+        g.replay()
+        check(out)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -3,6 +3,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -19,6 +20,10 @@ namespace {
 
 constexpr uint32_t kBlockSize = 256;
 constexpr uint32_t kMaxGrid = 65535;
+constexpr uint32_t kSanaHeads = 20;
+constexpr uint32_t kSanaHeadDim = 112;
+constexpr uint32_t kSanaPairs = kSanaHeadDim / 2;
+constexpr uint32_t kSanaBlockSize = 4 * kSanaPairs;
 
 template <typename T>
 SGL_DEVICE device::AlignedVector<T, 2> rotate_pair(device::AlignedVector<T, 2> input, double cos, double sin) {
@@ -122,7 +127,7 @@ store_positive_rotated_pair(const T* input, T* positive, T* rotated, int64_t ind
   rotate_pair(pair, cos, sin).store(rotated, index);
 }
 
-template <typename T>
+template <typename T, bool ReuseCoefficients>
 __global__ void relu_interleaved_rope_fp64_kernel(
     T* __restrict__ q_out,
     T* __restrict__ k_out,
@@ -137,6 +142,23 @@ __global__ void relu_interleaved_rope_fp64_kernel(
     int64_t head_dim,
     T* __restrict__ positive_q,
     T* __restrict__ positive_k) {
+  if constexpr (ReuseCoefficients) {
+    // One token per block. Four heads fill seven warps and reuse the same
+    // coefficients across five groups. The grid bound keeps offsets in uint32_t.
+    constexpr uint32_t pairs_per_token = kSanaHeads * kSanaPairs;
+    static_assert(pairs_per_token % kSanaBlockSize == 0);
+    const uint32_t table_index = blockIdx.x * kSanaHeadDim + 2 * (threadIdx.x % kSanaPairs);
+    const double c = SGLANG_LDG(cos + table_index);
+    const double s = SGLANG_LDG(sin + table_index + 1);
+#pragma unroll 1
+    for (uint32_t offset = 0; offset < pairs_per_token; offset += kSanaBlockSize) {
+      const uint32_t index = blockIdx.x * pairs_per_token + offset + threadIdx.x;
+      store_positive_rotated_pair(q, positive_q, q_out, index, c, s);
+      store_positive_rotated_pair(k, positive_k, k_out, index, c, s);
+    }
+    return;
+  }
+
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t pair_index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; pair_index < num_pairs;
        pair_index += stride) {
@@ -240,12 +262,20 @@ struct InterleavedRopeFP64Kernel {
       }
     }
 
+#ifdef USE_ROCM
+    constexpr bool reuse = false;
+#else
+    const bool reuse = StoreRelu && batch_size == 1 && num_heads == kSanaHeads && head_dim == kSanaHeadDim &&
+                       seq_len >= 8192 && seq_len <= kMaxGrid &&
+                       runtime::get_sm_version(device.unwrap().device_id) == 103;
+#endif
     const int64_t num_pairs = q.numel() / 2;
     const int64_t pairs_per_head = head_dim / 2;
     const auto blocks =
         static_cast<uint32_t>(std::min<int64_t>(div_ceil(num_pairs, static_cast<int64_t>(kBlockSize)), kMaxGrid));
     auto launch = [&](auto kernel, auto... positive_outputs) {
-      LaunchKernel(blocks, kBlockSize, device.unwrap())(
+      LaunchKernel(
+          reuse ? static_cast<uint32_t>(seq_len) : blocks, reuse ? kSanaBlockSize : kBlockSize, device.unwrap())(
           kernel,
           static_cast<T*>(q_out.data_ptr()),
           static_cast<T*>(k_out.data_ptr()),
@@ -262,7 +292,7 @@ struct InterleavedRopeFP64Kernel {
     };
     if constexpr (StoreRelu) {
       launch(
-          relu_interleaved_rope_fp64_kernel<T>,
+          reuse ? relu_interleaved_rope_fp64_kernel<T, true> : relu_interleaved_rope_fp64_kernel<T, false>,
           static_cast<T*>(positive_q.data_ptr()),
           static_cast<T*>(positive_k.data_ptr()));
     } else {

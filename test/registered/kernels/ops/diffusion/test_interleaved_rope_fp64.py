@@ -116,6 +116,30 @@ def test_positive_qk_and_rotations(batch, seq_len, heads, dim):
     _assert_positive_and_rotated_bits(q, k, cos, sin)
 
 
+def test_positive_qk_sana_video_tokens():
+    q = torch.randn(1, 8193, 20, 112, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn_like(q)
+    cos = torch.randn(1, q.size(1), 1, q.size(3), dtype=torch.float64, device="cuda")
+    sin = torch.randn_like(cos)
+    _assert_positive_and_rotated_bits(q, k, cos, sin)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fused_relu_interleaved_rope_fp64(q, k, cos, sin)
+    q.normal_()
+    k.normal_()
+    cos.normal_()
+    sin.normal_()
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).short()
+    q.view(torch.int16).flatten()[:65536].copy_(bits)
+    k.view(torch.int16).flatten()[-65536:].copy_(bits.flip(0))
+    graph.replay()
+    pos = torch.relu(q), torch.relu(k)
+    expected = (*pos, *fused_interleaved_rope_fp64(*pos, cos, sin))
+    for actual, ref in zip(out, expected, strict=True):
+        assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+
+
 @pytest.mark.parametrize("scale", [1.0, 1e-300, 1e300])
 def test_interleaved_rope_fp64_special_values(scale: float) -> None:
     # All BF16 encodings exercise subnormals, signed zeros and nonfinite inputs.
