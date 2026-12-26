@@ -65,6 +65,19 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of queued requests. This option is ignored when using disaggregation-mode.",
     ] = None
+    max_queued_tokens: A[
+        Optional[int],
+        Arg(
+            help=(
+                "Limit queued input tokens, including cached tokens and excluding output tokens. "
+                "Priority scheduling may evict lower-priority requests to satisfy both "
+                "this limit and --max-queued-requests. Otherwise, excess requests fail "
+                "with status 503. Unlimited by default. Ignored in disaggregation mode."
+                + f"\n\n{human_readable_int.__doc__}"
+            ),
+            type_parser=human_readable_int,
+        ),
+    ] = None
     max_total_tokens: A[
         Optional[int],
         Arg(

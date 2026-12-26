@@ -6,6 +6,7 @@ import logging
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 from sglang.srt.managers.overlap_utils import resolve_forward_inputs
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -236,24 +237,25 @@ class UocrSchedulerRuntime:
             META_FORCED_TOKENS: [[n] for n in forced],
         }
 
-    def enqueue(
-        self,
-        waiting_queue: IndexedReqList,
-        req: Req,
-        *,
-        is_retracted: bool,
-    ) -> bool:
-        """queue a follow-up in reuse order, or keep it parked until its source finishes"""
+    def prepare_enqueue(self, req: Req, *, is_retracted: bool) -> bool:
+        """Restore a retracted window or park a follow-up until its source finishes.
+
+        Returns False when the request was parked and does not need a waiting slot yet.
+        """
         if is_retracted:
             self._reuse.on_retracted(req)
-        if not is_retracted and self._prefetch.park(req):
-            return False
+            return True
+        if isinstance(req.to_finish, FINISH_ABORT):
+            return True
+        return not self._prefetch.park(req)
+
+    def enqueue(self, waiting_queue: IndexedReqList, req: Req) -> None:
+        """Queue a ready window in reuse order."""
         move(
             [req],
             waiting_queue,
             at=self._reuse.queue_position(waiting_queue, req),
         )
-        return True
 
     def close(self) -> None:
         self._crop_transfer.close()
