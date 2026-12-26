@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from sglang.srt.configs.alice_ai import AliceAIConfig
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.falcon_h1 import FalconH1Config
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
@@ -160,6 +161,13 @@ def glm5_next_config(model_config: ModelConfig):
 
 
 def hybrid_kda_config(model_config: ModelConfig):
+    config = model_config.hf_config
+    if (
+        isinstance(config, AliceAIConfig)
+        and not model_config.is_draft_model
+        and config.linear_layer_ids
+    ):
+        return config
     return kimi_linear_config(model_config) or glm5_next_config(model_config)
 
 

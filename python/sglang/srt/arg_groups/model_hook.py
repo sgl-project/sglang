@@ -292,6 +292,13 @@ def handle_model_specific_adjustments(server_args: Any):
     validate_declarations(server_args, model_overrides)
     server_args._resolved_overrides.extend(model_overrides)
 
+    if model_arch == "AliceAIForCausalLM":
+        from sglang.srt.arg_groups.alice_ai_hook import (
+            apply_alice_ai_linear_attn_defaults,
+        )
+
+        apply_alice_ai_linear_attn_defaults(server_args)
+
     if model_arch in (
         "KimiLinearForCausalLM",
         "KimiK3ForConditionalGeneration",

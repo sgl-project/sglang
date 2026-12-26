@@ -1666,6 +1666,9 @@ class ModelConfig:
             self.hf_config.architectures[0] = "Qwen3NextForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
 
+        if is_draft_model and self.hf_config.architectures[0] == "AliceAIForCausalLM":
+            self.hf_config = self.hf_text_config = self.hf_config.get_nextn_config()
+
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"
