@@ -44,6 +44,7 @@ from sglang.srt.utils.device import (
 )
 
 if is_cuda():
+    from sglang.kernels.ops.speculative.row_argmax import div_argmax
     from sglang.srt.layers.sampling_renorm import (
         top_k_renorm_prob,
         top_p_renorm_prob,
@@ -1173,7 +1174,19 @@ def sampling_from_probs_torch(
             # but avoids multinomial's CPU-side philox offset bookkeeping and
             # distribution-validity assert that stall the decode critical path.
             q = torch.empty_like(probs, dtype=torch.float32).exponential_(1.0)
-            q.clamp_min_(torch.finfo(torch.float32).tiny)
+            tiny = torch.finfo(torch.float32).tiny
+            # Avoid writing full scores. Smaller inputs can regress on B300,
+            # and div_argmax uses int32 offsets.
+            if (
+                1 << 24 <= probs.numel() < 1 << 31
+                and probs.is_cuda
+                and is_cuda()
+                and probs.dtype == torch.float32
+                and probs.ndim == 2
+                and probs.is_contiguous()
+            ):
+                return div_argmax(probs, q, divisor_min=tiny).to(torch.int32)
+            q.clamp_min_(tiny)
             sampled_index = (probs.float() / q).argmax(dim=-1, keepdim=True)
         else:
             sampled_index = torch.multinomial(probs, num_samples=1)
