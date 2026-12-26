@@ -641,6 +641,24 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg);
 
+bool use_fp8_brgemm();
+
+template <typename out_t, bool per_tensor_act, bool grouped_weight>
+void tinygemm_kernel(
+    const at::Float8_e4m3fn* a,
+    const at::Float8_e4m3fn* b,
+    out_t* out,
+    float* buffer,
+    float* partial,
+    const float* a_scales,
+    const float* b_scales,
+    const float* bias,
+    int64_t m,
+    int64_t k,
+    int64_t ldc,
+    int64_t block_k,
+    int64_t groups);
+
 enum class FP8ScaleMode {
   BlockWise,
   PerChannel,

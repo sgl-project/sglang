@@ -926,7 +926,18 @@ class DeepseekMLAForwardMixin:
                 q_nope_out = q_nope_out[:, :expected_m, :]
             elif self.w_kc.dtype == torch.float8_e4m3fn and not _is_sail:
                 # bmm_fp8 is a CUDA (flashinfer) kernel; XPU takes the bf16 upcast path.
-                if _is_cpu or _is_xpu:
+                if _is_cpu and self.w_kc.ndim == 5:
+                    q_nope_out = q_nope.new_empty(
+                        (self.num_local_heads, q_nope.shape[0], self.kv_lora_rank)
+                    )
+                    torch.ops.sgl_kernel.bmm_cpu(
+                        q_nope_out,
+                        q_nope.transpose(0, 1),
+                        self.w_kc,
+                        True,
+                        self.w_kc_scale,
+                    )
+                elif _is_cpu or _is_xpu:
                     q_nope_out = torch.bmm(
                         q_nope.to(torch.bfloat16).transpose(0, 1),
                         self.w_kc.to(torch.bfloat16) * self.w_scale,
@@ -1380,7 +1391,23 @@ class DeepseekMLAForwardMixin:
                 attn_bmm_output[:, :expected_m, :].transpose(0, 1).flatten(1, 2)
             )
         elif self.w_vc.dtype == torch.float8_e4m3fn and not _is_sail:
-            if _is_cpu or _is_xpu:
+            if _is_cpu and self.w_vc.ndim == 5:
+                attn_bmm_output = attn_output.new_empty(
+                    (
+                        self.num_local_heads,
+                        attn_output.shape[0],
+                        self.v_head_dim,
+                    )
+                )
+                torch.ops.sgl_kernel.bmm_cpu(
+                    attn_bmm_output,
+                    attn_output.transpose(0, 1),
+                    self.w_vc,
+                    True,
+                    self.w_vc_scale,
+                )
+                attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
+            elif _is_cpu or _is_xpu:
                 attn_bmm_output = torch.bmm(
                     attn_output.to(torch.bfloat16).transpose(0, 1),
                     self.w_vc.to(torch.bfloat16) * self.w_scale,

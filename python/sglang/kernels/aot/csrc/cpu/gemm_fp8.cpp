@@ -610,7 +610,7 @@ at::Tensor fp8_w8a16_scaled_mm_cpu(
       });
 }
 
-static bool use_fp8_brgemm() {
+bool use_fp8_brgemm() {
 #if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
   return CPU_DISPATCH_ISA([&] {
     if constexpr (isa == CpuIsa::AMX_FP8) {
@@ -627,8 +627,13 @@ static bool use_fp8_brgemm() {
 std::tuple<at::Tensor, at::Tensor> fp8_linear_prepack_cpu(
     at::Tensor& weight, const at::Tensor& scales, std::vector<int64_t> block_size, bool weight_only) {
   CHECK_INPUT(weight);
-  TORCH_CHECK(weight.dim() == 2 && weight.scalar_type() == at::kFloat8_e4m3fn, "Expected a 2D E4M3 weight");
-  const auto n = weight.size(0), k = weight.size(1);
+  TORCH_CHECK(
+      (weight.dim() == 2 || weight.dim() == 3) && weight.scalar_type() == at::kFloat8_e4m3fn,
+      "Expected a 2D or 3D E4M3 weight");
+  const bool batched = weight.dim() == 3;
+  const int64_t batch = batched ? weight.size(0) : 1;
+  const auto n = weight.size(-2), k = weight.size(-1);
+  TORCH_CHECK(!batched || block_size.empty(), "Batched FP8 weights require a per-tensor scale");
   TORCH_CHECK(n >= TILE_N && k > 0 && scales.is_cpu(), "Expected FP8 weight N >= 16, positive K and CPU scales");
   TORCH_CHECK(block_size.empty() || block_size.size() == 2, "Expected [block_n, block_k] or per-tensor scales");
   const int64_t group_n = block_size.empty() ? n : block_size[0];
@@ -650,11 +655,13 @@ std::tuple<at::Tensor, at::Tensor> fp8_linear_prepack_cpu(
 
   // Transpose whole VNNI4 lanes instead of copying four individual FP8 values.
   auto aligned = weight.storage_offset() % 4 == 0 ? weight : weight.clone();
-  auto packed = aligned.view(at::kInt).view({n / bn, bn, k / 4}).transpose(1, 2).contiguous();
+  auto packed = aligned.view(at::kInt).view({batch * (n / bn), bn, k / 4}).transpose(1, 2).contiguous();
+  auto packed_weight = packed.view(at::kFloat8_e4m3fn).view({batch, n / bn, k / bk, bk, bn});
+  if (batched) {
+    return {packed_weight, scales.to(at::kFloat).reshape({1}).expand({batch, n / bn, 1, bn}).contiguous()};
+  }
   auto rows = scales.to(at::kFloat).reshape({-1, groups}).repeat_interleave(std::min(group_n, n), 0).narrow(0, 0, n);
-  return {
-      packed.view(at::kFloat8_e4m3fn).view({n / bn, k / bk, bk, bn}),
-      rows.view({n / bn, bn, groups}).transpose(1, 2).contiguous()};
+  return {packed_weight.squeeze(0), rows.view({n / bn, bn, groups}).transpose(1, 2).contiguous()};
 }
 
 at::Tensor fp8_per_tensor_scaled_mm_cpu(
@@ -882,6 +889,43 @@ struct Fp8Input {
   int64_t cols;
 };
 
+template <typename out_dtype, bool per_tensor_act, bool grouped_weight>
+void tinygemm_fp8_w8a8(
+    const at::Float8_e4m3fn* a,
+    const at::Float8_e4m3fn* b,
+    out_dtype* out,
+    float* y_buf,
+    float* partial,
+    const float* a_scales,
+    const float* b_scales,
+    const float* bias,
+    int64_t m,
+    int64_t k,
+    int64_t ldc,
+    int64_t block_k,
+    int64_t groups) {
+  constexpr int act_quant_mode = per_tensor_act ? PER_TENSOR : PER_ROW;
+  constexpr int wei_quant_mode = grouped_weight ? PER_GROUP : PER_ROW;
+  constexpr int64_t block_n = BLOCK_N;
+  const int64_t kc = k / block_k;
+  const int64_t blocks_per_group = kc / groups;
+  std::memset(y_buf, 0, m * block_n * sizeof(float));
+  for (int64_t ki = 0; ki < kc; ++ki) {
+    const auto* scales_b = b_scales + ki / blocks_per_group * block_n;
+    const auto* a_block = a + ki * block_k;
+    const auto* b_block = b + ki * block_n * block_k;
+    at::native::cpublas::brgemm(m, block_n, block_k, k, block_n, block_n, false, a_block, b_block, partial, true);
+    if (ki + 2 < kc) {
+      _mm_prefetch(b_block + 2 * block_n * block_k, _MM_HINT_T0);
+      _mm_prefetch(a_block + 2 * block_k, _MM_HINT_T0);
+    }
+    _accumulate_result<true, block_n, act_quant_mode, wei_quant_mode>(
+        y_buf, partial, nullptr, scales_b, m, block_n, block_n);
+  }
+  store_out<out_dtype, block_n, act_quant_mode, wei_quant_mode>(
+      y_buf, out, m, ldc, a_scales, wei_quant_mode == PER_ROW ? b_scales : nullptr, bias);
+}
+
 template <typename out_dtype, int act_quant_mode, int wei_quant_mode>
 void _float8_linear_impl(
     Fp8Input input,
@@ -913,7 +957,6 @@ void _float8_linear_impl(
   TORCH_CHECK(K % num_groups == 0, "K should be divisible by num_groups");
   int64_t group_size = K / num_groups;
   TORCH_CHECK(group_size % block_k == 0, "Float8 linear: group_size should be divisible by block_k");
-  int64_t block_per_group = group_size / block_k;
 
   const auto* a_ptr = input.data;
   const float* a_scales_ptr = input.scales;
@@ -936,24 +979,23 @@ void _float8_linear_impl(
     alignas(64) float partial[block_m * block_n];
     loop_2d<at::Float8_e4m3fn>(mc0, mc1, nc0, nc1, block_n * K, [&](int64_t mci, int64_t nc, int64_t) {
       int64_t m_size = mci * block_m + block_m > M ? M - mci * block_m : block_m;
-      std::memset(y_buf, 0, m_size * block_n * sizeof(float));
-      for (int kci = 0; kci < Kc; ++kci) {
-        const auto* scales_b = b_scales_ptr + nc * block_n * num_groups + kci / block_per_group * block_n;
-        const auto* a = a_ptr + mci * block_m * K + kci * block_k;
-        const auto* b = b_ptr + (nc * Kc + kci) * block_n * block_k;
-        at::native::cpublas::brgemm(m_size, block_n, block_k, K, block_n, block_n, false, a, b, partial, true);
-        if (kci + 2 < Kc) {
-          _mm_prefetch(b + 2 * block_n * block_k, _MM_HINT_T0);
-          _mm_prefetch(a + 2 * block_k, _MM_HINT_T0);
-        }
-        _accumulate_result<true, block_n, act_quant_mode, wei_quant_mode>(
-            y_buf, partial, nullptr, scales_b, m_size, block_n, block_n);
-      }
       auto scales_a = a_scales_ptr + (act_quant_mode == PER_ROW ? mci * block_m : 0);
-      auto scales_b = wei_quant_mode == PER_ROW ? b_scales_ptr + nc * block_n : nullptr;
+      auto scales_b = b_scales_ptr + nc * block_n * num_groups;
       auto bias_data = bias_ptr ? bias_ptr + nc * block_n : nullptr;
-      store_out<out_dtype, block_n, act_quant_mode, wei_quant_mode>(
-          y_buf, c_ptr + mci * block_m * N + nc * block_n, m_size, N /*lda*/, scales_a, scales_b, bias_data);
+      tinygemm_fp8_w8a8<out_dtype, act_quant_mode == PER_TENSOR, wei_quant_mode == PER_GROUP>(
+          a_ptr + mci * block_m * K,
+          b_ptr + nc * K * block_n,
+          c_ptr + mci * block_m * N + nc * block_n,
+          y_buf,
+          partial,
+          scales_a,
+          scales_b,
+          bias_data,
+          m_size,
+          K,
+          N,
+          block_k,
+          num_groups);
     });
 
     at::native::cpublas::brgemm_release();
@@ -1035,6 +1077,44 @@ at::Tensor fp8_w8a8_gemm(
   return output;
 }
 }  // anonymous namespace
+
+template <typename out_t, bool per_tensor_act, bool grouped_weight>
+void tinygemm_kernel(
+    const at::Float8_e4m3fn* a,
+    const at::Float8_e4m3fn* b,
+    out_t* out,
+    float* buffer,
+    float* partial,
+    const float* a_scales,
+    const float* b_scales,
+    const float* bias,
+    int64_t m,
+    int64_t k,
+    int64_t ldc,
+    int64_t block_k,
+    int64_t groups) {
+  tinygemm_fp8_w8a8<out_t, per_tensor_act, grouped_weight>(
+      a, b, out, buffer, partial, a_scales, b_scales, bias, m, k, ldc, block_k, groups);
+}
+
+#define INSTANTIATE_TINYGEMM_FP8_W8A8_TEMPLATE(TYPE, GROUPED_WEIGHT) \
+  template void tinygemm_kernel<TYPE, false, GROUPED_WEIGHT>(        \
+      const at::Float8_e4m3fn* a,                                    \
+      const at::Float8_e4m3fn* b,                                    \
+      TYPE* out,                                                     \
+      float* buffer,                                                 \
+      float* partial,                                                \
+      const float* a_scales,                                         \
+      const float* b_scales,                                         \
+      const float* bias,                                             \
+      int64_t m,                                                     \
+      int64_t k,                                                     \
+      int64_t ldc,                                                   \
+      int64_t block_k,                                               \
+      int64_t groups)
+
+INSTANTIATE_TINYGEMM_FP8_W8A8_TEMPLATE(at::BFloat16, false);
+INSTANTIATE_TINYGEMM_FP8_W8A8_TEMPLATE(at::BFloat16, true);
 #endif
 
 at::Tensor fp8_scaled_mm_cpu(

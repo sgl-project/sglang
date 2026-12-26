@@ -2,6 +2,10 @@
 #include "gemm.h"
 #include "vec.h"
 
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
+#include "quant_fp8.h"
+#endif
+
 namespace {
 
 template <typename scalar_t, typename packed_t>
@@ -134,15 +138,111 @@ void bmm_kernel_impl(
   });
 }
 
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
+template <bool grouped>
+void bmm_fp8_w8a8(at::Tensor& out, const at::Tensor& input, const at::Tensor& weight, const at::Tensor& weight_scales) {
+  constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t B = input.size(0);
+  const int64_t M = input.size(1);
+  const int64_t K = input.size(2);
+  const int64_t NB = weight.size(1);
+  const int64_t N = NB * BLOCK_N;
+  const int64_t MB = div_up(M, BLOCK_M);
+  const int64_t groups = weight_scales.size(2);
+  const int64_t block_k = grouped ? weight.size(3) : K;
+  const int64_t mat1_strideB = input.stride(0);
+  const int64_t mat1_strideM = input.stride(1);
+  const int64_t out_strideB = out.stride(0);
+  const int64_t out_strideM = out.stride(1);
+
+  auto quant = at::empty({B, M, K}, input.options().dtype(at::kFloat8_e4m3fn));
+  auto input_scales = at::empty({B, M}, input.options().dtype(at::kFloat));
+  const auto* src = input.data_ptr<at::BFloat16>();
+  auto* a = quant.data_ptr<at::Float8_e4m3fn>();
+  auto* a_scales = input_scales.data_ptr<float>();
+  const auto* b = weight.data_ptr<at::Float8_e4m3fn>();
+  const auto* b_scales = weight_scales.data_ptr<float>();
+  auto* dst = out.data_ptr<at::BFloat16>();
+
+  at::parallel_for(0, B * M, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      quantize_row_fp8<CpuIsa::AMX_FP8>(
+          a + i * K, a_scales[i], src + (i / M) * mat1_strideB + (i % M) * mat1_strideM, K);
+    }
+  });
+  parallel_2d(B * MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+    alignas(64) float buffer[BLOCK_M * BLOCK_N];
+    alignas(64) float partial[BLOCK_M * BLOCK_N];
+    loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t) {
+      const int64_t bs = mb / MB;
+      const int64_t row = (mb % MB) * BLOCK_M;
+      const int64_t m = std::min(M - row, BLOCK_M);
+      tinygemm_kernel<at::BFloat16, false, grouped>(
+          a + (bs * M + row) * K,
+          b + (bs * N + nb * BLOCK_N) * K,
+          dst + bs * out_strideB + row * out_strideM + nb * BLOCK_N,
+          buffer,
+          partial,
+          a_scales + bs * M + row,
+          b_scales + (bs * NB + nb) * groups * BLOCK_N,
+          nullptr,
+          m,
+          K,
+          out_strideM,
+          block_k,
+          groups);
+    });
+    at::native::cpublas::brgemm_release();
+  });
+}
+#endif
+
 }  // anonymous namespace
 
 // mat1 : [B, M, K]
-// mat2 : [B, N, K] or [B, OC, IC]
+// mat2: 3D VNNI2 weights or 5D VNNI4 FP8 weights.
 // out  : [B, M, N]
-// scale: [] 0-dim tensor for per tensor quant
+// scale: scalar for W8A16 or packed 4D scales for FP8 W8A8.
 //
 void bmm_cpu(
     at::Tensor& out, at::Tensor& mat1, at::Tensor& mat2, bool is_vnni, const std::optional<at::Tensor>& scale) {
+  if (mat2.dim() == 5) {
+    TORCH_CHECK(use_fp8_brgemm(), "VNNI4 FP8 weights require AMX-FP8 and FP8 BRGEMM");
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
+    TORCH_CHECK(is_vnni, "FP8 W8A8 bmm requires prepacked weights.");
+    TORCH_CHECK(scale.has_value(), "FP8 W8A8 bmm requires packed weight scales.");
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(mat1);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(out);
+    CHECK_INPUT(mat2);
+    CHECK_INPUT(scale.value());
+    CHECK_DIM(3, out);
+    CHECK_DIM(3, mat1);
+    CHECK_DIM(4, scale.value());
+    TORCH_CHECK(mat1.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16);
+    TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn && scale->scalar_type() == at::kFloat);
+
+    const int64_t batch = mat1.size(0);
+    const int64_t rows = mat1.size(1);
+    const int64_t cols = mat2.size(1) * block_size_n();
+    const int64_t k = mat1.size(2);
+    const int64_t groups = scale->size(2);
+    TORCH_CHECK(
+        mat2.size(0) == batch && mat2.size(4) == block_size_n() && k > 0 && mat2.size(3) % 4 == 0 &&
+            mat2.size(2) * mat2.size(3) == k,
+        "FP8 W8A8 bmm: packed weight shape mismatch.");
+    TORCH_CHECK(
+        scale->size(0) == batch && scale->size(1) == mat2.size(1) && scale->size(3) == block_size_n() && groups > 0 &&
+            mat2.size(2) % groups == 0,
+        "FP8 W8A8 bmm: packed weight scale shape mismatch.");
+    TORCH_CHECK(
+        out.size(0) == batch && out.size(1) == rows && out.size(2) == cols, "FP8 W8A8 bmm: output shape mismatch.");
+
+    AT_DISPATCH_BOOL(groups > 1, grouped, [&] { bmm_fp8_w8a8<grouped>(out, mat1, mat2, *scale); });
+#endif
+    return;
+  }
+
   auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
 
   // input and out could be non-contiguous
