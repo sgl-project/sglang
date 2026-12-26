@@ -27,6 +27,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
+    restore_block_scale_ue8m0_for_deepgemm,
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
@@ -142,6 +143,14 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             )
             input_scale[:] = torch.finfo(torch.float32).min
             layer.register_parameter("input_scale", input_scale)
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.strategy == QuantizationStrategy.BLOCK:
+            restore_block_scale_ue8m0_for_deepgemm(
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                weight_block_size=self.weight_block_size,
+            )
 
     def process_weights_after_loading(self, layer) -> None:
         if _is_cpu:

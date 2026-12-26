@@ -1618,6 +1618,9 @@ class CompressedTensorsLinearMethod(SchemeLinearMethodMixin, LinearMethodBase):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        layer.scheme.restore_weights_before_loading(layer)
+
     def apply_into(
         self,
         layer: torch.nn.Module,

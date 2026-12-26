@@ -1609,6 +1609,12 @@ class ModelRunner:
                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
                 if w_vc is not None:
                     m.w_vc_qrep = gather_absorb_weight(w_vc)
+            m._derived_weight_cache_error = (
+                "Online weight updates are not supported with --dcp-replicate-q-proj: "
+                "replicated q_b_proj/w_kc/w_vc caches and captured CUDA graphs would "
+                "retain old weights. Restart with --no-dcp-replicate-q-proj to update "
+                "weights."
+            )
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",

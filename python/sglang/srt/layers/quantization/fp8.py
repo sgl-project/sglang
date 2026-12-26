@@ -90,6 +90,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
+    restore_block_scale_ue8m0_for_deepgemm,
     stage_deepgemm_ue8m0_scale,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
@@ -1438,6 +1439,12 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def restore_weights_before_loading(self, layer: Module) -> None:
         if not _is_cpu or not layer.cpu_fp8_packed:
+            if self.block_quant and not self.use_marlin:
+                restore_block_scale_ue8m0_for_deepgemm(
+                    weight=layer.weight,
+                    weight_scale=layer.weight_scale_inv,
+                    weight_block_size=self.weight_block_size,
+                )
             return
 
         # Filtered reloads also repack untouched layers, so invert both VNNI layouts.
