@@ -648,6 +648,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
         # fails; buffer-mode entries survive staging until the H2D ack.
+        # Direct linker entries track published tokens until first admission.
         self._storage_prefetch_hit_remaining_by_reqid: dict[
             CacheRequestHandle, int
         ] = {}
@@ -4199,16 +4200,32 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, remaining - credited_tokens, reason="device_covered"
             )
 
+    def track_linker_prefetch_admission(
+        self, request: CacheRequestHandle, start: int, num_tokens: int
+    ) -> None:
+        """Record a direct linker's published span until the scheduler picks it up."""
+        self.prefetch_loaded_tokens_by_reqid[request] = num_tokens
+        self.prefetch_loaded_storage_start_by_reqid[request] = start
+        if self.metrics_collector is not None:
+            # The scheduler can pop the span several passes before admission.
+            self._storage_prefetch_hit_remaining_by_reqid[request] = num_tokens
+
     def finish_storage_prefetch_admission(
         self, request: CacheRequestHandle, fulfilled_tokens: int, reason: Optional[str]
     ) -> None:
-        """Close the admission wait budget and resolve a cache-mode L3 hit.
+        """Close the admission wait budget and resolve a linker or cache-mode hit.
 
         Buffer mode resolves at the H2D completion ack instead, because its
         host allocation is transport staging rather than a resident L2 hit.
         """
         self._storage_prefetch_wait.pop(request, None)
-        if self.host_memory_mode == "cache":
+        if self.linker is not None and self.linker.load_mode == "prefetch":
+            published = self._storage_prefetch_hit_remaining_by_reqid.pop(request, 0)
+            if published and self.metrics_collector is not None:
+                self.metrics_collector.increment_linker_prefetch_admission_tokens(
+                    covered=fulfilled_tokens, uncovered=published - fulfilled_tokens
+                )
+        elif self.host_memory_mode == "cache":
             self._finish_storage_prefetch(request, fulfilled_tokens, reason)
 
     def discard_storage_prefetch_accounting(self, request: CacheRequestHandle) -> None:

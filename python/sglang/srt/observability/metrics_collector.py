@@ -2833,6 +2833,16 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         )
         for outcome in ("published", "stopped", "rejected", "released", "failed"):
             self.linker_prefetch_requests.labels(**labels, outcome=outcome)
+        self.linker_prefetch_admission_tokens = Counter(
+            name="sglang:linker_prefetch_admission_tokens_total",
+            documentation="Published linker prefetch tokens inside (covered) or "
+            "outside (uncovered) the cached prefix at first prefill admission. "
+            "Excludes dLLM requests, cancellations before admission and "
+            "retracted attempts.",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        for outcome in ("covered", "uncovered"):
+            self.linker_prefetch_admission_tokens.labels(**labels, outcome=outcome)
 
         # Same coarse boundaries as the backup histogram: downstream metrics
         # gateways with a fixed bucket preset drop series with other boundaries.
@@ -2886,6 +2896,15 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def increment_linker_prefetch_requests(self, outcome: str) -> None:
         self.linker_prefetch_requests.labels(**self.labels, outcome=outcome).inc()
+
+    def increment_linker_prefetch_admission_tokens(
+        self, *, covered: int, uncovered: int
+    ) -> None:
+        for outcome, count in (("covered", covered), ("uncovered", uncovered)):
+            if count > 0:
+                self.linker_prefetch_admission_tokens.labels(
+                    **self.labels, outcome=outcome
+                ).inc(count)
 
     def observe_linker_load_waits(
         self, forward_wait_seconds: Optional[float], finish_wait_seconds: float
