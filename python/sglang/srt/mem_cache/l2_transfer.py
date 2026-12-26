@@ -80,6 +80,154 @@ def controller_virtual_ids(
     return ids // dcp_size if dcp_size > 1 else ids
 
 
+def _aot_block_quota_override() -> int | None:
+    """Read SGLANG_HICACHE_BLOCK_QUOTA, matching sgl_kernel.kvcacheio's fallback."""
+    try:
+        quota = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
+    except ValueError:
+        return None
+    return quota if quota is not None and quota > 0 else None
+
+
+def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) -> int:
+    """CTA block quota one L2 transfer stream reserves for ``io_backend``.
+
+    Derived from the HiCache transfer kernel block quota constants without
+    triggering JIT builds so callers can reserve side-stream SMs before host
+    pools are constructed. ``direct`` uses copy-engine DMA and reserves 0 SMs.
+    """
+    if io_backend != "kernel":
+        return 0
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.kvcache.hicache import (
+        DEFAULT_BLOCK_QUOTA,
+        TMA_BLOCK_QUOTA,
+        hicache_block_quota_from_env,
+    )
+
+    arch = current_arch()
+    quota = TMA_BLOCK_QUOTA if arch.is_sm_at_least(9) else DEFAULT_BLOCK_QUOTA
+    aot_override = _aot_block_quota_override()
+    if aot_override is not None:
+        quota = max(quota, aot_override)
+    if is_load and arch.cuda is not None:
+        load_override = hicache_block_quota_from_env(
+            envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA
+        )
+        if load_override is not None:
+            # Keep at least the stock quota because MLA and page_unified
+            # host pools ignore SGLANG_HICACHE_LOAD_BLOCK_QUOTA.
+            quota = max(quota, load_override)
+    return quota
+
+
+def l2_transfer_side_stream_sms(
+    io_backend: str,
+    *,
+    enable_load: bool = True,
+    enable_backup: bool = True,
+) -> int:
+    """Total side-stream SMs needed by an ``L2TransferEngine`` for active directions."""
+    sms = 0
+    if enable_load:
+        sms += l2_transfer_stream_block_quota(io_backend, is_load=True)
+    if enable_backup:
+        sms += l2_transfer_stream_block_quota(io_backend, is_load=False)
+    return sms
+
+
+def register_l2_transfer_side_stream_sms() -> None:
+    """Reserve side-stream SMs for configured L2 KV transfer engines.
+
+    ``HiCacheController`` / ``L2TransferEngine`` are built after CUDA graph
+    capture, so persistent kernels (e.g. MegaMoE) need these reservations
+    registered before graph capture.
+    """
+    from sglang.srt.disaggregation.utils import decode_offloads_kvcache
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_memory,
+        get_parallel,
+        get_schedule,
+        reserve_side_stream_sms,
+    )
+
+    try:
+        memory = get_memory()
+    except ValueError:
+        # RuntimeContext may be unpublished in standalone unit tests.
+        return
+    io_backend = memory.hicache_io_backend
+    try:
+        disagg = get_disagg()
+        has_decode_offload = decode_offloads_kvcache()
+        has_host_pool_retraction = (
+            disagg.disaggregation_decode_retraction_backup == "host_pool"
+        )
+        has_decode_radix_cache = (
+            disagg.disaggregation_mode == "decode"
+            and disagg.disaggregation_decode_enable_radix_cache
+        )
+    except ValueError:
+        has_decode_offload = False
+        has_host_pool_retraction = False
+        has_decode_radix_cache = False
+    try:
+        runs_ahead = get_schedule().runs_ahead_of_forwards
+    except ValueError:
+        runs_ahead = True
+    try:
+        is_pp = get_parallel().pp_size > 1
+    except ValueError:
+        is_pp = False
+
+    if memory.enable_hierarchical_cache or (
+        has_host_pool_retraction and has_decode_radix_cache
+    ):
+        # Regular HiCache (or an active decode radix tree attached to a
+        # host-pool retraction controller) can overlap both H2D loads and async
+        # D2H write-backs with forward_stream. Host-pool retraction's fenced
+        # last-page D2H waits for forward_stream and the next forward waits for
+        # it (or the host syncs), so it never overlaps MegaMoE and needs no
+        # extra D2H quota.
+        reserve_side_stream_sms(
+            "l2_transfer",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=True, enable_backup=True
+            ),
+        )
+    elif has_host_pool_retraction and runs_ahead:
+        # Genuinely backup-only host-pool retraction (radix cache disabled)
+        # shares tree_cache.cache_controller. Earlier pages on
+        # device_to_host_stream can overlap an in-flight forward, whereas the
+        # fenced last-page copy is serialized between forwards. Under PP,
+        # move_resumed H2D restores can also overlap an in-flight microbatch
+        # forward, but both retraction directions cannot simultaneously overlap
+        # a forward (PP backups synchronize on the host, restore_kv_cache orders
+        # schedule_stream—hence any subsequent backup's start_event—behind the
+        # restore, and host-receive kernel restores run on forward_stream).
+        # Under PP=1 overlap, kernel restores are serialized with forward_stream.
+        backup_sms = l2_transfer_stream_block_quota(io_backend, is_load=False)
+        retraction_sms = (
+            max(
+                l2_transfer_stream_block_quota(io_backend, is_load=True),
+                backup_sms,
+            )
+            if is_pp
+            else backup_sms
+        )
+        reserve_side_stream_sms("l2_transfer", retraction_sms)
+    if has_decode_offload:
+        # DecodeKVCacheOffloadManager owns a separate HiCacheController that
+        # only submits async D2H writes.
+        reserve_side_stream_sms(
+            "l2_transfer_decode_offload",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=False, enable_backup=True
+            ),
+        )
+
+
 class L2TransferEngine:
     """Runs resolved device↔host transfers without owning cache state."""
 

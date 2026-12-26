@@ -103,7 +103,7 @@ def _sm_budget_context(current_num_sms: int, target_num_sms: int):
 
 def _get_ergo_mega_moe_buffer(
     module: ErgoMoEFeedForward,
-) -> tuple[SymmBuffer, tuple[int, int]]:
+) -> tuple[SymmBuffer, int]:
     # lazy: deep_gemm is an optional CUDA extension
     import deep_gemm
 
@@ -112,8 +112,12 @@ def _get_ergo_mega_moe_buffer(
     mma_type = _mega_moe_mma_type(experts)
     capacity = _ergo_mega_moe_capacity()
     current_num_sms = deep_gemm.get_num_sms()
-    target_num_sms = _mega_moe_target_num_sms(current_num_sms)
-    sm_budget = (current_num_sms, target_num_sms)
+    # Size the symmetric buffer without side-stream deductions so pre-pool
+    # allocation does not freeze the side-stream SM registry; forward_ergo_mega_moe
+    # applies the full launch-time cap when invoking the kernel.
+    buffer_num_sms = _mega_moe_target_num_sms(
+        current_num_sms, include_side_streams=False
+    )
     key = (
         id(group),
         experts.num_experts,
@@ -122,12 +126,12 @@ def _get_ergo_mega_moe_buffer(
         experts.hidden_size,
         experts.intermediate_size_per_partition,
         mma_type,
-        target_num_sms,
+        buffer_num_sms,
     )
     buffers = _symm_buffers()
     buf = buffers.get(key)
     if buf is not None:
-        return buf, sm_budget
+        return buf, current_num_sms
 
     check_mega_moe_num_experts(experts.num_experts, group.size())
     if torch.cuda.is_current_stream_capturing():
@@ -138,7 +142,7 @@ def _get_ergo_mega_moe_buffer(
     # lazy: deep_gemm is an optional CUDA extension
     from deep_gemm.mega import SymmBuffer
 
-    with _sm_budget_context(current_num_sms, target_num_sms):
+    with _sm_budget_context(current_num_sms, buffer_num_sms):
         buf = SymmBuffer(
             group,
             experts.num_experts,
@@ -159,7 +163,7 @@ def _get_ergo_mega_moe_buffer(
         )
         _destroy_mega_moe_localizer()
         _warm_up_kernels(module, buf)
-    return buf, sm_budget
+    return buf, current_num_sms
 
 
 def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
@@ -249,7 +253,8 @@ def forward_ergo_mega_moe(
         return hidden_states.new_empty((0, hidden))
     group = _ep_group()
     num_ranks, rank = group.size(), group.rank()
-    buf, sm_budget = _get_ergo_mega_moe_buffer(module)
+    buf, current_num_sms = _get_ergo_mega_moe_buffer(module)
+    sm_budget = (current_num_sms, _mega_moe_target_num_sms(current_num_sms))
     rows_per_rank = -(-num_tokens // num_ranks)
     capacity = buf.num_max_tokens_per_rank
     out = None
