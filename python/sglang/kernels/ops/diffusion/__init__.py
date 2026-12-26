@@ -225,6 +225,8 @@ _EXPORTS: dict[str, str] = {
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
+    "can_use_fused_wan_animate_interleaved_rope": "rope.wan_animate_interleaved_rope_triton",
+    "fused_wan_animate_interleaved_rope": "rope.wan_animate_interleaved_rope_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
@@ -561,6 +563,11 @@ _register(
     "fused_rope_rotate_half_bitexact", KernelBackend.TRITON, op="rope_rotate_half"
 )
 _register("flux3_video_qknorm_rope", KernelBackend.TRITON)
+_register(
+    "fused_wan_animate_interleaved_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+)
 for _op, _symbol in (
     ("interleaved_rope_fp64", "fused_interleaved_rope_fp64"),
     ("relu_interleaved_rope_fp64", "fused_relu_interleaved_rope_fp64"),

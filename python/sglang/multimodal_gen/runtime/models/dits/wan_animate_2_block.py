@@ -15,6 +15,12 @@ from typing import Any, Literal
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_fused_wan_animate_interleaved_rope,
+    fused_wan_animate_interleaved_rope,
+    tensors_equal,
+)
 from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
 )
@@ -26,6 +32,9 @@ from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
 )
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import WanTransformerBlock
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 # Eager flex_attention materializes the full [Q, KV] scores over the padded [gen | reference-video]
 # sequence (tens of GiB at video resolution); compiled, it is one fused kernel.
@@ -37,8 +46,12 @@ _flex_attention_compiled = torch.compile(
     backend="inductor",
 )
 
+_WAN_ANIMATE_INTERLEAVED_ROPE = BitExactFusionGate(
+    "Wan-Animate-2 fused interleaved RoPE", per_signature=True
+)
 
-def _apply_rope_interleaved(
+
+def _apply_rope_interleaved_eager(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
     """Interleaved (GPT-J style) RoPE, identical to ``_apply_rotary_emb(is_neox_style=False)``;
@@ -51,6 +64,25 @@ def _apply_rope_interleaved(
     o2 = x2 * cos + x1 * sin
     out = torch.stack([o1, o2], dim=-1).flatten(-2)
     return out.type_as(x)
+
+
+def _apply_rope_interleaved(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """Interleaved (GPT-J style) RoPE, identical to ``_apply_rotary_emb(is_neox_style=False)``;
+    ``x`` is ``[B, S, H, D]``, ``cos`` / ``sin`` are ``[S, D//2]`` fp32.
+
+    The fused one-launch kernel reproduces the eager fp32 rounding chain bit for
+    bit and is verified on first sight; any mismatch falls back to the eager chain."""
+    if can_use_fused_wan_animate_interleaved_rope(x, cos, sin):
+        return _WAN_ANIMATE_INTERLEAVED_ROPE.run(
+            lambda: fused_wan_animate_interleaved_rope(x, cos, sin),
+            lambda: _apply_rope_interleaved_eager(x, cos, sin),
+            sig=(x.shape, cos.shape, x.dtype),
+            equal=tensors_equal,
+            logger=logger,
+        )
+    return _apply_rope_interleaved_eager(x, cos, sin)
 
 
 def _score_mod_impl(
