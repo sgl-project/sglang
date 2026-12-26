@@ -1541,19 +1541,32 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
     def fused_kv_write_target(
-        self, layer: RadixAttention, forward_batch: ForwardBatch
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        allow_extend: bool = False,
     ) -> Optional[FusedKVWriteTarget]:
         mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
+        if not (
+            mode.is_decode()
+            or mode.is_target_verify()
+            or (allow_extend and mode.is_extend())
+        ):
             return None
-        if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
+        if (
+            is_cp_active(forward_batch)
+            or forward_batch.out_cache_loc is None
+            or self.is_nvfp4_kvcache
+            or self._layer_kv_dtype(layer) != torch.float8_e4m3fn
+        ):
             return None
         kv_dim = layer.tp_k_head_num * layer.head_dim
         if layer.tp_v_head_num * layer.v_head_dim != kv_dim:
             return None
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         for cache in (k_cache, v_cache):
-            if not cache.is_contiguous() or cache.dtype != self.data_type:
+            if not cache.is_contiguous() or cache.dtype != torch.float8_e4m3fn:
                 return None
             if cache.dim() == 3:
                 if cache.shape[1:] != (layer.tp_k_head_num, layer.head_dim):
@@ -1564,13 +1577,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         v_scale = layer.v_scale if layer.v_scale is not None else self._default_kv_scale
         if k_scale.numel() != 1 or v_scale.numel() != 1:
             return None
+        uses_decode_kernel = (
+            mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+        )
         return FusedKVWriteTarget(
             k_cache=k_cache.view(-1, kv_dim),
             v_cache=v_cache.view(-1, kv_dim),
             cache_loc=self._get_layer_cache_loc(layer, forward_batch),
             k_scale=k_scale.to(torch.float32).reshape(1),
             v_scale=v_scale.to(torch.float32).reshape(1),
-            quantize_q=not self.is_xqa_impl,
+            quantize_q=(not self.is_xqa_impl) or (not uses_decode_kernel),
         )
 
     def init_forward_metadata_out_graph(
