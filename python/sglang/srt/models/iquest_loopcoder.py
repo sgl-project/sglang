@@ -20,6 +20,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.loop_plan import iquest_plan
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -139,9 +140,8 @@ class LoopCoderAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
 
-        # Get loop_num from config, default to 2 if not specified
-        self.loop_num = getattr(config, "loop_num", 2)
-        self.loop_window_size = getattr(config, "loop_window_size", 64)
+        plan = iquest_plan(config)
+        window = getattr(config, "loop_window_size", 64)
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -173,25 +173,16 @@ class LoopCoderAttention(nn.Module):
             rope_scaling=rope_scaling,
         )
 
-        # Create attention instances for each loop
-        # Loop 0: global attention without sliding window for full context
-        # Loop 1+: local attention with sliding window for recent tokens
-        # Each loop needs a unique layer_id to avoid KV cache conflicts
         self.attn = nn.ModuleList()
-        total_layers = getattr(config, "num_hidden_layers", 24)
-        for loop_idx in range(self.loop_num):
-            sliding_window = -1 if loop_idx == 0 else self.loop_window_size
-            # Use unique layer_id for each loop: loop_idx * total_layers + layer_id
-            # This ensures each loop has its own KV cache space
-            unique_layer_id = loop_idx * total_layers + layer_id
-
+        for loop_idx in range(len(plan.passes)):
+            sliding_window = -1 if loop_idx == 0 else window
             self.attn.append(
                 RadixAttention(
                     self.num_heads,
                     self.head_dim,
                     self.scaling,
                     num_kv_heads=self.num_kv_heads,
-                    layer_id=unique_layer_id,  # Unique layer_id for each loop
+                    layer_id=plan.state_id(layer_id, loop_idx),
                     sliding_window_size=sliding_window,
                     quant_config=quant_config,
                     prefix=add_prefix(f"attn.{loop_idx}", prefix),
@@ -324,8 +315,7 @@ class IQuestLoopCoderModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
 
-        self.loop_num = getattr(self.config, "loop_num", 2)
-        self.window_size = getattr(self.config, "loop_window_size", 64)
+        self.visit_plan = iquest_plan(config)
 
         # Gate projections for Loop 2+ (one per layer)
         head_dim = config.hidden_size // config.num_attention_heads
@@ -375,14 +365,12 @@ class IQuestLoopCoderModel(nn.Module):
         else:
             hidden_states = self.embed_tokens(input_ids)
 
-        # Multi-loop forward pass
-        for loop_idx in range(self.loop_num):
-            for layer_idx in range(self.start_layer, self.end_layer):
-                layer = self.layers[layer_idx]
-                # Get gate_proj for this layer (only for loop_idx > 0)
-                gate_proj = self.gate_projections[layer_idx] if loop_idx > 0 else None
-                hidden_states = layer(
-                    positions, hidden_states, forward_batch, loop_idx, gate_proj
+        for visits in self.visit_plan.passes:
+            for visit in visits:
+                i = visit.layer_id
+                gate = self.gate_projections[i] if visit.pass_idx else None
+                hidden_states = self.layers[i](
+                    positions, hidden_states, forward_batch, visit.pass_idx, gate
                 )
 
         hidden_states = self.norm(hidden_states)
