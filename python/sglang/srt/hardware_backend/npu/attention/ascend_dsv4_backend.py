@@ -4471,7 +4471,14 @@ class DeepseekV4AscendAttnBackend(
                     if ragged_layout is not None:
                         final_seq_lens_cpu = raw_seq_lens_cpu.clone()
                         final_seq_lens_cpu[raw_bs:].zero_()
-                        if explicit_live_cpu is not None:
+                        if (
+                            self._dsv4_has_low_ratio
+                            and explicit_live_cpu is not None
+                            and raw_ragged_layout.verify_lens_cpu is None
+                        ):
+                            verify_lens = _unpadded_device_verify_lens()
+                            effective_verify_lens_cpu = None
+                        elif explicit_live_cpu is not None:
                             effective_verify_lens_cpu = (
                                 final_seq_lens_cpu - live_seq_lens_cpu
                             ).clamp(min=0)
@@ -4587,29 +4594,48 @@ class DeepseekV4AscendAttnBackend(
                 )
             )
         attn_seq_lens = ctx.live_seq_lens
+        mirrorless = getattr(ctx, "mirrorless", False)
         if ctx.graph_mode.is_target_verify():
             valid_verify_rows = ctx.live_seq_lens > 0
-            final_seq_lens = ctx.final_seq_lens_cpu.to(
-                device=ctx.device, dtype=torch.int32
-            )
+            verify_lens = getattr(ctx, "verify_lens", None)
+            if ctx.ragged_layout is not None and verify_lens is not None:
+                # Derive exact per-request final KV lengths on device so DSV4.1
+                # ragged replay does not depend on a D2H sync of verify_lens.
+                final_seq_lens = ctx.live_seq_lens + verify_lens
+            else:
+                final_seq_lens = ctx.final_seq_lens_cpu.to(
+                    device=ctx.device, dtype=torch.int32
+                )
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
-                int(ctx.final_seq_lens_cpu.numel())
+            skip_cpu_mirror = mirrorless or (
+                self._dsv4_has_low_ratio
+                and ctx.ragged_layout is not None
+                and hasattr(ctx, "effective_verify_lens_cpu")
+                and ctx.effective_verify_lens_cpu is None
             )
-            fm.seq_lens_cpu_int.copy_(
-                torch.where(
-                    ctx.live_seq_lens_cpu > 0,
-                    ctx.final_seq_lens_cpu,
-                    ctx.live_seq_lens_cpu,
+            if not skip_cpu_mirror:
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(
+                    int(ctx.final_seq_lens_cpu.numel())
                 )
-            )
+                fm.seq_lens_cpu_int.copy_(
+                    torch.where(
+                        ctx.live_seq_lens_cpu > 0,
+                        ctx.final_seq_lens_cpu,
+                        ctx.live_seq_lens_cpu,
+                    )
+                )
+            elif self._dsv4_has_low_ratio:
+                # Clear the CPU mirror so V4.1 arch35 falls back to the exact
+                # device-side actual_seq_lengths_kv instead of an upper bound.
+                fm.seq_lens_cpu_int = None
         else:
             # CPU mirror of the kv buffer written below, so the host metadata op
             # reads it instead of syncing D2H.
-            fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
-            fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
+            if not mirrorless:
+                fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(ctx.bs)
+                fm.seq_lens_cpu_int.copy_(ctx.final_seq_lens_cpu[: ctx.bs].clamp(min=1))
         # Refresh the live-row mask the captured graphs read; this is the only
         # live mask the replay's in-graph length recompute sees.
         mask_buf = getattr(fm, "dsv41_live_mask_buf", None)

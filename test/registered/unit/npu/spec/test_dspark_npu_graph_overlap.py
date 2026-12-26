@@ -150,6 +150,39 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
     assert batch.seq_lens_sum == 28
 
 
+def test_ragged_verify_uses_upper_bound_without_d2h_for_dsv41():
+    from sglang.srt.speculative.dspark_components import dspark_verify
+
+    executor = dspark_verify.TargetVerifyExecutor.__new__(
+        dspark_verify.TargetVerifyExecutor
+    )
+    executor.verify_num_draft_tokens = 8
+    executor._target_is_dsv41 = True
+    executor._forward_prepared_verify = Mock(return_value="launched")
+    prefix = torch.tensor([7, 15])
+    batch = SimpleNamespace(seq_lens_cpu=prefix, seq_lens_sum=22)
+    verify_lens = Mock()
+    verify_lens.cpu.side_effect = AssertionError("D2H sync should not occur for DSV4.1")
+    layout = SimpleNamespace(verify_lens=verify_lens, verify_lens_cpu=None)
+    window = SimpleNamespace(
+        verify_ids=torch.arange(8),
+        positions=torch.arange(8),
+        verify_cache_loc=torch.arange(8),
+        window_index=torch.arange(8),
+    )
+    with patch.object(dspark_verify, "_is_npu", True):
+        result = executor._run_ragged(
+            batch=batch,
+            layout=layout,
+            ragged_window=window,
+            iteration_ids=None,
+        )
+    assert result == "launched"
+    assert batch.seq_lens_cpu.tolist() == [15, 23]
+    assert batch.seq_lens_sum == 38
+    verify_lens.cpu.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("backend", "needs_confidence_relay", "expected_d2h_syncs"),
     [

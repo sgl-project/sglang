@@ -611,14 +611,19 @@ class TargetVerifyExecutor:
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if seq_lens_cpu_backup is not None:
-            verify_lens_cpu = (
-                layout.verify_lens_cpu
-                if layout.verify_lens_cpu is not None
-                else layout.verify_lens.cpu().tolist()
-            )
-            batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
-                verify_lens_cpu, dtype=seq_lens_cpu_backup.dtype
-            )
+            if layout.verify_lens_cpu is not None:
+                batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
+                    layout.verify_lens_cpu, dtype=seq_lens_cpu_backup.dtype
+                )
+            elif getattr(self, "_target_is_dsv41", False):
+                # DSV4.1 derives exact per-request verify lengths on device from
+                # layout.verify_lens; pass the full-block upper bound (matching
+                # run_non_compact) for page-table width without a D2H sync.
+                batch.seq_lens_cpu = seq_lens_cpu_backup + self.verify_num_draft_tokens
+            else:
+                batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
+                    layout.verify_lens.cpu().tolist(), dtype=seq_lens_cpu_backup.dtype
+                )
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
 
         return self._forward_prepared_verify(
