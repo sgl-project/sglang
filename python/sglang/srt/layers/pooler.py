@@ -275,7 +275,13 @@ class Pooler(nn.Module):
         pooled_data = pool_hidden_states(
             self.pooling_type, hidden_states, forward_batch
         )
+        return self.postprocess(pooled_data, forward_batch, normalize=self.normalize)
 
+    @staticmethod
+    def postprocess(
+        pooled_data: torch.Tensor, forward_batch: ForwardBatch, *, normalize: bool
+    ) -> EmbeddingPoolerOutput:
+        """Apply per-request dimensions and normalization after any projection."""
         if forward_batch.dimensions is not None:
             all_same_dimensions = len(set(forward_batch.dimensions)) == 1
             if all_same_dimensions:
@@ -286,7 +292,7 @@ class Pooler(nn.Module):
                     for tensor, dim in zip(pooled_data, forward_batch.dimensions)
                 ]
 
-        if self.normalize:
+        if normalize:
             if isinstance(pooled_data, list):
                 pooled_data = [
                     nn.functional.normalize(tensor, p=2, dim=-1)
