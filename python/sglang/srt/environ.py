@@ -1903,6 +1903,7 @@ class Envs:
     SGLANG_NIXL_EP_BF16_DISPATCH = EnvBool(False)
     # Unset, mooncake sends fp8, which cannot feed a deep_gemm runner on BF16 weights.
     SGLANG_MOONCAKE_EP_BF16_DISPATCH = EnvBool(False)
+    SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # The [M*top_k, hidden] HBM round trip pays only at small M; 0 disables.

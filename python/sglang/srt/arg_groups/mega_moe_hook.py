@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -234,6 +234,92 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
             # The runner captures the request cap in place of the larger buckets.
             largest_bs = max_requests
     return largest_bs * (cfg.speculative_num_draft_tokens or 1)
+
+
+def _max_ernie_per_rank_requests(
+    view: Any,
+    tokens_per_req: int,
+    max_tokens_per_rank: int,
+    *,
+    sharded: bool,
+) -> int:
+    attn_tp_size = attn_tp_size_of(view)
+    if attn_tp_size > 1:
+        if sharded:
+            return (max_tokens_per_rank * attn_tp_size) // tokens_per_req
+        if attn_dp_enabled_of(view):
+            return max_tokens_per_rank // (tokens_per_req * view.attn_dp_size)
+    return max_tokens_per_rank // tokens_per_req
+
+
+def a2a_max_running_requests_for_budget(
+    view: Any,
+    backend: str,
+    tokens_per_req: int,
+    max_tokens_per_rank: int,
+    *,
+    model_arch: str | None,
+    draft_a2a_backend: str | None = None,
+) -> int:
+    """Largest global request cap whose per-rank A2A decode/verify rows fit the budget."""
+    attn_dp_size = max(int(view.attn_dp_size or 1), 1)
+    attn_tp_size = max(int(view.tp_size or 1) // attn_dp_size, 1)
+    unsharded_per_rank = max_tokens_per_rank // tokens_per_req
+    if model_arch == ERNIE5_5_MOE_ARCH:
+        limits: list[int] = []
+        if view.moe_a2a_backend == backend:
+            sharded = _gathered_buffer_required_of(view)
+            if backend == "megamoe":
+                limits.append(
+                    _max_ernie_per_rank_requests(
+                        view,
+                        tokens_per_req,
+                        max_tokens_per_rank,
+                        sharded=sharded,
+                    )
+                )
+            else:
+                # Non-MegaMoE validators (e.g. FlashInfer/DeepEP v2) budget full
+                # per-DP-rank decode tokens without dividing by attn_tp_size.
+                limits.append(unsharded_per_rank)
+                if not sharded:
+                    limits.append(
+                        _max_ernie_per_rank_requests(
+                            view,
+                            tokens_per_req,
+                            max_tokens_per_rank,
+                            sharded=False,
+                        )
+                    )
+        effective_draft = (
+            draft_a2a_backend
+            if draft_a2a_backend is not None
+            else (view.speculative_moe_a2a_backend or view.moe_a2a_backend)
+        )
+        decode = view.cuda_graph_config.decode if view.cuda_graph_config else None
+        draft_extend_graph_active = (
+            decode is None or decode.backend != "disabled"
+        ) and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
+        if (
+            view.speculative_algorithm in ("EAGLE", "EAGLE3", "NEXTN")
+            and effective_draft == backend
+            and draft_extend_graph_active
+        ):
+            limits.append(
+                _max_ernie_per_rank_requests(
+                    view,
+                    tokens_per_req,
+                    max_tokens_per_rank,
+                    sharded=False,
+                )
+            )
+        per_rank = min(limits) if limits else unsharded_per_rank
+        return (per_rank // attn_tp_size) * attn_tp_size * attn_dp_size
+
+    per_rank = unsharded_per_rank
+    if backend == "megamoe" and not get_platform().is_hip:
+        per_rank = (per_rank // attn_tp_size) * attn_tp_size
+    return per_rank * attn_dp_size
 
 
 def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:

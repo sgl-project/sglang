@@ -698,7 +698,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 else:
                     buf.zero_()
             if buffers.draft_probs is not None:
-                buffers.draft_probs.zero_()
+                if spec_info.draft_probs is not None:
+                    buffers.draft_probs[raw_bs:bs].zero_()
+                else:
+                    buffers.draft_probs[:bs].zero_()
             if buffers.dsa_seed_topk is not None:
                 buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()

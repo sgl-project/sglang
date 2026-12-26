@@ -356,7 +356,7 @@ def handle_mem_fraction_static(server_args: Any):
                 gpu_mem=gpu_mem,
             )
             # The KV sizer leaves the request table to non-static memory, where it would
-            # eat the encoder reserve. Speculative modes declare their 48 rows later.
+            # eat the encoder reserve. Speculative modes declare a bounded row cap later.
             if hy4_vl and cfg.speculative_algorithm is None:
                 mem_fraction_static -= (
                     _req_to_token_table_mb(cfg, model_config.context_len) / gpu_mem
