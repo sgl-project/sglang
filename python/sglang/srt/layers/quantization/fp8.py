@@ -2486,7 +2486,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 block_n=self.weight_block_size[0],
             )
         # A failed create raises out of model loading, so no reset is needed then.
-        _rocm_triton_expert_layout = triton_layout
+        _rocm_triton_expert_layout = triton_layout or self._clamp_needs_triton(
+            layer.moe_runner_config
+        )
         Fp8MoEMethod.create_fp8_moe_weight_(
             layer=layer,
             num_experts=num_experts,
@@ -2562,7 +2564,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             intermediate_size_per_partition=intermediate_size_per_partition,
             moe_tp_size=layer.moe_tp_size,
             hidden_size=hidden_size,
-            runner_backend=self._resolve_moe_runner_backend(),
+            runner_backend=self._resolve_moe_runner_backend(layer.moe_runner_config),
             activation=layer.moe_runner_config.activation,
         )
         if refined is None:
@@ -3898,8 +3900,30 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
-    def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
+    def _clamp_needs_triton(self, config: MoeRunnerConfig) -> bool:
+        """Whether AITER would run these block-FP8 experts without their clamp."""
+        from sglang.srt.layers.moe.moe_runner.aiter import aiter_drops_activation_clamp
+
+        backend = get_moe_runner_backend()
+        return (
+            _use_aiter
+            and (backend.is_auto() or backend.is_aiter())
+            # The Triton runner has no adapter for the other dispatchers.
+            and get_moe_a2a_backend().is_none()
+            and self.block_quant
+            and not (self.is_fp4_expert or self.use_mxfp8 or _use_hip_int4)
+            and aiter_drops_activation_clamp(config)
+        )
+
+    def _resolve_moe_runner_backend(self, config: MoeRunnerConfig) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
+
+        if self._clamp_needs_triton(config):
+            logger.warning_once(
+                f"aiter does not apply gemm1_clamp_limit={config.gemm1_clamp_limit}; "
+                "using the triton runner for these FP8 MoE layers."
+            )
+            return MoeRunnerBackend.TRITON
 
         if moe_runner_backend.is_auto() or (
             _is_xpu and moe_runner_backend.is_intel_xpu()
@@ -3965,7 +3989,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return
 
         configured_backend = get_moe_runner_backend()
-        moe_runner_backend = self._resolve_moe_runner_backend()
+        moe_runner_backend = self._resolve_moe_runner_backend(moe_runner_config)
 
         if (
             configured_backend.is_flashinfer_cutlass()

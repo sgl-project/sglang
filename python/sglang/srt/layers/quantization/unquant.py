@@ -1899,14 +1899,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 f"{layer.intermediate_size_per_partition} is not 128-aligned"
             )
 
-        if not is_gfx95_supported():
-            return None
-
         cfg = layer.moe_runner_config
         wants_swiglu_oai = (
             cfg.gemm1_alpha is not None or cfg.gemm1_clamp_limit is not None
         )
-        if wants_swiglu_oai:
+        # On gfx942 the all-to-all dispatchers keep these kernels, which drop the limit:
+        # the Triton runner has no adapter for them.
+        if wants_swiglu_oai and (
+            is_gfx95_supported()
+            or (cfg.activation == "silu" and get_moe_a2a_backend().is_none())
+        ):
             return (
                 f"activation={cfg.activation} with gemm1_alpha={cfg.gemm1_alpha} / "
                 f"gemm1_clamp_limit={cfg.gemm1_clamp_limit} (SwiGLU-OAI) is not "
