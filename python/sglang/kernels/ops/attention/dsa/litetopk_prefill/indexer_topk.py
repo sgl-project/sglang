@@ -83,5 +83,7 @@ def fp4_indexer_topk(
         cands.thresholds,
         out,
         out_offsets=out_offsets,
+        layout=cands.layout,
+        meta=cands.meta,
     )
     return out
