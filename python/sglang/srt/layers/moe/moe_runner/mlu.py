@@ -75,15 +75,11 @@ class MLURunnerCore(MoeRunnerCore):
     runner_backend = MoeRunnerBackend.MLU
 
     @staticmethod
-    def validate_config(config: MoeRunnerConfig) -> None:
+    def unsupported_reason(config: MoeRunnerConfig) -> Optional[str]:
         if config.params_dtype != torch.bfloat16:
-            raise NotImplementedError(
-                "MLU MoE currently supports BF16 expert weights only."
-            )
+            return "MLU MoE currently supports BF16 expert weights only."
         if config.apply_router_weight_on_input:
-            raise NotImplementedError(
-                "MLU MoE applies router weights during output combination."
-            )
+            return "MLU MoE applies router weights during output combination."
         if (
             config.activation != "silu"
             or not config.is_gated
@@ -91,7 +87,8 @@ class MLURunnerCore(MoeRunnerCore):
             or config.gemm1_clamp_limit is not None
             or config.swiglu_limit is not None
         ):
-            raise NotImplementedError("MLU MoE currently supports gated SiLU only.")
+            return "MLU MoE currently supports gated SiLU only."
+        return None
 
     def run(
         self,

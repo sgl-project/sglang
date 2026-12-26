@@ -1,4 +1,4 @@
-"""Check BF16 MoE outputs and model routed scaling against CPU references."""
+"""Check MLU MoE runner selection, expert outputs and routed scaling."""
 
 import unittest
 
@@ -18,6 +18,18 @@ from sglang.test.mlu.kernels.moe import (
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=30, suite="extra-test-1-mlu")
+
+
+def _make_layer(*, top_k=2, params_dtype=torch.bfloat16, **kwargs):
+    return FusedMoE(
+        num_experts=4,
+        hidden_size=128,
+        intermediate_size=128,
+        layer_id=0,
+        top_k=top_k,
+        params_dtype=params_dtype,
+        **kwargs,
+    )
 
 
 def _run_moe(layer, x, ids, weights):
@@ -48,10 +60,38 @@ class TestMoeMLU(CustomTestCase):
         self.enterContext(
             get_flags().moe.override(
                 runner_backend=backend,
-                runner_backend_explicit=True,
+                runner_backend_explicit=not backend.is_auto(),
                 a2a_backend=MoeA2ABackend.NONE,
             )
         )
+
+    def test_auto_runner_selection(self):
+        """Select the runner before allocating its expert biases."""
+        self._use_runner(MoeRunnerBackend.AUTO)
+        for dtype, activation, backend, bias_dtype in (
+            (torch.float16, "silu", MoeRunnerBackend.TRITON, torch.float32),
+            (torch.bfloat16, "silu", MoeRunnerBackend.MLU, torch.bfloat16),
+            (torch.bfloat16, "gelu", MoeRunnerBackend.TRITON, torch.float32),
+        ):
+            with self.subTest(dtype=dtype, activation=activation):
+                layer = _make_layer(
+                    params_dtype=dtype, activation=activation, with_bias=True
+                )
+                self.assertEqual(layer.runner_backend, backend)
+                self.assertEqual(layer.w13_weight_bias.dtype, bias_dtype)
+                self.assertEqual(layer.w2_weight_bias.dtype, bias_dtype)
+
+    def test_auto_triton_single_token_compile(self):
+        """The native compile path assumes gated experts and output weighting."""
+        self._use_runner(MoeRunnerBackend.AUTO)
+        for options in (dict(is_gated=False), dict(apply_router_weight_on_input=True)):
+            with self.subTest(**options):
+                layer = _make_layer(top_k=1, **options)
+                self.assertEqual(layer.runner_backend, MoeRunnerBackend.TRITON)
+                method = layer.quant_method
+                method.enter_torch_compile(num_tokens=1)
+                self.addCleanup(method.leave_torch_compile)
+                self.assertEqual(method._forward_method, method.forward_mlu)
 
     def test_triton_runner(self):
         """TopK-scaled routes must not be scaled again by the model's MoE block."""
@@ -64,16 +104,8 @@ class TestMoeMLU(CustomTestCase):
             with self.subTest(top_k=top_k):
                 case_ids = ids[:, :top_k].contiguous()
                 case_weights = weights[:, :top_k].contiguous()
-                layer = FusedMoE(
-                    num_experts=4,
-                    hidden_size=128,
-                    intermediate_size=128,
-                    layer_id=0,
-                    top_k=top_k,
-                    params_dtype=torch.bfloat16,
-                    # Routing weights already include the factor.
-                    routed_scaling_factor=2.5,
-                ).to("mlu")
+                # Routing weights already include the factor.
+                layer = _make_layer(top_k=top_k, routed_scaling_factor=2.5).to("mlu")
                 for parameter in layer.parameters():
                     parameter.normal_(std=0.05)
                 self.assertEqual(layer.runner_backend, MoeRunnerBackend.TRITON)

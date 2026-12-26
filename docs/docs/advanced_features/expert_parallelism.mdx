@@ -317,7 +317,9 @@ unquantized BF16 checkpoint that uses the `DeepseekV2MoE` block with gated
 SiLU experts. The two MoE flags control different parts of execution:
 
 - `--moe-runner-backend mlu` selects expert computation through `torch_mlu_ops`
-  (TMO). This is also the default for unquantized MoE on MLU when the runner is `auto`.
+  (TMO). With standard dispatch, `auto` uses TMO for supported unquantized BF16
+  layers with gated SiLU and falls back to Triton for compatible layers such
+  as FP16 experts.
 - `--moe-a2a-backend mlu` routes tokens between expert ranks through All2AllV or
   CNCLEP. Pair it with the `mlu` runner and use `--deepep-mode auto` to select
   All2AllV for prefill and CNCLEP for decode.

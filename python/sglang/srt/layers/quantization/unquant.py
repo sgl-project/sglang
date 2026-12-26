@@ -1423,7 +1423,6 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         super().__init__()
         # The configured MoE runner of the layer this method is built for.
         self._configured_runner_backend = get_moe_runner_backend()
-        self.use_mlu_moe = _is_mlu and not self._configured_runner_backend.is_triton()
         self.use_flashinfer_cutlass = (
             self._configured_runner_backend.is_flashinfer_cutlass()
         )
@@ -1458,14 +1457,19 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
     ):
         self.with_bias = with_bias
 
-        if self.use_mlu_moe:
+        config = layer.moe_runner_config
+        bias_dtype = torch.float32
+        if _is_mlu and not self._configured_runner_backend.is_triton():
             # Defer the import until TopK and the MoE package are initialized.
             from sglang.srt.layers.moe.moe_runner.mlu import MLURunnerCore
 
-            MLURunnerCore.validate_config(layer.moe_runner_config)
-
-        # TMO group_gemm requires the bias and output to have the same dtype.
-        bias_dtype = params_dtype if self.use_mlu_moe else torch.float32
+            reason = MLURunnerCore.unsupported_reason(config)
+            if reason is None:
+                # TMO group_gemm requires the bias and output to have the same dtype.
+                config.runner_backend = MoeRunnerBackend.MLU
+                bias_dtype = params_dtype
+            elif self._configured_runner_backend.is_mlu():
+                raise NotImplementedError(reason)
 
         # XPU only: the sgl-kernel-xpu grouped GEMM honours the weights' row
         # stride, so it can be padded to dodge L3 set aliasing on unlucky K
@@ -2002,7 +2006,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             backend = MoeRunnerBackend.ASCEND
         elif use_sail_deepgemm_for_auto and get_moe_runner_backend().is_auto():
             backend = MoeRunnerBackend.DEEP_GEMM
-        elif self.use_mlu_moe:
+        elif moe_runner_config.runner_backend is MoeRunnerBackend.MLU:
             backend = MoeRunnerBackend.MLU
         else:
             backend = MoeRunnerBackend.TRITON
@@ -2063,9 +2067,13 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # in 8-row interleaved layout and must keep its batch-invariant runner
         # at bs=1 too.
         if num_tokens == 1 and not self.use_flashinfer_batch_invariant:
-            # The native path ignores expert biases and cannot handle global
-            # expert IDs or -1 for nonlocal routes.
-            if _is_mlu and (self.moe_runner_config.moe_ep_size > 1 or self.with_bias):
+            # Keep Triton for layers the native path cannot represent, such as
+            # ungated SiLU or input weighting. It also ignores biases and EP routes.
+            if _is_mlu and (
+                self.runner.runner_backend.is_triton()
+                or self.moe_runner_config.moe_ep_size > 1
+                or self.with_bias
+            ):
                 return None
 
             from sglang.srt.layers.moe.fused_moe_native import (
