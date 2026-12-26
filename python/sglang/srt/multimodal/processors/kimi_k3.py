@@ -30,7 +30,8 @@ from sglang.srt.models.kimi_k3 import (
     KimiK31ForConditionalGeneration,
 )
 from sglang.srt.multimodal import kimi_float_image_preprocess
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash, snapshot_media
+from sglang.srt.multimodal.cache import snapshot_media
+from sglang.srt.multimodal.cache.identity import next_uncached_identity
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
@@ -726,27 +727,23 @@ class KimiK3ImageProcessor(
         checkpoint_retry = (
             is_hip() and deferred is None and feature.device.type == "cpu"
         )
-        cast = None
-        # Use the same feature-hash contract as MultimodalDataItem.
         try:
-            cast = self._cast_pixel_values(feature)
-            feature_hash = resolve_multimodal_item_hash(
-                feature=cast, namespace=artifact_key
-            )
+            feature = self._cast_pixel_values(feature)
         except RuntimeError as error:
             if feature.device.type != "cuda" or not is_cuda_out_of_memory(error):
                 raise
-            # The cast and the typed BLAKE3 identity match on the CPU. Keep the
-            # resized pixels and redo only the step whose GPU allocation failed.
-            host_feature = self._cast_pixel_values(
-                (feature if cast is None else cast).cpu()
-            )
-            feature_hash = resolve_multimodal_item_hash(
-                feature=host_feature, namespace=artifact_key
-            )
-            if cast is None or not self.keep_mm_features_on_device:
-                cast = host_feature
-        feature = cast
+            # keep resized pixels and redo only the dtype cast on CPU after GPU OOM
+            feature = self._cast_pixel_values(feature.cpu())
+        # artifact_key already binds verified raw-media bytes and preprocess config;
+        # derive feature_hash directly without scanning the preprocessed pixel tensor
+        feature_hash = int.from_bytes(
+            kimi_image_identity(
+                artifact_key,
+                grid_thw,
+                checkpoint_retry=checkpoint_retry,
+            ),
+            "big",
+        )
         if not self.keep_mm_features_on_device and feature.device.type != "cpu":
             feature = copy_to_host(feature)
         return KimiK3ImagePreprocessArtifact(
@@ -882,15 +879,9 @@ class KimiK3ImageProcessor(
                 model_specific_data=model_specific_data,
             )
             if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
-                item.set_hash(artifact.feature_hash)
+                item.set_identity(next_uncached_identity())
             else:
-                item.set_identity(
-                    kimi_image_identity(
-                        artifact.artifact_key,
-                        artifact.grid_thw,
-                        checkpoint_retry=artifact.checkpoint_retry,
-                    )
-                )
+                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             if self.keep_mm_features_on_device and item.feature is not None:
                 item.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = (
                     True
