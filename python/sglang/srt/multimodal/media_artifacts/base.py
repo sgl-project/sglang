@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
@@ -208,6 +209,7 @@ class MediaArtifactCacheMixin:
     ``preprocess_fingerprint_payload``.
     """
 
+    _serial_processor_pool = None
     artifact_modality: Optional[Modality] = None
     uses_preprocess_cache = True
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
@@ -347,6 +349,10 @@ class MediaArtifactCacheMixin:
         self, entries: Sequence[MediaArtifactInput]
     ) -> list[MediaArtifact]:
         """Run model preprocessing locally or on the processor worker pool, return the artifact"""
+        if self._serial_processor_pool is not None:
+            return await self._serial_processor_pool.run_to_completion(
+                self._prepare_artifacts, entries
+            )
         if self.mm_processor_executor is None:
             with self._inline_base_gpu_context():
                 return self._prepare_artifacts(entries)
@@ -1021,6 +1027,16 @@ class MediaArtifactCacheMixin:
                 self._uncached_image_artifact_key(source, modality)
                 for source in media_data
             ]
+            if self._serial_processor_pool is not None:
+                return await self._serial_processor_pool.run_to_completion(
+                    functools.partial(
+                        self._decode_and_prepare_artifact_batch,
+                        media_data,
+                        artifact_keys,
+                        modality,
+                        compute_identity=compute_uncached_identity,
+                    )
+                )
             if self.mm_processor_executor is None:
                 with self._inline_base_gpu_context():
                     return self._decode_and_prepare_artifact_batch(

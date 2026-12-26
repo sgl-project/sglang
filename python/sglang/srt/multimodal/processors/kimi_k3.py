@@ -666,13 +666,14 @@ class KimiK3ImageProcessor(
 
         return raw_bytes <= processed_bytes
 
-    def _build_deferred_output(self, base_output):
+    def _build_deferred_output(self, base_output, *, processor=None):
+        processor = processor or self._processor
         images = unwrap_kimi_images(base_output.images)
         (
             input_ids,
             resize_configs,
             deferred_preprocessing,
-        ) = self._processor.prepare_deferred(
+        ) = processor.prepare_deferred(
             base_output.input_text,
             images,
             base_output.input_ids,
@@ -686,7 +687,7 @@ class KimiK3ImageProcessor(
         items = []
         for image, resize_config, offset in zip(images, resize_configs, offsets):
             grid_thw = _grid_thw_from_resize_config(
-                resize_config, self._processor.preprocess_config.patch_size
+                resize_config, processor.preprocess_config.patch_size
             )
             item = MultimodalDataItem(
                 modality=Modality.IMAGE,
@@ -932,7 +933,13 @@ class KimiK3ImageProcessor(
                 f"expected {expected_image_count}, loaded {len(base_output.images)}"
             )
         if self._should_defer_gpu_preprocessing(base_output.images):
-            return self._build_deferred_output(base_output)
+            if self._serial_processor_pool is not None:
+                return await self._serial_processor_pool.run_to_completion(
+                    self._build_deferred_output, base_output
+                )
+            return await self._run_mm_processor(
+                self._build_deferred_output, base_output=base_output
+            )
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
             base_output,
             self.mm_tokens,
@@ -1000,6 +1007,10 @@ class KimiK3ImageProcessor(
         try:
             if not base_output.images:
                 image_features = ([], [], [], [])
+            elif self._serial_processor_pool is not None:
+                image_features = await self._serial_processor_pool.run_to_completion(
+                    self._prepare_image_features, base_output.images
+                )
             elif self.mm_processor_executor is None:
                 image_features = await self._preprocess_inline(base_output.images)
             else:
@@ -1087,7 +1098,10 @@ class KimiK3ImageProcessor(
         return features, *rest
 
     async def _run_preprocess_and_build_artifact_batch(self, entries):
-        if self.mm_processor_executor is not None:
+        if (
+            self.mm_processor_executor is not None
+            or self._serial_processor_pool is not None
+        ):
             return await super()._run_preprocess_and_build_artifact_batch(entries)
         artifacts, eager = self._stage_deferred_artifacts(entries)
         # Each artifact casts its feature and moves it to the host before the next
