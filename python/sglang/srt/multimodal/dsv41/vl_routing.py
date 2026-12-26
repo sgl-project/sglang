@@ -90,6 +90,11 @@ def vision_topk(
         if packed_topk is not None:
             return StandardTopKOutputPacked(weights, indices, logits, packed_topk)
         return StandardTopKOutput(weights, indices, logits)
+    if input_ids is not None and input_ids.shape != logits.shape[:1]:
+        raise ValueError(
+            f"Expected one model token ID per router row, got {input_ids.shape} "
+            f"for logits {logits.shape}"
+        )
     scores = F.softplus(logits.float()).sqrt()
     if input_ids is None:
         bias = correction_bias
@@ -104,7 +109,8 @@ def vision_topk(
     indices = (scores + bias).topk(topk_routed, dim=-1).indices
     weights = scores.gather(-1, indices)
     routed_sum = weights.sum(-1, keepdim=True, dtype=torch.float32)
-    if num_shared_topk_slots:
+    # The NPU finalizer appends shared slots after remapping routed IDs.
+    if num_shared_topk_slots and logits.device.type != "npu":
         shared_ids = logits.shape[-1] + torch.arange(
             num_shared_topk_slots, device=indices.device, dtype=indices.dtype
         )
@@ -119,6 +125,20 @@ def vision_topk(
     if config.apply_routed_scaling_factor_on_output:
         weights = weights * config.routed_scaling_factor
     weights, indices = weights.float(), indices.int()
+    if logits.device.type == "npu":
+        # The fused NPU gate accepts one bias vector, not per-token biases.
+        # Rejoin its dispatch path before expert remapping and padding.
+        from sglang.srt.hardware_backend.npu.moe.topk import _finalize_topk_npu
+
+        return _finalize_topk_npu(
+            topk_ids=indices,
+            topk_weights=weights,
+            router_logits=logits,
+            topk_config=config,
+            num_token_non_padded=num_token_non_padded,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+            layer_id=moe.layer_id,
+        )
     weights, indices = _finish_vision_topk(
         moe,
         logits,

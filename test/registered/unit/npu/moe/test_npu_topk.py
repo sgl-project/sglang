@@ -1,5 +1,6 @@
 """Unit tests for sglang.srt.hardware_backend.npu.moe.topk."""
 
+import importlib.util
 import types
 import unittest
 from types import SimpleNamespace
@@ -16,21 +17,22 @@ from sglang.test.test_utils import CustomTestCase
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
 # sgl_kernel_npu has no CPU wheel; the ops used by this module are mocked below.
-_sgl_kernel_npu = types.ModuleType("sgl_kernel_npu")
-_sgl_kernel_npu_operators = types.ModuleType("sgl_kernel_npu.operators")
-_moe_ops = types.ModuleType("sgl_kernel_npu.operators.moe")
-setattr(_moe_ops, "moe_gating_top_k", MagicMock())
-_norm_ops = types.ModuleType("sgl_kernel_npu.operators.norm")
-setattr(_norm_ops, "l1_norm", MagicMock())
-maybe_stub_modules(
-    "sgl_kernel_npu",
-    modules={
-        "sgl_kernel_npu": _sgl_kernel_npu,
-        "sgl_kernel_npu.operators": _sgl_kernel_npu_operators,
-        "sgl_kernel_npu.operators.moe": _moe_ops,
-        "sgl_kernel_npu.operators.norm": _norm_ops,
-    },
-)
+if importlib.util.find_spec("sgl_kernel_npu") is None:
+    _sgl_kernel_npu = types.ModuleType("sgl_kernel_npu")
+    _sgl_kernel_npu_operators = types.ModuleType("sgl_kernel_npu.operators")
+    _moe_ops = types.ModuleType("sgl_kernel_npu.operators.moe")
+    setattr(_moe_ops, "moe_gating_top_k", MagicMock())
+    _norm_ops = types.ModuleType("sgl_kernel_npu.operators.norm")
+    setattr(_norm_ops, "l1_norm", MagicMock())
+    maybe_stub_modules(
+        "sgl_kernel_npu",
+        modules={
+            "sgl_kernel_npu": _sgl_kernel_npu,
+            "sgl_kernel_npu.operators": _sgl_kernel_npu_operators,
+            "sgl_kernel_npu.operators.moe": _moe_ops,
+            "sgl_kernel_npu.operators.norm": _norm_ops,
+        },
+    )
 
 from sglang.srt.hardware_backend.npu.moe import topk as npu_topk  # noqa: E402
 
@@ -160,6 +162,51 @@ class TestFusedTopkFallback(CustomTestCase):
             num_token_non_padded=None,
             expert_location_dispatch_info=None,
         )
+
+
+class TestVisionTopk(CustomTestCase):
+    @unittest.skipUnless(
+        hasattr(torch, "npu") and torch.npu.is_available(), "requires NPU"
+    )
+    def test_vision_bias_and_shared_slot(self):
+        from sglang.srt.multimodal.dsv41 import vl_routing
+
+        logits = torch.tensor([[-2.0, -1.0, 1.0, 0.0]], device="npu").repeat(3, 1)
+        ids = torch.tensor([1, 99, 1], device="npu")
+        bound = torch.tensor(2, device="npu")
+        gate = SimpleNamespace(
+            e_score_correction_bias=logits.new_tensor([4, 0, 0, 0]),
+            e_score_correction_bias_vl=logits.new_tensor([0, 4, 0, 0]),
+        )
+        for shared in (0, 1):
+            cfg = _cfg(top_k=2 + shared, num_shared_topk_slots=shared, renormalize=True)
+            moe = SimpleNamespace(
+                topk=SimpleNamespace(
+                    topk_config=cfg, routing_inputs=lambda: (bound, None)
+                ),
+                gate=gate,
+                config=SimpleNamespace(image_token_id=99),
+                layer_id=3,
+            )
+            with (
+                self.subTest(shared=shared),
+                get_context().override_server_args(
+                    expert_distribution_recorder_mode=None
+                ),
+                patch.object(vl_routing, "get_moe_a2a_backend"),
+                patch.object(
+                    npu_topk, "has_per_rank_fused_shared_slots", return_value=False
+                ),
+                patch.object(npu_topk, "capture_routed_experts_if_allowed") as capture,
+                patch.object(npu_topk, "get_global_expert_distribution_recorder"),
+            ):
+                result = vl_routing.vision_topk(moe, logits, ids)
+                self.assertEqual(capture.call_args.args[2].shape, (3, 2))
+                self.assertEqual(result.topk_ids.shape, (3, 2 + shared))
+                self.assertEqual(result.topk_ids[:2, :2].tolist(), [[0, 2], [1, 2]])
+                if shared:
+                    self.assertEqual(result.topk_ids[:, 2].tolist(), [4, 4, 4])
+                self.assertFalse(result.topk_weights[2].any().item())
 
 
 class TestFinalizeTopk(CustomTestCase):

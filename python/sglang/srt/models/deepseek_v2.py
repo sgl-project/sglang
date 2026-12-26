@@ -692,6 +692,16 @@ class MoEGate(nn.Module):
                 return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
             return F.linear(hidden_states.float(), self.weight.float(), None)
 
+        if (
+            _is_npu
+            and self.e_score_correction_bias_vl is not None
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.vision import use_fp32_vision_gate
+
+            if use_fp32_vision_gate(forward_batch):
+                return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
+
         if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
             logits = tiny_gemm_bf16(
                 hidden_states,
@@ -1265,6 +1275,16 @@ class DeepseekV2MoE(nn.Module):
         )
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
+        if use_vision_topk and _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.vision import needs_vision_topk
+
+            # A synthetic prefill capture has no images. Replay selects
+            # the vision bias per row from the refreshed input IDs.
+            use_vision_topk = is_in_breakable_cuda_graph() or needs_vision_topk(
+                forward_batch,
+                gather_dp_rows=not self._enable_a2a_moe
+                and get_parallel().attn_dp_size > 1,
+            )
         if not self._enable_a2a_moe:
             if not skip_shared_experts and self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
@@ -1301,6 +1321,7 @@ class DeepseekV2MoE(nn.Module):
                     input_ids,
                     input_ids_global=input_ids_global,
                     use_vision_topk=use_vision_topk,
+                    forward_batch=forward_batch,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
                 )
@@ -1312,12 +1333,16 @@ class DeepseekV2MoE(nn.Module):
                     input_ids_global=input_ids_global,
                     skip_shared_experts=skip_shared_experts,
                     use_vision_topk=use_vision_topk,
+                    forward_batch=forward_batch,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
                 )
         else:
             return self.forward_deepep(
-                hidden_states, forward_batch, input_ids_global=input_ids_global
+                hidden_states,
+                forward_batch,
+                input_ids_global=input_ids_global,
+                use_vision_topk=_is_npu and use_vision_topk,
             )
 
     def _forward_routed_prequant(
@@ -1381,6 +1406,7 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         # Note(kpham-sgl): issue order satisfies 3 constraints:
         # - no stream explosion: main (routed) issued before alt block -> capture reuses 1 alt stream;
@@ -1424,7 +1450,11 @@ class DeepseekV2MoE(nn.Module):
                 fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
             )
         else:
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+            router_logits = self.gate(
+                hidden_states,
+                gemm_output_zero_allocator,
+                forward_batch=forward_batch,
+            )
             router_logits_partials = None
         if use_flashinfer_trtllm_bypass:
             topk_output = self.topk.forward_cuda(hidden_states, router_logits)
@@ -1572,6 +1602,7 @@ class DeepseekV2MoE(nn.Module):
         gemm_output_zero_allocator: BumpAllocator,
         input_ids_global: Optional[torch.Tensor],
         use_vision_topk: bool,
+        forward_batch: Optional[ForwardBatch] = None,
     ):
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
@@ -1582,7 +1613,9 @@ class DeepseekV2MoE(nn.Module):
                 fused_gate=not use_vision_topk,
             )
         else:
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+            router_logits = self.gate(
+                hidden_states, gemm_output_zero_allocator, forward_batch=forward_batch
+            )
             router_logits_partials = None
         topk_kwargs = (
             {"input_ids": input_ids_global} if getattr(self, "is_hash", False) else {}
@@ -1618,6 +1651,7 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1657,6 +1691,7 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     input_ids_global,
                     use_vision_topk,
+                    forward_batch=forward_batch,
                 )
         else:
             pre_quant_input = None
@@ -1872,6 +1907,7 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
+        use_vision_topk: bool = False,
     ) -> torch.Tensor:
         shared_output = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
@@ -1901,16 +1937,14 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
+            if use_vision_topk:
+                # MoeRowTransport has already aligned IDs to CP/TP-local rows.
+                if input_ids_global is None:
+                    raise ValueError("Vision routing requires MoE-aligned token IDs")
+                topk_output = vision_topk(self, router_logits, input_ids_global)
+            else:
+                topk_kwargs = {"input_ids": input_ids_global} if self.is_hash else {}
+                topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,

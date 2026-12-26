@@ -9,8 +9,8 @@ tag: NEW
 
 DeepSeek-V4.1-Flash is a multimodal Mixture-of-Experts (MoE) model developed by DeepSeek, with 552B backbone
 parameters and support for context lengths of up to one million tokens. It uses a Causal Encoder-Decoder architecture
-and activates 8B parameters per token during prefill and 16B during decode. This guide uses language-model-only mode,
-so image inputs are not enabled. For more model details, see the
+and activates 8B parameters per token during prefill and 16B during decode. The deployment commands use language-model-only mode.
+For image requests, see [Image inputs on Ascend](#image-inputs-on-ascend). For model details, see the
 [DeepSeek-V4.1-Flash technical report](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
 
 This guide covers DeepSeek-V4.1-Flash deployment on A3 Series and 950PR/DT Series (A5) NPUs with SGLang, including
@@ -128,6 +128,76 @@ DSpark Compact requires an SGLang build that includes NPU V4.1 ragged verificati
 and Triton-Ascend dependencies. Compact also needs confidence estimates, supplied by trained Confidence Head weights
 or an online acceptance estimator supported by the runtime.
 </Note>
+
+## Image inputs on Ascend
+
+Use a checkpoint that includes the BF16 vision tower and aligner. The text-only commands below
+skip these weights. To test image inputs, remove `--language-model-only` and add
+`--enable-multimodal --mm-attention-backend ascend_attn --image-processor-backend auto`.
+Start without speculative decoding to check image handling independently.
+
+On Ascend 910C, use the W4A8 checkpoint with its BF16 vision weights. To distribute image
+encoding across four ranks per attention group on a single node, use
+`--tp-size 16 --attn-dp-size 4 --ep-size 16 --mm-enable-dp-encoder` without context parallelism.
+With `--attn-dp-size 16`, each attention group has only one rank.
+
+For the 64-head checkpoint, the Ascend 950 MQSMLA backend requires all 64 query heads on each
+rank. With eight ranks and no context parallelism, use `--tp-size 8 --attn-dp-size 8`.
+This leaves one rank per attention TP group. Enabling `--mm-enable-dp-encoder` only distributes
+images when that group has more than one rank.
+
+Once the server is ready, send a local JPEG and compare the answer with the image.
+
+```python
+import base64
+from pathlib import Path
+
+import requests
+
+base_url = "http://127.0.0.1:30000/v1"
+model = requests.get(f"{base_url}/models", timeout=10).json()["data"][0]["id"]
+image = base64.b64encode(Path("image.jpg").read_bytes()).decode("ascii")
+content = [
+    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},
+    {"type": "text", "text": "Describe the main object and its color."},
+]
+response = requests.post(
+    f"{base_url}/chat/completions",
+    json={
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": 0,
+        "max_tokens": 256,
+    },
+    timeout=120,
+)
+response.raise_for_status()
+print(response.json()["choices"][0]["message"]["content"])
+```
+
+### Tune image processing
+
+Set these variables before starting the server. Both ViT options are off by default.
+
+| Variable | Effect |
+| --- | --- |
+| `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` | With the `auto` backend, move eligible resize and patch preparation to the NPU. Large inputs can fall back to CPU. |
+| `SGLANG_NPU_VIT_FUSION=1` | Use fused BF16 vision blocks on supported Ascend 910C and 950 layouts. This requires a version of `sgl-kernel-npu` with `operators.multimodal.vision`. With an older wheel, SGLang logs a warning and uses native blocks. |
+| `SGLANG_NPU_VIT_GRAPH_CAPACITY` | Set the maximum number of vision graphs per rank. Local and tensor-parallel graphs share the limit. Use `0` to disable capture. |
+
+Choose the settings based on how often image sizes repeat.
+
+- **Varied image sizes**. Start with graph capture disabled. Compatible images
+  can share a vision attention call while retaining separate attention boundaries
+  and rotary coordinates. With attention TP, ranks can process whole images in
+  parallel or split a large grid across ranks.
+- **Repeated image sizes**. Try a small graph capacity and measure both the first
+  requests and steady state. Local graphs become eligible after two warmup runs.
+  Sharded graphs require agreement across ranks and warm up for six runs on
+  Ascend 910C or two on Ascend 950. Capture adds latency and retains device buffers.
+
+With PIL on Ascend, the processor sends byte patches to the NPU for normalization.
+This also applies when `auto` falls back to PIL and device resizing is disabled.
 
 ## Online service deployment
 
