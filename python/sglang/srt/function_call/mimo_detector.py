@@ -166,67 +166,172 @@ class MiMoDetector(BaseFormatDetector):
         self._mimo_token_re = re.compile(
             r"<tool_call>|</tool_call>|<function=[^>]+>|</function>|<parameter=[^>]+>|</parameter>"
         )
-
-    def _has_spare_param_close(self, text: str, nested_param_body: int) -> bool:
-        """Return True if ``<parameter=...>`` at ``nested_param_body`` closes and still leaves an outer ``</parameter>``."""
-        first_close = text.find(self._param_close_token, nested_param_body)
-        if first_close == -1:
-            return False
-        after_first = first_close + len(self._param_close_token)
-        next_tok = self._mimo_token_re.search(text, after_first)
-        return next_tok is not None and next_tok.group(0) == self._param_close_token
+        self._waiting_for_tag_close = False
 
     def _scan_parameter_value_end(
-        self, text: str, param_body: int
+        self, text: str, param_body: int, *, final: bool = True
     ) -> tuple[int, int, bool]:
         """Return ``(val_end, next_cursor, is_closed)`` for ``<parameter=...>`` body starting at ``param_body``."""
-        nested_tool_calls = 0
-        nested_funcs = 0
-        nested_params = 0
+        tokens = list(self._mimo_token_re.finditer(text, param_body))
+        if not tokens:
+            return len(text), len(text), False
+
+        n = len(tokens)
+        nested_end_memo: dict[int, int | None] = {}
+        dp_ready = False
+        dp_no_eot = [not final] * (n + 2)
+        dp_eot = [not final] * (n + 2)
+
+        def consume_nested_block(start_idx: int) -> int | None:
+            if start_idx in nested_end_memo:
+                return nested_end_memo[start_idx]
+            open_tok = tokens[start_idx].group(0)
+            tc = 1 if open_tok == self.bot_token else 0
+            fn = 0 if open_tok == self.bot_token else 1
+            pm = 0
+            res: int | None = None
+            mismatch = False
+            for k in range(start_idx + 1, n):
+                tk = tokens[k].group(0)
+                if tk == self.bot_token:
+                    tc += 1
+                elif tk.startswith("<function="):
+                    fn += 1
+                elif tk.startswith("<parameter="):
+                    pm += 1
+                elif tk == self._param_close_token:
+                    if pm == 0:
+                        mismatch = True
+                        break
+                    pm -= 1
+                elif tk == self._func_close_token:
+                    if fn == 0 or pm != 0:
+                        mismatch = True
+                        break
+                    fn -= 1
+                    if tc == 0 and fn == 0:
+                        res = k
+                        break
+                elif tk == self.eot_token:
+                    if tc == 0 or fn != 0 or pm != 0:
+                        mismatch = True
+                        break
+                    tc -= 1
+                    if tc == 0 and fn == 0:
+                        res = k
+                        break
+            if res is None and not mismatch and not final:
+                res = n
+            nested_end_memo[start_idx] = res
+            return res
+
+        def has_outer_param_close(idx: int, saw_unmatched_eot: bool = False) -> bool:
+            nonlocal dp_ready
+            if not dp_ready:
+                for cur in range(n - 1, -1, -1):
+                    tok_c = tokens[cur].group(0)
+                    pos_c = tokens[cur].start()
+                    if tok_c == self._param_close_token:
+                        dp_no_eot[cur] = True
+                        dp_eot[cur] = True
+                    elif tok_c == self.eot_token:
+                        dp_no_eot[cur] = dp_eot[cur + 1]
+                        dp_eot[cur] = dp_eot[cur + 1]
+                    elif tok_c == self._func_close_token:
+                        dp_no_eot[cur] = dp_no_eot[cur + 1]
+                        dp_eot[cur] = dp_eot[cur + 1]
+                    elif tok_c == self.bot_token:
+                        dp_eot[cur] = False
+                        if dp_no_eot[cur + 1]:
+                            dp_no_eot[cur] = True
+                        else:
+                            end_k = consume_nested_block(cur)
+                            dp_no_eot[cur] = end_k is not None and dp_no_eot[end_k + 1]
+                    elif tok_c.startswith("<function="):
+                        end_k = None
+                        if dp_no_eot[cur + 1]:
+                            dp_no_eot[cur] = True
+                        else:
+                            end_k = consume_nested_block(cur)
+                            dp_no_eot[cur] = end_k is not None and dp_no_eot[end_k + 1]
+                        if dp_eot[cur + 1]:
+                            dp_eot[cur] = True
+                        else:
+                            if end_k is None and dp_no_eot[cur + 1]:
+                                end_k = consume_nested_block(cur)
+                            dp_eot[cur] = end_k is not None and dp_eot[end_k + 1]
+                    else:
+                        dp_eot[cur] = dp_eot[cur + 1]
+                        if pos_c > param_body and text[pos_c - 1] == "\n":
+                            if (
+                                cur + 1 < n
+                                and tokens[cur + 1].group(0) == self._param_close_token
+                                and dp_no_eot[cur + 2]
+                            ):
+                                dp_no_eot[cur] = True
+                            elif not final and cur + 1 == n:
+                                dp_no_eot[cur] = True
+                            else:
+                                dp_no_eot[cur] = False
+                        else:
+                            dp_no_eot[cur] = dp_no_eot[cur + 1]
+                dp_ready = True
+            return dp_eot[idx] if saw_unmatched_eot else dp_no_eot[idx]
+
         first_unmatched_func_close = -1
         first_unmatched_eot_close = -1
-
-        for match in self._mimo_token_re.finditer(text, param_body):
+        i = 0
+        while i < n:
+            match = tokens[i]
             tok = match.group(0)
             pos = match.start()
-            in_nested_block = nested_tool_calls > 0 or nested_funcs > 0
 
             if tok == self._param_close_token:
-                if nested_params > 0:
-                    nested_params -= 1
-                else:
-                    return pos, match.end(), True
-            elif tok == self.bot_token:
-                nested_tool_calls += 1
-            elif tok == self.eot_token:
-                if nested_tool_calls > 0:
-                    nested_tool_calls -= 1
-                    if nested_tool_calls == 0 and nested_funcs == 0:
-                        nested_params = 0
-                elif first_unmatched_eot_close == -1:
-                    first_unmatched_eot_close = pos
-            elif tok.startswith("<function="):
-                nested_funcs += 1
-            elif tok == self._func_close_token:
-                if nested_funcs > 0:
-                    nested_funcs -= 1
-                    if nested_tool_calls == 0 and nested_funcs == 0:
-                        nested_params = 0
-                elif first_unmatched_func_close == -1:
+                return pos, match.end(), True
+            if tok == self._func_close_token:
+                if first_unmatched_func_close == -1:
                     first_unmatched_func_close = pos
-            else:
-                if in_nested_block:
-                    nested_params += 1
-                elif (
-                    pos > param_body
-                    and text[pos - 1] == "\n"
-                    and first_unmatched_func_close == -1
-                    and first_unmatched_eot_close == -1
+                i += 1
+                continue
+            if tok == self.eot_token:
+                if first_unmatched_eot_close == -1:
+                    first_unmatched_eot_close = pos
+                i += 1
+                continue
+            if tok == self.bot_token:
+                if first_unmatched_eot_close != -1:
+                    break
+                end_k = consume_nested_block(i)
+                if end_k is not None and has_outer_param_close(end_k + 1, False):
+                    i = end_k + 1
+                    continue
+                i += 1
+                continue
+            if tok.startswith("<function="):
+                end_k = consume_nested_block(i)
+                if end_k is not None and has_outer_param_close(
+                    end_k + 1, first_unmatched_eot_close != -1
                 ):
-                    if self._has_spare_param_close(text, match.end()):
-                        nested_params += 1
-                    else:
-                        return pos, pos, False
+                    i = end_k + 1
+                    continue
+                i += 1
+                continue
+            # tok is <parameter=...>
+            if (
+                pos > param_body
+                and text[pos - 1] == "\n"
+                and first_unmatched_func_close == -1
+                and first_unmatched_eot_close == -1
+            ):
+                if (
+                    i + 1 < n
+                    and tokens[i + 1].group(0) == self._param_close_token
+                    and has_outer_param_close(i + 2, False)
+                ):
+                    i += 2
+                    continue
+                return pos, pos, False
+            i += 1
 
         if first_unmatched_func_close != -1 and (
             first_unmatched_eot_close == -1
@@ -254,7 +359,7 @@ class MiMoDetector(BaseFormatDetector):
 
             param_body = open_match.end()
             val_end, next_idx, is_closed = self._scan_parameter_value_end(
-                text, param_body
+                text, param_body, final=final
             )
             if is_closed:
                 idx = next_idx
@@ -333,11 +438,17 @@ class MiMoDetector(BaseFormatDetector):
         """
         Streaming parsing: buffer until complete tool call block.
         """
+        prev_len = len(self._buffer)
         self._buffer += new_text
+        if self._waiting_for_tag_close:
+            tail_start = max(0, prev_len - len(self.eot_token))
+            if "tool_call>" not in self._buffer[tail_start:]:
+                return StreamingParseResult()
         return self._drain_streaming_buffer(tools, final=False)
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Flush any complete tool call remaining at end-of-stream (e.g. missing ``</parameter>``)."""
+        self._waiting_for_tag_close = False
         if not self._buffer or self.bot_token not in self._buffer:
             return StreamingParseResult()
         return self._drain_streaming_buffer(tools, final=True)
@@ -347,6 +458,7 @@ class MiMoDetector(BaseFormatDetector):
     ) -> StreamingParseResult:
         normal_parts: list[str] = []
         all_calls = []
+        self._waiting_for_tag_close = False
 
         while self._buffer:
             current_text = self._buffer
@@ -355,6 +467,7 @@ class MiMoDetector(BaseFormatDetector):
                 if self.current_tool_id >= 0:
                     # Already processing tool calls, keep buffering
                     # (more tool calls might come, don't discard text yet)
+                    self._waiting_for_tag_close = not final
                     break
                 self._buffer = ""
                 normal_parts.append(current_text)
@@ -376,6 +489,7 @@ class MiMoDetector(BaseFormatDetector):
                 final=final,
             )
             if end == -1:
+                self._waiting_for_tag_close = not final
                 break
 
             # Parse the complete tool call block

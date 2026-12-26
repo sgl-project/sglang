@@ -256,28 +256,49 @@ class TestMiMoDetector(unittest.TestCase):
 
         cases = [
             "Use <parameter=x> here",
+            "MiMo uses <function=f> and <parameter=x> tags",
+            "MiMo uses <tool_call> and <parameter=x> tags",
+            "MiMo uses <tool_call> and <function=f> and <parameter=x> tags",
             "Example: " + make_call("x", "1"),
+            "Examples: " + make_call("x", "1") + " or " + make_call("y", "2"),
+            "Example: "
+            + make_call("x", "1")
+            + " — MiMo uses <function=f> and <parameter=x> tags",
             "Syntax:\n<parameter=k>v</parameter>",
         ]
         for text_val in cases:
-            payload = make_call("a.txt", text_val)
-            expected = {"path": "a.txt", "text": text_val}
+            for with_follow_on in (False, True):
+                payload = make_call("a.txt", text_val)
+                expected = [{"path": "a.txt", "text": text_val}]
+                if with_follow_on:
+                    payload = payload + "\n" + make_call("b.txt", "bye")
+                    expected.append({"path": "b.txt", "text": "bye"})
 
-            with self.subTest(text_val=text_val, mode="non-streaming"):
-                res = MiMoDetector().detect_and_parse(payload, self.tools)
-                self.assertEqual(res.normal_text, "")
-                self.assertEqual(len(res.calls), 1)
-                self.assertEqual(json.loads(res.calls[0].parameters), expected)
-
-            for chunk_size in (1, 5, len(payload)):
-                with self.subTest(text_val=text_val, chunk_size=chunk_size):
-                    chunks = _tokenize_mimo_chunks(
-                        payload, chunk_size, split_inner_special=True
+                with self.subTest(
+                    text_val=text_val,
+                    with_follow_on=with_follow_on,
+                    mode="non-streaming",
+                ):
+                    res = MiMoDetector().detect_and_parse(payload, self.tools)
+                    self.assertEqual(res.normal_text, "")
+                    self.assertEqual(
+                        [json.loads(c.parameters) for c in res.calls], expected
                     )
-                    normal, calls = self._run_streaming(chunks)
-                    self.assertEqual(normal, "")
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual(json.loads(calls[0].parameters), expected)
+
+                for chunk_size in (1, 5, len(payload)):
+                    with self.subTest(
+                        text_val=text_val,
+                        with_follow_on=with_follow_on,
+                        chunk_size=chunk_size,
+                    ):
+                        chunks = _tokenize_mimo_chunks(
+                            payload, chunk_size, split_inner_special=True
+                        )
+                        normal, calls = self._run_streaming(chunks)
+                        self.assertEqual(normal, "")
+                        self.assertEqual(
+                            [json.loads(c.parameters) for c in calls], expected
+                        )
 
 
 if __name__ == "__main__":
