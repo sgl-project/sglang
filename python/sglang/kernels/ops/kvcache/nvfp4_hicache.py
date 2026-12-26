@@ -15,6 +15,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.kvcache.hicache import hicache_host_link_block_quota
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -26,22 +27,10 @@ _BLOCK_SIZE = 512
 
 
 @cache_once
-def _block_quota() -> int:
-    # Two CTAs saturate B300 PCIe. NVLink-C2C needs eight: on GB300 with four
-    # GPUs loading at once, ~173 GB/s per GPU vs ~78 GB/s with two, close to the
-    # copy engine's ~185. MI350X needs 16 or more (measured on gfx950).
-    if is_hip_runtime():
-        return 32
-    from cuda.bindings import driver
-
-    attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
-    err, c2c = driver.cuDeviceGetAttribute(attr, torch.cuda.current_device())
-    return 8 if err == driver.CUresult.CUDA_SUCCESS and c2c == 1 else 2
-
-
-@cache_once
 def _jit_page_row_module(*, load: bool) -> Module:
-    args = make_cpp_args(load, _VECS_PER_LANE, _BLOCK_SIZE, _block_quota())
+    # MI350X needs 16 or more CTAs (measured on gfx950).
+    block_quota = 32 if is_hip_runtime() else hicache_host_link_block_quota()
+    args = make_cpp_args(load, _VECS_PER_LANE, _BLOCK_SIZE, block_quota)
     return load_jit(
         "page_row",
         *args,

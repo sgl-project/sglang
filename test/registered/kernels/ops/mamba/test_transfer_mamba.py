@@ -12,6 +12,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.kernels.ops.mamba.transfer_mamba import (
+    transfer_kv_mamba_lf_pf,
+    transfer_kv_mamba_pf_lf,
+)
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -434,6 +438,58 @@ def test_captured_mamba_state_round_trip(layout, io_backend, kind):
         assert not torch.count_nonzero(extra[[0, 2, 3, 5]])
     finally:
         host.destroy()
+
+
+@pytest.mark.parametrize("num_items", [1, 9])
+@pytest.mark.parametrize("item_size", [1024, 40000, 98304, 3 << 19])
+def test_mamba_kernel_moves_whole_items(item_size, num_items):
+    """Both legs copy every byte of items smaller than, unaligned to and larger
+    than the kernel's 64 KiB work unit, for slot counts that do not divide its
+    CTA quota, and leave the other slots untouched."""
+    num_slots, num_layers = 12, 2
+    layers = torch.randint(
+        0, 256, (num_layers, num_slots, item_size), dtype=torch.uint8, device=DEVICE
+    )
+    host = torch.zeros(num_slots, num_layers * item_size, dtype=torch.uint8)
+    host = host.pin_memory()
+    dev_idx = torch.randperm(num_slots, device=DEVICE)[:num_items]
+    host_idx = torch.randperm(num_slots, device=DEVICE)[:num_items]
+    transfer_kv_mamba_lf_pf(
+        src_ptrs=torch.tensor(
+            [layer.data_ptr() for layer in layers], dtype=torch.uint64, device=DEVICE
+        ),
+        dst=host,
+        src_indices=dev_idx,
+        dst_indices=host_idx,
+        item_size=item_size,
+        dst_layout_dim=num_layers * item_size,
+        num_layers=num_layers,
+    )
+    torch.cuda.synchronize()
+    rows = host.view(num_slots, num_layers, item_size)
+    host_kept = torch.ones(num_slots, dtype=torch.bool)
+    host_kept[host_idx.cpu()] = False
+    assert torch.equal(
+        rows[host_idx.cpu()].transpose(0, 1).to(DEVICE), layers[:, dev_idx]
+    )
+    assert not torch.count_nonzero(rows[host_kept])
+
+    loaded = torch.zeros_like(layers)
+    for layer_id in range(num_layers):
+        transfer_kv_mamba_pf_lf(
+            src=host,
+            dst=loaded[layer_id],
+            src_indices=host_idx,
+            dst_indices=dev_idx,
+            layer_id=layer_id,
+            item_size=item_size,
+            src_layout_dim=num_layers * item_size,
+        )
+    torch.cuda.synchronize()
+    dev_kept = torch.ones(num_slots, dtype=torch.bool, device=DEVICE)
+    dev_kept[dev_idx] = False
+    assert torch.equal(loaded[:, dev_idx], layers[:, dev_idx])
+    assert not torch.count_nonzero(loaded[:, dev_kept])
 
 
 def test_slot_side_states_take_the_transfer_kernel():
