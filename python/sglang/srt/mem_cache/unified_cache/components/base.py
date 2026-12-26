@@ -965,6 +965,22 @@ class TreeComponent(ABC):
         Default no-op for components without host storage."""
         pass
 
+    def reset_eviction_state(self) -> None:
+        """Reset component-owned eviction heap/cache state on tree reset."""
+        pass
+
+    def on_device_leaf_added(self, node: UnifiedTreeNode) -> None:
+        """Notify component when a node enters evictable_device_leaves."""
+        pass
+
+    def on_device_drop_declined(self, node: UnifiedTreeNode) -> None:
+        """Notify component when a write-back drop fallback leaves a node resident."""
+        pass
+
+    def on_host_leaf_added(self, node: UnifiedTreeNode) -> None:
+        """Notify component when a node enters evictable_host_leaves."""
+        pass
+
     def storage_and_sub_pool(self):
         """The storage this component's values are rows of, and the sub-pool
         among them it holds."""
