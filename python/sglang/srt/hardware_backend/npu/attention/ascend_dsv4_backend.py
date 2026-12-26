@@ -3197,6 +3197,19 @@ class DeepseekV4AscendAttnBackend(
 ):
     supports_prefill_cuda_graph_max_context_size = True
     _uses_v4_kernel_metadata = True
+    _target_metadata_glue = False
+
+    def enable_target_verify_metadata_glue(self) -> bool:
+        self._target_metadata_glue = (
+            is_npu_arch35()
+            and self._dsv4_has_low_ratio
+            and self._is_dspark_algorithm
+            and not self.is_draft_worker
+            and not self.needs_cpu_seq_lens
+            and get_parallel().attn_cp_size == 1
+            and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+        )
+        return self._target_metadata_glue
 
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
@@ -4026,7 +4039,11 @@ class DeepseekV4AscendAttnBackend(
             if ragged_layout is not None
             else bs
         )
-        if in_capture:
+        # Logits variants for the same bucket share one metadata graph. Keep
+        # its output addresses stable across all captures of that bucket.
+        if in_capture and not (
+            self._target_metadata_glue and metadata_key in self.graph_metadata
+        ):
             self._init_dsv4_graph_metadata(
                 metadata_key=metadata_key,
                 forward_batch=forward_batch,
@@ -4159,6 +4176,7 @@ class DeepseekV4AscendAttnBackend(
             and forward_mode.is_target_verify()
             and ragged_layout is None
             and is_npu_arch35()
+            and not self._target_metadata_glue
         )
         metadata.kernel_metadata = {}
         if (
@@ -4873,6 +4891,10 @@ class DeepseekV4AscendAttnBackend(
         swa_src = (
             fm.block_tables_swa if fm.block_tables_swa is not None else fm.block_tables
         )
+        if self._target_metadata_glue:
+            # The device mask already cleared the unused page columns.
+            fm.swa_page_table.copy_(swa_src)
+            return
         max_seq_len_host = getattr(ctx.forward_batch, "max_seq_len_host", None)
         if ctx.bs > 0 and not ctx.mirrorless:
             max_len = int(ctx.final_seq_lens_cpu.max())
@@ -4950,7 +4972,14 @@ class DeepseekV4AscendAttnBackend(
             self.forward_metadata = fm
             try:
                 self._dsv41_attention_kernel_metadata(ctx.forward_batch)
-                self._dsv41_index_kernel_metadata(ctx.forward_batch)
+                if self._target_metadata_glue:
+                    # QLI needs zero for padded rows, not the attention clamp.
+                    kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
+                    self._dsv41_index_kernel_metadata(
+                        ctx.forward_batch, kv_lens=kv_lens
+                    )
+                else:
+                    self._dsv41_index_kernel_metadata(ctx.forward_batch)
             finally:
                 self.forward_metadata = previous
             return
@@ -4970,14 +4999,32 @@ class DeepseekV4AscendAttnBackend(
         if self._dsv4_has_c4:
             fm.c4_topk_indices.fill_(-1)
 
-    def _apply_dsv4_graph_metadata(
-        self,
-        *,
-        metadata_key,
-        forward_batch: ForwardBatch,
-        in_capture: bool,
-    ) -> None:
-        metadata = self.graph_metadata[metadata_key]
+    def _stage_verify_page_tables(self, metadata, batch):
+        # A host width hint would freeze the capture step's prefix. Gather at
+        # fixed width and mask unused slots before indexing the SWA mapping.
+        bs, width = metadata.block_tables.shape
+        full = self.req_to_token[
+            batch.req_pool_indices[:bs], : width * self.page_size : self.page_size
+        ]
+        prefix = batch.seq_lens[:bs]
+        starts = torch.arange(full.shape[1], device=full.device) * self.page_size
+        valid = (prefix[:, None] > 0) & (
+            starts < prefix[:, None] + self._dsv4_graph_tokens_per_req
+        )
+        full = full.masked_fill(~valid, 0)
+        metadata.block_tables.zero_()
+        metadata.block_tables[:, : full.shape[1]].copy_(full // self.page_size)
+        if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+            swa = self.full_to_swa_index_mapping[full] // self.page_size
+            metadata.block_tables_swa.zero_()
+            metadata.block_tables_swa[:, : full.shape[1]].copy_(
+                swa.masked_fill(~valid, 0)
+            )
+
+    def _stage_dsv4_page_tables(self, metadata, forward_batch, in_capture):
+        if self._target_metadata_glue:
+            self._stage_verify_page_tables(metadata, forward_batch)
+            return
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens_cpu = None
@@ -5034,10 +5081,20 @@ class DeepseekV4AscendAttnBackend(
         )
         metadata.block_tables[:bs, max_seq_pages:].fill_(0)
 
+    def _apply_dsv4_graph_metadata(
+        self,
+        *,
+        metadata_key,
+        forward_batch: ForwardBatch,
+        in_capture: bool,
+    ) -> None:
+        metadata = self.graph_metadata[metadata_key]
+        self._stage_dsv4_page_tables(metadata, forward_batch, in_capture)
         self.forward_metadata = metadata
         self.graph_mode = True
         window_layout = self._activate_request_window()
-        if in_capture:
+        # With no in-graph producer, seed the buffers before the first warmup.
+        if in_capture and not self._target_metadata_glue:
             return
 
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)

@@ -1547,6 +1547,8 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Capture static DSpark target verify metadata separately and overlap it with draft replay on Ascend 950.
+    SGLANG_NPU_DSV41_EARLY_VERIFY_METADATA = EnvBool(False)
 
     # ===================================================================
     # Quantization

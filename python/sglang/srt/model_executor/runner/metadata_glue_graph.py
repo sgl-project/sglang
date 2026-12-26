@@ -37,13 +37,26 @@ Correctness contract:
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_buffer_registry import same_tensor_view
+from sglang.srt.utils.device import (
+    create_device_event,
+    create_device_stream,
+    current_device_stream,
+    device_stream_context,
+)
 
 logger = logging.getLogger(__name__)
+
+# Verify input slots that are final before draft replay finishes (input_ids is
+# excluded because the draft graph may mutate it in place).
+STAGED_VERIFY_SLOTS = frozenset(
+    ("positions", "out_cache_loc", "req_pool_indices", "seq_lens")
+)
 
 
 class MetadataGlueGraph:
@@ -59,10 +72,17 @@ class MetadataGlueGraph:
         self.eager = 0
         self._states: Dict[Any, dict] = {}
         self._capture_stream = None
+        self._stage_stream = None
+        self._stage_done = None
+        self._staged: Optional[tuple] = None
+        self.staged_ct = 0
+        self.taken_ct = 0
+        self.rejected_ct = 0
 
     def reset(self):
         """Drop captured graphs (call when the runner recaptures its graphs —
         static buffers and backend state may have been rebuilt)."""
+        self.discard_staged()
         self._states.clear()
 
     def note_not_routed(self) -> None:
@@ -93,6 +113,65 @@ class MetadataGlueGraph:
         self.reinstall(key)
         self._states[key]["graph"].replay()
         self.replays += 1
+
+    def stage_replay(
+        self,
+        *,
+        key,
+        registry,
+        slot_sources: Dict[str, torch.Tensor],
+        after,
+    ) -> None:
+        """Copy ``slot_sources`` into ``registry`` and replay ``key`` on a side stream
+        ordered after ``after``, so verify metadata prep overlaps with draft replay."""
+        self.discard_staged()
+        dev = torch.device(self.device)
+        if self._stage_stream is None:
+            self._stage_stream = create_device_stream(dev)
+            self._stage_done = create_device_event(dev)
+        self._stage_stream.wait_event(after)
+        with device_stream_context(self._stage_stream):
+            registry.copy_slots(slot_sources)
+            self.replay(key)
+            self._stage_done.record()
+        for src in slot_sources.values():
+            src.record_stream(self._stage_stream)
+        self._staged = (key, slot_sources)
+        self.staged_ct += 1
+
+    def take_staged(self, *, key, forward_batch) -> bool:
+        """Wait for staged side-stream work and return True if ``key`` and every staged
+        input tensor view still match ``forward_batch``."""
+        staged = self._staged
+        if staged is None:
+            return False
+        staged_key, slot_sources = staged
+        self.discard_staged()
+        matches = staged_key == key and all(
+            (cur := getattr(forward_batch, name, None)) is not None
+            and same_tensor_view(cur, src)
+            for name, src in slot_sources.items()
+        )
+        if matches:
+            self.taken_ct += 1
+        else:
+            self.rejected_ct += 1
+            if self.rejected_ct == 1:
+                logger.info(
+                    "Staged target verify metadata did not match the replay "
+                    "(key %s vs %s); refilling on the main stream.",
+                    staged_key,
+                    key,
+                )
+        return matches
+
+    def discard_staged(self) -> None:
+        """Order the current stream after any in-flight staged side-stream work."""
+        if self._staged is not None:
+            current_device_stream(torch.device(self.device)).wait_event(
+                self._stage_done
+            )
+            self._staged = None
 
     def run(self, attn_backend, fb_view, key) -> None:
         """Run ``init_forward_metadata_out_graph`` for this replay, through the
@@ -125,16 +204,25 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
-        if self._capture_stream is None:
-            self._capture_stream = torch.cuda.Stream(
-                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
-            )
-        graph = torch.cuda.CUDAGraph()
         try:
-            # captured while serving: other threads may use CUDA meanwhile
-            with torch.cuda.graph(
-                graph, stream=self._capture_stream, capture_error_mode="thread_local"
-            ):
+            if torch.device(self.device).type == "npu":
+                if self._capture_stream is None:
+                    self._capture_stream = torch.npu.Stream()
+                graph = torch.npu.NPUGraph()
+                capture = torch.npu.graph(graph, stream=self._capture_stream)
+            else:
+                if self._capture_stream is None:
+                    self._capture_stream = torch.cuda.Stream(
+                        priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
+                    )
+                graph = torch.cuda.CUDAGraph()
+                # Other threads may use CUDA during serving-time capture.
+                capture = torch.cuda.graph(
+                    graph,
+                    stream=self._capture_stream,
+                    capture_error_mode="thread_local",
+                )
+            with capture:
                 attn_backend.init_forward_metadata_out_graph(fb_view)
         except Exception:
             if self.strict:

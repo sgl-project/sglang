@@ -122,7 +122,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, create_device_event
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -197,6 +197,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     _sim_step_raw = None
     _sim_seed_buf = None
     _prepare_inputs_once = False
+    _verify_inputs_ready = None
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _runtime = None
@@ -522,6 +523,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        if (
+            _is_npu
+            and target_is_dsv41
+            and envs.SGLANG_NPU_DSV41_EARLY_VERIFY_METADATA.get()
+            and self._verify_planner.mode_value == "static"
+            and get_parallel().pp_size == 1
+        ):
+            self._verify_inputs_ready = create_device_event(self.device)
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
         static_pp1 = (
             self._verify_planner.mode_value == "static" and parallel.pp_size == 1
@@ -1270,6 +1279,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             anchor_ids=anchor_ids,
             draft_kv_ring=self.draft_kv_ring,
         )
+        if self._verify_inputs_ready is not None:
+            self._verify_inputs_ready.record()
 
         sampling_info = batch.sampling_info
         facts = batch.sampling_info.facts
@@ -1301,6 +1312,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+        if self._verify_inputs_ready is not None:
+            runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            if runner is not None:
+                runner.stage_verify_metadata_early(
+                    seq_lens=batch.seq_lens,
+                    req_pool_indices=batch.req_pool_indices,
+                    out_cache_loc=verify_window.verify_cache_loc,
+                    positions=verify_window.positions_2d.reshape(-1),
+                    after=self._verify_inputs_ready,
+                )
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
         draft_tokens = draft_block.draft_tokens
