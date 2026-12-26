@@ -162,6 +162,9 @@ class ExpertDistributionRecorder(ABC):
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
         yield {}
 
+    def _hook_enabled(self) -> bool:
+        return False
+
     def on_select_experts(self, topk_ids: torch.Tensor):
         pass
 
