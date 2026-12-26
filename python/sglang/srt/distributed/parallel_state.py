@@ -312,6 +312,15 @@ def inplace_all_reduce(tensor: torch.Tensor, group_name: str) -> None:
     group._all_reduce_in_place(tensor)
 
 
+@register_custom_op(mutates_args=["tensor"])
+def inplace_broadcast(tensor: torch.Tensor, src: int, group_name: str) -> None:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    group._broadcast_in_place(tensor, src=src)
+
+
 @register_custom_op(out_shape="tensor")
 def outplace_all_reduce(
     tensor: torch.Tensor, group_name: str, outplace_all_reduce_method: str
@@ -1832,6 +1841,15 @@ class GroupCoordinator:
 
             return output_list
 
+    def _broadcast_in_place(self, input_: torch.Tensor, src: int = 0):
+        pynccl_comm = self.get_available_pynccl_comm()
+        if pynccl_comm is not None and not pynccl_comm.disabled:
+            pynccl_comm.broadcast(input_, src=src)
+        else:
+            torch.distributed.broadcast(
+                input_, src=self.ranks[src], group=self.device_group
+            )
+
     def broadcast(self, input_: torch.Tensor, src: int = 0):
         """Broadcast the input tensor.
         NOTE: `src` is the local rank of the source rank.
@@ -1842,14 +1860,10 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
 
-        pynccl_comm = self.get_available_pynccl_comm()
-        if pynccl_comm is not None and not pynccl_comm.disabled:
-            pynccl_comm.broadcast(input_, src=src)
+        if torch.compiler.is_compiling():
+            inplace_broadcast(input_, src, self.unique_name)
         else:
-            # Broadcast.
-            torch.distributed.broadcast(
-                input_, src=self.ranks[src], group=self.device_group
-            )
+            self._broadcast_in_place(input_, src=src)
         return input_
 
     def broadcast_object(self, obj: Optional[Any] = None, src: int = 0):

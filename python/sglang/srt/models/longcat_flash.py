@@ -71,7 +71,11 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE, get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
+from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
+    TopK,
+    maybe_broadcast_topk_output,
+)
 from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
@@ -340,9 +344,11 @@ class LongcatFlashMoE(nn.Module):
 
         # router_logits: (num_tokens, n_experts)
         router_logits = self.router(hidden_states)
-        topk_weights, topk_idx, _ = self.topk(
-            hidden_states,
-            router_logits,
+        topk_weights, topk_idx, _ = maybe_broadcast_topk_output(
+            self.topk(
+                hidden_states,
+                router_logits,
+            )
         )
         if _is_npu:
             topk_weights = topk_weights * self.routed_scaling_factor

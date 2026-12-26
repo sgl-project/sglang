@@ -247,6 +247,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE` | Override the init method used by `torch.distributed.init_process_group`. Set to `env://` to use an externally-created TCPStore via `MASTER_ADDR`/`MASTER_PORT`. | Not set |
 | `SGLANG_TCP_STORE_PORT` | Port for the torch.distributed TCPStore. | `29600` |
 | `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP` | Synchronize sampled token ids across tensor-parallel ranks. | `false` |
+| `SGLANG_TP_BROADCAST_TOPK` | Broadcast the MoE TopK expert ids and weights from rank 0 to the other ranks that compute expert shards of the same tokens. Use it when ranks of one TP group can select different experts for a token, for example with mixed GPU architectures. It has no effect when MoE tokens are split across DP ranks (an all-to-all backend, the FP4 all-gather path, or DWDP), and it does not cover routers that run inside the MoE kernel. | `false` |
 | `SGLANG_GATED_TRANSFER_WATCHDOG_MS` | Gated background transfers: force open a transfer gate whose pause has been held this many milliseconds, and log an error. A pause that never resumes means work the resume depends on is stuck behind a parked chunk (a hardware queue shared with it, a lazy module load or a device sync inside a pause); the transfer then overlaps the foreground op instead of hanging it. `0` disables the watchdog. | `1000` |
 
 ## PD Disaggregation — Staging Buffer (Heterogeneous TP)

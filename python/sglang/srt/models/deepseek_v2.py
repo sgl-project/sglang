@@ -136,6 +136,7 @@ from sglang.srt.layers.moe.topk import (
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
     is_routed_scaling_factor_fused_in_topk,
+    maybe_broadcast_topk_output,
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
@@ -1590,7 +1591,9 @@ class DeepseekV2MoE(nn.Module):
         if router_logits_partials is not None:
             topk_kwargs["router_logits_partials"] = router_logits_partials
         if use_vision_topk:
-            return vision_topk(self, router_logits, input_ids_global)
+            return maybe_broadcast_topk_output(
+                vision_topk(self, router_logits, input_ids_global)
+            )
         return self.topk(hidden_states, router_logits, **topk_kwargs)
 
     def _finalize_normal_output(
@@ -1648,7 +1651,9 @@ class DeepseekV2MoE(nn.Module):
                 )
             topk_output = (
                 _hip_moe.smallm_router_topk_output(self, hidden_states)
-                if _use_aiter_gfx95 and not use_vision_topk
+                if _use_aiter_gfx95
+                and not use_vision_topk
+                and not envs.SGLANG_TP_BROADCAST_TOPK.get()
                 else None
             )
             if topk_output is None:

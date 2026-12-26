@@ -54,7 +54,10 @@ from sglang.srt.eplb.expert_location_dispatch import (
     topk_ids_logical_to_physical,
     topk_ids_logical_to_physical_and_record,
 )
-from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.dp_attention import (
+    is_allocation_symmetric,
+    is_dp_attention_enabled,
+)
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     is_moe_input_scattered_across_dp_ranks,
@@ -99,6 +102,8 @@ from sglang.srt.utils.aiter import use_aiter
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
 if TYPE_CHECKING:
+    from sglang.kernels.spec import KernelBackend
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.layers.quantization import QuantizationConfig
 
 
@@ -466,13 +471,15 @@ class BypassedTopKOutput(NamedTuple):
     def to_standard(self, layer_id: Optional[int] = None) -> StandardTopKOutput:
         """Materialize routing tensors. Used by MoE kernels that need explicit
         topk_ids / topk_weights rather than doing routing internally."""
-        return select_experts(
-            hidden_states=self.hidden_states,
-            router_logits=self.raw_router_logits,
-            topk_config=self.topk_config,
-            layer_id=self.topk_config.layer_id if layer_id is None else layer_id,
-            num_token_non_padded=self.num_token_non_padded,
-            expert_location_dispatch_info=self.expert_location_dispatch_info,
+        return maybe_broadcast_topk_output(
+            select_experts(
+                hidden_states=self.hidden_states,
+                router_logits=self.raw_router_logits,
+                topk_config=self.topk_config,
+                layer_id=self.topk_config.layer_id if layer_id is None else layer_id,
+                num_token_non_padded=self.num_token_non_padded,
+                expert_location_dispatch_info=self.expert_location_dispatch_info,
+            )
         )
 
 
@@ -490,6 +497,135 @@ class PackedTopKOutput(NamedTuple):
     @property
     def format(self) -> TopKOutputFormat:
         return TopKOutputFormat.PACKED
+
+
+# ------------------------------ TopK route broadcast ------------------------------
+
+_SIGNED_INT_OF_SIZE = {1: torch.int8, 2: torch.int16}
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_no_topk_broadcast_group() -> None:
+    logger.warning(
+        "SGLANG_TP_BROADCAST_TOPK is set, but with moe_dp_size > 1, "
+        "moe_ep_size > 1 and moe_tp_size > 1 no single group holds one "
+        "shared token batch; TopK routes are not synchronized."
+    )
+
+
+def _topk_broadcast_group() -> Optional[GroupCoordinator]:
+    """The group whose ranks route the same tokens and sum their expert shards."""
+    if not torch.distributed.is_initialized():
+        return None
+    parallel = get_parallel()
+    # A2A, DP attention, CP pre-gather, FP4 all-gather and DWDP route local
+    # token shards, so peers hold different tokens and a broadcast would corrupt them.
+    if (
+        is_moe_input_scattered_across_dp_ranks()
+        or is_dp_attention_enabled()
+        or parallel.attn_cp_size > 1
+    ):
+        return None
+    if parallel.moe_dp_size == 1:
+        # Tokens are replicated over the TP group, and the MoE all-reduce sums
+        # moe_tp x moe_ep shards; EP peers must agree too, not only moe_tp_group.
+        group = parallel.tp_group
+    elif parallel.moe_ep_size == 1:
+        # Each MoE-DP replica holds its own tokens; only its MoE-TP shards share them.
+        group = parallel.moe_tp_group
+    elif parallel.moe_tp_size == 1:
+        # With moe_tp_size == 1, each EP group lies inside one MoE-DP replica.
+        group = parallel.moe_ep_group
+    else:
+        _warn_no_topk_broadcast_group()
+        return None
+    return group if group.world_size > 1 else None
+
+
+def _routing_fields(topk_output: TopKOutput) -> Tuple[str, ...]:
+    # Bypassed outputs route inside the MoE kernel, so there are no routes to copy.
+    if isinstance(topk_output, StandardTopKOutputPacked):
+        return ("topk_weights", "topk_ids", "packed_topk_ids")
+    if isinstance(topk_output, StandardTopKOutput):
+        return ("topk_weights", "topk_ids")
+    if TopKOutputChecker.format_is_packed(topk_output):
+        return ("packed_topk_ids",)
+    return ()
+
+
+def _word_width(tensor: torch.Tensor, num_tokens: int) -> int:
+    rows = tensor.reshape(num_tokens, -1)
+    itemsize = rows.element_size()
+    if itemsize >= 4:
+        return rows.shape[1] * (itemsize // 4)
+    return rows.shape[1]
+
+
+def _to_int32_words(tensor: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Reinterpret each row's bits as int32 words; an 8-byte element takes 2 words."""
+    rows = tensor.reshape(num_tokens, -1).contiguous()
+    itemsize = rows.element_size()
+    if itemsize >= 4:
+        return rows.view(torch.int32)
+    # 1- and 2-byte elements sign-extend to 1 word; _from_int32_words narrows them back.
+    return rows.view(_SIGNED_INT_OF_SIZE[itemsize]).to(torch.int32)
+
+
+def _from_int32_words(words: torch.Tensor, *, like: torch.Tensor) -> torch.Tensor:
+    itemsize = like.element_size()
+    if itemsize >= 4:
+        # Force dense strides and storage_offset=0 before viewing wider dtypes (e.g. int64).
+        rows = words.clone(memory_format=torch.contiguous_format).view(like.dtype)
+    else:
+        rows = words.to(_SIGNED_INT_OF_SIZE[itemsize]).view(like.dtype)
+    return rows.reshape(like.shape)
+
+
+def maybe_broadcast_topk_output(topk_output: TopKOutput) -> TopKOutput:
+    """Under SGLANG_TP_BROADCAST_TOPK, replace the routes with those of group rank 0.
+
+    Ranks that sum expert shards of the same tokens must pick the same experts;
+    mixed GPU architectures can break ties differently in a replicated router.
+    All routing tensors travel bit-exactly in one int32 buffer and one broadcast,
+    copied in place on non-root ranks so symmetric-memory allocations stay valid.
+    Every branch depends only on shapes, types and configuration, so this is
+    safe under CUDA graph capture.
+    """
+    if not envs.SGLANG_TP_BROADCAST_TOPK.get():
+        return topk_output
+    fields = _routing_fields(topk_output)
+    if not fields:
+        return topk_output
+    tensors = [topk_output._asdict()[name] for name in fields]
+    num_tokens = tensors[0].shape[0]
+    # Every group member holds the same tokens, so all members skip together.
+    if num_tokens == 0:
+        return topk_output
+    group = _topk_broadcast_group()
+    if group is None:
+        return topk_output
+
+    widths = [_word_width(tensor, num_tokens) for tensor in tensors]
+    total_words = sum(widths)
+    if total_words == 0:
+        return topk_output
+    buffer = torch.empty(
+        (num_tokens, total_words), dtype=torch.int32, device=tensors[0].device
+    )
+    if group.rank_in_group == 0:
+        offset = 0
+        for tensor, width in zip(tensors, widths):
+            buffer[:, offset : offset + width].copy_(_to_int32_words(tensor, num_tokens))
+            offset += width
+    group.broadcast(buffer, src=0)
+    if group.rank_in_group != 0:
+        offset = 0
+        for tensor, width in zip(tensors, widths):
+            tensor.copy_(
+                _from_int32_words(buffer[:, offset : offset + width], like=tensor)
+            )
+            offset += width
+    return topk_output
 
 
 @triton.jit
@@ -836,6 +972,14 @@ class TopK(BaseFusedOp):
 
     def routing_inputs(self):
         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
+
+    # This wrapper keeps every BaseFusedOp dispatch step (backend=, forced
+    # backend, OOT, torch.compile) and adds the broadcast once for all of them.
+    def forward(
+        self, *args, backend: Optional[KernelBackend] = None, **kwargs
+    ) -> TopKOutput:
+        topk_output = super().forward(*args, backend=backend, **kwargs)
+        return maybe_broadcast_topk_output(topk_output)
 
     def _resolve_routing_inputs(
         self, num_token_non_padded, expert_location_dispatch_info
