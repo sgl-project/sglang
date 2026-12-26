@@ -446,6 +446,154 @@ void fp8_scaled_mm_kernel_impl(
   });
 }
 
+#if defined(CPU_CAPABILITY_AVX512)
+constexpr int64_t PREFILL_TILE = 64;
+constexpr int64_t PREFILL_MIN_ROWS = 16 * PREFILL_TILE;
+
+struct Fp8PrefillBlocking {
+  int64_t cols;
+  int64_t depth;
+  int64_t row_groups;
+  int64_t col_groups;
+};
+
+std::optional<Fp8PrefillBlocking> fp8_prefill_blocking(int64_t rows, int64_t cols, int64_t depth, int64_t threads) {
+  constexpr int64_t PACK_N = block_size_n();
+  if (rows < PREFILL_MIN_ROWS || cols < 2 * PACK_N || depth < 8 * TILE_K || cols % PACK_N || depth % TILE_K) {
+    return std::nullopt;
+  }
+
+  const int64_t half_l2_bytes = get_cache_blocks<char>(1);
+  const int64_t l2_bytes = 2 * half_l2_bytes;
+  const int64_t row_tiles = div_up(rows, PREFILL_TILE);
+  const bool long_depth = depth * (PREFILL_TILE + 4 * PACK_N) * static_cast<int64_t>(sizeof(at::BFloat16)) > l2_bytes;
+  const int64_t panel_cols = cols < 4 * PACK_N || (long_depth && row_tiles <= threads) ? 2 * PACK_N : 4 * PACK_N;
+  const int64_t col_tiles = div_up(cols, panel_cols);
+  if (!long_depth && (rows < 2 * PREFILL_MIN_ROWS || row_tiles * col_tiles < 4 * threads)) {
+    return std::nullopt;
+  }
+  const int64_t depth_stride_bytes = (PREFILL_TILE + panel_cols) * sizeof(at::BFloat16);
+  const int64_t reuse_groups = div_up<int64_t>(row_tiles, 8);
+  const int64_t target_groups =
+      row_tiles < threads
+          ? reuse_groups
+          : std::max<int64_t>(reuse_groups, std::ceil(std::sqrt(static_cast<double>(row_tiles) * threads / col_tiles)));
+  const int64_t max_groups = std::min(row_tiles, threads);
+  int64_t best_tiles = row_tiles * col_tiles;
+  for (int64_t groups = 1; groups <= max_groups; ++groups) {
+    const int64_t col_groups = std::min(col_tiles, threads / groups);
+    best_tiles = std::min(best_tiles, div_up(row_tiles, groups) * div_up(col_tiles, col_groups));
+  }
+
+  std::optional<Fp8PrefillBlocking> blocking;
+  int64_t best_score = std::numeric_limits<int64_t>::max();
+  for (int64_t groups = 1; groups <= max_groups; ++groups) {
+    const int64_t col_groups = std::min(col_tiles, threads / groups);
+    const int64_t max_row_tiles = div_up(row_tiles, groups);
+    const int64_t max_tiles = max_row_tiles * div_up(col_tiles, col_groups);
+    if (max_tiles * 10 > best_tiles * 11) {
+      continue;
+    }
+    const int64_t accum_bytes = max_row_tiles * PREFILL_TILE * panel_cols * sizeof(float);
+    const int64_t max_depth_tiles =
+        std::min(half_l2_bytes, l2_bytes * 3 / 4 - accum_bytes) / depth_stride_bytes / TILE_K;
+    if (max_depth_tiles <= 0) {
+      continue;
+    }
+    const int64_t depth_tiles = depth / TILE_K;
+    const int64_t panel_depth = div_up(depth_tiles, div_up(depth_tiles, max_depth_tiles)) * TILE_K;
+    const int64_t score = long_depth ? groups : std::abs(groups - target_groups) * 4 + threads - groups * col_groups;
+    if (score < best_score) {
+      best_score = score;
+      blocking = Fp8PrefillBlocking{panel_cols, panel_depth, groups, col_groups};
+    }
+  }
+  return blocking;
+}
+
+std::pair<int64_t, int64_t> prefill_tile_range(int64_t tiles, int64_t groups, int64_t index) {
+  const int64_t extra = tiles % groups;
+  const int64_t begin = index * (tiles / groups) + std::min(index, extra);
+  return {begin, begin + tiles / groups + (index < extra)};
+}
+
+void fp8_prefill_per_channel(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const float* scale,
+    const float* bias,
+    at::Tensor& output,
+    Fp8PrefillBlocking blocking) {
+  constexpr int64_t PACK_N = block_size_n();
+  const int64_t M = input.size(0);
+  const int64_t N = weight.size(0);
+  const int64_t K = weight.size(1);
+  const int64_t lda = input.stride(0);
+  const auto [tile_cols, tile_depth, row_groups, col_groups] = blocking;
+  const int64_t row_tiles = div_up(M, PREFILL_TILE);
+  const int64_t col_tiles = div_up(N, tile_cols);
+  const int64_t tasks = row_groups * col_groups;
+  const int64_t accum_rows = div_up(row_tiles, row_groups) * PREFILL_TILE;
+  auto panels = at::empty({tasks, tile_depth * tile_cols}, input.options());
+  auto accumulators = at::empty({tasks, accum_rows * tile_cols}, input.options().dtype(at::kFloat));
+  const auto* A = input.data_ptr<at::BFloat16>();
+  const auto* B = weight.data_ptr<at::Float8_e4m3fn>();
+  auto* C = output.data_ptr<at::BFloat16>();
+  auto* panels_ptr = panels.data_ptr<at::BFloat16>();
+  auto* accumulators_ptr = accumulators.data_ptr<float>();
+
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(tasks)
+#endif
+  {
+    const int64_t tid = get_thread_num();
+#if defined(_OPENMP)
+    const int64_t team_size = omp_get_num_threads();
+#else
+    const int64_t team_size = 1;
+#endif
+    AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
+      for (int64_t task = tid; task < tasks; task += team_size) {
+        const auto [row_first, row_last] = prefill_tile_range(row_tiles, row_groups, task / col_groups);
+        const auto [col_first, col_last] = prefill_tile_range(col_tiles, col_groups, task % col_groups);
+        auto* panel = panels_ptr + task * tile_depth * tile_cols;
+        auto* acc = accumulators_ptr + task * accum_rows * tile_cols;
+        for (int64_t col_tile = col_first; col_tile < col_last; ++col_tile) {
+          const int64_t col = col_tile * tile_cols;
+          const int64_t width = std::min(tile_cols, N - col);
+          for (int64_t kb = 0; kb < K; kb += tile_depth) {
+            const int64_t depth = std::min(tile_depth, K - kb);
+            for (int64_t offset = 0; offset < width; offset += PACK_N) {
+              unpack_B(panel + offset * 2, B + (col + offset) * K + kb * PACK_N, PACK_N, depth, PACK_N, width);
+            }
+            for (int64_t row_tile = row_first; row_tile < row_last; ++row_tile) {
+              const int64_t row = row_tile * PREFILL_TILE;
+              const int64_t height = std::min(PREFILL_TILE, M - row);
+              auto* partial = acc + (row_tile - row_first) * PREFILL_TILE * tile_cols;
+              at::native::cpublas::brgemm(
+                  height, width, depth, lda, width, tile_cols, kb != 0, A + row * lda + kb, panel, partial);
+              if (kb + depth == K) {
+                BrgemmPostOp<at::BFloat16, PostOpScale::PerChannel, has_bias>::apply(
+                  C + row * N + col,
+                  partial,
+                  scale + col,
+                  has_bias ? bias + col : nullptr,
+                  height,
+                  width,
+                  N,
+                  tile_cols,
+                  kFP8_BIAS_F);
+              }
+            }
+          }
+        }
+      }
+    });
+    at::native::cpublas::brgemm_release();
+  }
+}
+#endif
+
 template <FP8ScaleMode scale_mode, typename func_t>
 at::Tensor fp8_scaled_mm_dispatch(
     const at::Tensor& mat1,
@@ -471,9 +619,20 @@ at::Tensor fp8_scaled_mm_dispatch(
     bias_ptr = bias.value().data_ptr<float>();
   }
 
+  const int num_threads = at::get_num_threads();
+#if defined(CPU_CAPABILITY_AVX512)
+  if constexpr (scale_mode == FP8ScaleMode::PerChannel) {
+    if (st == at::kBFloat16) {
+      if (auto blocking = fp8_prefill_blocking(M, N, K, num_threads)) {
+        fp8_prefill_per_channel(mat1, packed_w, scales_ptr, bias_ptr, out, *blocking);
+        return out;
+      }
+    }
+  }
+#endif
+
   constexpr int64_t BLOCK_N = block_size_n();
   const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
-  const int num_threads = at::get_num_threads();
   const int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
