@@ -127,6 +127,8 @@ class FlashInferMegaMoeQuantInfo(MoeQuantInfo):
     fc2_alpha: torch.Tensor | None = None
     fc1_norm_const: torch.Tensor | None = None
     apply_routed_scaling_factor: bool = False
+    # Live-token count the persistent finalize kernel reads; None when it is off.
+    num_valid_tokens: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         if self.mega_forward is None:
@@ -216,6 +218,68 @@ def _scalar_float(value: Any) -> float:
     return float(value)
 
 
+_NUM_VALID_TOKENS_BUFFER = "flashinfer_megamoe_num_valid_tokens"
+
+
+def _num_valid_tokens_tensor() -> torch.Tensor:
+    """The live-token count the persistent finalize kernel reads.
+
+    One tensor for every layer: FlashInfer pools workspaces keyed on this
+    tensor's identity and the pooled workspace borrows it, so each layer must
+    pass and update that same object. Create it at layer build time, outside
+    CUDA graph capture.
+    """
+    from sglang.srt.runtime_context import get_buffer
+
+    return get_buffer(
+        _NUM_VALID_TOKENS_BUFFER,
+        lambda: torch.zeros(1, dtype=torch.int32, device=torch.cuda.current_device()),
+    )
+
+
+# Inside a forward scope the flag starts here; real row counts are never negative.
+_ROWS_UNFILLED = -1
+
+
+def megamoe_forward_scope():
+    """One model forward: layers with the same row count share a single fill.
+
+    Nothing carries over to the next forward, because a CUDA graph replay in
+    between overwrites the tensor with the value baked at capture time.
+    """
+    from sglang.srt.runtime_context import get_forward
+
+    return get_forward().scoped(megamoe_valid_rows=_ROWS_UNFILLED)
+
+
+def _refresh_num_valid_tokens(tensor: torch.Tensor, rows: int) -> None:
+    from sglang.srt.runtime_context import get_forward
+
+    forward = get_forward()
+    if forward.megamoe_valid_rows == rows:
+        return
+    tensor.fill_(rows)
+    # None means no forward scope: keep filling on every call.
+    if forward.megamoe_valid_rows is not None:
+        forward.set("megamoe_valid_rows", rows)
+
+
+def _persistent_finalize_kwargs(*, layer: FusedMoE) -> dict[str, Any]:
+    """Config kwargs for persistent finalize; records the shared tensor on `layer`."""
+    if not envs.SGLANG_FLASHINFER_MEGAMOE_TOPK_REDUCE_PERSISTENT.get():
+        return {}
+    from flashinfer.moe_ep import FinalizeMode
+
+    tensor = _num_valid_tokens_tensor()
+    layer._flashinfer_megamoe_num_valid_tokens = tensor
+    # AUTO: FlashInfer's CAKE reducer where it supports the problem, else the
+    # persistent finalize that reads this tensor.
+    return {
+        "finalize_mode": FinalizeMode.AUTO,
+        "num_valid_tokens_tensor": tensor,
+    }
+
+
 def _local_expert_vector(value: torch.Tensor, num_local_experts: int) -> torch.Tensor:
     value = value.detach().to(torch.float32)
     if value.dim() == 0:
@@ -262,6 +326,7 @@ def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:
     layer._flashinfer_megamoe_layer = None
     layer._flashinfer_megamoe_forward = None
     layer._flashinfer_megamoe_input_norm_const = None
+    layer._flashinfer_megamoe_num_valid_tokens = None
     layer._flashinfer_megamoe_cake_weights = None
     layer._flashinfer_megamoe_mxfp4_weights = None
 
@@ -468,6 +533,7 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
         config_kwargs = dict(
             intermediate_size=layer.intermediate_size_per_partition,
             top_k=layer.top_k,
+            **_persistent_finalize_kwargs(layer=layer),
             combine_dtype=resolve_flashinfer_megamoe_combine_dtype(),
             input_norm_const=input_norm_const,
             **activation_kwargs,
@@ -483,7 +549,7 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
             )
         else:
             megakernel_config = Nvfp4CutedslMegaMoeConfig(
-                apply_topk_in_fc1=True,
+                apply_routing_weights_before_fc2=True,
                 enable_in_kernel_fc2_reduce=in_kernel_reduce,
                 **config_kwargs,
             )
@@ -509,6 +575,7 @@ def ensure_mxfp8_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
         top_k=layer.top_k,
         kind="mxfp8_e4m3",
         gate_up_clamp=layer.moe_runner_config.swiglu_limit,
+        **_persistent_finalize_kwargs(layer=layer),
     )
     in_kernel_reduce = envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
     if get_device_sm() == 107:
@@ -893,6 +960,11 @@ def run_flashinfer_megamoe(
     topk_weights = topk_output.topk_weights
     topk_ids = topk_output.topk_ids
     mega = quant_info.mega
+
+    if quant_info.num_valid_tokens is not None:
+        # The kernel reads it at launch; inside a CUDA graph the fill replays with
+        # the value baked for that capture shape.
+        _refresh_num_valid_tokens(quant_info.num_valid_tokens, x.shape[0])
 
     t = MoEEpTensors(
         hidden_states=x.to(torch.bfloat16),
