@@ -12,6 +12,8 @@ description: "Configure SGLang diffusion behavior with environment variables."
 | `SGLANG_PLUGINS` | not set | Comma-separated allowlist for installed `sglang.multimodal_gen.plugins` hooks. When unset, all discovered diffusion hooks load. |
 | `SGLANG_DIFFUSION_ATTENTION_CONFIG` | not set | Path to the mask-strategy configuration file for sliding tile attention (`sliding_tile_attn`). Other backends are configured with `--attention-backend-config`. |
 | `SGLANG_DIFFUSION_STAGE_LOGGING` | false | Enable per-stage timing logs |
+| `SGLANG_DIFFUSION_MAX_VERTEX_INSTANCES` | `64` | Maximum number of `instances` in a single `POST /vertex_generate` request. Oversized requests are rejected with HTTP 413. Each instance fans out to its own scheduler forward, so the cap protects the HTTP process from file-descriptor exhaustion. |
+| `SGLANG_DIFFUSION_VERTEX_MAX_CONCURRENCY` | `32` | Maximum number of `/vertex_generate` scheduler forwards in flight at once, across all requests. Bounds the ZMQ REQ sockets the HTTP process holds open. |
 | `SGLANG_DIFFUSION_TORCH_PROFILER_DIR` | not set | Directory for the torch profiler traces of requests that ask for profiling (`profile` / `--profile`); it does not enable profiling by itself. Falls back to `SGLANG_TORCH_PROFILER_DIR`, then `./logs` |
 | `SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING` | false | Allow HTTP inference requests to enable per-request torch profiling with `profile`, `profile_all_stages`, and `num_profiled_timesteps`. When unset, requests that set these fields are rejected with `400` so a client cannot make the server write profiler traces to disk. CLI and Python API profiling (`--profile`) is not affected. |
 | `SGLANG_DIFFUSION_CACHE_ROOT` | `~/.cache/sgl_diffusion` | Root directory for cache files |
