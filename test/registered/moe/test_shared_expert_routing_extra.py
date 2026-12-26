@@ -157,6 +157,84 @@ class TestSelectExpertsPerRankSharedSlots(CustomTestCase):
                     shared = output.topk_weights[:, -1] * (1.0 if folded else rsf)
                     torch.testing.assert_close(shared, torch.ones_like(shared))
 
+    def test_softmax_global_shared_experts_routing(self):
+        """Ungrouped softmax global fused shared experts must emit shared slots
+        with matching weights on both the Triton and warp-router CUDA paths."""
+        k_routed = 8
+        rsf = 2.5
+        with get_context().override_server_args(
+            moe_a2a_backend="none", moe_runner_backend="triton"
+        ):
+            for num_experts in (64, 128):
+                g = torch.Generator(device="cpu").manual_seed(num_experts)
+                logits = torch.randn(self.NUM_TOKENS, num_experts, generator=g).to(
+                    get_device()
+                )
+                hidden = torch.empty(logits.shape[0], 16, device=logits.device)
+                ref_probs = torch.softmax(logits.float(), dim=-1)
+                ref_vals, ref_ids = torch.topk(ref_probs, k=k_routed, dim=-1)
+
+                for num_shared in (1, 2):
+                    for renormalize in (True, False):
+                        for folded in (False, True):
+                            with self.subTest(
+                                num_experts=num_experts,
+                                num_shared=num_shared,
+                                renormalize=renormalize,
+                                folded=folded,
+                            ):
+                                config = TopKConfig(
+                                    top_k=k_routed + num_shared,
+                                    renormalize=renormalize,
+                                    use_grouped_topk=False,
+                                    shared_experts=SharedExpertsConfig(
+                                        num_fused_shared_experts=num_shared
+                                    ),
+                                    scoring_func="softmax",
+                                    routed_scaling_factor=rsf,
+                                    apply_routed_scaling_factor_on_output=folded,
+                                    allow_routed_experts_capture=False,
+                                )
+                                output = select_experts(hidden, logits, config)
+                                expected_routed_w = (
+                                    ref_vals / ref_vals.sum(dim=-1, keepdim=True)
+                                    if renormalize
+                                    else ref_vals
+                                )
+                                if folded:
+                                    expected_routed_w = expected_routed_w * rsf
+                                self.assertTrue(
+                                    torch.equal(
+                                        output.topk_ids[:, :k_routed].long(), ref_ids
+                                    )
+                                )
+                                torch.testing.assert_close(
+                                    output.topk_weights[:, :k_routed],
+                                    expected_routed_w,
+                                    rtol=1e-4,
+                                    atol=1e-4,
+                                )
+                                expected_shared_ids = torch.arange(
+                                    num_experts,
+                                    num_experts + num_shared,
+                                    device=logits.device,
+                                    dtype=torch.int32,
+                                ).expand(self.NUM_TOKENS, -1)
+                                self.assertTrue(
+                                    torch.equal(
+                                        output.topk_ids[:, k_routed:],
+                                        expected_shared_ids,
+                                    )
+                                )
+                                expected_shared_w = 1.0 if folded else 1.0 / rsf
+                                torch.testing.assert_close(
+                                    output.topk_weights[:, k_routed:],
+                                    torch.full_like(
+                                        output.topk_weights[:, k_routed:],
+                                        expected_shared_w,
+                                    ),
+                                )
+
     def test_unnormalized_weights_stay_raw(self):
         """Unnormalized routing must preserve raw selected sigmoid scores."""
         k, num_experts = self.TOP_K, 256

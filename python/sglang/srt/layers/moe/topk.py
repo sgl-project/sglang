@@ -1373,7 +1373,12 @@ def fused_topk(
                 None,
                 topk,
                 scoring_func="softmax",
+                num_fused_shared_experts=num_fused_shared_experts,
                 renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=bool(
+                    apply_routed_scaling_factor_on_output
+                ),
                 num_token_non_padded=num_token_non_padded,
                 packed_out=packed_out,
             )
@@ -1389,7 +1394,12 @@ def fused_topk(
                 None,
                 topk,
                 scoring_func="softmax",
+                num_fused_shared_experts=num_fused_shared_experts,
                 renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=bool(
+                    apply_routed_scaling_factor_on_output
+                ),
             )
         else:
             topk_softmax(
@@ -1433,9 +1443,12 @@ def fused_topk(
                 bias_fp32,
                 topk,
                 scoring_func="sigmoid",
+                num_fused_shared_experts=num_fused_shared_experts,
                 renormalize=renormalize,
                 routed_scaling_factor=routed_scaling_factor,
-                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                apply_routed_scaling_factor_on_output=bool(
+                    apply_routed_scaling_factor_on_output
+                ),
             )
         else:
             if num_fused_shared_experts > 1:
@@ -3497,6 +3510,11 @@ def select_experts(
                     num_token_non_padded=num_token_non_padded,
                 )
             # ===== END TO BE REFACTORED ====
+            # The CUDA softmax router (moe_fused_gate) handles routed_scaling_factor
+            # and fused shared-expert weights directly inside the kernel; keep both
+            # aligned by folding the scale there instead of post-scaling routed columns.
+            if _is_cuda and not _use_aiter and scoring_func == "softmax":
+                fold_scale_after_routing = False
             topk_weights, topk_ids = fused_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
