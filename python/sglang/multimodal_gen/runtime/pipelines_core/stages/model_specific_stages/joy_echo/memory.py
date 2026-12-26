@@ -20,6 +20,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.joy_echo import (
 )
 from sglang.multimodal_gen.runtime.cache.conditioning import use_gpu_conditioning_hash
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+    cu_seqlens_on_device,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.decoding_av import (
@@ -318,6 +321,136 @@ def build_memory_self_attention_block_mask(
     return attention_mask
 
 
+@dataclass(frozen=True)
+class BlockDiagonalVarlenSpec:
+    """Exact varlen representation of a block-diagonal 3D boolean attention mask."""
+
+    cu_seqlens_q: torch.Tensor
+    max_seqlen_q: int
+    cu_seqlens_q_host: tuple[int, ...]
+    cu_seqlens_k: torch.Tensor
+    max_seqlen_k: int
+    cu_seqlens_k_host: tuple[int, ...]
+
+
+def build_paired_memory_cross_varlen_spec(
+    *,
+    batch_size: int,
+    query_memory_seq_len: int,
+    query_target_seq_len: int,
+    kv_memory_seq_len: int,
+    kv_target_seq_len: int,
+    num_memory_slots: int,
+    device: torch.device,
+    query_segment_lengths: tuple[tuple[int, ...], ...] | None = None,
+    kv_segment_lengths: tuple[tuple[int, ...], ...] | None = None,
+) -> BlockDiagonalVarlenSpec | None:
+    """Build exact varlen metadata equivalent to :func:`build_paired_memory_cross_mask`.
+
+    Returns ``None`` if any segment is empty or does not contiguously partition
+    ``[0, total_seq_len)``, letting callers fall back safely to dense masked SDPA.
+    """
+    if batch_size <= 0 or device.type != "cuda":
+        return None
+    if (query_target_seq_len > 0) != (kv_target_seq_len > 0):
+        return None
+
+    q_bounds: list[int] = [0]
+    k_bounds: list[int] = [0]
+    max_q = 0
+    max_k = 0
+
+    for batch_idx in range(batch_size):
+        query_lengths = (
+            query_segment_lengths[batch_idx]
+            if query_segment_lengths is not None
+            and batch_idx < len(query_segment_lengths)
+            else None
+        )
+        kv_lengths = (
+            kv_segment_lengths[batch_idx]
+            if kv_segment_lengths is not None and batch_idx < len(kv_segment_lengths)
+            else None
+        )
+        q_ranges = memory_slot_ranges_from_lengths(
+            query_lengths,
+            total_seq_len=query_memory_seq_len,
+            num_slots=num_memory_slots,
+        )
+        k_ranges = memory_slot_ranges_from_lengths(
+            kv_lengths,
+            total_seq_len=kv_memory_seq_len,
+            num_slots=num_memory_slots,
+        )
+        if len(q_ranges) != len(k_ranges):
+            return None
+        q_cursor = 0
+        k_cursor = 0
+        for (q_start, q_end), (k_start, k_end) in zip(q_ranges, k_ranges, strict=True):
+            q_len = q_end - q_start
+            k_len = k_end - k_start
+            if q_start != q_cursor or k_start != k_cursor or q_len <= 0 or k_len <= 0:
+                return None
+            q_cursor = q_end
+            k_cursor = k_end
+            q_bounds.append(q_bounds[-1] + q_len)
+            k_bounds.append(k_bounds[-1] + k_len)
+            max_q = max(max_q, q_len)
+            max_k = max(max_k, k_len)
+        if q_cursor != query_memory_seq_len or k_cursor != kv_memory_seq_len:
+            return None
+        if query_target_seq_len > 0:
+            q_bounds.append(q_bounds[-1] + query_target_seq_len)
+            k_bounds.append(k_bounds[-1] + kv_target_seq_len)
+            max_q = max(max_q, query_target_seq_len)
+            max_k = max(max_k, kv_target_seq_len)
+
+    if len(q_bounds) < 2 or max_q <= 0 or max_k <= 0:
+        return None
+    cu_q_host = tuple(q_bounds)
+    cu_k_host = tuple(k_bounds)
+    return BlockDiagonalVarlenSpec(
+        cu_seqlens_q=cu_seqlens_on_device(cu_q_host, device),
+        max_seqlen_q=max_q,
+        cu_seqlens_q_host=cu_q_host,
+        cu_seqlens_k=cu_seqlens_on_device(cu_k_host, device),
+        max_seqlen_k=max_k,
+        cu_seqlens_k_host=cu_k_host,
+    )
+
+
+def build_memory_self_attention_varlen_spec(
+    *,
+    batch_size: int,
+    memory_seq_len: int,
+    target_seq_len: int,
+    device: torch.device,
+) -> BlockDiagonalVarlenSpec | None:
+    """Build exact 2-segment varlen metadata for :func:`build_memory_self_attention_block_mask`."""
+    if (
+        batch_size <= 0
+        or memory_seq_len <= 0
+        or target_seq_len <= 0
+        or device.type != "cuda"
+    ):
+        return None
+    bounds: list[int] = [0]
+    for _ in range(batch_size):
+        bounds.append(bounds[-1] + memory_seq_len)
+        bounds.append(bounds[-1] + target_seq_len)
+    cu_host = tuple(bounds)
+    cu_dev = cu_seqlens_on_device(cu_host, device)
+    max_len = max(memory_seq_len, target_seq_len)
+    return BlockDiagonalVarlenSpec(
+        cu_seqlens_q=cu_dev,
+        max_seqlen_q=max_len,
+        cu_seqlens_q_host=cu_host,
+        cu_seqlens_k=cu_dev,
+        max_seqlen_k=max_len,
+        cu_seqlens_k_host=cu_host,
+    )
+
+
 # --- Memory VAE encode ---
 
 
@@ -514,6 +647,9 @@ class MemoryEntry:
     frame: Image.Image | list[Image.Image]
     audio_latent: Optional[torch.Tensor] = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    encoded_video_cache: dict[tuple[int, int, str, int], torch.Tensor] = field(
+        default_factory=dict, repr=False
+    )
 
 
 def video_uint8_to_pil_frames(video_uint8: torch.Tensor) -> list[Image.Image]:
@@ -527,6 +663,45 @@ def video_uint8_to_pil_frames(video_uint8: torch.Tensor) -> list[Image.Image]:
         )
     video_uint8 = video_uint8.detach().cpu().contiguous()
     return [Image.fromarray(frame.numpy()) for frame in video_uint8]
+
+
+class _LazyVideoFrameSequence:
+    """Lazy RGB PIL sequence over decoded ``[F, H, W, 3]`` video tensors.
+
+    ``PairedAudioVideoMemoryBank.save_memory_slot`` only slices a short clip
+    (typically 9 frames out of 121) from the decoded video. Deferring the
+    FP32 -> uint8 -> PIL conversion until ``__getitem__`` avoids converting
+    unselected frames while yielding byte-identical PIL images.
+    """
+
+    def __init__(self, video_4d: torch.Tensor) -> None:
+        if video_4d.ndim != 4:
+            raise ValueError(
+                f"Expected [F, H, W, C] video, got shape={tuple(video_4d.shape)}"
+            )
+        if video_4d.shape[-1] != 3:
+            raise ValueError(
+                f"Expected RGB video with trailing channel dim 3, got shape={tuple(video_4d.shape)}"
+            )
+        self._video = video_4d
+
+    def __len__(self) -> int:
+        return int(self._video.shape[0])
+
+    @staticmethod
+    def _to_uint8(chunk: torch.Tensor) -> torch.Tensor:
+        if chunk.dtype == torch.uint8:
+            return chunk.detach().cpu().contiguous()
+        if chunk.is_floating_point():
+            return (chunk.clamp(0, 1) * 255).to(torch.uint8).detach().cpu().contiguous()
+        return chunk.to(torch.uint8).detach().cpu().contiguous()
+
+    def __getitem__(self, index: int | slice) -> Image.Image | list[Image.Image]:
+        if isinstance(index, slice):
+            chunk = self._to_uint8(self._video[index])
+            return [Image.fromarray(frame.numpy()) for frame in chunk]
+        frame = self._to_uint8(self._video[index].unsqueeze(0))[0]
+        return Image.fromarray(frame.numpy())
 
 
 def normalize_audio_waveform_for_media(
@@ -889,16 +1064,27 @@ class JoyEchoMemoryBankFetchStage(PipelineStage):
         vae_dtype = self._resolve_vae_encode_dtype(self.vae)
         latent_dtype = batch.latents.dtype if batch.latents is not None else vae_dtype
 
-        memory_frames = self.memory_bank.get_memory_frames()
-        memory_video = encode_memory_frames_batch(
-            video_vae=self.vae,
-            batch_memory_frames=[memory_frames],
-            target_h=int(batch.height),
-            target_w=int(batch.width),
-            device=device,
-            dtype=vae_dtype,
-            pipeline_config=config,
-        )
+        target_h = int(batch.height)
+        target_w = int(batch.width)
+        cache_key = (target_h, target_w, str(vae_dtype), id(self.vae))
+        per_slot_latents: list[torch.Tensor] = []
+        for entry in self.memory_bank.memory:
+            cached = entry.encoded_video_cache.get(cache_key)
+            if cached is None:
+                encoded = encode_memory_frames_batch(
+                    video_vae=self.vae,
+                    batch_memory_frames=[[entry.frame]],
+                    target_h=target_h,
+                    target_w=target_w,
+                    device=device,
+                    dtype=vae_dtype,
+                    pipeline_config=config,
+                )
+                entry.encoded_video_cache[cache_key] = encoded.detach().cpu()
+                per_slot_latents.append(encoded)
+            else:
+                per_slot_latents.append(cached.to(device=device, dtype=vae_dtype))
+        memory_video = torch.cat(per_slot_latents, dim=1)
 
         memory_audio = self.memory_bank.get_memory_audio()
         if memory_audio is None:
@@ -982,16 +1168,9 @@ class JoyEchoAVDecodingStage(LTX2AVDecodingStage):
             )
             return output_batch
 
-        if video_uint8.dtype != torch.uint8:
-            video_uint8 = (
-                (video_uint8.clamp(0, 1) * 255).to(torch.uint8)
-                if video_uint8.is_floating_point()
-                else video_uint8.to(torch.uint8)
-            )
-
-        pil_frames = video_uint8_to_pil_frames(video_uint8)
+        lazy_frames = _LazyVideoFrameSequence(video_uint8)
         metadata = self.memory_bank.save_memory_slot(
-            pil_frames,
+            lazy_frames,
             audio_latent_for_memory,
             audio_window_size=int(config.audio_window_size),
             video_clip_num_frames=int(config.memory_video_clip_num_frames),
