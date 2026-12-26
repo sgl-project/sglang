@@ -1121,7 +1121,7 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
         manager.send_aux.assert_not_called()
 
 
-class TestDcpDsaIndexKTransfer(CustomTestCase):
+class TestReplicatedDcpDsaIndexKTransfer(CustomTestCase):
     """A GLM-5.x DCP decode scores the whole index-K on every rank, so the
     prefill sends every page to every rank instead of the rank's own tokens."""
 
