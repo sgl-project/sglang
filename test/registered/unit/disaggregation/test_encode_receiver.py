@@ -858,6 +858,10 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
                 "sglang.srt.managers.mm_utils.embed_mm_inputs",
                 side_effect=_boom,
             ),
+            patch(
+                "sglang.srt.managers.mm_utils._can_fail_single_mm_request",
+                return_value=False,
+            ),
             patch("torch.get_device_module", return_value=fake_dev_mod),
         ):
             with self.assertRaises(RuntimeError):

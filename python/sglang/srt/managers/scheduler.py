@@ -257,7 +257,11 @@ from sglang.srt.managers.mm_schedule import (
     clear_mm_embedding_cache,
     release_held_video_tail,
 )
-from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
+from sglang.srt.managers.mm_utils import (
+    duplicate_pad_mm_input_ids,
+    join_padded_mm_turn,
+    take_failed_mm_requests,
+)
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     RelayPayload,
@@ -6993,10 +6997,33 @@ class Scheduler(
                     # released like a client abort so its next chunk never runs.
                     self._pending_chunked_abort_req = self.chunked_req
 
+        if failed_mm_requests := take_failed_mm_requests():
+            self._discard_failed_mm_requests(batch.reqs, failed_mm_requests)
+
         self._maybe_report_active_ranks()
 
         ret.forward_launch = launch
         return ret
+
+    def _discard_failed_mm_requests(
+        self, reqs: List[Req], errors: Dict[str, str]
+    ) -> None:
+        """Fail the requests whose rows ran without their media. Neither their
+        output nor their KV may be used."""
+        for req in reqs:
+            if req.rid not in errors:
+                continue
+            req.skip_radix_cache_insert = True
+            req.request_discard(
+                FINISH_ABORT(
+                    errors[req.rid],
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                )
+            )
+            if req is self.chunked_req:
+                # Released like a client abort so its next chunk never runs.
+                self._pending_chunked_abort_req = req
 
     def _maybe_report_active_ranks(self) -> None:
         if not (self.attn_dp_enabled and get_exec().moe.elastic_ep_backend is not None):

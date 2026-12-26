@@ -12,6 +12,7 @@ import sys
 from abc import abstractmethod
 from array import array
 from collections import defaultdict
+from functools import partial
 from multiprocessing import resource_tracker, shared_memory
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -50,6 +51,8 @@ from sglang.srt.multimodal.transport.host_copy import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_mm,
+    get_parallel,
     get_server_args,
     get_serving,
 )
@@ -792,6 +795,93 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
         mm_schedule.host_offload_event.record(stream)
 
 
+# rid -> error of the requests whose media the last forward could not embed.
+_failed_mm_requests: Dict[str, str] = {}
+
+
+def take_failed_mm_requests() -> Dict[str, str]:
+    """Return and forget the requests whose media could not be embedded.
+
+    Their rows ran without the media: the caller must drop their output and
+    keep their KV out of the prefix cache.
+    """
+    failed = dict(_failed_mm_requests)
+    _failed_mm_requests.clear()
+    return failed
+
+
+def _can_fail_single_mm_request(error: Exception) -> bool:
+    """Whether the other requests of the batch can go on after `error`.
+
+    All ranks that share a schedule have to drop the same requests. They embed
+    the same items, so an error of the data itself reaches each of them.
+    """
+    if isinstance(error, (torch.AcceleratorError, torch.distributed.DistError)):
+        return False
+    parallel = get_parallel()
+    if parallel.pp_size > 1:
+        # Only the first stage embeds the media.
+        return False
+    if parallel.attn_tp_size * parallel.attn_cp_size == 1:
+        return True
+    # One rank can run out of memory or files alone, and a DP encoder splits the
+    # items.
+    if isinstance(error, (MemoryError, OSError)) or "memory" in str(error).lower():
+        return False
+    return not get_mm().mm_enable_dp_encoder
+
+
+def _embed_mm_requests_separately(
+    embed: Callable[..., Tuple[torch.Tensor, dict]],
+    input_ids: torch.Tensor,
+    forward_batch: ForwardBatch,
+) -> Tuple[torch.Tensor, dict]:
+    """Embed a batch that failed as a whole again, one request at a time.
+
+    A request that fails on its own keeps plain token embeddings, so that the
+    other rows can run, and is reported by `take_failed_mm_requests`.
+    """
+    seq_lens = list(forward_batch.extend_seq_lens_cpu)
+    if padding := input_ids.numel() - sum(seq_lens):
+        seq_lens.append(padding)
+    results = []
+    for i, ids in enumerate(input_ids.split(seq_lens)):
+        result = None
+        # Rows that pad the batch belong to no request.
+        if i < len(forward_batch.rids) and forward_batch.mm_inputs[i] is not None:
+            rid = forward_batch.rids[i]
+            untouched_ids = ids.clone()
+            try:
+                result = embed(
+                    mm_inputs_list=[forward_batch.mm_inputs[i]],
+                    extend_prefix_lens=[forward_batch.extend_prefix_lens_cpu[i]],
+                    extend_seq_lens=[seq_lens[i]],
+                    input_ids=ids,
+                    owner_rids=[rid],
+                )
+            except Exception as error:
+                if not _can_fail_single_mm_request(error):
+                    raise
+                logger.exception(f"Failed to embed the media of request {rid}")
+                _failed_mm_requests[rid] = (
+                    f"Failed to embed the multimodal inputs: {error}"
+                )
+                ids.copy_(untouched_ids)
+        if result is None:
+            result = embed(
+                mm_inputs_list=[],
+                extend_prefix_lens=[],
+                extend_seq_lens=[],
+                input_ids=ids,
+                owner_rids=[],
+            )
+        results.append(result)
+    embeds, infos = zip(*results)
+    return torch.cat(embeds), {
+        name: torch.cat([info[name] for info in infos]) for name in infos[0]
+    }
+
+
 def require_vision_tower(tower: Any, model_name: str = "Model") -> Any:
     """Fail fast if a vision-encoding entrypoint is called without a vision tower."""
     if tower is None:
@@ -884,36 +974,48 @@ def prepare_mm_inputs(
             # encoder/ViT execution and multimodal feature placement, while
             # the language model range below excludes both.
             pool_leases = _collect_embedding_pool_leases(mm_inputs_list)
+            embed_kwargs = dict(
+                input_embedding=embed_tokens,
+                multimodal_model=multimodal_model,
+                data_embedding_func_mapping=data_embedding_funcs,
+                placeholder_tokens=placeholder_tokens,
+                use_deepstack=use_deepstack,
+            )
+            if server_args and get_disagg().enable_adaptive_dispatch_to_encoder:
+                # Split by precomputed vs non-precomputed so get_embedding_and_mask only sees uniform batches
+                embed = partial(
+                    _embed_mm_inputs_with_split,
+                    forward_batch=forward_batch,
+                    **embed_kwargs,
+                )
+            else:
+                embed = partial(embed_mm_inputs, **embed_kwargs)
+            untouched_ids = input_ids.clone()
+            embedded = None
             try:
                 with torch.profiler.record_function("sglang.vlm.mm_embedding"):
-                    if server_args and get_disagg().enable_adaptive_dispatch_to_encoder:
-                        # Split by precomputed vs non-precomputed so get_embedding_and_mask only sees uniform batches
-                        input_embeds, other_info = _embed_mm_inputs_with_split(
+                    try:
+                        embedded = embed(
                             mm_inputs_list=mm_inputs_list,
                             extend_prefix_lens=extend_prefix_lens,
                             extend_seq_lens=extend_seq_lens,
                             input_ids=input_ids,
-                            forward_batch=forward_batch,
-                            input_embedding=embed_tokens,
-                            multimodal_model=multimodal_model,
-                            data_embedding_func_mapping=data_embedding_funcs,
-                            placeholder_tokens=placeholder_tokens,
-                            use_deepstack=use_deepstack,
                             owner_rids=owner_rids,
                         )
-                    else:
-                        input_embeds, other_info = embed_mm_inputs(
-                            mm_inputs_list=mm_inputs_list,
-                            extend_prefix_lens=extend_prefix_lens,
-                            extend_seq_lens=extend_seq_lens,
-                            input_ids=input_ids,
-                            input_embedding=embed_tokens,
-                            multimodal_model=multimodal_model,
-                            data_embedding_func_mapping=data_embedding_funcs,
-                            placeholder_tokens=placeholder_tokens,
-                            use_deepstack=use_deepstack,
-                            owner_rids=owner_rids,
+                    except Exception as error:
+                        if owner_rids is None or not _can_fail_single_mm_request(error):
+                            raise
+                        logger.warning(
+                            "Failed to embed the media of a batch, embedding its "
+                            f"requests one at a time: {error!r}"
                         )
+                    # Outside the handler, whose traceback keeps tensors alive.
+                    if embedded is None:
+                        input_ids.copy_(untouched_ids)
+                        embedded = _embed_mm_requests_separately(
+                            embed, input_ids, forward_batch
+                        )
+                    input_embeds, other_info = embedded
             finally:
                 # Fence even on partial-batch errors where earlier async reads were queued.
                 if pool_leases:
