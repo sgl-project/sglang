@@ -182,6 +182,7 @@ _EXPORTS: dict[str, str] = {
     "modulate_scale_shift": "modulate.modulate_scale_shift_jit",
     "modulate_scale_shift_cuda": "modulate.modulate_scale_shift_jit",
     "can_use_residual_gate_add_cuda": "sglang.kernels.kda_kernels.residual_gate_add_jit",
+    "can_use_residual_gate_add_tp4": "sglang.kernels.kda_kernels.residual_gate_add_jit",
     "residual_gate_add": "sglang.kernels.kda_kernels.residual_gate_add_jit",
     "residual_gate_add_cuda": "sglang.kernels.kda_kernels.residual_gate_add_jit",
     "can_use_residual_gate_add2_cuda": "modulate.residual_gate_add2_jit",
