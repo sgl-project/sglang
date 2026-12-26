@@ -3196,5 +3196,132 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
             declare(attn_dp_size=2)
 
 
+class TestSm100SoftcapAttnBackend(CustomTestCase):
+    _GEMMA2_BASE = {
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_attention_heads": 4,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "query_pre_attn_scalar": 256,
+        "sliding_window": 4096,
+        "vocab_size": 512,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-5,
+        "torch_dtype": "bfloat16",
+    }
+
+    def _resolve_gemma2(self, *, softcap, **server_kwargs):
+        config = dict(
+            self._GEMMA2_BASE,
+            architectures=["Gemma2ForCausalLM"],
+            model_type="gemma2",
+            attn_logit_softcapping=softcap,
+        )
+        config_dir = tempfile.mkdtemp(prefix="sm100_softcap_")
+        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
+        with open(os.path.join(config_dir, "config.json"), "w") as f:
+            json.dump(config, f)
+        server_kwargs.setdefault("device", "cuda")
+        server_kwargs.setdefault("skip_tokenizer_init", True)
+        args = ServerArgs(model_path=config_dir, **server_kwargs)
+        with override_platform(
+            is_cuda=True,
+            is_hip=False,
+            is_sail=False,
+            is_hopper_with_cuda_12_3=False,
+            is_sm100=True,
+            device_sm=100,
+            has_flashinfer=True,
+        ):
+            args.resolve_once()
+        return args
+
+    def test_gemma2_softcap_avoids_trtllm_mha_on_sm100(self):
+        args = self._resolve_gemma2(softcap=50.0)
+        self.assertEqual(resolution_result(args, "attention_backend"), "fa4")
+        self.assertEqual(resolution_result(args, "page_size"), 128)
+
+    def test_gemma2_zero_or_none_softcap_keeps_trtllm_mha_on_sm100(self):
+        for softcap in (0.0, None):
+            with self.subTest(softcap=softcap):
+                args = self._resolve_gemma2(softcap=softcap)
+                self.assertEqual(
+                    resolution_result(args, "attention_backend"), "trtllm_mha"
+                )
+
+    def test_explicit_trtllm_mha_rejected_for_softcap(self):
+        for field in (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+        ):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "softcapping"),
+            ):
+                self._resolve_gemma2(softcap=50.0, **{field: "trtllm_mha"})
+
+    def test_softcap_falls_back_to_triton_when_fa4_lacks_head_dim(self):
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+            head_dim=512,
+            v_head_dim=512,
+            swa_head_dim=512,
+            swa_v_head_dim=512,
+            has_asymmetric_kv=False,
+            has_attention_sinks=False,
+            has_attn_logit_softcapping=True,
+        )
+        server_args = SimpleNamespace(
+            speculative_algorithm=None, speculative_eagle_topk=None
+        )
+        with override_platform(
+            is_sail=False,
+            is_hopper_with_cuda_12_3=False,
+            is_sm100=True,
+            is_hip=False,
+            has_flashinfer=True,
+        ):
+            backend = base_module.get_default_attn_backend(
+                server_args, use_mla_backend=False, model_config=model_config
+            )
+        self.assertEqual(backend, "triton")
+
+    def test_grok1_default_softcap_avoids_trtllm_mha_on_sm100(self):
+        config = {
+            "architectures": ["Grok1ForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 1,
+            "vocab_size": 512,
+            "max_position_embeddings": 128,
+            "rms_norm_eps": 1e-5,
+            "torch_dtype": "bfloat16",
+        }
+        config_dir = tempfile.mkdtemp(prefix="sm100_grok_softcap_")
+        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
+        with open(os.path.join(config_dir, "config.json"), "w") as f:
+            json.dump(config, f)
+        args = ServerArgs(
+            model_path=config_dir, device="cuda", skip_tokenizer_init=True
+        )
+        with override_platform(
+            is_cuda=True,
+            is_hip=False,
+            is_sail=False,
+            is_hopper_with_cuda_12_3=False,
+            is_sm100=True,
+            device_sm=100,
+            has_flashinfer=True,
+        ):
+            args.resolve_once()
+        self.assertEqual(resolution_result(args, "attention_backend"), "fa4")
+
+
 if __name__ == "__main__":
     unittest.main()

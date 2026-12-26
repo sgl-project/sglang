@@ -31,7 +31,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHAMetadata,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -867,6 +867,43 @@ class TestPrefillSwaCacheLocBuffer(CustomTestCase):
             oversize_ids.data_ptr(),
         )
         torch.testing.assert_close(buf[:4], small_ids)
+
+
+class TestTRTLLMMHALogitCap(CustomTestCase):
+    def test_init_rejects_logit_cap_layer(self):
+        model = torch.nn.Sequential(
+            RadixAttention(
+                num_heads=4,
+                head_dim=8,
+                scaling=0.5,
+                num_kv_heads=2,
+                layer_id=0,
+                logit_cap=50.0,
+            )
+        )
+        runner = _fake_runner(req_to_token_row_width=16, model=model)
+        with self.assertRaisesRegex(ValueError, "logit cap"):
+            _construct_backend(runner)
+
+    def test_forward_decode_and_extend_reject_logit_cap_layer(self):
+        runner = _fake_runner(req_to_token_row_width=16)
+        backend, _ = _construct_backend(runner)
+        layer = RadixAttention(
+            num_heads=4,
+            head_dim=8,
+            scaling=0.5,
+            num_kv_heads=2,
+            layer_id=0,
+            logit_cap=30.0,
+        )
+        q = torch.empty((1, 4, 8), dtype=torch.bfloat16)
+        k = torch.empty((1, 2, 8), dtype=torch.bfloat16)
+        v = torch.empty((1, 2, 8), dtype=torch.bfloat16)
+        fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        with self.assertRaisesRegex(ValueError, "logit cap"):
+            backend.forward_decode(q, k, v, layer, fb)
+        with self.assertRaisesRegex(ValueError, "logit cap"):
+            backend.forward_extend(q, k, v, layer, fb)
 
 
 if __name__ == "__main__":
