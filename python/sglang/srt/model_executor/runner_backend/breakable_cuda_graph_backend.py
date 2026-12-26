@@ -87,6 +87,13 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self._capture_inputs: Dict[Any, Any] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
+        self._enable_isolated_pools = (
+            envs.SGLANG_ENABLE_BREAKABLE_CUDA_GRAPH_ISOLATED_POOLS.get()
+        )
+        if self._enable_isolated_pools and not is_cuda():
+            raise ValueError(
+                "Breakable CUDA graph isolated pools are only supported on CUDA"
+            )
         self._tp_group = get_parallel().tp_group
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._debug_eager = debug_eager
@@ -145,6 +152,21 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 # A failed first warmup leaves no graph keeping the pool alive.
                 if not self._graphs:
                     self.cleanup()
+
+    @contextmanager
+    def _capture_pool_scope(self):
+        if not self._enable_isolated_pools:
+            yield self._pool
+            return
+
+        # Weakly held break tensors must not share a mempool across capture
+        # buckets: a later bucket can re-carve storage read by an earlier replay.
+        capture_pool = self._device_module.graph_pool_handle()
+        set_graph_pool_id(capture_pool)
+        try:
+            yield capture_pool
+        finally:
+            set_graph_pool_id(self._pool)
 
     def capture_one(
         self,
@@ -209,13 +231,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 warmup_out, self._capacity_rows(warmup_out, size)
             )
         with (
+            self._capture_pool_scope() as capture_pool,
             self._hicache_graph_events.capture_scope()
             if self._hicache_graph_events is not None
             else nullcontext(),
             graph_pool_capture_scope(),
             BreakableCUDAGraphCapture(
                 cuda_graph=graph,
-                pool=self._pool,
+                pool=capture_pool,
                 stream=self._capture_stream,
                 segment_capture=self._segment_capture,
                 segment_graph_factory=segment_graph_factory,

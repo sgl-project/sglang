@@ -370,7 +370,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_model_scope(),
         ):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-            if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
+            if (
+                check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+                and not envs.SGLANG_DISABLE_DRAFT_PREFILL_CUDA_GRAPH.get()
+            ):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
             self._capture_cuda_graphs()
 

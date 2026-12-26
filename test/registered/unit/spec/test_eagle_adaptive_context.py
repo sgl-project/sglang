@@ -157,5 +157,59 @@ class TestEagleAdaptiveContext(CustomTestCase):
         self.worker._target_worker.model_runner._get_attention_backend.assert_not_called()
 
 
+class TestEagleDraftPrefillCudaGraph(CustomTestCase):
+    def test_opt_out_skips_only_draft_prefill_capture(self):
+        """Draft-prefill opt-out leaves the other draft graph stages unchanged."""
+        for disabled in (False, True):
+            with self.subTest(disabled=disabled):
+                state = {"prefill_captured": False}
+                events = []
+
+                def capture_prefill(*, force_for_draft_worker):
+                    state["prefill_captured"] = True
+                    state["forced_for_draft"] = force_for_draft_worker
+
+                worker = SimpleNamespace(
+                    parallel_layout=SimpleNamespace(tp_group=None),
+                    draft_worker=SimpleNamespace(
+                        init_cuda_graphs=lambda *, capture_decode_cuda_graph: events.append(
+                            ("draft_decode", capture_decode_cuda_graph)
+                        )
+                    ),
+                    draft_runner=SimpleNamespace(
+                        init_prefill_cuda_graph=capture_prefill,
+                        canary_manager=None,
+                    ),
+                    _capture_cuda_graphs=lambda: events.append(
+                        ("draft_graphs", None)
+                    ),
+                )
+                with (
+                    eagle.envs.SGLANG_DISABLE_DRAFT_PREFILL_CUDA_GRAPH.override(
+                        disabled
+                    ),
+                    patch.object(
+                        eagle, "draft_pp_context", return_value=contextlib.nullcontext()
+                    ),
+                    patch.object(
+                        eagle, "draft_tp_context", return_value=contextlib.nullcontext()
+                    ),
+                    patch.object(
+                        eagle,
+                        "draft_model_scope",
+                        return_value=contextlib.nullcontext(),
+                    ),
+                    patch.object(eagle, "check_cuda_graph_backend", return_value=True),
+                ):
+                    eagle.EagleDraftWorker.init_cuda_graphs(worker)
+
+                self.assertIs(state["prefill_captured"], not disabled)
+                self.assertEqual(
+                    events, [("draft_decode", False), ("draft_graphs", None)]
+                )
+                if not disabled:
+                    self.assertTrue(state["forced_for_draft"])
+
+
 if __name__ == "__main__":
     unittest.main()
