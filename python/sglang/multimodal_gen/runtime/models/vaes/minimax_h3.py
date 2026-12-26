@@ -9,7 +9,7 @@ from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
     MiniMaxH3VideoVAEConfig,
 )
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_call
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
@@ -63,6 +63,7 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
             use_vit_decoder=True,
             vit_decoder_2d=arch.vit_decoder_2d,
             vit_decoder_kwargs=arch.vit_decoder_kwargs,
+            load_encoder=config.load_encoder,
             shift_factor=0.0,
             scaling_factor=1.0,
             pixel_norm_type="imagenet",

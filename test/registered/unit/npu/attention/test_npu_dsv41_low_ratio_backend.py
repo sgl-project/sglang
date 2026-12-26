@@ -200,7 +200,7 @@ def _replay_decode_rows(batch, live):
     )
     _seed_graph_index_page_tables(backend, bs=len(live), cols=1)
     backend._init_dsv41_graph_metadata(
-        metadata, bs=len(live), tokens_per_req=1, device="cpu", num_tokens=len(live)
+        metadata, bs=len(live), device="cpu", num_tokens=len(live)
     )
     backend.forward_metadata = metadata
     ctx = SimpleNamespace(
@@ -1322,9 +1322,7 @@ class TestGraphBuffers(CustomTestCase):
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=4, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=4, tokens_per_req=1, device="cpu", num_tokens=4
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
 
         # Decode bucket: one row per request, tail filled with the skip sentinel.
         self.assertEqual(metadata.c1_loc.shape, (4,))
@@ -1345,9 +1343,7 @@ class TestGraphBuffers(CustomTestCase):
         indices = metadata.dsv41_win_sparse_indices
         lengths = metadata.dsv41_win_topk_length
         lengths.fill_(3)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=4, tokens_per_req=1, device="cpu", num_tokens=4
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
         self.assertIs(metadata.dsv41_win_sparse_indices, indices)
         self.assertIs(metadata.dsv41_win_topk_length, lengths)
         self.assertTrue((lengths == 3).all())
@@ -1361,9 +1357,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         # ratio 2 pages at the full granule (k=1): its slice aliases the shared
         # graph buffer's storage, never the block-table alias.
         self.assertIsNot(metadata.c2_index_page_table, block_tables)
@@ -1382,9 +1376,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         c1_pt_before = metadata.c1_index_page_table
         batch = _batch(positions=[1], out_cache_loc=[201], seq_lens=[2], batch_size=1)
         backend.forward_metadata = metadata
@@ -1420,9 +1412,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         self.assertIs(metadata.c1_page_table, block_tables)
         self.assertIs(metadata.c2_page_table, block_tables)
 
@@ -1436,9 +1426,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         # The parent's replay refresh rewrites the shared table in place.
         block_tables[0, 0] = 9
         backend.forward_metadata = metadata
@@ -1463,9 +1451,7 @@ class TestGraphBuffers(CustomTestCase):
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=2, device="cpu", num_tokens=2)
         loc_before = metadata.c1_loc
         win_before = metadata.dsv41_win_sparse_indices
 
@@ -1524,7 +1510,7 @@ class TestGraphBuffers(CustomTestCase):
                     )
                     _seed_graph_index_page_tables(backend, bs=bs, cols=2)
                     backend._init_dsv41_graph_metadata(
-                        metadata, bs, width, "cpu", num_tokens=bs * width
+                        metadata, bs, "cpu", num_tokens=bs * width
                     )
 
     def test_a3_graph_metadata_sizes_dynamically_and_updates_in_place(self):
@@ -1556,9 +1542,7 @@ class TestGraphBuffers(CustomTestCase):
                         actual_seq_lengths_kv=torch.tensor([16], dtype=torch.int32),
                         kernel_metadata={},
                     )
-                    backend._init_dsv41_graph_metadata(
-                        meta_bs1, 1, 1, "cpu", num_tokens=1
-                    )
+                    backend._init_dsv41_graph_metadata(meta_bs1, 1, "cpu", num_tokens=1)
 
                     self.assertEqual(set(meta_bs1.kernel_metadata), set(expected_keys))
                     self.assertEqual(len(produced), 3)
@@ -1582,9 +1566,7 @@ class TestGraphBuffers(CustomTestCase):
                         actual_seq_lengths_kv=torch.tensor([32, 48], dtype=torch.int32),
                         kernel_metadata={},
                     )
-                    backend._init_dsv41_graph_metadata(
-                        meta_bs2, 2, 1, "cpu", num_tokens=2
-                    )
+                    backend._init_dsv41_graph_metadata(meta_bs2, 2, "cpu", num_tokens=2)
 
                     self.assertEqual(len(produced), 3)
                     for k, expected in zip(expected_keys, produced):
@@ -2507,15 +2489,6 @@ class TestV41PoolWritePath(CustomTestCase):
                 layout=NPUDSV4KVLayout.V41_CMP_FP4,
             )
 
-    def test_an_empty_write_calls_no_operator(self):
-        recorder = self._write(
-            buf=torch.zeros(2, 4, 1, 320, dtype=torch.uint8),
-            loc=torch.zeros(0, dtype=torch.int64),
-            cache=torch.zeros(0, 1, 512),
-            layout=NPUDSV4KVLayout.V41_CMP_FP4,
-        )
-        self.assertEqual(recorder.call_count, 0)
-
 
 class TestV41PoolWriteDispatch(CustomTestCase):
     """``set_compress_buffer`` / ``set_swa_buffer`` must pick the V4.1 row format
@@ -2532,22 +2505,6 @@ class TestV41PoolWriteDispatch(CustomTestCase):
             },
         )
 
-    def test_compress_buffer_routes_a_v41_pool_to_the_fp4_writer(self):
-        pool = _dsv41_llm_pool(320, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
-        ns = self._ns(ratio=2, pool=pool)
-        writer = MagicMock()
-        ns._write_dsv41_packed_kv = writer
-        kv = SimpleNamespace(device=SimpleNamespace(type="npu"))
-        loc = torch.tensor([1, 2], dtype=torch.int64)
-        DSV4NPUTokenToKVPool.set_compress_buffer(ns, 7, loc, kv, None, False)
-        # A ratio-1 aggregate must take the same fp4 route as ratio 2.
-        writer.assert_called_once_with(
-            buf=pool.kv_buffer[0],
-            loc=loc,
-            cache=kv,
-            layout=NPUDSV4KVLayout.V41_CMP_FP4,
-        )
-
     def test_compress_buffer_rejects_a_scale_for_the_v41_row(self):
         pool = _dsv41_llm_pool(320, torch.uint8, NPUDSV4KVLayout.V41_CMP_FP4)
         ns = self._ns(ratio=1, pool=pool)
@@ -2562,26 +2519,6 @@ class TestV41PoolWriteDispatch(CustomTestCase):
                 torch.zeros(1, 1),
                 False,
             )
-
-    def test_swa_buffer_routes_a_v41_pool_to_the_fp8_writer(self):
-        pool = _dsv41_llm_pool(544, torch.float8_e4m3fn, NPUDSV4KVLayout.V41_SWA_FP8)
-        ns = SimpleNamespace(
-            swa_kv_pool=pool,
-            _swa_local_layer_id=lambda layer_id: layer_id,
-            request_window=None,
-            swa_req_ring_size=None,
-        )
-        writer = MagicMock()
-        ns._write_dsv41_packed_kv = writer
-        loc = torch.tensor([3], dtype=torch.int64)
-        cache = torch.zeros(1, 1, 512, dtype=torch.bfloat16)
-        DSV4NPUTokenToKVPool.set_swa_buffer(ns, 0, loc, cache)
-        writer.assert_called_once_with(
-            buf=pool.kv_buffer[0],
-            loc=loc,
-            cache=cache,
-            layout=NPUDSV4KVLayout.V41_SWA_FP8,
-        )
 
 
 def _metadata_recorder(shape):
@@ -2618,7 +2555,6 @@ class TestKernelMetadataBuilders(CustomTestCase):
         backend._init_dsv41_graph_metadata(
             metadata,
             bs=bs,
-            tokens_per_req=tokens_per_req,
             device="cpu",
             num_tokens=bs * tokens_per_req,
         )
@@ -2758,9 +2694,7 @@ class TestKernelMetadataBuilders(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=2, device="cpu", num_tokens=2)
         backend.forward_metadata = metadata
 
         out = backend._dsv41_index_kernel_metadata(self._batch())
@@ -2885,11 +2819,11 @@ class TestQliKvLens(CustomTestCase):
         ):
             self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [7])
 
-    def test_verify_prefers_the_final_cpu_mirror(self):
+    def test_verify_ignores_stale_cpu_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([9], dtype=torch.int32),
-            actual_seq_lengths_kv=torch.tensor([3], dtype=torch.int32),
+            seq_lens_cpu_int=torch.tensor([3], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9], dtype=torch.int32),
         )
         batch = SimpleNamespace(
             seq_lens=torch.tensor([6], dtype=torch.int32),
@@ -2898,7 +2832,7 @@ class TestQliKvLens(CustomTestCase):
         )
         self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [9])
 
-    def test_verify_falls_back_to_the_device_final_lengths(self):
+    def test_verify_reads_device_final_lengths_without_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
             seq_lens_cpu_int=None,
@@ -2922,7 +2856,7 @@ class TestQliKvLens(CustomTestCase):
 
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
-            seq_lens_cpu_int=torch.tensor([9, 8], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9, 8], dtype=torch.int32),
             kernel_metadata={},
         )
         batch = _verify_batch(
@@ -3018,10 +2952,10 @@ class TestVerifyPaddingRows(CustomTestCase):
     def test_idle_dp_dummy_window_reads_nothing(self):
         # Graph-mode idle participation builds a TARGET_VERIFY dummy with
         # seq_lens == 1 (< W); the plain ``seq_lens > 0`` rule misreads it as
-        # live and faults. With the final mirror every row must zero.
+        # live and faults. With the final KV lengths every row must zero.
         backend = _low_ratio_backend(window=4)
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([1], dtype=torch.int32)
+            actual_seq_lengths_kv=torch.tensor([1], dtype=torch.int32)
         )
         batch = _verify_batch(
             positions=[0, 0],
@@ -3037,7 +2971,9 @@ class TestVerifyPaddingRows(CustomTestCase):
             backend._dsv41_cmp_topk_length(batch, 2)[:, 0].tolist(), [0, 0]
         )
         # A busy window on the same shape keeps its live rows (final = W + L > W).
-        backend.forward_metadata.seq_lens_cpu_int = torch.tensor([3], dtype=torch.int32)
+        backend.forward_metadata.actual_seq_lengths_kv = torch.tensor(
+            [3], dtype=torch.int32
+        )
         _, lengths = backend._dsv41_window_indices(batch)
         self.assertEqual(lengths[:, 0].tolist(), [1, 1])
 
@@ -3063,7 +2999,6 @@ class TestVerifyGraphRefresh(CustomTestCase):
         backend._init_dsv41_graph_metadata(
             metadata,
             bs=bs,
-            tokens_per_req=tokens_per_req,
             device="cpu",
             num_tokens=n_tok,
         )

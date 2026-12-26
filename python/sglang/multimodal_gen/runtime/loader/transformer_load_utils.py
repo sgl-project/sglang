@@ -1067,7 +1067,7 @@ def _resolve_weight_override_quantization(
                 len(description_config.fp8_layers),
             )
     if description_config is None and detected_quantized_tensors:
-        from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
             build_comfy_legacy_fp8_config,
         )
 
