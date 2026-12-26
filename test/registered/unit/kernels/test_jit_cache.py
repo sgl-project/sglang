@@ -11,10 +11,12 @@ import importlib.util
 import os
 import pathlib
 import runpy
+import shutil
 import sys
 from unittest.mock import Mock
 
 import msgspec
+import ninja as ninja_package
 import pytest
 
 from sglang.kernels.jit.utils import arch
@@ -674,6 +676,36 @@ def test_dsa_paged_mqa_cache_tracks_kernel_source(tmp_path, monkeypatch):
     assert cache_path(tmp_path / "b") == original
     assert cache_path(tmp_path / "c", kernel_source="v2") != original
     assert cache_path(tmp_path / "d", runner_suffix="\n# new runner") != original
+
+
+# --------------------------------------------------------------------------
+# Finding ninja
+# --------------------------------------------------------------------------
+
+
+def test_ninja_path_falls_back_to_the_ninja_package(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    expected = shutil.which("ninja", path=ninja_package.BIN_DIR)
+    assert expected is not None
+    assert toolchain.ninja_path() == expected
+
+
+def test_ninja_path_names_where_it_looked(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "ninja", None)
+    with pytest.raises(RuntimeError, match="ninja on PATH"):
+        toolchain.ninja_path()
+
+
+def test_build_runs_ninja_that_is_not_on_path(tmp_path, monkeypatch):
+    """An environment used without activation has the package, not the PATH entry."""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    spec = _spec()
+    build_dir = tmp_path / "build"
+    library = ninja.build(
+        spec=spec, build_dir=build_dir, build_file="build all: phony\ndefault all\n"
+    )
+    assert library == build_dir / f"{spec.module_name}.so"
 
 
 if __name__ == "__main__":
