@@ -559,9 +559,9 @@ def _bias_unpatchify_ndhwc_to_ncdhw_kernel(
     # Note the exact permute(0, 1, 5, 2, 6, 4, 7, 3): dim 4 (ph) goes to H, dim 3 (pw) goes to W!
     pid = tl.program_id(0)
     hw = H * W
-    thw = T * hw
-    b = pid // thw
-    rem = pid - b * thw
+    t_hw = T * hw
+    b = pid // t_hw
+    rem = pid - b * t_hw
     t = rem // hw
     rem = rem - t * hw
     h = rem // W
