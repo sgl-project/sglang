@@ -73,6 +73,8 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        k_descale: float = 1.0,
+        v_descale: float = 1.0,
     ):
         """Run the extend forward by using torch native sdpa op.
 
@@ -142,6 +144,12 @@ class TorchNativeAttnBackend(AttentionBackend):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
+            # Quantized KV is stored as k / k_scale (v / v_scale); undo the
+            # division on read, matching the other attention backends.
+            if k_descale != 1.0:
+                per_req_key = per_req_key * k_descale
+            if v_descale != 1.0:
+                per_req_value = per_req_value * v_descale
 
             attn_mask = None
             is_causal = causal
@@ -186,6 +194,8 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        k_descale: float = 1.0,
+        v_descale: float = 1.0,
     ):
         """Run the decode forward by using torch native sdpa op.
 
@@ -243,6 +253,12 @@ class TorchNativeAttnBackend(AttentionBackend):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
+            # Quantized KV is stored as k / k_scale (v / v_scale); undo the
+            # division on read, matching the other attention backends.
+            if k_descale != 1.0:
+                per_req_key = per_req_key * k_descale
+            if v_descale != 1.0:
+                per_req_value = per_req_value * v_descale
 
             attn_mask = None
             is_causal = causal
@@ -294,19 +310,25 @@ class TorchNativeAttnBackend(AttentionBackend):
             cache_loc = forward_batch.out_cache_loc
 
         if save_kv_cache and k is not None and v is not None:
-            self.kv_layers.layer(layer.layer_id).store(
-                layer,
-                KVWriteLoc(
-                    cache_loc,
-                    window_locs=window_write_locs(
-                        self.runner_ids, self.swa_out_cache_loc
-                    ),
-                ),
-                k,
-                v,
+            loc = KVWriteLoc(
+                cache_loc,
+                window_locs=window_write_locs(self.runner_ids, self.swa_out_cache_loc),
             )
+            if layer.k_scale is None and layer.v_scale is None:
+                self.kv_layers.layer(layer.layer_id).store(layer, loc, k, v)
+            else:
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer, loc, k, v, layer.k_scale, layer.v_scale
+                )
 
         use_gqa = layer.tp_q_head_num != layer.tp_k_head_num
+
+        if layer.k_scale is not None and layer.v_scale is not None:
+            k_descale = layer.k_scale_float
+            v_descale = layer.v_scale_float
+        else:
+            k_descale = 1.0
+            v_descale = 1.0
 
         q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         o_ = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -338,6 +360,8 @@ class TorchNativeAttnBackend(AttentionBackend):
                 and layer.sliding_window_size > -1
                 else None
             ),
+            k_descale=k_descale,
+            v_descale=v_descale,
         )
         return o
 
@@ -370,19 +394,25 @@ class TorchNativeAttnBackend(AttentionBackend):
             cache_loc = forward_batch.out_cache_loc
 
         if save_kv_cache and k is not None and v is not None:
-            self.kv_layers.layer(layer.layer_id).store(
-                layer,
-                KVWriteLoc(
-                    cache_loc,
-                    window_locs=window_write_locs(
-                        self.runner_ids, self.swa_out_cache_loc
-                    ),
-                ),
-                k,
-                v,
+            loc = KVWriteLoc(
+                cache_loc,
+                window_locs=window_write_locs(self.runner_ids, self.swa_out_cache_loc),
             )
+            if layer.k_scale is None and layer.v_scale is None:
+                self.kv_layers.layer(layer.layer_id).store(layer, loc, k, v)
+            else:
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer, loc, k, v, layer.k_scale, layer.v_scale
+                )
 
         use_gqa = layer.tp_q_head_num != layer.tp_k_head_num
+
+        if layer.k_scale is not None and layer.v_scale is not None:
+            k_descale = layer.k_scale_float
+            v_descale = layer.v_scale_float
+        else:
+            k_descale = 1.0
+            v_descale = 1.0
 
         q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         o_ = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
@@ -407,6 +437,8 @@ class TorchNativeAttnBackend(AttentionBackend):
                 and layer.sliding_window_size > -1
                 else None
             ),
+            k_descale=k_descale,
+            v_descale=v_descale,
         )
 
         return o
