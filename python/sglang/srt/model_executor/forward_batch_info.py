@@ -31,6 +31,7 @@ import hashlib
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import accumulate
 from math import lcm
 from typing import (
     TYPE_CHECKING,
@@ -45,6 +46,7 @@ from typing import (
     Union,
 )
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.attention.clamp_position import clamp_position
@@ -1377,12 +1379,27 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.extend_prefix_lens = extend_prefix_lens
             ret.extend_num_tokens = batch.extend_num_tokens
             if extend_position_info is None:
-                positions, ret.extend_start_loc = compute_position(
-                    model_runner.prefill_attention_backend_str,
-                    ret.extend_prefix_lens,
-                    ret.extend_seq_lens,
-                    ret.extend_num_tokens,
-                )
+                if (
+                    ret.extend_seq_lens_cpu is not None
+                    and not (
+                        support_triton(model_runner.prefill_attention_backend_str)
+                        or _kernel_writes_metadata(device)
+                    )
+                    and (
+                        torch.device(device).type == "cpu"
+                        or is_pin_memory_available(device)
+                    )
+                ):
+                    positions, ret.extend_start_loc = compute_position_host(
+                        ret.extend_prefix_lens_cpu, ret.extend_seq_lens_cpu, device
+                    )
+                else:
+                    positions, ret.extend_start_loc = compute_position(
+                        model_runner.prefill_attention_backend_str,
+                        ret.extend_prefix_lens,
+                        ret.extend_seq_lens,
+                        ret.extend_num_tokens,
+                    )
             else:
                 positions, ret.extend_start_loc, _ = extend_position_info
             if ret.positions is None:
@@ -2793,26 +2810,56 @@ def compute_position(
         )
     else:
         positions, extend_start_loc = compute_position_torch(
-            extend_prefix_lens, extend_seq_lens
+            extend_prefix_lens, extend_seq_lens, extend_seq_lens_sum
         )
     return positions, extend_start_loc
 
 
-def compute_position_torch(
-    extend_prefix_lens: torch.Tensor, extend_seq_lens: torch.Tensor
-):
-    positions = torch.cat(
-        [
-            torch.arange(
-                prefix_len, prefix_len + extend_len, device=extend_prefix_lens.device
-            )
-            for prefix_len, extend_len in zip(extend_prefix_lens, extend_seq_lens)
-        ],
-        axis=0,
+def compute_position_host(
+    extend_prefix_lens: List[int], extend_seq_lens: List[int], device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``compute_position`` from the host copies of the lengths. Building the
+    positions on the host takes no device ops, and the pinned non-blocking copies
+    do not wait for the forward in flight. Callers on a non-CPU device must have
+    pinned memory; otherwise the copies are synchronous."""
+    pin_memory = is_pin_memory_available(device)
+    start_loc = list(accumulate(extend_seq_lens, initial=0))
+    num_tokens = start_loc.pop()
+    extend_start_loc = torch.tensor(start_loc, dtype=torch.int32, pin_memory=pin_memory)
+    positions = torch.empty(num_tokens, dtype=torch.int64, pin_memory=pin_memory)
+    np.add(
+        np.repeat(
+            np.array(
+                [p - s for p, s in zip(extend_prefix_lens, start_loc)],
+                dtype=np.int64,
+            ),
+            extend_seq_lens,
+        ),
+        np.arange(num_tokens, dtype=np.int64),
+        out=positions.numpy(),
     )
+    return (
+        positions.to(device, non_blocking=True),
+        extend_start_loc.to(device, non_blocking=True),
+    )
+
+
+def compute_position_torch(
+    extend_prefix_lens: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    extend_seq_lens_sum: int,
+):
     extend_start_loc = torch.zeros_like(extend_seq_lens)
     extend_start_loc[1:] = torch.cumsum(extend_seq_lens[:-1], dim=0)
-    return positions.to(torch.int64), extend_start_loc
+    positions = torch.arange(
+        extend_seq_lens_sum, dtype=torch.int64, device=extend_prefix_lens.device
+    )
+    positions += torch.repeat_interleave(
+        extend_prefix_lens.to(torch.int64) - extend_start_loc,
+        extend_seq_lens,
+        output_size=extend_seq_lens_sum,
+    )
+    return positions, extend_start_loc
 
 
 def _hash_rids_to_tensor(*, rids: List[str], device: torch.device) -> torch.Tensor:
