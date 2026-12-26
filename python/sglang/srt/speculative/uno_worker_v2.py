@@ -484,6 +484,8 @@ class UnoWorkerV2(BaseSpecWorker):
             seed_tokens=seed_tokens,
             forward_width=self.forward_width,
             vocab_size=self.model_runner.model_config.vocab_size,
+            sampling_seeds=batch.sampling_info.sampling_seeds,
+            committed_frontiers=committed_seq_lens,
         )
         draft_forward_batch = self._make_forward_batch(
             spec_input_type=SpecInputType.UNO_DRAFT,
@@ -518,6 +520,7 @@ class UnoWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 max_top_k=draft_state.max_top_k,
                 uniform_top_k_value=draft_state.uniform_top_k_value,
+                positions=draft_positions[:, :1],
             )
 
         proposal = build_uno_tree_proposal(
@@ -672,6 +675,8 @@ class UnoWorkerV2(BaseSpecWorker):
             seed_tokens=seed_tokens,
             forward_width=self.forward_width,
             vocab_size=self.model_runner.model_config.vocab_size,
+            sampling_seeds=batch.sampling_info.sampling_seeds,
+            committed_frontiers=committed_seq_lens,
         )
         draft_forward_batch = self._make_forward_batch(
             spec_input_type=SpecInputType.UNO_DRAFT,
@@ -702,6 +707,7 @@ class UnoWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 max_top_k=max_top_k,
                 uniform_top_k_value=uniform_top_k_value,
+                positions=logical_positions[:, : self.forward_width],
             )
 
         verify_prefix_lens = committed_seq_lens + 1
