@@ -659,4 +659,42 @@ mod tests {
         let chunk: Value = serde_json::from_str(events[0].strip_prefix("data: ").unwrap()).unwrap();
         assert_eq!(chunk["choices"][0]["token_ids"], json!([]), "{chunk}");
     }
+
+    /// An explicit `include_usage` overrides `--stream-response-default-include-usage`;
+    /// only an unset one falls back to it, as in Python's `should_include_usage`.
+    #[test]
+    fn explicit_include_usage_overrides_the_server_default() {
+        let frame: GenerateResponse = serde_json::from_value(json!({
+            "text": "a",
+            "output_ids": [7],
+            "meta_info": {
+                "id": "r",
+                "finish_reason": {"type": "length", "length": 1},
+                "prompt_tokens": 2,
+                "completion_tokens": 1,
+            },
+        }))
+        .unwrap();
+        let settings = OpenAiSettings {
+            stream_response_default_include_usage: true,
+            ..Default::default()
+        };
+        let sends_usage = |stream_options: Value| {
+            let body = json!({"prompt": "hi", "stream": true, "stream_options": stream_options});
+            let body = serde_json::to_vec(&body).unwrap();
+            let mut responder = lower_completion(&body, &OpenAiHeaders::default(), &settings, None)
+                .unwrap()
+                .1;
+            responder.stream_data(Ok(frame.clone())).unwrap();
+            responder
+                .stream_end()
+                .iter()
+                .any(|event| event.contains("\"usage\""))
+        };
+        assert!(!sends_usage(json!({"include_usage": false})));
+        assert!(sends_usage(json!({"include_usage": true})));
+        assert!(sends_usage(json!({"include_usage": null})));
+        assert!(sends_usage(json!({})));
+        assert!(sends_usage(Value::Null));
+    }
 }
