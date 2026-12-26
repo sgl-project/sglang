@@ -9,11 +9,12 @@ from sglang.srt.models import qwen3_vl
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 
 
-class TestQwen3VLVisionMLP(unittest.TestCase):
+class TestQwen3VLVisionMLP(CustomTestCase):
     @torch.inference_mode()
     def test_chunked_residual(self):
         reset_context()
