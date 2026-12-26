@@ -78,6 +78,201 @@ _PREFIX_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (("dict",), "object"),
 )
 
+_XML_TAG_WHITESPACE = " \t\r\n"
+
+
+def _xml_tag_followed_by(
+    text: str,
+    pos: int,
+    followers: Iterable[str],
+    allow_end: bool,
+) -> bool:
+    while pos < len(text) and text[pos] in _XML_TAG_WHITESPACE:
+        pos += 1
+    return (allow_end and pos == len(text)) or any(
+        text.startswith(follower, pos) for follower in followers
+    )
+
+
+def _find_next_xml_parameter(
+    value: str,
+    *,
+    parameter_prefix: str,
+    expected_parameters: Optional[Iterable[str]],
+) -> Optional[int]:
+    expected = set(expected_parameters) if expected_parameters else None
+    search = 0
+    while True:
+        pos = value.find(parameter_prefix, search)
+        if pos == -1:
+            return None
+
+        line_start = not value[:pos].rsplit("\n", 1)[-1].strip(" \t")
+        if not line_start:
+            search = pos + len(parameter_prefix)
+            continue
+
+        name_start = pos + len(parameter_prefix)
+        name_end = value.find(">", name_start)
+        if name_end == -1:
+            return None
+
+        name = value[name_start:name_end]
+        if (
+            not name
+            or "<" in name
+            or "\n" in name
+            or "\r" in name
+            or (expected is not None and name not in expected)
+        ):
+            search = pos + len(parameter_prefix)
+            continue
+        return pos
+
+
+def find_xml_parameter_end(
+    value: str,
+    *,
+    parameter_prefix: str,
+    parameter_end: str,
+    function_end: str,
+    allow_end: bool = False,
+    expected_parameters: Optional[Iterable[str]] = None,
+) -> Optional[Tuple[int, int]]:
+    next_param = _find_next_xml_parameter(
+        value,
+        parameter_prefix=parameter_prefix,
+        expected_parameters=expected_parameters,
+    )
+
+    # A structural </function> is both the missing-</parameter> fallback and a
+    # hard boundary; parameters cannot legally follow a function close.
+    structure_end = None
+    search = 0
+    while True:
+        pos = value.find(function_end, search)
+        if pos == -1:
+            break
+        if _xml_tag_followed_by(
+            value,
+            pos + len(function_end),
+            ("</tool_call>", "<tool_call>", "<function="),
+            allow_end,
+        ):
+            structure_end = pos
+            break
+        search = pos + len(function_end)
+
+    next_param_is_inside_function = next_param is not None and (
+        structure_end is None or next_param < structure_end
+    )
+
+    search = 0
+    while True:
+        pos = value.find(parameter_end, search)
+        if pos == -1:
+            break
+        after = pos + len(parameter_end)
+        if _xml_tag_followed_by(
+            value,
+            after,
+            (parameter_prefix, function_end, "</tool_call>", "<tool_call>"),
+            allow_end,
+        ):
+            if (
+                next_param_is_inside_function
+                and next_param is not None
+                and next_param < pos
+            ):
+                return next_param, 0
+            return pos, len(parameter_end)
+        search = after
+
+    if next_param_is_inside_function and next_param is not None:
+        return next_param, 0
+    if structure_end is not None:
+        return structure_end, 0
+    if allow_end:
+        return len(value), 0
+    return None
+
+
+def iter_xml_function_bodies(
+    text: str,
+    *,
+    function_prefix: str,
+    function_end: str,
+) -> Iterable[Tuple[str, str]]:
+    search = 0
+    while True:
+        start = text.find(function_prefix, search)
+        if start == -1:
+            return
+        name_start = start + len(function_prefix)
+        name_end = text.find(">", name_start)
+        if name_end == -1:
+            return
+
+        body_start = name_end + 1
+        close_pos = None
+        end_search = body_start
+        while True:
+            candidate = text.find(function_end, end_search)
+            if candidate == -1:
+                break
+            if _xml_tag_followed_by(
+                text,
+                candidate + len(function_end),
+                (function_prefix, "</tool_call>", "<tool_call>"),
+                True,
+            ):
+                close_pos = candidate
+                break
+            end_search = candidate + len(function_end)
+
+        if close_pos is None:
+            yield text[name_start:name_end], text[body_start:]
+            return
+
+        yield text[name_start:name_end], text[body_start:close_pos]
+        search = close_pos + len(function_end)
+
+
+def iter_xml_parameters(
+    params_text: str,
+    *,
+    parameter_prefix: str,
+    parameter_end: str,
+    function_end: str,
+    expected_parameters: Optional[Iterable[str]] = None,
+) -> Iterable[Tuple[str, str]]:
+    search = 0
+    while True:
+        start = params_text.find(parameter_prefix, search)
+        if start == -1:
+            return
+        name_start = start + len(parameter_prefix)
+        name_end = params_text.find(">", name_start)
+        if name_end == -1:
+            return
+
+        value_start = name_end + 1
+        boundary = find_xml_parameter_end(
+            params_text[value_start:],
+            parameter_prefix=parameter_prefix,
+            parameter_end=parameter_end,
+            function_end=function_end,
+            allow_end=True,
+            expected_parameters=expected_parameters,
+        )
+        assert boundary is not None
+        end_pos, consume = boundary
+        yield (
+            params_text[name_start:name_end],
+            params_text[value_start : value_start + end_pos],
+        )
+        search = value_start + end_pos + consume
+
 
 def _matches_type_prefix(base: str, prefixes: Tuple[str, ...]) -> bool:
     for p in prefixes:

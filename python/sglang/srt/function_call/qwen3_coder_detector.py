@@ -12,8 +12,11 @@ from sglang.srt.function_call.core_types import (
 )
 from sglang.srt.function_call.utils import (
     convert_string_union_value,
+    find_xml_parameter_end,
     get_schema_properties,
     infer_type_from_json_schema,
+    iter_xml_function_bodies,
+    iter_xml_parameters,
     safe_literal_eval,
 )
 
@@ -34,13 +37,6 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         # Regex for non-streaming fallback
         self.tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-        self.tool_call_function_regex = re.compile(
-            r"<function=(.*?)</function>|<function=(.*)$", re.DOTALL
-        )
-        self.tool_call_parameter_regex = re.compile(
-            r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)",
-            re.DOTALL,
-        )
 
         # Streaming State
         # Base class already initializes _buffer, we just use it directly
@@ -58,6 +54,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         # Initialize attributes that were missing in the original PR
         self.current_func_name: Optional[str] = None
+        self.current_param_config: dict = {}
+        self.current_root_schema: dict = {}
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
@@ -203,27 +201,23 @@ class Qwen3CoderDetector(BaseFormatDetector):
             tool_idx = 0
             for tool_content in raw_tool_calls:
                 # Find function calls
-                funcs = self.tool_call_function_regex.findall(tool_content)
-                for func_match in funcs:
-                    func_body = func_match[0] or func_match[1]
-                    if ">" not in func_body:
-                        continue
-
-                    name_end = func_body.index(">")
-                    func_name = func_body[:name_end]
-                    params_str = func_body[name_end + 1 :]
-
+                for func_name, params_str in iter_xml_function_bodies(
+                    tool_content,
+                    function_prefix=self.tool_call_prefix,
+                    function_end=self.function_end_token,
+                ):
                     param_config, parameters = self._get_arguments_config(
                         func_name, tools
                     )
                     parsed_params = {}
 
-                    for p_match in self.tool_call_parameter_regex.findall(params_str):
-                        if ">" not in p_match:
-                            continue
-                        p_idx = p_match.index(">")
-                        p_name = p_match[:p_idx]
-                        p_val = p_match[p_idx + 1 :]
+                    for p_name, p_val in iter_xml_parameters(
+                        params_str,
+                        parameter_prefix=self.parameter_prefix,
+                        parameter_end=self.parameter_end_token,
+                        function_end=self.function_end_token,
+                        expected_parameters=param_config,
+                    ):
                         # Remove prefixing and trailing \n
                         if p_val.startswith("\n"):
                             p_val = p_val[1:]
@@ -299,6 +293,10 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     self.current_tool_param_count = 0
                     self.json_started = False
                     self.current_func_name = func_name
+                    (
+                        self.current_param_config,
+                        self.current_root_schema,
+                    ) = self._get_arguments_config(func_name, tools)
 
                     calls.append(
                         ToolCallItem(
@@ -323,29 +321,15 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     value_start_idx = name_end + 1
                     rest_of_slice = current_slice[value_start_idx:]
 
-                    # A parameter can end in multiple ways:
-                    # 1. [Normal] Encounter </parameter>
-                    # 2. [Abnormal] Encounter next <parameter=
-                    # 3. [Abnormal] Encounter </function>
-                    # So we need to find the smallest one as the parameter end position.
-                    cand_end_param = rest_of_slice.find(self.parameter_end_token)
-                    cand_next_param = rest_of_slice.find(self.parameter_prefix)
-                    cand_end_func = rest_of_slice.find(self.function_end_token)
-
-                    candidates = []
-                    if cand_end_param != -1:
-                        candidates.append(
-                            (cand_end_param, len(self.parameter_end_token))
-                        )
-                    if cand_next_param != -1:
-                        candidates.append((cand_next_param, 0))
-                    if cand_end_func != -1:
-                        candidates.append((cand_end_func, 0))
-
-                    if candidates:
-                        best_cand = min(candidates, key=lambda x: x[0])
-                        end_pos = best_cand[0]
-                        end_token_len = best_cand[1]
+                    boundary = find_xml_parameter_end(
+                        rest_of_slice,
+                        parameter_prefix=self.parameter_prefix,
+                        parameter_end=self.parameter_end_token,
+                        function_end=self.function_end_token,
+                        expected_parameters=self.current_param_config,
+                    )
+                    if boundary is not None:
+                        end_pos, end_token_len = boundary
 
                         param_name = current_slice[
                             len(self.parameter_prefix) : name_end
@@ -367,15 +351,12 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             )
                             self.json_started = True
 
-                        param_config, parameters = self._get_arguments_config(
-                            self.current_func_name, tools
-                        )
                         converted_val = self._convert_param_value(
                             raw_value,
                             param_name,
-                            param_config,
+                            self.current_param_config,
                             self.current_func_name,
-                            parameters,
+                            self.current_root_schema,
                         )
 
                         # Construct JSON fragment: "key": value
@@ -417,6 +398,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
                 self.parsed_pos += len(self.function_end_token)
                 self.current_func_name = None
+                self.current_param_config = {}
+                self.current_root_schema = {}
                 continue
 
             # -------------------------------------------------------
