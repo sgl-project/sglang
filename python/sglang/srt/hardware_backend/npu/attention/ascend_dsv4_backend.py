@@ -5,6 +5,7 @@ import logging
 import math
 from contextlib import contextmanager
 from copy import copy
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
@@ -1356,6 +1357,15 @@ class C4IndexerAscendBackendMixin:
         return local if local is not None else forward_batch.positions
 
 
+@dataclass(frozen=True)
+class _FusedFlashMLAPrefillConfig:
+    positions: torch.Tensor
+    cos_sin: torch.Tensor
+    n_wv_group: int
+    enable_q_norm: bool
+    rms_norm_eps: float
+
+
 class LowRatioCompressAscendBackendMixin:
     """NPU implementation of the DeepSeek-V4.1 low-ratio (1 / 2) source path.
 
@@ -2499,7 +2509,9 @@ class LowRatioCompressAscendBackendMixin:
         if val is None:
             return None
         if isinstance(val, torch.Tensor):
-            return [int(x) for x in val.tolist()]
+            if val.device.type != "cpu":
+                return None
+            return [int(x) for x in val]
         return [int(x) for x in val]
 
     def _dsv41_use_flashmla_prefill_for_batch(
@@ -2522,6 +2534,47 @@ class LowRatioCompressAscendBackendMixin:
         if sum(seq_lens_cpu) > self._DSV41_FLASHMLA_DIRECT_MAX_CMP_ROWS:
             return False
         return True
+
+    def dsv41_fused_flashmla_prefill_config(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        positions: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        rotary_emb,
+        n_local_heads: int,
+        n_local_groups: int,
+        head_dim: int,
+        q_head_norm: bool,
+        rms_norm_eps: float,
+        num_tokens: int,
+        q_padded: bool,
+        lora_active: bool,
+        in_bcg: bool,
+        cp_active: bool,
+    ) -> Optional[_FusedFlashMLAPrefillConfig]:
+        """Return per-call fused FlashMLA prefill config, or None when ineligible."""
+        if not (
+            self.use_dsv41_flashmla_prefill
+            and envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_PREFILL.get()
+            and not q_padded
+            and not lora_active
+            and not in_bcg
+            and not cp_active
+            and n_local_heads in (64, 128)
+            and head_dim == 512
+            and num_tokens > 0
+            and self._dsv41_use_flashmla_prefill_for_batch(forward_batch)
+        ):
+            return None
+        cos_sin = Dsv4NpuRoPE.for_freqs(freqs_cis, rotary_emb).ensure_cos_sin_cache()
+        return _FusedFlashMLAPrefillConfig(
+            positions=positions,
+            cos_sin=cos_sin,
+            n_wv_group=int(n_local_groups),
+            enable_q_norm=bool(q_head_norm),
+            rms_norm_eps=float(rms_norm_eps),
+        )
 
     def _dsv41_prefill_query_lens_cpu(
         self, fm, forward_batch: ForwardBatch, bs: int, seq_lens_cpu: list[int]
@@ -2651,7 +2704,9 @@ class LowRatioCompressAscendBackendMixin:
                 - first_off
             )
             dsts[0] = 0
-            win_segments = torch.stack((blocks, begins, ends, dsts), dim=-1).contiguous()
+            win_segments = torch.stack(
+                (blocks, begins, ends, dsts), dim=-1
+            ).contiguous()
             if min_pos == 0:
                 win_index = win_index_raw
             else:
@@ -2753,7 +2808,9 @@ class LowRatioCompressAscendBackendMixin:
             if rem:
                 ends[-1] = rem
             dsts = torch.arange(n_pages, dtype=torch.int32, device=device) * cmp_page
-            cmp_segments = torch.stack((blocks, begins, ends, dsts), dim=-1).contiguous()
+            cmp_segments = torch.stack(
+                (blocks, begins, ends, dsts), dim=-1
+            ).contiguous()
             row_base = None
         else:
             q_lens_cpu = self._dsv41_prefill_query_lens_cpu(
@@ -2819,8 +2876,12 @@ class LowRatioCompressAscendBackendMixin:
             return buf[:total_rows]
         cache.pop("kv_buf", None)
         cache.pop("kv_loaded_source", None)
-        alloc_rows = max(16384, 1 << (total_rows - 1).bit_length()) if total_rows > 0 else 1
-        buf = torch.empty((alloc_rows, 1, head_dim), dtype=torch.bfloat16, device=device)
+        alloc_rows = (
+            max(16384, 1 << (total_rows - 1).bit_length()) if total_rows > 0 else 1
+        )
+        buf = torch.empty(
+            (alloc_rows, 1, head_dim), dtype=torch.bfloat16, device=device
+        )
         cache["kv_buf"] = buf
         return buf[:total_rows]
 
@@ -2831,6 +2892,7 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
+        fused_flashmla_cfg: Optional[_FusedFlashMLAPrefillConfig] = None,
     ):
         """A5 FlashMLA prefill over upstream 544B/320B (or 528B/288B) paged KV pools."""
         from sgl_kernel_npu.operators.attention import (
@@ -2890,35 +2952,31 @@ class LowRatioCompressAscendBackendMixin:
                 out=kv[:win_size].view(win_size, head_dim),
             )
         loaded_src = cache.get("kv_loaded_source")
-        if cmp_size and (
-            loaded_src is None
-            or loaded_src[0] is not fm
-            or loaded_src[1] != cmp_source_meta
-        ):
+        loaded_key = (id(fm), kv.data_ptr(), cmp_source_meta)
+        if cmp_size and loaded_src != loaded_key:
             load_paged_kv_cache(
                 cmp_cache,
                 cmp_segments,
                 cmp_size,
                 out=kv[win_size:].view(cmp_size, head_dim),
             )
-            cache["kv_loaded_source"] = (fm, cmp_source_meta)
+            cache["kv_loaded_source"] = loaded_key
 
         idx_meta = (int(compress_ratio), win_size, cmp_size, t)
-        cached_idx = cache.get("kv_index_entry")
+        cached_idx = getattr(fm, "_dsv41_kv_index_entry", None)
         if (
             cached_idx is not None
-            and cached_idx[0] is fm
-            and cached_idx[1] is topk
-            and cached_idx[2] == idx_meta
+            and cached_idx[0] is topk
+            and cached_idx[1] == idx_meta
         ):
-            kv_index = cached_idx[3]
+            kv_index = cached_idx[2]
         else:
             if cmp_size:
                 topk_t = topk[:t]
                 k_width = int(topk_t.shape[-1])
-                cmp_lens = getattr(
-                    fm, f"dsv41_cmp_topk_length_c{compress_ratio}"
-                )[:t].reshape(t, 1)
+                cmp_lens = getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}")[
+                    :t
+                ].reshape(t, 1)
                 col_key = ("col_arange", k_width, str(attention_q.device))
                 cols = cache.get(col_key)
                 if cols is None:
@@ -2927,9 +2985,7 @@ class LowRatioCompressAscendBackendMixin:
                     ).unsqueeze(0)
                     cache[col_key] = cols
                 valid = (topk_t >= 0) & (cols < cmp_lens)
-                offset = (
-                    win_size if cmp_row_base is None else (cmp_row_base + win_size)
-                )
+                offset = win_size if cmp_row_base is None else (cmp_row_base + win_size)
                 cmp_index = torch.where(valid, topk_t + offset, -1)
                 kv_index_2d = torch.cat((win_index, cmp_index), dim=-1)
             else:
@@ -2938,22 +2994,20 @@ class LowRatioCompressAscendBackendMixin:
             if padding:
                 kv_index_2d = F.pad(kv_index_2d, (0, padding), value=-1)
             kv_index = kv_index_2d.unsqueeze(1).contiguous()
-            cache["kv_index_entry"] = (fm, topk, idx_meta, kv_index)
+            fm._dsv41_kv_index_entry = (topk, idx_meta, kv_index)
 
         sinks = self._dsv41_attention_sinks(
             attn_sink, q.device, int(self._dsv4_q_head_num)
         )
-        if getattr(layer, "_v41f_fused_flashmla_call", False):
-            pos_full = getattr(layer, "_v41f_positions", forward_batch.positions)
+        if fused_flashmla_cfg is not None:
+            pos_full = fused_flashmla_cfg.positions
             pos_entry = getattr(fm, "_dsv41_pos_i32_entry", None)
             if pos_entry is not None and pos_entry[0] is pos_full and pos_entry[1] == t:
                 pos_i32 = pos_entry[2]
             else:
                 pos_raw = pos_full[:t].reshape(-1)
                 pos_i32 = (
-                    pos_raw
-                    if pos_raw.dtype == torch.int32
-                    else pos_raw.to(torch.int32)
+                    pos_raw if pos_raw.dtype == torch.int32 else pos_raw.to(torch.int32)
                 )
                 fm._dsv41_pos_i32_entry = (pos_full, t, pos_i32)
             # fused_norm_rope_attn_rope_cast.prefill already zeroes rows with no
@@ -2969,13 +3023,13 @@ class LowRatioCompressAscendBackendMixin:
                 kv,
                 kv_index,
                 pos_i32,
-                layer._v41f_cos_sin,
+                fused_flashmla_cfg.cos_sin,
                 softmax_scale=layer.scaling,
                 sinks=sinks,
                 dead_rows=dead_rows,
-                enable_q_norm=bool(getattr(layer, "_v41f_enable_q_norm", False)),
-                rms_norm_eps=float(getattr(layer, "_v41f_rms_norm_eps", 0.0)),
-                n_wv_group=int(getattr(layer, "_v41f_n_wv_group", 8)),
+                enable_q_norm=fused_flashmla_cfg.enable_q_norm,
+                rms_norm_eps=fused_flashmla_cfg.rms_norm_eps,
+                n_wv_group=fused_flashmla_cfg.n_wv_group,
             )
             pad = q.shape[0] - out_fp8.shape[0]
             if pad > 0:
@@ -2996,9 +3050,7 @@ class LowRatioCompressAscendBackendMixin:
             sinks=sinks,
         )
         if attn_out.shape[0] < q.shape[0]:
-            attn_out = F.pad(
-                attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
-            )
+            attn_out = F.pad(attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0]))
         return attn_out
 
     def _forward_low_ratio_attention(
@@ -3008,17 +3060,21 @@ class LowRatioCompressAscendBackendMixin:
         forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
         compress_ratio: int,
+        fused_flashmla_cfg: Optional[_FusedFlashMLAPrefillConfig] = None,
     ) -> torch.Tensor:
         """The V4.1 attention body: window side always, compressed side when
         ``compress_ratio > 0``.
         """
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
-        if is_npu_arch35() and self._dsv41_use_flashmla_prefill_for_batch(
-            forward_batch
-        ):
+        if self._dsv41_use_flashmla_prefill_for_batch(forward_batch):
             return self._dsv41_flashmla_prefill(
-                q, layer, forward_batch, attn_sink, compress_ratio
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
+                fused_flashmla_cfg=fused_flashmla_cfg,
             )
         metadata = fm.kernel_metadata.get(
             "win_metadata" if compress_ratio == 0 else f"c{compress_ratio}a_metadata"
@@ -6187,6 +6243,7 @@ class DeepseekV4AscendAttnBackend(
         compress_ratio: int = 0,
         attn_sink: Optional[torch.Tensor] = None,
         save_kv_cache: bool = True,
+        fused_flashmla_cfg: Optional[_FusedFlashMLAPrefillConfig] = None,
     ) -> torch.Tensor:
         # Generation-exclusive: V4.1 declares compress_ratios in (0, 1, 2),
         # V4 in (0, 4, 128); mixing them would route a ratio to an operator
@@ -6213,7 +6270,12 @@ class DeepseekV4AscendAttnBackend(
             # V4.1 uses ds41.mixed_quant_sparse_flash_mla_dsl for every ratio:
             # both sides are explicit sparse indices, so ratio 0 included.
             out = self._forward_low_ratio_attention(
-                q, layer, forward_batch, attn_sink, compress_ratio
+                q,
+                layer,
+                forward_batch,
+                attn_sink,
+                compress_ratio,
+                fused_flashmla_cfg=fused_flashmla_cfg,
             )
         elif compress_ratio == 0:
             out = self._forward_swa(q, layer, attn_sink)
