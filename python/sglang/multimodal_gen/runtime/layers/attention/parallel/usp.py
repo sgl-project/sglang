@@ -1022,6 +1022,62 @@ def _usp_output_all_to_all_varlen(
     return x
 
 
+def _try_fused_ring(query, key, value, impl, group):
+    if (
+        torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not query.is_cuda
+        or torch.version.hip is not None
+        or query.ndim != 4
+        or query.shape[0] != 1
+        or query.shape[2:] != (40, 128)
+        # Wan A14B, 81 frames at 480p, split over four GPUs.
+        or query.shape[1] < 8190
+        or query.shape != key.shape
+        or query.shape != value.shape
+        or not (query.dtype == key.dtype == value.dtype == torch.bfloat16)
+        or torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3))
+    ):
+        return None
+
+    from torch.distributed.tensor.experimental._attention import _RotateMethod
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+
+    world = dist.get_world_size(group)
+    if (
+        world not in (2, 4)
+        or not isinstance(impl, flash_attn.FlashAttentionImpl)
+        or flash_attn.fa_ver != 4
+        or impl.causal
+        or not _cp_options.convert_to_f32
+        or _cp_options.enable_load_balance
+        or _cp_options.rotate_method != _RotateMethod.ALL_GATHER
+    ):
+        return None
+
+    from sglang.kernels.ops.attention.ring_merge import ring_merge
+
+    # Match PyTorch's [K, V] BHSD wire layout even when another rank
+    # takes the generic path. FA4 accepts the transposed views directly.
+    rank = dist.get_rank(group)
+    kv = torch.stack((key.transpose(1, 2), value.transpose(1, 2)))
+    gathered = kv.new_empty((world * 2, *kv.shape[1:]))
+    work = dist.all_gather_into_tensor(gathered, kv, group=group, async_op=True)
+    out, lse = impl.forward(
+        query, key, value, attn_metadata=None, return_softmax_lse=True
+    )
+    work.wait()
+    chunks = gathered.unflatten(0, (world, 2)).transpose(3, 4)
+    for step in range(1, world):
+        k, v = chunks[rank - step].unbind()
+        block_out, block_lse = impl.forward(
+            query, k, v, attn_metadata=None, return_softmax_lse=True
+        )
+        out, lse = ring_merge(out, lse, block_out, block_lse, final=step == world - 1)
+    return out, lse
+
+
 def ring_attn(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -1054,6 +1110,11 @@ def ring_attn(
 
     ring_pg = get_sp_group().ring_group
     assert ring_pg is not None, "Ring process group is not initialized."
+
+    if not is_causal and not dropout_p:
+        result = _try_fused_ring(query, key, value, attn_impl, ring_pg)
+        if result is not None:
+            return result if return_softmax_lse else result[0]
 
     # Ring attention primitives expect tensors in [B, H, S, D] layout.
     # We permute the inputs here.

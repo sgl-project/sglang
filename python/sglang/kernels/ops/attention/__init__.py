@@ -78,6 +78,7 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",
