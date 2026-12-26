@@ -50,8 +50,8 @@ def export(
 ) -> tuple[dict[str, torch.Tensor], bytes]:
     """Owner: every storage the loaded model holds, and the manifest's ``load_diff``.
 
-    ``spec`` identifies the load for the SnapshotLoader interface. Format v1
-    uses the same export logic for every role.
+    ``spec`` identifies the load for the SnapshotLoader interface; export uses
+    the same logic for every role.
 
     ``model`` was loaded since ``constructed`` was recorded, post-processing
     included, and has not run. The storages are uint8 tensors, each covering

@@ -24,6 +24,7 @@ from .format import (
     structure_digest,
 )
 from .guards import (
+    _check_ntuples,
     _iter_modules,
     _iter_refs,
     _protected_ids,
@@ -110,7 +111,8 @@ def _unreachable(
 ) -> List[str]:
     """Check every place and operation before any byte moves: reachability,
     writability (rejecting ``MODULE_FIELDS`` / surviving registrations /
-    boundaries / globals), and every ``["ref", path]`` & ``["module", name]``."""
+    boundaries / globals), every ``["ref", path]`` & ``["module", name]``, and
+    every allowlisted ``["ntuple", mod, qual, items]`` class and field count."""
     boundaries = {decode_path(path) for path in m.boundaries}
     kept_regs = {
         (registry.module, entry.name)
@@ -184,6 +186,7 @@ def _unreachable(
                         problems.append(
                             f"{path_str(path)}: ref target {path_str(ref_path)} does not exist"
                         )
+                problems.extend(_check_ntuples(op[2], path))
     for path in later:
         if has(path[:-1]):
             check_target(path)
