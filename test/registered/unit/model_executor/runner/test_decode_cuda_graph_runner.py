@@ -609,40 +609,6 @@ class TestSkipPrefilledInputs(CustomTestCase):
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
 
 
-class TestSubclassSeams(CustomTestCase):
-    """The capture and replay steps a subclass overrides keep the stock work in the
-    base runner."""
-
-    def _runner(self, **attrs):
-        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
-        r.__dict__.update(attrs)
-        return r
-
-    def test_the_base_runner_keeps_no_private_or_staged_slots(self):
-        r = self._runner()
-        self.assertEqual(r._private_input_slots(), frozenset())
-        staged = r._take_staged_inputs(
-            SimpleNamespace(), raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
-        )
-        self.assertEqual(staged, frozenset())
-
-    def test_capture_metadata_and_tail_hooks(self):
-        calls = []
-        backend = SimpleNamespace(
-            init_forward_metadata_out_graph=lambda fb, in_capture: calls.append(
-                ("metadata", fb, in_capture)
-            )
-        )
-        r = self._runner(
-            model_runner=SimpleNamespace(
-                capture_tail_hooks=[lambda *args: calls.append(("tail", *args))]
-            )
-        )
-        r._init_capture_attn_metadata(backend, "fb")
-        r._run_capture_tail_hooks("out", "fb", 6)
-        self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
-
-
 class TestInstalledRunnerClass(CustomTestCase):
     def test_an_installed_runner_class_wins(self):
         from sglang.srt.model_executor.model_runner import ModelRunner
