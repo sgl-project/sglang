@@ -494,36 +494,38 @@ class MlxModelRunner:
         ]
 
     def _load_model(self):
-        """Load model using mlx_lm. If ``self._quantization`` requests a preset
-        (e.g. ``mlx_q4``), quantize fp16 weights in-place via
-        :func:`mlx_lm.utils.quantize_model` after load.
-        """
         logger.info(f"Loading MLX model: {self.model_path}")
         start_time = time.time()
 
-        # Resolve the checkpoint directory once and inspect that exact
-        # directory before mlx-lm can execute any checkpoint-shipped
-        # model_file; the same directory is then handed to mlx_lm_load
-        # (identity resolution for local dirs), so the inspected and
-        # executed snapshots cannot diverge.
         model_dir = resolve_model_directory(self.model_path, revision=self.revision)
-        ensure_remote_code_allowed(model_dir, self.trust_remote_code)
-
-        # We need the config dict to pass into quantize_model so it knows tied/embedding
-        # layout. return_config=True is cheap and ignored when no quantization is requested.
-        loaded = mlx_lm_load(
-            str(model_dir),
-            tokenizer_config={"trust_remote_code": self.trust_remote_code},
-            return_config=True,
+        config = ensure_remote_code_allowed(model_dir, self.trust_remote_code)
+        quant = config.get("quantization_config")
+        glimmer_int4 = (
+            config.get("model_type") == "muse_glimmer"
+            and config.get("model_file") is None
+            and isinstance(quant, dict)
+            and quant.get("quant_method") == "fractional_q4"
         )
-        self.model, _tokenizer, config = loaded
+        if glimmer_int4:
+            from sglang.srt.hardware_backend.mlx.models.muse_glimmer_int4 import (
+                load_muse_glimmer_int4,
+            )
+
+            logger.info(
+                "Loading Muse Glimmer fractional_q4 as weight-only INT4 "
+                "with FP16 activations and KV cache"
+            )
+            self.model = load_muse_glimmer_int4(model_dir, config)
+        else:
+            self.model, _tokenizer, config = mlx_lm_load(
+                str(model_dir),
+                tokenizer_config={"trust_remote_code": self.trust_remote_code},
+                return_config=True,
+            )
 
         if self._quantization in _MLX_QUANTIZATION_PRESETS:
             bits, group_size = _MLX_QUANTIZATION_PRESETS[self._quantization]
-            # Skip if the model was already loaded quantized (pre-quantized HF repo);
-            # mlx_lm.load detects the config and instantiates QuantizedLinear directly,
-            # so applying the preset on top would be redundant.
-            if "quantization" in (config or {}):
+            if glimmer_int4 or "quantization" in (config or {}):
                 logger.info(
                     "MLX model is already quantized by the HF repo; "
                     f"ignoring --quantization={self._quantization}"

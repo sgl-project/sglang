@@ -153,12 +153,16 @@ if is_xpu():
 
 
 if is_mps():
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
     BASE_QUANTIZATION_METHODS.update(
         {
             "mlx_q4": MlxQuantizationConfig,
             "mlx_q8": MlxQuantizationConfig,
         }
     )
+    if use_mlx():
+        BASE_QUANTIZATION_METHODS["fractional_q4"] = MlxQuantizationConfig
 
 # subset of above quant methods, supported on CPU
 CPU_QUANTIZATION_METHODS = {
