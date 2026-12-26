@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.decode_attention import (
     decode_attention_fwd,
@@ -18,6 +20,7 @@ from sglang.kernels.ops.attention.extend_attention import (
     extend_attention_fwd,
     extend_attention_fwd_unified,
 )
+from sglang.kernels.ops.attention.merge_state import merge_state_triton
 from sglang.kernels.ops.attention.prefill_attention import (
     context_attention_fwd,
 )
@@ -153,6 +156,14 @@ def decode_attention_fwd_torch(
         o_ref[b] = torch.einsum("hl,lhd->hd", p, v_f32)
 
     return o_ref
+
+
+@triton.jit
+def _window_score_mod(
+    qk, q_pos, kv_pos, q_idx, head, mask, Aux0, aux0_stride_t, aux0_stride_h, aux0_len
+):
+    """Sliding window of aux0_len keys: older keys score -inf."""
+    return tl.where(q_pos - kv_pos < aux0_len, qk, float("-inf"))
 
 
 class TestTritonAttention(CustomTestCase):
@@ -1349,6 +1360,172 @@ class TestTritonAttention(CustomTestCase):
         )
 
         self.assertTrue(torch.isfinite(o).all())
+
+    def test_merge_state_empty_splits(self):
+        """Regression for #54737: merging two empty states (lse -inf on both
+        sides) used to give NaN; it now gives lse -inf and a zero output, and a
+        row with one empty side keeps the other side unchanged."""
+        device = get_device()
+        N, H, D = 4, 3, 80
+        v_a = torch.randn(N, H, D, dtype=torch.float16, device=device)
+        v_b = torch.randn(N, H, D, dtype=torch.float16, device=device)
+        s_a = torch.randn(N, H, dtype=torch.float32, device=device)
+        s_b = torch.randn(N, H, dtype=torch.float32, device=device)
+        s_a[1] = float("-inf")  # prefix empty
+        s_b[2] = float("-inf")  # suffix empty
+        s_a[3] = s_b[3] = float("-inf")  # both empty
+        v_out = torch.empty_like(v_a)
+        s_out = torch.empty_like(s_a)
+        merge_state_triton(v_a, s_a, v_b, s_b, v_out, s_out)
+
+        lse_ref = torch.logaddexp(s_a, s_b)
+        w_a = torch.exp(s_a - lse_ref).nan_to_num(0.0)
+        w_b = torch.exp(s_b - lse_ref).nan_to_num(0.0)
+        v_ref = v_a.float() * w_a[..., None] + v_b.float() * w_b[..., None]
+
+        self.assertFalse(v_out.isnan().any())
+        self.assertFalse(s_out.isnan().any())
+        self.assertTrue(torch.isneginf(s_out[3]).all())
+        self.assertTrue((v_out[3] == 0).all())
+        torch.testing.assert_close(s_out, lse_ref)
+        torch.testing.assert_close(v_out.float(), v_ref, atol=2e-3, rtol=2e-3)
+
+    def _decode_batch(self, seq_lens, H_Q, H_KV, D, dtype, device):
+        B = len(seq_lens)
+        total = max(sum(seq_lens), 1)
+        q = torch.randn(B, H_Q, D, dtype=dtype, device=device)
+        k_buffer = torch.randn(total, H_KV, D, dtype=dtype, device=device)
+        v_buffer = torch.randn(total, H_KV, D, dtype=dtype, device=device)
+        kv_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
+        kv_indptr[1:] = torch.cumsum(torch.tensor(seq_lens, device=device), 0)
+        kv_indices = torch.arange(total, dtype=torch.int32, device=device)
+        return q, k_buffer, v_buffer, kv_indptr, kv_indices
+
+    def _decode(self, q, k_buffer, v_buffer, kv_indptr, kv_indices, **kwargs):
+        B, H_Q, _ = q.shape
+        D_V = v_buffer.shape[-1]
+        max_kv_splits = 4
+        o = torch.zeros(B, H_Q, D_V, dtype=q.dtype, device=q.device)
+        attn_logits = torch.empty(
+            (B, H_Q, max_kv_splits, D_V), dtype=torch.float32, device=q.device
+        )
+        attn_lse = torch.empty(
+            (B, H_Q, max_kv_splits), dtype=torch.float32, device=q.device
+        )
+        num_kv_splits = torch.full(
+            (B,), max_kv_splits, dtype=torch.int32, device=q.device
+        )
+        decode_attention_fwd(
+            q,
+            k_buffer,
+            v_buffer,
+            o,
+            kv_indptr,
+            kv_indices,
+            attn_logits,
+            attn_lse,
+            num_kv_splits,
+            max_kv_splits,
+            1.0 / (q.shape[-1] ** 0.5),
+            1.0,
+            1.0,
+            **kwargs,
+        )
+        return o
+
+    def test_decode_attention_zero_length_request(self):
+        """Regression for #54737: a 0-length request (CUDA-graph padding) used to
+        write NaN; it now writes 0 with lse -inf, and the other requests are
+        unchanged."""
+        device = get_device()
+        seq_lens = [37, 0, 5]
+        for H_Q, H_KV in ((4, 4), (8, 2)):  # normal and grouped kernels
+            with self.subTest(H_Q=H_Q, H_KV=H_KV):
+                q, k, v, kv_indptr, kv_indices = self._decode_batch(
+                    seq_lens, H_Q, H_KV, 64, torch.bfloat16, device
+                )
+                lse_out = torch.empty(
+                    (len(seq_lens), H_Q), dtype=torch.float32, device=device
+                )
+                o = self._decode(q, k, v, kv_indptr, kv_indices, lse_out=lse_out)
+
+                self.assertTrue(torch.isfinite(o).all())
+                self.assertTrue((o[1] == 0).all())
+                self.assertTrue(torch.isneginf(lse_out[1]).all())
+                # the reference cannot take an empty request, so leave it out
+                keep = torch.tensor([0, 2], device=device)
+                ref_indptr = torch.tensor([0, 37, 42], dtype=torch.int32, device=device)
+                o_ref = decode_attention_fwd_torch(
+                    q[keep], k, v, ref_indptr, kv_indices.long(), 1.0 / (64**0.5)
+                )
+                torch.testing.assert_close(o[keep].float(), o_ref, atol=1e-2, rtol=1e-2)
+
+    def test_decode_attention_fully_masked_split(self):
+        """Regression for #54737: a score_mod that masks every key of a KV split
+        (here an 8-key sliding window over 4 splits) used to turn the whole
+        request into NaN."""
+        device = get_device()
+        seq_lens, window = [100, 77], 8
+        for H_Q, H_KV in ((4, 4), (8, 2)):  # normal and grouped kernels
+            with self.subTest(H_Q=H_Q, H_KV=H_KV):
+                q, k, v, kv_indptr, kv_indices = self._decode_batch(
+                    seq_lens, H_Q, H_KV, 64, torch.bfloat16, device
+                )
+                aux = torch.zeros(
+                    (len(seq_lens), H_Q, window), dtype=torch.float32, device=device
+                )
+                o = self._decode(
+                    q,
+                    k,
+                    v,
+                    kv_indptr,
+                    kv_indices,
+                    score_mod=_window_score_mod,
+                    aux_tensors=[aux],
+                )
+
+                # reference: plain attention over each request's last `window` keys
+                ends = kv_indptr[1:].tolist()
+                ref_indices = torch.cat(
+                    [kv_indices[e - window : e] for e in ends]
+                ).long()
+                ref_indptr = torch.arange(
+                    0, (len(seq_lens) + 1) * window, window, device=device
+                )
+                o_ref = decode_attention_fwd_torch(
+                    q, k, v, ref_indptr, ref_indices, 1.0 / (64**0.5)
+                )
+                self.assertTrue(torch.isfinite(o).all())
+                torch.testing.assert_close(o.float(), o_ref, atol=1e-2, rtol=1e-2)
+
+    def test_decode_attention_int32_kv_indices_above_2g(self):
+        """Regression for #54737: int32 KV offset overflow in the decode kernels.
+
+        Same layout as test_extend_attention_int32_kv_indices_above_2g: slots sit
+        just below 2**32 / stride, so a wrapped offset lands on the zero rows in
+        front of the buffer and shows up as a mismatch, not a fault. Needs ~8.6 GB.
+        """
+        device = get_device()
+        dtype = torch.bfloat16
+        B, S, D = 2, 64, 128
+        pad, num_slots = 256, 2**32 // D
+        big = torch.zeros(pad + num_slots, 1, D, dtype=dtype, device=device)
+        kv_buffer = big[pad:]
+        kv = torch.randn(B * S, 1, D, dtype=dtype, device=device)
+        slots = torch.arange(B * S, dtype=torch.int32, device=device)
+        high_slots = slots + (num_slots - pad)
+        kv_buffer[high_slots.long()] = kv
+        kv_indptr = torch.arange(0, (B + 1) * S, S, dtype=torch.int32, device=device)
+
+        for H_Q in (1, 8):  # normal and grouped kernels
+            with self.subTest(H_Q=H_Q):
+                q = torch.randn(B, H_Q, D, dtype=dtype, device=device)
+                torch.testing.assert_close(
+                    self._decode(q, kv_buffer, kv_buffer, kv_indptr, high_slots),
+                    self._decode(q, kv, kv, kv_indptr, slots),
+                    atol=1e-2,
+                    rtol=1e-2,
+                )
 
     def _test_extend_attention_unified_vs_regular_once(self, B, N_CTX, H_Q, H_KV, D):
         """Test that unified kernel produces same results as 2-stage kernel."""

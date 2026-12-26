@@ -349,11 +349,13 @@ def _fwd_kernel_stage1(
         q = tl.load(Q + off_q, mask=mask_d, other=0.0)
         for start_n in range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
+            # int64 so kv_loc * stride_buf_*bs cannot wrap once the KV buffer
+            # holds 2**31 elements or more.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < split_kv_end,
                 other=0,
-            )
+            ).to(tl.int64)
             # Page-aware KV address math. At PAGE_SIZE==1 (legacy
             # / non-shared / shared-at-ps=1), Triton specializes the
             # else-branch away and the SASS is byte-identical to today.
@@ -424,8 +426,12 @@ def _fwd_kernel_stage1(
             )
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max)
+            # A tile whose scores are all -inf (masked, e.g. by SCORE_MOD) leaves
+            # n_e_max at -inf: shift by 0 then, so exp((-inf) - (-inf)) never
+            # makes a NaN. Finite maxima pass through unchanged.
+            safe_n_e_max = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
+            re_scale = tl.exp(e_max - safe_n_e_max)
+            p = tl.exp(qk - safe_n_e_max)
             acc *= re_scale
             acc += tl.sum(p[:, None] * v, 0)
 
@@ -441,7 +447,8 @@ def _fwd_kernel_stage1(
 
         tl.store(
             Att_Out + offs_mid_o,
-            acc / e_sum,
+            # all scores masked: e_sum is 0, store 0 rather than 0 / 0
+            tl.where(e_sum > 0, acc / e_sum, 0.0),
             mask=(mask_dv),
         )
 
@@ -732,11 +739,13 @@ def _fwd_grouped_kernel_stage1(
                 )
             for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
                 offs_n = start_n + tl.arange(0, BLOCK_N)
+                # int64 so kv_loc * stride_buf_*bs cannot wrap once the KV buffer
+                # holds 2**31 elements or more.
                 kv_loc = tl.load(
                     kv_indices + cur_batch_kv_start_idx + offs_n,
                     mask=offs_n < split_kv_end,
                     other=0,
-                )
+                ).to(tl.int64)
                 # Page-aware KV address math (see _fwd_kernel_stage1).
                 if PAGE_SIZE == 1:
                     offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
@@ -837,8 +846,12 @@ def _fwd_grouped_kernel_stage1(
                     )
 
                 n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-                re_scale = tl.exp(e_max - n_e_max)
-                p = tl.exp(qk - n_e_max[:, None])
+                # A tile whose scores are all -inf (masked, e.g. by SCORE_MOD) leaves
+                # n_e_max at -inf: shift by 0 then, so exp((-inf) - (-inf)) never
+                # makes a NaN. Finite maxima pass through unchanged.
+                safe_n_e_max = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
+                re_scale = tl.exp(e_max - safe_n_e_max)
+                p = tl.exp(qk - safe_n_e_max[:, None])
                 acc *= re_scale[:, None]
                 # Keep the softmax weights p in fp32 for the P·V dot (do NOT downcast p to
                 # bf16) on gfx1250. The bf16 downcast of p was the accuracy loss vs a torch
@@ -862,7 +875,8 @@ def _fwd_grouped_kernel_stage1(
 
             tl.store(
                 Att_Out + offs_mid_o,
-                acc / e_sum[:, None],
+                # all scores masked: e_sum is 0, store 0 rather than 0 / 0
+                tl.where(e_sum[:, None] > 0, acc / e_sum[:, None], 0.0),
                 mask=(mask_h[:, None]) & (mask_dv[None, :]),
             )
 
@@ -1144,10 +1158,13 @@ def _fwd_kernel_stage2(
                     Mid_O_1 + offs_logic + split_kv_id * stride_mid_os // Lv
                 )
                 n_e_max = tl.maximum(tlogic, e_max)
+                # A split whose scores were all masked has tlogic = -inf: shift by 0
+                # then, so exp((-inf) - (-inf)) never makes a NaN.
+                safe_n_e_max = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
 
-                old_scale = tl.exp(e_max - n_e_max)
+                old_scale = tl.exp(e_max - safe_n_e_max)
                 acc *= old_scale
-                exp_logic = tl.exp(tlogic - n_e_max)
+                exp_logic = tl.exp(tlogic - safe_n_e_max)
                 acc += exp_logic * tv
 
                 e_sum = e_sum * old_scale + exp_logic
@@ -1162,7 +1179,9 @@ def _fwd_kernel_stage2(
         cur_sink = tl.load(sink_ptr + cur_head)
         e_sum += tl.exp(cur_sink - e_max)
 
-    out = acc / e_sum * v_scale
+    # No key to attend to (0-length request, or every score masked): e_sum is 0,
+    # so write 0 rather than 0 / 0 = NaN.
+    out = tl.where(e_sum > 0, acc / e_sum, 0.0) * v_scale
     if Gate is not None:
         # Inkling2's output gate and query sink: o * sigmoid(gate) * sigmoid(lse - sink).
         gate = tl.load(
@@ -1831,11 +1850,13 @@ def _lean_attention_decode_kernel(
         for start_n in range(local_iter_ptr, local_iter_end_ptr, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
 
+            # int64 so kv_loc * stride_buf_*bs cannot wrap once the KV buffer
+            # holds 2**31 elements or more.
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < tok_end,
                 other=0,
-            )
+            ).to(tl.int64)
 
             # Load K transposed: [BLOCK_DMODEL, BLOCK_N] so qk = q @ k directly.
             # Page-aware KV address math (mirrors the standard grouped kernel): at
@@ -1892,8 +1913,12 @@ def _lean_attention_decode_kernel(
             )
 
             n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max[:, None])
+            # A tile whose scores are all -inf (masked, e.g. by SCORE_MOD) leaves
+            # n_e_max at -inf: shift by 0 then, so exp((-inf) - (-inf)) never
+            # makes a NaN. Finite maxima pass through unchanged.
+            safe_n_e_max = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
+            re_scale = tl.exp(e_max - safe_n_e_max)
+            p = tl.exp(qk - safe_n_e_max[:, None])
 
             if PAGE_SIZE == 1:
                 offs_buf_v = (
@@ -1967,8 +1992,9 @@ def _lean_attention_decode_kernel(
                     l_cta = tl.load(lp_ptrs)
                     acc_cta = tl.load(op_ptrs, mask=mask_dv[None, :])
                     m_new = tl.maximum(m_cta, e_max)
-                    alpha = tl.exp(m_cta - m_new)
-                    alpha1 = tl.exp(e_max - m_new)
+                    safe_m_new = tl.where(m_new == float("-inf"), 0.0, m_new)
+                    alpha = tl.exp(m_cta - safe_m_new)
+                    alpha1 = tl.exp(e_max - safe_m_new)
                     l_new = alpha * l_cta + alpha1 * e_sum
                     acc = acc_cta * alpha[:, None] + acc * alpha1[:, None]
                     e_max = m_new
@@ -1977,7 +2003,7 @@ def _lean_attention_decode_kernel(
             # v_scale dequantizes the fp8 V contribution accumulated via dot(p, v); it is 1.0
             # for bf16/fp16 V. Applied once here at the single output-write site (mirrors the
             # standard kernel's `acc / e_sum * v_scale`).
-            acc = acc / e_sum[:, None] * v_scale
+            acc = tl.where(e_sum[:, None] > 0, acc / e_sum[:, None], 0.0) * v_scale
             offs_o = (
                 cur_batch * stride_obs + offs_h[:, None] * stride_oh + offs_dv[None, :]
             )
