@@ -635,3 +635,97 @@ class RMSNorm(BaseFusedOp):
 
     def forward_musa(self, x, z=None):
         return self.forward_triton(x, z)
+
+
+@triton.jit
+def _gdn_rmsnorm_gated_fp8_ue8m0_4096_kernel(
+    x_ptr,
+    z_ptr,
+    w_ptr,
+    fp8_out_ptr,
+    scale_out_ptr,
+    stride_x_tok,
+    stride_z_tok,
+    stride_fp8_tok,
+    stride_s0,
+    stride_s1,
+    EPS: tl.constexpr,
+    H_BLK: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1).to(tl.int64)
+    h_offs = hb * H_BLK + tl.arange(0, H_BLK)
+    d_offs = tl.arange(0, 128)
+    off2d = h_offs[:, None] * 128 + d_offs[None, :]
+
+    x = tl.load(x_ptr + tok * stride_x_tok + off2d).to(tl.float32)
+    z = tl.load(z_ptr + tok * stride_z_tok + off2d).to(tl.float32)
+    w = tl.load(w_ptr + d_offs).to(tl.float32)[None, :]
+
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=1) / 128.0 + EPS)
+    y_norm = x * inv_rms[:, None] * w
+    y_bf16 = (y_norm * (z * tl.sigmoid(z))).to(tl.bfloat16)
+    yf = y_bf16.to(tl.float32)
+
+    amax = tl.maximum(tl.max(tl.abs(yf), axis=1), 1e-10)
+    raw_s = amax / 448.0
+    bits = raw_s.to(tl.int32, bitcast=True)
+    exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    exp = tl.maximum(tl.minimum(exp, 254), 1)
+    pow2_s = (exp << 23).to(tl.float32, bitcast=True)
+    q = (yf * (1.0 / pow2_s)[:, None]).to(tl.float8e4nv)
+    tl.store(fp8_out_ptr + tok * stride_fp8_tok + off2d, q)
+
+    G_W: tl.constexpr = H_BLK // 4
+    exp4 = tl.reshape(exp & 0xFF, (G_W, 4))
+    shifts = tl.arange(0, 4)[None, :] * 8
+    packed = tl.sum(exp4 << shifts, axis=1)
+    s_offs = hb * G_W + tl.arange(0, G_W)
+    tl.store(scale_out_ptr + tok * stride_s0 + s_offs * stride_s1, packed)
+
+
+def rms_norm_gated_fp8_ue8m0_4096(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor,
+    eps: float = 1e-6,
+):
+    """Bit-exact fused RMSNorm + SiLU gate + DeepGEMM UE8M0 group-128 FP8 quant for GDN [N, 32, 128]."""
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        create_per_token_group_quant_fp8_output_scale,
+    )
+
+    if z.dim() == 3:
+        n_tok = int(z.shape[0])
+        stride_z_tok = int(z.stride(0))
+    else:
+        n_tok = int(x.shape[0]) // 32
+        stride_z_tok = 4096
+    x_3d = x.view(n_tok, 32, 128)
+    q_out = torch.empty((n_tok, 4096), device=x.device, dtype=torch.float8_e4m3fn)
+    s_out = create_per_token_group_quant_fp8_output_scale(
+        x_shape=(n_tok, 4096),
+        device=x.device,
+        group_size=128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    if n_tok > 0:
+        hb, nw = (16, 8) if n_tok <= 1024 else (8, 4)
+        _gdn_rmsnorm_gated_fp8_ue8m0_4096_kernel[(n_tok, 32 // hb)](
+            x_3d,
+            z,
+            weight,
+            q_out,
+            s_out,
+            x_3d.stride(0),
+            stride_z_tok,
+            q_out.stride(0),
+            s_out.stride(0),
+            s_out.stride(1),
+            EPS=eps,
+            H_BLK=hb,
+            num_warps=nw,
+        )
+    return q_out, s_out
