@@ -1,6 +1,6 @@
 ---
 title: MiniCPM-V 4.7
-description: "Deploy OpenBMB MiniCPM-V 4.7 with SGLang — 1B dense and 35B-A3B Mixture-of-Experts vision-language models on a hybrid Gated DeltaNet backbone, in BF16, FP8, or INT4, with DSpark speculative decoding on a single GB300 or H200."
+description: "Deploy OpenBMB MiniCPM-V 4.7 with SGLang — 1B dense and 35B-A3B Mixture-of-Experts vision-language models on a hybrid Gated DeltaNet backbone, in BF16, FP8, or INT4, with DSpark speculative decoding on a single GB300 or H200, and on Atlas 800I A3 NPUs."
 tag: NEW
 modalities: [text]
 capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
@@ -47,7 +47,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 </Accordion>
 
-Pick the hardware, variant, and quantization to generate the launch command. Every recipe runs on a single GPU and is verified on GB300 and H200; the H100 recipes (1B, FP8, INT4) are unverified. The optional **DSPARK** row adds speculative decoding; see §2 for where it helps.
+Pick the hardware, variant, and quantization to generate the launch command. Every GPU recipe runs on a single GPU and is verified on GB300 and H200; the H100 recipes (1B, FP8, INT4) are unverified. The Atlas 800I A3 recipes run on one die (1B) or two dies (35B-A3B) and are selected with **A3 Series**; see [Ascend NPU deployment](#ascend-npu-deployment) for A3-specific notes. The optional **DSPARK** row adds speculative decoding; see §2 for where it helps.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/openbmb/minicpm-v-4.7.jsx";
@@ -67,7 +67,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 MiniCPM-V 4.7 is the latest model in OpenBMB's MiniCPM-V series, covering single-image, multi-image, and video understanding. It ships in two sizes: a 1B dense model and a 35B-A3B Mixture-of-Experts model, the series' first MoE.
 
-Both sizes use a Qwen3.5-style hybrid language backbone in which every fourth layer is full attention and the rest are Gated DeltaNet linear attention: 24 layers for 1B, and 40 layers with 256 experts (8 active per token) for 35B-A3B. Native context length is 262,144 tokens. The vision encoder compresses visual tokens early inside the ViT, slices high-resolution images into up to 9 tiles, and supports mixed 4x/16x visual token compression (see §3.3). Thinking is on by default.
+Both sizes use a Qwen3.5-style hybrid language backbone in which every fourth layer is full attention and the rest are Gated DeltaNet linear attention: 24 layers for 1B, and 40 layers with 256 experts (8 active per token) for 35B-A3B. Native context length is 262,144 tokens. The vision encoder compresses visual tokens early inside the ViT, slices high-resolution images into up to 9 tiles, and supports mixed 4x/16x visual token compression (see §4.3). Thinking is on by default.
 
 **License:** [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
 
@@ -127,12 +127,12 @@ OpenBMB also publishes AWQ, GPTQ, and GGUF exports and a 1B int4 checkpoint. The
 ## 2. Configuration Tips
 
 - Every generated command carries `--mamba-radix-cache-strategy extra_buffer`, the radix-cache strategy for the Gated DeltaNet hybrid backbone. The FP8 and INT4 commands also carry `--tokenizer-path openbmb/MiniCPM-V-4.7-35B-A3B` (see the note below).
-- Every recipe runs on one GPU. On H100 the 35B-A3B BF16 checkpoint (about 66 GB of weights) does not fit the default static memory fraction of an 80 GB card; use FP8 or INT4 there.
+- Every GPU recipe runs on one GPU. On H100 the 35B-A3B BF16 checkpoint (about 66 GB of weights) does not fit the default static memory fraction of an 80 GB card; use FP8 or INT4 there.
 - Pick the quantization by platform. On H200, quantization is a speed win: at concurrency 16, INT4 and FP8 reach 15,808 and 15,280 tokens/s per GPU against 12,103 for BF16, and INT4 has the fastest 35B-A3B decode (TPOT 3.47 ms at concurrency 1). On GB300, BF16 and FP8 decode at about the same speed at concurrency 1 (TPOT 4.36 vs 4.44 ms), and FP8 pulls ahead at concurrency 16 (16,059 vs 14,094 tokens/s per GPU). INT4 is slower on GB300 at every concurrency (TPOT 8.56 ms at concurrency 1), so use it there only to save memory.
 - SGLang detects FP8 and INT4 from the checkpoint's `quantization_config`; no `--quantization` flag is needed.
 - The **DSPARK** row adds `--speculative-algorithm DSPARK` and `--speculative-draft-model-path` pointing at the variant's DSpark checkpoint. On GB300, turn it on only for 35B-A3B BF16 and FP8 at low concurrency; on H200, turn it on for 35B-A3B BF16 at both measured concurrencies and for FP8 and INT4 at low concurrency; leave it off for 1B. The matched DSPARK on/off cells in the benchmark cards above back this.
 - Benchmark speculative decoding on real text. Random-token prompts collapse draft acceptance, so they say nothing about DSPARK. For a real-workload reference, GSM8K accept length is about 4.5 on 1B (measured at the final PR head); in the sharegpt benchmark, accept length is about 2.5 on 1B and 3.2-3.3 on the 35B-A3B variants.
-- Every command carries `--reasoning-parser auto --tool-call-parser auto`. SGLang resolves both from the chat template, to `qwen3` for reasoning and `qwen3_coder` for tool calls, so the thinking trace lands in `message.reasoning_content` and tool calls in `message.tool_calls` (see §3.1 and §3.2). To turn either off, toggle it in the **Parsers** card of the [Playground](#playground).
+- Every command carries `--reasoning-parser auto --tool-call-parser auto`. SGLang resolves both from the chat template, to `qwen3` for reasoning and `qwen3_coder` for tool calls, so the thinking trace lands in `message.reasoning_content` and tool calls in `message.tool_calls` (see §4.1 and §4.2). To turn either off, toggle it in the **Parsers** card of the [Playground](#playground).
 - Thinking is on by default. To get a direct answer for one request, pass `"chat_template_kwargs": {"enable_thinking": false}` (in the OpenAI Python client, `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`); `reasoning_content` then comes back empty.
 - Image and video requests need no extra server flags.
 
@@ -140,9 +140,21 @@ OpenBMB also publishes AWQ, GPTQ, and GGUF exports and a 1B int4 checkpoint. The
   The public FP8 and INT4 repos' `tokenizer_config.json` declares `auto_map.AutoProcessor = processing_minicpmv4_7.MiniCPMV4_7Processor`, but the repos do not ship that file, so SGLang cannot load their processor. The FP8 and INT4 commands therefore load the tokenizer and processor from the base repo with `--tokenizer-path openbmb/MiniCPM-V-4.7-35B-A3B`, which has the same `tokenizer.json` and chat template. Keep the flag until OpenBMB updates the FP8 and INT4 repos to ship the file or drop the `auto_map` entry.
 </Note>
 
-## 3. Advanced Usage
+## 3. Ascend NPU Deployment
 
-### 3.1 Reasoning
+<a id="ascend-npu-deployment" />
+
+MiniCPM-V 4.7 also runs on **Atlas 800I A3** NPUs; select **A3 Series** in the deployment selector above. One A3 node is 8 cards × 2 dies = 16 devices. The 1B recipe runs on one die; the 35B-A3B recipe runs on two (`--tp-size 2`), because its BF16 checkpoint is about 66 GB and does not fit one 64 GB die.
+
+- **Environment.** Use a CANN 9.2.0 A3 image such as `swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060` — the image these recipes were measured in — with SGLang installed from source inside it, or follow the [Ascend NPU quickstart](/docs/hardware-platforms/ascend-npus/getting-started/quick_start) / [installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation). Inside the container, source CANN first: `source /usr/local/Ascend/ascend-toolkit/set_env.sh` and `source /usr/local/Ascend/nnal/atb/set_env.sh`.
+- **Weights.** Serve the BF16 checkpoints. FP8 and INT4 are not validated on A3, so the selector offers BF16 only.
+- **SSM state dtype.** Every recipe passes `--mamba-ssm-dtype bfloat16`. The checkpoints declare an fp32 SSM state pool; the CANN GDN chunk operator has no fp32 state tiling, and the fp32 fallback is about twice as slow with no measured accuracy gain.
+- **DSPARK on A3.** The GDN verification kernel caps the window at 8 tokens per step (the bonus token plus the drafts), so the DSPARK recipes set `--speculative-dspark-block-size 7` (gamma 7; the draft checkpoints' own config asks for 15). Measured on 35B-A3B with 512 output tokens at temperature 0, decode throughput at concurrency 1 goes from 108.3 to 187.4 tokens/s with DSPARK (TPOT 9.2 → 5.3 ms). Aggregate throughput at higher concurrency has not been measured with the cookbook benchmark harness yet.
+- **Verification status.** The 1B and 35B-A3B base recipes and 35B-A3B with DSPARK were run on A3 hardware with CANN 9.2.0; 1B with DSPARK is offered but not yet validated. GSM8K (full 1319, temperature 1.0, top-p 0.95, `enable_thinking=true`): 82.79, 82.34 and 83.70 over three runs on 1B; 96.82 on 35B-A3B with `--tp-size 2`; 97.04 on 35B-A3B with DSPARK. The 16x, 4x and `max_slice_nums=1` image probes return consistent token counts on both sizes. This page does not publish an A3 TTFT or throughput table yet.
+
+## 4. Advanced Usage
+
+### 4.1 Reasoning
 
 MiniCPM-V 4.7 thinks by default. The reasoning parser in every generated command returns the thinking trace in `message.reasoning_content` and the final answer in `message.content`.
 
@@ -207,7 +219,7 @@ Answer: 391
   On GSM8K-style prompts that ask for the answer in `\boxed{}`, the model can write the final answer inside the thinking block and stop without emitting `</think>`, so the reasoning parser leaves `content` empty. Clients that read only `content`, such as accuracy-eval harnesses, should either serve without `--reasoning-parser` or also read `reasoning_content`.
 </Note>
 
-### 3.2 Tool calling
+### 4.2 Tool calling
 
 The tool-call parser in every generated command returns calls in `message.tool_calls`, with the arguments as a JSON string. Because thinking is on, print `reasoning_content` and `content` alongside the calls.
 
@@ -279,7 +291,7 @@ The user is asking about the weather in Beijing. I need to call the get_weather 
 
 To get the final answer, append the assistant message and a `tool` role message with the tool's result, then call the API again with the same `tools` list.
 
-### 3.3 Per-request image processing
+### 4.3 Per-request image processing
 
 OpenAI-compatible `/v1/chat/completions` and `/v1/completions` requests accept `mm_processor_kwargs`, which overrides the image processor for that request only:
 

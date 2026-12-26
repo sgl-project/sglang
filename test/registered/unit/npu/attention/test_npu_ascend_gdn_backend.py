@@ -477,6 +477,67 @@ class TestChunkGdn(CustomTestCase):
         prep.assert_called_once()
         kernel.assert_called_once()
 
+    def test_chunk_gdn_chunk_state_matches_ssm_state_dtype(self):
+        backend = _make_backend()
+        backend.actual_seq_lengths = torch.tensor([3, 3], dtype=torch.int32)
+        q = torch.zeros(6, 2, 4, dtype=torch.bfloat16)
+        k = torch.zeros(6, 2, 4, dtype=torch.bfloat16)
+        v = torch.zeros(6, 2, 2, 4, dtype=torch.bfloat16)
+        initial_state = torch.zeros(2, 2, 4, 4, dtype=torch.float32)
+        chunk_out = (
+            torch.zeros(6, 2, 4, dtype=torch.bfloat16),
+            torch.zeros(2, 2, 4, 4, dtype=torch.float32),
+        )
+        with (
+            patch.object(gdn_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
+            patch.object(
+                gdn_mod, "prepare_chunk_indices", MagicMock(return_value=[0, 1])
+            ),
+            patch.object(
+                gdn_mod, "chunk_gated_delta_rule", MagicMock(return_value=chunk_out)
+            ),
+        ):
+            _, _, h = backend.chunk_gdn(
+                q,
+                k,
+                v,
+                torch.zeros(6, 2),
+                torch.zeros(6, 2, dtype=torch.bfloat16),
+                initial_state,
+                torch.tensor([0, 3, 6], dtype=torch.int32),
+            )
+        self.assertEqual(h.dtype, initial_state.dtype)
+
+    def test_chunk_gdn_chunk_state_uses_activation_dtype_without_initial_state(self):
+        backend = _make_backend()
+        backend.actual_seq_lengths = torch.tensor([3, 3], dtype=torch.int32)
+        q = torch.zeros(6, 2, 4, dtype=torch.bfloat16)
+        k = torch.zeros(6, 2, 4, dtype=torch.bfloat16)
+        v = torch.zeros(6, 2, 2, 4, dtype=torch.bfloat16)
+        chunk_out = (
+            torch.zeros(6, 2, 4, dtype=torch.bfloat16),
+            torch.zeros(2, 2, 4, 4, dtype=torch.bfloat16),
+        )
+        with (
+            patch.object(gdn_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
+            patch.object(
+                gdn_mod, "prepare_chunk_indices", MagicMock(return_value=[0, 1])
+            ),
+            patch.object(
+                gdn_mod, "chunk_gated_delta_rule", MagicMock(return_value=chunk_out)
+            ),
+        ):
+            _, _, h = backend.chunk_gdn(
+                q,
+                k,
+                v,
+                torch.zeros(6, 2),
+                torch.zeros(6, 2, dtype=torch.bfloat16),
+                None,
+                torch.tensor([0, 3, 6], dtype=torch.int32),
+            )
+        self.assertEqual(h.dtype, k.dtype)
+
 
 class TestFusedRecurrentGatedDeltaRuleUpdate(CustomTestCase):
     def _run(self, graph_mode, intermediate_state):
