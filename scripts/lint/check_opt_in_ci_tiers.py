@@ -33,6 +33,7 @@ GATE_SKIP_STEP = "Skip tests"
 # as the retired shared tier.
 RESERVED_TIER_NAMES = {"extra"}
 _TIER_NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+_LABEL_LITERAL = re.compile(r"'(run-ci-[a-z0-9-]+)'")
 
 
 def gate_labels(workflow: dict) -> set[str]:
@@ -42,7 +43,10 @@ def gate_labels(workflow: dict) -> set[str]:
         if job.get("uses") == PR_GATE:
             inputs = job.get("with") or {}
             label = inputs.get("require-label")
-            if label:
+            if label and label.startswith("${{"):
+                # A conditional label (e.g. waived for some PRs) still gates on its literals.
+                labels.update(_LABEL_LITERAL.findall(label))
+            elif label:
                 labels.add(label)
     return labels
 
