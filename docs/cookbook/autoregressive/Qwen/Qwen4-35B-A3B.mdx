@@ -189,7 +189,27 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 - **Speculative decoding.** The recipe ships with the **MTP** strategy only, using the in-checkpoint MTP head through `--speculative-algorithm EAGLE` (3 steps / top-k 1 / 4 draft tokens).
 - **Launching the image.** [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker) covers NVIDIA hosts (`--gpus all`). On AMD, copy the **Docker** output of the command generator above instead: it already adds `--device=/dev/kfd --device=/dev/dri --group-add video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined`, `--ipc=host`, and the `sglang serve` command.
 
-### 2.4 Zhenwu PPU (M890 / 810E)
+### 2.4 AMD MI300X / MI325X
+
+- **Verified environment.** Validated on 2026-12-18 with `Qwen/Qwen4-35B-A3B-FP8` on a single **AMD Instinct MI300X VF** (VM, gfx942, 205.8 GB VRAM, 750 W cap) using image `rocm/sgl-dev:v1.0.0-rocm10-mi30x-20261218`. MI325X shares the gfx942 target and is expected to work with the same recipe (not independently validated here). Throughput numbers below are VF-relative; quality numbers are unaffected.
+- **AITER stack.** The validation used the MI350X / MI355X environment above in full: `SGLANG_USE_AITER=1`, `SGLANG_USE_AITER_UNIFIED_ATTN=1`, `AITER_FLYDSL_FORCE=1`, `AITER_ONLINE_TUNE=0`, `HSA_COREDUMP_PATTERN=/dev/null`, `SGLANG_MAMBA_SSM_DTYPE=bfloat16`, plus `--attention-backend aiter` and `--linear-attn-verify-backend aiter`. Keep the full set when reproducing.
+- **Speculative decoding.** Use the in-checkpoint MTP head through `--speculative-algorithm NEXTN` (3 steps / top-k 1 / 4 draft tokens), matching the Qwen4 e2e tests in this repo. Measured accept length was 3.5–3.7 out of a 4.0 maximum.
+- **Serving limits.** With NEXTN enabled the server reports `max_running_requests=48` and ~2.16M KV cache tokens on the 192 GiB device with `context_len=1,048,576`. Raise `--mem-fraction-static` if your workload needs more KV or higher concurrency.
+- **SGLang 1.0 CLI notes.** `--disable-cuda-graph` was removed in 1.0; for an eager validation round use `--disable-decode-cuda-graph --disable-prefill-cuda-graph`. `--cuda-graph-config` takes a JSON object, not a bare word such as `full`.
+- **Launching the image.** Copy the Docker flags from the command generator (`--device=/dev/kfd --device=/dev/dri --group-add video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined`, `--ipc=host`) and serve with:
+
+```bash Command
+python3 -m sglang.launch_server --model-path <path> --tp-size 1 --trust-remote-code \
+  --attention-backend aiter --linear-attn-verify-backend aiter \
+  --tool-call-parser qwen4 --reasoning-parser qwen4 \
+  --speculative-algorithm NEXTN --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+```
+
+- **Accuracy.** GSM8K 5-shot at temperature 0 (lm-eval, full 1,319): **96.21%** strict / 96.13% flexible. Long-context pass-key retrieval at 2K/35K/143K/572K tokens × 3 depths: 11/12 (one transient empty completion; 0 occurrences in 60 dedicated re-runs). Tool calling with `--tool-call-parser qwen4` returns structured arguments.
+- **Throughput.** Random 1024→1024 with `ignore_eos`, output-token throughput: **262 tok/s at c=1**, 2,366 at c=16, 3,754 at c=48 (saturation point with MTP), 3,675 at c=64; TPOT 3.65 ms → 11.8–12.4 ms. Under full load the device draws 748 W of its 750 W cap. With MTP disabled, c=1 decode falls to ~97 tok/s (~10.3 ms/token), so the single-request gap sits in the per-step decode path rather than draft quality. For reference, vLLM ROCm nightly (AITER + MTP) on the same GPU measures 389 tok/s at c=1 and 3,840 at c=64: SGLang leads at c≥16 and is roughly at parity at c=64.
+
+### 2.5 Zhenwu PPU (M890 / 810E)
 
 - **Container & SAIL environment.** Run inside `egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/sglang:sail-qwen4-35b-a3b-ppu2.2.1` on a host with a prepared [SAIL environment](/docs/hardware-platforms/sail). Use single-device serving (`--tp-size 1`) for `Qwen/Qwen4-35B-A3B` (BF16) on either device or `Qwen/Qwen4-35B-A3B-FP8` (FP8) on M890.
 - **Runtime environment & backends.** `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0` and `SGLANG_SAIL_PLA_CUDA=1` configure the SAIL runtime; `--attention-backend fa3` selects the attention backend and `--reasoning-parser auto` enables reasoning parsing.
@@ -199,7 +219,7 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 <a id="nvfp4-on-rtx-pro-6000" />
 
-### 2.5 NVFP4 and DFlash2 on RTX PRO 6000
+### 2.6 NVFP4 and DFlash2 on RTX PRO 6000
 
 On a 96 GB RTX PRO 6000 Blackwell, keep all NVFP4 experts and the FP8 PLE embedding table on the GPU (`--no-ple-offload-embedding`, `--mem-fraction-static 0.85`, `--chunked-prefill-size 8192`). All three NVFP4 strategies (**None**, **MTP**, and **DFlash2**) and **FP8 + DFlash2** use FlashInfer GDN (`--linear-attn-prefill-backend flashinfer`, `--linear-attn-decode-backend flashinfer`), `--qsa-indexer-dtype fp8_e4m3`, radix cache enabled, and full decode CUDA graphs; both DFlash2 cells enable `--speculative-use-block-verification`.
 
@@ -207,14 +227,14 @@ On SM12x, SGLang auto-selects **Marlin** for ModelOpt NVFP4 routed experts (NVFP
 
 <a id="nvfp4-on-rtx-5090" />
 
-### 2.6 NVFP4 on RTX 5090 (32 GB)
+### 2.7 NVFP4 on RTX 5090 (32 GB)
 
 RTX 5090 (32 GB) serves the **NVFP4** checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`) across **None**, **MTP**, and **DFlash2** (BF16 and FP8 weights do not fit in 32 GB VRAM and are disabled). All routed experts stay on the GPU while only the FP8 PLE embedding table is offloaded to host RAM (`--ple-offload-embedding`, ~25 GiB host RAM required; allow extra host RAM for startup and the OS).
 
 - **None** and **DFlash2** (with `--speculative-use-block-verification`) run with `--mem-fraction-static 0.90`, `--max-total-tokens 32768`, and radix cache enabled (`~27.9–29.6 GiB` VRAM).
 - **MTP** with FlashInfer GDN + NEXTN `3/1/4` peaks at `~28.8 GiB` VRAM and sets `--mem-fraction-static 0.93 --disable-radix-cache --max-total-tokens 16384 --max-running-requests 4 --cuda-graph-max-bs-decode 4`.
 
-### 2.7 NVFP4 throughput with 8K input and 1K output
+### 2.8 NVFP4 throughput with 8K input and 1K output
 
 Each row below uses the NVFP4 checkpoint on one GPU with Triton attention/GDN backends (`c=1`, NEXTN 3/1/4). After one full-length warmup, each configuration served the same ten synthetic prompts one at a time. The SGLang benchmark used `--dataset-name random-ids --tokenize-prompt --random-input-len 8192 --random-output-len 1024 --random-range-ratio 1 --num-prompts 10 --max-concurrency 1 --seed 42`. Each timed request used 8,192 input tokens and generated 1,024 output tokens. On the PRO 6000, the measured command also ran its default 32-output-token warmup before timing.
 
@@ -274,7 +294,7 @@ End-to-end output throughput divides 10,240 generated tokens by total elapsed ti
 
 <a id="paged-experts-16gb" />
 
-### 2.8 Paged experts on a 16 GB GPU (Experimental)
+### 2.9 Paged experts on a 16 GB GPU (Experimental)
 
 In the **Local Devices** row of the [Deployment](#deployment) panel, select **16 GB GPU (Experimental)** to get the NVFP4 MTP command. The target is one NVIDIA GPU with 16 GB of VRAM and a system with 64 GB of host RAM. The FP8 QSA indexer in this command requires CUDA SM90, SM100, or SM120. The installation also needs Marlin for NVFP4 experts and FlashInfer for GDN prefill and decode. Validation on a physical 16 GB GPU is pending.
 
@@ -289,7 +309,7 @@ The command keeps 32 of 256 routed experts per layer on the GPU. The backing sto
 
 <a id="two-nvfp4-checkpoints" />
 
-### 2.9 Two NVFP4 checkpoints
+### 2.10 Two NVFP4 checkpoints
 
 `RadixArk/Qwen4-35B-A3B-NVFP4` and `nvidia/Qwen4-35B-A3B-NVFP4` are both ModelOpt `MIXED_PRECISION` exports with the same layout: the routed experts are NVFP4 (W4A4, group size 16), the n-gram PLE table is FP8 E4M3, and everything else, including the MTP head and the vision tower, stays BF16. Neither export quantizes the KV cache. SGLang resolves both to `modelopt_mixed`, so do not pass `--quantization`. The two exports carry the same tensors and differ only in their calibrated scales, so the **NVFP4 (NVIDIA)** option uses the same flags as **NVFP4** on every platform.
 
