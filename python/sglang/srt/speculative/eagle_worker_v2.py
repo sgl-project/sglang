@@ -201,6 +201,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     # Stacked draft probs [max_bs, steps, vocab], shared by the draft graphs of every
     # captured batch size; see _stack_draft_probs.
     _draft_probs_out: Optional[torch.Tensor] = None
+    # Whether the last build wrote into that buffer, so the caller copies out only
+    # a result the next draft would overwrite, not one that owns its memory.
+    _draft_probs_aliased: bool = False
 
     def __init__(
         self,
@@ -879,10 +882,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         greedy=forward_batch.sampling_info.facts.all_greedy,
                     )
                 )
-                if draft_probs is not None:
-                    # _stack_draft_probs may have written into the buffer it shares
-                    # across drafts, and the next draft overwrites it. Copy out at
-                    # the boundary the graph path above copies at.
+                if draft_probs is not None and self._draft_probs_aliased:
+                    # The stack wrote into the buffer it shares across drafts, and
+                    # the next draft overwrites it. Copy out at the boundary the
+                    # graph path above copies at. A batch over the captured cap,
+                    # and the vocab scatter, already own what they return.
                     draft_probs = draft_probs.clone()
 
         verify_input = build_eagle_verify_input(
@@ -1120,6 +1124,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         row ``step - 1`` for slot ``step``. None means the proposal distribution
         was not collected: rejection sampling is off, or the batch is all-greedy.
         """
+        self._draft_probs_aliased = False
         if draft_probs_list is None:
             return None
         if not self.draft_probs_need_vocab_scatter:
@@ -1166,6 +1171,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self._draft_probs_out = out
         if bs > out.shape[0]:
             return torch.stack(draft_probs_list, dim=1)
+        self._draft_probs_aliased = True
         return torch.stack(draft_probs_list, dim=1, out=out[:bs])
 
     def _draft_probs_max_bs(self) -> int:
