@@ -100,14 +100,6 @@ def _find_next_xml_parameter(
     parameter_prefix: str,
     expected_parameters: Optional[Iterable[str]],
 ) -> Optional[int]:
-    """Find the next plausible structural ``<parameter=...>`` tag.
-
-    A ``<parameter=...>`` inside a value can be literal content (for example,
-    when the tool writes documentation for this same format). Missing-close
-    recovery only accepts a tag that starts a line (optionally indented) and,
-    when the tool schema is available, names one of the current function's
-    parameters.
-    """
     expected = set(expected_parameters) if expected_parameters else None
     search = 0
     while True:
@@ -147,13 +139,6 @@ def find_xml_parameter_end(
     allow_end: bool = False,
     expected_parameters: Optional[Iterable[str]] = None,
 ) -> Optional[Tuple[int, int]]:
-    """Find the structural end of an XML-style parameter value.
-
-    Qwen3 Coder / Granite tool arguments may contain literal XML such as
-    ``</function>`` or ``</parameter>``. A real closing tag is followed by the
-    next structural tag (or the end of a complete non-streaming body). Return
-    ``(end_pos, consume_len)`` or ``None`` when more streamed text is needed.
-    """
     next_param = _find_next_xml_parameter(
         value,
         parameter_prefix=parameter_prefix,
@@ -218,7 +203,6 @@ def iter_xml_function_bodies(
     function_prefix: str,
     function_end: str,
 ) -> Iterable[Tuple[str, str]]:
-    """Yield ``(name, params_text)`` for XML-style tool-call functions."""
     search = 0
     while True:
         start = text.find(function_prefix, search)
@@ -262,7 +246,6 @@ def iter_xml_parameters(
     function_end: str,
     expected_parameters: Optional[Iterable[str]] = None,
 ) -> Iterable[Tuple[str, str]]:
-    """Yield ``(name, raw_value)`` pairs from XML-style tool parameters."""
     search = 0
     while True:
         start = params_text.find(parameter_prefix, search)
