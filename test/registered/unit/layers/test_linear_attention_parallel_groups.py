@@ -187,6 +187,48 @@ class TestLinearAttentionParallelGroups(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
+    def test_masked_mamba_reload_matches_full_weights(self):
+        copy = torch.Tensor.copy_
+
+        def masked_copy(dst, src):
+            return copy(dst, torch.where(src.isnan(), dst, src))
+
+        for rank in range(2):
+            reset_context()
+            server = ServerArgs(model_path="dummy", device="cpu", tp_size=2)
+            publish(server, role="test", ranks=SpawnRanks(world_rank=rank))
+            initialize_dp_attention_flags(server)
+            for heads in (2, 8):
+                model, _ = build_linear_attention("mamba", n_groups=2, heads=heads)
+                full = torch.arange(heads, dtype=torch.float32)
+                for param in (model.A, model.D):
+                    param.weight_loader(param, full)
+                for idx in (0, None, heads // 2, 0):
+                    delta = torch.full_like(full, float("nan"))
+                    if idx is not None:
+                        full[idx] += 0.5
+                        delta[idx] = full[idx]
+                    with patch.object(torch.Tensor, "copy_", masked_copy):
+                        for param in (model.A, model.D):
+                            param.weight_loader(param, delta)
+                    shard = full.chunk(2)[rank]
+                    torch.testing.assert_close(model.A, -shard.exp(), atol=0, rtol=0)
+                    torch.testing.assert_close(model.D, shard, atol=0, rtol=0)
+
+    def test_mamba_single_head_preserves_scalar_overflow_check(self):
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=2)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=1))
+        initialize_dp_attention_flags(server)
+        model, _ = build_linear_attention("mamba", n_groups=2, heads=2)
+        model.A.weight_loader(model.A, torch.zeros(2))
+        before = model.A.detach().clone()
+        weights = torch.tensor(
+            [0.0, torch.finfo(torch.float64).max], dtype=torch.float64
+        )
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            model.A.weight_loader(model.A, weights)
+        torch.testing.assert_close(model.A, before, rtol=0, atol=0)
+
     def test_checkpoint_reload_projection_math_and_row_policy(self):
         # The existing CPU bias-padding loader cannot load duplicated Mamba groups.
         variants = [
