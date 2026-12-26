@@ -11,6 +11,9 @@ from pathlib import Path
 PARTITION_SECONDS = 40 * 60
 # A single test estimated above this cannot finish inside the Run test step.
 STEP_TIMEOUT_SECONDS = 60 * 60
+# The multimodal-gen estimates are NVIDIA times; MI300 took up to 2.8x them
+# (pr-test-amd.yml run 50198746058, 1-GPU part 1: 888 s estimated, 41.8 min).
+AMD_MULTIMODAL_SLOWDOWN = 3
 # CPU suites whose per-commit job runs on ubuntu-latest, the only CPU pool here.
 UBUNTU_CPU_SUITES = {"base-a-test-cpu"}
 # rerun-test never builds sgl-kernel, so `$b200_runner` resolves to this pool.
@@ -92,13 +95,17 @@ def _multimodal_estimates(root):
 
 
 def estimate_seconds(command, root, mode, runs_on="", suite=""):
-    if mode == "multimodal_gen":
+    if mode in ("multimodal_gen", "amd_multimodal_gen"):
         filename, _, selector = command.split()[0].partition("::")
         cases, standalone = _multimodal_estimates(root)
         case = re.search(r"\[([^\]]+)\]", selector)
         if case:
-            return cases.get(case.group(1))
-        return standalone.get(filename, standalone.get(Path(filename).name))
+            estimate = cases.get(case.group(1))
+        else:
+            estimate = standalone.get(filename, standalone.get(Path(filename).name))
+        if estimate is not None and mode == "amd_multimodal_gen":
+            estimate *= AMD_MULTIMODAL_SLOWDOWN
+        return estimate
 
     backend = _BACKENDS.get(mode)
     if backend is None:
