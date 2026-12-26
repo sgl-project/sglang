@@ -191,6 +191,9 @@ class TestLinearReplaySSMDecode(CustomTestCase):
                     use_qk_l2norm_in_kernel=True,
                 )
             else:
+                # The ReplaySSM ring always rounds beta to the gate input dtype.
+                # Packed decode keeps beta in FP32 unless the model asks for rounding,
+                # so this reference opts into rounding to match the ring.
                 fused_recurrent_gated_delta_rule_packed_decode(
                     mixed_qkv=mixed_qkv,
                     a=a,
@@ -202,6 +205,7 @@ class TestLinearReplaySSMDecode(CustomTestCase):
                     out=ref_out,
                     ssm_state_indices=cache_indices,
                     use_qk_l2norm_in_kernel=True,
+                    round_beta_to_input_dtype=True,
                 )
 
             # ---- ReplaySSM buffered decode for this L ----
