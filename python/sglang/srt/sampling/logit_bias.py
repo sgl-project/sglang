@@ -120,16 +120,26 @@ class LogitBiasStore:
         buffer = torch.empty(
             (2, capacity), dtype=torch.int32, device=self.buffer.device
         )
-        starts = self.offsets_host[live]
-        new_starts = np.cumsum(counts) - counts
         if num_live:
-            positions = np.arange(num_live) + np.repeat(starts - new_starts, counts)
-            positions = async_h2d_tensor(torch.from_numpy(positions), buffer.device)
-            buffer[:, :num_live] = self.buffer[:, positions]
+            starts = self.offsets_host[live]
+            first = int(starts.min())
+            # Runs are disjoint. A span as long as their total has no gaps,
+            # even if the slots are in a different order on the device.
+            if (starts + counts).max() - first == num_live:
+                new_starts = starts - first
+                buffer[:, :num_live] = self.buffer[:, first : first + num_live]
+            else:
+                new_starts = np.cumsum(counts) - counts
+                positions = np.arange(num_live) + np.repeat(starts - new_starts, counts)
+                positions = async_h2d_tensor(torch.from_numpy(positions), buffer.device)
+                buffer[:, :num_live] = self.buffer[:, positions]
             self.offsets_host[live] = new_starts
+            moved = live[starts != new_starts]
+        else:
+            moved = live
         self.buffer = buffer
         self.end = num_live
-        return live[starts != new_starts]
+        return moved
 
     def gather(
         self, slots: np.ndarray, offsets: torch.Tensor, counts: torch.Tensor
