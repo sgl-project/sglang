@@ -303,6 +303,18 @@ def add_to_output(hidden_states, forward_batch, extra):
     return hidden_states
 
 
+def materialize(hidden_states, forward_batch):
+    """Consume a pending producer once, including its bound nonlinear update."""
+    stream = stream_of(forward_batch)
+    stream.check(hidden_states)
+    pending = stream.pending
+    if pending is None:
+        return hidden_states
+    if pending.update.is_plain_add:
+        return fold(hidden_states, forward_batch)
+    return stream.write(pending.update.update(pending.complete(), stream.residual))
+
+
 def fold(hidden_states, forward_batch):
     """Finish a plain layer output and fold its residual into a complete value.
     The following stage receives it with no outstanding residual addition."""

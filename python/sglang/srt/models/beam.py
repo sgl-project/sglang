@@ -86,6 +86,7 @@ from sglang.srt.layers.rotary_embedding import RotaryEmbedding
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_layers
+from sglang.srt.layers.utils.training_free_loop import configured_stack_loop
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -999,6 +1000,7 @@ class BeamModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(BeamDecoderLayer.stage_facts, config),
             final_read=_BEAM_READ,
+            loop=configured_stack_loop(),
         )
         self.norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

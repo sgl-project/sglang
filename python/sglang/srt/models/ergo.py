@@ -49,7 +49,6 @@ from sglang.srt.layers.layer_boundary import (
     append_stages,
     declare_attn,
     declare_ffn,
-    layer_stack,
 )
 from sglang.srt.layers.layer_boundary.factories import residual_row_transport
 from sglang.srt.layers.layer_boundary.residual import PendingUpdateRead
@@ -109,6 +108,8 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_layers
+from sglang.srt.layers.utils.training_free_loop import configured_stack_loop
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -354,20 +355,22 @@ class ErgoModel(nn.Module):
             c.vocab_size, c.hidden_size, **kw
         )
         self.final_read = _ErgoRead()
-        with layer_stack(final_read=self.final_read):
-            self.layers = nn.ModuleList(
-                ErgoBlock(
-                    c,
-                    i,
-                    qcfg,
-                    add_prefix(f"layers.{i}", prefix),
-                    host_backed_experts=is_ergo_host_backed_layer(
-                        c, i, self.gpu_expert_layers
-                    ),
-                    enable_persistent_experts=enable_persistent_experts,
-                )
-                for i in range(c.num_hidden_layers)
-            )
+        self.layers = make_layers(
+            c.num_hidden_layers,
+            lambda idx, prefix: ErgoBlock(
+                c,
+                idx,
+                qcfg,
+                prefix,
+                host_backed_experts=is_ergo_host_backed_layer(
+                    c, idx, self.gpu_expert_layers
+                ),
+                enable_persistent_experts=enable_persistent_experts,
+            ),
+            prefix=add_prefix("layers", prefix),
+            final_read=self.final_read,
+            loop=configured_stack_loop(),
+        )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self._prefill_seq_parallel_logged = False
         self.aux_capture_layer_ids: tuple[int, ...] = ()
@@ -404,8 +407,8 @@ class ErgoModel(nn.Module):
             aux.append(value.to(self.compute_dtype))
 
         residual_batch.start(forward_batch)
-        for lid, layer in enumerate(self.layers):
-            hidden = layer(
+        for lid in range(len(self.layers)):
+            hidden = self.layers[lid](
                 hidden,
                 positions,
                 forward_batch,
@@ -598,16 +601,16 @@ class ErgoBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         pos: torch.Tensor,
-        fb: ForwardBatch,
+        forward_batch: ForwardBatch,
         seq_shard: Optional[_SeqShard] = None,
         capture=None,
     ) -> torch.Tensor:
         x = self.attn_boundary.prepare(
-            hidden_states, fb, read_context=seq_shard, capture=capture
+            hidden_states, forward_batch, read_context=seq_shard, capture=capture
         )
-        a = self.attention(x, pos, fb, seq_shard=seq_shard)
-        a = self.attn_boundary.finish(a, fb)
-        ffn_in = self.ffn_boundary.prepare(a, fb, read_context=seq_shard)
+        a = self.attention(x, pos, forward_batch, seq_shard=seq_shard)
+        a = self.attn_boundary.finish(a, forward_batch)
+        ffn_in = self.ffn_boundary.prepare(a, forward_batch, read_context=seq_shard)
         if (
             ffn_in.is_cuda
             and not torch.version.hip
@@ -616,11 +619,11 @@ class ErgoBlock(nn.Module):
             and isinstance(self.feed_forward, ErgoMoEFeedForward)
             and ffn_in.shape[0] > 0
         ):
-            shared, routed = self.feed_forward.forward_parts(ffn_in, fb)
+            shared, routed = self.feed_forward.forward_parts(ffn_in, forward_batch)
             if shared.dtype == routed.dtype == ffn_in.dtype:
                 return self.ffn_boundary.finish(
                     shared,
-                    fb,
+                    forward_batch,
                     update_context=(
                         self.feed_forward.shared_expert_output_norm,
                         routed,
@@ -633,8 +636,8 @@ class ErgoBlock(nn.Module):
                 post_add=routed,
             ).to(ffn_in.dtype)
         else:
-            f = self.feed_forward(ffn_in, fb, seq_shard=seq_shard)
-        return self.ffn_boundary.finish(f, fb)
+            f = self.feed_forward(ffn_in, forward_batch, seq_shard=seq_shard)
+        return self.ffn_boundary.finish(f, forward_batch)
 
 
 class ErgoAttention(nn.Module):

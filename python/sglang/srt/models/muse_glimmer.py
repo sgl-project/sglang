@@ -36,7 +36,6 @@ from sglang.srt.layers.layer_boundary import (
     append_stages,
     declare_attn,
     declare_ffn,
-    layer_stack,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT
@@ -55,6 +54,8 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_layers
+from sglang.srt.layers.utils.training_free_loop import configured_stack_loop
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -410,18 +411,14 @@ class MuseGlimmerModel(nn.Module):
             if config.normalize_tok_embeddings
             else None
         )
-        with layer_stack():
-            self.layers = nn.ModuleList(
-                [
-                    MuseGlimmerDecoderLayer(
-                        config,
-                        i,
-                        quant_config=quant_config,
-                        prefix=add_prefix(f"layers.{i}", prefix),
-                    )
-                    for i in range(config.num_hidden_layers)
-                ]
-            )
+        self.layers = make_layers(
+            config.num_hidden_layers,
+            lambda idx, prefix: MuseGlimmerDecoderLayer(
+                config, idx, quant_config=quant_config, prefix=prefix
+            ),
+            prefix=add_prefix("layers", prefix),
+            loop=configured_stack_loop(),
+        )
         # Reference MuseGlimmerFinalRMSNorm: weight is the scale, not an offset.
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -445,10 +442,10 @@ class MuseGlimmerModel(nn.Module):
 
         residual_batch.start(forward_batch)
         aux_hidden_states = []
-        for i, layer in enumerate(self.layers):
+        for i in range(len(self.layers)):
             if i in self.layers_to_capture:
                 aux_hidden_states.append(hidden_states)
-            hidden_states = layer(positions, hidden_states, forward_batch)
+            hidden_states = self.layers[i](positions, hidden_states, forward_batch)
 
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm
