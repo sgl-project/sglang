@@ -351,6 +351,7 @@ void rotary_emb_kernel_impl(
     int64_t oq_strideB,
     int64_t oq_strideH,
     int64_t ok_strideB) {
+  TORCH_CHECK(rotary_dim > 0, "qkv_proj_with_rope: rotary_dim must be positive.");
   TORCH_CHECK(rotary_dim % 32 == 0, "rotary_dim is not 32x.");
   const int64_t rotary_offset = rotary_dim / 2;
 
@@ -456,6 +457,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
   int64_t q_lora_rank = q_a_proj_weight.size(0);
   int64_t num_heads = w_kc.size(0);
   int64_t kv_lora_rank = w_kc.size(1);
+  TORCH_CHECK(num_heads > 0, "qkv_proj_with_rope: num_heads must be positive.");
   int64_t qk_head_dim = q_b_proj_weight.size(0) / num_heads;
   int64_t qk_nope_head_dim = w_kc.size(2);
   int64_t qk_rope_head_dim = kv_a_proj_weight.size(0) - kv_lora_rank;
