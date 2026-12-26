@@ -447,20 +447,9 @@ class TestMetadataDataclasses(CustomTestCase):
 
     def test_create_forward_metadata_uses_page_size(self):
         backend = _make_backend(page_size=32)
-        backend.use_quant_flash_attn = False
-        backend.use_flash_attn = False
-        backend.use_flash_mla = True
-        for graph, expected in (
-            (False, "FIA"),
-            (True, "FLASH_MLA"),
-        ):
-            with self.subTest(graph=graph):
-                metadata = backend._create_forward_metadata(
-                    ForwardMode.DECODE, graph=graph
-                )
-                self.assertIsInstance(metadata, AscendDSAForwardMetadata)
-                self.assertEqual(metadata.page_size, 32)
-                self.assertEqual(metadata.attention_path.name, expected)
+        metadata = backend._create_forward_metadata()
+        self.assertIsInstance(metadata, AscendDSAForwardMetadata)
+        self.assertEqual(metadata.page_size, 32)
 
     def test_indexer_metadata_getters(self):
         attn = AscendDSAForwardMetadata(

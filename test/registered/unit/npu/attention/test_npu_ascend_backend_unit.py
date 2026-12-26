@@ -1135,7 +1135,7 @@ class TestInitCudaGraphState(CustomTestCase):
         self.assertEqual(backend.cuda_graph_swa_out_cache_loc.dtype, torch.int64)
 
 
-class TestSelectAttentionPath(CustomTestCase):
+class TestFlashAttnInitialization(CustomTestCase):
     def test_context_parallelism_keeps_fia(self):
         model_runner = _model_runner(
             device="cpu",
@@ -1180,58 +1180,20 @@ class TestSelectAttentionPath(CustomTestCase):
         ):
             flags.return_value.capture.enable_torch_compile = False
             spec.return_value.speculative_num_draft_tokens = None
-            for cp_size, path in (
-                (1, ab._AttentionPath.FLASH_ATTN),
-                (2, ab._AttentionPath.FIA),
-            ):
+            for cp_size in (1, 2):
                 with self.subTest(cp_size=cp_size):
                     parallel.attn_cp_size = cp_size
                     backend = AscendAttnBackend(model_runner)
                     self.assertEqual(backend.use_flash_attn, cp_size == 1)
                     self.assertEqual(hasattr(backend, "flash_attn"), cp_size == 1)
                     self.assertEqual(backend.needs_cpu_seq_lens, cp_size == 2)
-                    for graph in (False, True):
-                        for mode in (
-                            ForwardMode.EXTEND,
-                            ForwardMode.MIXED,
-                            ForwardMode.DECODE,
-                        ):
-                            self.assertIs(
-                                backend._create_forward_metadata(
-                                    mode, graph=graph
-                                ).attention_path,
-                                path,
-                            )
-
-    def test_decode_metadata_selects_flash_mla_during_capture(self):
-        backend = _bare(
-            use_quant_flash_attn=False,
-            use_flash_attn=False,
-            use_flash_mla=True,
-            enable_sparsity_driven_kv_offload=False,
-            graph_metadata={"block_tables": torch.zeros(1, 2, dtype=torch.int32)},
-            is_hybrid_swa=False,
-            use_sliding_window_kv_pool=False,
-            needs_cpu_seq_lens=False,
-            dense_mla_dcp_target=False,
-            q_head_num_padding=None,
-        )
-        eager = backend._create_forward_metadata(ForwardMode.DECODE)
-        with patch.object(
-            ab, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
-        ):
-            captured = backend._init_cuda_graph_metadata(
-                1, ForwardMode.DECODE, torch.tensor([128])
-            )
-        self.assertIs(eager.attention_path, ab._AttentionPath.FIA)
-        self.assertIs(captured.attention_path, ab._AttentionPath.FLASH_MLA)
-        self.assertIs(backend.graph_metadata[1], captured)
 
 
 class TestPrepareFlashAttnMetadata(CustomTestCase):
     def _backend(self, **overrides):
         attrs = dict(
             device="cpu",
+            use_quant_flash_attn=True,
             flash_attn_num_heads=4,
             flash_attn_num_kv_heads=2,
             flash_attn_head_dim=128,
@@ -1251,9 +1213,7 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
 
     def test_extend_without_uniform_query_len(self):
         backend = self._backend()
-        metadata = ForwardMetadata(
-            uniform_query_len=None, attention_path=ab._AttentionPath.QUANT_FLASH_ATTN
-        )
+        metadata = ForwardMetadata(uniform_query_len=None)
         seq_lens = torch.tensor([3, 4], dtype=torch.int32)
         backend._prepare_flash_attn_metadata(
             metadata,
@@ -1270,9 +1230,7 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
 
     def test_target_verify_offsets_by_query_len(self):
         backend = self._backend()
-        metadata = ForwardMetadata(
-            uniform_query_len=2, attention_path=ab._AttentionPath.QUANT_FLASH_ATTN
-        )
+        metadata = ForwardMetadata(uniform_query_len=2)
         seq_lens = torch.tensor([5, 6], dtype=torch.int32)
         backend._prepare_flash_attn_metadata(
             metadata, seq_lens, ForwardMode.TARGET_VERIFY
@@ -1286,9 +1244,7 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
 
     def test_decode_with_spec_offsets_by_step(self):
         backend = self._backend(speculative_step_id=2)
-        metadata = ForwardMetadata(
-            uniform_query_len=1, attention_path=ab._AttentionPath.QUANT_FLASH_ATTN
-        )
+        metadata = ForwardMetadata(uniform_query_len=1)
         seq_lens = torch.tensor([4], dtype=torch.int32)
         backend._prepare_flash_attn_metadata(
             metadata,
@@ -1301,9 +1257,7 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
 
     def test_empty_batch_returns_early(self):
         backend = self._backend()
-        metadata = ForwardMetadata(
-            uniform_query_len=1, attention_path=ab._AttentionPath.QUANT_FLASH_ATTN
-        )
+        metadata = ForwardMetadata(uniform_query_len=1)
         empty = torch.empty(0, dtype=torch.int32)
         backend._prepare_flash_attn_metadata(metadata, empty, ForwardMode.EXTEND)
         self.assertIsNotNone(metadata.cu_seqlens_q)
@@ -1312,15 +1266,8 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
     def test_graph_mode_masks_padding(self):
         for quant in (False, True):
             with self.subTest(quant=quant):
-                backend = self._backend(graph_mode=True)
-                metadata = ForwardMetadata(
-                    uniform_query_len=1,
-                    attention_path=(
-                        ab._AttentionPath.QUANT_FLASH_ATTN
-                        if quant
-                        else ab._AttentionPath.FLASH_ATTN
-                    ),
-                )
+                backend = self._backend(graph_mode=True, use_quant_flash_attn=quant)
+                metadata = ForwardMetadata(uniform_query_len=1)
                 seq_lens = torch.tensor([3, 4], dtype=torch.int32)
                 backend._prepare_flash_attn_metadata(
                     metadata, seq_lens, ForwardMode.TARGET_VERIFY
@@ -1378,15 +1325,11 @@ class TestForwardPagedFlashAttn(CustomTestCase):
                     seq_lens=torch.tensor([6, 7, 9, 0], dtype=torch.int32),
                     uniform_query_len=1,
                     fa_layout_q_descale="N2TGD" if quant else None,
-                    attention_path=(
-                        ab._AttentionPath.QUANT_FLASH_ATTN
-                        if quant
-                        else ab._AttentionPath.FLASH_ATTN
-                    ),
                 )
                 backend = _bare(
                     page_size=4,
                     forward_metadata=metadata,
+                    use_quant_flash_attn=quant,
                     flash_attn=MagicMock(side_effect=kernel_output),
                     quant_flash_attn=MagicMock(side_effect=kernel_output),
                     token_to_kv_pool=SimpleNamespace(

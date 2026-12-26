@@ -420,7 +420,7 @@ class TestNgramAttention(unittest.TestCase):
             for graph_mode in (False, True):
                 with self.subTest(is_ngram=is_ngram, graph_mode=graph_mode):
                     backend.graph_mode = graph_mode
-                    backend.forward_metadata = ForwardMetadata(
+                    backend.forward_metadata = SimpleNamespace(
                         block_tables=table.npu(),
                         ngram_attn_mask=blocked.npu(),
                         seq_lens_cpu_int=None if graph_mode else torch.tensor(lengths),
