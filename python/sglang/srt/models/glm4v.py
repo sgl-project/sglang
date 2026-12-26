@@ -60,6 +60,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4 import Glm4Model
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
@@ -598,6 +599,15 @@ class Glm4vVisionModel(nn.Module):
 
 class Glm4vForConditionalGeneration(nn.Module):
     vision_weight_prefixes = ("visual.",)
+    # Quantization configs saved by transformers v4.52+ name the modules
+    # model.visual.* / model.language_model.*, and the fused vision QKV `attn.qkv`.
+    hf_to_sglang_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "model.visual.": "visual.",
+        },
+        orig_to_new_suffix={"attn.qkv": "attn.qkv_proj"},
+    )
 
     def __init__(
         self,

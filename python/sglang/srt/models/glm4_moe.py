@@ -86,7 +86,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.auto_loader import WeightsMapper
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    resolve_expert_param_name,
+)
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import configure_eagle3_capture
@@ -1012,6 +1015,12 @@ class Glm4MoeForCausalLM(nn.Module):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
+            return (
+                "Quantization keeps shared experts at a higher precision than the "
+                "routed experts, so they cannot be fused into the quantized "
+                "routed-expert path."
+            )
         if (
             (not _is_cuda or torch.cuda.get_device_capability("cuda") < (8, 0))
             and (not _is_hip or torch.cuda.get_device_capability("cuda") < (9, 4))
@@ -1210,10 +1219,13 @@ class Glm4MoeForCausalLM(nn.Module):
                     # Mark as expert weight regardless of whether we can process it
                     is_expert_weight = True
 
-                    name = name.replace(weight_name, param_name)
-                    if name not in params_dict:
+                    resolved_name = resolve_expert_param_name(
+                        name.replace(weight_name, param_name), params_dict
+                    )
+                    if resolved_name is None:
                         # Expert weight not on this rank, will be skipped below
                         continue
+                    name = resolved_name
 
                     param = params_dict[name]
                     weight_loader = param.weight_loader

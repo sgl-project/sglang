@@ -436,6 +436,62 @@ def _declared_fused_mappings():
     return entries
 
 
+class TestGlmVisionIgnoreNames(CustomTestCase):
+    """GLM-4.1V/4.5V/4.6V ignore lists name the modules as transformers does
+    (cyankiwi/GLM-4.6V-Flash-AWQ-4bit, cyankiwi/GLM-4.6V-AWQ-4bit) or as SGLang
+    does (zai-org/GLM-4.6V-FP8). Both must reach the module SGLang builds."""
+
+    @staticmethod
+    def _ignored(model_class, ignore):
+        quant_config = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "config_groups": {"group_0": {**WNA16_GROUP, "targets": ["Linear"]}},
+                "ignore": ignore,
+            }
+        )
+        quant_config.apply_weight_name_mapper(model_class.hf_to_sglang_mapper)
+        return lambda name: (
+            quant_config.get_scheme_dict(torch.nn.Linear(1, 1), name) is None
+        )
+
+    def test_ignored_modules_stay_unquantized(self):
+        from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
+        from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
+
+        vision = ("attn.proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+        for model_class, text in (
+            (Glm4vForConditionalGeneration, "model"),
+            (Glm4vMoeForConditionalGeneration, "language_model"),
+        ):
+            shared = [
+                f"layers.1.mlp.shared_experts.{proj}"
+                for proj in ("gate_proj", "up_proj", "down_proj")
+            ]
+            transformers_names = [
+                *(f"model.visual.blocks.0.{name}" for name in ("attn.qkv", *vision)),
+                *(f"model.language_model.{name}" for name in shared),
+            ]
+            sglang_names = [
+                *(f"visual.blocks.0.{name}" for name in ("attn.qkv_proj", *vision)),
+                *(f"model.{name}" for name in shared),
+            ]
+            for ignore in (transformers_names, sglang_names):
+                with self.subTest(model=model_class.__name__, ignore=ignore[0]):
+                    ignored = self._ignored(model_class, ignore)
+                    for name in (
+                        "visual.blocks.0.attn.qkv_proj",
+                        "visual.blocks.0.attn.proj",
+                        "visual.blocks.0.mlp.gate_up_proj",
+                        "visual.blocks.0.mlp.down_proj",
+                        f"{text}.layers.1.mlp.shared_experts.gate_up_proj",
+                        f"{text}.layers.1.mlp.shared_experts.down_proj",
+                    ):
+                        self.assertTrue(ignored(name), name)
+                    self.assertFalse(ignored(f"{text}.layers.1.self_attn.qkv_proj"))
+
+
 class TestDeclaredFusedMappingSweep(CustomTestCase):
     """Every model's declared fusion resolves ignore lists and schemes the same way."""
 
