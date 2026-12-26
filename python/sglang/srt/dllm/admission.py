@@ -43,7 +43,7 @@ class DllmAdmission:
             min(remaining, CLIP_MAX_NEW_TOKENS)
         )
 
-    def _incoming_block(self, req: Req) -> BlockConstraint:
+    def incoming_block(self, req: Req) -> BlockConstraint:
         # A host hit can move the prefix under the adder's temporary pin.
         # Synthetic masks cover output positions already priced in the span.
         width, end = self._width, None
@@ -70,7 +70,7 @@ class DllmAdmission:
             req,
             has_chunked_req=True,
             truncation_align_size=truncation_align_size,
-            block=self._incoming_block(req),
+            block=self.incoming_block(req),
             match=match,
         )
 

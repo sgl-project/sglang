@@ -98,16 +98,19 @@ class SchedulerDllmMixin:
 
         can_run_list = adder.can_run_list
         if not can_run_list:
+            # Preempted requests are released already, admitted or not.
+            self._update_state_for_batch(adder)
             return None
 
-        # Record metrics and update state
+        # Record metrics
         set_time_batch(can_run_list, "set_forward_entry_time")
-        self._update_state_for_batch(adder)
 
         # Create and prepare batch
         new_batch = self._create_dllm_batch(
             can_run_list, forward_mode, adder=adder, running_batch=running_batch
         )
+        # Once the batch holds its memory (`Scheduler.requeue_preempted`).
+        self._update_state_for_batch(adder)
         return new_batch
 
     def process_batch_result_dllm(
@@ -325,6 +328,7 @@ class SchedulerDllmMixin:
             block_tokens=block_quota(
                 self.dllm_config, input_tokens=self.max_prefill_tokens - mixed_tokens
             ),
+            can_requeue=self.can_requeue_preempted,
         )
 
     def _process_dllm_batches(
@@ -444,9 +448,7 @@ class SchedulerDllmMixin:
     def _update_state_for_batch(self: Scheduler, adder: PrefillAdder) -> None:
         """Update state for the batch."""
 
-        if adder.preempt_list:
-            for req in adder.preempt_list:
-                self._add_request_to_queue(req)
+        self.requeue_preempted(adder)
 
     def _create_dllm_batch(
         self: Scheduler,
@@ -496,21 +498,45 @@ class SchedulerDllmMixin:
         ) as scan:
             for req in reqs:
                 with scan.match(req) as scope:
-                    held = sum(r.kv.holds_kv for r in adder.can_run_list)
+                    running_bs = len(running_batch.reqs)
+                    num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+                    num_held_rows += int(req.kv.holds_kv)
+                    if self.enable_priority_preemption and adder.preempts_by_demand:
+                        running_batch.batch_is_full = False
                     if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                        len(running_batch.reqs),
-                        num_held_rows=held + int(req.kv.holds_kv),
+                        running_bs, num_held_rows=num_held_rows
                     ):
                         running_batch.batch_is_full = True
-                    if running_batch.batch_is_full and (
-                        not self.enable_priority_preemption
-                        or not adder.preempt_to_schedule(req, self.request_retirer)
-                    ):
-                        if self._only_parked_dllm_rows(adder, running_batch):
-                            unschedulable = (
-                                req,
-                                "No pending work can free a request row for this dLLM request.",
+                    min_victims = 0
+                    if running_batch.batch_is_full:
+                        if not self.enable_priority_preemption or not (
+                            adder.preempt_before_matching(req, self.request_retirer)
+                        ):
+                            if self._only_parked_dllm_rows(adder, running_batch):
+                                unschedulable = (
+                                    req,
+                                    "No pending work can free a request row for this dLLM request.",
+                                )
+                            break
+                        min_victims = (
+                            self.victims_for_a_row(
+                                running_bs,
+                                len(adder.can_run_list),
+                                num_held_rows=num_held_rows,
                             )
+                            if adder.preempts_by_demand
+                            else 1
+                        )
+                    if self.enable_priority_preemption and not (
+                        adder.preempt_after_matching(
+                            req,
+                            self.request_retirer,
+                            min_victims=min_victims,
+                            has_chunked_req=True,
+                            truncation_align_size=self.truncation_align_size,
+                            block=admission.incoming_block(req),
+                        )
+                    ):
                         break
 
                     outcome = admission.add_incoming(

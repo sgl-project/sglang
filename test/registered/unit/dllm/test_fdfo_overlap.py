@@ -77,6 +77,7 @@ class TestFdfoOverlap(CustomTestCase):
         self.scheduler.token_to_kv_pool_allocator = Mock()
         self.scheduler.output_streamer = Mock()
         self.scheduler.request_retirer = Mock()
+        self.scheduler.requeue_preempted = Mock()
         self.scheduler.stash_chunked_request = Mock()
         self.manager = DllmManager(self.config, self.scheduler._abort_dllm_req)
         self.scheduler.dllm_manager = self.manager

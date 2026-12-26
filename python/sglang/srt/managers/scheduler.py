@@ -362,6 +362,7 @@ from sglang.srt.managers.scheduler_components.post_capture_transient import (
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    preemptible,
 )
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
@@ -1888,13 +1889,9 @@ class Scheduler(
 
     def init_priority_preemption(self):
         # NOTE: preemption is enabled by default for priority scheduling.
-        # TODO(ch-wan): a unified pool admits by pricing demands, and preemption
-        # does not yet ask admission itself whether its victims make room; it
-        # stays off there until it does.
         self.enable_priority_preemption = (
             self.enable_priority_scheduling
             and not get_schedule().disable_priority_preemption
-            and not get_memory().enable_unified_memory
         )
 
     def init_new_token_ratio_tracker(self):
@@ -4808,6 +4805,63 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def can_requeue_preempted(
+        self, preempted: Sequence[Req], admitted: Sequence[Req]
+    ) -> bool:
+        """Whether `_abort_on_queued_limit` lets every one of ``preempted`` back
+        into the waiting queue once the ``admitted`` requests have left it. May
+        refuse more than it must when several requests share a rid."""
+        # Only this queue has a limit.
+        if (
+            self.max_queued_requests is None
+            or self.disaggregation_mode != DisaggregationMode.NULL
+        ):
+            return True
+        num_leaving = sum(r in self.waiting_queue for r in admitted)
+        overflow = (
+            len(self.waiting_queue)
+            - num_leaving
+            + len(preempted)
+            - self.max_queued_requests
+        )
+        if overflow <= 0 or not preempted:
+            return True
+        # A full queue gives up its least preferred request to a preferred one,
+        # so each request over the limit needs a waiting one below all preempted.
+        direction = 1 if self.schedule_low_priority_values_first else -1
+        least_preferred = max(direction * r.priority for r in preempted)
+        leaving = set(admitted)
+        outranked = sorted(
+            (
+                r
+                for r in self.waiting_queue
+                if r not in leaving and direction * r.priority > least_preferred
+            ),
+            key=lambda r: (direction * r.priority, r.time_stats.wait_queue_entry_time),
+            reverse=True,
+        )
+        if len(outranked) < overflow:
+            return False
+        # Evicting a request also refuses the incoming one if they share a rid.
+        evicted_rids = {r.rid for r in outranked[:overflow]}
+        return evicted_rids.isdisjoint(r.rid for r in preempted)
+
+    def requeue_preempted(self, adder: PrefillAdder) -> None:
+        """Requeue the requests a prefill pass preempted, and abort the ones it
+        could not resume. A batch calls this once it holds its memory
+        (`prepare_for_extend`): queueing may start a prefetch that takes the
+        memory the victims gave back."""
+        for req in adder.preempt_list:
+            self._add_request_to_queue(req, is_retracted=True)
+        # 503: nothing resumes the request (no KV backup, no recompute).
+        if adder.preempt_aborted and self.metrics_reporter.enable_metrics:
+            self.metrics_reporter.metrics_collector.increment_retraction_aborts(
+                len(adder.preempt_aborted)
+            )
+        for req in adder.preempt_aborted:
+            # Preemption recorded the reason.
+            self.request_retirer.abort_retracted(req, reason=req.to_finish)
+
     def _add_request_to_queue(
         self,
         req: Req,
@@ -5500,14 +5554,15 @@ class Scheduler(
             return sum(self._holds_or_borrows_req_row(req) for req in tracked)
         return sum(self._holds_or_borrows_req_row(req) for req in self.waiting_queue)
 
-    def get_num_allocatable_reqs(
+    def _row_budgets(
         self,
         running_bs: int,
-        beam_width: Optional[int] = None,
         running_batch: Optional[ScheduleBatch] = None,
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
-    ) -> int:
+    ) -> Tuple[int, int]:
+        """The requests the microbatch takes, and the request rows the counted
+        requests may occupy, beside ``running_bs`` running requests."""
         slot_budget = self.get_admission_cap() - running_bs
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
@@ -5521,12 +5576,53 @@ class Scheduler(
             - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
             0,
         )
+        return slot_budget, row_budget
+
+    def get_num_allocatable_reqs(
+        self,
+        running_bs: int,
+        beam_width: Optional[int] = None,
+        running_batch: Optional[ScheduleBatch] = None,
+        num_held_rows: int = 0,
+        admitted_reqs: Sequence[Req] = (),
+    ) -> int:
+        slot_budget, row_budget = self._row_budgets(
+            running_bs, running_batch, num_held_rows, admitted_reqs
+        )
         res = min(slot_budget, row_budget)
         if beam_width is not None:
             # A beam candidate owns beam_width rows once decoding.
             res = min(res, row_budget // beam_width)
 
         return res
+
+    def victims_for_a_row(
+        self,
+        running_bs: int,
+        num_admitted: int,
+        beam_width: Optional[int] = None,
+        running_batch: Optional[ScheduleBatch] = None,
+        num_held_rows: int = 0,
+        admitted_reqs: Sequence[Req] = (),
+    ) -> int:
+        """How many running requests must leave, each giving its row back,
+        before one more request joins the ``num_admitted`` of this pass; more
+        than ``running_bs`` when no number does. Unlike the row gate, which
+        prices every request at the candidate's beam width, only the candidate
+        takes ``beam_width`` rows here, so a beam candidate that the free rows
+        seat needs no one to leave."""
+        for leaving in range(running_bs + 1):
+            pp_budget, row_budget = self._row_budgets(
+                running_bs - leaving,
+                running_batch,
+                num_held_rows + leaving,
+                admitted_reqs,
+            )
+            if num_admitted < pp_budget and num_admitted + (beam_width or 1) <= (
+                row_budget
+            ):
+                return leaving
+        return running_bs + 1
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
@@ -5571,6 +5667,7 @@ class Scheduler(
         can_run_list: List[Req],
         running_batch: ScheduleBatch,
         adder: PrefillAdder,
+        num_rejoining: int = 0,
     ) -> None:
         if not self.log_schedule_decisions:
             return
@@ -5579,7 +5676,7 @@ class Scheduler(
         # KV budget this pass saw: free now plus what eviction could reclaim.
         pool_stats = self.pool_stats_observer.get_pool_stats()
         counters = (
-            len(self.waiting_queue),
+            len(self.waiting_queue) + num_rejoining,
             len(running_batch.reqs),
             len(adder.preempt_list),
             pool_stats.full_available_size,
@@ -5628,6 +5725,27 @@ class Scheduler(
                 break
             pending += prefill_work(self.tree_cache, req)
         return min(pending, budget)
+
+    def _full_pass_admits_no_one(self, running_batch: ScheduleBatch) -> bool:
+        """Whether a unified pass with no free row can admit no one: no waiting
+        request outranks a running one by enough or borrows a parked row."""
+        if not self.enable_unified_memory:
+            return False
+        direction = 1 if self.schedule_low_priority_values_first else -1
+        reach = max(
+            (direction * r.priority for r in running_batch.reqs if preemptible(r)),
+            default=-math.inf,
+        )
+        reach -= self.priority_scheduling_preemption_threshold
+        return all(
+            not self._borrows_parked_row(r) and direction * r.priority >= reach
+            for r in self.waiting_queue
+        )
+
+    def _borrows_parked_row(self, req: Req) -> bool:
+        return isinstance(
+            self.tree_cache, UnifiedRadixCache
+        ) and self.tree_cache.session.will_lend_record(req)
 
     def _get_new_batch_prefill_raw(
         self,
@@ -5793,6 +5911,14 @@ class Scheduler(
         ):
             running_batch.batch_is_full = True
             return False
+
+        if (
+            num_allocatable_reqs <= 0
+            and self.chunked_req is None
+            and self._full_pass_admits_no_one(running_batch)
+        ):
+            running_batch.batch_is_full = True
+            return False
         return True
 
     def _create_prefill_adder(
@@ -5838,6 +5964,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            can_requeue=self.can_requeue_preempted,
         )
 
     def _prefill_running_loras(
@@ -5912,6 +6039,9 @@ class Scheduler(
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
+            if self.enable_priority_preemption and adder.preempts_by_demand:
+                # An earlier release may have freed more rows than were taken since.
+                running_batch.batch_is_full = False
             if not self._has_prefill_slot(
                 req=req, adder=adder, running_batch=running_batch
             ):
@@ -5922,11 +6052,22 @@ class Scheduler(
                     continue
                 running_batch.batch_is_full = True
 
+            min_victims = 0
             if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
+                if (
+                    not self.enable_priority_preemption
+                    or not adder.preempt_before_matching(req, self.request_retirer)
                 ):
                     break
+                # A demand-priced pool releases at least the rows it is short of.
+                min_victims = (
+                    self.victims_for_a_row(
+                        num_admitted=len(adder.counted_reqs),
+                        **self._row_gate_args(req, adder, running_batch),
+                    )
+                    if adder.preempts_by_demand
+                    else 1
+                )
 
             if (
                 self.enable_hicache_storage
@@ -5957,6 +6098,14 @@ class Scheduler(
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
+                if self.enable_priority_preemption and not adder.preempt_after_matching(
+                    req,
+                    self.request_retirer,
+                    min_victims=min_victims,
+                    has_chunked_req=(self.chunked_req is not None),
+                    truncation_align_size=self.truncation_align_size,
+                ):
+                    break
 
                 outcome = adder.add_one_req(
                     req,
@@ -6034,22 +6183,27 @@ class Scheduler(
             )
         )
 
-    def _has_prefill_slot(
-        self, *, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch
-    ) -> bool:
-        running_bs = len(running_batch.reqs)
-        candidate_beam_width = (
-            req.beam_group.beam_width if req.beam_group is not None else None
-        )
+    def _row_gate_args(
+        self, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> dict:
+        """The row gate's inputs for ``req``."""
         counted_reqs = adder.counted_reqs
         num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
+        # A session turn borrows its parked row, so preempt no one for one.
         num_held_rows += self._holds_or_borrows_req_row(req)
-        return len(counted_reqs) < self.get_num_allocatable_reqs(
-            running_bs,
-            candidate_beam_width,
+        return dict(
+            running_bs=len(running_batch.reqs),
+            beam_width=req.beam_group.beam_width if req.beam_group is not None else None,
             running_batch=running_batch,
             num_held_rows=num_held_rows,
             admitted_reqs=counted_reqs,
+        )
+
+    def _has_prefill_slot(
+        self, *, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> bool:
+        return len(adder.counted_reqs) < self.get_num_allocatable_reqs(
+            **self._row_gate_args(req, adder, running_batch)
         )
 
     def _prefetch_ready(self, req: Req) -> bool:
@@ -6084,8 +6238,7 @@ class Scheduler(
         if len(can_run_list) == 0:
             # Preemption already released these requests; requeue them even
             # though the request they made room for was not admitted.
-            for req in adder.preempt_list:
-                self._add_request_to_queue(req)
+            self.requeue_preempted(adder)
             # Empty passes are the key signal for head-of-line blocking.
             self._maybe_log_schedule_decision(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
@@ -6109,13 +6262,13 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
-        if adder.preempt_list:
-            for req in adder.preempt_list:
-                self._add_request_to_queue(req)
 
-        # After the re-queue, so #left-in-queue is what the next pass sees.
+        # Count the preempted requests that rejoin the queue in #left-in-queue.
         self._maybe_log_schedule_decision(
-            can_run_list=can_run_list, running_batch=running_batch, adder=adder
+            can_run_list=can_run_list,
+            running_batch=running_batch,
+            adder=adder,
+            num_rejoining=len(adder.preempt_list),
         )
 
         set_time_batch(can_run_list, "set_forward_entry_time")
@@ -6165,6 +6318,8 @@ class Scheduler(
             )
 
         new_batch.prepare_for_extend()
+        # Queueing may start a prefetch that needs the memory freed for the batch.
+        self.requeue_preempted(adder)
         self.sampling_params_pool.admit(new_batch.reqs)
 
         protect_prefill_windows(

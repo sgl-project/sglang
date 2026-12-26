@@ -1,8 +1,11 @@
 import asyncio
+import json
 import os
 import re
 import unittest
 from typing import Any, List, Optional, Tuple
+
+import aiohttp
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -13,11 +16,12 @@ from sglang.test.test_utils import (
     STDERR_FILENAME,
     STDOUT_FILENAME,
     CustomTestCase,
+    is_in_amd_ci,
     popen_launch_server,
     send_concurrent_generate_requests_with_custom_params,
 )
 
-register_cuda_ci(est_time=155, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=230, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=195, suite="extra-a-test-1-gpu-small-amd")
 
 
@@ -420,6 +424,97 @@ def _verify_genereate_responses(
         e2e_latencies.append(
             got_json["meta_info"]["e2e_latency"] if got_status == 200 else None
         )
+
+
+@unittest.skipIf(is_in_amd_ci(), "Not validated on AMD.")
+class TestPrioritySchedulingUnifiedMemory(
+    TestPrioritySchedulingMultipleRunningRequests
+):
+    """A smoke test of preemption on a unified memory pool: the requests of
+    the inherited cases all complete. Their order, and which of them were
+    preempted, is not checked here; the unit tests of the admission check
+    cover that."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = "google/gemma-4-E2B-it"
+        cls.base_url = DEFAULT_URL_FOR_TEST
+
+        cls.stdout = open(STDOUT_FILENAME, "w")
+        cls.stderr = open(STDERR_FILENAME, "w")
+
+        cls.process = popen_launch_server(
+            cls.model,
+            cls.base_url,
+            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            other_args=(
+                "--enable-unified-memory",
+                "--attention-backend",
+                "triton",
+                "--mem-fraction-static",
+                "0.55",
+                "--max-running-requests",
+                "2",
+                "--max-queued-requests",
+                "3",
+                "--enable-priority-scheduling",
+            ),
+            return_stdout_stderr=(cls.stdout, cls.stderr),
+        )
+
+    def test_a_high_priority_request_retracts_a_running_one_that_then_resumes(self):
+        """With both running slots held by long low-priority requests, a short
+        high-priority one preempts at least one of them, and every victim
+        resumes and decodes the full length it asked for."""
+        low_tokens, high_tokens = 3000, 16
+
+        async def run():
+            both_decoding = asyncio.Event()
+            started = 0
+
+            async def generate(priority, max_new_tokens, stream):
+                nonlocal started
+                payload = {
+                    "text": "Count upward from one, one number per line:",
+                    "priority": priority,
+                    "stream": True,
+                    "sampling_params": {
+                        "temperature": 0,
+                        "max_new_tokens": max_new_tokens,
+                        "ignore_eos": True,
+                    },
+                }
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(
+                        f"{self.base_url}/generate", json=payload
+                    ) as response:
+                        self.assertEqual(response.status, 200)
+                        last, first = None, True
+                        async for line in response.content:
+                            line = line.decode().strip()
+                            if not line.startswith("data:") or line.endswith("[DONE]"):
+                                continue
+                            last = json.loads(line[len("data:") :])
+                            if first and stream:
+                                first = False
+                                started += 1
+                                if started == 2:
+                                    both_decoding.set()
+                        return last["meta_info"]
+
+            lows = [
+                asyncio.create_task(generate(0, low_tokens, True)) for _ in range(2)
+            ]
+            await asyncio.wait_for(both_decoding.wait(), timeout=120)
+            high = await generate(100, high_tokens, False)
+            return high, [await task for task in lows]
+
+        high, lows = asyncio.run(run())
+
+        self.assertEqual(high["completion_tokens"], high_tokens)
+        self.assertGreaterEqual(sum(m["num_retractions"] for m in lows), 1)
+        for meta in lows:
+            self.assertEqual(meta["completion_tokens"], low_tokens)
 
 
 def _verify_max_running_requests_and_max_queued_request_validation(
