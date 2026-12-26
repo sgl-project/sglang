@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
 from copy import copy
 from typing import Any
@@ -94,10 +95,18 @@ class RealtimeSession:
 class RealtimeSessionCache:
     """lru cache that binds incoming chunks to persistent realtime sessions"""
 
-    def __init__(self, max_sessions: int = 64, max_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        max_sessions: int = 64,
+        max_bytes: int | None = None,
+        *,
+        action_idle_timeout_s: float | None = None,
+    ) -> None:
         if max_sessions < 1 or (max_bytes is not None and max_bytes <= 0):
             raise ValueError("Session limits must be positive")
         self.max_bytes = max_bytes
+        self._action_idle_timeout_s = action_idle_timeout_s
+        self._expires_at: dict[str, float] = {}
         self._sizes = {}
         self.max_sessions = max_sessions
         self._sessions: OrderedDict[str, RealtimeSession] = OrderedDict()
@@ -116,17 +125,35 @@ class RealtimeSessionCache:
                 e,
             )
 
-    def release(self, session_id: str) -> bool:
+    def _remove_session(self, session_id: str) -> bool:
+        self._expires_at.pop(session_id, None)
         self._sizes.pop(session_id, None)
         session = self._sessions.pop(session_id, None)
-        released = session is not None
         self._dispose_session(session_id, session)
+        return session is not None
+
+    def expire_actions(self, ids: list[str]) -> int:
+        """Apply the leader's eviction list without logging each ID on every rank."""
+        return sum(self._remove_session(key) for key in ids)
+
+    def release(self, session_id: str) -> bool:
+        released = self._remove_session(session_id)
         logger.info(
             "Realtime session release: session_id=%s released=%s",
             session_id,
             released,
         )
         return released
+
+    def next_action_expiry(self) -> float | None:
+        return min(self._expires_at.values(), default=None)
+
+    def expired_actions(self, now: float, queued: set[str]) -> list[str]:
+        return [
+            key
+            for key, due in self._expires_at.items()
+            if due <= now and key not in queued
+        ]
 
     def attach(self, req: Any) -> None:
         session_id = RealtimeSession.resolve_session_id(req)
@@ -175,6 +202,10 @@ class RealtimeSessionCache:
         ):
             raise ValueError("Action batch exceeds the retained session budget")
 
+        timeout = self._action_idle_timeout_s
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
+            self._expires_at.update(dict.fromkeys(entries, deadline))
         for session_id, (session, size) in entries.items():
             self._sessions[session_id] = session
             self._sizes[session_id] = size
@@ -186,6 +217,7 @@ class RealtimeSessionCache:
             self.max_bytes is not None and sum(self._sizes.values()) > self.max_bytes
         ):
             stale_session_id, stale_session = self._sessions.popitem(last=False)
+            self._expires_at.pop(stale_session_id, None)
             self._sizes.pop(stale_session_id, None)
             self._dispose_session(stale_session_id, stale_session)
             logger.debug("Evicted stale realtime session cache: %s", stale_session_id)

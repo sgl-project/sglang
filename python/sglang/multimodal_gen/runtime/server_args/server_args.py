@@ -270,6 +270,7 @@ class ServerArgs(DisaggServerArgsMixin):
     served_model_name: str | None = None
 
     action_session_gpu_budget_mib: int | None = None
+    action_session_idle_timeout_s: float | None = None
 
     # Model backend (sglang native or diffusers)
     backend: Backend = Backend.AUTO
@@ -732,6 +733,13 @@ class ServerArgs(DisaggServerArgsMixin):
             or self.action_session_gpu_budget_mib < 1
         ):
             raise ValueError("action_session_gpu_budget_mib must be positive")
+        ttl = self.action_session_idle_timeout_s
+        if ttl is not None and (
+            type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl <= 0
+        ):
+            raise ValueError(
+                "action_session_idle_timeout_s must be finite and positive"
+            )
         validate_env_values()
         self._validate_scheduler_rpc_timeout()
         timeout = self.http_graceful_shutdown_timeout
@@ -2469,6 +2477,12 @@ class ServerArgs(DisaggServerArgsMixin):
             type=int,
             default=None,
             help="Per-worker budget in MiB for retained action session tensors.",
+        )
+        parser.add_argument(
+            "--action-session-idle-timeout-s",
+            type=float,
+            default=None,
+            help="Expire idle action sessions after this many seconds (default: disabled).",
         )
         # Model and path configuration
         parser.add_argument(

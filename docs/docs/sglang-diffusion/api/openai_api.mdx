@@ -565,6 +565,13 @@ Each worker retains up to 32 sessions, evicting the least recently used first.
 not transient inference allocations. A failed worker forward does not advance
 the episode. Start a new episode after eviction or a worker restart.
 
+Set `--action-session-idle-timeout-s` to a positive number of seconds to
+expire idle action sessions. The timeout is disabled by default. It starts
+after each successful commit. Failed requests do not renew it. A continuation
+already in the scheduler queue keeps its history while waiting for execution.
+The worker checks for expiry between batches and while idle, so a long-running
+batch can delay cleanup. Reusing an evicted ID starts with empty history.
+
 ### LoRA Management
 
 A generation request can choose its own LoRA adapters with the `lora` field, without changing the adapters other requests get. The admin endpoints below set the server's own adapters, which every request without a `lora` field uses.
