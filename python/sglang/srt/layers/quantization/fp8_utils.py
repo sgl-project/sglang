@@ -3395,17 +3395,29 @@ def apply_fp8_linear_deterministic(
     weight_scale: torch.Tensor,
     input_scale: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
+    *,
+    pre_quant_output_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Static FP8 linear with one reduction schedule across batch sizes."""
     output_shape = [*input.shape[:-1], weight.shape[1]]
     input_2d = input.reshape(-1, input.shape[-1]).contiguous()
-    qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
+    if input_2d.dtype == torch.float8_e4m3fn:
+        if pre_quant_output_dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                "prequantized FP8 deterministic linear requires an explicit "
+                "BF16 or FP16 output dtype"
+            )
+        qinput, x_scale = input_2d, input_scale
+        output_dtype = pre_quant_output_dtype
+    else:
+        qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
+        output_dtype = input.dtype
     output = _triton_scaled_mm_deterministic(
         qinput=qinput,
         weight=weight,
         x_scale=x_scale,
         weight_scale=weight_scale,
-        output_dtype=input.dtype,
+        output_dtype=output_dtype,
         bias=bias,
     )
     return output.view(*output_shape)

@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -255,6 +256,380 @@ class TestGdnPrefillLayout(unittest.TestCase):
             is_rms_norm=True,
         )
         torch.testing.assert_close(actual[-n * num_v_heads :], expected, rtol=0, atol=0)
+
+    def _assert_fp8_bit_exact(self, actual: torch.Tensor, expected: torch.Tensor):
+        self.assertEqual(actual.dtype, torch.float8_e4m3fn)
+        self.assertEqual(expected.dtype, torch.float8_e4m3fn)
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertTrue(
+            torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        )
+
+    @unittest.skipIf(
+        not is_cuda() or torch.cuda.get_device_capability() < (8, 9),
+        "Static FP8 gated RMSNorm requires CUDA SM89+",
+    )
+    def test_strided_gate_static_fp8_matches_two_step_reference(self):
+        from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
+
+        torch.manual_seed(0)
+        scale = torch.tensor(0.0322265625, dtype=torch.float32, device="cuda")
+
+        # Short tails, chunk boundaries, and Qwen3.8-27B 48x128 non-contiguous views.
+        for tokens in (0, 1, 7, 17, 129, 257, 2048):
+            for dtype in (torch.bfloat16, torch.float16):
+                if tokens > 129 and dtype == torch.float16:
+                    continue
+                with self.subTest(tokens=tokens, dtype=dtype):
+                    num_qk, num_v, head_dim = 16, 48, 128
+                    qkv_dim = (2 * num_qk + num_v) * head_dim
+                    v_dim = num_v * head_dim
+                    qkvz = (
+                        torch.randn(tokens, qkv_dim + v_dim, dtype=dtype, device="cuda")
+                        * 4.0
+                    )
+                    ba = torch.randn(tokens, 2 * num_v, dtype=dtype, device="cuda")
+                    _, z, _, _ = qwen3_5_gdn_prefill_projection_views(
+                        qkvz, ba, num_qk, num_v, head_dim, head_dim
+                    )
+                    x = (
+                        torch.randn(
+                            tokens * num_v, head_dim, dtype=dtype, device="cuda"
+                        )
+                        * 4.0
+                    )
+                    if tokens > 0:
+                        x[0, 0] = 500.0
+                        x[0, 1] = -500.0
+                        x[0, 2] = 0.0
+                        x[0, 3] = -0.0
+                    weight = torch.randn(head_dim, dtype=dtype, device="cuda")
+
+                    actual = rms_norm_gated(
+                        x=x,
+                        weight=weight,
+                        bias=None,
+                        z=z,
+                        eps=1e-6,
+                        norm_before_gate=True,
+                        is_rms_norm=True,
+                        activation="swish",
+                        fp8_scale=scale,
+                    )
+                    if tokens == 0:
+                        self.assertEqual(actual.shape, (0, head_dim))
+                        self.assertEqual(actual.dtype, torch.float8_e4m3fn)
+                        continue
+                    y_ref = rms_norm_gated(
+                        x=x,
+                        weight=weight,
+                        bias=None,
+                        z=z,
+                        eps=1e-6,
+                        norm_before_gate=True,
+                        is_rms_norm=True,
+                        activation="swish",
+                    )
+                    expected, _ = static_quant_fp8(
+                        y_ref.reshape(tokens, v_dim), scale, repeat_scale=False
+                    )
+                    self._assert_fp8_bit_exact(actual.reshape(tokens, v_dim), expected)
+
+        # Arbitrary non-contiguous head strides, activations, norm_before_gate, inv_scale, and 2D/None gate.
+        for norm_before_gate in (True, False):
+            for activation in ("swish", "silu", "sigmoid"):
+                with self.subTest(
+                    norm_before_gate=norm_before_gate, activation=activation
+                ):
+                    tokens, num_v, head_dim = 17, 12, 128
+                    z_strided = torch.randn(
+                        tokens,
+                        num_v,
+                        head_dim + 32,
+                        dtype=torch.bfloat16,
+                        device="cuda",
+                    )[..., :head_dim]
+                    self.assertNotEqual(z_strided.stride(1), head_dim)
+                    x = torch.randn(
+                        tokens * num_v, head_dim, dtype=torch.bfloat16, device="cuda"
+                    )
+                    weight = torch.randn(head_dim, dtype=torch.bfloat16, device="cuda")
+                    y_ref = rms_norm_gated(
+                        x=x,
+                        weight=weight,
+                        bias=None,
+                        z=z_strided,
+                        eps=1e-6,
+                        norm_before_gate=norm_before_gate,
+                        is_rms_norm=True,
+                        activation=activation,
+                    )
+                    expected, _ = static_quant_fp8(y_ref, scale, repeat_scale=False)
+                    actual = rms_norm_gated(
+                        x=x,
+                        weight=weight,
+                        bias=None,
+                        z=z_strided,
+                        eps=1e-6,
+                        norm_before_gate=norm_before_gate,
+                        is_rms_norm=True,
+                        activation=activation,
+                        fp8_scale=scale,
+                    )
+                    self._assert_fp8_bit_exact(actual, expected)
+
+                    inv_scale = (1.0 / scale).contiguous()
+                    actual_inv = rms_norm_gated(
+                        x=x,
+                        weight=weight,
+                        bias=None,
+                        z=z_strided,
+                        eps=1e-6,
+                        norm_before_gate=norm_before_gate,
+                        is_rms_norm=True,
+                        activation=activation,
+                        fp8_scale=inv_scale,
+                        inv_scale=True,
+                    )
+                    self._assert_fp8_bit_exact(actual_inv, expected)
+
+        # 2D contiguous z path (used in decode/verify) and z=None.
+        for z_2d in (
+            torch.randn(129 * 12, 128, dtype=torch.bfloat16, device="cuda"),
+            None,
+        ):
+            x = torch.randn(129 * 12, 128, dtype=torch.bfloat16, device="cuda") * 3.0
+            weight = torch.randn(128, dtype=torch.bfloat16, device="cuda")
+            y_ref = rms_norm_gated(
+                x=x, weight=weight, bias=None, z=z_2d, eps=1e-6, is_rms_norm=True
+            )
+            expected, _ = static_quant_fp8(y_ref, scale, repeat_scale=False)
+            actual = rms_norm_gated(
+                x=x,
+                weight=weight,
+                bias=None,
+                z=z_2d,
+                eps=1e-6,
+                is_rms_norm=True,
+                fp8_scale=scale,
+            )
+            self._assert_fp8_bit_exact(actual, expected)
+
+    @unittest.skipIf(
+        not is_cuda() or torch.cuda.get_device_capability() < (8, 9),
+        "Static FP8 gated RMSNorm requires CUDA SM89+",
+    )
+    def test_strided_gate_static_fp8_rows_past_int32_offset(self):
+        from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
+
+        torch.manual_seed(0)
+        num_qk_heads, num_v_heads, head_dim = 16, 32, 128
+        width = 2 * (num_qk_heads + num_v_heads) * head_dim
+        tokens = 2**31 // width + 2
+        required = tokens * (width + 2 * num_v_heads + 2 * num_v_heads * head_dim) * 2
+        if torch.cuda.mem_get_info()[0] < required + (1 << 30):
+            self.skipTest("Requires about 8 GiB of free GPU memory")
+        qkvz = torch.randn(tokens, width, dtype=torch.bfloat16, device="cuda")
+        ba = torch.randn(tokens, 2 * num_v_heads, dtype=torch.bfloat16, device="cuda")
+        _, z, _, _ = qwen3_5_gdn_prefill_projection_views(
+            qkvz, ba, num_qk_heads, num_v_heads, head_dim, head_dim
+        )
+        x = torch.randn(
+            tokens * num_v_heads, head_dim, dtype=torch.bfloat16, device="cuda"
+        )
+        weight = torch.randn(head_dim, dtype=torch.bfloat16, device="cuda")
+        scale = torch.tensor(0.05, dtype=torch.float32, device="cuda")
+        actual = rms_norm_gated(
+            x=x,
+            weight=weight,
+            bias=None,
+            z=z,
+            norm_before_gate=True,
+            is_rms_norm=True,
+            fp8_scale=scale,
+        )
+        n = 2048
+        y_tail = rms_norm_gated(
+            x=x[-n * num_v_heads :],
+            weight=weight,
+            bias=None,
+            z=z[-n:],
+            norm_before_gate=True,
+            is_rms_norm=True,
+        )
+        expected, _ = static_quant_fp8(y_tail, scale, repeat_scale=False)
+        self._assert_fp8_bit_exact(actual[-n * num_v_heads :], expected)
+
+    @unittest.skipIf(
+        not is_cuda() or torch.cuda.get_device_capability() < (8, 9),
+        "Static FP8 gated RMSNorm requires CUDA SM89+",
+    )
+    def test_strided_gate_static_fp8_cuda_graph_and_out_proj_integration(self):
+        from sglang.srt.layers.quantization.fp8_utils import (
+            apply_fp8_linear,
+            apply_fp8_linear_bmm_flashinfer,
+            flashinfer_per_tensor_fp8_supported,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp8Config,
+            ModelOptFp8LinearMethod,
+        )
+        from sglang.srt.models.qwen3_5 import _static_fp8_input_scale
+
+        torch.manual_seed(0)
+        tokens, num_qk, num_v, head_dim, hidden = 129, 16, 48, 128, 5120
+        qkv_dim = (2 * num_qk + num_v) * head_dim
+        v_dim = num_v * head_dim
+
+        qkvz = torch.randn(tokens, qkv_dim + v_dim, dtype=torch.bfloat16, device="cuda")
+        ba = torch.randn(tokens, 2 * num_v, dtype=torch.bfloat16, device="cuda")
+        _, z, _, _ = qwen3_5_gdn_prefill_projection_views(
+            qkvz, ba, num_qk, num_v, head_dim, head_dim
+        )
+        x = torch.randn(tokens * num_v, head_dim, dtype=torch.bfloat16, device="cuda")
+        norm_weight = torch.randn(head_dim, dtype=torch.bfloat16, device="cuda")
+
+        # Build a ModelOpt static per-tensor FP8 linear module mirroring GDN out_proj.
+        method = ModelOptFp8LinearMethod(
+            ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+        )
+        linear = torch.nn.Module()
+        linear.quant_method = method
+        linear.orig_dtype = torch.bfloat16
+        linear.weight = torch.nn.Parameter(
+            torch.randn(hidden, v_dim, dtype=torch.bfloat16, device="cuda")
+            .to(torch.float8_e4m3fn)
+            .t(),
+            requires_grad=False,
+        )
+        linear.weight_scale = torch.nn.Parameter(
+            torch.tensor(0.05, dtype=torch.float32, device="cuda"),
+            requires_grad=False,
+        )
+        linear.input_scale = torch.nn.Parameter(
+            torch.tensor(0.0322265625, dtype=torch.float32, device="cuda"),
+            requires_grad=False,
+        )
+        linear.use_flashinfer_bmm = method._can_use_flashinfer_bmm(linear)
+
+        # Eligibility checks for _static_fp8_input_scale.
+        if not method.use_marlin:
+            resolved = _static_fp8_input_scale(linear, x, tokens)
+            self.assertIs(resolved, linear.input_scale)
+
+            # Wrong activation dtype -> ineligible.
+            self.assertIsNone(
+                _static_fp8_input_scale(linear, x.to(torch.float16), tokens)
+            )
+            # Non-scalar scale -> ineligible.
+            bad_linear = SimpleNamespace(
+                quant_method=method,
+                orig_dtype=torch.bfloat16,
+                input_scale=torch.ones(2, dtype=torch.float32, device="cuda"),
+            )
+            self.assertIsNone(_static_fp8_input_scale(bad_linear, x, tokens))
+            # Marlin -> ineligible.
+            marlin_method = ModelOptFp8LinearMethod(
+                ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+            )
+            marlin_method.use_marlin = True
+            marlin_method.use_sm120_fp8 = False
+            marlin_linear = SimpleNamespace(
+                quant_method=marlin_method,
+                orig_dtype=torch.bfloat16,
+                input_scale=linear.input_scale,
+            )
+            self.assertIsNone(_static_fp8_input_scale(marlin_linear, x, tokens))
+            # SM120 small-M -> ineligible so small-M GEMV/KDA path stays untouched.
+            sm120_method = ModelOptFp8LinearMethod(
+                ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+            )
+            sm120_method.use_marlin = False
+            sm120_method.use_sm120_fp8 = True
+            sm120_linear = SimpleNamespace(
+                quant_method=sm120_method,
+                orig_dtype=torch.bfloat16,
+                input_scale=linear.input_scale,
+            )
+            self.assertIsNone(_static_fp8_input_scale(sm120_linear, x, 8))
+            self.assertIs(
+                _static_fp8_input_scale(sm120_linear, x, 128), linear.input_scale
+            )
+
+        # Verify fused path skips static_quant_fp8 in out_proj and matches BF16 output bit-exact.
+        y_bf16 = rms_norm_gated(
+            x=x, weight=norm_weight, bias=None, z=z, eps=1e-6, is_rms_norm=True
+        ).reshape(tokens, v_dim)
+        out_ref = method.apply(linear, y_bf16)
+
+        with mock.patch(
+            "sglang.srt.layers.quantization.fp8_utils.static_quant_fp8",
+            side_effect=AssertionError("redundant static_quant_fp8 was called"),
+        ):
+            q_fused = rms_norm_gated(
+                x=x,
+                weight=norm_weight,
+                bias=None,
+                z=z,
+                eps=1e-6,
+                is_rms_norm=True,
+                fp8_scale=linear.input_scale,
+            ).reshape(tokens, v_dim)
+            out_fused = method.apply(linear, q_fused)
+        self.assertTrue(torch.equal(out_fused, out_ref))
+
+        # CUDA Graph capture and replay with in-place input mutation.
+        linear_fn = (
+            apply_fp8_linear_bmm_flashinfer
+            if flashinfer_per_tensor_fp8_supported()
+            else apply_fp8_linear
+        )
+        # Warmup before capture
+        _ = rms_norm_gated(
+            x=x,
+            weight=norm_weight,
+            bias=None,
+            z=z,
+            eps=1e-6,
+            is_rms_norm=True,
+            fp8_scale=linear.input_scale,
+        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            q_cg = rms_norm_gated(
+                x=x,
+                weight=norm_weight,
+                bias=None,
+                z=z,
+                eps=1e-6,
+                is_rms_norm=True,
+                fp8_scale=linear.input_scale,
+            ).reshape(tokens, v_dim)
+            out_cg = linear_fn(
+                q_cg,
+                linear.weight,
+                linear.weight_scale,
+                linear.input_scale,
+                pre_quant_output_dtype=torch.bfloat16,
+            )
+
+        x.normal_(0.0, 2.0)
+        qkvz.normal_(0.0, 2.0)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        y_ref2 = rms_norm_gated(
+            x=x, weight=norm_weight, bias=None, z=z, eps=1e-6, is_rms_norm=True
+        ).reshape(tokens, v_dim)
+        out_ref2 = linear_fn(
+            y_ref2,
+            linear.weight,
+            linear.weight_scale,
+            linear.input_scale,
+            pre_quant_output_dtype=torch.bfloat16,
+        )
+        self.assertTrue(torch.equal(out_cg, out_ref2))
 
 
 if __name__ == "__main__":

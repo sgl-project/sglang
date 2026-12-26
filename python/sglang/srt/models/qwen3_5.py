@@ -24,7 +24,10 @@ from safetensors.torch import load_file
 from transformers.utils import cached_file
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
-from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
+from sglang.kernels.ops.attention.fla.layernorm_gated import (
+    _layer_norm_fwd,
+    rms_norm_gated,
+)
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat_contiguous,
     qwen3_5_gdn_prefill_projection_views,
@@ -99,6 +102,7 @@ from sglang.srt.layers.qk_norm import (
     fused_qk_gemma_rmsnorm_with_gate,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
 from sglang.srt.layers.quantization.row_fp8_weights import (
     expand_row_scale_weights,
     get_row_fp8_precision,
@@ -345,6 +349,35 @@ def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
         and not get_forward().sp_active
         and smallm_fp8_gemm_enabled()
     )
+
+
+def _static_fp8_input_scale(
+    linear: nn.Module, x: torch.Tensor, num_tokens: int
+) -> Optional[torch.Tensor]:
+    """Return ``linear.input_scale`` when ``linear`` can directly consume static per-tensor FP8."""
+    if (
+        not _is_cuda
+        or num_tokens <= 0
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or torch.compiler.is_compiling()
+        or get_forward().sp_active
+    ):
+        return None
+    quant_method = getattr(linear, "quant_method", None)
+    if not isinstance(quant_method, ModelOptFp8LinearMethod) or quant_method.use_marlin:
+        return None
+    if quant_method.use_sm120_fp8 and num_tokens <= 9:
+        return None
+    if getattr(linear, "orig_dtype", None) != x.dtype:
+        return None
+    input_scale = getattr(linear, "input_scale", None)
+    if (
+        input_scale is None
+        or input_scale.numel() != 1
+        or input_scale.device != x.device
+    ):
+        return None
+    return input_scale
 
 
 def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
@@ -1139,7 +1172,24 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             return self.out_proj(fp8)[0]
 
-        core_attn_out = self.norm(core_attn_out, z)
+        fp8_scale = _static_fp8_input_scale(
+            self.out_proj, core_attn_out, core_attn_out.shape[0] // z_shape_og[-2]
+        )
+        if fp8_scale is not None:
+            core_attn_out = rms_norm_gated(
+                x=core_attn_out,
+                weight=self.norm.weight,
+                bias=self.norm.bias,
+                z=z,
+                eps=self.norm.eps,
+                group_size=self.norm.group_size,
+                norm_before_gate=self.norm.norm_before_gate,
+                is_rms_norm=True,
+                activation=self.norm.activation,
+                fp8_scale=fp8_scale,
+            )
+        else:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(
             *core_attn_out.shape[:-2],
