@@ -39,7 +39,10 @@ _flex_attention_compiled = torch.compile(
 
 
 def _apply_rope_interleaved(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Interleaved (GPT-J style) RoPE, identical to ``_apply_rotary_emb(is_neox_style=False)``;
     ``x`` is ``[B, S, H, D]``, ``cos`` / ``sin`` are ``[S, D//2]`` fp32."""
@@ -51,6 +54,51 @@ def _apply_rope_interleaved(
     o2 = x2 * cos + x1 * sin
     out = torch.stack([o1, o2], dim=-1).flatten(-2)
     return out.type_as(x)
+
+
+def _apply_qk_rope_fast(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply interleaved RoPE to Q and K [B, S, H, D], using FlashInfer when eligible."""
+    if (
+        query.is_cuda
+        and key.is_cuda
+        and query.shape == key.shape
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and cos.dtype == torch.float32
+        and sin.dtype == torch.float32
+        and not torch.compiler.is_compiling()
+    ):
+        try:
+            import flashinfer
+
+            bs, seq_len, num_heads, head_dim = query.shape
+            cache = (
+                cos_sin_cache
+                if cos_sin_cache is not None
+                else torch.cat([cos, sin], dim=-1).contiguous()
+            )
+            q_flat = query.reshape(bs * seq_len, num_heads * head_dim).clone()
+            k_flat = key.reshape(bs * seq_len, num_heads * head_dim).clone()
+            pos = torch.arange(seq_len, device=query.device, dtype=torch.long)
+            if bs > 1:
+                pos = pos.repeat(bs)
+            flashinfer.apply_rope_with_cos_sin_cache_inplace(
+                pos, q_flat, k_flat, head_dim, cache, is_neox=False
+            )
+            return q_flat.view(bs, seq_len, num_heads, head_dim), k_flat.view(
+                bs, seq_len, num_heads, head_dim
+            )
+        except Exception:
+            pass
+    return (
+        _apply_rope_interleaved(query, cos, sin),
+        _apply_rope_interleaved(key, cos, sin),
+    )
 
 
 def _score_mod_impl(
@@ -201,7 +249,10 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
         # [B, S_reference_video] key mask for the SP tail padding, built once per clip by the
         # caller; None when the gathered sequence has no padding.
         reference_video_key_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        reference_video_rope_cos_sin: torch.Tensor | None = None,
+        ffn_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
+        defer_ffn_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Cache this block's rotated reference-video K and V, then run the reference-video self-attention
         (reference-video RoPE, pad keys masked) and return the updated reference-video stream."""
         orig_dtype = hidden_states.dtype
@@ -209,12 +260,30 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
             timestep_modulation
         )
 
-        norm_hidden_states = self.norm1(hidden_states, shift, scale)
-        query, key, value = self._qkv(norm_hidden_states, self.local_num_heads)
+        if ffn_residual is None:
+            norm_hidden_states = self.norm1(hidden_states, shift, scale)
+        else:
+            ff_output, ff_gate = ffn_residual
+            norm_hidden_states, hidden_states = self.ffn_residual_norm1(
+                hidden_states, ff_output, ff_gate, shift, scale
+            )
+
+        sp_size = get_sp_world_size()
+        fuse_rope_in_qkv = (
+            sp_size == 1
+            and reference_video_rope_cos_sin is not None
+            and norm_hidden_states.shape[1] == reference_video_num_tokens
+        )
+        if fuse_rope_in_qkv:
+            query, key, value, roped = self._qkv_rope(
+                norm_hidden_states, self.local_num_heads, reference_video_rope_cos_sin
+            )
+        else:
+            query, key, value = self._qkv(norm_hidden_states, self.local_num_heads)
+            roped = False
 
         # Ulysses SP: gather the full reference-video sequence / shard heads before caching, so the
         # cache matches forward_gen's post-a2a layout.
-        sp_size = get_sp_world_size()
         if sp_size > 1:
             query, key, value = _sp_gather_qkv(query, key, value)
 
@@ -224,26 +293,29 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
         # through SDPA instead of the configured backend.
         reference_video_seq_len = query.shape[1]
         if reference_video_seq_len == reference_video_num_tokens:
-            q_roped = _apply_rope_interleaved(
-                query, reference_video_rope_cos, reference_video_rope_sin
-            )
-            k_roped = _apply_rope_interleaved(
-                key, reference_video_rope_cos, reference_video_rope_sin
-            )
+            if roped:
+                q_roped, k_roped = query, key
+            else:
+                q_roped, k_roped = _apply_qk_rope_fast(
+                    query,
+                    key,
+                    reference_video_rope_cos,
+                    reference_video_rope_sin,
+                    reference_video_rope_cos_sin,
+                )
             key_mask = None
         else:
             q_roped = query.clone()
             k_roped = key.clone()
-            q_roped[:, :reference_video_num_tokens] = _apply_rope_interleaved(
+            q_valid, k_valid = _apply_qk_rope_fast(
                 query[:, :reference_video_num_tokens],
-                reference_video_rope_cos,
-                reference_video_rope_sin,
-            )
-            k_roped[:, :reference_video_num_tokens] = _apply_rope_interleaved(
                 key[:, :reference_video_num_tokens],
                 reference_video_rope_cos,
                 reference_video_rope_sin,
+                reference_video_rope_cos_sin,
             )
+            q_roped[:, :reference_video_num_tokens] = q_valid
+            k_roped[:, :reference_video_num_tokens] = k_valid
             key_mask = reference_video_key_mask
             if key_mask is None:
                 key_mask = _reference_video_key_mask(
@@ -254,7 +326,7 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
                 )
         # Reference positions are invariant within a clip. Keep the rotated key in the
         # original cache storage; SP's value can share the gathered QKV allocation.
-        k_cache[index] = key.copy_(k_roped)
+        k_cache[index] = k_roped if k_roped is key else key.copy_(k_roped)
         v_cache[index] = value
         if sp_size > 1:
             # q/k/v are already gathered: skip USPAttention's own a2a, then scatter back.
@@ -270,6 +342,18 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
             attn_output = self.attn1(q_roped, k_roped, value, attn_mask=key_mask)
         attn_output = attn_output.flatten(2)
 
+        if defer_ffn_residual:
+            return self._cross_and_ffn(
+                hidden_states,
+                attn_output,
+                encoder_hidden_states,
+                gate,
+                c_shift,
+                c_scale,
+                c_gate,
+                orig_dtype,
+                defer_ffn_residual=True,
+            )
         return self._cross_and_ffn(
             hidden_states,
             attn_output,
@@ -289,7 +373,8 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
         timestep_modulation: torch.Tensor,  # [B, 6, C]
         gen_cos: torch.Tensor,  # gen-RoPE cos [generation_video_num_tokens, D//2]
         gen_sin: torch.Tensor,
-        block_mask: BlockMask,  # per full-length clip grid
+        block_mask: BlockMask
+        | None,  # per full-length clip grid (None when split FA3 applies)
         layout: _InContextLayout,
         index: int,
         k_cache: dict[int, torch.Tensor],
@@ -297,7 +382,10 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
         # Per-(token, head) fp32 scales when the reference K/V cache is stored in FP8.
         k_scale_cache: dict[int, torch.Tensor] | None = None,
         v_scale_cache: dict[int, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
+        gen_rope_cos_sin: torch.Tensor | None = None,
+        ffn_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
+        defer_ffn_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """One generation block with in-context masked self-attention over
         [gen tokens, then cached reference-video]."""
         orig_dtype = hidden_states.dtype
@@ -305,26 +393,48 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
             timestep_modulation
         )
 
-        norm_hidden_states = self.norm1(hidden_states, shift, scale)
-        query, key, value = self._qkv(norm_hidden_states, self.local_num_heads)
+        if ffn_residual is None:
+            norm_hidden_states = self.norm1(hidden_states, shift, scale)
+        else:
+            ff_output, ff_gate = ffn_residual
+            norm_hidden_states, hidden_states = self.ffn_residual_norm1(
+                hidden_states, ff_output, ff_gate, shift, scale
+            )
+
+        sp_size = get_sp_world_size()
+        num_generation_tokens = layout.generation_video_num_tokens
+        fuse_rope_in_qkv = (
+            sp_size == 1
+            and gen_rope_cos_sin is not None
+            and norm_hidden_states.shape[1] == num_generation_tokens
+        )
+        if fuse_rope_in_qkv:
+            query, key, value, roped = self._qkv_rope(
+                norm_hidden_states, self.local_num_heads, gen_rope_cos_sin
+            )
+        else:
+            query, key, value = self._qkv(norm_hidden_states, self.local_num_heads)
+            roped = False
 
         # Ulysses SP: gather the full gen sequence / shard heads. The cached reference-video K/V are
         # already in this layout.
-        sp_size = get_sp_world_size()
         if sp_size > 1:
             query, key, value = _sp_gather_qkv(query, key, value)
 
         # gen-RoPE on the valid gen tokens only (padding kept unrotated).
-        num_generation_tokens = layout.generation_video_num_tokens
-        q_roped = _apply_rope_interleaved(
-            query[:, :num_generation_tokens], gen_cos, gen_sin
-        )
-        k_roped = _apply_rope_interleaved(
-            key[:, :num_generation_tokens], gen_cos, gen_sin
-        )
-        if query.shape[1] != num_generation_tokens:
-            q_roped = torch.cat([q_roped, query[:, num_generation_tokens:]], dim=1)
-            k_roped = torch.cat([k_roped, key[:, num_generation_tokens:]], dim=1)
+        if roped and query.shape[1] == num_generation_tokens:
+            q_roped, k_roped = query, key
+        else:
+            q_roped, k_roped = _apply_qk_rope_fast(
+                query[:, :num_generation_tokens],
+                key[:, :num_generation_tokens],
+                gen_cos,
+                gen_sin,
+                gen_rope_cos_sin,
+            )
+            if query.shape[1] != num_generation_tokens:
+                q_roped = torch.cat([q_roped, query[:, num_generation_tokens:]], dim=1)
+                k_roped = torch.cat([k_roped, key[:, num_generation_tokens:]], dim=1)
 
         # Reference-video K is already rotated by forward_ref, including SP tail padding.
         reference_video_k = k_cache[index]
@@ -346,6 +456,18 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
             attn_output = _sp_scatter_out(attn_output)
         attn_output = attn_output.flatten(2)
 
+        if defer_ffn_residual:
+            return self._cross_and_ffn(
+                hidden_states,
+                attn_output,
+                encoder_hidden_states,
+                gate,
+                c_shift,
+                c_scale,
+                c_gate,
+                orig_dtype,
+                defer_ffn_residual=True,
+            )
         return self._cross_and_ffn(
             hidden_states,
             attn_output,
@@ -524,8 +646,18 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
             )[:2]
             return out, lse.transpose(0, 1).contiguous()  # lse [H, N] -> [N, H]
 
+        cu_cache = getattr(layout, "_cu_cache", None)
+        if cu_cache is None:
+            cu_cache = {}
+            layout._cu_cache = cu_cache
+
         def whole(n: int) -> torch.Tensor:
-            return torch.tensor([0, n], dtype=torch.int32, device=q.device)
+            key_c = ("w", n, q.device)
+            t = cu_cache.get(key_c)
+            if t is None:
+                t = torch.tensor([0, n], dtype=torch.int32, device=q.device)
+                cu_cache[key_c] = t
+            return t
 
         n = num_generation_tokens
         log_scale = float(self.log_scale)
@@ -558,12 +690,16 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
             out, lse = merge_state(out, lse, out_1, lse_1 + log_scale)
 
         # Generation frame j >= 1 also attends reference frame j - 1; frame 0 attends none.
-        frame_starts = (
-            torch.arange(
-                layout.reference_video_f + 1, dtype=torch.int32, device=q.device
+        fs_key = ("fs", layout.reference_video_f, tokens_per_frame, q.device)
+        frame_starts = cu_cache.get(fs_key)
+        if frame_starts is None:
+            frame_starts = (
+                torch.arange(
+                    layout.reference_video_f + 1, dtype=torch.int32, device=q.device
+                )
+                * tokens_per_frame
             )
-            * tokens_per_frame
-        )
+            cu_cache[fs_key] = frame_starts
         reference_out, reference_lse = attend(
             q[tokens_per_frame:],
             reference_k,
