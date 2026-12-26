@@ -2268,6 +2268,39 @@ class TestQwen3CoderDetector(unittest.TestCase):
         self.assertIsInstance(params["dry_run"], bool)
         self.assertEqual(params["dry_run"], True)
 
+    def test_const_parameter_keeps_json_type(self):
+        """
+        A parameter declared only as {"const": <value>} (no "type") used to
+        come back as a string, e.g. "3" instead of 3, while the same value
+        under "enum" kept its JSON type.
+        """
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="set_level",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "level": {"const": 3},
+                            "force": {"const": True},
+                        },
+                    },
+                ),
+            )
+        ]
+        text = """<tool_call>
+<function=set_level>
+<parameter=level>3</parameter>
+<parameter=force>true</parameter>
+</function>
+</tool_call>"""
+        result = self.detector.detect_and_parse(text, tools)
+
+        params = json.loads(result.calls[0].parameters)
+        self.assertEqual(params, {"level": 3, "force": True})
+        self.assertIsInstance(params["level"], int)
+
     def test_complex_array_parameter(self):
         """
         Test parsing of complex array parameters.
