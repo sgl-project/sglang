@@ -921,10 +921,7 @@ class AscendAttnBackend(AttentionBackend):
             )
             self.graph_mode = False
             return
-        metadata = self._create_forward_metadata()
-        metadata.attention_path = self._select_attention_path(
-            forward_batch.forward_mode
-        )
+        metadata = self._create_forward_metadata(forward_batch.forward_mode)
         self.forward_metadata = metadata
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
@@ -1273,9 +1270,13 @@ class AscendAttnBackend(AttentionBackend):
             )
         self.graph_mode = False
 
-    def _create_forward_metadata(self) -> ForwardMetadata:
+    def _create_forward_metadata(
+        self, forward_mode: ForwardMode, *, graph: bool = False
+    ) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""
-        return ForwardMetadata()
+        return ForwardMetadata(
+            attention_path=self._select_attention_path(forward_mode, graph=graph)
+        )
 
     def _select_attention_path(
         self, forward_mode: ForwardMode, *, graph: bool = False
@@ -1482,8 +1483,7 @@ class AscendAttnBackend(AttentionBackend):
         out_cache_loc: Optional[torch.Tensor] = None,
     ) -> ForwardMetadata:
         """Create and store the per-bs ForwardMetadata for CUDA graph capture."""
-        metadata = self._create_forward_metadata()
-        metadata.attention_path = self._select_attention_path(forward_mode, graph=True)
+        metadata = self._create_forward_metadata(forward_mode, graph=True)
         if self.enable_sparsity_driven_kv_offload and not self.use_fused_sparse_kv:
             from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_callback import (
                 register_npu_host_callback_stream,

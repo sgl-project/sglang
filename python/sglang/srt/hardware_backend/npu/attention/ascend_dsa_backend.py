@@ -129,8 +129,13 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             # 128-token physical KV pages. Metadata inherits this value.
             self.page_size //= self.dsa_index_kpool
 
-    def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
-        return AscendDSAForwardMetadata(page_size=self.page_size)
+    def _create_forward_metadata(
+        self, forward_mode: ForwardMode, *, graph: bool = False
+    ) -> AscendDSAForwardMetadata:
+        return AscendDSAForwardMetadata(
+            page_size=self.page_size,
+            attention_path=self._select_attention_path(forward_mode, graph=graph),
+        )
 
     def _init_cuda_graph_metadata(
         self,

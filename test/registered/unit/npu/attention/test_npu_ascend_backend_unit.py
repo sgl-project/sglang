@@ -1197,8 +1197,35 @@ class TestSelectAttentionPath(CustomTestCase):
                             ForwardMode.DECODE,
                         ):
                             self.assertIs(
-                                backend._select_attention_path(mode, graph=graph), path
+                                backend._create_forward_metadata(
+                                    mode, graph=graph
+                                ).attention_path,
+                                path,
                             )
+
+    def test_decode_metadata_selects_flash_mla_during_capture(self):
+        backend = _bare(
+            use_quant_flash_attn=False,
+            use_flash_attn=False,
+            use_flash_mla=True,
+            enable_sparsity_driven_kv_offload=False,
+            graph_metadata={"block_tables": torch.zeros(1, 2, dtype=torch.int32)},
+            is_hybrid_swa=False,
+            use_sliding_window_kv_pool=False,
+            needs_cpu_seq_lens=False,
+            dense_mla_dcp_target=False,
+            q_head_num_padding=None,
+        )
+        eager = backend._create_forward_metadata(ForwardMode.DECODE)
+        with patch.object(
+            ab, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
+        ):
+            captured = backend._init_cuda_graph_metadata(
+                1, ForwardMode.DECODE, torch.tensor([128])
+            )
+        self.assertIs(eager.attention_path, ab._AttentionPath.FIA)
+        self.assertIs(captured.attention_path, ab._AttentionPath.FLASH_MLA)
+        self.assertIs(backend.graph_metadata[1], captured)
 
 
 class TestPrepareFlashAttnMetadata(CustomTestCase):

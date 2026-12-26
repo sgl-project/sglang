@@ -31,6 +31,10 @@ from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
+_ATTENTION_PATH = SimpleNamespace(
+    FIA=object(), QUANT_FLASH_ATTN=object(), FLASH_ATTN=object(), FLASH_MLA=object()
+)
+
 
 def _cache_location_kernel_cpu_reference(
     *,
@@ -99,8 +103,16 @@ def _backend_method(name="init_forward_metadata", **extra):
         torch=torch,
         np=np,
         ForwardMetadata=lambda **fields: SimpleNamespace(
-            **({"seq_lens_cpu_int": None, "block_tables": None} | fields)
+            **(
+                {
+                    "seq_lens_cpu_int": None,
+                    "block_tables": None,
+                    "uses_paged_flash_attn": False,
+                }
+                | fields
+            )
         ),
+        _AttentionPath=_ATTENTION_PATH,
         get_parallel=lambda: SimpleNamespace(dcp_enabled=False, attn_dp_enabled=False),
     )
     namespace.update(extra)
@@ -109,6 +121,7 @@ def _backend_method(name="init_forward_metadata", **extra):
 
 
 def _bind_metadata_methods(backend):
+    backend._select_attention_path = Mock(return_value=_ATTENTION_PATH.FIA)
     for name in (
         "_create_forward_metadata",
         "_get_ragged_verify_layout",
