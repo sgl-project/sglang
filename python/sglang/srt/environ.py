@@ -2540,6 +2540,9 @@ class Envs:
     # Default reasoning effort in [0.0, 0.99] when omitted by a request.
     # An empty string falls back to the protocol default (0.9); the effort
     # directive is always emitted.
+    # ROCm gfx950: small-M (<= 128 rows) split-K Triton GEMM for the Inkling-2 qkvr
+    # projection (1896 x 4608 shard). Off: every call keeps the stock linear.
+    SGLANG_OPT_INKLING2_ROCM_QKVR_K2 = EnvBool(False)
     SGLANG_INKLING_DEFAULT_REASONING_EFFORT = EnvStr("0.9")
     # MTP verify attention up to 64 tokens through the split-KV relative-bias
     # decode kernel, all draft tokens of a sequence in one launch; changes the
