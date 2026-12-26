@@ -27,13 +27,11 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs, k31_dflash_runtime_enabled
-from sglang.srt.kernel_plugins.nvidia.binding import (
-    built_megakernel,
-    megakernel_enabled,
-)
+from sglang.srt.kernel_plugins.megakernel.lifecycle import built_megakernel
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
 )
+from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.logits_processor import (

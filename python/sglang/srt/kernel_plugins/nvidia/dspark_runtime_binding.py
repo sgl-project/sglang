@@ -24,12 +24,9 @@ import msgspec
 import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDSparkRuntime
-from sglang.srt.kernel_plugins.nvidia.binding import (
-    built_megakernel,
-    megakernel_agree,
-    megakernel_enabled,
-)
-from sglang.srt.kernel_plugins.nvidia.settings import FLAG
+from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+from sglang.srt.kernel_plugins.megakernel.lifecycle import built_megakernel
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG, megakernel_enabled
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:

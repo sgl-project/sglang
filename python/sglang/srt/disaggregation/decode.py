@@ -159,6 +159,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
     KVCache,
+    MambaPool,
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
@@ -473,6 +474,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        mamba_pool_cls: type[MambaPool] | None = None,
         max_verify_batch_size: Optional[int] = None,
         mamba_post_capture: bool = False,
     ):
@@ -516,6 +518,8 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         self.mamba_post_capture = mamba_post_capture
         self.mamba_min_slots = max_slots_needed
         self.start_layer = start_layer if start_layer is not None else 0
+        if mamba_pool_cls is not None:
+            self.mamba_pool_cls = mamba_pool_cls
         # In-transfer reqs never verify, so the scratch only needs padded verify rows;
         # ReplaySSM-spec rings and PP-spec stable rows index it by req_pool_idx.
         mamba_spec_state_size = (

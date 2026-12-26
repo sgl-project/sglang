@@ -1762,6 +1762,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         replayssm_request_ring: bool = False,
         mamba_post_capture: bool = False,
         mamba_min_slots: int = 1,
+        mamba_pool_cls: type[MambaPool] | None = None,
     ):
         super().__init__(
             size=size,
@@ -1771,6 +1772,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
         )
         self.mamba_post_capture = mamba_post_capture
         self.mamba_min_slots = mamba_min_slots
+
+        if mamba_pool_cls is not None:
+            self.mamba_pool_cls = mamba_pool_cls
 
         self.mamba_ping_pong_track_buffer_size = get_mamba_tracking_slots(
             extra_buffer=True, overlap=enable_overlap_schedule

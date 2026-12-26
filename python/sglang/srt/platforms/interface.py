@@ -70,7 +70,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     when the caller does not choose. Read for out-of-tree platforms; in-tree
     devices decide in ``parallel_state``.
     ``supports_megakernel``: allow ``--enable-megakernel`` to select a
-    target-specific provider on this out-of-tree platform.
+    provider through this platform’s megakernel binding.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
     ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
@@ -119,12 +119,42 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
+    def get_megakernel_binding(self, server_args):
+        """Return the integration used at launch and on each model worker."""
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import PlatformBinding
+
+        if not (self.is_out_of_tree() and self.capabilities.supports_megakernel):
+            raise ValueError(
+                f"--enable-megakernel is unsupported on {self.device_name}"
+            )
+        return PlatformBinding()
+
     def get_megakernel_target(self) -> str | None:
         """Return the registration target, identically in launcher and workers.
 
         An opted-in platform must provide a target without initializing its
         device runtime. This is also called from the tokenizer process.
         """
+        return None
+
+    def install_megakernel_dispatch(self, *, model, built, binding) -> Callable:
+        """Return a whole-step callable with the model forward signature.
+
+        The callable owns eager input staging. An optional ``prepare(model_runner)``
+        method prepares the same delegate before eager or platform graph execution.
+        """
+        raise NotImplementedError
+
+    def activate_megakernel_pool_layout(self, pool_layout) -> None:
+        """Validate a layout before sizing. The layout remains scoped to the model."""
+        raise NotImplementedError
+
+    def get_megakernel_kv_pool_cls(self, *, kind: KVPoolKind, pool_layout) -> type:
+        """Return the compatible KV pool class for a model's declared layout."""
+        raise NotImplementedError
+
+    def get_megakernel_state_pool_cls(self, *, pool_layout) -> type | None:
+        """Return the layout's recurrent state pool class, if it declares one."""
         return None
 
     def apply_profile_request_defaults(self, req: ProfileReq) -> None:

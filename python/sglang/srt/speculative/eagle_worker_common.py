@@ -68,12 +68,16 @@ def bind_eagle_runtime_hooks(
     model = getattr(target_worker.model_runner, "model", None)
     if model is None:
         return STOCK_SPECULATIVE_RUNTIME_HOOKS
-    from sglang.srt.kernel_plugins.nvidia.binding import (
+    from sglang.srt.kernel_plugins.megakernel.binding import (
         bind_speculative_runtime_hooks,
     )
     from sglang.srt.layers.logits_processor import LogitsProcessor
 
-    hooks = bind_speculative_runtime_hooks(model, STOCK_SPECULATIVE_RUNTIME_HOOKS)
+    hooks = bind_speculative_runtime_hooks(
+        model,
+        STOCK_SPECULATIVE_RUNTIME_HOOKS,
+        enabled=envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get(),
+    )
 
     processors = [
         module for module in model.modules() if isinstance(module, LogitsProcessor)

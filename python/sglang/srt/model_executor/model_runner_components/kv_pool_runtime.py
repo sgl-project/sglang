@@ -346,7 +346,9 @@ def compute_post_capture_kv_resize(
     model_runner.token_to_kv_pool_allocator.resize(config)
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
     # Local import: the binding imports model_runner, which imports this module.
-    from sglang.srt.kernel_plugins.nvidia.binding import refresh_megakernel_pool_view
+    from sglang.srt.kernel_plugins.megakernel.binding import (
+        refresh_megakernel_pool_view,
+    )
 
     for runner in (model_runner, *draft_runners):
         refresh_megakernel_pool_view(getattr(runner, "model", None))

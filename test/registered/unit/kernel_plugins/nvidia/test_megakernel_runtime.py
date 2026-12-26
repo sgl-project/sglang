@@ -11,12 +11,12 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
+from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 from sglang.srt.kernel_plugins.nvidia import (
-    binding,
     dspark_runtime_binding,
     kimi_k31_dflash_binding,
 )
-from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -27,6 +27,7 @@ from _fakes import (  # noqa: E402
     ANY_TP,
     ARCH,
     DRAFT,
+    FORWARD,
     ISA,
     SPEC,
     FakeDFlashRuntime,
@@ -58,25 +59,30 @@ def install(
     lm, hooks = Lm(), [] if hooks is None else hooks
     gpu = SimpleNamespace(multi_processor_count=160)
     with (
-        patch.object(binding, "get_device_target", return_value=ISA),
+        patch.object(FORWARD, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(
             binding,
             "_gather_tp",
             side_effect=gathered or (lambda x, group=None: [x]),
         ),
+        patch.object(lifecycle, "_gather_tp", side_effect=gathered or (lambda x: [x])),
         patch.object(binding, "_tokens_per_request", return_value=tokens),
         patch.object(binding, "_decode_graphs_enabled", return_value=True),
         patch.object(torch.cuda, "current_device", return_value=0),
         patch.object(torch.cuda, "get_device_properties", return_value=gpu),
         patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
     ):
-        binding.install_megakernel(
+        runner = SimpleNamespace(
             model=lm,
-            hf_config=SimpleNamespace(architectures=list(archs)),
+            server_args=SimpleNamespace(enable_megakernel=True),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=list(archs))
+            ),
             capture_tail_hooks=hooks,
-            is_draft=is_draft,
+            is_draft_worker=is_draft,
         )
+        lifecycle.install_megakernel(runner)
     return lm
 
 
@@ -107,7 +113,7 @@ class TestMegakernelRuntime(CustomTestCase):
 
     def test_covered_steps_run_the_megakernel_and_others_the_forward(self):
         lm = install(tokens=1)
-        built = binding.built_megakernel(lm)
+        built = lifecycle.built_megakernel(lm)
         with patch.object(
             torch.cuda, "is_current_stream_capturing", return_value=False
         ):
@@ -115,6 +121,52 @@ class TestMegakernelRuntime(CustomTestCase):
             self.assertEqual(lm(batch(6).input_ids, None, batch(6)), "standard")
         # only a covered step runs the megakernel, with the running forward's view
         self.assertEqual((built.steps, built.views), ([4], ["view"]))
+
+    def test_remote_failure_never_publishes_cuda_forward_or_capture_hooks(self):
+        for phase in ("build", "dispatch installation"):
+            hooks, models = [], []
+
+            def gather(value, group=None):
+                if value is None and models and ((phase == "build") or staged.called):
+                    return [None, "bad " + phase]
+                return [value, value]
+
+            def build(model, config, context):
+                models.append(model)
+                return SPEC.build(model, config, context)
+
+            with (
+                self.subTest(phase=phase),
+                patch.object(
+                    binding._Dispatch, "wrapped", return_value=lambda: None
+                ) as staged,
+                self.assertRaisesRegex(ValueError, "rank 1: bad " + phase),
+            ):
+                self._install_spec(
+                    replace(SPEC, build=build), gathered=gather, hooks=hooks
+                )
+            self.assertEqual(staged.called, phase != "build")
+            self.assertIsNone(lifecycle.installed_megakernel(models[0]))
+            self.assertNotIn("forward", models[0].__dict__)
+            self.assertNotIn("_derived_weight_cache_error", models[0].__dict__)
+            self.assertEqual(hooks, [])
+
+    def test_cuda_prepares_again_on_recapture_without_a_whole_step_delegate(self):
+        calls = []
+        model = self._install_spec(
+            replace(SPEC, prepare=lambda built, view: calls.append((built, view)))
+        )
+        runner = SimpleNamespace(model=model)
+        built = lifecycle.built_megakernel(model)
+        self.assertIsNotNone(built)
+        self.assertIsNone(lifecycle.megakernel_dispatch(model))
+        self.assertIsNone(lifecycle.megakernel_pool_layout(model))
+        with patch.object(
+            MegakernelBinding, "preparation_view", side_effect=["first", "again"]
+        ):
+            lifecycle.prepare_megakernel(runner)
+            lifecycle.prepare_megakernel(runner)
+        self.assertEqual(calls, [(built, "first"), (built, "again")])
 
     def test_a_target_without_a_usable_spec_is_refused_and_a_draft_keeps_its_forward(
         self,
@@ -126,7 +178,7 @@ class TestMegakernelRuntime(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "tp_size 4"):
             self._install_spec(tp8)
         # an empty field accepts any value
-        self.assertIsNotNone(binding.built_megakernel(self._install_spec(ANY_TP)))
+        self.assertIsNotNone(lifecycle.built_megakernel(self._install_spec(ANY_TP)))
         with self.assertLogs(binding.logger, "INFO") as logs:
             lm = install(archs=["DraftWithoutSpec"], is_draft=True)
         self.assertNotIn("forward", lm.__dict__)
@@ -157,7 +209,7 @@ class TestMegakernelRuntime(CustomTestCase):
                 self.assertLogs(binding.logger, "INFO") as logs,
             ):
                 lm = self._install_spec(spec, archs=["Draft"], is_draft=True)
-            self.assertIsNone(binding.built_megakernel(lm))
+            self.assertIsNone(lifecycle.built_megakernel(lm))
             self.assertNotIn("forward", lm.__dict__)
             self.assertRegex(
                 "".join(logs.output),
@@ -178,7 +230,7 @@ class TestMegakernelRuntime(CustomTestCase):
             lm = self._install_spec(
                 DRAFT, archs=["Draft"], is_draft=True, gathered=unmet_on_rank_1
             )
-        self.assertIsNone(binding.built_megakernel(lm))
+        self.assertIsNone(lifecycle.built_megakernel(lm))
         # the target still refuses on too few SMs
         small_gpu = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
         with self.assertRaisesRegex(ValueError, "persistent grids need 161"):
@@ -195,11 +247,13 @@ class TestMegakernelRuntime(CustomTestCase):
         with patch.object(
             torch.cuda, "get_device_properties", return_value=gpu
         ) as props:
-            self.assertIn("160 SMs", binding._residency_reasons(spec)[0])
+            self.assertIn(
+                "160 SMs", FORWARD.device_reasons(spec, binding.get_device().gpu_id)[0]
+            )
         props.assert_called_once_with(3)
 
     def test_each_architecture_gets_its_registered_binding(self):
-        with patch.dict(binding._BINDINGS, {ARCH: OtherBinding}):
+        with patch.dict(FORWARD.adapters._BINDINGS, {ARCH: OtherBinding}):
             lm = install(tokens=1)
         self.assertIsInstance(lm.context.binding, OtherBinding)
         self.assertIs(lm.context.binding.model, lm)
@@ -212,10 +266,14 @@ class TestMegakernelRuntime(CustomTestCase):
         self.assertIsNone(binding.megakernel_entry(Lm(), "draft_loop"))
 
         def fewer_entries_on_rank_1(value, group=None):
-            entries = value == ("draft_loop", "begin_draft_round")
-            return [value, value[:1]] if entries else [value]
+            if isinstance(value, dict) and value["entries"] == (
+                "draft_loop",
+                "begin_draft_round",
+            ):
+                return [value, dict(value, entries=("draft_loop",))]
+            return [value]
 
-        with self.assertRaisesRegex(RuntimeError, "entries fake offers differ"):
+        with self.assertRaisesRegex(ValueError, "ranks disagree.*entries"):
             install(
                 archs=["EagleDraft"], is_draft=True, gathered=fewer_entries_on_rank_1
             )
@@ -255,10 +313,16 @@ class TestMegakernelRuntime(CustomTestCase):
                 )
 
         def fewer_labels_on_rank_1(value, group=None):
-            offered = value == [("draft_loop", ("short", "long"))]
-            return [value, [("draft_loop", ("short",))]] if offered else [value]
+            if isinstance(value, dict) and value["graph variants"] == [
+                ("draft_loop", ("short", "long"))
+            ]:
+                return [
+                    value,
+                    {**value, "graph variants": [("draft_loop", ("short",))]},
+                ]
+            return [value]
 
-        with self.assertRaisesRegex(RuntimeError, "graph variants fake offers differ"):
+        with self.assertRaisesRegex(ValueError, "ranks disagree.*graph variants"):
             self._install_spec(
                 offering({"draft_loop": labels}), gathered=fewer_labels_on_rank_1
             )
@@ -291,12 +355,13 @@ class TestMegakernelRuntime(CustomTestCase):
             return [value, (value[0], "rank-1 reason", None)]
 
         def fewer_widths_on_rank_1(value, group=None):
-            widths = isinstance(value, tuple) and all(isinstance(w, int) for w in value)
-            return [value, value[:1]] if widths else [value]
+            if isinstance(value, dict):
+                return [value, dict(value, widths=value["widths"][:1])]
+            return [value]
 
         with self.assertRaisesRegex(ValueError, "rank 1: rank-1 reason"):
             install(gathered=no_spec_on_rank_1)
-        with self.assertRaisesRegex(RuntimeError, "widths fake built differ"):
+        with self.assertRaisesRegex(ValueError, "ranks disagree.*widths"):
             install(gathered=fewer_widths_on_rank_1)
 
     def test_capture_check_refuses_when_no_graph_runs_the_megakernel(self):

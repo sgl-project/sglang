@@ -7,7 +7,7 @@ import msgspec
 
 from sglang.srt.configs.speculators import required_dspark_aux_hidden_stream
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
+from sglang.srt.kernel_plugins.megakernel.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
     ATTENTION_BACKENDS,
     attn_backend_wrapper,

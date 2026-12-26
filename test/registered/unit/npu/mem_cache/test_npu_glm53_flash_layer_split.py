@@ -57,11 +57,8 @@ class TestHybridFullAttentionPoolClass(CustomTestCase):
             get_parallel=lambda: parallel,
             get_dsa_index_kpool=lambda hf_config: kpool,
         ):
-            return cfg._hybrid_full_attention_pool_class(
-                mha_pool_class=cls._Sentinel,
-                mla_pool_class=cls._Sentinel,
-                dsa_pool_class=cls._Sentinel,
-            )
+            cfg._resolve_kv_pool_class = Mock(return_value=cls._Sentinel)
+            return cfg._hybrid_full_attention_pool_class()
 
     def test_layer_split_selects_the_split_pool_for_every_cp_width(self):
         for rank, cp in ((0, 1), (0, 2), (3, 4)):

@@ -501,11 +501,8 @@ class ConfiguratorTests(CustomTestCase):
                 kvc._build_dsa_kv_pool(
                     max_total_num_tokens=64,
                     max_running_requests=2,
-                    dsa_pool_class=DSATokenToKVPool,
                 )
-                kvc._build_mha_kv_pool(
-                    max_total_num_tokens=64, mha_pool_class=MHATokenToKVPool
-                )
+                kvc._build_mha_kv_pool(max_total_num_tokens=64)
                 resolve.assert_called_once()
                 for constructor in (mha, dsa):
                     self.assertIs(
@@ -513,12 +510,16 @@ class ConfiguratorTests(CustomTestCase):
                         True if enabled else None,
                     )
                 if enabled:
-                    with self.assertRaisesRegex(
-                        ValueError, "built-in MHATokenToKVPool"
+
+                    class CustomMHAPool(MHATokenToKVPool):
+                        pass
+
+                    with (
+                        patch.object(kcc, "current_platform") as platform,
+                        self.assertRaisesRegex(ValueError, "built-in MHATokenToKVPool"),
                     ):
-                        kvc._build_mha_kv_pool(
-                            max_total_num_tokens=64, mha_pool_class=object
-                        )
+                        platform.get_kv_pool_cls.return_value = CustomMHAPool
+                        kvc._build_mha_kv_pool(max_total_num_tokens=64)
 
     def test_fabric_pool_launch_validation(self):
         def validate(

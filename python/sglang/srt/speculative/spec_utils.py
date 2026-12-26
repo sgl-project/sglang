@@ -34,7 +34,7 @@ from sglang.srt.distributed.parallel_state import (
     patch_tensor_parallel_group,
 )
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
+from sglang.srt.kernel_plugins.megakernel.lifecycle import built_megakernel
 from sglang.srt.layers.attention.linear.utils import (
     kda_replayssm_verify_commits_in_place,
     verify_scratch_source_rows,

@@ -860,7 +860,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     ) -> List[torch.Tensor]:
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
-        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+        from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
 
         use_low_latency = (
             megakernel_enabled() and not batch_invariant_or_deterministic()

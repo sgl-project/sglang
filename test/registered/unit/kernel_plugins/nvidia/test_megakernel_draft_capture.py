@@ -14,8 +14,9 @@ from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.kernels.plugin_kernels.megakernel.spec import Step
-from sglang.srt.kernel_plugins.nvidia import binding
-from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
+from sglang.srt.kernel_plugins.megakernel import binding
+from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
+from sglang.srt.kernel_plugins.megakernel.lifecycle import install_megakernel
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
@@ -30,6 +31,7 @@ from sglang.test.test_utils import CustomTestCase
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fakes import (  # noqa: E402
     ARCH,
+    FORWARD,
     ISA,
     SPEC,
     Lm,
@@ -95,21 +97,29 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
         patch.object(
             binding, "find_spec_with_path", return_value=(spec, "_fakes:SPEC", "")
         ),
-        patch.object(binding, "get_device_target", return_value=ISA),
+        patch.object(FORWARD, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(binding, "_gather_tp", side_effect=lambda x, group=None: [x]),
+        patch(
+            "sglang.srt.kernel_plugins.megakernel.lifecycle._gather_tp",
+            side_effect=lambda x: [x],
+        ),
         patch.object(binding, "_tokens_per_request", return_value=4),
         patch.object(binding, "_decode_graphs_enabled", return_value=True),
         patch.object(torch.cuda, "current_device", return_value=0),
         patch.object(torch.cuda, "get_device_properties", return_value=gpu),
         patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
     ):
-        binding.install_megakernel(
+        runner = SimpleNamespace(
             model=lm,
-            hf_config=SimpleNamespace(architectures=[ARCH]),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=[ARCH])
+            ),
+            server_args=SimpleNamespace(enable_megakernel=True),
             capture_tail_hooks=hooks,
-            is_draft=True,
+            is_draft_worker=True,
         )
+        install_megakernel(runner)
     runner = draft_decode_runner(hooks, capture_bs)
     with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
         for bs in capture_bs:

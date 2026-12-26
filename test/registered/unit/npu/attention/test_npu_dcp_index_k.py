@@ -35,8 +35,8 @@ class TestNpuDcpIndexK(unittest.TestCase):
             patch.object(model_runner, "is_post_capture_kv_active", return_value=False),
         ):
             model_runner.ModelRunner.init_kv_cache_configurator(runner)
-            pool_class = runner.kv_cache_configurator._hybrid_full_attention_pool_class(
-                mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
+            pool_class = (
+                runner.kv_cache_configurator._hybrid_full_attention_pool_class()
             )
             return pool_class(
                 size=256,

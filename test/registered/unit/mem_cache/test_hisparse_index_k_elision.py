@@ -96,7 +96,6 @@ def test_pp_pool_mask_allocation_and_budget(start, end, ratio, shared):
                 kvc,
                 max_total_num_tokens=128,
                 max_running_requests=8,
-                dsa_pool_class=object,
             )
             cell = DefaultPoolConfigurator._compute_dsa_indexer_cell_size(
                 None,

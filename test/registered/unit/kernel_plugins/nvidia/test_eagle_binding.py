@@ -16,7 +16,9 @@ import torch
 from sglang.kernels.plugin_kernels.megakernel import spec
 from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia import binding as runtime
+from sglang.srt.kernel_plugins.megakernel import binding as runtime
+from sglang.srt.kernel_plugins.megakernel.lifecycle import install_megakernel
+from sglang.srt.kernel_plugins.nvidia import adapters
 from sglang.srt.kernel_plugins.nvidia import eagle_binding as eb
 from sglang.srt.kernel_plugins.nvidia import speculative_runtime
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -321,7 +323,7 @@ class TestEagleBinding(CustomTestCase):
         """A covered step is captured once and replays SGLang's refills of the
         backends' metadata, so the view must hold those very tensors."""
         for arch in ("Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForCausalLMMTP"):
-            self.assertIs(runtime._binding_class([arch]), eb.EagleBinding)
+            self.assertIs(adapters.binding_class([arch]), eb.EagleBinding)
         backend = _hybrid()
         view = _view(eb.EagleBinding(model=torch.nn.Module()), backend)
         attn = backend.full_attn_backend.forward_metadata
@@ -657,18 +659,24 @@ class TestEagleEntries(CustomTestCase):
                 with (
                     self._target_install_context(unified_memory=unified),
                     patch.object(
-                        runtime, "_find_spec_on_every_rank", return_value=target_spec
+                        runtime.ForwardBinding,
+                        "find_spec_on_every_rank",
+                        return_value=target_spec,
                     ),
                     refused,
                 ):
-                    runtime.install_megakernel(
+                    runner = SimpleNamespace(
                         model=model,
-                        hf_config=SimpleNamespace(
-                            architectures=["Qwen3_5MoeForCausalLM"]
+                        model_config=SimpleNamespace(
+                            hf_config=SimpleNamespace(
+                                architectures=["Qwen3_5MoeForCausalLM"]
+                            )
                         ),
+                        server_args=SimpleNamespace(enable_megakernel=True),
                         capture_tail_hooks=hooks,
-                        is_draft=False,
+                        is_draft_worker=False,
                     )
+                    install_megakernel(runner)
                 if unified:
                     target_spec.build.assert_not_called()
                     self.assertEqual(model.forward, original)
@@ -683,25 +691,36 @@ class TestEagleEntries(CustomTestCase):
     def _target_install_context(*, unified_memory):
         """install_megakernel's runtime reads on one CPU rank with speculative
         ReplaySSM on, and unified memory as given."""
+        provider = runtime.ForwardBinding()
+        provider.adapters = adapters
+        provider.free_memory = lambda: 0
         memory = SimpleNamespace(enable_unified_memory=unified_memory)
         exec_ = SimpleNamespace(
             mamba=SimpleNamespace(enable_linear_replayssm_spec=True)
         )
         with (
-            patch.object(runtime, "megakernel_enabled", return_value=True),
-            patch.object(runtime, "msa_serves", return_value=False),
-            patch.object(runtime, "_requirement_reasons", return_value=[]),
+            patch(
+                "sglang.srt.platforms.current_platform.get_megakernel_binding",
+                return_value=provider,
+            ),
+            patch.object(
+                runtime.ForwardBinding, "requirement_reasons", return_value=[]
+            ),
             patch.object(runtime, "_model_disable_reasons", return_value=[]),
             patch.object(runtime, "get_memory", return_value=memory),
             patch.object(runtime, "get_exec", return_value=exec_),
             patch.object(
                 runtime,
                 "get_device",
-                return_value=SimpleNamespace(watchdog_timeout=None),
+                return_value=SimpleNamespace(watchdog_timeout=None, gpu_id=0),
             ),
             patch.object(runtime, "_tokens_per_request", return_value=2),
             patch.object(runtime, "_decode_graphs_enabled", return_value=True),
             patch.object(runtime, "_gather_tp", side_effect=lambda x, group=None: [x]),
+            patch(
+                "sglang.srt.kernel_plugins.megakernel.lifecycle._gather_tp",
+                side_effect=lambda x: [x],
+            ),
             patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
         ):
             yield
@@ -855,12 +874,16 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
             patch.object(
                 runtime,
-                "built_megakernel",
+                "_installed",
                 side_effect=AssertionError("off must not inspect a provider"),
             ),
             patch.object(runtime, "megakernel_agree") as agree,
         ):
-            selected = runtime.bind_speculative_runtime_hooks(model, defaults)
+            selected = runtime.bind_speculative_runtime_hooks(
+                model,
+                defaults,
+                enabled=envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get(),
+            )
         self.assertIs(selected, defaults)
         agree.assert_not_called()
 
@@ -869,11 +892,15 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
         models = (torch.nn.Module(), _model())
         for model in models:
             with (
-                self.subTest(has_built=runtime.built_megakernel(model) is not None),
+                self.subTest(has_built=runtime._installed(model) is not None),
                 envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
                 patch.object(runtime, "_gather_tp", return_value=[False]),
             ):
-                selected = runtime.bind_speculative_runtime_hooks(model, defaults)
+                selected = runtime.bind_speculative_runtime_hooks(
+                    model,
+                    defaults,
+                    enabled=envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get(),
+                )
             self.assertIs(selected, defaults)
 
     def test_factory_replaces_the_local_keys(self):
@@ -890,7 +917,11 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
             patch.object(runtime, "_gather_tp", return_value=[True]),
         ):
-            selected = runtime.bind_speculative_runtime_hooks(model, defaults)
+            selected = runtime.bind_speculative_runtime_hooks(
+                model,
+                defaults,
+                enabled=envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get(),
+            )
         self.assertIs(selected.local_keys, custom_keys)
 
 
