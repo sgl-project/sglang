@@ -444,7 +444,7 @@ def test_captured_mamba_state_round_trip(layout, io_backend, kind):
 @pytest.mark.parametrize("item_size", [1024, 40000, 98304, 3 << 19])
 def test_mamba_kernel_moves_whole_items(item_size, num_items):
     """Both legs copy every byte of items smaller than, unaligned to and larger
-    than the kernel's 64 KiB work unit, for slot counts that do not divide its
+    than the load's 64 KiB work unit, for slot counts that do not divide the
     CTA quota, and leave the other slots untouched."""
     num_slots, num_layers = 12, 2
     layers = torch.randint(

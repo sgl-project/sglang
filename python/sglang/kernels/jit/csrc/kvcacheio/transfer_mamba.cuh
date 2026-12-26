@@ -12,8 +12,8 @@ constexpr int kBlockSize = 1024;
 
 constexpr int kBytesPerThreadPerStep = 16;
 constexpr int kBytesPerBlockPerStep = kBlockSize * kBytesPerThreadPerStep;
-// Each thread keeps 4 independent 16 B loads in flight, so one CTA round copies a 64 KiB work unit. Units go
-// round-robin over the CTAs, so a few large items still use the whole quota.
+// Load only: each thread keeps 4 independent 16 B host reads in flight, so one CTA round copies a 64 KiB work unit.
+// Units go round-robin over the CTAs, so a few large items still use the whole quota.
 constexpr int kStepsPerUnit = 4;
 constexpr int64_t kUnitBytes = kStepsPerUnit * kBytesPerBlockPerStep;
 
@@ -66,19 +66,31 @@ __launch_bounds__(kBlockSize, 1) void transfer_mamba_load_kernel(const __grid_co
 
 __global__
 __launch_bounds__(kBlockSize, 1) void transfer_mamba_backup_kernel(const __grid_constant__ MambaTransferParams params) {
-  const int64_t total_units = params.num_items * params.num_layers * params.units_per_item;
+  const int tid = threadIdx.x;
+  const int64_t total_work = params.num_items * params.num_layers;
 
-  for (int64_t unit = static_cast<int64_t>(blockIdx.x); unit < total_units; unit += gridDim.x) {
-    const int64_t work_id = unit / params.units_per_item;
-    const int64_t offset = (unit - work_id * params.units_per_item) * kUnitBytes;
+  for (int64_t work_id = static_cast<int64_t>(blockIdx.x); work_id < total_work; work_id += gridDim.x) {
     const int64_t layer_id = work_id % params.num_layers;
     const int64_t item_id = work_id / params.num_layers;
 
-    const char* src = reinterpret_cast<const char*>(params.layer_ptrs[layer_id]) +
-                      params.src_indices[item_id] * params.item_size + offset;
-    char* dst =
-        params.dst_base + params.dst_indices[item_id] * params.dst_layout_dim + layer_id * params.item_size + offset;
-    copy_unit(src, dst, min(kUnitBytes, params.item_size - offset));
+    const int64_t src_page = params.src_indices[item_id];
+    const int64_t dst_page = params.dst_indices[item_id];
+
+    const char* src = reinterpret_cast<const char*>(params.layer_ptrs[layer_id]) + src_page * params.item_size;
+
+    char* dst = params.dst_base + dst_page * params.dst_layout_dim + layer_id * params.item_size;
+
+    const int64_t base = static_cast<int64_t>(tid) * kBytesPerThreadPerStep;
+    if (base < params.item_size) {
+      uint4 v_cur = device::details::load_nc(reinterpret_cast<const uint4*>(src + base));
+      int64_t off;
+      for (off = base + kBytesPerBlockPerStep; off < params.item_size; off += kBytesPerBlockPerStep) {
+        uint4 v_next = device::details::load_nc(reinterpret_cast<const uint4*>(src + off));
+        device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
+        v_cur = v_next;
+      }
+      device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
+    }
   }
 }
 
@@ -166,8 +178,9 @@ struct TransferMambaKernel {
     if (num_items == 0) return;
 
     const auto device = device_.unwrap();
-    const int64_t units_per_item = (item_size + kUnitBytes - 1) / kUnitBytes;
-    dim3 grid(static_cast<unsigned>(std::min(block_quota, num_items * num_layers * units_per_item)));
+    const int64_t total_work = num_items * num_layers;
+    const int grid_x = static_cast<int>(std::min(block_quota, total_work));
+    dim3 grid(grid_x);
 
     const auto params = MambaTransferParams{
         .src_base = nullptr,
@@ -181,7 +194,7 @@ struct TransferMambaKernel {
         .layer_id = 0,
         .num_items = num_items,
         .num_layers = num_layers,
-        .units_per_item = units_per_item,
+        .units_per_item = 0,
     };
 
     LaunchKernel(grid, kBlockSize, device)(transfer_mamba_backup_kernel, params);
