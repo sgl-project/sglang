@@ -105,6 +105,83 @@ class TestMRopeAxisMap(CustomTestCase):
         torch.testing.assert_close(got_key, want_key, atol=0, rtol=0)
         self.assertFalse(torch.equal(got_query, query))
 
+    def test_glm_interleaved_forward_native_and_position_cache(self):
+        section, rotary_dim = [16, 24, 24], 128
+        seq_len = 6
+        t = torch.arange(seq_len, dtype=torch.long)
+        positions = torch.stack([t, t * 2 + 1, t * 3 + 5])
+        q = torch.randn(seq_len, 4 * rotary_dim)
+        k = torch.randn(seq_len, 2 * rotary_dim)
+
+        for interleaved in (False, True):
+            with self.subTest(interleaved=interleaved):
+                rope = build_mrope(
+                    section, rotary_dim, interleaved=interleaved, glm=True
+                )
+                cos_sin = rope.cos_sin_cache[positions]
+                cos_raw, sin_raw = cos_sin.chunk(2, dim=-1)
+                want_cos = select_by_axis(cos_raw, rope.axis_map)
+                want_sin = select_by_axis(sin_raw, rope.axis_map)
+                want_q = apply_rotary_emb(
+                    q.view(seq_len, -1, rotary_dim), want_cos, want_sin, True
+                ).reshape_as(q)
+                want_k = apply_rotary_emb(
+                    k.view(seq_len, -1, rotary_dim), want_cos, want_sin, True
+                ).reshape_as(k)
+
+                got_q, got_k = rope.forward_native(positions, q.clone(), k.clone())
+                torch.testing.assert_close(got_q, want_q, atol=0, rtol=0)
+                torch.testing.assert_close(got_k, want_k, atol=0, rtol=0)
+
+                rope.get_cos_sin_with_position(positions)
+                torch.testing.assert_close(
+                    rope.position_cos,
+                    want_cos.repeat(1, 2).view(-1, 1, 1, rotary_dim),
+                    atol=0,
+                    rtol=0,
+                )
+                torch.testing.assert_close(
+                    rope.position_sin,
+                    want_sin.repeat(1, 2).view(-1, 1, 1, rotary_dim),
+                    atol=0,
+                    rtol=0,
+                )
+
+    def test_glm_interleaved_cuda_matches_native(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        section, rotary_dim = [16, 24, 24], 128
+        seq_len = 8
+        t = torch.arange(seq_len, dtype=torch.long, device="cuda")
+        positions = torch.stack([t, t * 2 + 1, t * 3 + 5])
+        q = torch.randn(seq_len, 4 * rotary_dim, device="cuda")
+        k = torch.randn(seq_len, 2 * rotary_dim, device="cuda")
+
+        qwen_rope = build_mrope(
+            section, rotary_dim, interleaved=True, glm=False
+        ).to("cuda")
+        qwen_q, _ = qwen_rope.forward_cuda(positions, q.clone(), k.clone())
+        contig_rope = build_mrope(
+            section, rotary_dim, interleaved=False, glm=False
+        ).to("cuda")
+        contig_q, _ = contig_rope.forward_cuda(positions, q.clone(), k.clone())
+
+        for interleaved in (False, True):
+            with self.subTest(interleaved=interleaved):
+                rope = build_mrope(
+                    section, rotary_dim, interleaved=interleaved, glm=True
+                ).to("cuda")
+                cuda_q, cuda_k = rope.forward_cuda(positions, q.clone(), k.clone())
+                native_q, native_k = rope.forward_native(
+                    positions, q.clone(), k.clone()
+                )
+                torch.testing.assert_close(cuda_q, native_q, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(cuda_k, native_k, atol=1e-5, rtol=1e-5)
+                self.assertFalse(torch.allclose(cuda_q, qwen_q, atol=1e-2, rtol=1e-2))
+                self.assertFalse(
+                    torch.allclose(cuda_q, contig_q, atol=1e-2, rtol=1e-2)
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
