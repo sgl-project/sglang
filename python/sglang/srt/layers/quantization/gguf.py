@@ -70,8 +70,12 @@ elif _is_musa:
     from sglang.kernels.ops.moe.gguf_moe_weights_aot import resolve_gguf_moe_weights
 
     _musa_apply_gguf_moe_weights = resolve_gguf_moe_weights("musa")
-elif _is_npu:
-    from gguf import dequantize as gguf_dequantize
+else:
+    if _is_npu:
+        from gguf import dequantize as gguf_dequantize
+    from sglang.srt.layers.quantization.gguf_dequant_torch import (
+        ggml_dequantize_torch as ggml_dequantize,
+    )
 
 logger = logging.getLogger(__name__)
 
