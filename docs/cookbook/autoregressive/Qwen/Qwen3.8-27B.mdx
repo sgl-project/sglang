@@ -1,6 +1,6 @@
 ---
 title: Qwen3.8-27B
-description: "Deploy Qwen3.8-27B with SGLang — dense hybrid GDN vision-language model with BF16/FP8/NVFP4 W4A4 checkpoints and in-checkpoint MTP, single-GPU on H200, RTX PRO 6000, RTX 5090 and DGX Spark."
+description: "Deploy Qwen3.8-27B with SGLang — dense hybrid GDN vision-language model with BF16/FP8/NVFP4 W4A4 checkpoints and in-checkpoint MTP, single-GPU on H200, RTX PRO 6000, RTX 5090, DGX Spark and AMD MI355X."
 modalities: [text]
 capabilities: [vlm, mllm, vqa, video-understanding, reasoning, tool-calling]
 ---
@@ -44,7 +44,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 </Accordion>
 
-Pick your card + checkpoint precision to generate the launch command. The model runs single-GPU on H200, RTX PRO 6000, RTX 5090 and DGX Spark, and on two cards on Intel Arc Pro B-Series (BMG); each ships one operating point.
+Pick your card + checkpoint precision to generate the launch command. The model runs single-GPU on H200, RTX PRO 6000, RTX 5090, DGX Spark and AMD MI355X, and on two cards on Intel Arc Pro B-Series (BMG); each ships one operating point.
 
 <Note>
 `--mamba-full-memory-ratio` is the one sizing flag that matters for throughput
@@ -68,6 +68,49 @@ import { Qwen38MambaRatioCalculator } from "/src/snippets/_qwen38_mamba_ratio_ca
   envelope behind the pins is ISL 8192 / OSL 1024 at concurrency 1; throughput
   and acceptance-length numbers were not re-taken in that sweep.
 </Note>
+
+<Note>
+  **AMD MI355X** serves the AMD Quark MXFP4 checkpoint
+  (`amd/Qwen3.8-27B-Quark-AWQ-MXFP4`) with the ROCm image (the Docker output of
+  the panel; the generic image is CUDA-only), the AITER kernels
+  (`SGLANG_USE_AITER=1`, `--attention-backend aiter`) and an FP8 KV cache.
+
+  The recipe also sets `--cuda-graph-backend-prefill breakable`, because on
+  ROCm the prefill CUDA graph is off unless a backend is chosen. On one MI355X
+  it raised image-request throughput by 7.5% and cut TTFT by 10% (geometric
+  mean of eight image workloads): +9% to +19% with 512x512 or 768x1024 images,
+  prompts up to 1k tokens and up to 16 concurrent requests, within 2% with
+  2048x1600 images, 8k prompts or 64 to 256 concurrent requests. Text-only
+  throughput (8k in, 1k out) and greedy answers did not change.
+
+  Run one server per GPU by default. Splitting a server across two GPUs
+  (`--tp-size 2`, with `--mm-enable-dp-encoder` so that each GPU encodes whole
+  images) doubles the KV cache, but without the setting below it was slower than
+  one GPU on all eight image workloads (geometric mean: throughput -16%, TTFT
+  +32%).
+</Note>
+
+<Accordion title="MI355X with --tp-size 2: INT4 QuickReduce for large prefill all-reduces">
+
+At `--tp-size 2`, large prefill all-reduces can run through ROCm QuickReduce
+with INT4 quantization. `AITER_CUSTOM_AR_MAX_SIZE` lowers the AITER custom
+all-reduce cutoff to 8 MiB, so messages above it go to QuickReduce instead;
+smaller (decode) all-reduces keep the full-precision custom all-reduce.
+
+```bash Extra environment
+export ROCM_QUICK_REDUCE_QUANTIZATION=INT4
+export AITER_CUSTOM_AR_MAX_SIZE=8388608
+```
+
+Measured on two MI355X, with against without these two variables:
+image-request throughput +35%, TTFT -29% and TPOT -25% (same eight image
+workloads), text-only throughput (8k in, 1k out) +20%. That puts the two-GPU
+server 13% above one single-GPU server on the image workloads, well short of
+two single-GPU servers. QuickReduce INT4 is lossy: the full GSM8K score did not
+change (0.973 with, 0.972 without), but 6 of 25 greedy answers did (5 of 8
+image prompts), so check accuracy on your own workload before you enable it.
+
+</Accordion>
 
 ### Mamba ratio calculator
 
@@ -180,6 +223,11 @@ context from earlier messages.
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Qwen3.8-27B-NVFP4 (NVIDIA)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>NVIDIA's ModelOpt export of the same W4A4 body, `lm_head` packed to FP4</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4">nvidia/Qwen3.8-27B-NVFP4</a></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.05)"}}>Qwen3.8-27B-MXFP4 (AMD)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MXFP4 W4A4 (Quark AWQ), vision encoder BF16; MI355X</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><a href="https://huggingface.co/amd/Qwen3.8-27B-Quark-AWQ-MXFP4">amd/Qwen3.8-27B-Quark-AWQ-MXFP4</a></td>
     </tr>
   </tbody>
 </table>
