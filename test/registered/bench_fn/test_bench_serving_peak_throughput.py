@@ -284,9 +284,11 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
             ttft=0.1,
             itl=[0.05, 0.15, 0.02],
             text_chunks=["   ", "a b", ("c", "d")],
-            output_len=5,
+            # Raised past the gate's 2-token allowance so the run is split.
+            output_len=7,
             generated_text="first a b c d",
         )
+        out.output_len_exact = True
         metrics, _ = calculate_metrics(
             None, [out], 1.0, _WordTokenizer(), "sglang-oai-chat", accept_length=2.0
         )
