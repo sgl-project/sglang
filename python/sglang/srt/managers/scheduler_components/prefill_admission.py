@@ -44,6 +44,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -222,6 +223,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        other_running_reqs: Optional[Sequence[Req]] = None,
     ):
         self.page_size = page_size
         self.cuts = PrefillCuts.for_cache(
@@ -274,15 +276,24 @@ class PrefillAdder:
         self.log_replay_tokens = 0
         self.reprocessed_log_input_tokens = 0
 
-        if running_batch is not None:
+        # Siblings share the KV pool but cannot be preempted by this batch.
+        reserved_reqs = running_batch.reqs if running_batch is not None else []
+        self.other_running_reqs: List[Req] = []
+        if other_running_reqs:
+            seen = {id(r) for r in reserved_reqs}
+            for r in other_running_reqs:
+                if id(r) not in seen and not r.finished():
+                    self.other_running_reqs.append(r)
+                    seen.add(id(r))
+            reserved_reqs = [*reserved_reqs, *self.other_running_reqs]
+        if running_batch is not None or self.other_running_reqs:
             # Estimate the offset in the remaining token space
             running_new_tokens = [
-                self._get_running_request_total_token_offset(r)
-                for r in running_batch.reqs
+                self._get_running_request_total_token_offset(r) for r in reserved_reqs
             ]
             self.memory_budget.total_offset += sum(running_new_tokens)
             self.memory_budget.reserve_running_windows(
-                running_batch.reqs, max_new_tokens=running_new_tokens
+                reserved_reqs, max_new_tokens=running_new_tokens
             )
 
         self.priority_scheduling_preemption_threshold = (
@@ -895,10 +906,11 @@ class PrefillAdder:
 
     def _running_reqs(self) -> List[Req]:
         # A finished request still in the batch has freed its KV (see
-        # `preempt_to_schedule`).
-        if self.running_batch is None:
-            return []
-        return [r for r in self.running_batch.reqs if not r.finished()]
+        # `preempt_to_schedule`). Re-read the batch after any preemption.
+        running = self.running_batch.reqs if self.running_batch is not None else []
+        reqs = [r for r in running if not r.finished()]
+        reqs.extend(r for r in self.other_running_reqs if not r.finished())
+        return reqs
 
     def _exact_length(self, req: Req) -> bool:
         """Whether ``req`` decodes exactly its ``max_new_tokens``, one token a
@@ -967,6 +979,7 @@ class PrefillAdder:
         if (
             self.counted_reqs
             or (self.running_batch is not None and self.running_batch.reqs)
+            or any(not r.finished() for r in self.other_running_reqs)
             or self.kv_awaiting_transfer
         ):
             return
@@ -984,7 +997,11 @@ class PrefillAdder:
 
     def batch_is_full_after_no_token(self, req: Req) -> bool:
         """whether running work must finish before another admission attempt"""
-        return bool(self.can_run_list) or not self.running_batch.is_empty()
+        return (
+            bool(self.can_run_list)
+            or not self.running_batch.is_empty()
+            or any(not r.finished() for r in self.other_running_reqs)
+        )
 
     @capacity_decision
     def add_one_req(
