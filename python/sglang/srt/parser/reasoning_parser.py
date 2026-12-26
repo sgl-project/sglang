@@ -1806,6 +1806,29 @@ class Gemma4Detector(BaseReasoningFormatDetector):
         )
         self.think_start_self_label = "thought\n"
 
+    def _is_truncated_think_start(self, text: str) -> bool:
+        """Whether `text` ends inside the ``<|channel>thought\n`` header, after
+        the channel token already arrived. Such a header must stay hidden: the
+        base parser would otherwise leak the raw marker as content (streaming)
+        or reasoning (one-shot)."""
+        think_start_text = self.think_start_token + self.think_start_self_label
+        return (
+            text.startswith(self.think_start_token)
+            and len(text) < len(think_start_text)
+            and think_start_text.startswith(text)
+        )
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        if self._is_truncated_think_start(text):
+            return StreamingParseResult()
+        return super()._detect_and_parse_impl(text)
+
+    def finish(self) -> StreamingParseResult:
+        if self._is_truncated_think_start(self._buffer):
+            self._buffer = ""
+            return StreamingParseResult()
+        return super().finish()
+
 
 _INKLING_CONTENT_KINDS = {
     CONTENT_THINKING: "reasoning",

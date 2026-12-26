@@ -697,6 +697,31 @@ class TestGemma4Detector(CustomTestCase):
         result3 = self.detector.parse_streaming_increment("reasoning here")
         self.assertEqual(result3.reasoning_text, "reasoning here")
 
+    def test_truncated_thought_header_is_hidden(self):
+        """A max_tokens cut after ``<|channel>`` but before ``thought\n`` ends the
+        stream inside the thought header. Neither mode may leak the raw header
+        as content (streaming) or reasoning (one-shot)."""
+        for text in ("<|channel>", "<|channel>t", "<|channel>thought"):
+            for stream_reasoning in (True, False):
+                with self.subTest(text=text, stream_reasoning=stream_reasoning):
+                    parser = ReasoningParser(
+                        "gemma4", stream_reasoning=stream_reasoning
+                    )
+                    self.assertEqual(parser.parse_non_stream(text), ("", ""))
+
+                    streaming = ReasoningParser(
+                        "gemma4", stream_reasoning=stream_reasoning
+                    )
+                    reasoning, content = "", ""
+                    for char in text:
+                        r, c = streaming.parse_stream_chunk(char)
+                        reasoning += r or ""
+                        content += c or ""
+                    r, c = streaming.parse_stream_end()
+                    reasoning += r or ""
+                    content += c or ""
+                    self.assertEqual((reasoning, content), ("", ""))
+
 
 class TestQwen4ReasoningParser(CustomTestCase):
     """Qwen4 prompts open the think block themselves, so only ``</think>`` splits
