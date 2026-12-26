@@ -41,6 +41,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_serving,
+    is_scheduler_io_rank,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.gauge_histogram import GaugeHistogram
@@ -863,6 +864,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # Observed for every request at every stage; `labels()` rebuilds and
         # stringifies the label tuple on each call.
         self._per_stage_req_latency_children: Dict[str, Any] = {}
+        self.kv_fetch_stage_duration_seconds = Histogram(
+            name="sglang:kv_fetch_stage_duration_seconds",
+            documentation="Time spent in each remote KV fetch stage before first admission.",
+            labelnames=[k for k in labels if k not in ("source", "stage")]
+            + ["source", "stage"],
+            buckets=exponential_buckets(start=0.00001, width=1.6, length=41),
+        )
+        self._kv_fetch_children = {}
 
         # =================================================================
         # Grammar
@@ -1427,6 +1436,29 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def observe_queue_time(self, latency: float) -> None:
         self._log_histogram(self.queue_time, latency)
+
+    def observe_kv_fetch(
+        self,
+        source: str,
+        waiting_to_start: float,
+        in_progress: float,
+        completed_waiting: float,
+    ) -> None:
+        # One observation per request even when several ranks load its KV.
+        if not is_scheduler_io_rank():
+            return
+        children = self._kv_fetch_children.get(source)
+        if children is None:
+            children = self._kv_fetch_children[source] = tuple(
+                self.kv_fetch_stage_duration_seconds.labels(
+                    **{**self.labels, "source": source, "stage": stage}
+                )
+                for stage in ("waiting_to_start", "in_progress", "completed_waiting")
+            )
+        for child, duration in zip(
+            children, (waiting_to_start, in_progress, completed_waiting)
+        ):
+            child.observe(duration)
 
     def observe_weight_load(self, duration_seconds: float, source: str) -> None:
         # Edge-triggered: engine is paused during the update, so log_stats

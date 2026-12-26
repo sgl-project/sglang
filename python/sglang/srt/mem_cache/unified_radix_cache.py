@@ -150,6 +150,7 @@ from sglang.srt.utils.device import get_device_module
 from sglang.srt.utils.poll_timer import PollTimer
 
 if TYPE_CHECKING:
+    from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.cache_controller import HiCacheAck
     from sglang.srt.managers.req import Req, ReqKvInfo
@@ -3384,6 +3385,7 @@ class UnifiedRadixCache(BasePrefixCache):
         cache_salt: Optional[str] = None,
         storage_hit_end: Optional[int] = None,
         *,
+        time_stats: Optional[SchedulerReqTimeStats] = None,
         kv_hints: Optional[KvHintsEnvelope] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
@@ -3537,6 +3539,11 @@ class UnifiedRadixCache(BasePrefixCache):
             matched_prefix_tokens,
             aux_xfers or None,
             assume_stored=assume_stored,
+            kv_fetch=(
+                time_stats.new_kv_fetch("hicache", retry_hit=assume_stored)
+                if time_stats is not None
+                else None
+            ),
             media_identity=media_identity,
             storage_read_metadata=self._storage_read_metadata(
                 kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
@@ -3993,6 +4000,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.prefetch_loaded_tokens_by_reqid[request] = loaded_from_storage
         if loaded_from_storage > 0:
+            if operation.kv_fetch is not None:
+                operation.kv_fetch.ready_at = time.perf_counter()
             self.prefetch_loaded_storage_start_by_reqid[request] = (
                 operation.storage_start + insert_result.prefix_len
             )
@@ -4713,6 +4722,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.ongoing_prefetch[request] = info._replace(
                 host_indices=host_indices, rotation_base=rotation_base
             )
+            if operation.kv_fetch is not None:
+                operation.kv_fetch.started_at = time.perf_counter()
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -4764,6 +4775,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.revoke_pending_prefetch(request)
                     continue
                 self._account_prefetch_outcome(operation, revoked=False)
+                # A confirmed hit can wait several ticks for staging capacity.
+                if operation.kv_fetch is not None and not operation.kv_fetch.matched_at:
+                    operation.kv_fetch.matched_at = time.perf_counter()
                 # A parked hit keeps its turn: a newer hit must not take the
                 # staging or anchor budget the parked head is waiting for.
                 parked_ahead = buffer_mode and bool(

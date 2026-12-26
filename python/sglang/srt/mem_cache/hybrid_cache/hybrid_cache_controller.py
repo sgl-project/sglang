@@ -59,6 +59,7 @@ from sglang.srt.observability.trace import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.observability.req_time_stats import KVFetchTiming
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 
@@ -207,6 +208,8 @@ class StorageOperation(BaseStorageOperation):
 
 
 class PrefetchOperation(StorageOperation):
+    kv_fetch: Optional[KVFetchTiming] = None
+
     def __init__(
         self,
         handle: CacheRequestHandle,
@@ -1384,6 +1387,7 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
         assume_stored: bool = False,
         *,
+        kv_fetch: Optional[KVFetchTiming] = None,
         storage_read_metadata: Optional[dict[str, Any]] = None,
         kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ) -> PrefetchOperation:
@@ -1397,6 +1401,7 @@ class HybridCacheController(BaseHiCacheController):
             storage_read_metadata=storage_read_metadata,
             kv_event_metadata_builder=kv_event_metadata_builder,
         )
+        operation.kv_fetch = kv_fetch
         self.prefetch_queue.put(operation)
         return operation
 
@@ -1424,6 +1429,7 @@ class HybridCacheController(BaseHiCacheController):
         pool_transfers: Optional[list[PoolTransfer]],
         assume_stored: bool = False,
         *,
+        kv_fetch: Optional[KVFetchTiming] = None,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         storage_read_metadata: Optional[dict[str, Any]] = None,
         kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
@@ -1437,6 +1443,7 @@ class HybridCacheController(BaseHiCacheController):
                     prefix_keys,
                     extra_pools=pool_transfers,
                     assume_stored=assume_stored,
+                    kv_fetch=kv_fetch,
                     storage_read_metadata=storage_read_metadata,
                     kv_event_metadata_builder=kv_event_metadata_builder,
                 )
@@ -1480,6 +1487,7 @@ class HybridCacheController(BaseHiCacheController):
         # Every rank queries and allocates in ticket order on the worker.
         # Admission waits for the normal completion ACK, including misses.
         operation.is_pp_broadcast = True
+        operation.kv_fetch = kv_fetch
         state = PPPrefetchState(ticket=ticket, operation=operation)
         with self.pp_prefetch_state_lock:
             if rid in self.pp_prefetch_states:
@@ -1687,6 +1695,8 @@ class HybridCacheController(BaseHiCacheController):
                         hash_value, storage_hit_count = self._storage_hit_query(
                             operation
                         )
+                        if operation.kv_fetch is not None and storage_hit_count > 0:
+                            operation.kv_fetch.matched_at = time.perf_counter()
                         storage_hit_count = min(
                             storage_hit_count,
                             self.mem_pool_host.available_size(pool=PoolName.KV),
@@ -1728,6 +1738,8 @@ class HybridCacheController(BaseHiCacheController):
                     operation.mark_terminate()
                 if operation.pool_transfers:
                     self._resolve_sidecar_kv_derived_pool_transfers(operation)
+                if operation.kv_fetch is not None and storage_hit_count > 0:
+                    operation.kv_fetch.started_at = time.perf_counter()
                 self.prefetch_buffer.put(operation)
             except Exception:
                 logger.exception("PP HiCache ticket processing failed.")

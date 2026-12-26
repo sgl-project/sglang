@@ -566,6 +566,8 @@ class DecodeRequest:
     # Overlap without the deferred publish: (ready event, send_metadata args,
     # kwargs) until the forward and any pinned metadata readback are done.
     pending_metadata: Optional[Tuple[Any, tuple, dict]] = None
+    # A held destination cannot receive KV until we publish its addresses.
+    metadata_sent_at: float = 0.0
     # The receive rows of that held send, while no peer has their ids.
     pending_receive: Optional[_PendingReceive] = None
     # When a page move first saw this rank's receive fail (`time.monotonic()`);
@@ -2257,6 +2259,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if ready is not None:
             decode_req.pending_metadata = (ready, args, metadata_kwargs)
         else:
+            decode_req.metadata_sent_at = time.perf_counter()
             decode_req.kv_receiver.send_metadata(*args, **metadata_kwargs)
         if (
             decode_req.is_rebootstrap
@@ -2688,6 +2691,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     decode_req.req
                 )
             else:
+                if decode_req.metadata_sent_at:
+                    decode_req.req.time_stats.set_decode_kv_fetch_start(
+                        decode_req.metadata_sent_at
+                    )
                 committed_output_id = output_id[0].item()
                 customized_info = self.metadata_buffers.get_customized_info(idx)
                 if customized_info is not None:
@@ -2836,6 +2843,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                             decode_req, args
                         )
                     )
+                decode_req.metadata_sent_at = time.perf_counter()
                 decode_req.kv_receiver.send_metadata(*args, **kwargs)
                 if (
                     decode_req.is_rebootstrap

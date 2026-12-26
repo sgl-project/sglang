@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -270,24 +271,31 @@ class TestBufferModeStreamedRestore(
         avail0 = self._host_avail_sizes(cons)
 
         req_id = CacheRequestHandle("stream-full-multi", 0)
+        stats = SchedulerReqTimeStats(
+            enable_metrics=True, metrics_collector=mock.Mock()
+        )
         cons.prefetch_from_storage(
-            req_id, cons.root_node_handle(), array("q", seq), None, None
+            req_id, cons.root_node_handle(), array("q", seq), time_stats=stats
         )
 
         # Observe streaming in progress before the final chunk stages.
-        saw_streaming = False
+        first_start = None
         deadline = time.time() + 10.0
         while time.time() < deadline:
             cons.check_hicache_events()
             if cons.buffer_pipeline.has_active_stream(req_id):
-                saw_streaming = True
+                if first_start is None:
+                    first_start = stats.kv_fetch.started_at
+                self.assertEqual(stats.kv_fetch.ready_at, 0.0)
                 self.assertFalse(cons.check_prefetch_progress(req_id))
             if cons.check_prefetch_progress(req_id) and cons.buffer_pipeline.has_staged(
                 req_id
             ):
                 break
             time.sleep(0.005)
-        self.assertTrue(saw_streaming, "expected multi-chunk streaming state")
+        self.assertTrue(first_start, "expected multi-chunk streaming state")
+        self.assertEqual(stats.kv_fetch.started_at, first_start)
+        self.assertGreaterEqual(stats.kv_fetch.ready_at, first_start)
         self.assertTrue(cons.buffer_pipeline.has_staged(req_id))
         self.assertEqual(cons._prefetch_outcome_stats["declined_host_oversize"], 0)
         self.assertEqual(cons.pop_prefetch_loaded_tokens(req_id), len(seq))

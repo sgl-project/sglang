@@ -644,6 +644,25 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert len(backend.prefetch_futures) == 1
         assert allocator.available_size() == available - 6
 
+    def test_fetch_timing_excludes_lookup_and_stops_at_publication(self):
+        cache, backend, req, _ = self._fixture()
+        req.time_stats.set_metrics_collector(MagicMock())
+        req.time_stats.set_wait_queue_entry_time(100.0)
+        self._enqueue(cache, req, complete_lookup=False)
+        backend.lookup_futures[0].set_result(backend.restorable)
+        with patch("time.perf_counter", return_value=105.0):
+            cache.linker.check_prefetch_events()
+        backend.prefetch_futures[0].set_result(True)
+        with patch("time.perf_counter", return_value=107.0):
+            cache.linker.check_prefetch_events()
+        self.assertEqual(self._match(cache, req).device_prefix_len, 6)
+        self.assertTrue(cache.check_prefetch_progress(req.cache_request_handle))
+        req.time_stats.set_forward_entry_time(110.0)
+        self.assertEqual(
+            req.time_stats.metrics_collector.observe_kv_fetch.call_args.args,
+            ("linker", 0.0, 2.0, 3.0),
+        )
+
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
         for peer_pages, relookup, hit_tokens, reduced_sizes in (
@@ -684,8 +703,20 @@ class TestLinkerDevicePrefetch(CustomTestCase):
     def test_prefetch_starts_load_immediately_with_default_sync_lookup(self):
         cache, backend, req, allocator = self._fixture(async_lookup=False)
         available = allocator.available_size()
+        req.time_stats.set_metrics_collector(MagicMock())
+        req.time_stats.set_wait_queue_entry_time(100.0)
+        pin = cache.inc_lock_ref
 
-        self._enqueue(cache, req, complete_lookup=False)
+        def pin_prefix(node):
+            clock.return_value = 105.0
+            return pin(node)
+
+        # A synchronous hit is confirmed before the scheduler pins the prefix.
+        with (
+            patch("time.perf_counter", return_value=103.0) as clock,
+            patch.object(cache, "inc_lock_ref", side_effect=pin_prefix),
+        ):
+            self._enqueue(cache, req, complete_lookup=False)
 
         assert backend.lookup.call_count == 1
         assert not backend.lookup_futures
@@ -693,9 +724,15 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert allocator.available_size() == available - 6
 
         backend.prefetch_futures[0].set_result(True)
-        cache.linker.check_prefetch_events()
+        with patch("time.perf_counter", return_value=108.0):
+            cache.linker.check_prefetch_events()
 
         assert self._match(cache, req).device_prefix_len == 6
+        req.time_stats.set_forward_entry_time(109.0)
+        self.assertEqual(
+            req.time_stats.metrics_collector.observe_kv_fetch.call_args.args,
+            ("linker", 2.0, 3.0, 1.0),
+        )
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):

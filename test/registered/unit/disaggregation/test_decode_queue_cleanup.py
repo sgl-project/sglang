@@ -630,6 +630,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
         receiver.send_metadata.assert_not_called()
         self.assertTrue(decode_req.awaiting_publish)
+        self.assertEqual(decode_req.metadata_sent_at, 0.0)
         self.assertEqual(decode_req.metadata_buffer_index, 0)
         self.assertEqual(queue.req_to_metadata_buffer_idx_allocator.available_size(), 3)
         entry_time = decode_req.req.time_stats.set_decode_transfer_queue_entry_time
@@ -641,6 +642,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
         queue._publish_stream.wait_event.assert_called_once_with(allocated)
         receiver.send_metadata.assert_called_once()
+        self.assertGreater(decode_req.metadata_sent_at, 0.0)
         entry_time.assert_called_once()
         page_indices, metadata_index, state_indices = (
             receiver.send_metadata.call_args.args

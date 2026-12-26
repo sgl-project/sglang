@@ -4749,6 +4749,7 @@ class Scheduler(
                     extra_key=req.extra_key,
                     cache_salt=req.cache_salt,
                     storage_hit_end=storage_hit_end,
+                    time_stats=req.time_stats,
                     kv_hints=req.kv_hints,
                     media_identity=req.media_prefix_identity,
                     request_cache_salt=req._user_cache_salt,
