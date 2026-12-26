@@ -59,9 +59,10 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.configs.loop_plan import LoopPlan
 from sglang.srt.layers.utils.looped_layers import (
     LoopWindow,
-    RunPass,
+    RunLoopPass,
     StackLoop,
     loopable_call_contract,
     plan_local_windows,
@@ -175,9 +176,13 @@ def anchored_euler(
 
 
 class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
-    """The loop rule for one ``LoopConfig``."""
+    """Bind an Euler execution to each local window of the configured stack."""
 
     config: LoopConfig
+    hands_off_to_pp: bool = False
+
+    def bind_window(self, window: LoopWindow) -> TrainingFreeLoop:
+        return msgspec.structs.replace(self, hands_off_to_pp=window.hands_off_to_pp)
 
     def windows(self) -> List[Tuple[int, int]]:
         """One window for ``mode="block"``, one per layer for ``mode="layer"``."""
@@ -201,25 +206,25 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
             f"--training-free-loop does not support forward mode {mode.name}"
         )
 
-    def run_window(
+    def execute(
         self,
         *,
-        window: LoopWindow,
-        hidden_states: torch.Tensor,
+        plan: LoopPlan,
+        state: torch.Tensor,
         forward_batch: ForwardBatch,
-        run_pass: RunPass,
+        run_pass: RunLoopPass[torch.Tensor],
     ) -> torch.Tensor:
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 
         config = self.config
-        x0 = residual_batch.snapshot(hidden_states, forward_batch)
+        x0 = residual_batch.snapshot(state, forward_batch)
         # Iteration k=1 is the model's own pass on the stream as it arrives.
-        first = residual_batch.snapshot(run_pass(hidden_states), forward_batch)
+        first = residual_batch.snapshot(run_pass(state, 0), forward_batch)
 
         def pass_from(x: torch.Tensor) -> torch.Tensor:
             # The next add+norm updates the written residual in place, and the
             # caller still reads x.
-            return run_pass(residual_batch.set_written(x.clone(), forward_batch))
+            return run_pass(residual_batch.set_written(x.clone(), forward_batch), 0)
 
         x = anchored_euler(
             x0=x0,
@@ -230,7 +235,7 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
         )
         if config.cache_strategy != "last_iteration":
             pass_from(x if config.cache_strategy == "last" else x0)
-        if window.hands_off_to_pp:
+        if self.hands_off_to_pp:
             return _pp_handoff(x, forward_batch)
         # The next layer reads x as the complete residual stream.
         return residual_batch.set_written(x, forward_batch)

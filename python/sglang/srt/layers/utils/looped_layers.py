@@ -25,7 +25,7 @@ the model keeps driving them with its own loop::
         hidden_states = self.layers[i](positions, hidden_states, forward_batch)
 
 Indexing a window layer returns a :class:`LayerCallSite`. Calling it runs this
-call's part of the window under a :class:`LoopRule`:
+call's part of the window under a :class:`LoopExecution`:
 
 - the rule declines the forward (bypassed decode, an idle batch): the physical
   layer runs as usual;
@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import inspect
 import operator
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -53,6 +54,7 @@ from typing import (
     Sequence,
     Tuple,
     TypeVar,
+    runtime_checkable,
 )
 
 import msgspec
@@ -63,8 +65,7 @@ from sglang.srt.configs.loop_plan import LayerVisit, LoopPlan, build_loop_plan
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-# Runs the window's layers once, in order, from ``hidden_states`` (under the
-# residual stream as it stands) and returns the last layer's output.
+# Legacy LoopRule callbacks implicitly replay the only pass of a window.
 RunPass = Callable[[torch.Tensor], torch.Tensor]
 
 
@@ -122,14 +123,23 @@ class LoopWindow(msgspec.Struct, frozen=True, kw_only=True):
     hands_off_to_pp: bool = False
 
 
-class LoopRule(Protocol):
-    """What a loop does with a window; the list decides when it runs."""
-
+class _WindowSource(Protocol):
     def windows(self) -> Sequence[Tuple[int, int]]:
         """The ``(start, end)`` global layer ids of every window, in order."""
 
     def should_loop(self, forward_batch: ForwardBatch) -> bool:
         """Whether this forward loops; False runs every layer once."""
+
+
+@runtime_checkable
+class WindowBuilder(_WindowSource, Protocol):
+    """Choose a policy for each local window at stack construction."""
+
+    def bind_window(self, window: LoopWindow) -> LoopExecution[torch.Tensor]: ...
+
+
+class LoopRule(_WindowSource, Protocol):
+    """Compatibility interface for existing custom run_window rules."""
 
     def run_window(
         self,
@@ -191,7 +201,7 @@ def loopable_call_contract(architectures: Sequence[str]) -> LayerCallContract:
 class StackLoop(msgspec.Struct, frozen=True, kw_only=True):
     """A loop to apply to a decoder stack as ``make_layers`` builds it."""
 
-    rule: LoopRule
+    rule: WindowBuilder | LoopRule
     contract: LayerCallContract
 
 
@@ -249,6 +259,12 @@ def with_loop_windows(
     )
     if not windows:
         return modules
+    rule = loop.rule
+    bind = (
+        rule.bind_window
+        if isinstance(rule, WindowBuilder)
+        else partial(_LegacyWindowExecution, rule)
+    )
     loops = []
     for window in windows:
         width = window.end - window.start
@@ -256,7 +272,7 @@ def with_loop_windows(
         loops.append(
             BoundLoop(
                 plan=build_loop_plan(width, 0, width, 1),
-                execution=_WindowExecution(loop.rule, window),
+                execution=bind(window),
                 offset=window.start,
                 calls=_LayerCalls(
                     _window_signature(modules, window),
@@ -410,7 +426,7 @@ class BoundLoop(msgspec.Struct, Generic[_State], frozen=True):
         return run_visits(state, plan.coda)
 
 
-class _WindowExecution(msgspec.Struct, frozen=True):
+class _LegacyWindowExecution(msgspec.Struct, frozen=True):
     """Adapt the window rule's repeated calls to the same physical pass."""
 
     rule: LoopRule
@@ -544,6 +560,7 @@ __all__ = [
     "LoopWindow",
     "LoopedLayerList",
     "StackLoop",
+    "WindowBuilder",
     "loopable_call_contract",
     "plan_local_windows",
     "with_loop_plan",
