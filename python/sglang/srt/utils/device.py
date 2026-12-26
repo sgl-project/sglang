@@ -1505,6 +1505,19 @@ def is_gfx115_supported():
 
 
 @lru_cache(maxsize=1)
+def is_gfx120_supported():
+    """
+    Returns whether the current platform is AMD RDNA4 (gfx1200 / gfx1201,
+    e.g. Radeon RX 9070 / Radeon AI PRO R9700). Excludes CDNA-classified gfx1250.
+    """
+    if is_hip():
+        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        return any(gfx in gcn_arch for gfx in ["gfx1200", "gfx1201"])
+    else:
+        return False
+
+
+@lru_cache(maxsize=1)
 def is_gfx1250_supported():
     """
     Returns whether the current platform is AMD RDNA4 (gfx1250).

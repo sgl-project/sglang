@@ -62,6 +62,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_flashinfer_available,
     is_gfx95_supported,
+    is_gfx120_supported,
     is_hip,
     is_sail,
     is_xpu,
@@ -346,7 +347,7 @@ class Mxfp4Config(QuantizationConfig):
         is_checkpoint_mxfp4_serialized = "mxfp4" in quant_method
 
         if _is_hip:
-            if is_gfx95_supported():
+            if is_gfx95_supported() or is_gfx120_supported():
                 return cls(
                     is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized
                 )
@@ -444,6 +445,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     use_prims_ts: bool = False
     use_hpc_ops: bool = False
     use_cutedsl: bool = False
+    use_rdna4_mxfp4_w4a16: bool = False
 
     def __init__(
         self,
@@ -465,6 +467,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self.use_aiter_moe = _use_aiter and get_moe_a2a_backend().supports_aiter()
         else:
             self.use_aiter_moe = get_moe_runner_backend().is_aiter()
+        self.use_rdna4_mxfp4_w4a16 = (
+            _is_hip
+            and is_gfx120_supported()
+            and not self.use_aiter_moe
+            and not get_bool_env_var("SGLANG_DISABLE_RDNA4_MXFP4_TRITON", "false")
+        )
         # True W4A8: DeepGEMM fp8_fp4 grouped GEMM (SM100 MXF8F6F4 UMMA).
         # Weights stay MXFP4 (e2m1 + ue8m0 g32, zero requantization);
         # activations are quantized to fp8 per-token-group-128.
@@ -669,11 +677,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
-        elif _is_xpu:
-            # The XPU grouped GEMM recovers K/N from the packed weight shapes and
-            # the group size from the scale shape, so it takes the checkpoint
-            # dims. Keep this ahead of the bf16-dequant branch so the XPU layout
-            # is not padded to its alignment.
+        elif _is_xpu or self.use_rdna4_mxfp4_w4a16:
+            # The XPU grouped GEMM and RDNA4 fused Triton W4A16 kernels recover
+            # K/N from the packed weight shapes and the group size from the scale
+            # shape, so they take the checkpoint dims directly without repacking.
             #
             # Align to mxfp4_block anyway: gpt_oss.py shards the intermediate by
             # whole mxfp4 blocks (ceil(blocks / tp) * 32), so a rank's slice can
@@ -877,6 +884,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         if self.use_hpc_ops:
             self._process_weights_for_hpc_ops_sm120(layer)
+            return
+
+        if self.use_rdna4_mxfp4_w4a16:
+            # Fused RDNA4 W4A16 Triton kernels read packed uint8 E2M1 weights
+            # and uint8 E8M0 block-32 scales directly with zero repacking and
+            # zero BF16 weight materialization in HBM.
+            layer._mxfp4_backend = "rdna4_triton_w4a16"
             return
 
         if self.use_deepgemm_mxfp4_w4a16_mma:
@@ -2330,6 +2344,41 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return self._apply_sm100_trtllm_gen(layer, dispatch_output)
         if self.use_aiter_moe:
             return self._apply_aiter(layer, dispatch_output)
+
+        if self.use_rdna4_mxfp4_w4a16:
+            from sglang.kernels.ops.moe.mxfp4_fused_triton_moe import (
+                fused_mxfp4_w4a16_moe,
+            )
+
+            assert TopKOutputChecker.format_is_standard(topk_output)
+            topk_weights, topk_ids, _ = topk_output
+            moe_runner_config = self.moe_runner_config
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
+            )
+            output = fused_mxfp4_w4a16_moe(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                topk_weights,
+                topk_ids,
+                w13_bias=getattr(layer, "w13_weight_bias", None),
+                w2_bias=getattr(layer, "w2_weight_bias", None),
+                activation=moe_runner_config.activation,
+                apply_router_weight_on_input=moe_runner_config.apply_router_weight_on_input,
+                routed_scaling_factor=moe_runner_config.routed_scaling_factor,
+                gemm1_alpha=moe_runner_config.gemm1_alpha,
+                gemm1_clamp_limit=moe_runner_config.gemm1_clamp_limit,
+                swiglu_limit=moe_runner_config.swiglu_limit,
+                gate_up_interleaved=getattr(
+                    moe_runner_config, "gate_up_interleaved", False
+                ),
+            )
+            return StandardCombineInput(hidden_states=output)
 
         quant_info = TritonMoeQuantInfo(
             w13_weight=layer.w13_weight,
