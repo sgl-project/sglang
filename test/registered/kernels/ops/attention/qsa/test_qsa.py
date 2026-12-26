@@ -1302,8 +1302,8 @@ class _DispatchIndexer:
     index_n_heads = 4
     compress_ratio = 4
     _pending_ring_slots = QSAIndexer._pending_ring_slots
-    # forward_cuda (the code under test) delegates to _forward_impl; bind the
-    # real implementation so this mock indexer can be dispatched through it.
+    # The platform forwards (the code under test) delegate to _forward_impl; bind
+    # the real implementation so this mock indexer can be dispatched through it.
     _forward_impl = QSAIndexer._forward_impl
 
     def __init__(self):
@@ -1623,13 +1623,16 @@ def test_qsa_prefill_selection_microchunks_rows(monkeypatch):
     torch.testing.assert_close(actual, expected)
 
 
-def test_qsa_forward_cuda_dispatches_prefill_and_decode_mqa():
+@pytest.mark.parametrize(
+    "forward", [QSAIndexer.forward_cuda, QSAIndexer.forward_cpu], ids=["cuda", "cpu"]
+)
+def test_qsa_platform_forward_dispatches_prefill_and_decode_mqa(forward):
     indexer = _DispatchIndexer()
     metadata = _DispatchMetadata()
     inputs = torch.zeros(1, 16)
     positions = torch.zeros(1, dtype=torch.int32)
 
-    prefill_result = QSAIndexer.forward_cuda(
+    prefill_result = forward(
         indexer,
         inputs,
         positions,
@@ -1641,7 +1644,7 @@ def test_qsa_forward_cuda_dispatches_prefill_and_decode_mqa():
     assert prefill_result.item() == 1
 
     positions.fill_(99)
-    decode_result = QSAIndexer.forward_cuda(
+    decode_result = forward(
         indexer,
         inputs,
         positions,
