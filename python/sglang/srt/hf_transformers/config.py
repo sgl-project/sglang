@@ -340,6 +340,17 @@ class HfModelConfigParser(ModelConfigParserBase):
                 if not hasattr(config, key) and val is not None:
                     setattr(config, key, val)
 
+        if config.model_type == "paddleocr_vl" and "tie_word_embeddings" in config_dict:
+            # transformers>=5 ships a built-in PaddleOCR-VL config whose nested
+            # text config defaults to tied embeddings and then overwrites the
+            # checkpoint's explicit `tie_word_embeddings: false` with that
+            # default. PaddleOCR-VL checkpoints ship a separate lm_head, so
+            # honor the raw config file: tied embeddings would silently swap the
+            # head for embed_tokens (and reject ``lm_head.weight`` at load time).
+            config.tie_word_embeddings = bool(config_dict["tie_word_embeddings"])
+            if getattr(config, "text_config", None) is not None:
+                config.text_config.tie_word_embeddings = config.tie_word_embeddings
+
         is_ocr = _is_deepseek_ocr_model(config)
         is_ocr2 = _is_deepseek_ocr2_model(config)
 
