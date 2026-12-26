@@ -65,6 +65,7 @@ from sglang.srt.disaggregation.utils import (
     get_kv_class,
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
+    get_pd_model_identity,
     get_qsa_pending_state_indices,
     is_abort_failure_reason,
     is_aborted,
@@ -749,6 +750,7 @@ class PrefillBootstrapQueue:
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
+        kv_args.model_identity = get_pd_model_identity()
         layer_shard_enabled = getattr(
             self.token_to_kv_pool, "layer_shard_enabled", False
         )

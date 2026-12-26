@@ -191,7 +191,12 @@ class PrefillServerInfo:
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
+<<<<<<< ours
     watermark_policy: Optional[str] = None
+=======
+    # None when the prefill predates model identity checks.
+    model_identity: Optional[str] = None
+>>>>>>> theirs
     # The (state type, sub-pool, window tail) entries every prefill rank registers;
     # None when pipeline stages register different ones or ranks do not report them.
     state_wire: Optional[List[List[Optional[str]]]] = None
@@ -395,6 +400,7 @@ class CommonKVManager(BaseKVManager):
 
     transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
+    model_identity: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
 
@@ -450,6 +456,7 @@ class CommonKVManager(BaseKVManager):
             bodies=self.wire_bodies,
         )
         self.kv_layout = args.kv_layout
+        self.model_identity = args.model_identity
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
@@ -2206,6 +2213,19 @@ class CommonKVManager(BaseKVManager):
                 f"--disaggregation-transfer-backend value."
             )
             return False
+        if (
+            info.model_identity is not None
+            and self.model_identity is not None
+            and info.model_identity != self.model_identity
+        ):
+            logger.error(
+                f"Model mismatch: prefill server {bootstrap_addr} serves "
+                f"{info.model_identity}, but decode server serves "
+                f"{self.model_identity}. Both servers must use the same "
+                f"--model-path and --revision, or the decode reads KV computed by "
+                f"other weights."
+            )
+            return False
         remote_versions = decode_route_versions(
             header_vers=info.header_vers, transport_vers=info.transport_vers
         )
@@ -2524,6 +2544,7 @@ class CommonKVManager(BaseKVManager):
             "kv_cache_dtype": self.kv_cache_dtype_str,
             "transfer_backend": self.transfer_backend,
             "kv_layout": self.kv_layout,
+            "model_identity": self.model_identity,
             "dsv41_spec_layout": self.dsv41_spec_layout,
             "spec_kv_layout": self.spec_kv_layout or None,
             "load_balance_method": get_parallel().load_balance_method,
@@ -4310,6 +4331,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.header_vers: Optional[list] = None
         self.transport_vers: Optional[list] = None
         self.kv_layout: Optional[str] = None
+        self.model_identity: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
         self.watermark_policy: Optional[str] = None
@@ -4440,6 +4462,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
         kv_layout = data.get("kv_layout")
+        model_identity = data.get("model_identity")
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
@@ -4527,6 +4550,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
 
         if self.kv_layout is None and kv_layout is not None:
             self.kv_layout = kv_layout
+
+        if self.model_identity is None and model_identity is not None:
+            self.model_identity = model_identity
 
         if self.prefill_http_port is None and prefill_http_port is not None:
             self.prefill_http_port = int(prefill_http_port)
@@ -4623,6 +4649,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 header_vers=self.header_vers,
                 transport_vers=self.transport_vers,
                 kv_layout=self.kv_layout,
+                model_identity=self.model_identity,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
                 watermark_policy=self.watermark_policy,
