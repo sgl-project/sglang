@@ -155,7 +155,6 @@ class Llama32Detector(BaseFormatDetector):
             if not isinstance(name, str) or not name:
                 if unseparated:
                     break
-                # Keep the invalid object as text unless a later call succeeds.
                 after_invalid_name = True
                 idx = WHITESPACE.match(action_text, end).end()
                 if action_text.startswith(self.tool_call_separator, idx):
