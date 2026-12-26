@@ -17,6 +17,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
+    MultimodalInputs,
     MultimodalProcessorOutput,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -97,6 +98,12 @@ class TestWrapEncoded(CustomTestCase):
         }
         output = RustMmProcessor.wrap_encoded(self.spec, buffers)
         return output, features
+
+    def test_patch_budget_uses_drained_image_grids(self):
+        output, _ = self.build()
+        mm = MultimodalInputs.from_processor_output(output)
+        self.assertEqual(mm.vit_patch_tokens(), 5)
+        self.assertEqual(mm.vit_patch_tokens(8, 9), 1)
 
     def test_wraps_and_slices_native_buffers(self):
         output, features = self.build()

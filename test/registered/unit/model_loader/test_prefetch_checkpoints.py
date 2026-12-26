@@ -281,6 +281,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 test_case.assertEqual(name, "weight")
                 return torch.tensor([1.0])
 
+            def close(self):
+                events.append("buffer_close")
+
         class FakeLoader:
             def __init__(self, group, device, nogds):
                 test_case.assertIsInstance(group, FakeGroup)
@@ -321,7 +324,7 @@ class TestPrefetchCheckpoints(CustomTestCase):
             )
 
         torch.testing.assert_close(loaded[0][1], torch.tensor([1.0]))
-        self.assertEqual(events, ["close", "drop:model.safetensors"])
+        self.assertEqual(events, ["buffer_close", "close", "drop:model.safetensors"])
 
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_fastsafetensors_uses_local_device_not_group_rank(self, _):
@@ -338,6 +341,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
 
         class FakeBuffer:
             key_to_rank_lidx = {}
+
+            def close(self):
+                pass
 
         class FakeLoader:
             def __init__(self, group, device, nogds):

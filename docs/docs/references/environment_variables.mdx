@@ -473,6 +473,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_USE_AITER_AG` | Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4 and partition-pair TP4/TP6/TP8. Set to `false` to send all-gathers to RCCL. | `true` |
 | `SGLANG_AITER_CAPTURE_COPY_IN` | Under CUDA-graph capture, stage the AITER custom all-gather and reduce-scatter inputs through the pre-registered IPC buffer instead of registering the graph-pool tensors. The registered path can let peers read stale data on replay (NaN in DeepSeek-V4.1 DP attention + TP MoE decode on MI355X); the DeepSeek-V4.1 MI355X DP-attention recipe sets it to `true`. | `false` |
 | `SGLANG_USE_AITER_UNIFIED_ATTN` | Use the AITER unified attention kernel. | `false` |
+| `SGLANG_ENABLE_AITER_FP8_PREFILL_Q` | Opt in to static unit-scale FP8 Q on eligible generic AITER unified prefill/extend with FP8 KV. Validate model accuracy before enabling. | `false` |
 | `SGLANG_USE_AITER_FP8_PER_TOKEN` | Use AITER FP8 per-token quantization. | `false` |
 | `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION` | Use an explicitly passed `--mem-fraction-static` as-is on AITER with context length above 8192, instead of scaling it by 0.85 to reserve non-static attention workspace. Skipping the reserve can OOM long-context serving; set it only when the scaled fraction is too small to hold the model weights. | `false` |
 | `SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND` | Which fused KDA decode kernel Kimi-K3 uses on ROCm: `gfx950` runs SGLang's HIP kernel (gfx950 only, FP32 recurrent state), `aiter` runs the FlyDSL fused boundary (FP32 state; also BF16 once AITER ships ROCm/aiter#6026, unless `SGLANG_USE_HIP_K3_FLYDSL_SOURCE=sglang`). Any other value keeps the unfused KDA decode. Both backends fall back to the unfused path for inputs they do not cover. | `gfx950` |
@@ -502,6 +503,20 @@ SGLANG_ENABLE_SHARDED_GREEDY_DECODE=1 python3 -m sglang.launch_server --model-pa
 Restart with `SGLANG_ENABLE_SHARDED_GREEDY_DECODE=0` to roll back. Register sampling and forward observers before startup: installed observers select full logits, and later registration is refused only while deferral is active. With the option off, observer registration remains available and no eligibility collective is added.
 
 The option also has no effect, and full logits are kept, while AITER greedy sampling is on (`SGLANG_USE_AITER=1` without `SGLANG_DISABLE_AITER_GREEDY_SAMPLE=1`; gfx1250 already disables it) or when `--forward-hooks` is set.
+
+### Static FP8 Q for unified prefill
+
+`SGLANG_ENABLE_AITER_FP8_PREFILL_Q` is a HIP-only opt-in (default `false`) for target-model `EXTEND` and `MIXED` batches using generic AITER unified attention with an FP8 KV cache. Draft backends, speculative verification, MLA, vectorized 5D caches, CK prefill and Muse models retain their existing Q policy.
+
+Enable the unified route and the option before starting the server:
+
+```bash
+SGLANG_USE_AITER_UNIFIED_ATTN=1 SGLANG_ENABLE_AITER_FP8_PREFILL_Q=1 python3 -m sglang.launch_server --model-path openai/gpt-oss-120b --tp-size 2 --attention-backend aiter --kv-cache-dtype fp8_e4m3 --page-size 64
+```
+
+Restart with `SGLANG_ENABLE_AITER_FP8_PREFILL_Q=0` to roll back. The option is read at backend construction; an ineligible configuration logs one startup explanation.
+
+Q uses a fixed unit scale, matching decode, and ignores checkpoint Q scales. Calibrated K/V scales remain separate. FP8 saturation and underflow change Q precision: validate your model's short- and long-context accuracy before enabling. Include a representative long prefill in warmup and measure first and warm requests separately.
 
 ## NPU (Ascend)
 
