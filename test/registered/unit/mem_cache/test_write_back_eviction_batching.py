@@ -281,6 +281,73 @@ class _WriteBackBatchingSuite:
         self.assertEqual(len(cache._fenced_write_acks), 0)
         cache.sanity_check()
 
+    def test_release_host_resources_waits_for_stream_fenced_copies(self):
+        """Graceful shutdown must synchronize stream-fenced write-back copies before destroying host pools."""
+        setup_allocator_context()
+        cache, allocator, host_pool = self._fill_host_with_one_batch()
+        for seq in batch_seqs(1):
+            insert_seq(cache, allocator, seq)
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
+        cc._stop_storage_threads = lambda: cc.log.append(("stop_storage",))
+        cache.cache_controller = cc
+        cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(cache.ongoing_write_through, {})
+        self.assertEqual(len(cache._fenced_write_acks), 1)
+        self.assertNotIn(("sync", 0), cc.log)
+
+        acks_at_destroy = []
+        orig_destroy = cache.host_pool_group.destroy
+
+        def record_destroy():
+            acks_at_destroy.append(len(cache._fenced_write_acks))
+            cc.log.append(("destroy",))
+            orig_destroy()
+
+        with mock.patch.object(
+            cache.host_pool_group, "destroy", side_effect=record_destroy
+        ):
+            cache.release_host_resources()
+            # Idempotent second call must not re-sync already-drained acks.
+            cache.release_host_resources()
+
+        self.assertEqual(acks_at_destroy, [0, 0])
+        self.assertEqual(len(cache._fenced_write_acks), 0)
+        self.assertIn(("sync", 0), cc.log)
+        self.assertEqual(cc.log.count(("sync", 0)), 1)
+        self.assertLess(cc.log.index(("sync", 0)), cc.log.index(("destroy",)))
+
+    def test_reset_waits_for_stream_fenced_copies(self):
+        """Direct reset() must drain pending stream-fenced write-back copies before resetting tree state."""
+        setup_allocator_context()
+        cache, allocator, host_pool = self._fill_host_with_one_batch()
+        for seq in batch_seqs(1):
+            insert_seq(cache, allocator, seq)
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
+        cc.reset = lambda: cc.log.append(("controller_reset",))
+        cache.cache_controller = cc
+        cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(len(cache._fenced_write_acks), 1)
+        self.assertNotIn(("sync", 0), cc.log)
+
+        orig_tree_reset = cache.tree_core.reset
+
+        def record_tree_reset():
+            cc.log.append(("tree_reset",))
+            orig_tree_reset()
+
+        with mock.patch.object(cache.tree_core, "reset", side_effect=record_tree_reset):
+            cache.reset()
+
+        self.assertEqual(len(cache._fenced_write_acks), 0)
+        self.assertIn(("sync", 0), cc.log)
+        self.assertLess(cc.log.index(("sync", 0)), cc.log.index(("tree_reset",)))
+
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back
         victims share one copy submission and one wait."""

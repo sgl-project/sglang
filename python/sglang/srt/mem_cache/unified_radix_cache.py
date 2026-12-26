@@ -326,6 +326,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    _fenced_write_acks: Sequence[HiCacheAck] = ()
 
     def __init__(
         self,
@@ -483,6 +484,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self._pending_restore_backups: list[tuple[object, RetractionBackup]] = []
         # Finish events of retraction backup copies that may still run.
         self._backup_copy_events: list = []
+        # Stream-fenced write-back acks whose D->H copies may still run.
+        self._fenced_write_acks: deque[HiCacheAck] = deque()
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
@@ -623,6 +626,7 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        self.wait_fenced_writes()
         # Parked slots go back now: a reap after the pool clear would free them twice.
         self._reap_parked_mamba_slots()
         self.tree_core.reset()
@@ -845,6 +849,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 finish_event.synchronize()
             for event in self._backup_copy_events:
                 event.synchronize()
+            self.wait_fenced_writes()
             self.host_pool_group.destroy()
 
     @rank_consensus(
