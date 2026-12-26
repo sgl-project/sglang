@@ -112,15 +112,17 @@ class TestTorchSamplingTopKBound(CustomTestCase):
 def _reference_filter(probs_sort, top_ks, top_ps, min_ps, need_min_p):
     """The allocating form of the filter, which the in-place form must match."""
     probs_sum = torch.cumsum(probs_sort, dim=-1)
-    probs_sort[
-        torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
-        >= top_ks.view(-1, 1)
-    ] = 0.0
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    top_k_drop = torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(
+        1, -1
+    ) >= top_ks.view(-1, 1)
+    top_ps = top_ps.view(-1, 1)
+    top_p_drop = torch.zeros_like(probs_sort, dtype=torch.bool)
+    top_p_drop[:, 1:] = (probs_sum[:, :-1] >= top_ps) & (top_ps < 1.0)
+    filtered = probs_sort.masked_fill(top_k_drop | top_p_drop, 0.0)
     if need_min_p:
-        min_p_thresholds = probs_sort[:, 0] * min_ps
-        probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
-    return probs_sort
+        min_p_thresholds = filtered[:, 0] * min_ps
+        filtered = filtered.masked_fill(filtered < min_p_thresholds.view(-1, 1), 0.0)
+    return filtered
 
 
 class TestFilterInPlacePrefixSum(CustomTestCase):
