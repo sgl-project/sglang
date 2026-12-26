@@ -510,6 +510,66 @@
   }
 }
 
+/* Keep the warm accent near the page header, away from code and long tables. */
+html:not(.dark) #content-container {
+  background-image: radial-gradient(
+    ellipse 46% 300px at 54% 0%,
+    rgb(240 133 78 / 9%),
+    transparent
+  );
+  background-repeat: no-repeat;
+}
+
+html:not(.dark) #navbar {
+  box-shadow: 0 1px 0 rgb(184 68 11 / 16%);
+  --gray-100: 245 245 246;
+}
+
+html:not(.dark) :is(#header, .mdx-content, #navigation-items, #table-of-contents) {
+  --gray-700: 64 65 70;
+  --gray-900: 24 25 30;
+  --gray-950: 24 25 30;
+}
+
+#header h1 {
+  letter-spacing: -0.028em;
+}
+
+.mdx-content :is(h2, h3):not(.not-prose *) {
+  letter-spacing: -0.018em;
+}
+
+html:not(.dark) .mdx-content a.link:not(.not-prose *) {
+  font-weight: 550;
+}
+
+html:not(.dark) .mdx-content a.link:not(.not-prose *, :hover, :focus-visible) {
+  color: #292b32;
+  border-bottom-color: #ed986d;
+}
+
+#navigation-items a {
+  border-radius: 6px;
+}
+
+#navigation-items a.text-primary {
+  box-shadow: inset 3px 0 currentColor;
+}
+
+html:not(.dark) #navigation-items a.text-primary {
+  background-color: #fff2ea;
+}
+
+:is(#navigation-items, #table-of-contents) a.text-primary {
+  font-weight: 500;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(#navigation-items, #table-of-contents) a {
+    transition: background-color 160ms ease, color 160ms ease;
+  }
+}
+
 /* Cookbook directory and cards (/src/snippets/_model_directory.jsx). */
 .sgc-anchor-targets {
   position: relative;

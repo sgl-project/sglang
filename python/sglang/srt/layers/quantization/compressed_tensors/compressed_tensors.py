@@ -230,14 +230,43 @@ class CompressedTensorsConfig(QuantizationConfig):
         return True
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
-        self.target_scheme_map = hf_to_sglang_mapper.apply_dict(self.target_scheme_map)
-        self.ignore = hf_to_sglang_mapper.apply_list(self.ignore)
-        self.sparsity_scheme_map = hf_to_sglang_mapper.apply_dict(
-            self.sparsity_scheme_map
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        non_path_mapper = WeightsMapper(
+            orig_to_new_substr=hf_to_sglang_mapper.orig_to_new_substr,
+            orig_to_new_prefix={
+                k: v for k, v in hf_to_sglang_mapper.orig_to_new_prefix.items() if k
+            },
+            orig_to_new_suffix=hf_to_sglang_mapper.orig_to_new_suffix,
         )
-        self.sparsity_ignore_list = hf_to_sglang_mapper.apply_list(
-            self.sparsity_ignore_list
-        )
+
+        def map_target(name: str) -> Optional[str]:
+            mapper = (
+                hf_to_sglang_mapper
+                if "." in name and not name.startswith("re:")
+                else non_path_mapper
+            )
+            mapped = mapper.apply_list([name])
+            return mapped[0] if mapped else None
+
+        self.target_scheme_map = {
+            new: value
+            for name, value in self.target_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.ignore = [
+            new for name in self.ignore if (new := map_target(name)) is not None
+        ]
+        self.sparsity_scheme_map = {
+            new: value
+            for name, value in self.sparsity_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.sparsity_ignore_list = [
+            new
+            for name in self.sparsity_ignore_list
+            if (new := map_target(name)) is not None
+        ]
         # kv_cache_scheme is deliberately not remapped: it holds schema fields
         # (type/num_bits/strategy), never module names, and apply_dict drops
         # keys a mapper deletion rule happens to match.

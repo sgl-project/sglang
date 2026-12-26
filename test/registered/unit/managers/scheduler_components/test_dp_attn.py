@@ -157,12 +157,14 @@ class TestDPBalanceStats(CustomTestCase):
             patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", True),
             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
             patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(dp_attn, "dp_gather_slot", return_value=0),
             patch.object(
                 dp_attn,
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
                     attn_dp_rank=0,
+                    pp_size=1,
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
@@ -579,6 +581,8 @@ class TestDPStepCounter(CustomTestCase):
         pp_size: int = 1,
         skip_gather: bool = False,
         world_gather: bool = False,
+        peer_mode: ForwardMode = ForwardMode.DECODE,
+        slot: int = 0,
     ):
         """One rank's gather against a peer row built from its own row."""
         tbo_preparer = Mock()
@@ -588,6 +592,7 @@ class TestDPStepCounter(CustomTestCase):
         def peer_row(local):
             peer = local.clone()
             peer[0] = peer[1] = peer_tokens
+            peer[5] = peer_mode.value
             peer[13] = peer_last_step_id
             return peer
 
@@ -608,6 +613,7 @@ class TestDPStepCounter(CustomTestCase):
             envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
             patch.object(dp_attn, "world_dp_gather_enabled", return_value=world_gather),
+            patch.object(dp_attn, "dp_gather_slot", return_value=slot),
             patch.object(
                 dp_attn, "_resolve_elastic_world_num_dp_ranks", return_value=2
             ),
@@ -713,6 +719,41 @@ class TestDPStepCounter(CustomTestCase):
                 )
                 self.assertIsNone(batch.dp_step_id)
                 self.assertEqual(adapter.step_counter.last, 4)
+
+    def test_gang_batch_sums_request_counts_only_when_every_rank_decodes(self):
+        # The gathered column is a request count for a decode rank and 0 for
+        # an idle or prebuilt one, but tokens for an extending rank. The batch
+        # object outlives its step, so each gather rebinds the sum; only the
+        # rank in gather slot 0 (an elastic joiner's local rank 0 is not), only
+        # with several DP ranks and not under PP.
+        adapter = self._adapter()
+        batch = self._batch(ForwardMode.DECODE, num_reqs=3)
+        for peer_mode, peer_tokens, expected in (
+            (ForwardMode.DECODE, 5, 8),
+            (ForwardMode.PREBUILT, 0, 3),
+            (ForwardMode.EXTEND, 512, None),
+            (ForwardMode.IDLE, 0, 3),
+        ):
+            with self.subTest(peer_mode.name):
+                self._gather(
+                    adapter,
+                    batch,
+                    peer_tokens=peer_tokens,
+                    peer_last_step_id=0,
+                    peer_mode=peer_mode,
+                )
+                self.assertEqual(batch.dp_gang_decode_reqs, expected)
+        for kwargs in (
+            dict(num_dp_ranks=1, attn_dp_size=1),
+            dict(slot=1),
+            dict(pp_size=2),
+        ):
+            with self.subTest(**kwargs):
+                batch.dp_gang_decode_reqs = 8
+                self._gather(
+                    adapter, batch, peer_tokens=5, peer_last_step_id=0, **kwargs
+                )
+                self.assertIsNone(batch.dp_gang_decode_reqs)
 
 
 class TestDPAlignedProfilerDecodeWindow(CustomTestCase):
