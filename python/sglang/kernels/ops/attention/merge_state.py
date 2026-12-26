@@ -3,6 +3,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -93,6 +94,128 @@ def merge_state_triton(
         output_lse is not None,
     )
     return output, output_lse
+
+
+@triton.jit
+def _merge_attn_banks_kernel(
+    output,
+    a_output,
+    a_lse,
+    b_output,
+    b_lse,
+    valid_rows,
+    a_token_stride,
+    a_head_stride,
+    a_lse_token_stride,
+    a_lse_head_stride,
+    b_token_stride,
+    b_head_stride,
+    b_lse_token_stride,
+    b_lse_head_stride,
+    lse_scale,
+    NUM_HEADS: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HAS_VALID_ROWS: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    cols = tl.arange(0, HEAD_SIZE)
+    a_l = tl.load(a_lse + token * a_lse_token_stride + head * a_lse_head_stride)
+    b_l = tl.load(b_lse + token * b_lse_token_stride + head * b_lse_head_stride)
+    a_l = a_l * lse_scale
+    b_l = b_l * lse_scale
+    a_l = tl.where((a_l == float("inf")) | (a_l == float("-inf")), float("-inf"), a_l)
+    b_l = tl.where((b_l == float("inf")) | (b_l == float("-inf")), float("-inf"), b_l)
+    max_l = tl.maximum(a_l, b_l)
+    a_se = libdevice.exp(a_l - max_l)
+    b_se = libdevice.exp(b_l - max_l)
+    out_se = a_se + b_se
+    a_scale = tl.math.div_rn(a_se, out_se)
+    b_scale = tl.math.div_rn(b_se, out_se)
+    a = tl.load(a_output + token * a_token_stride + head * a_head_stride + cols)
+    b = tl.load(b_output + token * b_token_stride + head * b_head_stride + cols)
+    # merge_state_v2 compiles its `a * a_scale + (b * b_scale)` to this fma.
+    merged = tl.fma(a.to(tl.float32), a_scale, b.to(tl.float32) * b_scale)
+    if HAS_VALID_ROWS:
+        merged = tl.where(tl.load(valid_rows + token) != 0, merged, 0.0)
+    tl.store(
+        output + (token * NUM_HEADS + head) * HEAD_SIZE + cols,
+        merged.to(output.dtype.element_ty),
+    )
+
+
+def merge_attn_banks(
+    a_output: torch.Tensor,
+    a_lse: torch.Tensor,
+    b_output: torch.Tensor,
+    b_lse: torch.Tensor,
+    *,
+    lse_scale: float = 1.0,
+    valid_rows: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Merge two attention banks over the same queries into one softmax.
+
+    Bit for bit ``merge_state_v2(a_output, a_lse * lse_scale, b_output,
+    b_lse * lse_scale)`` as sgl-kernel's SM100 build computes it, followed by
+    zeroing the rows where ``valid_rows`` is False. That build uses precise
+    math; its SM90 build uses fast math, which this kernel does not reproduce.
+
+    ``a_output``/``b_output`` are ``[tokens, heads, head_size]`` and
+    ``a_lse``/``b_lse`` ``[tokens, heads]`` with any token and head strides
+    (e.g. the real heads of a head-padded kernel's output); the last stride
+    of the outputs must be 1 and ``head_size`` a power of two. Returns a
+    contiguous ``[tokens, heads, head_size]`` tensor of ``a_output``'s dtype.
+    """
+    tokens, heads, head_size = a_output.shape
+    if b_output.shape != a_output.shape:
+        raise ValueError(
+            f"bank outputs differ: {tuple(a_output.shape)} vs {tuple(b_output.shape)}"
+        )
+    if a_output.stride(-1) != 1 or b_output.stride(-1) != 1:
+        raise ValueError("bank outputs need a unit last-dimension stride")
+    if head_size & (head_size - 1):
+        raise ValueError(f"head_size {head_size} is not a power of two")
+    if out is None:
+        out = torch.empty(
+            (tokens, heads, head_size), dtype=a_output.dtype, device=a_output.device
+        )
+    elif (
+        out.shape != a_output.shape
+        or out.dtype != a_output.dtype
+        or out.device != a_output.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "merge output must match bank shape, dtype, device and be contiguous"
+        )
+    if tokens == 0:
+        return out
+    _merge_attn_banks_kernel[(tokens, heads)](
+        out,
+        a_output,
+        a_lse,
+        b_output,
+        b_lse,
+        valid_rows,
+        a_output.stride(0),
+        a_output.stride(1),
+        a_lse.stride(0),
+        a_lse.stride(1),
+        b_output.stride(0),
+        b_output.stride(1),
+        b_lse.stride(0),
+        b_lse.stride(1),
+        lse_scale,
+        NUM_HEADS=heads,
+        HEAD_SIZE=head_size,
+        HAS_VALID_ROWS=valid_rows is not None,
+        num_warps=2,
+        # Keep the scaled LSE and the differences rounded as the reference
+        # rounds them; the one fma above is written out explicitly.
+        enable_fp_fusion=False,
+    )
+    return out
 
 
 def merge_state_mlu(

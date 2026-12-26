@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import logging
 import os
 import pathlib
@@ -39,8 +40,16 @@ if TYPE_CHECKING:
 
     _DISABLE_TORCH_COMPILE = lambda f: f
 else:
-    # NOTE: this is not friendly to type checking
-    _DISABLE_TORCH_COMPILE = torch.compiler.disable
+
+    def _DISABLE_TORCH_COMPILE(fn):
+        disabled = torch.compiler.disable(fn)
+
+        # Eager parallel builds must not toggle Dynamo's frame evaluator.
+        return functools.wraps(fn)(
+            lambda *a, **kw: (disabled if torch.compiler.is_compiling() else fn)(
+                *a, **kw
+            )
+        )
 
 
 logger = logging.getLogger(__name__)
