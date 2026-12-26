@@ -2855,6 +2855,14 @@ class GetInternalStateReq(BaseReq, kw_only=True):
     pass
 
 
+class GetRequestProgressReq(BaseReq, kw_only=True):
+    rids: List[str]
+
+
+class GetRequestProgressReqOutput(BaseReq, kw_only=True):
+    samples: Dict[str, Dict[str, Any]]
+
+
 class GetInternalStateReqOutput(BaseReq, kw_only=True):
     # A vars() dump of ServerArgs, left untyped because a struct would drift. The
     # producer sanitizes it with msgspec_to_builtins so every value is

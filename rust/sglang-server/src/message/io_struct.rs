@@ -100,6 +100,11 @@ control_messages! {
     /// `/server_info`'s control request: a bare `BaseReq` with no extra fields.
     GetInternalStateReq {}
 
+    /// Local status lookup by unique internal generation ID.
+    GetRequestProgressReq {
+        rids: Vec<String>,
+    }
+
     /// `/flush_cache`'s control request: the scheduler flushes its caches in
     /// its own loop, waiting up to `timeout_s` for running requests to drain.
     FlushCacheReqInput {
@@ -941,6 +946,12 @@ impl AttachHiCacheStorageReqInput {
             hicache_storage_prefetch_policy,
             hicache_write_policy,
         }
+    }
+}
+
+impl GetRequestProgressReq {
+    pub fn new(rid: String, rids: Vec<String>) -> Self {
+        Self { rid, rids }
     }
 }
 

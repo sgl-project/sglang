@@ -731,6 +731,7 @@ class Req(ReqDllmMixin):
 
         # The number of times this request has been retracted / preempted.
         self.retraction_count = 0
+        self.prefill_progress = None
         self.retraction_mb_id = None
 
         # The retraction_count of the last RequestOutputStats sent; None before

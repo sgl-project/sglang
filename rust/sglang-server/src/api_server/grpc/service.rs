@@ -11,7 +11,7 @@ use sglang_api_types::api::v1 as api;
 use sglang_api_types::api::v1::sglang_service_server::SglangService;
 use tonic::{Request, Response, Status};
 
-use super::{info, native_api};
+use super::{info, loads, native_api};
 use crate::api_server::anthropic::Anthropic;
 use crate::api_server::core::{HealthStatus, ReceivedAs};
 use crate::api_server::handlers::{
@@ -57,6 +57,10 @@ pub(crate) struct GrpcService {
     core: CoreHandle,
     config: AdapterConfig,
     hicache_manager: Arc<HiCacheManager>,
+    // The native listener has its own credential. HTTP keys and --grpc-port
+    // cannot be configured together.
+    request_status_key: Option<String>,
+    progress_poll: tokio::sync::Mutex<()>,
     /// The launch args the data-plane adapters (Ollama, Anthropic) read.
     server_args: Arc<ServerArgs>,
     /// The served chat template, for the chat-shaped data planes.
@@ -69,6 +73,12 @@ impl GrpcService {
         server_args: Arc<ServerArgs>,
         hicache_manager: Arc<HiCacheManager>,
     ) -> Self {
+        let request_status_key = std::env::var("SGLANG_GRPC_ADMIN_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty());
+        if request_status_key.is_some() {
+            core.enable_request_journal();
+        }
         Self {
             core,
             config: AdapterConfig {
@@ -82,6 +92,8 @@ impl GrpcService {
                 generation_policy: server_args.as_ref().into(),
             },
             hicache_manager,
+            request_status_key,
+            progress_poll: Default::default(),
             chat_formatter: load_chat_support(&server_args),
             server_args,
         }
@@ -94,6 +106,7 @@ impl GrpcService {
         incremental_streaming_output: bool,
         response_timeout: Duration,
     ) -> Self {
+        core.enable_request_journal();
         // With an admin key, so the HiCache tests reach the scheduler.
         let args = ServerArgs {
             api_keys: crate::message::config::ApiKeys::new(None, Some("sk-admin".into())),
@@ -101,6 +114,8 @@ impl GrpcService {
         };
         Self {
             hicache_manager: Arc::new(HiCacheManager::new(core.clone(), &args)),
+            progress_poll: Default::default(),
+            request_status_key: Some("sk-status".into()),
             core,
             config: AdapterConfig {
                 preferred_sampling_params,
@@ -251,6 +266,7 @@ impl SglangService for GrpcService {
                 stream,
                 incremental: self.config.incremental_streaming_output,
                 with_index: is_batch,
+                track_disconnect: self.request_status_key.is_some(),
                 response_timeout: self.config.response_timeout,
                 created_at,
             },
@@ -298,6 +314,71 @@ impl SglangService for GrpcService {
         info::server_info(server_info)
             .map(Response::new)
             .map_err(Status::internal)
+    }
+
+    async fn get_load(
+        &self,
+        request: Request<api::GetLoadRequest>,
+    ) -> Result<Response<api::GetLoadResponse>, Status> {
+        let response = loads::get_load(
+            &self.server_args,
+            self.core.listener_dp_rank(),
+            self.core.instance_id(),
+            request.into_inner(),
+        )
+        .await?;
+        Ok(Response::new(response))
+    }
+
+    async fn get_request_status(
+        &self,
+        request: Request<api::GetRequestStatusRequest>,
+    ) -> Result<Response<api::GetRequestStatusResponse>, Status> {
+        use crate::api_server::handlers::RequestStatusError;
+        use crate::api_server::http::auth::bearer_matches;
+
+        let key = self
+            .request_status_key
+            .as_deref()
+            .ok_or_else(|| Status::failed_precondition("SGLANG_GRPC_ADMIN_API_KEY is required"))?;
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok());
+        if !bearer_matches(authorization, key) {
+            return Err(Status::unauthenticated("invalid admin API key"));
+        }
+        let mut body = request.into_inner();
+        // At most one scheduler poll per listener. Concurrent readers
+        // can still use the local active set and terminal journal.
+        let _poll = if body.include_progress == Some(true) && !body.rids.is_empty() {
+            let guard = self.progress_poll.try_lock().ok();
+            if guard.is_none() {
+                body.include_progress = Some(false);
+            }
+            guard
+        } else {
+            None
+        };
+        self.core
+            .request_status(body)
+            .await
+            .map(Response::new)
+            .map_err(|error| match error {
+                RequestStatusError::Disabled => {
+                    Status::failed_precondition("request journal is disabled")
+                }
+                RequestStatusError::Invalid(message) => Status::invalid_argument(message),
+                RequestStatusError::InstanceChanged => Status::failed_precondition(
+                    "engine instance changed; reconcile from a new snapshot",
+                ),
+                RequestStatusError::Expired => {
+                    Status::out_of_range("terminal history expired; reconcile from a new snapshot")
+                }
+                RequestStatusError::TooManyActive => {
+                    Status::resource_exhausted("too many active matches")
+                }
+            })
     }
 
     async fn set_internal_state(
@@ -1549,6 +1630,231 @@ mod tests {
             .map_or(&[], |ids| ids.ids.as_slice())
     }
 
+    fn status_request(body: api::GetRequestStatusRequest) -> Request<api::GetRequestStatusRequest> {
+        let mut request = Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer sk-status".parse().unwrap());
+        request
+    }
+
+    #[tokio::test]
+    async fn request_status_progress_is_opt_in_and_execution_scoped() {
+        let h = Harness::new(2, false, Duration::from_secs(1));
+        let mut streams = Vec::new();
+        let mut inputs = Vec::new();
+        for _ in 0..2 {
+            streams.push(
+                h.service
+                    .generate(Request::new(text_request("prompt", "same")))
+                    .await
+                    .unwrap()
+                    .into_inner(),
+            );
+            let input = h.next_generation().await;
+            assert!(input.admission.try_accept());
+            inputs.push(input);
+        }
+        let mut body = api::GetRequestStatusRequest {
+            rids: vec!["same".into()],
+            ..Default::default()
+        };
+        let before = h
+            .service
+            .get_request_status(status_request(body.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(before.active.len(), 2);
+        assert!(before.active.iter().all(|a| a.progress.is_none()));
+        assert!(h.intake_rx.is_empty());
+        body.include_progress = Some(true);
+        body.after = before.next_cursor;
+        let scheduler = async {
+            let TmEvent::Intake { request, admission } = h.intake_rx.recv_async().await.unwrap()
+            else {
+                panic!("expected local control intake")
+            };
+            assert!(admission.try_accept());
+            let RequestKind::Control(control) = &request.kind else {
+                panic!("expected control")
+            };
+            let wire: serde_json::Value =
+                rmp_serde::from_slice(&control.encode().unwrap()).unwrap();
+            assert_eq!(wire[0], "GetRequestProgressReq");
+            let rids = wire[3].as_array().unwrap();
+            assert_eq!(rids.len(), 2);
+            assert_ne!(inputs[0].rid, inputs[1].rid);
+            for input in &inputs {
+                assert!(rids.iter().any(|id| id == input.rid.as_str()));
+            }
+            // The first execution finishes while its scheduler response is in flight.
+            inputs[0]
+                .sink
+                .try_send(ResponseItem::Done(chunk(&inputs[0].rid, "ok", 1, true)))
+                .unwrap();
+            assert!(streams[0].next().await.unwrap().is_ok());
+            let replacement = h
+                .service
+                .generate(Request::new(text_request("prompt", "same")))
+                .await
+                .unwrap()
+                .into_inner();
+            let next = h.next_generation().await;
+            assert!(next.admission.try_accept());
+            streams.push(replacement);
+            inputs.push(next);
+            // A concurrent reader must not enqueue another scheduler poll.
+            let local = h
+                .service
+                .get_request_status(status_request(body.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(local.active.iter().all(|a| a.progress.is_none()));
+            assert!(h.intake_rx.is_empty());
+            let reply = serde_json::json!({"rid": null, "http_worker_ipc": null, "samples": {
+                (inputs[0].rid.as_str()): {"stage": "decode", "sampled_at_unix_seconds": 100.0},
+                (inputs[1].rid.as_str()): {"stage": "prefill", "cached_prefix_tokens": 8,
+                    "prefill_completed_tokens": 0, "prefill_remaining_tokens": 16,
+                    "last_progress_step": null, "sampled_at_unix_seconds": 101.0}
+            }});
+            request
+                .sink
+                .try_send(ResponseItem::Control(
+                    rmp_serde::to_vec_named(&reply).unwrap().into(),
+                ))
+                .unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                h.service.get_request_status(status_request(body.clone())),
+                scheduler
+            )
+        })
+        .await
+        .unwrap();
+        let status = response.unwrap().into_inner();
+        assert_eq!(status.terminal.len(), 1);
+        assert_eq!(
+            status.terminal[0].execution_id,
+            before.active[0].execution_id
+        );
+        assert_eq!(status.active.len(), 2);
+        assert_eq!(status.active[0].execution_id, before.active[1].execution_id);
+        let sample = status.active[0].progress.as_ref().unwrap();
+        assert_eq!(sample.stage, "prefill");
+        assert_eq!(sample.cached_prefix_tokens, Some(8));
+        assert_eq!(sample.prefill_completed_tokens, Some(0));
+        assert_eq!(sample.prefill_remaining_tokens, Some(16));
+        assert_eq!(sample.last_progress_step, None);
+        assert_eq!(sample.sampled_at_unix_seconds, 101.0);
+        assert!(status.active[1].progress.is_none());
+
+        // No reply this time. Never recycle a previous observation.
+        let timed_out = h
+            .service
+            .get_request_status(status_request(body))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(timed_out.active.iter().all(|a| a.progress.is_none()));
+        assert_eq!(timed_out.next_cursor, status.next_cursor);
+    }
+
+    #[tokio::test]
+    async fn request_status_replays_completion_between_polls_and_rejects_old_instance() {
+        let mut harness = Harness::new(2, false, Duration::from_secs(1));
+        let body = api::GetRequestStatusRequest {
+            rids: vec!["tracked".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            harness
+                .service
+                .get_request_status(Request::new(body.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated,
+        );
+        let mut wrong_key = Request::new(body.clone());
+        wrong_key
+            .metadata_mut()
+            .insert("authorization", "Bearer sk-admin".parse().unwrap());
+        assert_eq!(
+            harness
+                .service
+                .get_request_status(wrong_key)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated,
+        );
+        let key = harness.service.request_status_key.take();
+        assert_eq!(
+            harness
+                .service
+                .get_request_status(status_request(body.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition,
+        );
+        harness.service.request_status_key = key;
+        let start = harness
+            .service
+            .get_request_status(status_request(body.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(start.active.is_empty());
+        let mut stream = harness
+            .service
+            .generate(Request::new(text_request("prompt", "tracked")))
+            .await
+            .unwrap()
+            .into_inner();
+        let intake = harness.next_generation().await;
+        assert!(intake.admission.try_accept());
+        let active = harness
+            .service
+            .get_request_status(status_request(body.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(active.active.len(), 1);
+        intake
+            .sink
+            .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 1, true)))
+            .unwrap();
+        assert_eq!(frame(stream.next().await.unwrap().unwrap()).text, "ok");
+        let replay = api::GetRequestStatusRequest {
+            after: start.next_cursor,
+            ..body
+        };
+        let done = harness
+            .service
+            .get_request_status(status_request(replay.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(done.active.is_empty());
+        assert_eq!(done.terminal.len(), 1);
+        assert_eq!(done.terminal[0].execution_id, active.active[0].execution_id);
+        assert_eq!(done.terminal[0].outcome, "completed");
+        let restarted = Harness::new(2, false, Duration::from_secs(1));
+        assert_eq!(
+            restarted
+                .service
+                .get_request_status(status_request(replay))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition,
+        );
+    }
+
     #[tokio::test]
     async fn generate_streams_cumulative_frames_for_a_text_prompt() {
         let harness = Harness::new(2, false, Duration::from_secs(1));
@@ -1692,6 +1998,13 @@ mod tests {
     #[tokio::test]
     async fn stream_drop_aborts_admitted_request() {
         let harness = Harness::new(1, false, Duration::from_secs(1));
+        let cursor = harness
+            .service
+            .core
+            .request_status(Default::default())
+            .await
+            .unwrap()
+            .next_cursor;
         let mut stream = harness
             .service
             .generate(Request::new(ids_request(&[1], Some("cancel-me"))))
@@ -1706,6 +2019,17 @@ mod tests {
             .unwrap();
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
+        let replay = harness
+            .service
+            .core
+            .request_status(api::GetRequestStatusRequest {
+                after: cursor,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(replay.terminal.len(), 1);
+        assert_eq!(replay.terminal[0].outcome, "cancelled");
         let abort = harness.abort_rx.recv_async().await.unwrap();
         assert_eq!(abort.rid().client_facing(), "cancel-me");
         assert!(harness.abort_rx.try_recv().is_err());
@@ -1758,6 +2082,13 @@ mod tests {
     #[tokio::test]
     async fn per_chunk_timeout_after_progress_returns_deadline_exceeded_and_aborts() {
         let harness = Harness::new(1, false, Duration::from_millis(10));
+        let cursor = harness
+            .service
+            .core
+            .request_status(Default::default())
+            .await
+            .unwrap()
+            .next_cursor;
         let mut stream = harness
             .service
             .generate(Request::new(ids_request(&[1], Some("too-slow"))))
@@ -1775,6 +2106,17 @@ mod tests {
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.code(), Code::DeadlineExceeded);
         drop(stream);
+        let replay = harness
+            .service
+            .core
+            .request_status(api::GetRequestStatusRequest {
+                after: cursor,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(replay.terminal.len(), 1);
+        assert_eq!(replay.terminal[0].outcome, "failed");
         let abort = harness.abort_rx.recv_async().await.unwrap();
         assert_eq!(abort.rid().client_facing(), "too-slow");
     }
@@ -2160,6 +2502,8 @@ mod tests {
                 service.core.clone(),
                 &ServerArgs::default(),
             )),
+            progress_poll: Default::default(),
+            request_status_key: None,
             server_args: service.server_args.clone(),
             chat_formatter: None,
         };

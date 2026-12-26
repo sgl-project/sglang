@@ -117,6 +117,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             {
                 "AbortReq",
                 "GetInternalStateReq",
+                "GetRequestProgressReq",
                 "FlushCacheReqInput",
                 "CheckWeightsReqInput",
                 "FreezeGCReq",

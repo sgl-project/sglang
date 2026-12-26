@@ -3996,6 +3996,102 @@ pub struct AbortResponse {
     #[prost(bool, tag = "1")]
     pub success: bool,
 }
+/// A position in one listener's bounded terminal journal. Treat it as opaque.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RequestStatusCursor {
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub dp_rank: u32,
+    #[prost(uint64, tag = "3")]
+    pub sequence: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetRequestStatusRequest {
+    /// Up to 128 distinct native RIDs. Active lookup uses these IDs.
+    #[prost(string, repeated, tag = "1")]
+    pub rids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// An optional assertion about the rank served by the addressed listener.
+    #[prost(uint32, optional, tag = "2")]
+    pub dp_rank: ::core::option::Option<u32>,
+    /// Absent starts at the current high-water mark. Present replays terminal
+    /// events after this position, independent of rids. FAILED_PRECONDITION
+    /// means the owning instance changed. OUT_OF_RANGE means history was evicted.
+    #[prost(message, optional, tag = "3")]
+    pub after: ::core::option::Option<RequestStatusCursor>,
+    /// Terminal page size (1–256). Defaults to 64.
+    #[prost(uint32, optional, tag = "4")]
+    pub limit: ::core::option::Option<u32>,
+    /// Request scheduler samples for the selected active executions only.
+    /// Does not change terminal replay or advance the cursor.
+    #[prost(bool, optional, tag = "5")]
+    pub include_progress: ::core::option::Option<bool>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ActiveRequestStatus {
+    #[prost(string, tag = "1")]
+    pub rid: ::prost::alloc::string::String,
+    /// Unique within the owning instance even when the client reuses a RID.
+    #[prost(uint64, tag = "2")]
+    pub execution_id: u64,
+    /// Absent unless requested and a sample for this exact execution is available.
+    #[prost(message, optional, tag = "3")]
+    pub progress: ::core::option::Option<RequestSchedulerProgress>,
+}
+/// A point-in-time observation on the owning rank. Missing counters are
+/// unknown. Zero is a measured value. Retraction may reduce completed work.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RequestSchedulerProgress {
+    /// Current stage, e.g. "queued", "prefill", "decode" or "retracted".
+    /// Clients must tolerate new stages.
+    #[prost(string, tag = "1")]
+    pub stage: ::prost::alloc::string::String,
+    /// Prompt tokens actually reused from the prefix cache on this attempt.
+    #[prost(uint32, optional, tag = "2")]
+    pub cached_prefix_tokens: ::core::option::Option<u32>,
+    /// Completed prefill excludes reused tokens and in-flight chunks. When all
+    /// counts are known, cached + completed + remaining equals the prompt length.
+    #[prost(uint32, optional, tag = "3")]
+    pub prefill_completed_tokens: ::core::option::Option<u32>,
+    #[prost(uint32, optional, tag = "4")]
+    pub prefill_remaining_tokens: ::core::option::Option<u32>,
+    /// Rank-local scheduler step that last advanced this execution.
+    #[prost(uint64, optional, tag = "5")]
+    pub last_progress_step: ::core::option::Option<u64>,
+    /// Time of observation, independent of the listener's snapshot time.
+    #[prost(double, tag = "6")]
+    pub sampled_at_unix_seconds: f64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalRequestStatus {
+    #[prost(string, tag = "1")]
+    pub rid: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub execution_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub sequence: u64,
+    /// One of "completed", "cancelled", or "failed".
+    #[prost(string, tag = "4")]
+    pub outcome: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetRequestStatusResponse {
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub dp_rank: u32,
+    /// Wall-clock time of the atomic listener-local status snapshot.
+    #[prost(double, tag = "3")]
+    pub snapshot_unix_seconds: f64,
+    #[prost(message, repeated, tag = "4")]
+    pub active: ::prost::alloc::vec::Vec<ActiveRequestStatus>,
+    #[prost(message, repeated, tag = "5")]
+    pub terminal: ::prost::alloc::vec::Vec<TerminalRequestStatus>,
+    #[prost(message, optional, tag = "6")]
+    pub next_cursor: ::core::option::Option<RequestStatusCursor>,
+    #[prost(bool, tag = "7")]
+    pub has_more: bool,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HealthCheckRequest {}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -4036,6 +4132,37 @@ pub struct GetModelInfoResponse {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetServerInfoRequest {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetLoadRequest {
+    /// Optional assertion of the addressed listener's DP rank. A different rank
+    /// is INVALID_ARGUMENT. Discover the other listeners through GetServerInfo.
+    #[prost(uint32, optional, tag = "1")]
+    pub dp_rank: ::core::option::Option<u32>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetLoadResponse {
+    #[prost(uint32, tag = "1")]
+    pub dp_rank: u32,
+    /// The owning-runtime identity reported by this listener's GetServerInfo.
+    #[prost(string, tag = "2")]
+    pub instance_id: ::prost::alloc::string::String,
+    /// UTC Unix seconds when the scheduler sampled the load. A successful read
+    /// can return an old sample. Clients can apply their own freshness policy.
+    #[prost(double, tag = "3")]
+    pub snapshot_unix_seconds: f64,
+    #[prost(uint64, tag = "4")]
+    pub num_running_requests: u64,
+    #[prost(uint64, tag = "5")]
+    pub num_waiting_requests: u64,
+    #[prost(uint64, tag = "6")]
+    pub num_waiting_uncached_tokens: u64,
+    #[prost(uint64, tag = "7")]
+    pub num_used_tokens: u64,
+    #[prost(uint64, tag = "8")]
+    pub max_total_num_tokens: u64,
+    #[prost(uint64, tag = "9")]
+    pub max_running_requests: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetServerInfoResponse {
     #[prost(string, tag = "1")]

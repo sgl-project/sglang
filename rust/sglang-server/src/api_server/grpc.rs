@@ -13,5 +13,6 @@
 pub(crate) mod app;
 mod info;
 pub(crate) mod kv_events;
+mod loads;
 mod native_api;
 pub(crate) mod service;

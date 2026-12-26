@@ -200,6 +200,8 @@ from sglang.srt.managers.io_struct import (
     GetHiCacheL3LayoutReq,
     GetHiCacheL3LayoutReqOutput,
     GetInternalStateReq,
+    GetRequestProgressReq,
+    GetRequestProgressReqOutput,
     GetWeightsByNameReqInput,
     HealthCheckOutput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
@@ -375,6 +377,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     ReqList,
     move,
+)
+from sglang.srt.managers.scheduler_components.request_progress import (
+    RequestProgressTracker,
 )
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
@@ -597,6 +602,7 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    request_progress: Optional[RequestProgressTracker] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -864,6 +870,8 @@ class Scheduler(
         # the request receiver, which reads self.recv_from_tokenizer to pick
         # its ingress transport.
         self.maybe_init_rust_server(port_args)
+        if self.rust_server is not None and envs.SGLANG_GRPC_ADMIN_API_KEY.get():
+            self.request_progress = RequestProgressTracker()
 
         # Init overlap schedule
         self.init_overlap()
@@ -2421,6 +2429,7 @@ class Scheduler(
                 (FreezeGCReq, self.handle_freeze_gc),
                 (ShutdownReq, self.handle_shutdown),
                 (GetInternalStateReq, self.get_internal_state),
+                (GetRequestProgressReq, self.get_request_progress),
                 (SetInternalStateReq, self.set_internal_state),
                 (GetHiCacheL3LayoutReq, self.get_hicache_l3_cache_layout),
                 (RpcReqInput, self.handle_rpc_request),
@@ -4552,6 +4561,8 @@ class Scheduler(
         self._finish_generate_request(req)
 
     def _finish_generate_request(self, req: Req) -> None:
+        if self.request_progress is not None:
+            self.request_progress.track(req)
         # Expected here too: the grammar queue holds it before it is queued.
         self.invariant_checker.expect_output(req)
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
@@ -6343,6 +6354,8 @@ class Scheduler(
         # Whether to run the profiler; a capture it starts here covers this step.
         self.profiler_manager._profile_batch_predicate(batch)
         batch.add_inflight_step()
+        if self.request_progress is not None and batch.forward_mode.is_extend():
+            self.request_progress.launch(batch)
         # A pool that hands freed pages out from the schedule stream keeps the
         # pages freed while this step's forward runs pending until processed.
         forward_steps = forward_steps_of(
@@ -6371,6 +6384,8 @@ class Scheduler(
     ) -> None:
         """The bookkeeping of every step once its result is processed."""
         self.invariant_checker.run(CheckPhase.RESULT, batch)
+        if self.request_progress is not None:
+            self.request_progress.processed(batch)
         batch.drop_inflight_step()
         # The pages freed while the forward ran join the free lists. Every
         # result processor has already synchronized an event recorded behind
@@ -7718,6 +7733,13 @@ class Scheduler(
             )
             success = False
         return success
+
+    def get_request_progress(self, recv_req: GetRequestProgressReq):
+        if self.request_progress is None:
+            return None
+        return GetRequestProgressReqOutput(
+            samples=self.request_progress.sample(recv_req.rids)
+        )
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
         return self.internal_state.get_internal_state(recv_req)
