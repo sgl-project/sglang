@@ -63,8 +63,13 @@ def get_aspect_ratio_preserving_size(
         and patches_height * patches_width <= max_tokens
     ]
     if not candidates:
+        # A sub-patch side must round up to one. Limit the other side to
+        # the whole budget even if its ideal length exceeds it.
         candidates = [
-            (max(1, round(ideal_patches_height)), max(1, round(ideal_patches_width)))
+            (
+                max(1, min(max_tokens, round(ideal_patches_height))),
+                max(1, min(max_tokens, round(ideal_patches_width))),
+            )
         ]
     patches_height, patches_width = min(
         candidates, key=lambda grid: abs(grid[0] / grid[1] - height / width)
@@ -148,6 +153,13 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
         processed_grids = {}
         for shape, stacked_images in grouped_images.items():
             resized_height, resized_width = stacked_images.shape[-2:]
+            # Normalize contiguous RGB planes instead of strided pixels on CPU.
+            if (
+                do_normalize
+                and stacked_images.device.type == "cpu"
+                and stacked_images.dtype == torch.uint8
+            ):
+                stacked_images = stacked_images.contiguous()
             patches = self.rescale_and_normalize(
                 stacked_images,
                 do_rescale,
@@ -157,9 +169,11 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
                 image_std,
             )
             if patches.ndim == 4:
-                patches = patches.unsqueeze(1)
-
-            if patches.shape[1] % temporal_patch_size != 0:
+                # Broadcast the still frame until the final patch reshape.
+                patches = patches.unsqueeze(1).expand(
+                    -1, temporal_patch_size, -1, -1, -1
+                )
+            elif patches.shape[1] % temporal_patch_size != 0:
                 repeats = patches[:, -1:].repeat(1, temporal_patch_size - 1, 1, 1, 1)
                 patches = torch.cat([patches, repeats], dim=1)
 
