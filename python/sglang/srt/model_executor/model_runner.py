@@ -260,6 +260,7 @@ from sglang.srt.model_executor.runner import (
 )
 from sglang.srt.model_executor.runner_utils.pp_proxy import unpack_mm_input_embeds
 from sglang.srt.model_executor.weight_checker import WeightChecker
+from sglang.srt.model_loader.post_load import TwoPhaseWeightLoading
 from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGraph
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
@@ -1835,6 +1836,10 @@ class ModelRunner:
                 offloader=self.offloader, model=self.model
             )
 
+        # Raw and cached loads converge here. Placement can replace the model.
+        if isinstance(self.model, TwoPhaseWeightLoading):
+            with self.model_context(), torch.no_grad():
+                self.model.bind_runtime()
         self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.maybe_precompile_model_kernels_after_loading()
         install_monokernel_forward(
