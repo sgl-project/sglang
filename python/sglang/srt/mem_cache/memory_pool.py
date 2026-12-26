@@ -1508,6 +1508,22 @@ class MambaPool:
         if temporal.numel() == 0:
             return
         num_slots = dst_indices.shape[0]
+        # Multiple destinations may alias sources and require a gather first.
+        if (
+            num_slots == 1
+            and temporal.device.type == "npu"
+            and src_indices.dtype in (torch.int32, torch.int64)
+            and dst_indices.dtype in (torch.int32, torch.int64)
+            and src_indices.numel() == dst_indices.numel() == 1
+            and src_indices.device == dst_indices.device == temporal.device
+            and temporal.is_contiguous()
+        ):
+            from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+                copy_temporal_slot,
+            )
+
+            copy_temporal_slot(temporal, src_indices, dst_indices)
+            return
         slot_bytes = temporal.element_size() * (temporal.numel() // temporal.shape[1])
         step = max(1, _MAMBA_TEMPORAL_COPY_CHUNK_BYTES // slot_bytes)
         if num_slots <= step:

@@ -2,6 +2,8 @@ import logging
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
@@ -101,6 +103,37 @@ def _mla_fia_nz_scatter_indices(
     # Flatten [token, tile] in the same order as source.view(T, tiles, tile_size).
     rows = ((page[:, None] * num_tiles + tiles) * page_size) + slot[:, None]
     return rows.reshape(-1, 1)
+
+
+@triton.jit
+def _copy_temporal_slot_kernel(
+    state, src, dst, pool_size, width: tl.constexpr, BLOCK: tl.constexpr
+):
+    layer = tl.program_id(0).to(tl.int64) * pool_size * width
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    src_slot = tl.load(src).to(tl.int64)
+    dst_slot = tl.load(dst).to(tl.int64)
+    src_slot = tl.where(src_slot < 0, src_slot + pool_size, src_slot)
+    dst_slot = tl.where(dst_slot < 0, dst_slot + pool_size, dst_slot)
+    valid = (
+        (src_slot >= 0)
+        & (src_slot < pool_size)
+        & (dst_slot >= 0)
+        & (dst_slot < pool_size)
+    )
+    mask = valid & (cols < width)
+    values = tl.load(state + layer + src_slot * width + cols, mask=mask, other=0)
+    tl.store(state + layer + dst_slot * width + cols, values, mask=mask)
+
+
+def copy_temporal_slot(
+    state: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+) -> None:
+    """Copy one slot across layers without a temporary gather buffer."""
+    width = state.numel() // (state.shape[0] * state.shape[1])
+    block = 8192
+    grid = (state.shape[0], triton.cdiv(width, block))
+    _copy_temporal_slot_kernel[grid](state, src, dst, state.shape[1], width, block)
 
 
 def _init_npu_conv_state(

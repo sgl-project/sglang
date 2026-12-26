@@ -208,6 +208,22 @@ class TestMhaInitVariants(CustomTestCase):
         self.assertEqual(cache_k.dtype, torch.int16)
 
 
+@unittest.skipUnless(hasattr(torch, "npu") and torch.npu.is_available(), "requires NPU")
+class TestTemporalCopy(CustomTestCase):
+    def test_copy_slots(self):
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                expected = torch.randn(3, 7, 2, 65, 67).to(dtype)
+                state = expected.npu()
+                pool_mod.copy_temporal_slot(
+                    state,
+                    torch.tensor([6], device="npu", dtype=torch.int32),
+                    torch.tensor([2], device="npu", dtype=torch.int32),
+                )
+                expected[:, 2] = expected[:, 6]
+                torch.testing.assert_close(state.cpu(), expected, rtol=0, atol=0)
+
+
 class TestKOnlyVariants(CustomTestCase):
     def test_use_fia_views(self):
         pool = _make_konly(env={"ASCEND_USE_FIA": True}, size=256)
