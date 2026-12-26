@@ -38,6 +38,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def max_seqlen_k_bound(
+    *,
+    seq_lens_cpu: Optional[torch.Tensor],
+    row_width: int,
+    num_verify_draft_tokens: int,
+) -> int:
+    """Upper bound on the KV length one step's queries read, outside graph capture."""
+    if seq_lens_cpu is None:
+        # A backend without host seq_lens takes the capture's bound, the
+        # req_to_token row width, which also covers a verify step's draft rows.
+        return row_width
+    return int(seq_lens_cpu.max().item()) + num_verify_draft_tokens
+
+
 class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     """CUDA BF16 / FP8 sparse attention backend (Triton + optional fmha_sm100 MSA)."""
 
@@ -257,9 +271,16 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             # (longer sequences) does not miss KV blocks.
             self._max_seqlen_k = self.max_kv_len
         else:
-            self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
-            if self._linear_verify and forward_batch.forward_mode.is_target_verify():
-                self._max_seqlen_k += self.speculative_num_draft_tokens
+            linear_verify = (
+                self._linear_verify and forward_batch.forward_mode.is_target_verify()
+            )
+            self._max_seqlen_k = max_seqlen_k_bound(
+                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                row_width=self.max_kv_len,
+                num_verify_draft_tokens=(
+                    self.speculative_num_draft_tokens if linear_verify else 0
+                ),
+            )
 
         # Build plan + page table eager (outside capture) so captured forward_decode
         # runs only device-side ops; host-side code can't be captured.
