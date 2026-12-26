@@ -100,7 +100,7 @@ class TestWhisperLangTokenCoverage(CustomTestCase):
         # ``language=`` on a follow-up request. Before the fix,
         # ``normalize_language_to_code("yue")`` raised ValueError even
         # though verbose_json could report ``"yue"`` from the same server.
-        from sglang.srt.multimodal.processors.whisper import (
+        from sglang.srt.entrypoints.openai.transcription_adapters.whisper import (
             normalize_language_to_code,
         )
 
