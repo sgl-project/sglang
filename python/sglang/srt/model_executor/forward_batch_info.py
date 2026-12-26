@@ -1702,10 +1702,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def compute_spec_mrope_positions(
         self, model_runner: ModelRunner, batch: ScheduleBatch, seq_positions=None
     ):
-        ragged_layout = None
         if seq_positions is None:
             seq_positions = batch.spec_info.positions
-            ragged_layout = self.ragged_verify_layout
+        ragged_layout = self.ragged_verify_layout
         base = compute_spec_mrope_positions(
             seq_positions,
             batch.multimodal_inputs,
