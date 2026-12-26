@@ -674,7 +674,7 @@ if get_platform().is_blackwell and is_flashinfer_available():
 
         major, minor = get_device_capability()
         # SM120/121: CUTLASS only.
-        # SM100/103: TRTLLM only.
+        # SM100/103: TRTLLM, see _trtllm_block_fp8_prefers_cutlass for CUTLASS.
         if major >= 12:
             return "cutlass"
         return "trtllm"
@@ -684,7 +684,7 @@ if get_platform().is_blackwell and is_flashinfer_available():
     @register_custom_op(
         op_name="flashinfer_gemm_fp8_nt_groupwise",
         mutates_args=[],
-        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype: (
+        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype, backend: (
             q_input.new_empty((q_input.shape[0], weight.shape[0]), dtype=out_dtype)
         ),
     )
@@ -694,8 +694,8 @@ if get_platform().is_blackwell and is_flashinfer_available():
         x_scale: torch.Tensor,
         weight_scale: torch.Tensor,
         out_dtype: torch.dtype,
+        backend: str,
     ) -> torch.Tensor:
-        backend = _get_flashinfer_groupwise_backend()
         if backend == "cutlass":
             # FlashInfer CUTLASS groupwise kernel requires contiguous scale tensors
             x_scale = x_scale.contiguous()
@@ -1606,6 +1606,14 @@ def get_fp8_gemm_runner_backend() -> Fp8GemmRunnerBackend:
     return FP8_GEMM_RUNNER_BACKEND
 
 
+def _trtllm_block_fp8_prefers_cutlass(m: int, n: int, k: int) -> bool:
+    """Whether a block-FP8 GEMM routed to FlashInfer's TRT-LLM groupwise kernel
+    should run its CUTLASS groupwise kernel instead (same FP32 scales): TRT-LLM
+    has no tactic for K % 256 != 0, and above m * n = 2^20 CUTLASS was never
+    slower on B200. K < 256 stays on the caller's Triton fallback."""
+    return k >= 256 and (k % 256 != 0 or m * n > (1 << 20))
+
+
 def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -1620,9 +1628,21 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     # (m, k // block_k) scales, row- or column-major, and gives bf16 like the
     # other backends that accept one.
     out_dtype = torch.bfloat16 if input_scale is not None else input_2d.dtype
+    if (
+        backend == "trtllm"
+        and out_dtype == torch.bfloat16
+        and weight.shape[0] % block_size[0] == 0
+        and _trtllm_block_fp8_prefers_cutlass(
+            input_2d.shape[0], weight.shape[0], input_2d.shape[1]
+        )
+    ):
+        # Decided per call, so each CUDA graph batch size gets its own kernel.
+        backend = "cutlass"
     # Fall back to triton for non-supported formats.
     # TODO: Check if flashinfer supports other output dtypes besides bf16.
-    if backend == "trtllm" and (input_2d.shape[1] < 256 or out_dtype != torch.bfloat16):
+    if backend == "trtllm" and (
+        input_2d.shape[1] % 256 != 0 or out_dtype != torch.bfloat16
+    ):
         return triton_w8a8_block_fp8_linear(
             input,
             weight,
@@ -1634,34 +1654,51 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         )
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
+    num_tokens = input_2d.shape[0]
+    # FlashInfer runs CUTLASS M <= 32 on a small-batch kernel that takes any M;
+    # the SM100 kernel above it rejects M % 4 != 0 (e.g. M = 1025).
+    row_alignment = 4 if num_tokens > 32 else 1
 
     # TRTLLM uses the existing SGLang column-major scale layout.
-    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m), so we normalize below.
+    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m).
     if input_scale is None:
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d, block_size[1], column_major_scales=(backend == "trtllm")
-        )
+        if backend == "cutlass":
+            # Column-major scales: the transpose is the (k//block_k, m) layout.
+            q_input, x_scale = sglang_per_token_group_quant_fp8_row_padded(
+                input_2d, block_size[1], row_alignment=row_alignment
+            )
+            x_scale = x_scale.t()
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], column_major_scales=True
+            )
     else:
         assert input.dtype == torch.float8_e4m3fn, (
             f"pre-quantized input must be float8_e4m3fn, got {input.dtype}"
         )
-        q_input = input_2d
-        expected = (input_2d.shape[0], input_2d.shape[1] // block_size[1])
+        expected = (num_tokens, input_2d.shape[1] // block_size[1])
         assert input_scale.shape == expected, (
             f"pre-quantized input scales must be {expected}, "
             f"got {tuple(input_scale.shape)}"
         )
-        x_scale = (
-            input_scale.t().contiguous().t() if backend == "trtllm" else input_scale
-        )
+        if backend == "trtllm":
+            q_input = input_2d
+            x_scale = input_scale.t().contiguous().t()
+        else:
+            # One copy, straight into the (k // block_k, m) layout CUTLASS reads.
+            q_input, x_scale = input_2d, input_scale.t()
+            row_pad = ceil_align(num_tokens, row_alignment) - num_tokens
+            if row_pad:
+                q_input = torch.nn.functional.pad(q_input, (0, 0, 0, row_pad))
+                x_scale = torch.nn.functional.pad(x_scale, (0, row_pad), value=1.0)
+            else:
+                x_scale = x_scale.contiguous()
     if backend == "cutlass":
         block_n, block_k = block_size
-        m, k = input_2d.shape
+        m, k = q_input.shape
         n = weight.shape[0]
         expected_x_scale_shape = (k // block_k, m)
         expected_weight_scale_shape = (k // block_k, n // block_n)
-        if x_scale.shape == (m, k // block_k):
-            x_scale = x_scale.transpose(-1, -2).contiguous()
         if weight_scale.shape == (n // block_n, k // block_k):
             weight_scale = weight_scale.transpose(-1, -2).contiguous()
         assert x_scale.shape == expected_x_scale_shape, (
@@ -1693,12 +1730,13 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         x_scale,
         weight_scale,
         out_dtype=out_dtype,
+        backend=backend,
     )
 
     if bias is not None:
         output += bias
 
-    return output.to(dtype=out_dtype).view(*output_shape)
+    return output[:num_tokens].to(dtype=out_dtype).view(*output_shape)
 
 
 def flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback(
