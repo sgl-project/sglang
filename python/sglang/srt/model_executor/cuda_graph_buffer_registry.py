@@ -38,6 +38,7 @@ from sglang.srt.model_executor.input_buffers import (
     share_input_buffer,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_mps
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -97,7 +98,7 @@ def _one_dense_int_pair(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> b
     )
 
 
-def same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Whether ``a`` and ``b`` view the same elements of the same storage."""
     return (
         a.data_ptr() == b.data_ptr()
@@ -106,6 +107,18 @@ def same_tensor_view(a: torch.Tensor, b: torch.Tensor) -> bool:
         and a.shape == b.shape
         and a.stride() == b.stride()
     )
+
+
+def _same_tensor_view_mps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    # One Metal buffer handle plus a view's byte offset can equal a different
+    # buffer's handle. CPU slots on the same host still use ordinary pointers.
+    return _same_tensor_view(a, b) and (
+        not a.is_mps or a.storage_offset() == b.storage_offset()
+    )
+
+
+# Select once so non-MPS graph replay keeps the original per-slot fast path.
+same_tensor_view = _same_tensor_view_mps if is_mps() else _same_tensor_view
 
 
 class PaddingPolicy(Enum):
