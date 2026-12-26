@@ -27,13 +27,14 @@ pub(crate) fn render(
     mut request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    let continuing = continues_final_message(&request)?;
     if request["chat_template_kwargs"]
         .as_object()
         .is_some_and(|kwargs| kwargs.contains_key("chat_template"))

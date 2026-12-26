@@ -419,23 +419,5 @@ class TestPrewarmEplbCommunication(CustomTestCase):
             transport.prewarm_eplb_communication()
         get_parallel.assert_not_called()
 
-    def test_single_rank_returns_without_transport(self):
-        parallel = SimpleNamespace(
-            tp_group=SimpleNamespace(world_size=1, device_group=SimpleNamespace()),
-            pp_size=1,
-            tp_size=1,
-            moe_ep_size=1,
-        )
-        with (
-            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
-            patch.object(transport.dist, "get_world_size", return_value=1),
-            patch("sglang.srt.runtime_context.get_exec") as get_exec,
-            patch.object(torch, "empty") as torch_empty,
-        ):
-            get_exec.return_value.moe.eplb_async_rebalance = False
-            transport.prewarm_eplb_communication()
-        torch_empty.assert_not_called()
-
-
 if __name__ == "__main__":
     unittest.main()

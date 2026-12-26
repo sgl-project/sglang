@@ -176,7 +176,11 @@ def _map_and_record_routes(
     log2phy_prob = solve_lplb_prob(topk_ids, info, layer_id)
     routed_ids = topk_ids_logical_to_physical(topk_ids, info, log2phy_prob)
     recorder_ids = routed_ids
-    if num_token_non_padded is not None:
+    # Recording may start after graph capture. Mask only for configured recorders.
+    if (
+        num_token_non_padded is not None
+        and get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
         rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
         recorder_ids = routed_ids.masked_fill(
             (rows >= num_token_non_padded)[:, None], -1

@@ -2,7 +2,6 @@ import json
 import logging
 from typing import List
 
-import meteorjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -14,6 +13,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import _partial_json_loads
+from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +69,8 @@ class CohereCommand4Detector(BaseFormatDetector):
         # truncated before ``<|END_ACTION|>``.
         arr = None
         try:
-            arr = meteorjson.loads(body)
-        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+            arr = loads_json(body)
+        except json.JSONDecodeError:
             try:
                 arr, _ = _partial_json_loads(body, Allow.ALL)
             except (MalformedJSON, json.JSONDecodeError, ValueError) as e:

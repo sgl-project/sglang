@@ -29,9 +29,7 @@ from sglang.srt.layers.attn_tp_push_comm import (
     push_all_gather_into_tensor,
     push_reduce_scatter_tensor,
 )
-from sglang.srt.model_executor.runner_utils.prefill_graph import (
-    is_in_prefill_graph_scope,
-)
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     derive_attention_ranks,
     derive_attn_tp_size,
@@ -44,7 +42,14 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cpu,
+    is_gfx1250_supported,
+    is_hip,
+    is_npu,
+    is_xpu,
+)
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -163,6 +168,8 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 
 _is_hip = is_hip()
+_is_gfx1250 = is_gfx1250_supported()
+_is_npu = is_npu()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -433,7 +440,7 @@ def get_dp_global_num_tokens() -> List[int]:
 
 
 def ascend_allgather_row_sizes_for_batch(
-    forward_batch: ForwardBatch,
+    forward_batch,
     *,
     use_cp: bool,
     use_tp_attn_a2a_scatter: Optional[bool],
@@ -456,26 +463,16 @@ def ascend_allgather_row_sizes_for_batch(
 
     if parallel.attn_cp_size != 1:
         return None
-    if parallel.attn_dp_size == 1:
-        # Pure TP has no DP counts. Use the padded token dimension before
-        # the FFN split only when it describes the entire MoE input. Graph
-        # buckets, SP padding and overlapping sub-batches own their layouts.
-        if (
-            use_tp_attn_a2a_scatter is None
-            or parallel.attn_tp_size != parallel.tp_size
-            or is_in_prefill_graph_scope()
-            or get_forward().sp_active
-            or forward_batch.input_ids is None
-            or forward_batch.input_embeds is not None
-            or forward_batch.tbo_children is not None
-            or forward_batch.tbo_parent_token_range is not None
-        ):
-            return None
-        dp_rows = [forward_batch.input_ids.shape[0]]
-    else:
-        dp_rows = forward_batch.global_num_tokens_padded_cpu
-        if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:
-            return None
+    if parallel.attn_dp_size == 1 and (
+        # Without a TP split, each rank may hold the full MoE input.
+        not use_tp_attn_a2a_scatter
+        # EXTEND is regular prefill. We know the padded row count before the TP split.
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+    ):
+        return None
+    dp_rows = forward_batch.global_num_tokens_padded_cpu
+    if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:
+        return None
     attn_tp_size = parallel.attn_tp_size
     if attn_tp_size == 1:
         return dp_rows
@@ -600,7 +597,7 @@ def multimodal_encoder_runs_here() -> bool:
     Adaptive dispatch is the exception on the first of those: it keeps the
     requests it does not send to the encoder, and forwards the tower for them.
     """
-    from sglang.srt.runtime_context import get_disagg
+    from sglang.srt.runtime_context import get_disagg, is_pure_pd_decode
 
     disagg = get_disagg()
     offloaded_to_an_encoder_instance = (
@@ -609,7 +606,7 @@ def multimodal_encoder_runs_here() -> bool:
     return not (
         offloaded_to_an_encoder_instance
         or disagg.language_model_only
-        or disagg.disaggregation_mode == "decode"
+        or is_pure_pd_decode()
     )
 
 
@@ -801,10 +798,30 @@ def _dp_gather_via_all_reduce(
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
     is_partial: bool,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     use_world = world_dp_gather_enabled()
+    # Only fixed-layout, already replicated rows may use independent lanes.
+    # The partial, CP, elastic and variable-length paths are unchanged.
+    if (
+        attn_tp_replicated
+        and not is_partial
+        and not use_world
+        and get_flags().dp.scoped_gather_slot is None
+        and get_parallel().attn_cp_size == 1
+        and global_tokens.dtype == torch.bfloat16
+        and global_tokens.ndim == 2
+        and global_tokens.shape[0] > 0
+        and (lane := get_parallel().dp_lane_group) is not None
+        and get_parallel().attn_dp_size == lane.world_size
+        and get_parallel().attn_tp_size * lane.world_size == get_parallel().tp_size
+    ):
+        assert local_tokens.shape[0] * lane.world_size == global_tokens.shape[0]
+        assert local_tokens.shape[1:] == global_tokens.shape[1:]
+        lane.all_gather_into_tensor(global_tokens, local_tokens.contiguous())
+        return
 
     if get_parallel().attn_tp_size == 1:
         if use_world:
@@ -1078,8 +1095,6 @@ def _dp_gatherv_sizes(forward_batch) -> Optional[List[int]]:
 def _dp_gather_via_all_gatherv(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
-    is_partial: bool,
     sizes: List[int],
 ):
     # attn_tp_size == 1: each DP rank contributes exactly `sizes[rank]` rows.
@@ -1146,6 +1161,8 @@ def _dp_gather(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     """Gather each DP group's rows into its slot of the global buffer.
 
@@ -1178,16 +1195,17 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
-            _dp_gather_via_all_gatherv(
-                global_tokens, local_tokens, forward_batch, is_partial, _gatherv_sizes
-            )
+            _dp_gather_via_all_gatherv(global_tokens, local_tokens, _gatherv_sizes)
             return
     if (
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
     ):
         _dp_gather_via_all_gather(
-            global_tokens, local_tokens, forward_batch, is_partial
+            global_tokens,
+            local_tokens,
+            is_partial,
+            attn_tp_replicated=attn_tp_replicated,
         )
     else:
         _dp_gather_via_all_reduce(
@@ -1274,6 +1292,8 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     _dp_gather(
         global_tokens,
@@ -1281,6 +1301,7 @@ def dp_gather_replicate(
         forward_batch,
         is_partial=False,
         cp_shard_counts=cp_shard_counts,
+        attn_tp_replicated=attn_tp_replicated,
     )
 
 
@@ -1359,9 +1380,7 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
                 cp_local_tokens = output.new_empty(
                     (output.shape[0] // parallel.attn_cp_size, *output.shape[1:])
                 )
-                parallel.attn_tp_group.all_gather_into_tensor(
-                    cp_local_tokens, scattered_local_tokens
-                )
+                attn_tp_all_gather_into_tensor(cp_local_tokens, scattered_local_tokens)
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
             attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
@@ -1543,8 +1562,14 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    """Gather attention-TP rows in rank-major order."""
     if push_all_gather_into_tensor(output, input):
         return output
+
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.collectives import attn_tp_all_gather
+
+        return attn_tp_all_gather(output, input)
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
 
 
@@ -1577,6 +1602,12 @@ def attn_tp_all_gather(output_list: List[torch.Tensor], input: torch.Tensor):
     return get_parallel().attn_tp_group.all_gather(
         input, output_tensor_list=output_list
     )
+
+
+def aiter_megamoe_routes_by_dp_rows(moe_a2a_backend) -> bool:
+    """Whether MegaMoE is aiter MegaMoEv2 (ROCm, not gfx1250), whose ranks pick the
+    route of a call from the widest DP rank's rows. MegaMoEGfx1250 plans no route."""
+    return _is_hip and not _is_gfx1250 and moe_a2a_backend.is_megamoe()
 
 
 def lm_head_vp_spans_replicas() -> bool:
@@ -1617,15 +1648,19 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             return True
 
         # These paths use DP token counts for a uniform decode graph bucket,
-        # even when expert inputs stay local (#30242, #30432). FlashInfer and
-        # MORI EPv2 require fixed buffer geometry, MegaMoE shares capacity
-        # profiles, and bounded MORI sizes its receive buffer for peer fan-in.
-        # The LM head's captured row exchange also needs matching buckets.
+        # even when expert inputs stay local (#30242, #30432). FlashInfer,
+        # MORI EPv2 and MSCCL++ require fixed buffer geometry, MegaMoE shares
+        # capacity profiles, and bounded MORI sizes its receive buffer for peer
+        # fan-in. The LM head's captured row exchange also needs matching buckets.
+        # Aiter MegaMoEv2 ranks pick their route from the widest rank's rows, so
+        # each needs every DP count; MegaMoEGfx1250 plans no route.
         if (
             moe_a2a_backend.is_flashinfer()
             or moe_a2a_backend.is_mori_epv2()
+            or moe_a2a_backend.is_mscclpp()
             or moe_a2a_backend.is_flashinfer_megamoe()
             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
+            or aiter_megamoe_routes_by_dp_rows(moe_a2a_backend)
             or lm_head_vp_spans_replicas()
         ):
             return True

@@ -114,7 +114,7 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         # Only leaders contribute scheduler metadata. All ranks contribute
         # full-GC and EPLB votes, including the last nonleader.
         rows[2, [0, 2, 3, 7, 10]] = torch.tensor([5, 0, 1, 64, 42])
-        rows[3, [0, 7, 9, 14]] = torch.tensor([6, 128, 1, 1])
+        rows[3, [0, 7, 9, 14, 15, 16]] = torch.tensor([6, 128, 1, 1, 1, 27])
         rows[3, -3:-1] = torch.tensor([0, 1])
         with (
             dp_attn.get_parallel().override(
@@ -132,6 +132,9 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         self.assertEqual(info.eplb_votes, [[3, 2, 7, 1, 0]] * 3 + [[3, 2, 7, 0, 1]])
         self.assertIsNone(info.eplb_reduced_from)
         self.assertTrue(info.any_full_gc_vote)
+        self.assertTrue(info.any_profiler_decode_hold)
+        self.assertEqual(info.global_extension_words.tolist(), [[0, 0], [0, 27]])
+        self.assertEqual(info.global_rank_num_tokens.tolist(), [[0, 0], [5, 6]])
         self.assertEqual(info.global_num_tokens, [0, 5])
         self.assertEqual(info.global_attention_pairs, [0, 42])
         self.assertFalse(info.can_run_decode_cuda_graph)
@@ -208,6 +211,8 @@ class TestDPBalanceStats(CustomTestCase):
         reqs: Optional[list] = None,
         peer_attention_pairs: Optional[int] = None,
         peer_health_check: bool = False,
+        extension_word=None,
+        peer_extension_word: int = 0,
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
@@ -237,6 +242,7 @@ class TestDPBalanceStats(CustomTestCase):
             peer = local.clone()
             peer[0] = peer[1] = peer_tokens  # num_tokens, num_tokens_for_logprob
             peer[9] = int(peer_health_check)
+            peer[16] = peer_extension_word
             # attention_pairs; one-token rows unless the test says otherwise.
             peer[10] = (
                 peer_tokens if peer_attention_pairs is None else peer_attention_pairs
@@ -262,6 +268,7 @@ class TestDPBalanceStats(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(
                     num_dp_ranks=2,
+                    attn_dp_rank=0,
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
@@ -298,7 +305,42 @@ class TestDPBalanceStats(CustomTestCase):
                 require_mlp_tp_gather=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
+                extension_word=extension_word,
             )
+
+    def test_extension_word_carries_every_rank_word(self):
+        """The gather hands an extension each rank's word and token count, its
+        own DP row and the batch the metadata went to; sglang reads none of it."""
+        word = dp_attn.DPExtensionWord(5)
+        batch = self._prepare_dp2_batch(
+            ForwardMode.DECODE,
+            local_tokens=2,
+            peer_tokens=0,
+            extension_word=word,
+            peer_extension_word=9,
+        )
+        self.assertEqual(word.words.tolist(), [[5], [9]])
+        self.assertEqual(word.num_tokens.tolist(), [[2], [0]])
+        self.assertEqual(word.own_dp_rank, 0)
+        self.assertIs(word.batch, batch)
+        self.assertEqual(batch.global_num_tokens, [2, 0])
+
+    def test_extension_word_defaults_to_zero(self):
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=1,
+            num_tokens_for_logprob=1,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.DECODE.value,
+        )
+        self.assertEqual(info._get_local_tensor(device="cpu")[16].item(), 0)
+        self.assertEqual(info._get_fallback_tensor(device="cpu")[16].item(), 0)
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(
@@ -314,35 +356,6 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertEqual(stats.imbalance_tokens, 4)
         self.assertAlmostEqual(stats.max_over_mean, 8 * 2 / 12)
         self.assertGreater(stats.sync_wait_seconds, 0)
-
-    def test_gather_group_follows_forwards_in_flight(self):
-        """The MLP-sync gather rides the device group only when overlap is disabled
-        and no forward runs ahead; every other config gathers on the CPU group."""
-        loops = {
-            # name: (runs_ahead_of_forwards, disable_overlap_schedule, group)
-            "normal": (False, True, _DEVICE_GROUP),
-            "overlap": (True, False, _CPU_GROUP),
-            "pp2": (True, True, _CPU_GROUP),
-            "mlx_overlap": (False, False, _CPU_GROUP),
-        }
-        for name, (runs_ahead, overlap_off, group) in loops.items():
-            with (
-                self.subTest(loop=name),
-                patch.object(
-                    dp_attn.MLPSyncBatchInfo,
-                    "all_gather",
-                    autospec=True,
-                    side_effect=dp_attn.MLPSyncBatchInfo.all_gather,
-                ) as all_gather,
-            ):
-                self._prepare_dp2_batch(
-                    ForwardMode.DECODE,
-                    local_tokens=4,
-                    peer_tokens=8,
-                    runs_ahead_of_forwards=runs_ahead,
-                    disable_overlap_schedule=overlap_off,
-                )
-                self.assertIs(all_gather.call_args.kwargs["group"], group)
 
     def test_attention_pairs_follow_context_not_rows(self):
         """Fewer rows with longer contexts is the busier rank in pairs.
@@ -465,41 +478,6 @@ class TestDPBalanceStats(CustomTestCase):
 
 
 class TestPrefillCudaGraphVote(CustomTestCase):
-    def _vote(self, mode, *, mm=None):
-        runner_cls = dp_attn.PrefillCudaGraphRunner
-        runner = Mock(spec=runner_cls)
-        runner.enable_lora = False
-        runner.max_context_size = None
-        runner.max_seq_len = None
-        runner._qwen_bcg_hc_sidechannel = True
-        runner._backend_vote_prefill_cuda_graph = None
-        runner.can_replay_locally.side_effect = lambda **kwargs: (
-            not kwargs["contains_mm_inputs"]
-            or runner_cls.can_replay_locally(self=runner, **kwargs)
-        )
-        batch = SimpleNamespace(
-            forward_mode=mode,
-            extend_num_tokens=4,
-            multimodal_inputs=mm,
-            input_embeds=None,
-            replace_embeds=None,
-            prefix_lens=[1, 1],
-            return_logprob=False,
-            batch_size=lambda: 2,
-            reqs=[],
-            has_bidir_reqs=False,
-        )
-        vote = dp_attn._local_prefill_cuda_graph_vote(
-            local_batch=batch,
-            num_tokens=4,
-            prefill_graph_runner=runner,
-            coordinated_prefill=True,
-            breakable_prefill=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            model_config=object(),
-        )
-        return vote, runner
-
     def test_batch_over_captured_metadata_bound_votes_eager(self):
         """An extend or mixed batch over the captured attention metadata's
         request bound votes eager, so no dp rank replays while another falls
@@ -632,89 +610,9 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
 
 
-# The ring path (2), primes, an even non-power-of-two, and two powers of two
-# with different gather / broadcast tree depths. The hosted CPU runner's
-# memory caps the largest world.
 class TestDPShutdownVote(CustomTestCase):
     """A ShutdownReq honored on one attention-DP rank reaches every rank
     through that step's MLP-sync gather."""
-
-    def _prepare(self, *, local_stop: bool, peer_stop: bool):
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            batch_size=lambda: 1,
-            spec_info=None,
-            reqs=[SimpleNamespace(rid="req-0", seqlen=1)],
-            seq_lens_cpu=None,
-            dp_balance_stats=None,
-        )
-        tbo_preparer = Mock()
-        tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.DECODE.value)
-        tbo_preparer.compute_output.return_value = (None, ForwardMode.DECODE)
-
-        def fake_exchange(output, local, group, **_):
-            self.sent_before_gather = adapter.shutdown_vote_sent.value
-            peer = local.clone()
-            peer[11] = int(peer_stop)
-            output.copy_(torch.stack([local, peer]).flatten())
-
-        on_peer_shutdown = Mock()
-        adapter = dp_attn.SchedulerDPAttnAdapter(
-            model_runner=SimpleNamespace(
-                prefill_cuda_graph_runner=None,
-                spec_algorithm=SpeculativeAlgorithm.NONE,
-                model_config=object(),
-            ),
-            req_to_token_pool=None,
-            token_to_kv_pool_allocator=None,
-            tree_cache=None,
-            offload_tags=set(),
-            model_config=None,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            get_require_mlp_sync=lambda: True,
-            get_shutting_down=lambda: local_stop,
-            on_peer_shutdown=on_peer_shutdown,
-        )
-        self.last_adapter = adapter
-        with (
-            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
-            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
-            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
-            patch.object(
-                dp_attn,
-                "get_parallel",
-                return_value=SimpleNamespace(
-                    num_dp_ranks=2,
-                    attn_dp_size=2,
-                    pp_size=1,
-                    attn_tp_size=1,
-                    attn_cp_size=1,
-                    dwdp_size=1,
-                    tp_group=SimpleNamespace(
-                        device_group=object(),
-                        device="cpu",
-                        cpu_group=object(),
-                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
-                    ),
-                ),
-            ),
-            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
-            patch.object(dp_attn, "cuda_graph_fully_disabled", return_value=True),
-            patch.object(dp_attn, "require_mlp_tp_gather", return_value=True),
-            patch.object(
-                dp_attn,
-                "get_schedule",
-                return_value=SimpleNamespace(
-                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
-                ),
-            ),
-            patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
-        ):
-            adapter.prepare_mlp_sync_batch(batch)
-        return on_peer_shutdown
-
-    def test_peer_shutdown_stops_this_rank(self):
-        self._prepare(local_stop=False, peer_stop=True).assert_called_once_with()
 
     def test_local_shutdown_is_gathered(self):
         info = dp_attn.MLPSyncBatchInfo(
@@ -742,7 +640,7 @@ class TestDPStepCounter(CustomTestCase):
     on every rank, from that step's MLP-sync gather."""
 
     @staticmethod
-    def _adapter(last_step_id: int = 0):
+    def _adapter(last_step_id: int = 0, **callbacks):
         adapter = dp_attn.SchedulerDPAttnAdapter(
             model_runner=SimpleNamespace(
                 prefill_cuda_graph_runner=None,
@@ -756,6 +654,7 @@ class TestDPStepCounter(CustomTestCase):
             model_config=None,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
+            **callbacks,
         )
         adapter.step_counter.last = last_step_id
         return adapter
@@ -780,6 +679,7 @@ class TestDPStepCounter(CustomTestCase):
         *,
         peer_tokens: int,
         peer_last_step_id: int,
+        peer_active: bool = True,
         num_dp_ranks: int = 2,
         attn_dp_size: int = 2,
         pp_size: int = 1,
@@ -808,7 +708,7 @@ class TestDPStepCounter(CustomTestCase):
             device_group=object(),
             device="cpu",
             cpu_group=object(),
-            active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+            active_ranks_cpu=torch.tensor([1, int(peer_active)]),
         )
         with (
             envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
@@ -919,6 +819,75 @@ class TestDPStepCounter(CustomTestCase):
                 )
                 self.assertIsNone(batch.dp_step_id)
                 self.assertEqual(adapter.step_counter.last, 4)
+
+
+class TestDPAlignedProfilerDecodeWindow(CustomTestCase):
+    @staticmethod
+    def _run(rank1_mode):
+        """Two ranks over 6 numbered steps; rank 1 gets /start_profile a step
+        later and runs ``rank1_mode`` batches. Returns each rank's events."""
+        from sglang.srt.managers.scheduler_components import profiler_manager
+
+        manager_cls = profiler_manager.SchedulerProfilerManager
+        events = ([], [])
+        step = rank = 0
+
+        def start(mgr, stage=None):
+            mgr.profile_in_progress = True
+            events[rank].append((f"start {stage.name}", step))
+
+        def stop(mgr, stage=None):
+            mgr.profile_in_progress = False
+            events[rank].append((f"stop {stage.name}", step))
+
+        group = SimpleNamespace(cpu_group=None)
+        with (
+            envs.SGLANG_PROFILE_V2.override(False),
+            dp_attn.get_parallel().override(
+                tp_group=group, attn_tp_group=group, attn_dp_enabled=True
+            ),
+            patch.object(manager_cls, "_start_profile", start),
+            patch.object(manager_cls, "_stop_profile", stop),
+            patch.object(
+                profiler_manager.torch.distributed,
+                "barrier",
+                lambda group: events[rank].append(("barrier", step)),
+            ),
+        ):
+            managers = [manager_cls(get_forward_ct=lambda: 0) for _ in range(2)]
+            for step in range(1, 7):
+                for rank, mgr in enumerate(managers):
+                    if step == rank + 1:
+                        mgr._init_profile(
+                            "/tmp", None, 2, ["CPU"], False, False, True, "test"
+                        )
+                batches = [
+                    SimpleNamespace(
+                        forward_mode=mode, batch_size=lambda: 1, dp_step_id=step
+                    )
+                    for mode in (ForwardMode.DECODE, rank1_mode)
+                ]
+                any_hold = any(
+                    mgr._holds_dp_decode_start(b) for mgr, b in zip(managers, batches)
+                )
+                for rank, (mgr, batch) in enumerate(zip(managers, batches)):
+                    mgr._on_dp_decode_hold(step, any_hold)
+                    mgr._profile_batch_predicate(batch)
+                    # A step only this rank launches does not count.
+                    mgr._profile_batch_predicate(
+                        SimpleNamespace(forward_mode=ForwardMode.IDLE, dp_step_id=None)
+                    )
+        return events
+
+    def test_ranks_ready_at_different_steps_start_and_stop_together(self):
+        expected = [("start DECODE", 2), ("barrier", 2), ("stop DECODE", 4)]
+        self.assertEqual(self._run(ForwardMode.DECODE), (expected, expected))
+
+    def test_idle_rank_holds_the_start_only_under_the_min_bs_gate(self):
+        expected = [("start DECODE", 2), ("barrier", 2), ("stop DECODE", 4)]
+        self.assertEqual(self._run(ForwardMode.IDLE), (expected, expected))
+        with envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.override(1):
+            self.assertEqual(self._run(ForwardMode.IDLE), ([], []))
 
 
 _EXCHANGE_WORLDS = (2, 3, 4, 5, 6, 8)

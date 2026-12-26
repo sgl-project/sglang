@@ -5,7 +5,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     NVFP4_BIAS_GELU,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
 )
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import _WanGELUMLP
@@ -75,3 +75,112 @@ def test_wan_nvfp4_mlp_does_not_mark_excluded_linear():
     assert not mlp.fuse_bias_gelu_tanh
     assert not mlp.fc_in.skip_bias_add
     assert not NVFP4_BIAS_GELU.mount(mlp)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_sm120_fused_linear_gelu_shape_guard_and_arch_fallback(monkeypatch):
+    from sglang.kernels.arch.base import DeviceArch
+    from sglang.kernels.ops.diffusion import can_use_linear_gelu
+    from sglang.kernels.ops.diffusion.sites import fused_linear_gelu_site as site_mod
+    from sglang.multimodal_gen.runtime.layers.linear import ColumnParallelLinear
+
+    class _FakeArch(DeviceArch):
+        def __init__(self, sm_major: int, hip_arch: str | None = None):
+            self._sm_major = sm_major
+            self._hip_arch = hip_arch
+
+        def is_sm_at_least(self, major: int, minor: int = 0) -> bool:
+            return self._hip_arch is None and self._sm_major >= major
+
+        @property
+        def hip(self):
+            if self._hip_arch is None:
+                return None
+
+            class _Hip:
+                gcn_arch = self._hip_arch
+
+            return _Hip()
+
+    linear_ltx = ColumnParallelLinear(
+        4096, 16384, bias=True, gather_output=False, params_dtype=torch.bfloat16
+    ).to(device="cuda")
+    linear_flux = ColumnParallelLinear(
+        3072, 12288, bias=True, gather_output=False, params_dtype=torch.bfloat16
+    ).to(device="cuda")
+
+    x_large_ltx = torch.empty((2, 6144, 4096), device="cuda", dtype=torch.bfloat16)
+    x_small_flux_txt = torch.empty((1, 512, 3072), device="cuda", dtype=torch.bfloat16)
+    x_large_flux_img = torch.empty((1, 4096, 3072), device="cuda", dtype=torch.bfloat16)
+    x_below_m = torch.empty((1, 1024, 3072), device="cuda", dtype=torch.bfloat16)
+
+    # SM120: enabled for large-M/large-output DiT streams, disabled for small text streams.
+    site_mod._VERDICTS.clear()
+    monkeypatch.setattr(site_mod, "current_arch", lambda: _FakeArch(12))
+    assert can_use_linear_gelu(linear_ltx, x_large_ltx)
+    assert can_use_linear_gelu(linear_flux, x_large_flux_img)
+    assert not can_use_linear_gelu(linear_flux, x_small_flux_txt)
+    assert not can_use_linear_gelu(linear_flux, x_below_m)
+
+    # Pre-SM120 (e.g. SM90): unchanged, enabled even for small-M shapes.
+    site_mod._VERDICTS.clear()
+    monkeypatch.setattr(site_mod, "current_arch", lambda: _FakeArch(9))
+    assert can_use_linear_gelu(linear_flux, x_small_flux_txt)
+    assert can_use_linear_gelu(linear_ltx, x_large_ltx)
+
+    # AMD gfx12: remains disabled at every M.
+    site_mod._VERDICTS.clear()
+    monkeypatch.setattr(
+        site_mod, "current_arch", lambda: _FakeArch(0, hip_arch="gfx1250")
+    )
+    assert not can_use_linear_gelu(linear_ltx, x_large_ltx)
+    site_mod._VERDICTS.clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.no_grad()
+def test_fused_linear_gelu_fp64_oracle_lossless_and_edge_cases(dtype):
+    import torch.nn.functional as F
+
+    from sglang.kernels.ops.diffusion import fused_linear_gelu_tanh
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 128, 1024, device="cuda", dtype=dtype) * 0.1
+    w = torch.randn(4096, 1024, device="cuda", dtype=dtype) * 0.02
+    b = torch.randn(4096, device="cuda", dtype=dtype) * 0.05
+
+    ref64 = F.gelu(x.double() @ w.t().double() + b.double(), approximate="tanh")
+    y_fused = fused_linear_gelu_tanh(x, w, b).double()
+    y_ref = F.gelu(F.linear(x, w, b), approximate="tanh").double()
+
+    rms_fused = (y_fused - ref64).pow(2).mean().sqrt().item()
+    rms_ref = (y_ref - ref64).pow(2).mean().sqrt().item()
+    max_fused = (y_fused - ref64).abs().max().item()
+    max_ref = (y_ref - ref64).abs().max().item()
+    assert rms_fused <= 1.5 * rms_ref
+    assert max_fused <= 1.5 * max_ref
+
+    # Non-contiguous input parity
+    x_nc = torch.randn(2, 1024, 128, device="cuda", dtype=dtype).transpose(1, 2) * 0.1
+    assert not x_nc.is_contiguous()
+    assert torch.equal(
+        fused_linear_gelu_tanh(x_nc, w, b),
+        fused_linear_gelu_tanh(x_nc.contiguous(), w, b),
+    )
+
+    # NaN / Inf / zero edge-case parity
+    x_sp = torch.zeros(1, 4, 64, device="cuda", dtype=dtype)
+    w_sp = torch.eye(64, device="cuda", dtype=dtype)
+    b_sp = torch.zeros(64, device="cuda", dtype=dtype)
+    x_sp[0, 0, 0] = float("nan")
+    x_sp[0, 1, 0] = float("inf")
+    x_sp[0, 2, 0] = float("-inf")
+    x_sp[0, 3, 0] = 0.0
+    yf_sp = fused_linear_gelu_tanh(x_sp, w_sp, b_sp)
+    yr_sp = F.gelu(F.linear(x_sp, w_sp, b_sp), approximate="tanh")
+    assert torch.isnan(yf_sp[0, 0, 0]) and torch.isnan(yr_sp[0, 0, 0])
+    assert torch.isinf(yf_sp[0, 1, 0]) and torch.isinf(yr_sp[0, 1, 0])
+    assert torch.isnan(yf_sp[0, 2, 0]) and torch.isnan(yr_sp[0, 2, 0])
+    assert yf_sp[0, 3, 0].item() == 0.0
