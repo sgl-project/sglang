@@ -14,7 +14,7 @@ from torch import nn
 from sglang.srt.weight_cache.schema import LoadSpec
 
 from .construction import Baseline, _module_changes
-from .diff import _diff, _encode_context
+from .diff import _diff, _encode_context, _moved_problems
 from .format import (
     FORMAT_VERSION,
     Manifest,
@@ -50,8 +50,8 @@ def export(
 ) -> tuple[dict[str, torch.Tensor], bytes]:
     """Owner: every storage the loaded model holds, and the manifest's ``load_diff``.
 
-    ``spec`` identifies the load for the SnapshotLoader interface. Format v1
-    uses the same export logic for every role.
+    ``spec`` identifies the load for the SnapshotLoader interface; export uses
+    the same logic for every role.
 
     ``model`` was loaded since ``constructed`` was recorded, post-processing
     included, and has not run. The storages are uint8 tensors, each covering
@@ -69,15 +69,18 @@ def export(
     tic = time.perf_counter()
     device = _model_device(model)
     after = walk_model(model, module_level=constructed.module_level, keep_objects=True)
-    modules_now, removed, problems = _module_changes(constructed, after, model)
+    modules_now, removed, new_modules, problems = _module_changes(
+        constructed, after, model
+    )
     problems += _localize(after, device)
 
     table = build_storage_table(after.tensors, device)
     problems += table.problems
     tensor_ids, tensors = _tensor_entries(after, table)
     ctx = _encode_context(constructed, after, table, tensor_ids, device)
-    ops = _diff(constructed, after, ctx, modules_now, problems)
+    ops = _diff(constructed, after, ctx, modules_now, new_modules, problems)
 
+    problems += _moved_problems(constructed, after, ctx)
     problems += _address_keys(after, ctx)
     problems += _local_address_keys(after, ctx)
     problems += _address_tensors(after, ctx)
@@ -101,6 +104,8 @@ def export(
         boundaries=[encode_path(path) for path in after.boundaries],
         removed_modules=removed,
         local=_locals(after),
+        new_modules=new_modules,
+        built=[encode_path(path) for path in ctx.moved],
     )
     payload = encode_manifest(manifest)
     decode_manifest(payload)  # what a reader gets passes a reader's checks
