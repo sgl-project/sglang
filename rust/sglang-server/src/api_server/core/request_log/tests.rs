@@ -594,6 +594,58 @@ fn batch_items_log_and_dump_separately() {
     assert_eq!(snapshot["bodies"][finished["body"].to_string()], body);
 }
 
+/// `n > 1` logs and dumps one entry per sample, each showing its prompt's own
+/// fields: `batch_index` names the body's item, not the sample, and is null for
+/// a body of one prompt. Media counts once per prompt, as Python counts it.
+#[test]
+fn parallel_samples_log_and_dump_their_prompt() {
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    for (body, prompts, media) in [
+        (
+            serde_json::json!({
+                "rid": ["a", "b"], "text": ["x", "y"],
+                "sampling_params": [{"n": 2, "max_new_tokens": 1}, {"n": 2, "max_new_tokens": 2}],
+            }),
+            vec![Some(0), Some(0), Some(1), Some(1)],
+            None,
+        ),
+        (
+            serde_json::json!({
+                "rid": "a", "input_ids": [7, 8], "image_data": ["abc", "de"],
+                "sampling_params": {"n": 2, "max_new_tokens": 1},
+            }),
+            vec![None, None],
+            Some("multimodal={'image': {'count': 2, 'payload_len': 5}}"),
+        ),
+    ] {
+        let log = RequestLog::for_test(Some(level1(&fixture)), true);
+        let mut records = receive_body(&log, &body, &http::HeaderMap::new());
+        assert_eq!(records.len(), prompts.len());
+        let receive = log.logged_lines().remove(0);
+        if let Some(media) = media {
+            assert!(receive.contains(media), "{receive}");
+        }
+        for (record, prompt) in records.iter_mut().zip(&prompts) {
+            record.observe(&ResponseItem::Done(chunk(
+                &Rid::from_client("any"),
+                "z",
+                &[3],
+                None,
+            )));
+            let finish = log.logged_lines().remove(0);
+            let limit = format!("'max_new_tokens': {}}}", prompt.unwrap_or(0) + 1);
+            assert!(finish.contains(&limit), "{finish}");
+        }
+        let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
+        let finished = snapshot["finished"].as_array().unwrap();
+        let indexes: Vec<_> = finished
+            .iter()
+            .map(|r| r["batch_index"].as_u64().map(|i| i as usize))
+            .collect();
+        assert_eq!(indexes, prompts);
+    }
+}
+
 fn recorded(recorder: &CrashRecorder) -> (Vec<String>, Vec<Value>) {
     let snapshot: Value = serde_json::from_slice(&recorder.snapshot(0.0)).unwrap();
     let rids = |key: &str| {

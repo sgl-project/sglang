@@ -408,7 +408,7 @@ fn completion_sampling_params(request: &CreateCompletionRequest) -> Result<Sampl
         frequency_penalty: request.frequency_penalty.unwrap_or(0.0) as f64,
         presence_penalty: request.presence_penalty.unwrap_or(0.0) as f64,
         // OpenAI `n` is implemented by fan-out: every native request has one
-        // output, avoiding the native path's intentional `n > 1` rejection.
+        // output, as the native path's own fan-out leaves it.
         n: 1,
         logit_bias: (!logit_bias.is_empty()).then_some(logit_bias),
         sampling_seed: request.seed,

@@ -285,7 +285,8 @@ pub fn sampling_params_or_list(
 /// send, at the JSON level, before the body is decoded: `{**preferred,
 /// **request}` per object, which is Python TokenizerManager's precedence. A
 /// request key wins even when it carries the type's default or null, which
-/// a decoded struct can no longer tell apart from an absent key.
+/// a decoded struct can no longer tell apart from an absent key. A preferred `n`
+/// is not filled in: Python fans a request out by the `n` it sent, before this.
 pub fn merge_preferred_sampling(
     body: &mut serde_json::Value,
     preferred: &serde_json::Value,
@@ -293,13 +294,19 @@ pub fn merge_preferred_sampling(
     let preferred = preferred
         .as_object()
         .ok_or_else(|| "preferred_sampling_params must be a JSON object".to_string())?;
+    let preferred = || {
+        preferred
+            .iter()
+            .filter(|(k, _)| *k != "n")
+            .map(|(k, v)| (k.clone(), v.clone()))
+    };
     let Some(body) = body.as_object_mut() else {
         return Ok(()); // not an object: the decoder reports it
     };
     let merge_into = |request: &mut serde_json::Value| {
         if let Some(obj) = request.as_object_mut() {
-            for (k, v) in preferred {
-                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            for (k, v) in preferred() {
+                obj.entry(k).or_insert(v);
             }
         }
     };
@@ -307,7 +314,7 @@ pub fn merge_preferred_sampling(
         None | Some(serde_json::Value::Null) => {
             body.insert(
                 "sampling_params".into(),
-                serde_json::Value::Object(preferred.clone()),
+                serde_json::Value::Object(preferred().collect()),
             );
         }
         Some(serde_json::Value::Array(items)) => items.iter_mut().for_each(merge_into),
@@ -414,8 +421,9 @@ impl ClientMaxNewTokens {
                 }
             }
             Self::Many(sent) => {
-                for (request, sent) in requests.iter_mut().zip(sent) {
-                    request.max_new_tokens_defaulted = !sent;
+                for request in requests {
+                    let sent = sent.get(request.batch_item.unwrap_or(0));
+                    request.max_new_tokens_defaulted = !sent.copied().unwrap_or(false);
                 }
             }
         }
@@ -425,6 +433,21 @@ impl ClientMaxNewTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Python fans a request out by the `n` it sent; a preferred one adds none.
+    #[test]
+    fn a_preferred_n_is_not_filled_in() {
+        let preferred = serde_json::json!({"n": 3, "top_p": 0.5});
+        for (body, n) in [
+            (r#"{"text": "a"}"#, 1),
+            (r#"{"text": "a", "sampling_params": {}}"#, 1),
+            (r#"{"text": "a", "sampling_params": [{}]}"#, 1),
+            (r#"{"text": "a", "sampling_params": {"n": 2}}"#, 2),
+        ] {
+            let params = decode(body, preferred.clone());
+            assert_eq!((params[0].n, params[0].top_p), (n, 0.5), "{body}");
+        }
+    }
 
     fn decode(body: &str, preferred: serde_json::Value) -> Vec<SamplingParams> {
         let mut value: serde_json::Value = serde_json::from_str(body).unwrap();
