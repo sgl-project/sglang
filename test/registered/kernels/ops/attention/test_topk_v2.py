@@ -495,11 +495,6 @@ def _narrow_seed(dist, *rest):
     return seed
 
 
-# Longest row that never reaches the CUDA cluster path (the smallest
-# get_static_cluster_floor in topk_v2.cuh).
-CUDA_MAX_NON_CLUSTER_SEQ = 24576
-
-
 # SGLANG_TOPK_V2_MODE values
 MODE_FAST, MODE_EXACT, MODE_DETERMINISTIC = 0, 1, 2
 
@@ -530,7 +525,9 @@ def _assert_smallest_index_ties(scores_cpu, our_raw, batch, seq_lens, k):
 
 
 @pytest.mark.parametrize("dist", NARROW_DISTRIBUTIONS)
-@pytest.mark.parametrize("batch,seq", [(6, 8192), (4, 20480), (4, 32768), (4, 65536)])
+@pytest.mark.parametrize(
+    "batch,seq", [(6, 8192), (4, 20480), (34, 24576), (4, 32768), (4, 65536)]
+)
 @torch.inference_mode()
 def test_topk_v2_single_coarse_bin_is_exact(batch: int, seq: int, dist: str) -> None:
     """No tolerance here: the threshold bin holds the whole row at k=2048, so a
@@ -568,10 +565,14 @@ def _mode_check() -> None:
         for batch, seq in [
             (6, 8192),
             (4, 16384),
-            (4, CUDA_MAX_NON_CLUSTER_SEQ),
+            (4, 16385),
+            (4, 24576),
+            # Past the B200 / H200 small-batch kernel: streams below the plan's floor.
+            (34, 24576),
             (4, 65536),
             (12, 40960),
             (34, 131076),
+            (64, 131072),  # on B200 the pool takes all 64 rows (B200 admission)
             (1, 131072),  # ROCm: the split path
         ]:
             torch.manual_seed(_narrow_seed(dist, batch, seq))

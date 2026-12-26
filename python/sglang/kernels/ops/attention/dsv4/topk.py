@@ -56,6 +56,11 @@ def _jit_topk_v2_module(
             extra_cuda_cflags.append(
                 f"-DSGL_TOPK_V2_MAX_C{cluster_size}_OCC{occupancy}={max_active_clusters}"
             )
+        # B200 and B300 can report the same cluster count and share the sm_100
+        # family build, so the device selects the B200-tuned plan column.
+        extra_cuda_cflags.append(
+            f"-DSGL_TOPK_V2_DEVICE_SM100={int(arch.cuda.is_sm(10, 0))}"
+        )
     args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
     kernel = f"TopKKernel<{args}>"
     wrappers = [
