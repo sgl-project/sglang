@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
 from sglang.srt.arg_groups.arg_utils import (
     _field_default,
@@ -659,16 +660,11 @@ def check_server_args(server_args: Any):
     validate_device_sampling_backend(cfg.sampling_backend, cfg.device)
     validate_device_lora_backend(cfg.lora_backend, cfg.device)
 
-    # grpc_port is None for HTTP-only launches, so the == comparison is
-    # already False there; no explicit None check needed.
-    if cfg.grpc_port == cfg.port:
-        raise ValueError(
-            f"--grpc-port ({cfg.grpc_port}) must differ from --port ({cfg.port})"
-        )
-
-    # TODO: Also validate grpc_port != metrics_http_port and grpc_port != nccl_port
-    # to avoid opaque bind errors at runtime. Deferred because metrics_http_port
-    # and nccl_port have dynamic defaults that may not be resolved yet here.
+    # Every listener of this server binds on the same host, so a shared
+    # port number fails at runtime with an opaque "address already in use".
+    # --nccl-port has a dynamic default, so the value it resolves to is
+    # checked where it is picked (see PortArgs.init_new).
+    validate_port_conflicts(cfg)
 
     if cfg.gc_threshold:
         if not (1 <= len(cfg.gc_threshold) <= 3):
@@ -1276,3 +1272,61 @@ def check_two_batch_overlap(server_args: Any):
             "(moe_a2a_backend='none'), attention DP (--attn-dp-size) is required "
             "(DeepSeek-V4 non-EP DP TBO path)."
         )
+
+
+def nccl_port_is_bound_locally(cfg: Any) -> bool:
+    """Whether this process binds the rendezvous port itself.
+
+    A remote ``--dist-init-addr`` points the rendezvous at another host and
+    SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE hands the store to an external
+    process; in both cases the port stays free on this host.
+    """
+    if cfg.dist_init_addr:
+        return False
+    return not envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
+
+
+def _local_listener_ports(cfg: Any, nccl_port: Optional[int]) -> List[Tuple[str, int]]:
+    """The ports this server binds on its own host, as ``(flag, port)`` pairs.
+
+    Every entry is bound on the host that serves the HTTP API, so two entries
+    that share a port number make the second bind fail at runtime. The order
+    fixes which flag a conflict message names first.
+    """
+    listeners: List[Tuple[str, int]] = []
+    if cfg.gated_launch_port is not None:
+        listeners.append(("--gated-launch-port", cfg.gated_launch_port))
+    if nccl_port is not None:
+        listeners.append(("--nccl-port", nccl_port))
+    if cfg.grpc_port is not None:
+        listeners.append(("--grpc-port", cfg.grpc_port))
+    listeners.append(("--port", cfg.port))
+    return listeners
+
+
+def _check_port_conflicts(listeners: List[Tuple[str, int]]) -> None:
+    for (name_a, port_a), (name_b, port_b) in itertools.combinations(listeners, 2):
+        if port_a != port_b:
+            continue
+        raise ValueError(
+            f"{name_a} ({port_a}) must differ from {name_b} ({port_b}). "
+            "Both listeners bind the same local port, which fails at runtime "
+            "with an opaque 'address already in use' error."
+        )
+
+
+def validate_port_conflicts(cfg: Any) -> None:
+    """Reject a port plan where two listeners of this server share a port."""
+    nccl_port = cfg.nccl_port if nccl_port_is_bound_locally(cfg) else None
+    _check_port_conflicts(_local_listener_ports(cfg, nccl_port))
+
+
+def validate_resolved_nccl_port(cfg: Any, nccl_port: int) -> None:
+    """Check a rendezvous port that was only picked at runtime.
+
+    ``--nccl-port`` has a dynamic default, so a clash with the HTTP, gRPC or
+    gated launch port only becomes visible once the port is assigned.
+    """
+    if not nccl_port_is_bound_locally(cfg):
+        return
+    _check_port_conflicts(_local_listener_ports(cfg, nccl_port))

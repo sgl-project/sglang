@@ -50,6 +50,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.validation_hook import (
     validate_mps_model_config,
+    validate_resolved_nccl_port,
     validate_standard_mps_server_args,
 )
 from sglang.srt.environ import envs
@@ -943,6 +944,10 @@ class PortArgs:
             nccl_port = get_free_port_below_ephemeral()
         else:
             nccl_port = server_args.nccl_port
+
+        # The dynamic default is only known here, so the clash with the other
+        # local listeners has to be caught where the port is picked.
+        validate_resolved_nccl_port(cfg, nccl_port)
 
         if server_args.tokenizer_worker_num == 1:
             tokenizer_worker_ipc_name = None
