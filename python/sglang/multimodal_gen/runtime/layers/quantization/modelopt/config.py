@@ -65,6 +65,42 @@ def _get_fp4_gemm_op():
     return current_platform.get_modelopt_fp4_gemm_op()
 
 
+@lru_cache(maxsize=8)
+def _cudnn_fp4_available_on_sm100(device_index: int) -> bool:
+    if torch.cuda.get_device_capability(device_index) != (10, 0):
+        return False
+    try:
+        import cudnn  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _select_sm100_fp4_gemm_backend(
+    flashinfer_backend: str | None,
+    x_fp4: torch.Tensor,
+    w: torch.Tensor,
+) -> str | None:
+    """Use cuDNN for very large SM100 GEMMs sharing the 128x4 TMA weight layout."""
+    if flashinfer_backend != "cutlass" or not x_fp4.is_cuda:
+        return flashinfer_backend
+    from sglang.multimodal_gen import envs
+
+    if envs.SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND is not None:
+        return flashinfer_backend
+    m = x_fp4.shape[0]
+    if m < 16384:
+        return flashinfer_backend
+    n = w.shape[0]
+    k = x_fp4.shape[1] * 2
+    if m * n * k < 200_000_000_000:
+        return flashinfer_backend
+    dev_idx = 0 if x_fp4.device.index is None else x_fp4.device.index
+    if _cudnn_fp4_available_on_sm100(dev_idx):
+        return "cudnn"
+    return flashinfer_backend
+
+
 def _prepare_nvfp4_weight_bytes(
     weight: torch.Tensor, *, swap_weight_nibbles: bool
 ) -> torch.Tensor:
@@ -969,6 +1005,7 @@ def apply_nvfp4_gemm_prequantized(
 
     fp4_gemm, flashinfer_backend = _get_fp4_gemm_op()
     flashinfer_backend = getattr(layer, "fp4_gemm_backend", flashinfer_backend)
+    flashinfer_backend = _select_sm100_fp4_gemm_backend(flashinfer_backend, x_fp4, w)
     if fp4_gemm is None:
         raise RuntimeError("No FP4 GEMM kernel available. Install flashinfer.")
     out = fp4_gemm(
