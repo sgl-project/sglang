@@ -2,10 +2,11 @@
 
 HF's torchvision backend resizes CUDA images in float32, which differs from its
 own CPU uint8 path by up to tens of levels on high-frequency content and needs
-several float copies of every image. On CUDA, these processors compute the CPU
-result instead with ``mm.resize_rgb``: torchvision's integer resampling, HF's
-normalization through a lookup table built by HF itself, written straight into
-the patch layout. Geometry and kwargs resolution stay HF's.
+several float copies of every image. On CUDA and ROCm, these processors compute
+the CPU result instead with ``mm.resize_rgb``: torchvision's integer
+resampling, HF's normalization through a lookup table built by HF itself,
+written straight into the patch layout. Geometry and kwargs resolution stay
+HF's.
 Combinations the kernel cannot reproduce keep HF's own CUDA path, as they did
 without this wrapper.
 

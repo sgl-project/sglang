@@ -329,7 +329,7 @@ class KimiGPUProcessorWrapper:
             input_text, resize_configs, original_input_ids
         )
 
-        # 3. GPU image preprocessing; mm.resize_rgb runs on NVIDIA CUDA only.
+        # 3. GPU image preprocessing; Kimi runs mm.resize_rgb on NVIDIA CUDA only.
         if is_cuda():
             pixel_values, grid_thws = _gpu_preprocess_images(
                 images,

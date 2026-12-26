@@ -78,7 +78,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +126,7 @@ class QwenVLImagePreprocessArtifact:
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_cuda = is_cuda()
+_is_hip = is_hip()
 if _is_cpu and _is_cpu_amx_available:
     try:
         import transformers
@@ -366,7 +367,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         # other threads change `_tokenizer`'s padding between their own calls.
         self._image_prompt_tokenizer = deepcopy(self._tokenizer)
         if (
-            _is_cuda
+            (_is_cuda or _is_hip)
             and not self.disable_fast_image_processor
             and isinstance(_processor, ProcessorMixin)
         ):

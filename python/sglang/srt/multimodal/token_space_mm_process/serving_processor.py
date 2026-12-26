@@ -40,7 +40,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
 )
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.runtime_context import get_exec, get_mm, get_serving
-from sglang.srt.utils import is_cuda, is_cuda_alike
+from sglang.srt.utils import is_cuda, is_cuda_alike, is_hip
 
 # MultimodalProcessorOutput token-ID field -> mm_token_expansion_params key.
 _OUTPUT_TOKEN_ID_PARAMS = {
@@ -145,7 +145,7 @@ class TokenSpaceSGLangProcessor:
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
         )
         if (
-            is_cuda()
+            (is_cuda() or is_hip())
             and not self._disable_fast_image_processor
             and isinstance(_processor, ProcessorMixin)
         ):
