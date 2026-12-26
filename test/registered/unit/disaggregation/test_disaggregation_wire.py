@@ -2483,14 +2483,11 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         )
         prefill.enable_kv_packing = False
         prefill._prepared_state_plans = weakref.WeakKeyDictionary()
-        handles = list(
-            prefill.maybe_send_extra(
-                prefill._peers["decode"],
-                [np.array(src_items, dtype=np.int32)],
-                [dst_items],
-            )
+        prefill.maybe_send_extra(
+            prefill._peers["decode"],
+            [np.array(src_items, dtype=np.int32)],
+            [dst_items],
         )
-        self.assertEqual(len(handles), 1)
 
     def _prefill_manager(
         self,
@@ -3746,7 +3743,9 @@ class _RegistrationWireTests:
                     "sglang.srt.disaggregation.common.staging_handler.get_schedule",
                     return_value=SimpleNamespace(chunked_prefill_size=1),
                 ):
-                    strategy = PrefillStagingStrategy(prefill, staging_buffer=None)
+                    strategy = PrefillStagingStrategy(
+                        prefill, staging_buffer=SimpleNamespace(nixl_poisoned=False)
+                    )
 
                 def register_room(room):
                     self._receive(
@@ -4288,7 +4287,8 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         manager.transfer_infos = {}
         manager.requires_dcp_relayout = Mock(return_value=False)
         manager._on_transfer_info_ready_locked = Mock()
-        manager.send_kvcache_staged = Mock(return_value=[])
+        manager.send_kvcache_staged = Mock()
+        manager.send_chunk_ready = Mock()
         return manager
 
     def test_registration_is_the_same_in_both_versions(self):
@@ -4351,10 +4351,20 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         prefill.transport._agent.add_remote_agent.assert_called_once()
 
     def _check_staging_transfer(self, prefill, strategy, chunk, req, peer, deferred):
-        result = prefill._do_staging_transfer(
-            strategy, chunk, chunk.prefill_kv_indices, req, peer, FastQueue()
-        )
-        self.assertEqual(result, (None, True, 0) if deferred else ([], False, 0))
+        prefill.send_chunk_ready.reset_mock()
+        result = prefill._do_staging_transfer(strategy, chunk, req, peer)
+        self.assertIs(result, deferred)
+        if deferred:
+            prefill.send_chunk_ready.assert_not_called()
+        else:
+            prefill.send_chunk_ready.assert_called_once_with(
+                room=chunk.room,
+                chunk_idx=0,
+                page_start=0,
+                num_pages=1,
+                writer_id=peer.agent_name,
+                targets=[peer.addr],
+            )
 
     def test_encode_register_rejects_mismatched_exported_bases(self):
         info = self._manager()._registration()
