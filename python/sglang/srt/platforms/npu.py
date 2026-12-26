@@ -60,6 +60,16 @@ class NPUDeviceMixin(DeviceMixin):
             return False
         return True
 
+    def get_torch_profiler_activity_str(self) -> str:
+        return "NPU"
+
+    def get_torch_profiler_activity(self):
+        # Imported lazily: torch_npu is only present on NPU hosts, and the
+        # platform module is imported everywhere.
+        import torch_npu
+
+        return torch_npu.profiler.ProfilerActivity.NPU
+
     @classmethod
     def seed_everything(cls, seed: int | None = None) -> None:
         if seed is not None:
