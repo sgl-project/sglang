@@ -726,6 +726,7 @@ class RustServer:
                 instance.drain_state() & (DRAIN_DRAINING | DRAIN_CLOSED)
             ),
             on_failure=instance._fail_fatally,
+            scheduler=scheduler,
         )
 
         return instance

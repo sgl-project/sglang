@@ -483,6 +483,9 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Execute custom warmups
     if get_serving().warmups is not None:
+        _global_state.tokenizer_manager.pd_warmup_input_limit = (
+            _global_state.scheduler_info.pop("pd_warmup_input_limit", None)
+        )
         await execute_warmups(
             get_disagg().disaggregation_mode,
             get_serving().warmups.split(","),
