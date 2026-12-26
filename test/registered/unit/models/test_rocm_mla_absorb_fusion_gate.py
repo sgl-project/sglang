@@ -8,23 +8,34 @@ does not implement, and the wrong answer would look like a plausible one.
 
 The gfx95 caller carries one further term, ``not q_replicate_active``, which
 needs a ForwardBatch to evaluate and so is not part of that predicate.
+
+On gfx942 an FP8 ``w_vc`` reaches the V absorb's torch.bmm, which takes bf16.
+``post_load_weights`` dequantizes it once (``w_vc_bf16``); a reload writes into the
+same tensor, which CUDA graphs captured before the reload still read. CP decode
+attention TP cuts ``w_vc`` to a rank's heads for a decode step, and the kept
+tensor with it.
 """
 
+import contextlib
 import unittest
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.srt.layers.cp import cp_decode_attn_tp
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import deepseek_v2
+from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_amd_ci(est_time=9, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _CAN_FUSE = forward_mla_rocm._can_fuse_bmm_rope_cat_and_cache
 
@@ -122,11 +133,234 @@ def _batch(mode=ForwardMode.DECODE, **fields):
     return SimpleNamespace(forward_mode=mode, **fields)
 
 
+class _AbsorbedMqa(_Mqa):
+    def __call__(self, q, k, v, forward_batch, *, save_kv_cache, **kwargs):
+        super().__call__(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
+
+
+class TestIndexerFrontMlaRows(CustomTestCase):
+    """The KV rows the FP4 indexer front may store in place of the DSA backend."""
+
+    def test_offered_only_where_the_backend_stores_them_unchanged(self):
+        """Rows with RoPE still due or from prefill must stay with the backend."""
+        latent = torch.randn(4, 576).bfloat16()
+        k_nope = torch.randn(4, 512).bfloat16()
+
+        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+
+        fp4_indexer = mock.Mock(spec=Indexer, fp4_index_k=True)
+
+        def offered(mode=ForwardMode.TARGET_VERIFY, **overrides):
+            attn = _attn(
+                attn_mqa=SimpleNamespace(is_cross_attention=False),
+                is_dcp_mla_decode_phase=lambda batch: False,
+                **{
+                    "indexer": fp4_indexer,
+                    "rotary_emb": None,
+                    "kv_lora_rank": 512,
+                    "save_kv_cache": True,
+                    **overrides,
+                },
+            )
+            batch = _batch(
+                mode, out_cache_loc=torch.arange(4), out_cache_loc_is_physical=False
+            )
+            with mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True):
+                return forward_mla_rocm._indexer_front_mla_rows(
+                    attn, batch, k_nope, latent, pack_q8_for_asm=False
+                )
+
+        rows = offered()
+        self.assertIs(rows.k_nope, k_nope)
+        self.assertTrue(torch.equal(rows.k_rope, latent[:, 512:]))
+        self.assertFalse(rows.stored)
+        self.assertIsNone(offered(rotary_emb=object()))
+        self.assertIsNone(offered(mode=ForwardMode.EXTEND))
+        # a layer that reads another layer's KV must not store any
+        self.assertIsNone(offered(save_kv_cache=False))
+
+    def test_core_stores_the_rows_unless_the_front_did(self):
+        """A front that fell back leaves the store to the backend; a stored row
+        is not written twice."""
+        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+
+        for stored in (False, True):
+            attn = _RocmAttn(
+                current_attention_backend="dsa",
+                rotary_emb=None,
+                attn_mqa=_AbsorbedMqa(),
+                _skip_rope_for_dsa_tilelang_fused=lambda: False,
+                is_dcp_mla_decode_phase=lambda forward_batch: False,
+            )
+            rows = Fp8DsMlaRows(
+                k_nope=torch.empty(2, 512), k_rope=torch.empty(2, 64), stored=stored
+            )
+            # the gfx950 value projection reads the published exec config
+            with (
+                mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+                self.assertRaises(_CoreDone),
+            ):
+                attn.forward_absorb_rocm_core(
+                    torch.empty(2, 1, 64),
+                    torch.empty(2, 1, 64),
+                    torch.empty(2, 1, 512),
+                    torch.empty(2, 1, 512),
+                    _batch(ForwardMode.TARGET_VERIFY),
+                    None,
+                    torch.zeros(2, dtype=torch.int64),
+                    None,
+                    None,
+                    None,
+                    mla_rows=rows,
+                )
+            self.assertEqual(attn.attn_mqa.save_kv_cache, not stored)
+
+
+class TestPrepareHandsTheRowsToTheFrontAndCore(CustomTestCase):
+    """Each prepare branch that runs the indexer offers it the KV rows and returns
+    them, so core stores the KV exactly when the front did not."""
+
+    T, H = 2, 4
+
+    def _attn(self, calls, front_stores, **overrides):
+        def indexer(**kwargs):
+            calls.append(kwargs)
+            if front_stores and "mla_rows" in kwargs:
+                kwargs["mla_rows"].stored = True
+            return "topk"
+
+        fields = dict(
+            current_attention_backend="dsa",
+            rotary_emb=None,
+            attn_mqa=_AbsorbedMqa(),
+            _skip_rope_for_dsa_tilelang_fused=lambda: False,
+            is_dcp_mla_decode_phase=lambda forward_batch: False,
+            is_dcp_q_replicate_phase=lambda forward_batch: False,
+            should_run_indexer=lambda prev_topk_indices: True,
+            _split_q_nope_pe=lambda q, latent: (
+                q[..., :128],
+                q[..., 128:],
+                latent[..., 512:].unsqueeze(1),
+            ),
+            indexer=indexer,
+            layer_id=_LAYER_ID,
+            q_lora_rank=16,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            qk_head_dim=192,
+            num_local_heads=self.H,
+            use_dsa=True,
+            use_deep_gemm_bmm=False,
+            alt_stream=None,
+            q_a_layernorm=lambda x: x,
+            kv_a_layernorm=lambda x: x,
+            q_b_proj=SimpleNamespace(weight=torch.empty(1)),
+            q_b_proj_forward=lambda q: torch.zeros(self.T, self.H, 192),
+            w_kc_qrep=None,
+            q_b_proj_qrep_weight=None,
+        )
+        fields.update(overrides)
+        return _RocmAttn(**fields)
+
+    def _prepare(self, attn, mode):
+        T, H = self.T, self.H
+        qkv = torch.zeros(T, 16 + 576)
+        with (
+            mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+            mock.patch.object(forward_mla_rocm, "_use_aiter", False),
+            mock.patch.object(
+                forward_mla_rocm,
+                "get_attn_tp_context",
+                return_value=SimpleNamespace(fetch_qkv_latent=lambda: qkv),
+            ),
+            mock.patch.object(
+                forward_mla_rocm,
+                "rocm_absorb_q_bmm",
+                side_effect=lambda attn, q_nope, **kw: torch.zeros(H, T, 512),
+            ),
+        ):
+            return attn.forward_absorb_rocm_prepare(
+                torch.zeros(T, dtype=torch.int64),
+                torch.zeros(T, 8),
+                _batch(mode),
+                None,
+            )
+
+    def test_every_indexer_branch_hands_the_rows_on(self):
+        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+
+        T, H = self.T, self.H
+        pre = {
+            "q": torch.zeros(T, H * 192),
+            "latent": torch.zeros(T, 576),
+            "k_nope": torch.zeros(T, 512),
+            "q_lora": torch.zeros(T, 16),
+            "q_nope_out": torch.zeros(T, H, 512),
+        }
+        stream = mock.MagicMock()
+        # name, prepare's operands, forward mode, patches that pick the branch
+        branches = (
+            ("monokernel front", dict(_mono_pre=pre), ForwardMode.TARGET_VERIFY, ()),
+            ("q_lora", {}, ForwardMode.TARGET_VERIFY, ()),
+            (
+                "alt-stream decode capture",
+                dict(alt_stream=stream),
+                ForwardMode.DECODE,
+                (
+                    mock.patch(
+                        "sglang.srt.model_executor.runner.get_is_capture_mode",
+                        return_value=True,
+                    ),
+                    mock.patch.object(
+                        torch.cuda, "current_stream", return_value=stream
+                    ),
+                    mock.patch.object(
+                        torch.cuda, "stream", return_value=mock.MagicMock()
+                    ),
+                ),
+            ),
+        )
+        for name, operands, mode, patches in branches:
+            for offered, front_stores in ((False, False), (True, False), (True, True)):
+                with self.subTest(name, offered=offered, front_stores=front_stores):
+                    calls = []
+                    attn = self._attn(calls, front_stores, **operands)
+                    rows = (
+                        Fp8DsMlaRows(
+                            k_nope=torch.empty(T, 512), k_rope=torch.empty(T, 64)
+                        )
+                        if offered
+                        else None
+                    )
+                    with contextlib.ExitStack() as stack:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        stack.enter_context(
+                            mock.patch.object(
+                                forward_mla_rocm,
+                                "_indexer_front_mla_rows",
+                                return_value=rows,
+                            )
+                        )
+                        state = self._prepare(attn, mode)
+                    self.assertEqual(len(calls), 1)
+                    self.assertIs(calls[0].get("mla_rows"), rows)
+                    self.assertIs(state[-1], rows)
+                    with (
+                        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+                        self.assertRaises(_CoreDone),
+                    ):
+                        attn.forward_absorb_rocm_core(*state)
+                    self.assertEqual(attn.attn_mqa.save_kv_cache, not front_stores)
+
+
 class _Gfx1250Case(CustomTestCase):
     def setUp(self):
         # The first term is the platform and short-circuits everything else;
         # patch it so the remaining terms are reachable off gfx1250.
         self.patch_attr(forward_mla_rocm, "_use_gfx1250_fused_mla_rope", True)
+        self.patch_attr(forward_mla_rocm, "_use_aiter_gfx95", False)
+        self.patch_attr(forward_mla_rocm, "_is_gfx95_supported", False)
         self.use_pool(SimpleNamespace(dtype=torch.bfloat16))
 
     def patch_attr(self, target, name, value):
@@ -240,6 +474,179 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
         for table, expected in ((cos, torch.cos), (sin, torch.sin)):
             self.assertEqual(table.stride(), (rope.rotary_dim, 1))
             torch.testing.assert_close(table[position], expected(position * inv_freq))
+
+
+_HEADS, _NOPE, _V, _RANK = 2, 32, 32, 64
+
+
+def _fp8_kv_b_proj(seed):
+    """kv_b_proj as a per-tensor FP8 checkpoint stores it: e4m3fn, one scale for the
+    layer. post_load_weights turns it into e4m3fnuz where the platform's FP8 is."""
+    rows = _HEADS * (_NOPE + _V)
+    w = torch.randn(rows, _RANK, generator=torch.Generator().manual_seed(seed))
+    scale = w.abs().max() / 448.0
+    return (w / scale).to(torch.float8_e4m3fn), scale.view(1)
+
+
+def _unloaded_attn(weight, weight_scale=None):
+    kv_b_proj = SimpleNamespace(weight=weight, quant_method=None, scheme=None)
+    if weight_scale is not None:
+        kv_b_proj.weight_scale = weight_scale
+    return SimpleNamespace(
+        kv_b_proj=kv_b_proj,
+        o_proj=SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16)),
+        num_local_heads=_HEADS,
+        qk_nope_head_dim=_NOPE,
+        v_head_dim=_V,
+        w_kc=None,
+        w_vc=None,
+        w_scale=1.0,
+        w_vc_bf16=None,
+        w_scale_k=None,
+        w_scale_v=None,
+        use_deep_gemm_bmm=False,
+    )
+
+
+def _post_load(attn):
+    model = SimpleNamespace(
+        config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]),
+        model=SimpleNamespace(
+            start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
+        ),
+        quant_config=None,
+    )
+    with mock.patch.multiple(
+        deepseek_weight_loader,
+        _is_gfx942_supported=True,
+        _is_fp8_fnuz=True,  # is_fp8_fnuz() is the gfx94x check
+        _use_aiter_gfx95=False,
+        _is_hip=True,
+    ):
+        deepseek_weight_loader.DeepseekV2WeightLoaderMixin.post_load_weights(model)
+
+
+def _v_absorb(attn, attn_output, *, piecewise):
+    kernel = SimpleNamespace(enable_amd_monokernel=False)
+    with mock.patch.multiple(
+        forward_mla_rocm,
+        _use_aiter_gfx95=False,
+        _use_gfx1250_absorb_bmm=False,
+        is_in_tc_piecewise_cuda_graph=lambda: piecewise,
+        get_exec=lambda: SimpleNamespace(kernel=kernel),
+    ):
+        return forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
+
+
+@contextmanager
+def _decode_attn_tp(attn, *, size, rank):
+    """``attn`` inside DeepseekV2AttentionMLA.maybe_use_decode_attn_tp, on a decode
+    step of rank ``rank`` of ``size`` attention CP ranks."""
+    # what the method reads of the module besides its absorbed weights
+    attn.q_lora_rank = _RANK
+    attn.num_heads = _HEADS
+    attn.q_b_proj = SimpleNamespace(output_size_per_partition=_HEADS)
+    attn.o_proj.output_size_per_partition = _HEADS
+    attn.attn_mqa = SimpleNamespace(tp_q_head_num=_HEADS)
+    attn.defer_cp_decode_attn_tp = False
+    # the switch under both of its names: the older flag and the mode after it
+    parallel = SimpleNamespace(
+        enable_cp_decode_attn_tp=True,
+        cp_decode_attn_mode="tp",
+        attn_cp_size=size,
+        attn_cp_rank=rank,
+    )
+    with ExitStack() as stack:
+        stack.enter_context(
+            mock.patch.multiple(
+                cp_decode_attn_tp,
+                get_parallel=lambda: parallel,
+                is_cp_active=lambda forward_batch: False,
+                dsa_use_prefill_cp=lambda forward_batch: False,
+            )
+        )
+        ctx = cp_decode_attn_tp.CpDecodeAttnTpContext()
+        stack.enter_context(
+            mock.patch.object(deepseek_v2, "get_cp_decode_attn_tp_ctx", lambda: ctx)
+        )
+        stack.enter_context(
+            deepseek_v2.DeepseekV2AttentionMLA.maybe_use_decode_attn_tp(attn, _batch())
+        )
+        yield
+
+
+class TestVAbsorbWeight(CustomTestCase):
+    def test_reload_rewrites_the_tensor_captured_graphs_read(self):
+        """A reload writes the new bf16 w_vc into the tensor kept at the first load,
+        which CUDA graphs captured before the reload still read.
+        Red if post_load_weights gives w_vc_bf16 a new tensor on a reload,
+        or leaves the old weight in the kept one."""
+        attn = _unloaded_attn(*_fp8_kv_b_proj(0))
+        _post_load(attn)
+        kept, before = attn.w_vc_bf16, attn.w_vc_bf16.clone()
+
+        attn.kv_b_proj.weight, attn.kv_b_proj.weight_scale = _fp8_kv_b_proj(1)
+        _post_load(attn)
+        self.assertIs(attn.w_vc_bf16, kept)
+        self.assertFalse(torch.equal(kept, before))
+        reloaded = forward_mla_rocm._absorb_weight_bf16(attn.w_vc, attn.w_scale)
+        self.assertTrue(torch.equal(kept, reloaded))
+
+    def test_absorb_reads_the_kept_weight_with_the_same_result(self):
+        """The V absorb reads the kept bf16 w_vc, in a piecewise CUDA graph or not,
+        and its output has the bits of dequantizing w_vc on the call.
+        Red if rocm_absorb_v_bmm dequantizes w_vc again while one is kept,
+        or the kept one changes the output by a bit."""
+        attn = _unloaded_attn(*_fp8_kv_b_proj(0))
+        _post_load(attn)
+        self.assertEqual(attn.w_vc.dtype, torch.float8_e4m3fnuz)
+        kept = attn.w_vc_bf16
+        attn_output = torch.randn(3, _HEADS, _RANK).bfloat16()
+        for piecewise in (False, True):
+            with self.subTest(piecewise=piecewise):
+                attn.w_vc_bf16 = None
+                per_call = _v_absorb(attn, attn_output, piecewise=piecewise)
+                attn.w_vc_bf16 = kept
+                with mock.patch.object(
+                    forward_mla_rocm,
+                    "_absorb_weight_bf16",
+                    side_effect=AssertionError("dequantized w_vc again"),
+                ):
+                    out = _v_absorb(attn, attn_output, piecewise=piecewise)
+                self.assertEqual(out.shape, (3, _HEADS * _V))
+                self.assertTrue(torch.equal(out, per_call))
+
+    def test_cp_decode_attn_tp_cuts_the_kept_weight_with_w_vc(self):
+        """Under CP decode attention TP a decode step runs on this rank's heads:
+        maybe_use_decode_attn_tp cuts w_vc to them for the block, and the absorb
+        reads the kept tensor of the same heads. Both are whole again after it.
+        Red if maybe_use_decode_attn_tp leaves w_vc_bf16 out of the tensors it cuts."""
+        attn = _unloaded_attn(*_fp8_kv_b_proj(0))
+        _post_load(attn)
+        whole, whole_kept = attn.w_vc, attn.w_vc_bf16
+        size, rank = 2, 1
+        heads = _HEADS // size
+        mine = slice(rank * heads, (rank + 1) * heads)
+        attn_output = torch.randn(3, heads, _RANK).bfloat16()
+        with _decode_attn_tp(attn, size=size, rank=rank):
+            self.assertEqual(attn.num_local_heads, heads)
+            self.assertEqual(attn.w_vc.shape[0], heads)
+            kept = attn.w_vc_bf16
+            # the kept tensor is the dequantized slice of w_vc
+            sliced = forward_mla_rocm._absorb_weight_bf16(attn.w_vc, attn.w_scale)
+            self.assertTrue(torch.equal(kept, sliced))
+            self.assertTrue(torch.equal(kept, whole_kept[mine]))
+            for piecewise in (False, True):
+                with self.subTest(piecewise=piecewise):
+                    attn.w_vc_bf16 = None
+                    per_call = _v_absorb(attn, attn_output, piecewise=piecewise)
+                    attn.w_vc_bf16 = kept
+                    out = _v_absorb(attn, attn_output, piecewise=piecewise)
+                    self.assertEqual(out.shape, (3, heads * _V))
+                    self.assertTrue(torch.equal(out, per_call))
+        self.assertIs(attn.w_vc, whole)
+        self.assertIs(attn.w_vc_bf16, whole_kept)
+        self.assertEqual(attn.num_local_heads, _HEADS)
 
 
 if __name__ == "__main__":

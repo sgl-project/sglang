@@ -11,9 +11,9 @@ belong to the per-model **Best Practices** pages.
 
 Which script you start from decides how much of this page you need. With a best-practice page for your model, adopt
 its script as the baseline: most of the batch checklist is already set, so the work reduces to diffing the script and
-moving the one knob your workload needs. Without one, start from a minimal launch (see the
-[Model Tutorials](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials) index) and build up with the same
-workflow — switches first, then knobs.
+moving the one knob your workload needs. Without one, start from a simple single-node launch (see the
+[Qwen3-8B Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b)) and build up with
+the same workflow — switches first, then knobs.
 
 [How to Tune](#how-to-tune) is the workflow. [Parameter Reference](#parameter-reference) is the complete inventory,
 one row per parameter. [Tuning by Goal](#tuning-by-goal) says where to start for a goal, and
@@ -162,7 +162,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
   </thead>
   <tbody>
     <tr>
-      <td>`--tp-size` (`--tp` in published scripts)</td>
+      <td>`--tp-size`</td>
       <td>Shards the model's weights across devices, which communicate via HCCL all-reduce. The primary way to fit
       models larger than a single device.</td>
       <td><strong>Discrete.</strong> Up: less weight per device, at more all-reduce per step. Down: less
@@ -304,8 +304,8 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
     <tr>
       <td>`--min-free-slots-delay`</td>
       <td>Holds fresh prefill admissions until at least N running-request slots free up, so they are admitted as one
-      batch instead of one at a time. Per-DP-rank local: a rank with free slots does not wait for a congested peer.
-      Useful when a single admission is disproportionately expensive, as with speculative decoding plus a separate
+      batch instead of one at a time. Waiting requests that already fit in the free slots are held only a few scheduling rounds.
+      Per-DP-rank local: a rank with free slots does not wait for a congested peer. Useful when a single admission is disproportionately expensive, as with speculative decoding plus a separate
       draft prefill pass.</td>
       <td><strong>Range.</strong> Up: fewer, larger admissions and fewer prefill/decode interleaves, at later TTFT for
       the held requests. Down to `1`, which disables it; so does a value at or above a DP rank's
@@ -324,7 +324,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td><strong>Range.</strong> Up (more passes, a higher `--prefill-delayer-max-delay-ms`, a lower
       `--prefill-delayer-queue-min-ratio`): buys decode TPOT and pays TTFT. Down: shorter TTFT, at more decode stalls
       behind prefill bursts. Not for dedicated prefill or pure-decode roles.</td>
-      <td>off in V3.2 · `--prefill-delayer-max-delay-passes` `50`–`500` on Kimi K2.6, MiniMax M2.5, Qwen3.6</td>
+      <td>off in V3.2</td>
     </tr>
     <tr>
       <td>`--disable-radix-cache`</td>
@@ -531,10 +531,12 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td>Drafts several tokens per step so one target forward verifies them, reducing per-token latency.
       `NEXTN` (an alias of `EAGLE`) reuses the model's own MTP head; `EAGLE3` takes an external draft model via
       `--speculative-draft-model-path`.</td>
-      <td><strong>Discrete.</strong> Verified on NPU: `NEXTN`, `EAGLE`, `EAGLE3`, `DFLASH`, `DSPARK`;
-      `STANDALONE` and `UNO` are unverified, and `NGRAM` is CUDA/CPU/XPU-only (any plugin-registered name is
-      accepted). For non-greedy requests, target verification applies request-level `temperature`, `top_k`, and
-      `top_p`; `--speculative-use-rejection-sampling` supports linear candidates only, requires
+      <td><strong>Discrete.</strong> Verified on NPU: `NEXTN`, `EAGLE`, `EAGLE3`, `DFLASH`, `DSPARK`.
+      `NGRAM` is experimental on NPU: it uses synchronous scheduling, disables prefill graphs, and rejects DP
+      attention, PP/CP/DCP, and chain rejection sampling at startup; it also disables mixed chunked prefill on all
+      devices. `STANDALONE` is unverified. `UNO` is CUDA-only and is rejected at startup.
+      For non-greedy requests, target verification applies request-level `temperature`, `top_k`, and `top_p`;
+      `--speculative-use-rejection-sampling` supports linear candidates only, requires
       `--speculative-eagle-topk 1`, and is incompatible with non-default accept thresholds and deterministic
       inference.</td>
       <td>`NEXTN`</td>
@@ -551,10 +553,16 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
     </tr>
     <tr>
       <td>`--speculative-eagle-topk`</td>
-      <td>Tree width of the draft. Not a tunable value on Ascend: the KV-cache page size is 128 and the `ascend`
-      attention backend does not implement tree drafts, so a larger value is rejected.</td>
-      <td><strong>Discrete.</strong> Keep it at `1`; rejection sampling requires `1` as well.</td>
-      <td>`1`</td>
+      <td>Tree width of the draft. For EAGLE-family algorithms and `STANDALONE` on Ascend, `topk > 1` is rejected at
+      startup when the page size is greater than 1; the NPU default page size is 128, so EAGLE-family and `STANDALONE`
+      deployments should keep it at `1`. The guard is skipped when `--page-size 1` is passed explicitly, but `1` remains
+      the only supported value on Ascend (see
+      [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features)).
+      Under `NGRAM`, it is derived from `--speculative-ngram-max-bfs-breadth` (default `10`) instead.</td>
+      <td><strong>Discrete.</strong> For EAGLE-family algorithms and `STANDALONE`, keep it at `1`; rejection sampling
+      requires `1` as well. With `NGRAM`, setting it explicitly has no effect; it is overwritten by
+      `--speculative-ngram-max-bfs-breadth`.</td>
+      <td>`1` (EAGLE family); derived from `--speculative-ngram-max-bfs-breadth` for `NGRAM`</td>
     </tr>
     <tr>
       <td>`--speculative-num-draft-tokens`</td>
@@ -661,11 +669,13 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td>Host OS settings</td>
       <td>CPU governor `performance`
       (`echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`) locks all cores at the
-      maximum frequency, removing DVFS-induced latency jitter; `vm.swappiness=0` reduces the chance of kernel swapping
-      (fewer page faults on host memory used by NPU buffers); `kernel.numa_balancing=0` stops page migration between
-      NUMA nodes; `kernel.sched_migration_cost_ns=50000` discourages moving inference threads between cores.</td>
+      maximum frequency and removes DVFS-induced latency jitter.<br/>
+      `sudo sysctl -w vm.swappiness=0` reduces kernel swapping (fewer page faults on host memory used by NPU
+      buffers).<br/>
+      `sudo sysctl -w kernel.numa_balancing=0` stops page migration between NUMA nodes.<br/>
+      `sudo sysctl -w kernel.sched_migration_cost_ns=50000` discourages moving inference threads between cores.</td>
       <td><strong>Switch.</strong> On: always — these remove host-side scheduling jitter, with no value to size and no
-      performance downside. Run the commands as root (or with `sudo`) and export the variables in the launch shell.</td>
+      performance downside. Run the commands as root (or with `sudo`).</td>
       <td>always set</td>
     </tr>
     <tr>
@@ -843,7 +853,7 @@ published V3.2 configuration splits them like this:
 | [`--attn-dp-size`](#parallelism) + [`--enable-dp-lm-head`](#parallelism) | — | `8` + on |
 | [`--moe-dense-tp-size`](#parallelism) | `1` (with `cp = tp`, attention is no longer TP-sharded, so the dense FFN can stay unsharded too) | `1` (each DP group already holds the full dense weights) |
 | Prefill CP ([`--enable-prefill-cp`](#parallelism), [`--attn-cp-size`](#parallelism), [`--cp-strategy`](#parallelism)) | on (`32`, `interleave`) | — |
-| [`--chunked-prefill-size`](#batching-graphs-and-memory) / [`--max-prefill-tokens`](#batching-graphs-and-memory) / [`--max-running-requests`](#batching-graphs-and-memory) | `-1` / `68000` / `1` | — / — / `32` |
+| [`--chunked-prefill-size`](#batching-graphs-and-memory) / [`--max-prefill-tokens`](#batching-graphs-and-memory) / [`--max-running-requests`](#batching-graphs-and-memory) | `-1` / `68000` / `1` | `-1` / `68000` / `32` |
 | [`--disable-radix-cache`](#batching-graphs-and-memory) | on (random-input benchmark traffic) | on (redundant: PD decode disables prefix caching anyway) |
 
 The roles differ because their workloads differ: prefill is throughput-bound on large token counts (bulk dispatch
@@ -860,6 +870,11 @@ For a multi-node deployment that is not disaggregated, the extra knobs are the c
 [`DEEPEP_HCCL_BUFFSIZE`](#moe-dispatch-and-communication) and INT8 dispatch on prefill
 ([`--deepep-dispatcher-output-dtype`](#moe-dispatch-and-communication)).
 
+<Note>
+The `--attn-dp-size 8` decode setting above cannot be combined with `NGRAM` speculative decoding: startup fails with
+`Currently ngram speculative decoding does not support dp attention.`
+</Note>
+
 ## Feature Compatibility
 
 Check a combination here before you launch it. This table lists feature-to-feature interactions: pairs where enabling
@@ -871,6 +886,7 @@ For per-flag support status, see [Supported Features](/docs/hardware-platforms/a
 | Combination | Status | Consequence and fix |
 | --- | --- | --- |
 | [Attention DP](#parallelism) + `--dp-size` greater than 1 | Blocked | Model replicas cannot be combined with attention DP, and `--dp-size` greater than 1 is single-node only. |
+| [Attention DP](#parallelism) + `NGRAM` speculative decoding | Blocked | Startup fails with `Currently ngram speculative decoding does not support dp attention.` |
 | [EPLB](#moe-dispatch-and-communication) + `ascend_fuseep` backend | Blocked | EPLB requires `deepep`. There is no startup guard, so a wrong backend fails silently. |
 | [EPLB](#moe-dispatch-and-communication) + topology where TP, EP, and world size are not all equal | Blocked | Migration raises `NPU EPLB migration requires TP size = EP size = WORLD size.` |
 | [HCCL expansion mode](#moe-dispatch-and-communication) + `HCCL_OP_EXPANSION_MODE=AIV` on Atlas A2 systems with DeepEP | Blocked | Vendor docs report unknown-operator errors; leave it unset on that combination. |

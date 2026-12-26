@@ -296,6 +296,10 @@ class DeepseekMHAForwardMixin:
                         q.dtype,
                         forward_batch,
                     )
+        elif not self.use_dsa and self.kv_cache_dtype == "int8":
+            kv_a, k_pe = self._get_mla_kv_buffer(
+                forward_batch.out_cache_loc, q.dtype, forward_batch
+            )
         kv = self.kv_b_proj(kv_a)[0]
         kv = kv.view(-1, self.num_local_heads, self.qk_nope_head_dim + self.v_head_dim)
         k_nope = kv[..., : self.qk_nope_head_dim]
@@ -642,7 +646,12 @@ class DeepseekMHAForwardMixin:
         dst_dtype: torch.dtype,
         forward_batch: ForwardBatch,
     ):
-        if _is_cuda or _use_aiter_gfx95 or _is_mlu:
+        if (
+            _is_cuda
+            or _use_aiter_gfx95
+            or _is_mlu
+            or getattr(get_token_to_kv_pool(), "mla_seg_page_layout", False)
+        ):
             kv_a, k_pe = (
                 get_kv_layers()
                 .read(self.attn_mha.layer_id)

@@ -1,5 +1,5 @@
 default_stages: [pre-commit, pre-push, manual]
-exclude: ^(python/sglang/multimodal_gen/csrc|python/sglang/kernels/ops/diffusion/render|python/sglang/kernels/ops/attention/flash_attn/cute|python/sglang/kernels/jit/csrc/diffusion/vsa_block_sparse_sm100|python/sglang/kernels/ops/(gemm/tlx_mm|gemm/tlx_mm_invariance|gemm/tlx_router_gemm|layernorm/tlx_rmsnorm|layernorm/tlx_norm_residual_norm|attention/tlx_qk_norm_rope_kv_cache|moe/tlx_moe)\.py$)
+exclude: ^(python/sglang/multimodal_gen/csrc|python/sglang/kernels/ops/diffusion/render|python/sglang/kernels/ops/attention/flash_attn/cute|python/sglang/kernels/jit/csrc/diffusion/vsa_block_sparse_sm100|python/sglang/kernels/ops/[^/]+/tlx_[^/]+\.py$)
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -74,6 +74,12 @@ repos:
           - '--extra-keys=metadata.kernelspec metadata.language_info.version'
   - repo: local
     hooks:
+      - id: diffusion-pipeline-index
+        name: update the diffusion pipeline index
+        entry: python3 scripts/ci/generate_diffusion_pipeline_index.py
+        language: system
+        pass_filenames: false
+        files: ^(python/sglang/multimodal_gen/runtime/pipelines/.*\.py|scripts/ci/generate_diffusion_pipeline_index\.py)$
       - id: forbid-test-srt-path
         name: forbid test/srt/ (use test/registered/ or test/manual/)
         entry: >-
@@ -151,11 +157,11 @@ repos:
         language: system
         files: ^(test/registered/.*\.py|scripts/ci/.*|\.github/(workflows|actions)/.*)$
         pass_filenames: false
-      - id: check-test-constructor-bypass
-        name: reject new constructor bypasses (X.__new__) in tests
-        entry: python3 scripts/lint/check_test_constructor_bypass.py
+      - id: check-test-anti-patterns
+        name: reject new test anti-patterns (__new__ bypasses, mock-only tests, AST/source scans)
+        entry: python3 scripts/lint/check_test_anti_patterns.py
         language: system
-        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_constructor_bypass\.py)$
+        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_anti_patterns\.py)$
         pass_filenames: false
       - id: check-no-registered-tests-in-package
         name: reject CI-registered tests inside the sglang package

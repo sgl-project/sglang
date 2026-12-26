@@ -12,7 +12,7 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
 from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_gfx115_supported
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
@@ -235,7 +235,7 @@ def _use_grouped_three_head(
     total_chunks: int,
 ) -> bool:
     return (
-        use_gfx115_kernels()
+        is_gfx115_supported()
         and chunk_size == 64
         and cu_seqlens is not None
         and g is not None

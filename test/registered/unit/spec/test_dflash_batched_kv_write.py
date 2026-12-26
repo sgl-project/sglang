@@ -24,7 +24,7 @@ class TestDFlashBatchedKvAllocation(CustomTestCase):
         worker._batched_kv_layers = None
         worker._batched_kv_buffers = None
         worker._fused_kv_helper = SimpleNamespace(
-            flat_kv_weight_t=torch.empty(1, dtype=torch.bfloat16)
+            flat_kv_weight=torch.empty(1, dtype=torch.bfloat16)
         )
         buffers = [torch.zeros(32, 2, 4, dtype=torch.bfloat16) for _ in range(4)]
         views = [MHAKVView() for _ in range(2)]

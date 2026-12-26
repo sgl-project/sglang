@@ -110,6 +110,14 @@ def _stride2_view(tensor):
     return backing[..., ::2]
 
 
+def _patch_block_threads(block_threads):
+    return mock.patch.object(
+        kda_decode_mtp,
+        "_block_threads",
+        (lambda **_: block_threads) if block_threads else kda_decode_mtp._block_threads,
+    )
+
+
 class TestKdaDecodeMtp(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -139,13 +147,7 @@ class TestKdaDecodeMtp(CustomTestCase):
             gate = _stride2_view(gate)
         if onorm:
             kwargs.update(onorm_gate=gate, onorm_weight=weight, onorm_eps=1e-6)
-        with mock.patch.object(
-            kda_decode_mtp,
-            "_block_threads",
-            (lambda **_: block_threads)
-            if block_threads
-            else kda_decode_mtp._block_threads,
-        ):
+        with _patch_block_threads(block_threads):
             output = fused_kda_decode_mtp_dspark(
                 intermediate_ssm=intermediate, **kwargs
             )
@@ -338,11 +340,7 @@ def _run_state_dtype(inp, state_dtype, *, ring, onorm, block_threads=None):
             num_requests, t_req, num_heads, _K, _K, device="cuda", dtype=state_dtype
         )
         kwargs["intermediate_ssm"] = side["intermediate_ssm"]
-    with mock.patch.object(
-        kda_decode_mtp,
-        "_block_threads",
-        (lambda **_: block_threads) if block_threads else kda_decode_mtp._block_threads,
-    ):
+    with _patch_block_threads(block_threads):
         out = fused_kda_decode_mtp_dspark(recurrent_state=state, **kwargs)
     torch.cuda.synchronize()
     side["intermediate_conv"] = [kwargs[f"intermediate_conv_{n}"] for n in "qkv"]
@@ -366,7 +364,10 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
         if get_device_sm() < 100:
             raise unittest.SkipTest("Kimi K3 compute kernels require SM100a+")
 
-    def _assert_bf16_matches_fp32(self, ref, got, *, ring):
+    def _assert_bf16_matches_fp32(self, inp, *, ring, onorm, block_threads=None):
+        options = dict(ring=ring, onorm=onorm, block_threads=block_threads)
+        ref = _run_state_dtype(inp, torch.float32, **options)
+        got = _run_state_dtype(inp, torch.bfloat16, **options)
         out32, state32, side32 = ref
         out16, state16, side16 = got
         # Same fp32 math on the same (bf16-representable) state values.
@@ -408,34 +409,19 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
                         inp = _make_bf16_state_inputs(
                             n, num_spec, h, seed=n * 100 + num_spec
                         )
-                        ref = _run_state_dtype(
-                            inp, torch.float32, ring=ring, onorm=onorm
-                        )
-                        got = _run_state_dtype(
-                            inp, torch.bfloat16, ring=ring, onorm=onorm
-                        )
-                        self._assert_bf16_matches_fp32(ref, got, ring=ring)
+                        self._assert_bf16_matches_fp32(inp, ring=ring, onorm=onorm)
 
     def test_bf16_state_streaming_path(self):
         # Single-token step with the narrow block streams state tiles one at a time.
         inp = _make_bf16_state_inputs(4, 0, 2, seed=7)
         for onorm in (False, True):
             with self.subTest(onorm=onorm):
-                ref = _run_state_dtype(
+                self._assert_bf16_matches_fp32(
                     inp,
-                    torch.float32,
                     ring=False,
                     onorm=onorm,
                     block_threads=kda_decode_mtp.BLOCK_THREADS_NARROW,
                 )
-                got = _run_state_dtype(
-                    inp,
-                    torch.bfloat16,
-                    ring=False,
-                    onorm=onorm,
-                    block_threads=kda_decode_mtp.BLOCK_THREADS_NARROW,
-                )
-                self._assert_bf16_matches_fp32(ref, got, ring=False)
 
     def _make_wy_inputs(
         self,

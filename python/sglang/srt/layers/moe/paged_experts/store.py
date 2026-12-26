@@ -6,11 +6,13 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import ctypes
+import errno
 import functools
 import logging
 import math
 import mmap
 import os
+import re
 import sys
 import threading
 import weakref
@@ -31,6 +33,22 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def _memfd_create(name: str) -> int:
+    # Some CPython builds omit both the binding and Linux's MFD_CLOEXEC constant.
+    flags = getattr(os, "MFD_CLOEXEC", 1)
+    native = getattr(os, "memfd_create", None)
+    if native is not None:
+        return native(name, flags)
+    libc = _libc()
+    if libc is None or not hasattr(libc, "memfd_create"):
+        raise OSError(errno.ENOSYS, "Paged experts require Linux memfd_create support")
+    fd = libc.memfd_create(name.encode(), flags)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     """Page-locked host memory of exactly the tensor's size (torch's pinned allocator rounds
     every allocation up to a power of two): shared memory of that size, registered with CUDA
@@ -42,7 +60,7 @@ def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     as their model, so that sync happens only at exit or in tests.
     """
     nbytes = math.prod(shape) * dtype.itemsize
-    fd = os.memfd_create("sglang-paged-experts", os.MFD_CLOEXEC)
+    fd = _memfd_create("sglang-paged-experts")
     try:
         os.ftruncate(fd, nbytes)
         storage = torch.UntypedStorage.from_file(
@@ -71,15 +89,62 @@ def _unregister(data_ptr: int) -> None:
 def pinned_host(shape, dtype: torch.dtype) -> torch.Tensor:
     """Page-locked host memory for the current accelerator: exact-size registered shared
     memory (``_pin_until_freed``) on CUDA and ROCm; elsewhere the host allocator sglang's
-    host KV pools use for that device (``ALLOC_MEMORY_FUNCS``)."""
+    host KV pools use for that device (``ALLOC_MEMORY_FUNCS``), exact-size on XPU."""
     device = accelerator_type()
     if device in ("cuda", "hip"):
         return _pin_until_freed(shape, dtype)
     from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 
-    return ALLOC_MEMORY_FUNCS[device](
-        dims=tuple(shape), dtype=dtype, device="cpu", pin_memory=True, allocator=None
+    alloc = functools.partial(
+        ALLOC_MEMORY_FUNCS[device],
+        dims=tuple(shape),
+        dtype=dtype,
+        device="cpu",
+        pin_memory=True,
+        allocator=None,
     )
+    if device == "xpu":
+        with _unrounded_pinned_blocks():
+            return alloc()
+    return alloc()
+
+
+# torch's host allocator setting that rounds a pinned block up to a power of two below it (a
+# 300 MiB store takes 512 MiB), and its default: every size, in MiB.
+_ROUND_KEY = "pinned_max_round_threshold_mb"
+_ROUND_DEFAULT_MB = (2**64 - 1) >> 20
+_ROUND_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _unrounded_pinned_blocks():
+    """Pinned blocks of their exact size while inside. A freed one stays safe to cache: torch
+    hands a cached block only to a request it holds (the free list scans sizes)."""
+    with _ROUND_LOCK:
+        set_settings = torch._C._accelerator_setAllocatorSettings
+        previous = torch._C._accelerator_getAllocatorSettings()
+        found = re.search(rf"{_ROUND_KEY}:(\d+)", previous)
+        # Each set reparses the whole configuration and resets the device allocator's keys it
+        # does not name (max_split_size_mb, garbage_collection_threshold), so carry them along.
+        others = [
+            part
+            for part in previous.split(",")
+            if part.strip() and not part.strip().startswith(f"{_ROUND_KEY}:")
+        ]
+        set_settings(",".join([*others, f"{_ROUND_KEY}:0"]))
+        try:
+            yield
+        finally:
+            # Named: a set that leaves this key out keeps its last value.
+            restore = found.group(1) if found else _ROUND_DEFAULT_MB
+            set_settings(",".join([*others, f"{_ROUND_KEY}:{restore}"]))
+
+
+def pinned_rows_take_direct_io() -> bool:
+    """Whether direct I/O reads into ``pinned_host`` memory: CUDA's and ROCm's is shared memory
+    the driver registers; XPU's USM host memory maps the device file, whose pages direct I/O
+    cannot pin (EFAULT)."""
+    return accelerator_type() in ("cuda", "hip")
 
 
 def accelerator_type() -> str:
@@ -87,6 +152,12 @@ def accelerator_type() -> str:
     accelerator = getattr(torch, "accelerator", None)
     current = accelerator.current_accelerator() if accelerator is not None else None
     return current.type if current is not None else "cuda"
+
+
+def _as_int64(address: int) -> int:
+    """An address as the int64 the gather kernels read: XPU device memory sits in the upper
+    half of the address space (0xffff8...), past a signed int64."""
+    return address - (1 << 64) if address >= 1 << 63 else address
 
 
 RowsLike = Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
@@ -155,8 +226,8 @@ class HostExpertStore:
                     f"size; {name} has {row_bytes} bytes per expert, "
                     f"contiguous={gpu.is_contiguous()}"
                 )
-            hosts.append(paged_experts_host_device_pointer(host))
-            gpus.append(gpu.data_ptr())
+            hosts.append(_as_int64(paged_experts_host_device_pointer(host)))
+            gpus.append(_as_int64(gpu.data_ptr()))
             sizes.append(row_bytes)
         self._gather_args = [
             torch.tensor(v, dtype=torch.int64, device=gpu.device)
@@ -168,6 +239,19 @@ class HostExpertStore:
         ``device_planned``, steps are also decided on the GPU (``gather``)."""
         if device_planned:
             self.bind_device_gather(layer)
+
+    def decide_and_gather(
+        self, residency, topk, weights, run_ids, run_w, host_ids: bool = False
+    ):
+        """Plan one device wave and load it. Backends may fuse descriptor preparation."""
+        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
+
+        paged_experts_decide(
+            *residency.decide_args(topk, weights, run_ids, run_w),
+            host_ids=host_ids,
+        )
+        if not host_ids:
+            self.gather(src=residency.src, dst=residency.dst, count=residency.count)
 
     def gather(
         self,
@@ -259,8 +343,10 @@ class ExpertLoads:
                 }
             out = {name: b[: len(experts)] for name, b in self._buffer.items()}
         if self._table is not None:
+            # index_select: 8x the bandwidth of indexing with a list on one CPU thread.
+            index = torch.tensor(experts, dtype=torch.long)
             for name, r in out.items():
-                r.copy_(self._table[name][list(experts)])
+                torch.index_select(self._table[name], 0, index, out=r)
             return out
         first = {}
         for i, expert in enumerate(experts):
@@ -319,7 +405,8 @@ _MADV_PAGEOUT = getattr(mmap, "MADV_PAGEOUT", 21 if _LINUX else None)
 
 @functools.lru_cache(maxsize=None)
 def _libc():
-    """The C library's ``madvise``, loaded on first use; None where there is none."""
+    """The C library, loaded on first use with prototypes for ``madvise`` and, where the
+    symbol exists, ``memfd_create``; None where there is none."""
     if not _LINUX:
         return None
     try:
@@ -327,6 +414,9 @@ def _libc():
         libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
     except (OSError, AttributeError):
         return None
+    if hasattr(libc, "memfd_create"):
+        libc.memfd_create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+        libc.memfd_create.restype = ctypes.c_int
     return libc
 
 
@@ -357,3 +447,19 @@ def same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
             a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)
         )
     )
+
+
+def same_rows(given: torch.Tensor, host: torch.Tensor, experts: Sequence[int]) -> bool:
+    """Whether row ``i`` of ``given`` (on any device) has the bytes of ``host``'s row
+    ``experts[i]``. A row at a time through one buffer, against views of ``host``: fresh
+    pageable memory faults in at 0.7 GB/s on one thread, and indexing with a list copies."""
+    if given.shape != (len(experts), *host.shape[1:]) or given.dtype != host.dtype:
+        return False
+    row = torch.empty(host.shape[1:], dtype=host.dtype)
+    for i, e in enumerate(experts):
+        src = given[i]
+        if src.device.type != "cpu":
+            src = row.copy_(src)
+        if not same_bytes(src, host[e]):
+            return False
+    return True
