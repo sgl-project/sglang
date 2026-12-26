@@ -739,6 +739,28 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(store.get_committed_version(group_tag="group"), "old")
         self.assertEqual(list(store.staged), [("rank", "old")])
 
+    def test_preselected_snapshot_peer_miss_closes_reader_without_fallback(self):
+        reader = _MemoryTransport()
+        loader = snapshot_loader.SnapshotLoader(
+            _load_config(),
+            sources=[_MemorySource((_manifest(), reader))],
+            selection=snapshot_loader.SnapshotSelection(_spec(), "v1"),
+        )
+        sync = _sync_failing_at(
+            peer_payload=msgspec.msgpack.encode(LookupStatus(found=False)),
+            peer_payload_at=1,
+        )
+        with (
+            self._owner_parts(sync_ranks=sync),
+            _topology(),
+            mock.patch.object(loader, "_load_raw") as raw,
+            self.assertRaisesRegex(RuntimeError, "selected snapshot is no longer"),
+        ):
+            loader.load_model(model_config=_model_config(), device_config=_CPU)
+        self.assertTrue(reader.closed)
+        self.assertEqual(reader.fetches, 0)
+        raw.assert_not_called()
+
     def test_peer_rank_miss_releases_hit_before_store_lookup(self):
         reader, disk = _MemoryTransport(), _MemoryTransport()
         peer = _MemorySource((_manifest(), reader))

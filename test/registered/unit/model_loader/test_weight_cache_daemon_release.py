@@ -188,7 +188,7 @@ class TestDaemonEntryPoint(CustomTestCase):
                     expert_placement="",
                     digest=lambda include_rank: str(rank) if include_rank else "common",
                 )
-                return spec, 0
+                return spec, 0, None
 
             def _export_weights(self, *args):
                 step("export")

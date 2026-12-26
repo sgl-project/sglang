@@ -123,7 +123,7 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
    - `_valid_ref_path()` and `_protected_ids()` prevent `["ref", path]` operations from aliasing a protected bookkeeping dict or global object under a new attribute.
    - `_address_keys()`, `_local_address_keys()`, and `_address_tensors()` reject raw pointer addresses stored as dict keys (including inside tuple keys) or 64-bit integer pointer tables.
 5. **Self-test vs. independent validation.**
-   `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). It is a self-test, not independent validation; independent raw-vs-snapshot verification is designed for `validator.py` (Part E1, currently a stub), which shares no code with `load_diff`.
+   `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). For an independent comparison with the raw load, `validator.py` (Part E1) walks the model separately and checks the owner's attestation.
 
 ## Coordinating weight loads (Part C)
 
@@ -169,3 +169,40 @@ A snapshot source can veto a raw fallback before any weight transfer. Once a
 fetch starts, a failure stops the load. Errors inside a raw loader or NCCL
 teardown propagate immediately because peers may already be waiting in those
 operations. The coordinator adds no collectives to inference.
+
+## Local VMM snapshots
+
+With `--weight-cache-transport vmm_fd`, the daemon uses the snapshot path for
+unquantized CUDA BF16 `Qwen3ForCausalLM` with tensor parallelism and an eligible
+checkpoint format. The default transport, torch IPC, HIP and model configurations
+outside that support record retain the named-tensor path. Restart the daemon
+and use a matching client build to exercise the snapshot path. An older client
+cannot consume a snapshot publication.
+
+The daemon records construction, loads once, exports the load diff and the
+independent attestation, then drops the model before packing shared GPU
+storages. Private buffers are staged on the host and copied into each engine.
+The daemon starts listening only after all shards have committed and released
+their loading communicators.
+
+The client checks the served spec and receives a manifest without descriptors.
+Each rank closes that connection before collective preflight. Only after
+preflight succeeds does it reconnect for `fetch_snapshot`, naming the same
+publication and rank digest. Shared CUDA allocations are mapped read-only.
+The engine retains the mappings before installation, so views and captured
+graphs remain valid after the daemon exits. A failed snapshot load stops
+startup, including a publication change between lookup and fetch.
+
+For a smoke test, launch the daemon and engine on the same GPUs in two shells.
+Use the same model path and parallel configuration in each.
+
+```sh
+python -m sglang.srt.weight_cache.daemon --model-path Qwen/Qwen3-0.6B \
+    --tp-size 2 --weight-cache-transport vmm_fd
+python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tp-size 2 \
+    --weight-cache-mode client --weight-cache-transport vmm_fd
+```
+
+Check that every rank logs `Loaded model via IPC using VMM snapshot` with the
+same version. The registered dense Qwen3 VMM tests compare greedy completions
+with torch IPC and repeat them after daemon exit. TP2 also checks a disk load.

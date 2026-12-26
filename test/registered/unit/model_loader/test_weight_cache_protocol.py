@@ -715,6 +715,259 @@ class TestDaemonProtocolVersion(CustomTestCase):
             for handler in handlers:
                 handler.result(timeout=5)
 
+    def test_vmm_snapshot_admission(self):
+        from sglang.srt.weight_cache import config
+
+        spec = msgspec.structs.replace(
+            _make_load_spec(),
+            model_class="sglang.srt.models.qwen3.Qwen3ForCausalLM",
+            dtype="torch.bfloat16",
+        )
+        with (
+            _runtime_context(),
+            mock.patch.object(config.current_platform, "is_cuda", return_value=True),
+        ):
+            self.assertTrue(config.supports_vmm_snapshot(spec, "auto"))
+            self.assertFalse(config.supports_vmm_snapshot(spec, "dummy"))
+            for fields in (
+                dict(dtype="torch.float16"),
+                dict(model_class="other"),
+                dict(quant_method="fp8"),
+                dict(pp_size=2),
+                dict(dp_size=2),
+            ):
+                with self.subTest(fields=fields):
+                    self.assertFalse(
+                        config.supports_vmm_snapshot(
+                            msgspec.structs.replace(spec, **fields), "auto"
+                        )
+                    )
+        with (
+            _runtime_context(),
+            mock.patch.object(config.current_platform, "is_cuda", return_value=False),
+        ):
+            self.assertFalse(config.supports_vmm_snapshot(spec, "auto"))
+
+    def test_snapshot_fetch_requires_both_rank_and_version(self):
+        self.daemon.snapshot_publisher = mock.Mock()
+        self.daemon.publication_id = "v1"
+        self.daemon.snapshot_publisher.spec_digest = "rank0"
+        for version, digest in (("v2", "rank0"), ("v1", "rank1")):
+            reply = self._exchange(
+                dict(
+                    type="fetch_snapshot",
+                    protocol_version=PROTOCOL_VERSION,
+                    version=version,
+                    spec_digest=digest,
+                )
+            )
+            self.assertEqual(reply["status"], "error")
+        reply = self._exchange(
+            dict(
+                type="fetch_state",
+                protocol_version=PROTOCOL_VERSION,
+                config=self.daemon.config,
+            )
+        )
+        self.assertIn("Upgrade", reply["message"])
+        self.daemon.snapshot_publisher.transport.send.assert_not_called()
+
+    def test_snapshot_lookup_rejects_invalid_metadata_before_construction(self):
+        from sglang.srt.weight_cache.local_daemon import LocalDaemonPublisher
+        from sglang.srt.weight_cache.schema import SnapshotManifest
+        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+
+        publisher = self.daemon.snapshot_publisher = LocalDaemonPublisher(mock.Mock())
+        with (
+            self._collective_client() as (loader, group, device),
+            mock.patch(
+                "sglang.srt.weight_cache.local_daemon.snapshot_support",
+                return_value=None,
+            ),
+            mock.patch.object(SnapshotLoader, "_build_skeleton") as build,
+            mock.patch.object(loader, "_fallback_load") as fallback,
+            mock.patch.object(loader, "_fetch_from_cache") as legacy,
+        ):
+            self.assertNotIn("manifest", self._exchange({"type": "query_config"}))
+            for version, digest in (
+                ("v2", _make_load_spec().digest()),
+                ("v1", "wrong rank"),
+            ):
+                publisher.stage(
+                    tag=digest,
+                    manifest=SnapshotManifest(
+                        version=version,
+                        spec_digest=digest,
+                        storages={},
+                        load_diff=b"",
+                        attestation=b"",
+                        source={},
+                    ),
+                )
+                with (
+                    self.subTest(version=version),
+                    self.assertRaisesRegex(RuntimeError, "selected version and rank"),
+                ):
+                    loader.load_model(
+                        model_config=_model_config(), device_config=device
+                    )
+            publisher.encoded_manifest = b""
+            with self.assertRaisesRegex(RuntimeError, "DecodeError"):
+                loader.load_model(model_config=_model_config(), device_config=device)
+            build.assert_not_called()
+            fallback.assert_not_called()
+            legacy.assert_not_called()
+            publisher.transport.send.assert_not_called()
+
+    def test_snapshot_and_named_vmm_are_distinct_collective_choices(self):
+        from sglang.srt.weight_cache.local_daemon import LocalDaemonPublisher
+
+        self.daemon.transport_backend.name = VMM_FD_BACKEND
+        with (
+            self._collective_client() as (loader, group, device),
+            mock.patch(
+                "sglang.srt.weight_cache.local_daemon.snapshot_support",
+                return_value=None,
+            ),
+            mock.patch.object(loader, "_fetch_from_cache") as legacy,
+        ):
+            publisher = self.daemon.snapshot_publisher = LocalDaemonPublisher(
+                mock.Mock()
+            )
+            publisher.encoded_manifest = b"metadata"
+            loader._prepare_load(group, _model_config(), device)
+            peer = group.all_gather_object.call_args.args[0]
+            group.all_gather_object.side_effect = lambda local: [local, peer]
+            self.daemon.snapshot_publisher = None
+            with self.assertRaisesRegex(RuntimeError, "conflicting agreement"):
+                loader._prepare_load(group, _model_config(), device)
+            legacy.assert_not_called()
+            publisher.transport.send.assert_not_called()
+
+    def test_vmm_snapshot_replays_load_diff_through_daemon(self):
+        from sglang.srt.weight_cache import snapshot_loader
+        from sglang.srt.weight_cache.local_daemon import LocalDaemonPublisher
+        from sglang.srt.weight_cache.vmm_transport import VmmTransport
+
+        # Use host byte copies in place of CUDA FDs. Run real publication,
+        # socket discovery, load-diff preflight/install and validation.
+        def build():
+            return torch.nn.Linear(3, 2, bias=False).eval()
+
+        def load(*, model, **kwargs):
+            model.weight.data.copy_(torch.arange(6).view(2, 3))
+            model.packed = model.weight.detach().T
+            model.ready = True
+            return model
+
+        storage = mock.Mock(allocation_sizes=[])
+        storage.prepare_export.return_value = {}
+        spec = _make_load_spec()
+        config = _model_config()
+        with (
+            self._collective_client() as (loader, group, device),
+            mock.patch.object(
+                snapshot_loader,
+                "build_load_spec",
+                side_effect=AssertionError("already selected"),
+            ),
+            mock.patch.object(
+                loader, "_build_spec", wraps=loader._build_spec
+            ) as fingerprint,
+            mock.patch(
+                "sglang.srt.weight_cache.local_daemon.snapshot_support",
+                return_value=None,
+            ),
+            mock.patch.object(
+                snapshot_loader,
+                "get_model_loader",
+                return_value=DefaultModelLoader(LoadConfig()),
+            ),
+            mock.patch.object(
+                DefaultModelLoader, "construct_model", side_effect=lambda **kw: build()
+            ),
+            mock.patch.object(DefaultModelLoader, "load_weights", side_effect=load),
+            mock.patch.object(
+                snapshot_loader.SnapshotLoader,
+                "_build_skeleton",
+                side_effect=lambda _: build().to("meta"),
+            ),
+            mock.patch.object(VmmTransport, "check_manifest"),
+            mock.patch("torch.cuda.current_device", return_value=0),
+            mock.patch("sglang.srt.weight_cache.vmm_transport.current_platform"),
+            mock.patch.object(loader, "_start_daemon_liveness_watchdog") as watch,
+        ):
+            group.rank_in_group = 0
+            publisher = LocalDaemonPublisher(VmmTransport(storage))
+            owner = snapshot_loader.SnapshotLoader(
+                LoadConfig(load_group=None),
+                publisher=publisher,
+                selection=snapshot_loader.SnapshotSelection(spec, None),
+            )
+            owner.load_model(model_config=config, device_config=device)
+            manifest = owner.publish_snapshot()
+            self.daemon.snapshot_publisher = publisher
+            self.daemon.transport_backend = None
+            self.daemon.publication_id = manifest.version
+            model = loader.load_model(model_config=config, device_config=device)
+            fingerprint.assert_called_once()
+            self.assertTrue(model.ready)
+            self.assertEqual(model.packed.tolist(), [[0, 3], [1, 4], [2, 5]])
+            self.assertEqual(model.packed.data_ptr(), model.weight.data_ptr())
+            watch.assert_called_once_with(os.getpid(), fatal=False)
+            # Discovery and transfer each open one connection. The group
+            # agrees on selection, manifest, preflight and the result once.
+            self.assertEqual(loader._connect_to_daemon.call_count, 2)
+            self.assertEqual(group.all_gather_object.call_count, 4)
+
+            # A single rank piggybacks discovery on fetch_state and uses the
+            # same source. Its private copy must be independent of this reader.
+            with mock.patch.object(group, "world_size", 1):
+                second = loader.load_model(model_config=config, device_config=device)
+            self.assertTrue(second.ready)
+            self.assertNotEqual(second.weight.data_ptr(), model.weight.data_ptr())
+            self.assertEqual(second.packed.tolist(), model.packed.tolist())
+
+            # A replacement daemon must reject the old publication before sending FDs.
+            storage.send_fds.reset_mock()
+
+            def restart(local):
+                self.daemon.publication_id = "replacement"
+                return [local, local]
+
+            with (
+                mock.patch.object(group, "all_gather_object", side_effect=restart),
+                mock.patch.object(loader, "_fallback_load") as fallback,
+                self.assertRaisesRegex(
+                    RuntimeError, "changed between lookup and fetch"
+                ),
+            ):
+                loader.load_model(model_config=config, device_config=device)
+            storage.send_fds.assert_not_called()
+            fallback.assert_not_called()
+            self.daemon.publication_id = manifest.version
+            # This rank passes preflight. Only its peer rejects the skeleton.
+            # The next vote must stop both ranks before any descriptors move.
+            preflight = snapshot_loader.load_diff.check_install
+
+            def peer_failure(*args, **kwargs):
+                preflight(*args, **kwargs)
+                group.all_gather_object.side_effect = lambda local: [
+                    local,
+                    snapshot_loader.RankMessage(error="bad peer diff"),
+                ]
+
+            with (
+                mock.patch.object(
+                    snapshot_loader.load_diff, "check_install", side_effect=peer_failure
+                ),
+                mock.patch.object(loader, "_fallback_load") as fallback,
+                self.assertRaisesRegex(RuntimeError, r"\[rank 1\] bad peer diff"),
+            ):
+                loader.load_model(model_config=config, device_config=device)
+            storage.send_fds.assert_not_called()
+            fallback.assert_not_called()
+
     def test_only_a_unanimous_publication_fetches_handles(self):
         with self._collective_client() as (loader, group, device):
             result, _, _ = loader._prepare_load(group, _model_config(), device)

@@ -326,6 +326,18 @@ def _backend_id(backend: _SnapshotBackend) -> str:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class SnapshotSelection:
+    """An eligible spec and publication already agreed by the load group.
+
+    A checkpoint-only publisher starts with no version. Local IPC clients
+    agree on every daemon's presence and version before entering the loader.
+    """
+
+    spec: LoadSpec
+    version: Optional[str]
+
+
 class SnapshotLoader(BaseModelLoader):
     """Coordinate a snapshot read, checkpoint load and optional publication.
 
@@ -355,12 +367,19 @@ class SnapshotLoader(BaseModelLoader):
         *,
         sources: Sequence[SnapshotSource] = (),
         publisher: Optional[SnapshotPublisher] = None,
+        selection: Optional[SnapshotSelection] = None,
         max_pending_wait: float = 300.0,
     ):
         super().__init__(load_config)
         self.sources = tuple(sources)
         if not self.sources and publisher is None:
             raise ValueError("A snapshot load needs a source or a publisher")
+        if selection is not None:
+            if selection.version is None and self.sources:
+                raise ValueError("A preselected checkpoint load requires no sources")
+            if selection.version is not None and len(self.sources) != 1:
+                raise ValueError("A preselected snapshot requires exactly one source")
+        self._selection = selection
         self.publisher = publisher
         self._max_pending_wait = max_pending_wait
         self._transport: Optional[WeightTransport] = None
@@ -548,6 +567,25 @@ class SnapshotLoader(BaseModelLoader):
         group: Optional[GroupCoordinator],
     ) -> tuple[LoadSpec, Optional[str], Optional[SnapshotManifest], bool]:
         """Pin one spec across retries. Only a collective miss advances the chain."""
+        # Daemon discovery already agreed on the spec and version. Keep the
+        # collective lookup and preflight, but never fall back after a hit.
+        selection = self._selection
+        if selection is not None:
+            if selection.version is None:
+                return selection.spec, None, None, False
+            source = self.sources[0]
+            manifest = self._lookup_manifest(
+                source=source,
+                spec=selection.spec,
+                version=selection.version,
+                device_config=device_config,
+                group=group,
+            )
+            if manifest is None:
+                self.close()
+                raise RuntimeError("The selected snapshot is no longer available")
+            return selection.spec, None, manifest, source is self.publisher
+
         leader = group is None or group.rank_in_group == 0
         try:
             checkpoint_ids = {

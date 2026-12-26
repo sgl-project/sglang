@@ -318,7 +318,8 @@ _SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
 # Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
 # support record: a model may write its weights during inference, or hold state
 # that a snapshot does not carry.
-_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset()
+_QWEN3 = "sglang.srt.models.qwen3.Qwen3ForCausalLM"
+_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset({_QWEN3})
 
 # Formats an owner may publish from: DefaultModelLoader reading the checkpoint
 # files that LoadSpec.checkpoint_id and weight_files name, unchanged. Every other
@@ -404,12 +405,31 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
         return "a draft loads raw: LoadSpec records the target's MoE backends"
     if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
         return f"no snapshot support record for model class {spec.model_class!r}"
+    if spec.model_class == _QWEN3 and not (
+        current_platform.is_cuda()
+        and spec.dtype == "torch.bfloat16"
+        and spec.pp_size
+        == spec.dp_size
+        == spec.ep_size
+        == spec.attn_cp_size
+        == spec.attn_dcp_size
+        == 1
+    ):
+        return "Qwen3 snapshot support requires dense CUDA BF16 with TP only"
     if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
         return f"no snapshot parity record for quantization {spec.quant_method!r}"
     for _, active, raw_reason in _raw_only_settings():
         if active:
             return raw_reason
     return None
+
+
+def supports_vmm_snapshot(spec: LoadSpec, load_format: str) -> bool:
+    """Keep unaudited raw loaders and model layouts on named-tensor IPC."""
+    return (
+        LoadFormat(load_format) in _SNAPSHOT_CHECKPOINT_FORMATS
+        and snapshot_support(spec) is None
+    )
 
 
 def require_checkpoint_loader(
