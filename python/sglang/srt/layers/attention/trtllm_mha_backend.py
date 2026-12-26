@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
     Q_MODE_STRIDED,
@@ -30,6 +31,9 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
@@ -57,6 +61,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.dcp import cp_lse_ag_out_rs_mha, get_dcp_lens
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     KVCacheAttentionAccessKind,
 )
@@ -83,7 +88,11 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
-from sglang.srt.utils import is_flashinfer_available, print_info_once
+from sglang.srt.utils import (
+    is_device_stream_capturing,
+    is_flashinfer_available,
+    print_info_once,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +129,29 @@ def _native_fp4_decode_output_capacity(
     """Maximum FP8 output rows for eager/graph decode and target verify."""
     request_capacity = max(max_running_requests, max_cuda_graph_bs or 0)
     return request_capacity * max(1, max_draft_tokens or 1)
+
+
+def _fits_dcp_graph_buffer(
+    buffer: Optional[torch.Tensor],
+    num_rows: int,
+    row_shape: tuple[int, ...],
+    device: torch.device,
+) -> bool:
+    """Whether a DCP CUDA Graph buffer can hold this forward's rows.
+
+    Eager forwards above the capture cap use fresh tensors instead; a capture
+    is sized to fit, so an overflow there is a bug.
+    """
+    if buffer is None:
+        return False
+    if num_rows <= buffer.shape[0] and tuple(row_shape) == tuple(buffer.shape[1:]):
+        return True
+    if is_device_stream_capturing(device):
+        raise RuntimeError(
+            "DCP forward exceeds the preallocated CUDA Graph buffer: got "
+            f"{num_rows} rows of {tuple(row_shape)}, capacity {tuple(buffer.shape)}"
+        )
+    return False
 
 
 def _native_fp4_prefill_output_capacity(
@@ -329,6 +361,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         # MHA-specific dimensions
         self.hidden_size = config.hidden_size
+        self.head_dim = config.head_dim
 
         # Runtime parameters
         self.data_type = model_runner.kv_cache_dtype
@@ -336,6 +369,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self.page_size = self._kernel_page_size(model_runner)
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.device = model_runner.device
+        parallel = get_parallel()
+        # Drafts keep the full KV on every rank and never join the DCP group.
+        self.dcp_size = 1 if model_runner.is_draft_worker else parallel.attn_dcp_size
+        self.dcp_rank = parallel.attn_dcp_rank if self.dcp_size > 1 else 0
+        self.dcp_group = parallel.dcp_group if self.dcp_size > 1 else None
+        self.num_q_heads = config.num_attention_heads // parallel.attn_tp_size
+        self.dcp_max_context_len = (
+            self.max_kv_len + self.dcp_size - 1
+        ) // self.dcp_size
 
         # XQA (SM90/SM120) consumes the legacy linear NVFP4 scale layout and
         # BF16 Q/O. TRT-LLM GenMHA (SM100) consumes physical HND scales and
@@ -462,10 +504,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     max_tokens, dtype=torch.int64, device=self.device
                 )
 
+        if self.dcp_size > 1 and self._swa_kv_pool is not None:
+            raise NotImplementedError("TRTLLM MHA DCP does not support SWA KV pools")
+        if self.dcp_size > 1 and self.decode_uses_native_fp4:
+            raise NotImplementedError(
+                "TRTLLM MHA DCP does not support native FP4 KV cache"
+            )
+
         # Static page-table width (upper bound). The CUDA-graph path builds the
         # page table on-device sized to this constant, so it never reads a runtime
         # max. See _fill_page_table_device.
-        self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
+        self.max_num_pages = (
+            self.dcp_max_context_len + self.page_size - 1
+        ) // self.page_size
+        self.dcp_cuda_graph_out_buffer: Optional[torch.Tensor] = None
+        self.dcp_cuda_graph_lse_buffer: Optional[torch.Tensor] = None
 
         # Forward metadata
         self.forward_metadata: Optional[TRTLLMMHAMetadata] = None
@@ -898,6 +951,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             page_size=self.page_size,
             swa_page_table=metadata.swa_page_table if has_swa else None,
             full_to_swa=self._swa_full_to_swa_mapping if has_swa else None,
+            dcp_size=self.dcp_size,
+            dcp_rank=self.dcp_rank,
         )
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
@@ -1094,6 +1149,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             ),
             "swa_page_table": self._alloc_swa_page_table(max_bs, max_num_pages),
         }
+        if self.dcp_size > 1:
+            with use_symmetric_memory(self.dcp_group):
+                self.dcp_cuda_graph_out_buffer = torch.empty(
+                    max_num_tokens,
+                    self.num_q_heads * self.dcp_size,
+                    self.head_dim,
+                    dtype=self.q_data_type,
+                    device=self.device,
+                )
+                self.dcp_cuda_graph_lse_buffer = torch.empty(
+                    max_num_tokens,
+                    self.num_q_heads * self.dcp_size,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
 
         # SWA write-target buffer; bound as a [:num_tokens] view in
         # _build_cuda_graph_metadata and refilled by the fused metadata kernel.
@@ -1462,6 +1532,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             qlens=qlens,
             q_stride=q_stride,
             q_mode=q_mode,
+            dcp_size=self.dcp_size,
+            dcp_rank=self.dcp_rank,
             skip_page_table=skip_table,
             full_v2p=full_v2p,
             swa_v2p=swa_v2p,
@@ -1502,7 +1574,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if kv_dtype is None:
             kv_dtype = self._layer_kv_dtype(layer)
         return (
-            not is_cp_active(forward_batch)
+            self.dcp_size == 1
+            and not is_cp_active(forward_batch)
             and save_kv_cache
             and k is not None
             and kv_dtype == torch.float8_e4m3fn
@@ -1546,7 +1619,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         mode = forward_batch.forward_mode
         if not (mode.is_decode() or mode.is_target_verify()):
             return None
-        if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
+        # A fused writer stores every token at its global slot; DCP stores only
+        # this rank's tokens, at slot // dcp_size (see the store path).
+        if (
+            self.dcp_size > 1
+            or is_cp_active(forward_batch)
+            or self.data_type != torch.float8_e4m3fn
+        ):
             return None
         kv_dim = layer.tp_k_head_num * layer.head_dim
         if layer.tp_v_head_num * layer.v_head_dim != kv_dim:
@@ -1746,7 +1825,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         batch_size = forward_batch.batch_size
         device = seqlens_in_batch.device
 
-        if forward_batch.forward_mode.is_decode_or_idle():
+        if self.dcp_size > 1:
+            # Plain decode only: the startup check routes prompt prefill and
+            # speculative verify to other backends.
+            metadata.cache_seqlens_int32 = get_dcp_lens(
+                seqlens_in_batch, self.dcp_size, self.dcp_rank
+            ).to(torch.int32)
+            metadata.cu_seqlens_q = torch.arange(
+                0, batch_size + 1, dtype=torch.int32, device=device
+            )
+            metadata.cu_seqlens_k = torch.nn.functional.pad(
+                torch.cumsum(metadata.cache_seqlens_int32, dim=0, dtype=torch.int32),
+                (1, 0),
+            )
+        elif forward_batch.forward_mode.is_decode_or_idle():
             if forward_batch.spec_info is not None:
                 # Draft Decode
                 # Here we only support topk = 1 for now.
@@ -2027,18 +2119,34 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 kwargs["q_len_per_req"] = q_len_per_req
             if mask is not None:
                 kwargs["mask"] = mask[: group_seq_lens.shape[0]]
+            if self.dcp_size > 1:
+                kwargs["return_lse"] = True
+                num_rows = group_query.shape[0]
+                if _fits_dcp_graph_buffer(
+                    self.dcp_cuda_graph_out_buffer,
+                    num_rows,
+                    group_query.shape[1:],
+                    group_query.device,
+                ):
+                    group_out = self.dcp_cuda_graph_out_buffer[:num_rows]
+                    kwargs["lse"] = self.dcp_cuda_graph_lse_buffer[:num_rows]
+
             with self._full_attn_kv_split_scope(
                 window_left=window_left,
                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
                 kv_cache=kv_cache,
             ):
-                return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                result = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                     query=group_query,
                     kv_cache=kv_cache,
                     workspace_buffer=self.workspace_buffer,
                     block_tables=group_block_tables,
                     seq_lens=group_seq_lens,
-                    max_seq_len=self.max_kv_len,
+                    max_seq_len=(
+                        self.dcp_max_context_len
+                        if self.dcp_size > 1
+                        else self.max_kv_len
+                    ),
                     bmm1_scale=bmm1_scale,
                     bmm2_scale=bmm2_scale,
                     window_left=window_left,
@@ -2051,11 +2159,33 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     **kwargs,
                 )
 
+            if self.dcp_size == 1:
+                return result
+            local_out, local_lse = result
+            # A request shorter than dcp_size leaves some ranks no keys; give those
+            # rows a neutral (out=0, lse=-inf) state so the merge ignores them.
+            fixup_zero_kv_rows(
+                local_out,
+                local_lse,
+                group_seq_lens,
+                self.forward_metadata.cu_seqlens_q,
+                1,
+            )
+            return cp_lse_ag_out_rs_mha(
+                local_out,
+                local_lse,
+                self.dcp_group,
+                is_lse_base_on_e=False,
+            ).to(resolved_out_dtype)
+
         num_requests = seq_lens.shape[0]
+        # DCP's graph buffers use the original row order.
         # A sliding-window layer reads at most window_left + 1 tokens per request, so
         # its requests are already balanced and length groups only add launches.
         num_splits = (
-            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
+            1
+            if self.dcp_size > 1 or window_left >= 0
+            else min(self.decode_seq_len_splits, num_requests)
         )
         if num_splits == 1:
             return run_group(query, block_tables, seq_lens, out)
@@ -2159,35 +2289,54 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             v = None
         else:
             if save_kv_cache and k is not None:
+                loc_info = KVWriteLoc.for_batch(
+                    forward_batch,
+                    window_locs=window_write_locs(
+                        self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                    ),
+                )
+                kv_write_kwargs = {}
+                if self.dcp_size > 1:
+                    loc_info = KVWriteLoc(
+                        forward_batch.out_cache_loc // self.dcp_size,
+                        physical=forward_batch.out_cache_loc_is_physical,
+                    )
+                    kv_write_kwargs["dcp_kv_mask"] = (
+                        forward_batch.positions % self.dcp_size == self.dcp_rank
+                    )
                 self.kv_layers.layer(layer.layer_id).store(
                     layer,
-                    KVWriteLoc.for_batch(
-                        forward_batch,
-                        window_locs=window_write_locs(
-                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                        ),
-                    ),
+                    loc_info,
                     k,
                     v,
                     *self._kv_write_scales(layer),
+                    **kv_write_kwargs,
                 )
 
         # For XQA, q_dtype should be bf16. For trtllm-gen,
         # q_dtype should be FP8 when KV is in FP8.
         q_scale = 1.0
-        if self.decode_uses_native_fp4 and not self.is_xqa_impl:
-            # SM100 TRT-LLM GenMHA requires FP8 Q for native NVFP4 KV.
-            q = q.to(torch.float8_e4m3fn)
-        elif (
-            kv_dtype == torch.float8_e4m3fn
-            and not self.is_xqa_impl
-            and not use_fused_qkv
-        ):
-            q = q.to(torch.float8_e4m3fn)
-        if self.is_xqa_impl:
-            q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
-        else:
+        if self.dcp_size > 1:
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+            with use_symmetric_memory(self.dcp_group):
+                q = q.contiguous()
+            q = self.dcp_group.all_gather(q, dim=1).contiguous()
+            if kv_dtype == torch.float8_e4m3fn:
+                q = q.to(torch.float8_e4m3fn)
+        else:
+            if self.decode_uses_native_fp4 and not self.is_xqa_impl:
+                # SM100 TRT-LLM GenMHA requires FP8 Q for native NVFP4 KV.
+                q = q.to(torch.float8_e4m3fn)
+            elif (
+                kv_dtype == torch.float8_e4m3fn
+                and not self.is_xqa_impl
+                and not use_fused_qkv
+            ):
+                q = q.to(torch.float8_e4m3fn)
+            if self.is_xqa_impl:
+                q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+            else:
+                q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
         if self.is_nvfp4_kvcache:
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)

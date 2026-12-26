@@ -139,11 +139,9 @@ def check_watermark_server_args(server_args: Any) -> None:
 # Python frontend (with `--enable-trace`, its request spans; the scheduler's
 # own spans alone would be an incomplete trace).
 RUST_SERVER_UNSUPPORTED_ARGS = (
-    "ssl_keyfile",
-    "ssl_certfile",
-    "ssl_ca_certs",
+    # The other SSL arguments configure the --ssl-port listener
+    # (`handle_ssl_validation`).
     "ssl_keyfile_password",
-    "enable_ssl_refresh",
     "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
@@ -538,6 +536,9 @@ def check_server_args(server_args: Any):
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
     assert cfg.mm_decode_slots >= 0, "Multimodal decode slots must >= 0"
+    assert cfg.mm_feature_shm_budget_mb >= -1, (
+        "Multimodal /dev/shm feature budget must >= -1 (-1 disables, 0 is auto)"
+    )
     validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)

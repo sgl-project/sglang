@@ -189,8 +189,6 @@ def _use_rocm_triton_softmax_topk(
     )
 
 
-_use_aiter_topk_gating = not envs.SGLANG_ROCM_DISABLE_AITER_TOPK_GATING.get()
-
 # Above this, topk_gating is slower than fused_topk on GPU time. On gfx942 aiter's
 # shared-memory kernel (used above 1024 rows) already loses: 17.0 vs 13.5 us at 4096
 # rows, while the E=512 kernel wins at 1024 (6.5 vs 10.8 us).
@@ -214,7 +212,7 @@ def _use_aiter_topk_gating_softmax(
     )
     return (
         _use_aiter
-        and _use_aiter_topk_gating
+        and _aiter_topk_gating is not None
         and (_is_gfx95 or _is_gfx942)
         and hidden_states.shape[1] in (2560, 4096, 8192)
         and hidden_states.dtype == torch.bfloat16
@@ -273,13 +271,20 @@ if _is_cuda or _is_hip or _is_xpu:
         from sgl_kernel import topk_sigmoid, topk_softmax
     else:
         from sglang.kernels.ops.moe import topk_softmax
+_aiter_topk_gating = None
 if _use_aiter:
     try:
+        import aiter
         from aiter import biased_grouped_topk as aiter_biased_grouped_topk
         from aiter.fused_moe import fused_topk as aiter_fused_topk
     except ImportError:
         raise ImportError("aiter is required when SGLANG_USE_AITER is set to True")
+    _aiter_topk_gating = getattr(aiter, "topk_gating", None)
     from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_reduce_partials
+    from sglang.kernels.ops.moe.rocm_dsv4_tp_router import (
+        RouterSortInput,
+        router_gate_quant,
+    )
     from sglang.kernels.ops.moe.rocm_router_gate import (
         rocm_router_gate,
         rocm_router_gate_supports,
@@ -920,7 +925,7 @@ class TopK(BaseFusedOp):
             )
         )
         if router_logits_partials is not None:
-            rocm_router_reduce_partials(router_logits_partials, router_logits)
+            _reduce_router_partials(router_logits_partials, router_logits)
         self.topk_config.torch_native = True
         topk_output = select_experts(
             hidden_states=hidden_states,
@@ -970,7 +975,7 @@ class TopK(BaseFusedOp):
             router_logits_partials is not None
             and output_format != TopKOutputFormat.STANDARD
         ):
-            rocm_router_reduce_partials(router_logits_partials, router_logits)
+            _reduce_router_partials(router_logits_partials, router_logits)
             router_logits_partials = None
 
         if output_format == TopKOutputFormat.BYPASSED:
@@ -1336,9 +1341,7 @@ def fused_topk(
                 num_fused_shared_experts,
                 packed_out,
             ):
-                from aiter import topk_gating
-
-                topk_gating(
+                _aiter_topk_gating(
                     topk_weights,
                     topk_ids,
                     gating_output,
@@ -1697,6 +1700,15 @@ def biased_topk_impl(
     return topk_weights, topk_ids
 
 
+def _reduce_router_partials(
+    router_logits_partials, router_logits: torch.Tensor
+) -> None:
+    """Fill router_logits from the ROCm split-K partials for a reader other than the fused
+    gate; a RouterSortInput carries no partials (its logits are complete)."""
+    if not isinstance(router_logits_partials, RouterSortInput):
+        rocm_router_reduce_partials(router_logits_partials, router_logits)
+
+
 def biased_topk_jit_kernel_impl(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -1726,6 +1738,29 @@ def biased_topk_jit_kernel_impl(
 
     if _use_aiter and scoring_func == "sqrtsoftplus" and num_fused_shared_experts == 0:
         assert packed_out is None, "aiter topk_gating cannot emit packed ids"
+        if isinstance(router_logits_partials, RouterSortInput):
+            # DeepSeek-V4 TP router: the gate also emits the stage1 quant its sort takes
+            routed = router_gate_quant(
+                gating_output,
+                correction_bias,
+                topk,
+                renormalize,
+                routed_scaling_factor,
+                sort_input=router_logits_partials,
+                num_shared=num_shared_append,
+                num_token_non_padded=num_token_non_padded,
+            )
+            if routed is not None:
+                return routed
+            # the same routes, shared slots included, without the quant
+            return rocm_router_gate(
+                gating_output,
+                correction_bias,
+                topk,
+                renormalize,
+                routed_scaling_factor,
+                num_shared=num_shared_append,
+            )
         if router_logits_partials is not None or padded_id is not None:
             # ROCm decode router: split-K reduce + gate in one launch
             return rocm_router_gate(
@@ -3224,7 +3259,7 @@ def select_experts(
         )
     ):
         # only the aiter sqrtsoftplus gate takes the partials; every other route reads router_logits
-        rocm_router_reduce_partials(router_logits_partials, router_logits)
+        _reduce_router_partials(router_logits_partials, router_logits)
         router_logits_partials = None
 
     (

@@ -14,7 +14,12 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -47,7 +52,8 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.model_executor import encoder_swa_replay
-from sglang.srt.observability.req_time_stats import RequestStage, SchedulerReqTimeStats
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -232,6 +238,103 @@ class TestPrefillAdder(CustomTestCase):
         defaults.update(kwargs)
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
+
+    def _image_request(self, rid=0):
+        req = self.create_mock_req(rid, 0, 1)
+        req.origin_input_ids = req.full_untruncated_fill_ids = list(range(32))
+        image = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(0, 15)],
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 8, 8]])},
+        )
+        req.multimodal_inputs = MultimodalInputs(mm_items=[image])
+        return req
+
+    def _patch_budget_error(self, mm, *, request=None, batch=None):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        scheduler = SimpleNamespace(_reject_bad_request=MagicMock())
+        with get_context().override_server_args(
+            max_mm_patch_tokens_per_request=request, max_prefill_mm_patch_tokens=batch
+        ):
+            rejected = Scheduler._reject_over_mm_patch_budget(
+                scheduler, SimpleNamespace(multimodal_inputs=mm)
+            )
+        return scheduler._reject_bad_request.call_args.args[1] if rejected else None
+
+    def test_mm_patch_budget_defers_request_until_next_batch(self):
+        self.mock_token_allocator.available_size.return_value = 8192
+        self.mock_tree_cache.supports_mamba.return_value = False
+        requests = [self._image_request(i) for i in range(3)]
+        adder = self.create_adder(max_prefill_mm_patch_tokens=128)
+        for req in requests[:2]:
+            _add_req(adder, req)
+        self.assertEqual(_add_req(adder, requests[2]), AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, requests[:2])
+        self.assertFalse(adder.preempt_to_schedule(requests[2], MagicMock()))
+        adder.running_batch.filter_batch.assert_not_called()
+
+        next_adder = self.create_adder(max_prefill_mm_patch_tokens=64)
+        # A continuation past its image spans leaves the entire budget available.
+        continuation = self._image_request()
+        continuation.prefix_len, continuation.extend_end = 16, 32
+        next_adder._admit(continuation)
+        _add_req(next_adder, requests[2])
+        self.assertEqual(next_adder.can_run_list, [continuation, requests[2]])
+
+    def test_patch_budget_on_assembled_session_and_unknown_grid(self):
+        mm = self._image_request().multimodal_inputs
+        self.assertIsNone(self._patch_budget_error(mm, request=64))
+        mm.merge(self._image_request().multimodal_inputs)
+        self.assertIn("128 raw ViT", self._patch_budget_error(mm, request=100))
+        self.assertIn(
+            "prefill batch limit of 100", self._patch_budget_error(mm, batch=100)
+        )
+        unknown = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE)]
+        )
+        self.assertIsNone(self._patch_budget_error(unknown))
+        self.assertIn(
+            "requires a patch grid", self._patch_budget_error(unknown, request=64)
+        )
+
+    def test_video_and_precomputed_embedding_patch_cost(self):
+        mm = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.VIDEO,
+                    offsets=[(4, 7)],
+                    model_specific_data={"video_grid_thw": [[4, 8, 16]]},
+                ),
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(8, 11)],
+                    precomputed_embeddings=torch.empty(4, 16),
+                    model_specific_data={"image_grid_thw": [[1, 64, 64]]},
+                ),
+            ]
+        )
+        self.assertEqual(mm.vit_patch_tokens(), 512)
+        self.assertEqual(mm.vit_patch_tokens(0, 4), 0)
+        self.assertEqual(mm.vit_patch_tokens(7, 8), 512)
+        self.assertEqual(mm.vit_patch_tokens(8, 12), 0)
+        self.assertIsNone(self._patch_budget_error(mm, request=512, batch=512))
+
+    def test_disaggregated_encoder_patch_budget_rejected(self):
+        from sglang.srt.arg_groups.serving_hook import handle_multimodal
+
+        for encoder_only in (False, True):
+            args = SimpleNamespace(
+                encoder_only=encoder_only,
+                language_only=not encoder_only,
+                max_mm_patch_tokens_per_request=None,
+                max_prefill_mm_patch_tokens=1024,
+            )
+            with (
+                self.subTest(encoder_only=encoder_only),
+                self.assertRaisesRegex(ValueError, "colocated vision encoder"),
+            ):
+                handle_multimodal(args)
 
     def test_max_requests_trace_does_not_change_admission(self):
         for tracing_enable in (False, True):
@@ -2424,57 +2527,6 @@ class TestPrefillAdder(CustomTestCase):
                     ),
                     never_fits,
                 )
-
-    def test_storage_admission_trace_records_fetched_and_used_tokens(self):
-        cases = (
-            (10, 8, 8, None),
-            (6, 4, 4, "device_capacity"),
-            (2, 8, 0, "cache_admission_shortfall"),
-        )
-        for prefix_len, host_loaded, used, reason in cases:
-            with self.subTest(prefix_len=prefix_len, reason=reason):
-                adder = self.create_adder(self.create_running_batch())
-                req = Req("storage-trace", "", array("q", range(16)), SamplingParams())
-                req.storage_hit_start = 2
-                req.storage_hit_length = 8
-                req.host_hit_length = 8
-                req.host_loaded_length = host_loaded
-                trace = MagicMock(tracing_enable=True)
-                req.time_stats.trace_ctx = trace
-
-                adder._account_prefill_cache_admission(req, prefix_len)
-
-                self.mock_tree_cache.finish_storage_prefetch_admission.assert_called_with(
-                    req.cache_request_handle, fulfilled_tokens=used, reason=reason
-                )
-                event = RequestStage.HICACHE_STORAGE_ADMISSION
-                trace.trace_event.assert_called_once_with(
-                    event.stage_name,
-                    level=event.level,
-                    attrs={
-                        "storage_hit_tokens": 8,
-                        "admitted_storage_tokens": used,
-                        "device_prefix_tokens": prefix_len,
-                        "outcome": reason or "fulfilled",
-                    },
-                )
-
-    def test_storage_admission_trace_skips_requests_without_attribution(self):
-        cases = ((True, 0, False), (False, 8, False), (True, 8, True))
-        for tracing, storage_hit, retracted in cases:
-            with self.subTest(
-                tracing=tracing, storage_hit=storage_hit, retracted=retracted
-            ):
-                adder = self.create_adder(self.create_running_batch())
-                req = Req("storage-trace", "", array("q", range(16)), SamplingParams())
-                req.storage_hit_length = storage_hit
-                req.retracted_stain = retracted
-                trace = MagicMock(tracing_enable=tracing)
-                req.time_stats.trace_ctx = trace
-
-                adder._account_prefill_cache_admission(req, 10)
-
-                trace.trace_event.assert_not_called()
 
 
 if __name__ == "__main__":

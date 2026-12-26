@@ -77,7 +77,7 @@ def _back_used_slots(
     num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
     runners = [scheduler.tp_worker.model_runner]
     if scheduler.draft_worker is not None:
-        runners += list(scheduler.draft_worker._draft_model_runners())
+        runners += list(scheduler.draft_worker.draft_model_runners())
     for runner in runners:
         if runner.token_to_kv_pool.post_capture_active:
             runner.token_to_kv_pool.ensure_backed_tokens(num_tokens)
@@ -116,7 +116,7 @@ def _backed_slots_ctx(
     num_tokens = _back_used_slots(scheduler, batch, decode_step=decode_step)
     runners = [scheduler.tp_worker.model_runner]
     if scheduler.draft_worker is not None:
-        runners += list(scheduler.draft_worker._draft_model_runners())
+        runners += list(scheduler.draft_worker.draft_model_runners())
     with ExitStack() as stack:
         for runner in runners:
             stack.enter_context(_backed_prefix_ctx(runner, num_tokens))
@@ -202,6 +202,7 @@ def _speculative_step(scheduler: Scheduler) -> int:
         ),
         model_config=model_runner.model_config,
         spec_algorithm=scheduler.spec_algorithm,
+        device=model_runner.device,
     )
     worker = scheduler.draft_worker
     try:

@@ -42,6 +42,7 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
@@ -446,10 +447,18 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
     return config
 
 
+JOINT_SCHEMA_HEAD_ARCHITECTURES = (
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+)
+
+
 @lru_cache
 def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """joint_head_config.json of a Clef checkpoint, whose joint schema head
     answers /v1/systemone decisions from the backbone's hidden states."""
+    if is_runai_obj_uri(model_path):
+        model_path = ObjectStorageModel.get_path(model_path)
     path = cached_file(
         model_path,
         "joint_head_config.json",
@@ -460,7 +469,9 @@ def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional
     if path is None:
         return None
     with open(path) as f:
-        return json.load(f)
+        config = json.load(f)
+    config.pop("dropout", None)
+    return config
 
 
 # The values the Kev reference reads for head.pt fields that older checkpoints
@@ -954,8 +965,21 @@ class ModelConfig:
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]
         self.joint_head_config = None
-        if self.hf_config.architectures == ["Qwen3_5ForConditionalGeneration"]:
+        if (
+            len(self.hf_config.architectures or ()) == 1
+            and self.hf_config.architectures[0] in JOINT_SCHEMA_HEAD_ARCHITECTURES
+        ):
             self.joint_head_config = load_joint_head_config(self.model_path, revision)
+            if (
+                self.joint_head_config is not None
+                and self.joint_head_config.get("hidden_size")
+                != self.hf_text_config.hidden_size
+            ):
+                raise ValueError(
+                    "joint_head_config.json hidden_size "
+                    f"({self.joint_head_config.get('hidden_size')}) does not match "
+                    f"backbone hidden_size ({self.hf_text_config.hidden_size})"
+                )
         if self.hf_config.architectures == ["Qwen3_5TextModel"]:
             self.pointer_head = load_pointer_head(self.model_path, revision)
             if self.pointer_head is not None:
@@ -1087,7 +1111,10 @@ class ModelConfig:
             ):
                 from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
 
-                detected = try_detect_fp4_experts(self.model_path)
+                detected = try_detect_fp4_experts(
+                    self.model_path,
+                    weights_path=getattr(self, "model_weights", None),
+                )
                 if detected is not None:
                     self.is_fp4_experts = detected
                     logger.info(
@@ -1323,7 +1350,7 @@ class ModelConfig:
             load_format = (
                 cfg.speculative_draft_load_format or draft_forced or load_format
             )
-        return ModelConfig(
+        model_config = ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
@@ -1361,6 +1388,16 @@ class ModelConfig:
             load_format=load_format,
             **kwargs,
         )
+        if (
+            cfg.device == "mlu"
+            and is_draft_model
+            and model_config.quantization is not None
+        ):
+            raise NotImplementedError(
+                "MLU speculative decoding requires unquantized draft weights. "
+                f"Got draft quantization {model_config.quantization!r}."
+            )
+        return model_config
 
     def _configure_inkling2_loop(
         self, *, num_passes: Optional[int], share_cache: bool
@@ -1377,7 +1414,7 @@ class ModelConfig:
             and num_passes != checkpoint_passes
         ):
             raise ValueError(
-                "Inkling2 DSpark drafts read hidden states at fixed layer visits; "
+                "Inkling2 DSpark drafts read hidden states at fixed layer steps; "
                 f"serve them at the checkpoint's {checkpoint_passes} loop passes"
             )
         self.hf_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
@@ -1693,6 +1730,16 @@ class ModelConfig:
             self.hf_config = copy.deepcopy(self.hf_config)
             self.hf_text_config = get_hf_text_config(self.hf_config)
             self.hf_config.architectures[0] = "NemotronShortcutForCausalLMMTP"
+
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0]
+            == "MistralLarge5ForConditionalGeneration"
+        ):
+            # Deep-copy: the target's ModelConfig may share this hf_config object.
+            self.hf_config = copy.deepcopy(self.hf_config)
+            self.hf_text_config = get_hf_text_config(self.hf_config)
+            self.hf_config.architectures[0] = "MistralLarge5MTP"
 
         if (
             is_draft_model
@@ -2162,18 +2209,15 @@ class ModelConfig:
             ):
                 self.hc_hidden_size = self.hidden_size * hc_mult
         self.num_hidden_layers = self.hf_text_config.num_hidden_layers
-        # Partially looped models cache one attention layer per layer visit.
+        # A partial loop can share KV slots across steps.
         self.num_attention_layers = getattr(
             self.hf_text_config, "num_attention_layers", self.num_hidden_layers
         )
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:
             self.num_attention_layers = self.num_hidden_layers * 2
-        if "IQuestLoopCoderForCausalLM" in self.hf_config.architectures:
-            loop_num = getattr(self.hf_text_config, "loop_num", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(loop_num))
-        if "NanbeigeForCausalLM" in self.hf_config.architectures:
-            num_loops = getattr(self.hf_text_config, "num_loops", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(num_loops))
+        loop_builder = get_full_stack_loop_builder(self.hf_config.architectures)
+        if loop_builder is not None:
+            self.num_attention_layers = loop_builder(self.hf_text_config).num_steps
         if "WhisperForConditionalGeneration" in self.hf_config.architectures:
             # Whisper has unique layer ID scheme:
             # - Encoder self-attention: 0 to encoder_layers-1 (no KV cache)
@@ -2657,6 +2701,7 @@ class ModelConfig:
         optimized_quantization_methods = [
             "fp8",
             "marlin",
+            "mistral5_mx",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
@@ -3149,6 +3194,7 @@ multimodal_model_archs = [
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
     "Nemotron4ForConditionalGeneration",
+    "MistralLarge5ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "PixtralForConditionalGeneration",
@@ -3225,6 +3271,7 @@ multimodal_piecewise_cuda_graph_supported_model_archs = [
 # generic multimodal rule disabled prefill CG for them despite the LM prefill
 # capturing cleanly.
 multimodal_breakable_cuda_graph_supported_model_archs = [
+    "MistralLarge5ForConditionalGeneration",
     "BailingMoeV3VLForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
     "Cohere2VisionForConditionalGeneration",

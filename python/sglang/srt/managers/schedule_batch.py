@@ -481,6 +481,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The step every attention-DP rank launches together (see DPStepCounter);
     # None when no MLP-sync gather numbered this step.
     dp_step_id: Optional[int] = None
+    # Requests every attention-DP rank runs in this step when each decodes,
+    # idles or runs a prebuilt batch (the gang's batch), from the MLP-sync
+    # gather, on the rank in gather slot 0; None when a rank runs another
+    # mode, with one DP rank or PP, and on every other rank.
+    dp_gang_decode_reqs: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -654,7 +659,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
         has_bidir_reqs: Optional[bool] = None,
+        *,
+        device: Union[str, torch.device],
     ):
+        """``device`` is the model runner's: a request pool kept on the host does
+        not say where the forward runs."""
         return_logprob = any(req.return_logprob for req in reqs)
 
         return_hidden_states_mode = get_batch_return_hidden_states_mode(reqs)
@@ -672,7 +681,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if has_bidir_reqs is None
                 else has_bidir_reqs
             ),
-            device=req_to_token_pool.device,
+            device=device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
             return_hidden_states_mode=return_hidden_states_mode,
@@ -1582,6 +1591,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
             dp_step_id=self.dp_step_id,
+            dp_gang_decode_reqs=self.dp_gang_decode_reqs,
             extend_num_tokens=self.extend_num_tokens,
         )
 

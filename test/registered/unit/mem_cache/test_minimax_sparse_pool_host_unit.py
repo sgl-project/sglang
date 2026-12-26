@@ -515,7 +515,7 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
         for layer_id in range(pool.start_layer, pool.end_layer):
             yield pool.get_key_buffer(layer_id), pool.get_value_buffer(layer_id)
 
-    def _assert_hisparse_backup(self, device_pool, host_pool, dev_idx, host_idx):
+    def assert_hisparse_backup(self, device_pool, host_pool, dev_idx, host_idx):
         torch.cuda.synchronize()
         host_idx = host_idx.cpu()
         for layer, (key, value) in enumerate(self._hisparse_mha_layers(device_pool)):
@@ -590,7 +590,7 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                     batched.assert_not_called()
                     jit_transfer.assert_not_called()
                     self.assertEqual(per_layer.call_count, host_pool.layer_num)
-                self._assert_hisparse_backup(device_pool, host_pool, dev_idx, host_idx)
+                self.assert_hisparse_backup(device_pool, host_pool, dev_idx, host_idx)
                 unselected = torch.ones(host_pool.size, dtype=torch.bool)
                 unselected[host_idx.cpu()] = False
                 untouched = host_pool.kv_buffer[:, :, unselected].view(torch.uint8)
@@ -691,7 +691,7 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
         ) as batched:
             host_pool.backup_from_device_all_layer(pool_b, host_idx, dev_idx, "kernel")
         batched.assert_not_called()
-        self._assert_hisparse_backup(pool_b, host_pool, dev_idx, host_idx)
+        self.assert_hisparse_backup(pool_b, host_pool, dev_idx, host_idx)
 
     def test_hisparse_mha_all_layer_backup_falls_back_with_layer_transfer_counter(self):
         device_pool, host_pool = self._make_hisparse_mha_pools()

@@ -187,9 +187,8 @@ class SchedulerWeightUpdaterManager:
         """Let the draft re-copy weights it derived from the model (a DFlash2
         draft's hot lm_head rows). Runs on the stage that hosts the draft after
         any update path that may have written weights, failed ones included."""
-        refresh = getattr(self.draft_worker, "refresh_weight_copies", None)
-        if refresh is not None:
-            refresh()
+        if self.draft_worker is not None:
+            self.draft_worker.refresh_weight_copies()
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
@@ -277,10 +276,12 @@ class SchedulerWeightUpdaterManager:
         return None
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
-        if "draft" in _parse_runner_selector(selector):
-            error = getattr(self.draft_worker, "_draft_weight_update_error", None)
-            if error is not None:
-                return error
+        if (
+            "draft" in _parse_runner_selector(selector)
+            and self.draft_worker is not None
+            and self.draft_worker.draft_weight_update_error is not None
+        ):
+            return self.draft_worker.draft_weight_update_error
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):
@@ -697,15 +698,25 @@ class SchedulerWeightUpdaterManager:
         if _is_later_dp_replica():
             return
         url = params["url"]
+        draft_runner = None
+        draft_url = None
+        if self.draft_worker is not None:
+            draft_runners = self.draft_worker.weight_update_runners()
+            if len(draft_runners) > 1:
+                raise ValueError(
+                    f"save_remote_model supports at most one draft runner, "
+                    f"got {len(draft_runners)}: {[role for role, _ in draft_runners]}"
+                )
+            if draft_runners:
+                draft_url = params.get("draft_url", None)
+                assert draft_url is not None, (
+                    "draft_url must be provided when draft model is enabled"
+                )
+                _, draft_runner = draft_runners[0]
 
         self.tp_worker.model_runner.weight_exporter.save_remote_model(url)
-
-        if self.draft_worker is not None:
-            draft_url = params.get("draft_url", None)
-            assert draft_url is not None, (
-                "draft_url must be provided when draft model is enabled"
-            )
-            self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
+        if draft_runner is not None:
+            draft_runner.weight_exporter.save_remote_model(draft_url)
 
     def save_sharded_model(self, params):
         if _is_later_dp_replica():
