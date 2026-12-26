@@ -1,7 +1,9 @@
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.dsa import metadata as dsa_metadata
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
@@ -551,6 +553,149 @@ class TestDSAMetadataKernels(CustomTestCase):
             max_total_len=bs,
             static_extend_len=True,
         )
+
+    def _bounded_vs_unbounded(self, launch, buffers, kernel, splits=None):
+        """Run ``launch`` on copies of ``buffers`` filled with one sentinel, first with
+        one program per column block (no cap on programs per row), then with the bounded
+        grid: the device's own cap, or ``splits`` programs per row when given. Checks
+        the grids and returns the two output dicts."""
+        grids, outs = [], []
+
+        class _GridSpy:
+            def __getitem__(self, grid):
+                grids.append(grid[0])
+                return kernel[grid]
+
+        with mock.patch.object(dsa_metadata, kernel.__name__, _GridSpy()):
+            for bounded in (False, True):
+                bufs = {k: v.clone().fill_(-7) for k, v in buffers.items()}
+                if bounded and splits is None:
+                    launch(bufs)
+                elif bounded:
+                    with mock.patch.object(
+                        dsa_metadata,
+                        "_bounded_splits",
+                        lambda rows, num_col_blocks: splits,
+                    ):
+                        launch(bufs)
+                else:
+                    with mock.patch.object(
+                        dsa_metadata,
+                        "_bounded_splits",
+                        lambda rows, num_col_blocks: num_col_blocks,
+                    ):
+                        launch(bufs)
+                outs.append(bufs)
+        self.assertEqual(len(grids), 2)
+        if splits is None:
+            self.assertGreaterEqual(grids[0], grids[1])
+        else:
+            # Equal grids would make the comparison vacuous.
+            self.assertGreater(grids[0], grids[1])
+        return outs
+
+    def test_bounded_grid_writes_the_same_cells(self):
+        """The bounded grid caps programs per row and strides each over its row's live
+        blocks: every output cell, stale tails included, must equal the
+        one-program-per-block grid's, in decode and draft extend. The rows of a
+        65536-wide table hold up to 512 blocks. The device's own cap may cover them on a
+        large GPU, so a fixed cap of 37 programs per row, which binds everywhere and
+        leaves uneven strides, runs as well."""
+        bs, width, page = 64, 65536, 64
+        lens = [0, 1, 127, 128, 129, 4095, 4096, 65535, 65536, 30001, 513, 64]
+        seq_lens_values = [
+            lens[i % len(lens)] if i < len(lens) else (i * 977) % width + 1
+            for i in range(bs)
+        ]
+        seq_lens = torch.tensor(seq_lens_values, dtype=torch.int64, device=self.device)
+        req_pool_indices = (
+            torch.arange(bs, dtype=torch.int64, device=self.device) * 2 + 1
+        )
+        req_to_token = _make_req_to_token(2 * bs + 2, width, self.device)
+        i32 = dict(dtype=torch.int32, device=self.device)
+
+        for wide in (False, True):
+            buffers = dict(
+                cache_seqlens=torch.empty(bs, **i32),
+                cu_seqlens_k=torch.empty(bs + 1, **i32),
+                dsa_cache_seqlens=torch.empty(bs, **i32),
+                dsa_cu_seqlens_k=torch.empty(bs + 1, **i32),
+                real_page_table=torch.empty((bs, width // page), **i32),
+            )
+            if wide:
+                buffers["page_table_1"] = torch.empty((bs, width), **i32)
+
+            def decode(b):
+                fused_dsa_decode_metadata(
+                    seq_lens=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    page_table_1=b.get("page_table_1"),
+                    bs=bs,
+                    max_len=width,
+                    dsa_index_topk=2048,
+                    physical_page_size=page,
+                    **{k: v for k, v in b.items() if k != "page_table_1"},
+                )
+
+            for splits in (None, 37):
+                ref, out = self._bounded_vs_unbounded(
+                    decode,
+                    buffers,
+                    dsa_metadata._fused_dsa_decode_metadata_kernel,
+                    splits,
+                )
+                for k in ref:
+                    _assert_equal(
+                        out[k], ref[k], f"decode {k} (wide={wide}, splits={splits})"
+                    )
+
+        next_n = 7
+        rows = bs * next_n
+        extend_seq_lens = torch.full((bs,), next_n, **i32)
+        for wide in (False, True):
+            buffers = dict(
+                cache_seqlens=torch.empty(bs, **i32),
+                cu_seqlens_k=torch.empty(bs + 1, **i32),
+                seqlens_expanded=torch.empty(rows, **i32),
+                dsa_cache_seqlens=torch.empty(rows, **i32),
+                dsa_cu_seqlens_k=torch.empty(rows + 1, **i32),
+                real_page_table=torch.empty((rows, width // page), **i32),
+            )
+            if wide:
+                buffers["page_table_1"] = torch.empty((rows, width), **i32)
+
+            def draft_extend(b):
+                fused_dsa_draft_extend_metadata(
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    page_table_1=b.get("page_table_1"),
+                    bs=bs,
+                    total_len=rows,
+                    max_seqlen_k=width,
+                    dsa_index_topk=2048,
+                    physical_page_size=page,
+                    max_extend_len=next_n,
+                    max_total_len=rows,
+                    static_extend_len=True,
+                    **{k: v for k, v in b.items() if k != "page_table_1"},
+                )
+
+            for splits in (None, 37):
+                ref, out = self._bounded_vs_unbounded(
+                    draft_extend,
+                    buffers,
+                    dsa_metadata._fused_dsa_draft_extend_metadata_kernel,
+                    splits,
+                )
+                for k in ref:
+                    _assert_equal(
+                        out[k],
+                        ref[k],
+                        f"draft extend {k} (wide={wide}, splits={splits})",
+                    )
 
 
 if __name__ == "__main__":
