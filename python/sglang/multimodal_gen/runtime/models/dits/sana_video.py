@@ -10,17 +10,25 @@ import torch.nn.functional as F
 from diffusers.models.embeddings import PixArtAlphaTextProjection
 
 from sglang.kernels.ops.diffusion import (
+    SANA_VIDEO_FUSED_OPS,
     SANA_VIDEO_LINEAR_ATTENTION,
     BitExactFusionGate,
+    can_use_sana_video_linear_attn_fused,
+    can_use_sana_video_res_gate_ln_modulate,
+    can_use_sana_video_silu_dw3x3_glu,
     fused_depthwise_conv3x3_bias_glu,
     fused_interleaved_rope_fp64,
     fused_relu_interleaved_rope_fp64,
+    sana_video_fused_linear_attention,
+    sana_video_res_gate_ln_modulate,
+    sana_video_silu_dw3x3_glu,
     tensors_equal,
     try_sana_video_linear_attention,
 )
 from sglang.multimodal_gen.configs.models.dits.sana_video import SanaVideoConfig
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 from sglang.multimodal_gen.runtime.layers.linear import MergedColumnParallelLinear
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     get_1d_rotary_pos_embed,
 )
@@ -41,6 +49,13 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 _is_cuda = current_platform.is_cuda()
 
 logger = init_logger(__name__)
+
+
+def _safe_tensor_version(t: torch.Tensor | None) -> int | None:
+    if t is None or t.is_inference():
+        return None
+    return t._version
+
 
 _SANA_VIDEO_ROPE = BitExactFusionGate("SANA-Video fused RoPE")
 _SANA_VIDEO_POSITIVE_ROPE = BitExactFusionGate(
@@ -218,6 +233,33 @@ class SanaVideoRotaryPosEmbed(nn.Module):
         ).reshape(1, frames * height * width, 1, -1)
         return cos, sin
 
+    def get_fp32_cos_sin(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _, _, num_frames, height, width = hidden_states.shape
+        patch_t, patch_h, patch_w = self.patch_size
+        frames = num_frames // patch_t
+        ph = height // patch_h
+        pw = width // patch_w
+        key = (
+            frames,
+            ph,
+            pw,
+            self.freqs_cos.device,
+            _safe_tensor_version(self.freqs_cos),
+        )
+        cache = getattr(self, "_fp32_cos_sin_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        cos, sin = self.forward(hidden_states)
+        seq = frames * ph * pw
+        pair = (
+            cos.reshape(seq, -1).to(torch.float32).contiguous(),
+            sin.reshape(seq, -1).to(torch.float32).contiguous(),
+        )
+        self._fp32_cos_sin_cache = (key, pair)
+        return pair
+
 
 class GLUMBTempConv(nn.Module):
     """SANA-Video gated spatial MLP with temporal aggregation."""
@@ -241,6 +283,7 @@ class GLUMBTempConv(nn.Module):
             padding=(1, 0),
             bias=False,
         )
+        SANA_VIDEO_FUSED_OPS.mark(self)
 
     def _depthwise_glu(self, x: torch.Tensor) -> torch.Tensor:
         conv = self.conv_depth
@@ -286,8 +329,100 @@ class GLUMBTempConv(nn.Module):
             logger=logger,
         )
 
+    def _folded_conv_temp_weights(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        w = self.conv_temp.weight
+        key = (w.data_ptr(), _safe_tensor_version(w), w.dtype, w.device)
+        cache = getattr(self, "_conv_temp_folded_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        c = w.shape[0]
+        w_3 = w.squeeze(-1)  # [C, C, 3]
+        w0 = w_3[:, :, 0].contiguous()
+        w1 = (
+            (w_3[:, :, 1].float() + torch.eye(c, device=w.device, dtype=torch.float32))
+            .to(w.dtype)
+            .contiguous()
+        )
+        w2 = w_3[:, :, 2].contiguous()
+        packed = (w0, w1, w2)
+        self._conv_temp_folded_cache = (key, packed)
+        return packed
+
+    def _can_use_fused_forward(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            SANA_VIDEO_FUSED_OPS.is_enabled(self)
+            and _is_cuda
+            and hidden_states.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hidden_states.ndim == 5
+            and type(self.conv_inverted) is nn.Conv2d
+            and type(self.conv_depth) is nn.Conv2d
+            and type(self.conv_point) is nn.Conv2d
+            and type(self.conv_temp) is nn.Conv2d
+            and self.conv_inverted.kernel_size == (1, 1)
+            and self.conv_inverted.bias is not None
+            and self.conv_depth.kernel_size == (3, 3)
+            and self.conv_depth.padding == (1, 1)
+            and self.conv_depth.stride == (1, 1)
+            and self.conv_depth.dilation == (1, 1)
+            and self.conv_depth.bias is not None
+            and self.conv_point.kernel_size == (1, 1)
+            and self.conv_point.bias is None
+            and self.conv_temp.kernel_size == (3, 1)
+            and self.conv_temp.padding == (1, 0)
+            and self.conv_temp.stride == (1, 1)
+            and self.conv_temp.dilation == (1, 1)
+            and self.conv_temp.bias is None
+        )
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, num_frames, height, width, channels = hidden_states.shape
+        if self._can_use_fused_forward(hidden_states):
+            n_frames = batch_size * num_frames
+            hw = height * width
+            x_2d = hidden_states.reshape(n_frames * hw, channels)
+            w_inv = self.conv_inverted.weight.view(-1, channels)
+            y = F.linear(x_2d, w_inv).view(n_frames, height, width, -1)
+            if can_use_sana_video_silu_dw3x3_glu(
+                y,
+                self.conv_inverted.bias,
+                self.conv_depth.weight,
+                self.conv_depth.bias,
+            ):
+                y = sana_video_silu_dw3x3_glu(
+                    y,
+                    self.conv_inverted.bias,
+                    self.conv_depth.weight,
+                    self.conv_depth.bias,
+                )
+                w_pt = self.conv_point.weight.view(channels, -1)
+                y = F.linear(y.view(n_frames * hw, -1), w_pt).view(
+                    batch_size, num_frames, hw, channels
+                )
+                w0, w1, w2 = self._folded_conv_temp_weights()
+                out = F.linear(y, w1)
+                if num_frames > 1:
+                    if batch_size == 1:
+                        out[0, 1:].view(-1, channels).addmm_(
+                            y[0, :-1].view(-1, channels), w0.t()
+                        )
+                        out[0, :-1].view(-1, channels).addmm_(
+                            y[0, 1:].view(-1, channels), w2.t()
+                        )
+                    else:
+                        for bi in range(batch_size):
+                            out[bi, 1:].view(-1, channels).addmm_(
+                                y[bi, :-1].view(-1, channels), w0.t()
+                            )
+                            out[bi, :-1].view(-1, channels).addmm_(
+                                y[bi, 1:].view(-1, channels), w2.t()
+                            )
+                return out.view(batch_size, num_frames, height, width, channels)
+
         hidden_states = hidden_states.reshape(
             batch_size * num_frames, height, width, channels
         ).permute(0, 3, 1, 2)
@@ -351,15 +486,60 @@ class SanaVideoLinearAttention(nn.Module):
             [nn.Linear(self.inner_dim, query_dim, bias=True), nn.Identity()]
         )
         SANA_VIDEO_LINEAR_ATTENTION.mark(self)
+        SANA_VIDEO_FUSED_OPS.mark(self)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        *,
+        fp32_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         original_dtype = hidden_states.dtype
         batch_size, sequence_length, _ = hidden_states.shape
         qkv, _ = self.to_qkv(hidden_states)
+        if (
+            SANA_VIDEO_FUSED_OPS.is_enabled(self)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and isinstance(self.norm_q, RMSNorm)
+            and isinstance(self.norm_k, RMSNorm)
+        ):
+            if fp32_rotary_emb is not None:
+                cos_f32, sin_f32 = fp32_rotary_emb
+            else:
+                cos_f32 = (
+                    rotary_emb[0]
+                    .reshape(sequence_length, self.head_dim)
+                    .to(torch.float32)
+                    .contiguous()
+                )
+                sin_f32 = (
+                    rotary_emb[1]
+                    .reshape(sequence_length, self.head_dim)
+                    .to(torch.float32)
+                    .contiguous()
+                )
+            if can_use_sana_video_linear_attn_fused(
+                qkv,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos_f32,
+                sin_f32,
+                self.num_heads,
+                self.head_dim,
+            ):
+                out = sana_video_fused_linear_attention(
+                    qkv,
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    cos_f32,
+                    sin_f32,
+                    self.norm_q.variance_epsilon,
+                    self.num_heads,
+                    self.head_dim,
+                )
+                return self.to_out[0](out)
         query, key, value = qkv.split(self.inner_dim, dim=-1)
         query = self.norm_q(query).view(
             batch_size, sequence_length, self.num_heads, self.head_dim
@@ -421,29 +601,53 @@ class SanaVideoCrossAttention(nn.Module):
         self.to_out = nn.ModuleList(
             [nn.Linear(self.inner_dim, query_dim, bias=True), nn.Identity()]
         )
+        SANA_VIDEO_FUSED_OPS.mark(self)
+
+    def project_kv(
+        self, encoder_hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, key_length, _ = encoder_hidden_states.shape
+        key_value, _ = self.to_kv(encoder_hidden_states)
+        key, value = key_value.split(self.inner_dim, dim=-1)
+        key = self.norm_k(key)
+        key = (
+            key.view(batch_size, key_length, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+            .contiguous()
+        )
+        value = (
+            value.view(batch_size, key_length, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+            .contiguous()
+        )
+        return key, value
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
         encoder_attention_mask: torch.Tensor | None,
+        *,
+        cached_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         batch_size, query_length, _ = hidden_states.shape
-        key_length = encoder_hidden_states.shape[1]
         query = self.norm_q(self.to_q(hidden_states))
-        key_value, _ = self.to_kv(encoder_hidden_states)
-        key, value = key_value.split(self.inner_dim, dim=-1)
-        key = self.norm_k(key)
-
         query = query.view(
             batch_size, query_length, self.num_heads, self.head_dim
         ).transpose(1, 2)
-        key = key.view(batch_size, key_length, self.num_heads, self.head_dim).transpose(
-            1, 2
-        )
-        value = value.view(
-            batch_size, key_length, self.num_heads, self.head_dim
-        ).transpose(1, 2)
+        if cached_kv is not None:
+            key, value = cached_kv
+        else:
+            key_length = encoder_hidden_states.shape[1]
+            key_value, _ = self.to_kv(encoder_hidden_states)
+            key, value = key_value.split(self.inner_dim, dim=-1)
+            key = self.norm_k(key)
+            key = key.view(
+                batch_size, key_length, self.num_heads, self.head_dim
+            ).transpose(1, 2)
+            value = value.view(
+                batch_size, key_length, self.num_heads, self.head_dim
+            ).transpose(1, 2)
 
         attention_mask = None
         if encoder_attention_mask is not None:
@@ -490,6 +694,114 @@ class SanaVideoTransformerBlock(nn.Module):
         )
         self.ff = GLUMBTempConv(dim, mlp_ratio)
         self.scale_shift_table = nn.Parameter(torch.randn(6, dim) / dim**0.5)
+        SANA_VIDEO_FUSED_OPS.mark(self)
+
+    def compute_modulations(
+        self, timestep: torch.Tensor, batch_size: int
+    ) -> tuple[torch.Tensor, ...]:
+        return (
+            self.scale_shift_table[None, None]
+            + timestep.reshape(batch_size, timestep.shape[1], 6, -1)
+        ).unbind(dim=2)
+
+    def forward_fused(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        encoder_attention_mask: torch.Tensor | None,
+        timestep: torch.Tensor,
+        frames: int,
+        height: int,
+        width: int,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        cfg_prefix: list[torch.Tensor] | None = None,
+        *,
+        fp32_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        cached_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        pre_normed_input: torch.Tensor | None = None,
+        mods: tuple[torch.Tensor, ...] | None = None,
+        next_scale: torch.Tensor | None = None,
+        next_shift: torch.Tensor | None = None,
+        next_eps: float | None = None,
+        return_next_residual: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        batch_size = hidden_states.shape[0]
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            mods if mods is not None else self.compute_modulations(timestep, batch_size)
+        )
+        if cfg_prefix:
+            hidden_states = cfg_prefix.pop()
+        else:
+            if pre_normed_input is not None:
+                norm_hidden_states = pre_normed_input
+            elif can_use_sana_video_res_gate_ln_modulate(
+                hidden_states, scale_msa, shift_msa
+            ):
+                norm_hidden_states, _ = sana_video_res_gate_ln_modulate(
+                    hidden_states,
+                    None,
+                    None,
+                    scale_msa,
+                    shift_msa,
+                    self.norm1.eps,
+                    return_residual=False,
+                )
+            else:
+                norm_hidden_states = sana_ln_modulate(
+                    self.norm1, hidden_states, scale_msa, shift_msa, allow_eager=True
+                ).to(hidden_states.dtype)
+            attn1_out = self.attn1(
+                norm_hidden_states, rotary_emb, fp32_rotary_emb=fp32_rotary_emb
+            )
+            hidden_states = sana_residual_gate_add(hidden_states, attn1_out, gate_msa)
+            if cfg_prefix is not None:
+                cfg_prefix.append(hidden_states)
+
+        attn2_out = self.attn2(
+            hidden_states,
+            encoder_hidden_states,
+            encoder_attention_mask,
+            cached_kv=cached_kv,
+        )
+        if can_use_sana_video_res_gate_ln_modulate(hidden_states, scale_mlp, shift_mlp):
+            norm_hidden_states, hidden_states = sana_video_res_gate_ln_modulate(
+                hidden_states,
+                attn2_out,
+                None,
+                scale_mlp,
+                shift_mlp,
+                self.norm2.eps,
+                return_residual=True,
+            )
+        else:
+            hidden_states = hidden_states + attn2_out
+            norm_hidden_states = sana_ln_modulate(
+                self.norm2, hidden_states, scale_mlp, shift_mlp, allow_eager=True
+            )
+        ff_output = self.ff(
+            norm_hidden_states.unflatten(1, (frames, height, width))
+        ).flatten(1, 3)
+        next_norm_out: torch.Tensor | None = None
+        if (
+            next_scale is not None
+            and next_shift is not None
+            and can_use_sana_video_res_gate_ln_modulate(
+                hidden_states, next_scale, next_shift
+            )
+        ):
+            next_norm_out, res_out = sana_video_res_gate_ln_modulate(
+                hidden_states,
+                ff_output,
+                gate_mlp,
+                next_scale,
+                next_shift,
+                next_eps if next_eps is not None else self.norm1.eps,
+                return_residual=return_next_residual,
+            )
+            hidden_states = res_out if res_out is not None else hidden_states
+        else:
+            hidden_states = sana_residual_gate_add(hidden_states, ff_output, gate_mlp)
+        return hidden_states, next_norm_out
 
     def forward(
         self,
@@ -617,6 +929,8 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             self.inner_dim, math.prod(self.patch_size) * self.out_channels
         )
         self.layer_names = ["transformer_blocks"]
+        SANA_VIDEO_FUSED_OPS.mark(self)
+        self._text_kv_cache: list[tuple] = []
 
     def post_load_weights(self) -> None:
         if self.rope.freqs_cos.is_meta or self.rope.freqs_sin.is_meta:
@@ -645,7 +959,20 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         post_patch_frames = num_frames // patch_t
         post_patch_height = height // patch_h
         post_patch_width = width // patch_w
-        rotary_emb = self.rope(hidden_states)
+        use_fused = (
+            SANA_VIDEO_FUSED_OPS.is_enabled(self)
+            and _is_cuda
+            and hidden_states.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        )
+        if use_fused:
+            fp32_rotary_emb = self.rope.get_fp32_cos_sin(hidden_states)
+            rotary_emb = fp32_rotary_emb
+        else:
+            fp32_rotary_emb = None
+            rotary_emb = self.rope(hidden_states)
 
         hidden_states = self.patch_embedding(hidden_states)
         hidden_states = hidden_states.flatten(2).transpose(1, 2)
@@ -657,33 +984,159 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             batch_size, -1, embedded_timestep.shape[-1]
         )
 
-        encoder_hidden_states = self.caption_projection(encoder_hidden_states)
-        encoder_hidden_states = encoder_hidden_states.view(
-            batch_size, -1, hidden_states.shape[-1]
-        )
-        encoder_hidden_states = self.caption_norm(encoder_hidden_states)
-
-        for block in self.transformer_blocks:
-            hidden_states = block(
-                hidden_states,
-                encoder_hidden_states,
-                encoder_attention_mask,
-                timestep,
-                post_patch_frames,
-                post_patch_height,
-                post_patch_width,
-                rotary_emb,
-                **(
-                    {"cfg_prefix": first_block_cfg_prefix}
-                    if first_block_cfg_prefix is not None
-                    else {}
-                ),
+        if not use_fused:
+            encoder_hidden_states = self.caption_projection(encoder_hidden_states)
+            encoder_hidden_states = encoder_hidden_states.view(
+                batch_size, -1, hidden_states.shape[-1]
             )
-            first_block_cfg_prefix = None
+            encoder_hidden_states = self.caption_norm(encoder_hidden_states)
 
-        hidden_states = self.norm_out(
-            hidden_states, embedded_timestep, self.scale_shift_table
-        )
+            for block in self.transformer_blocks:
+                hidden_states = block(
+                    hidden_states,
+                    encoder_hidden_states,
+                    encoder_attention_mask,
+                    timestep,
+                    post_patch_frames,
+                    post_patch_height,
+                    post_patch_width,
+                    rotary_emb,
+                    **(
+                        {"cfg_prefix": first_block_cfg_prefix}
+                        if first_block_cfg_prefix is not None
+                        else {}
+                    ),
+                )
+                first_block_cfg_prefix = None
+
+            hidden_states = self.norm_out(
+                hidden_states, embedded_timestep, self.scale_shift_table
+            )
+        else:
+            capturing = torch.cuda.is_current_stream_capturing()
+            lora_active = any(
+                isinstance(blk.attn2.to_kv, BaseLayerWithLoRA)
+                and blk.attn2.to_kv.lora_active
+                for blk in self.transformer_blocks
+            )
+            cached_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+            effective_mask = encoder_attention_mask
+            raw_enc = encoder_hidden_states
+            raw_mask = encoder_attention_mask
+            can_cache_text = not capturing and not lora_active and batch_size == 1
+            if can_cache_text:
+                enc_ver = _safe_tensor_version(raw_enc)
+                mask_ver = _safe_tensor_version(raw_mask)
+                for entry in self._text_kv_cache:
+                    if (
+                        entry[0] is raw_enc
+                        and entry[1] == enc_ver
+                        and entry[2] is raw_mask
+                        and entry[3] == mask_ver
+                    ):
+                        encoder_hidden_states, effective_mask, cached_kvs = (
+                            entry[4],
+                            entry[5],
+                            entry[6],
+                        )
+                        break
+
+            if cached_kvs is None:
+                enc_in = raw_enc
+                if raw_mask is not None and not capturing and batch_size == 1:
+                    valid_idx = (
+                        raw_mask[0].to(torch.bool).nonzero(as_tuple=False).squeeze(-1)
+                    )
+                    num_valid = int(valid_idx.numel())
+                    if 0 < num_valid < enc_in.shape[1]:
+                        enc_in = enc_in.index_select(1, valid_idx)
+                        effective_mask = None
+                    elif num_valid == enc_in.shape[1]:
+                        effective_mask = None
+
+                encoder_hidden_states = self.caption_projection(enc_in)
+                encoder_hidden_states = encoder_hidden_states.view(
+                    batch_size, -1, hidden_states.shape[-1]
+                )
+                encoder_hidden_states = self.caption_norm(encoder_hidden_states)
+
+                if can_cache_text:
+                    cached_kvs = [
+                        blk.attn2.project_kv(encoder_hidden_states)
+                        for blk in self.transformer_blocks
+                    ]
+                    if len(self._text_kv_cache) >= 4:
+                        self._text_kv_cache.pop(0)
+                    self._text_kv_cache.append(
+                        (
+                            raw_enc,
+                            _safe_tensor_version(raw_enc),
+                            raw_mask,
+                            _safe_tensor_version(raw_mask),
+                            encoder_hidden_states,
+                            effective_mask,
+                            cached_kvs,
+                        )
+                    )
+
+            out_shift, out_scale = (
+                self.scale_shift_table[None, None] + embedded_timestep[:, :, None]
+            ).unbind(dim=2)
+            num_blocks = len(self.transformer_blocks)
+            next_normed: torch.Tensor | None = None
+            next_mods: tuple[torch.Tensor, ...] | None = None
+
+            for idx, block in enumerate(self.transformer_blocks):
+                cur_mods = (
+                    next_mods
+                    if next_mods is not None
+                    else block.compute_modulations(timestep, batch_size)
+                )
+                cur_normed = next_normed
+                next_mods = None
+                next_normed = None
+
+                is_last = idx == num_blocks - 1
+                if not is_last:
+                    next_block = self.transformer_blocks[idx + 1]
+                    next_mods = next_block.compute_modulations(timestep, batch_size)
+                    n_shift = next_mods[0]
+                    n_scale = next_mods[1]
+                    n_eps = next_block.norm1.eps
+                    ret_res = True
+                else:
+                    n_shift = out_shift
+                    n_scale = out_scale
+                    n_eps = self.norm_out.norm.eps
+                    ret_res = False
+
+                hidden_states, next_normed = block.forward_fused(
+                    hidden_states,
+                    encoder_hidden_states,
+                    effective_mask,
+                    timestep,
+                    post_patch_frames,
+                    post_patch_height,
+                    post_patch_width,
+                    rotary_emb,
+                    cfg_prefix=first_block_cfg_prefix,
+                    fp32_rotary_emb=fp32_rotary_emb,
+                    cached_kv=None if cached_kvs is None else cached_kvs[idx],
+                    pre_normed_input=cur_normed,
+                    mods=cur_mods,
+                    next_scale=n_scale,
+                    next_shift=n_shift,
+                    next_eps=n_eps,
+                    return_next_residual=ret_res,
+                )
+                first_block_cfg_prefix = None
+
+            if next_normed is not None:
+                hidden_states = next_normed
+            else:
+                hidden_states = self.norm_out(
+                    hidden_states, embedded_timestep, self.scale_shift_table
+                )
         hidden_states = self.proj_out(hidden_states)
         hidden_states = hidden_states.reshape(
             batch_size,
