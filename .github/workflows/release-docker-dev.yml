@@ -122,6 +122,7 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref || github.ref }}
           path: ${{ env.SOURCE_DIR }}
+          persist-credentials: false  # .git is in the docker build context
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
