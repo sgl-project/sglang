@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 
 use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
-    tool_arguments,
 };
 use super::template_context::{
     DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, prepare_model_jinja_args_with_normalizer,
@@ -274,6 +273,18 @@ fn normalize(kwargs: &mut HashMap<String, Value>, effort: &mut Option<Value>, th
         current = None;
     }
     *effort = current.filter(|e| e.as_str().is_some_and(|e| REASONING_EFFORTS.contains(&e)));
+}
+
+/// Each assistant tool call's parsed `function.arguments` when present.
+fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut Value> {
+    let is_assistant = message["role"] == "assistant";
+    message
+        .get_mut("tool_calls")
+        .filter(|_| is_assistant)
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
 }
 
 /// The template prints argument scalars with `{{ val }}`, so floats (orjson reads
