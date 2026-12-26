@@ -93,7 +93,7 @@ concurrency:
 
 jobs:
   # ============================================================================
-  # DeepSeek-V4.1-Flash: the whole row, 13 points of 1.5-2 h each.
+  # DeepSeek-V4.1-Flash: the whole row, 15 points of 1.5-2 h each.
   # ============================================================================
   dsv41-flash-agentx-mi35x:
     name: dsv41-flash-agentx-mi35x ${{ matrix.point }}
@@ -287,7 +287,7 @@ jobs:
 
   # ============================================================================
   # GLM-5.2 MXFP4 with EAGLE MTP: the row's three arms (TP8 on GPU KV, TP4 with
-  # HiCache host-DRAM offload, TP4 with DCP4), 5 points of
+  # HiCache host-DRAM offload, TP4 with DCP4 and HiCache), 4 points of
   # 1.6-2.3 h each. The row's middle points are left out to keep the nightly
   # within the partition's day; dispatch runs any of them. The model must
   # already be in each perf-bench node's HF cache (see the test).
