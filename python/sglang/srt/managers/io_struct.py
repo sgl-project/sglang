@@ -1434,6 +1434,10 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
 
+    # Appended defaults preserve existing positional Rust request messages.
+    dp_dispatch_seq: int = 0
+    dp_dispatch_cum_tokens: int = 0
+
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
         self.positional_embed_overrides = encode_object_fields(
@@ -1839,6 +1843,10 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     time_stats: Optional[PickleWrapper] = None
     # LoRA adapter name; KV events namespace this request's blocks by it.
     lora_name: Optional[str] = None
+
+    # Appended defaults preserve existing positional Rust request messages.
+    dp_dispatch_seq: int = 0
+    dp_dispatch_cum_tokens: int = 0
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
