@@ -86,6 +86,25 @@ from sglang.srt.utils.common import fast_topk
 logger = logging.getLogger(__name__)
 
 
+def _resolve_frozen_kv_target_embed_fn(target_model, draft_model, embed):
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+    from sglang.srt.models.gemma4_mtp import Gemma4AssistantForCausalLM
+
+    if not isinstance(draft_model, Gemma4AssistantForCausalLM) or not hasattr(
+        target_model, "get_input_embeddings"
+    ):
+        return None
+    target_embed = target_model.get_input_embeddings()
+    if (
+        isinstance(target_embed, VocabParallelEmbedding)
+        and target_embed.tp_size > 1
+        and getattr(target_embed, "weight", None) is embed
+        and hasattr(target_embed, "embed_scale")
+    ):
+        return target_embed.forward
+    return None
+
+
 class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
     """Frozen-KV MTP draft worker.
 
@@ -152,14 +171,21 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
 
         if hasattr(self.draft_model_runner.model, "set_embed_and_head"):
             target_runner = self.target_worker.model_runner
+            draft_model = self.draft_model_runner.model
             embed, head = resolve_draft_embed_and_head(
                 target_model=target_runner.model,
-                draft_model=self.draft_model_runner.model,
+                draft_model=draft_model,
                 model_path=target_runner.model_config.model_path,
                 revision=target_runner.model_config.revision,
                 load_config=target_runner.load_config,
             )
-            self.draft_model_runner.model.set_embed_and_head(embed, head)
+            embed_fn = _resolve_frozen_kv_target_embed_fn(
+                target_runner.model, draft_model, embed
+            )
+            if embed_fn is not None:
+                draft_model.set_embed_and_head(embed, head, embed_fn=embed_fn)
+            else:
+                draft_model.set_embed_and_head(embed, head)
         else:
             logger.debug(
                 "Draft model %s does not implement set_embed_and_head; "

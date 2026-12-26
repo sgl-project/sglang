@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Callable, Dict, Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -87,6 +87,7 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
         )
 
         self.target_embed_weight: Optional[torch.Tensor] = None
+        self._target_embed_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
         self.pre_projection = ReplicatedLinear(
             2 * self.backbone_hidden_size,
             self.hidden_size,
@@ -98,6 +99,7 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
             config=text_config,
             quant_config=quant_config,
             prefix=add_prefix("model", prefix),
+            enable_vocab_parallel=False,
         )
         self.post_projection = ReplicatedLinear(
             self.hidden_size,
@@ -205,10 +207,22 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
             )
         return self.target_embed_weight, self.lm_head.weight
 
-    def set_embed_and_head(self, embed: torch.Tensor, head: torch.Tensor) -> None:
+    def set_embed_and_head(
+        self,
+        embed: torch.Tensor,
+        head: torch.Tensor,
+        *,
+        embed_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    ) -> None:
         """Rebind target embedding; ``head`` ignored (assistant keeps ``lm_head``)."""
         del head
+        if embed_fn is None and embed.shape[0] < self.vocab_size:
+            raise ValueError(
+                "Gemma4AssistantForCausalLM received a sharded target embedding "
+                f"({embed.shape[0]} < {self.vocab_size}) without embed_fn."
+            )
         self.target_embed_weight = embed
+        self._target_embed_fn = embed_fn
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -233,15 +247,18 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
         **kwargs,
     ) -> LogitsProcessorOutput:
         if input_embeds is None:
-            if self.target_embed_weight is None:
-                raise RuntimeError(
-                    "Gemma4AssistantForCausalLM requires set_embed_and_head() "
-                    "before token-id forward."
+            if self._target_embed_fn is not None:
+                token_embed = self._target_embed_fn(input_ids)
+            else:
+                if self.target_embed_weight is None:
+                    raise RuntimeError(
+                        "Gemma4AssistantForCausalLM requires set_embed_and_head() "
+                        "before token-id forward."
+                    )
+                token_embed = (
+                    torch.nn.functional.embedding(input_ids, self.target_embed_weight)
+                    * self.target_embed_scale
                 )
-            token_embed = (
-                torch.nn.functional.embedding(input_ids, self.target_embed_weight)
-                * self.target_embed_scale
-            )
         else:
             token_embed = input_embeds
 
