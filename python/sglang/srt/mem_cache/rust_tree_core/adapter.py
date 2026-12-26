@@ -469,6 +469,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             last_visited_node_id=result.last_visited_node_id,
             full_device_match_len=result.full_device_match_len,
             host_hit_length=result.host_hit_length,
+            matched_prefix_len=result.matched_prefix_len,
             window_host_hit_lengths=(
                 {}
                 if self._ids.window is None

@@ -32,14 +32,23 @@ class DecodePrefixMatch:
     last_device_node: Any
     last_host_node: Any = None
     prefetch_registered: bool = False
+    l1_l2_matched_len: Optional[int] = None
 
     @property
     def l1_prefix_len(self) -> int:
         return len(self.prefix_indices)
 
     @property
+    def resolved_l1_l2_matched_len(self) -> int:
+        if self.l1_l2_matched_len is not None:
+            return self.l1_l2_matched_len
+        return self.l1_prefix_len + self.l2_host_hit_length
+
+    @property
     def decode_prefix_len(self) -> int:
-        return self.l1_prefix_len + self.l2_host_hit_length + self.l3_storage_hit_length
+        if self.l2_host_hit_length == 0 and self.l3_storage_hit_length == 0:
+            return self.l1_prefix_len
+        return self.resolved_l1_l2_matched_len + self.l3_storage_hit_length
 
     @property
     def needs_local_restore(self) -> bool:
@@ -78,6 +87,9 @@ class DecodeHiCachePreallocMixin:
         prefix_indices = self.tree_cache.prefix_device_indices(req)
         l1_prefix_len = len(prefix_indices)
         l2_host_hit_length = result.host_hit_length
+        l1_l2_matched_len = getattr(
+            result, "resolved_matched_prefix_len", l1_prefix_len + l2_host_hit_length
+        )
 
         l3_storage_hit_length = 0
         last_host_node = None
@@ -86,7 +98,7 @@ class DecodeHiCachePreallocMixin:
             if self.tree_cache.is_backuped(last_host_node) or self.tree_cache.is_root(
                 last_host_node
             ):
-                matched_len = l1_prefix_len + l2_host_hit_length
+                matched_len = l1_l2_matched_len
                 suffix_tokens = req.origin_input_ids[matched_len:max_prefix_len]
                 last_hash = self.tree_cache.get_last_hash_value(last_host_node)
                 prefix_keys = (
@@ -119,6 +131,7 @@ class DecodeHiCachePreallocMixin:
             last_host_node=(
                 result.last_host_node if l3_storage_hit_length > 0 else None
             ),
+            l1_l2_matched_len=l1_l2_matched_len,
         )
 
     def _start_hicache_prefetch(
@@ -136,7 +149,7 @@ class DecodeHiCachePreallocMixin:
         ):
             return
         try:
-            matched_len = prefix_match.l1_prefix_len + prefix_match.l2_host_hit_length
+            matched_len = prefix_match.resolved_l1_l2_matched_len
             last_hash = self.tree_cache.get_last_hash_value(prefix_match.last_host_node)
             prefix_keys = (
                 self.tree_cache.get_prefix_hash_values(prefix_match.last_host_node)
@@ -269,20 +282,25 @@ class DecodeHiCacheTransferMixin:
                 self.tree_cache.pop_prefetch_loaded_span(dr.req.cache_request_handle)
             )
         loaded_len, restored_node = load_back or (0, None)
+        restored_indices = (
+            self.tree_cache.path_device_indices(restored_node)
+            if load_back is not None and restored_node is not None
+            else None
+        )
         # Failback: total coverage < required prefix means device alloc likely failed.
-        if (
-            load_back is None
-            or rematch.device_prefix_len + loaded_len < pm.decode_prefix_len
-        ):
+        if restored_indices is None or len(restored_indices) < pm.decode_prefix_len:
             logger.warning(
                 "HiCache load_back failed for rid=%s: device_indices=%d, "
-                "new_indices=%d, expected decode_prefix_len=%d (l1=%d, l2=%d, l3=%d)",
+                "new_indices=%d, restored_len=%d, expected decode_prefix_len=%d "
+                "(l1=%d, l2=%d, l1_l2=%d, l3=%d)",
                 dr.req.rid,
                 rematch.device_prefix_len,
                 loaded_len,
+                len(restored_indices) if restored_indices is not None else 0,
                 pm.decode_prefix_len,
                 pm.l1_prefix_len,
                 pm.l2_host_hit_length,
+                pm.resolved_l1_l2_matched_len,
                 pm.l3_storage_hit_length,
             )
             dr.hicache_restore_status = HiCacheRestoreResult.FAILED
@@ -292,9 +310,9 @@ class DecodeHiCacheTransferMixin:
         dr.req.host_loaded_length = max(
             0, pm.decode_prefix_len - rematch.device_prefix_len
         )
-        dr.hicache_restored_kv_indices = self.tree_cache.path_device_indices(
-            restored_node
-        )[pm.l1_prefix_len : pm.decode_prefix_len]
+        dr.hicache_restored_kv_indices = restored_indices[
+            pm.l1_prefix_len : pm.decode_prefix_len
+        ]
         dr.hicache_restore_lock = self.tree_cache.lock(restored_node)
 
         return True

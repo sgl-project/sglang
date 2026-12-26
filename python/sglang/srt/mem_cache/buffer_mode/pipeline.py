@@ -1755,6 +1755,7 @@ class BufferModePipeline:
             return True
         # Each window's host hit is read off the plan (`window_host_hit_lengths`).
         req.host_hit_length = plan.full_tokens
+        req.matched_prefix_len = req.prefix_len + req.host_hit_length
         req.mamba_host_hit_length = plan.mamba_slots
         # A trailing sidecar can leave the joint match behind earlier FULL
         # chunks. Their acks already settled both loaded and sibling-covered
@@ -1865,6 +1866,7 @@ class BufferModePipeline:
 
     def _resolve_device_covered(self, req: Req) -> None:
         req.host_hit_length = 0
+        req.matched_prefix_len = req.prefix_len
         req.matched_window_host_hit_lengths = {}
         req.mamba_host_hit_length = 0
         f = self.staged_prefetches[req.cache_request_handle]
