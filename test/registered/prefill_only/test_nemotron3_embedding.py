@@ -18,10 +18,12 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import Ministral3Config, Ministral3Model, PreTrainedTokenizerFast
 
 from sglang import Engine
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_npu
+from sglang.test.ci.ci_register import register_cuda_ci, register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=46, stage="extra-a", runner_config="1-gpu-small")
+register_npu_ci(est_time=90, suite="extra-b-test-1-npu-a3")
 
 PROMPTS = ["t3 t4", "t5 t6 t7 t8 t9", " ".join(["t10", "t11"] * 24)]
 
@@ -103,6 +105,7 @@ class TestNemotron3Embedding(CustomTestCase):
         finally:
             engine.shutdown()
 
+    @unittest.skipIf(is_npu(), "torch_native float32 path is validated on GPU")
     def test_fp32_torch_native_matches_hf(self):
         def assert_close(actual, expected):
             torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
@@ -115,8 +118,8 @@ class TestNemotron3Embedding(CustomTestCase):
             )
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
-        "requires a GPU with bf16 support",
+        is_npu() or (torch.cuda.is_available() and torch.cuda.is_bf16_supported()),
+        "requires a GPU or Ascend NPU with bf16 support",
     )
     def test_bf16_default_backend_matches_hf(self):
         def assert_close(actual, expected):
@@ -124,6 +127,16 @@ class TestNemotron3Embedding(CustomTestCase):
             self.assertGreaterEqual(cosine, 0.999)
 
         self._check(dtype="bfloat16", engine_kwargs={}, assert_close=assert_close)
+
+    @unittest.skipUnless(is_npu(), "requires Ascend NPU")
+    def test_bf16_npu_fia_matches_hf(self):
+        def assert_close(actual, expected):
+            cosine = F.cosine_similarity(actual, expected, dim=0).item()
+            self.assertGreaterEqual(cosine, 0.999)
+            self.assertAlmostEqual(actual.norm(p=2).item(), 1.0, places=3)
+
+        with patch.dict(os.environ, {"ASCEND_USE_FIA": "1"}):
+            self._check(dtype="bfloat16", engine_kwargs={}, assert_close=assert_close)
 
 
 if __name__ == "__main__":
