@@ -5673,6 +5673,10 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+        for layer in self.model.layers:
+            engram = getattr(layer, "engram", None)
+            if engram is not None:
+                engram.refresh_fused_gate_weight()
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
@@ -5706,6 +5710,37 @@ class DeepseekV4ForCausalLM(
             _hip.prepare_fused_wo_b(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
+
+        if _is_npu:
+            # Resolve the cached gate weights and compile the TileLang gate
+            # kernel once per unique config before graph capture.
+            seen_engram_keys = set()
+            engram_prewarmed = False
+            for module in self.modules():
+                engram = getattr(module, "engram", None)
+                if engram is None:
+                    continue
+                key = (
+                    int(engram.q_weight.shape[-1]),
+                    engram.image_token_id is not None,
+                    engram.eps,
+                    engram.clamp_value,
+                )
+                if key not in seen_engram_keys:
+                    if engram.prewarm_tilelang_gate():
+                        seen_engram_keys.add(key)
+                        engram_prewarmed = True
+                elif engram_prewarmed:
+                    engram.fused_gate_weight()
+            if engram_prewarmed:
+                torch.npu.synchronize()
+                torch.npu.empty_cache()
+                if (
+                    torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                    and get_parallel().tp_size > 1
+                ):
+                    get_parallel().tp_group.barrier()
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
