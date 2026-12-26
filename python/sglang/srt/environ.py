@@ -1929,6 +1929,8 @@ class Envs:
     # with index_select.
     SGLANG_OPT_H77_EXTEND_ARGMAX = EnvBool(False)
     SGLANG_OPT_H77_SEED_INDEX_SELECT = EnvBool(False)
+    # H77: DSA target backend owns a QLEN_ONLY (unread) verify mask -> build_chain_tree.
+    SGLANG_OPT_H77_DSA_CHAIN_TREE = EnvBool(False)
     SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints

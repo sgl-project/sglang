@@ -898,6 +898,11 @@ class DeepseekSparseAttnBackend(
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
+        # H77 (SGLANG_OPT_H77_DSA_CHAIN_TREE, from #57324's DSA_CHAIN_VERIFY_TREE).
+        self._h77_is_draft = model_runner.is_draft_worker
+        self._h77_skip_prefill = skip_prefill
+        self._h77_context_len = model_runner.model_config.context_len
+        self._h77_verify_mask = None
         self.dsa_shards_index_k = dsa_shards_index_k()
         if model_runner.is_draft_worker and not dsa_draft_shards_under_dcp(
             model_runner.model_config.hf_config, get_parallel().attn_dcp_size
@@ -2334,6 +2339,33 @@ class DeepseekSparseAttnBackend(
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+        self._h77_verify_mask = self._h77_unread_verify_mask(max_bs)
+
+    def _h77_unread_verify_mask(self, max_bs: int):
+        """H77 (SGLANG_OPT_H77_DSA_CHAIN_TREE, port of #57324 DSA_CHAIN_VERIFY_TREE): a
+        QLEN_ONLY verify mask the DSA verify never reads (sparse MLA and the indexer mask
+        the verify rows by position; KDA is causal per row), so a topk-1 chain builds its
+        verify inputs with the one-launch build_chain_tree instead of the FULL_MASK
+        cat + fills + build_tree_kernel_efficient over a bs x context mask."""
+        if not envs.SGLANG_OPT_H77_DSA_CHAIN_TREE.get():
+            return None
+        if (get_spec().speculative_eagle_topk or 0) > 1:
+            return None
+        from sglang.srt.layers.attention.verify_mask import maybe_create_verify_mask
+
+        return maybe_create_verify_mask(
+            is_draft_runner=self._h77_is_draft,
+            skip_prefill=self._h77_skip_prefill,
+            max_bs=max_bs,
+            max_kv_len=self._h77_context_len,
+            num_draft_tokens=get_spec().speculative_num_draft_tokens,
+            device=self.device,
+            is_read=False,
+        )
+
+    @property
+    def verify_mask(self):
+        return getattr(self, "_h77_verify_mask", None)
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
