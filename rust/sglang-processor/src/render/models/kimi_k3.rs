@@ -7,9 +7,11 @@ use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, pydantic_bool, tool_arguments,
+    continues_final_message, engine_message, tool_arguments, validate_tool_call_names,
 };
 use super::schema_types::normalize_json_schema_types;
+use super::template_context::prints_unlike_python;
+use crate::chat_protocol::pydantic_bool;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -207,6 +209,7 @@ pub(crate) fn render(
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
 fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+    validate_tool_call_names(&message)?;
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
         if parts.iter().any(|part| {
@@ -261,21 +264,6 @@ fn neutralize(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(neutralize),
         Value::Object(fields) => fields.values_mut().for_each(neutralize),
         _ => {}
-    }
-}
-
-/// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
-/// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
-/// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
-fn prints_unlike_python(value: &Value) -> bool {
-    match value {
-        Value::Number(number) => number.as_f64().is_some_and(|f| {
-            let positive_zero = f == 0.0 && f.is_sign_positive();
-            number.is_f64() && !positive_zero && !(1e-4..1e16).contains(&f.abs())
-        }),
-        Value::Array(items) => items.iter().any(prints_unlike_python),
-        Value::Object(fields) => fields.values().any(prints_unlike_python),
-        _ => false,
     }
 }
 
@@ -392,6 +380,7 @@ impl OAIChatLikeRequest for KimiRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::{ChatFormatter, TemplateError};
 
     fn sample_tool(name: &str) -> Value {
         json!({
@@ -432,5 +421,91 @@ mod tests {
         assert!(text.contains("\"name\":\"write_audit_log\""));
         assert!(!text.contains("\"name\":\"get_weather\""));
         assert!(text.contains("`tool_choice=required`"));
+    }
+
+    #[test]
+    fn assistant_reasoning_alias_reaches_kimi_k3_renderer() {
+        let defaults = HashMap::new();
+        let with_alias = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Answer", "reasoning": "Plan"},
+                {"role": "user", "content": "Follow up"},
+            ]
+        });
+        let with_canonical = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Answer", "reasoning_content": "Plan"},
+                {"role": "user", "content": "Follow up"},
+            ]
+        });
+        let alias_prompt = ChatFormatter::KimiK3
+            .render_request(with_alias, &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        let canonical_prompt = ChatFormatter::KimiK3
+            .render_request(with_canonical, &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(alias_prompt, canonical_prompt);
+        assert!(
+            alias_prompt.contains("<|open|>think<|sep|>Plan<|close|>think<|sep|>"),
+            "unexpected Kimi-K3 prompt: {alias_prompt}"
+        );
+
+        let precedence = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {
+                    "role": "assistant",
+                    "content": "Answer",
+                    "reasoning_content": "Plan",
+                    "reasoning": "Ignored",
+                },
+                {"role": "user", "content": "Follow up"},
+            ]
+        });
+        let precedence_prompt = ChatFormatter::KimiK3
+            .render_request(precedence, &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(precedence_prompt, canonical_prompt);
+        assert!(!precedence_prompt.contains("Ignored"));
+    }
+
+    #[test]
+    fn assistant_tool_call_requires_non_empty_function_name() {
+        let defaults = HashMap::new();
+        for function in [
+            json!({"arguments": "{}"}),
+            json!({"name": "", "arguments": "{}"}),
+        ] {
+            let request = json!({
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"id": "c1", "type": "function", "function": function}],
+                    },
+                    {"role": "user", "content": "Next"},
+                ]
+            });
+            let err = ChatFormatter::KimiK3
+                .render_request(request, &defaults)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TemplateError::Renderer { ref message }
+                        if message.contains("'function.name' is required")
+                ),
+                "expected missing function.name error, got {err:?}"
+            );
+        }
     }
 }
