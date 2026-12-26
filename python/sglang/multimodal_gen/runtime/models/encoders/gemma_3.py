@@ -9,6 +9,14 @@ from typing import Any, Iterable, Optional, Set, Tuple
 import torch
 from torch import nn
 
+from sglang.kernels.ops.diffusion.norm.gemma3_rmsnorm_rope_jit import (
+    can_use_gemma3_post_norm_add_pre_norm_bitexact,
+    can_use_gemma3_qk_rmsnorm_rope_256_bitexact,
+    can_use_gemma3_rmsnorm_bitexact,
+    gemma3_post_norm_add_pre_norm_bitexact,
+    gemma3_qk_rmsnorm_rope_256_bitexact,
+    gemma3_rmsnorm_bitexact,
+)
 from sglang.multimodal_gen.configs.models.encoders.base import BaseEncoderOutput
 from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_conditioning
@@ -69,6 +77,24 @@ def _load_with_shard_id(
     )
 
 
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(module._forward_hooks or module._forward_pre_hooks)
+
+
+def _compute_shared_left_pad_len(attention_mask: torch.Tensor | None) -> int:
+    """Return leading all-zero left-padding column count shared across batch."""
+    if (
+        attention_mask is None
+        or attention_mask.dim() != 2
+        or attention_mask.shape[1] <= 1
+    ):
+        return 0
+    valid_any = attention_mask.bool().any(dim=0)
+    if not bool(valid_any.any().item()):
+        return 0
+    return int(valid_any.to(torch.int64).argmax().item())
+
+
 class Gemma3RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -79,6 +105,8 @@ class Gemma3RMSNorm(nn.Module):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self, x):
+        if can_use_gemma3_rmsnorm_bitexact(x, self.weight):
+            return gemma3_rmsnorm_bitexact(x, self.weight, self.eps)
         output = self._norm(x.float())
         output = output * (1.0 + self.weight.float())
         return output.type_as(x)
@@ -243,6 +271,12 @@ class Gemma3Attention(nn.Module):
             self.sliding_window = None
             self.window_size = (-1, -1)
 
+        self._rope_cache_key = (
+            self.is_sliding,
+            self.rope_theta,
+            self.head_dim,
+            repr(rope_scaling),
+        )
         self.rotary_pos_emb = get_rope(
             self.head_dim,
             rotary_dim=self.head_dim,
@@ -284,51 +318,102 @@ class Gemma3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        *,
+        precomputed_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        precomputed_attn_mask: torch.Tensor | None = None,
+        use_causal_sdpa: bool = False,
+        use_enable_gqa: bool = False,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        batch_size, seq_len, _ = qkv.shape
 
-        batch_size, seq_len, _ = q.shape
-        q = q.view(batch_size, seq_len, self.num_heads, self.head_dim)
-        k = k.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-        v = v.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+        if (
+            precomputed_cos_sin is not None
+            and not _has_hooks(self.q_norm)
+            and not _has_hooks(self.k_norm)
+            and self.q_norm.eps == self.k_norm.eps
+            and can_use_gemma3_qk_rmsnorm_rope_256_bitexact(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                precomputed_cos_sin[0],
+                precomputed_cos_sin[1],
+                self.num_heads,
+                self.num_kv_heads,
+            )
+        ):
+            cos, sin = precomputed_cos_sin
+            q, k = gemma3_qk_rmsnorm_rope_256_bitexact(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos,
+                sin,
+                self.num_heads,
+                self.num_kv_heads,
+                self.q_norm.eps,
+            )
+            v = qkv[..., self.q_size + self.kv_size :].view(
+                batch_size, seq_len, self.num_kv_heads, self.head_dim
+            )
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q = q.view(batch_size, seq_len, self.num_heads, self.head_dim)
+            k = k.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+            v = v.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
 
-        # Apply QK Norm
-        q = self.q_norm(q)
-        k = self.k_norm(k)
+            # Apply QK Norm
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
-        # Apply RoPE
-        q, k = self._apply_rotary_pos_emb(positions, q, k)
-        q = q.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
-        k = k.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+            # Apply RoPE
+            if precomputed_cos_sin is not None:
+                cos, sin = precomputed_cos_sin
+                q = q * cos + _rotate_half(q) * sin
+                k = k * cos + _rotate_half(k) * sin
+            else:
+                q, k = self._apply_rotary_pos_emb(positions, q, k)
+                q = q.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+                k = k.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
 
         # TODO(FlamingoPg): Support LocalAttention
         query = q.transpose(1, 2)
         key = k.transpose(1, 2)
         value = v.transpose(1, 2)
 
-        attn_mask = torch.ones(
-            (seq_len, seq_len),
-            device=hidden_states.device,
-            dtype=torch.bool,
-        )
-        causal = torch.triu(
-            torch.ones(
-                (seq_len, seq_len), device=hidden_states.device, dtype=torch.bool
-            ),
-            diagonal=1,
-        )
-        attn_mask = attn_mask.masked_fill(causal, False)
-        if self.is_sliding and self.sliding_window is not None:
-            idx = torch.arange(seq_len, device=hidden_states.device)
-            dist = idx[:, None] - idx[None, :]
-            too_far = dist > self.sliding_window
-            attn_mask = attn_mask.masked_fill(too_far, False)
+        if use_causal_sdpa:
+            attn_mask = None
+            is_causal = True
+        elif precomputed_attn_mask is not None:
+            attn_mask = precomputed_attn_mask
+            is_causal = False
+        else:
+            attn_mask = torch.ones(
+                (seq_len, seq_len),
+                device=hidden_states.device,
+                dtype=torch.bool,
+            )
+            causal = torch.triu(
+                torch.ones(
+                    (seq_len, seq_len), device=hidden_states.device, dtype=torch.bool
+                ),
+                diagonal=1,
+            )
+            attn_mask = attn_mask.masked_fill(causal, False)
+            if self.is_sliding and self.sliding_window is not None:
+                idx = torch.arange(seq_len, device=hidden_states.device)
+                dist = idx[:, None] - idx[None, :]
+                too_far = dist > self.sliding_window
+                attn_mask = attn_mask.masked_fill(too_far, False)
 
-        attn_mask = attn_mask[None, None, :, :].expand(batch_size, 1, seq_len, seq_len)
-        attn_mask = attn_mask & attention_mask.to(torch.bool)[:, None, None, :]
+            attn_mask = attn_mask[None, None, :, :].expand(
+                batch_size, 1, seq_len, seq_len
+            )
+            attn_mask = attn_mask & attention_mask.to(torch.bool)[:, None, None, :]
+            is_causal = False
 
-        if query.shape[1] != key.shape[1]:
+        use_gqa = use_enable_gqa and query.shape[1] != key.shape[1]
+        if not use_gqa and query.shape[1] != key.shape[1]:
             num_key_value_groups = query.shape[1] // key.shape[1]
             key = key[:, :, None, :, :].expand(
                 batch_size, key.shape[1], num_key_value_groups, seq_len, self.head_dim
@@ -349,8 +434,9 @@ class Gemma3Attention(nn.Module):
             value,
             attn_mask=attn_mask,
             dropout_p=0.0,
-            is_causal=False,
+            is_causal=is_causal,
             scale=self.scaling,
+            enable_gqa=use_gqa,
         )
         attn_output = attn_output.transpose(1, 2)
 
@@ -405,13 +491,20 @@ class Gemma3DecoderLayer(nn.Module):
             config.text_config.hidden_size, eps=config.text_config.rms_norm_eps
         )
 
-    def forward(
+    def _forward_core(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         attention_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        precomputed_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        precomputed_attn_mask: torch.Tensor | None = None,
+        use_causal_sdpa: bool = False,
+        use_enable_gqa: bool = False,
+        pre_normed_input: torch.Tensor | None = None,
+        next_norm: Gemma3RMSNorm | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Self Attention
         # Gemma3 uses "sandwich norm":
         # x = x + norm(attn(norm(x)))
@@ -420,26 +513,96 @@ class Gemma3DecoderLayer(nn.Module):
         if residual is not None:
             hidden_states = hidden_states + residual
             residual = None
+            pre_normed_input = None
 
         residual_input = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        if pre_normed_input is not None:
+            hidden_states = pre_normed_input
+        else:
+            hidden_states = self.input_layernorm(hidden_states)
 
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
             attention_mask=attention_mask,
+            precomputed_cos_sin=precomputed_cos_sin,
+            precomputed_attn_mask=precomputed_attn_mask,
+            use_causal_sdpa=use_causal_sdpa,
+            use_enable_gqa=use_enable_gqa,
         )
 
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual_input + hidden_states
+        if (
+            not _has_hooks(self.post_attention_layernorm)
+            and not _has_hooks(self.pre_feedforward_layernorm)
+            and self.post_attention_layernorm.eps == self.pre_feedforward_layernorm.eps
+            and can_use_gemma3_post_norm_add_pre_norm_bitexact(
+                hidden_states,
+                residual_input,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+            )
+        ):
+            residual_mlp, hidden_states = gemma3_post_norm_add_pre_norm_bitexact(
+                hidden_states,
+                residual_input,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_layernorm.eps,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = residual_input + hidden_states
+            residual_mlp = hidden_states
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
 
         # MLP
-        residual_mlp = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
+        if (
+            next_norm is not None
+            and not _has_hooks(self.post_feedforward_layernorm)
+            and not _has_hooks(next_norm)
+            and self.post_feedforward_layernorm.eps == next_norm.eps
+            and can_use_gemma3_post_norm_add_pre_norm_bitexact(
+                hidden_states,
+                residual_mlp,
+                self.post_feedforward_layernorm.weight,
+                next_norm.weight,
+            )
+        ):
+            return gemma3_post_norm_add_pre_norm_bitexact(
+                hidden_states,
+                residual_mlp,
+                self.post_feedforward_layernorm.weight,
+                next_norm.weight,
+                self.post_feedforward_layernorm.eps,
+            )
+
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = residual_mlp + hidden_states
+        return hidden_states, None
 
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        attention_mask: torch.Tensor | None = None,
+        *,
+        precomputed_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        precomputed_attn_mask: torch.Tensor | None = None,
+        use_causal_sdpa: bool = False,
+        use_enable_gqa: bool = False,
+    ) -> tuple[torch.Tensor, None]:
+        hidden_states, _ = self._forward_core(
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=residual,
+            attention_mask=attention_mask,
+            precomputed_cos_sin=precomputed_cos_sin,
+            precomputed_attn_mask=precomputed_attn_mask,
+            use_causal_sdpa=use_causal_sdpa,
+            use_enable_gqa=use_enable_gqa,
+        )
         return hidden_states, None
 
 
@@ -537,6 +700,29 @@ class Gemma3TextModel(nn.Module):
         out = self.embed_tokens(input_ids)
         return out * torch.tensor(self.embed_scale, device=out.device, dtype=out.dtype)
 
+    def _build_shared_attention_masks(
+        self,
+        batch_size: int,
+        seq_len: int,
+        attention_mask: torch.Tensor | None,
+        device: torch.device,
+        *,
+        allow_causal_fastpath: bool = False,
+    ) -> tuple[bool, torch.Tensor | None, dict[int, torch.Tensor]]:
+        all_valid = attention_mask is None or bool(attention_mask.bool().all().item())
+        if all_valid and allow_causal_fastpath:
+            return True, None, {}
+        causal_base = torch.tril(
+            torch.ones((seq_len, seq_len), device=device, dtype=torch.bool)
+        )
+        full_mask = causal_base[None, None, :, :].expand(
+            batch_size, 1, seq_len, seq_len
+        )
+        if not all_valid and attention_mask is not None:
+            key_mask = attention_mask.to(torch.bool)[:, None, None, :]
+            full_mask = full_mask & key_mask
+        return all_valid, full_mask, {}
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -544,6 +730,7 @@ class Gemma3TextModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         output_hidden_states: bool | None = None,
+        allow_lossless: bool = False,
         **kwargs,
     ) -> BaseEncoderOutput:
         output_hidden_states = (
@@ -558,26 +745,140 @@ class Gemma3TextModel(nn.Module):
             hidden_states = self.get_input_embeddings(input_ids)
 
         residual = None
+        batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
 
         if position_ids is None:
             position_ids = torch.arange(
-                0, hidden_states.shape[1], device=hidden_states.device
+                0, seq_len, device=hidden_states.device
             ).unsqueeze(0)
 
-        all_hidden_states: tuple[Any, ...] | None = () if output_hidden_states else None
+        fast_active = (
+            hidden_states.is_cuda
+            and torch.version.hip is None
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        )
+        rope_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+        all_valid = False
+        full_mask: torch.Tensor | None = None
+        sliding_masks: dict[int, torch.Tensor] = {}
+        if fast_active:
+            all_valid, full_mask, sliding_masks = self._build_shared_attention_masks(
+                batch_size,
+                seq_len,
+                attention_mask,
+                hidden_states.device,
+                allow_causal_fastpath=allow_lossless,
+            )
+            pos_rows = position_ids.shape[0]
+            pos_flat = position_ids.flatten().to(dtype=torch.long)
 
-        for layer in self.layers:
+        all_hidden_states: tuple[Any, ...] | None = () if output_hidden_states else None
+        pre_normed: torch.Tensor | None = None
+        num_layers = len(self.layers)
+
+        for idx, layer in enumerate(self.layers):
             if all_hidden_states is not None:
                 all_hidden_states += (hidden_states,)
 
-            hidden_states, residual = layer(
-                position_ids,
-                hidden_states,
-                residual,
-                attention_mask=attention_mask,
-            )
+            if fast_active:
+                attn = layer.self_attn
+                rkey = attn._rope_cache_key
+                cos_sin = rope_cache.get(rkey)
+                if cos_sin is None:
+                    cache_dev = attn.rotary_pos_emb.cos_sin_cache.device
+                    cs = attn.rotary_pos_emb.cos_sin_cache.index_select(
+                        0, pos_flat.to(device=cache_dev)
+                    )
+                    c_half, s_half = cs.chunk(2, dim=-1)
+                    cos = (
+                        torch.cat((c_half, c_half), dim=-1)
+                        .to(device=hidden_states.device, dtype=hidden_states.dtype)
+                        .view(pos_rows, seq_len, 1, attn.head_dim)
+                        .contiguous()
+                    )
+                    sin = (
+                        torch.cat((s_half, s_half), dim=-1)
+                        .to(device=hidden_states.device, dtype=hidden_states.dtype)
+                        .view(pos_rows, seq_len, 1, attn.head_dim)
+                        .contiguous()
+                    )
+                    cos_sin = (cos, sin)
+                    rope_cache[rkey] = cos_sin
 
-        hidden_states = self.norm(hidden_states)
+                needs_sliding = (
+                    attn.is_sliding
+                    and attn.sliding_window is not None
+                    and seq_len > attn.sliding_window
+                )
+                if allow_lossless and all_valid and not needs_sliding:
+                    layer_mask = None
+                    layer_causal = True
+                elif not needs_sliding:
+                    layer_mask = full_mask
+                    layer_causal = False
+                else:
+                    sw = int(attn.sliding_window)
+                    layer_mask = sliding_masks.get(sw)
+                    if layer_mask is None:
+                        idx_t = torch.arange(seq_len, device=hidden_states.device)
+                        dist = idx_t[:, None] - idx_t[None, :]
+                        sm = (dist >= 0) & (dist <= sw)
+                        sm = sm[None, None, :, :].expand(
+                            batch_size, 1, seq_len, seq_len
+                        )
+                        if not all_valid and attention_mask is not None:
+                            sm = sm & attention_mask.to(torch.bool)[:, None, None, :]
+                        sliding_masks[sw] = sm
+                        layer_mask = sm
+                    layer_causal = False
+
+                if not _has_hooks(layer):
+                    next_norm: Gemma3RMSNorm | None = None
+                    if idx + 1 < num_layers:
+                        next_layer = self.layers[idx + 1]
+                        if not _has_hooks(next_layer):
+                            next_norm = next_layer.input_layernorm
+                    elif not _has_hooks(self.norm):
+                        next_norm = self.norm
+                    hidden_states, pre_normed = layer._forward_core(
+                        position_ids,
+                        hidden_states,
+                        residual,
+                        attention_mask=attention_mask,
+                        precomputed_cos_sin=cos_sin,
+                        precomputed_attn_mask=layer_mask,
+                        use_causal_sdpa=layer_causal,
+                        use_enable_gqa=True,
+                        pre_normed_input=pre_normed,
+                        next_norm=next_norm,
+                    )
+                    residual = None
+                else:
+                    pre_normed = None
+                    hidden_states, residual = layer(
+                        position_ids,
+                        hidden_states,
+                        residual,
+                        attention_mask=attention_mask,
+                        precomputed_cos_sin=cos_sin,
+                        precomputed_attn_mask=layer_mask,
+                        use_causal_sdpa=layer_causal,
+                        use_enable_gqa=True,
+                    )
+            else:
+                pre_normed = None
+                hidden_states, residual = layer(
+                    position_ids,
+                    hidden_states,
+                    residual,
+                    attention_mask=attention_mask,
+                )
+
+        if pre_normed is not None:
+            hidden_states = pre_normed
+        else:
+            hidden_states = self.norm(hidden_states)
 
         if all_hidden_states is not None:
             all_hidden_states += (hidden_states,)
@@ -650,6 +951,7 @@ class Gemma3ForConditionalGeneration(
     # HF source keys back into our nested namespace when transferring weights.
     layerwise_offload_dit_group_enabled = False
     layer_names = ["language_model.layers"]
+    supports_cfg_batch_encode = True
 
     param_names_mapping = {
         r"^(vision_tower\.)(embeddings|encoder|post_layernorm|head)\.": r"\1vision_model.\2.",
@@ -708,8 +1010,38 @@ class Gemma3ForConditionalGeneration(
         self,
         input_ids: torch.LongTensor,
         pixel_values: torch.FloatTensor | None = None,
+        compact_left_padding: bool = False,
+        allow_lossless: bool = False,
         **kwargs,
     ):
+        pad_len = 0
+        if (
+            compact_left_padding
+            and pixel_values is None
+            and input_ids is not None
+            and kwargs.get("position_ids") is None
+            and kwargs.get("attention_mask") is not None
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and not self.language_model._forward_hooks
+            and not self.language_model._forward_pre_hooks
+        ):
+            pad_len = _compute_shared_left_pad_len(kwargs["attention_mask"])
+            if pad_len > 0:
+                seq_len = input_ids.shape[1]
+                input_ids = input_ids[:, pad_len:]
+                kwargs = dict(kwargs)
+                kwargs["attention_mask"] = kwargs["attention_mask"][:, pad_len:]
+                kwargs["position_ids"] = (
+                    torch.arange(
+                        pad_len, seq_len, device=input_ids.device, dtype=torch.long
+                    )
+                    .unsqueeze(0)
+                    .expand(input_ids.shape[0], -1)
+                )
+
         vocab_size = int(self.language_model.vocab_size)
         image_token_index = int(getattr(self.config, "image_token_index", -1))
         if image_token_index < 0:
@@ -748,9 +1080,15 @@ class Gemma3ForConditionalGeneration(
                 special_image_mask, image_features
             )
 
-        return self.language_model.forward(
-            llm_input_ids, inputs_embeds=inputs_embeds, **kwargs
+        output = self.language_model.forward(
+            llm_input_ids,
+            inputs_embeds=inputs_embeds,
+            allow_lossless=allow_lossless,
+            **kwargs,
         )
+        if pad_len > 0:
+            output.left_pad_len = pad_len
+        return output
 
     @cached_conditioning
     def _encode_image_features(self, pixel_values):

@@ -80,6 +80,7 @@ class BaseEncoderOutput:
     hidden_states: tuple[torch.FloatTensor, ...] | None = None
     attentions: tuple[torch.FloatTensor, ...] | None = None
     attention_mask: torch.Tensor | None = None
+    left_pad_len: int = 0
 
 
 @dataclass
