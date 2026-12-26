@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -28,12 +29,15 @@ AWQ_CONFIG = {
 }
 
 
-def _moe_method(config_cls, config, prefix=PREFIX, num_experts=None, tensors=None):
+def _moe_method(config_cls, config, prefix=PREFIX, num_experts=1, tensors=None):
     quant_config = config_cls.from_config(config)
     if tensors is not None:
         quant_config.set_checkpoint_tensor_names(tensors)
     layer = mock.MagicMock(spec=FusedMoE)
     layer.num_experts = num_experts
+    layer.moe_runner_config = SimpleNamespace(
+        num_experts=num_experts, num_fused_shared_experts=None
+    )
     return quant_config.get_quant_method(layer, prefix)
 
 
