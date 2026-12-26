@@ -409,15 +409,5 @@ class TestExpertWeightAdapter(CustomTestCase):
         make_view.assert_called_once_with(weight, layout)
 
 
-class TestPrewarmEplbCommunication(CustomTestCase):
-    def test_async_runtime_owns_migration_warmup(self):
-        with (
-            patch("sglang.srt.runtime_context.get_exec") as get_exec,
-            patch("sglang.srt.runtime_context.get_parallel") as get_parallel,
-        ):
-            get_exec.return_value.moe.eplb_async_rebalance = True
-            transport.prewarm_eplb_communication()
-        get_parallel.assert_not_called()
-
 if __name__ == "__main__":
     unittest.main()

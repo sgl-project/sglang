@@ -24,6 +24,71 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+def _cpu_recorder(slots=4, steps=1, *, layers=1, device="cpu", group=None):
+    from sglang.srt.eplb import expert_distribution as distribution
+    from sglang.srt.hardware_backend.npu.eplb.manager import AsyncEplbRecorder
+
+    layout = torch.arange(slots).expand(layers, -1).clone()
+    metadata = SimpleNamespace(
+        num_layers=layers,
+        num_physical_experts=slots,
+        num_logical_experts=slots,
+        physical_to_logical_map_cpu=layout,
+        physical_to_logical_map=layout,
+    )
+    with (
+        patch.object(distribution, "get_eplb_group", return_value=group),
+        patch.object(distribution, "get_exec") as config,
+        patch.object(distribution, "get_device_namespace") as namespace,
+        patch.object(distribution, "reports_expert_balancedness", return_value=False),
+        patch.object(distribution._SinglePassGatherer, "init_new"),
+    ):
+        config.return_value.moe.expert_distribution_recorder_buffer_size = steps
+        namespace.return_value.device = device
+        return AsyncEplbRecorder(metadata, rank=0)
+
+
+def _cpu_runtime(*, all_to_all=False):
+    """Use real staging and routing buffers, substituting only the NPU bindings."""
+    from contextlib import nullcontext
+
+    from sglang.srt.eplb.expert_location import ExpertLocationMetadata
+    from sglang.srt.hardware_backend.npu.eplb import runtime
+    from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION
+
+    physical = torch.arange(32).view(1, 32)
+    replicas = torch.nn.functional.pad(physical.unsqueeze(-1), (0, 31), value=-1)
+    metadata = ExpertLocationMetadata(
+        physical,
+        physical,
+        replicas,
+        replicas,
+        torch.ones_like(physical),
+        ep_size=8,
+        logical_to_rank_dispatch_physical_map=physical,
+    )
+    fields = [torch.zeros(4, 8, dtype=torch.uint8) for _ in range(2)]
+    with (
+        patch.object(runtime, "_ExpertWeightAdapter") as adapter,
+        patch.object(torch, "npu", create=True) as npu,
+        patch.object(torch, "get_device_module") as device,
+    ):
+        adapter.return_value.make_weight_views.return_value = fields
+        adapter.return_value.create_temp_buffers.return_value = [
+            torch.empty_like(w) for w in fields
+        ]
+        npu.get_soc_version.return_value = ASCEND_950_SOC_VERSION if all_to_all else 250
+        device.return_value.stream.return_value = nullcontext()
+        return runtime.NpuEplbRuntime(
+            {0: fields},
+            metadata,
+            PlanningSpec(32, 4, None, 1, EplbAlgorithm.deepseek, "static"),
+            rank=1,
+            world_size=8,
+            ranks_per_node=8,
+        )
+
+
 class TestEplbControl(unittest.TestCase):
     def test_gathered_vote_reuses_rows_and_broadcasts_mismatch(self):
         group = Mock()
@@ -990,20 +1055,9 @@ class TestBoundedEplbStaging(unittest.TestCase):
         self.assertTrue(torch.equal(packed.send_buffer, torch.cat(fields, 1)))
 
     def test_dump_across_repeated_installs_and_ring_wrap(self):
-        from sglang.srt.hardware_backend.npu.eplb import manager
-
-        acc = object.__new__(manager._AsyncStatAccumulator)
-        buffer = manager._CircularBuffer((1, 3), 3, torch.int32, "cpu")
-        acc._global_physical_count_of_buffered_step = buffer
-        layout = torch.tensor([[0, 1, 2]])
-        acc._expert_location_metadata = SimpleNamespace(
-            physical_to_logical_map_cpu=layout,
-            physical_to_logical_map=layout,
-            num_layers=1,
-            num_logical_experts=3,
-        )
-        acc._previous_layouts = []
-        acc.window_samples = 0
+        acc = _cpu_recorder(3, 3)._accumulator
+        buffer = acc._global_physical_count_of_buffered_step
+        layout = acc._expert_location_metadata.physical_to_logical_map_cpu
         for i in range(4):
             buffer.append(torch.tensor([[i + 1, 0, 0]], dtype=torch.int32))
             acc.window_samples += 1
@@ -1031,21 +1085,10 @@ class TestAsyncEplbTransport(unittest.TestCase):
         self.assertFalse(transport._prefer_exchange(peers, 8))
 
     def test_rotation_warmup_does_not_skip_the_placement_broadcast(self):
-        from contextlib import nullcontext
-
         from sglang.srt.hardware_backend.npu.eplb import runtime
 
-        worker = runtime.NpuEplbRuntime.__new__(runtime.NpuEplbRuntime)
-        worker.rank = 1
-        worker.device_module = Mock()
-        worker.device_module.stream.return_value = nullcontext()
-        worker._migration_stream = object()
-        worker.metadata = Mock()
-        worker.plan_group = worker._plan_buffer = None
-        worker._rotation_buffers = runtime.RotationBuffers.create(
-            [torch.zeros(4, 8, dtype=torch.uint8) for _ in range(2)]
-        )
-        worker._warm_rotation = True
+        worker = _cpu_runtime()
+        worker.plan_group = None
         with (
             patch.object(
                 runtime, "broadcast_placement", return_value=None
@@ -1604,15 +1647,21 @@ class TestAsyncEplbTransport(unittest.TestCase):
     def test_snapshot_reuses_a_warmed_group(self):
         from sglang.srt.hardware_backend.npu.eplb import runtime
 
+        # The early, synchronous warmup must leave TP alone. Only the
+        # runtime knows whether the statistics group needs a separate probe.
+        with (
+            patch("sglang.srt.runtime_context.get_exec") as get_exec,
+            patch("sglang.srt.runtime_context.get_parallel") as get_parallel,
+        ):
+            get_exec.return_value.moe.eplb_async_rebalance = True
+            transport.prewarm_eplb_communication()
+            get_parallel.assert_not_called()
+
         plan, migration, tp = object(), object(), object()
         send = torch.arange(64, dtype=torch.uint8)
         for probe in (None, torch.zeros(1, dtype=torch.int32)):
-            worker = object.__new__(runtime.NpuEplbRuntime)
-            worker.use_all_to_all = probe is not None
-            worker.use_grouped_p2p = probe is None
-            worker.world_size = 8
+            worker = _cpu_runtime(all_to_all=probe is not None)
             recv = torch.empty(7, 64, dtype=torch.uint8)
-            worker.spec = SimpleNamespace(source_groups=8)
             with (
                 self.subTest(warm_tp=probe is not None),
                 patch.object(
@@ -1658,7 +1707,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 else:
                     reduce.assert_called_once_with(probe, group=tp)
                     self.assertIs(worker.snapshot_group, tp)
-                worker.spec.source_groups = 0
+                worker.spec = PlanningSpec(32, 4, None, 1, EplbAlgorithm.deepseek)
                 to_root.reset_mock()
                 gather.reset_mock()
                 worker.open_transport(None, None, None, probe, (send, recv))
@@ -1682,21 +1731,15 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
 
     def test_migration_discards_window_and_skips_redundant_gatherer_reset(self):
         from sglang.srt.eplb import expert_distribution
-        from sglang.srt.hardware_backend.npu.eplb import manager
 
-        recorder = object.__new__(manager.AsyncEplbRecorder)
-        acc = object.__new__(manager._AsyncStatAccumulator)
-        acc._enable = False
-        acc._pending_buffer = None
-        acc._previous_layouts = [(0, 1, torch.tensor([0, 1]))]
-        acc.window_samples = 1
-        buffer = manager._CircularBuffer((1, 2), 1, torch.int32, "cpu")
+        recorder = _cpu_recorder(2)
+        acc = recorder._accumulator
+        buffer = acc._global_physical_count_of_buffered_step
         buffer.append(torch.ones(1, 2, dtype=torch.int32))
-        acc._global_physical_count_of_buffered_step = buffer
-        recorder._accumulator = acc
+        acc.window_samples = 1
+        recorder.before_layer_install(0)
         recorder._recording = True
-        gatherer = Mock()
-        recorder._single_pass_gatherers = {"main": gatherer}
+        (gatherer,) = recorder._single_pass_gatherers.values()
 
         recorder.reset_after_migration()
         self.assertEqual(acc.window_samples, 0)
@@ -1713,12 +1756,9 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
     def test_manual_reset_preserves_counts_awaiting_snapshot_vote(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
-        accumulator = object.__new__(manager._AsyncStatAccumulator)
-        accumulator._enable = False
-        accumulator._previous_layouts = []
-        buffer = manager._CircularBuffer((1, 4), 1, torch.int32, "cpu")
+        accumulator = _cpu_recorder()._accumulator
+        buffer = accumulator._global_physical_count_of_buffered_step
         buffer.append(torch.ones(1, 4, dtype=torch.int32))
-        accumulator._global_physical_count_of_buffered_step = buffer
         spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
         with patch.multiple(manager.dist, get_rank=Mock(return_value=0), reduce=Mock()):
             pending = accumulator.prepare_rebalance_snapshot(
@@ -1735,15 +1775,11 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
         tp, migration = object(), object()
-        accumulator = object.__new__(manager._AsyncStatAccumulator)
-        accumulator._communication_group = tp
-        accumulator._enable = False
-        accumulator._previous_layouts = []
+        accumulator = _cpu_recorder(steps=2, group=tp)._accumulator
         accumulator.window_samples = 3
-        buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
+        buffer = accumulator._global_physical_count_of_buffered_step
         for index in range(3):
             buffer.append(torch.full((1, 4), index + 1, dtype=torch.int32))
-        accumulator._global_physical_count_of_buffered_step = buffer
         counts = buffer.get_all()
         expected = counts.clone()
         vote = Mock(return_value=(True, False))
@@ -1789,7 +1825,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
     def test_node_histograms_reduce_contributions_from_ranks_on_the_same_node(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
-        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        accumulator = _cpu_recorder(8, 2)._accumulator
         spec = PlanningSpec(8, 2, None, 2, EplbAlgorithm.deepseek)
         counts = torch.full((2, 1, 8), 2**30, dtype=torch.int32)
         with patch.object(manager.dist, "get_world_size", return_value=4):
@@ -1802,17 +1838,15 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
     def test_nonroot_rotates_utilization_history_only_after_global_admission(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
-        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        accumulator = _cpu_recorder()._accumulator
         accumulator._enable = True
         accumulator.window_sizes = (2,)
         accumulator._history = manager._DequeCollection(accumulator.window_sizes)
         accumulator._history.append(0.5)
         accumulator._reset_server_log_history = False
-        accumulator._previous_layouts = []
         accumulator.window_samples = 1
-        buffer = manager._CircularBuffer((1, 4), 1, torch.int32, "cpu")
+        buffer = accumulator._global_physical_count_of_buffered_step
         buffer.append(torch.ones(1, 4, dtype=torch.int32))
-        accumulator._global_physical_count_of_buffered_step = buffer
         spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
         vote = Mock(side_effect=[(False, False), (True, False)])
         args = (spec, lambda _: True, vote, object())
@@ -1843,12 +1877,9 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
 
         spec = PlanningSpec(912, 114, None, 1, EplbAlgorithm.deepseek)
         for rank in (0, 1):
-            accumulator = object.__new__(manager._AsyncStatAccumulator)
-            accumulator._enable = False
-            accumulator._previous_layouts = []
+            accumulator = _cpu_recorder(912, 100, layers=93, device="meta")._accumulator
             accumulator.window_samples = 100
-            buffer = manager._CircularBuffer((93, 912), 100, torch.int32, "meta")
-            accumulator._global_physical_count_of_buffered_step = buffer
+            buffer = accumulator._global_physical_count_of_buffered_step
             group = object()
             with patch.multiple(
                 manager.dist,
@@ -1876,16 +1907,12 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         for gated in (False, True):
             for local_ready in (False, True):
                 with self.subTest(gated=gated, local_ready=local_ready):
-                    accumulator = object.__new__(manager._AsyncStatAccumulator)
+                    accumulator = _cpu_recorder(steps=2)._accumulator
                     accumulator._enable = gated
-                    accumulator._previous_layouts = []
-                    counts = torch.ones(2, 1, 4, dtype=torch.int32)
-                    accumulator._global_physical_count_of_buffered_step = (
-                        SimpleNamespace(
-                            get_all=Mock(return_value=counts), _curr_index=0
-                        )
+                    counts = (
+                        accumulator._global_physical_count_of_buffered_step.get_all()
                     )
-                    accumulator.reset = Mock()
+                    counts.fill_(1)
                     vote = Mock(return_value=(False, False))
                     spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
                     with (
@@ -1918,7 +1945,6 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                         local_ready,
                         False,
                     )
-                    accumulator.reset.assert_not_called()
                     self.assertTrue((counts == 1).all())
 
     def test_rejected_snapshot_discards_the_window_or_fails_closed(self):
@@ -1927,12 +1953,9 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         point = coordinator.ControlPoint
         for reset_failed in (False, True):
             with self.subTest(reset_failed=reset_failed):
-                accumulator = object.__new__(manager._AsyncStatAccumulator)
-                accumulator._enable = False
-                accumulator._previous_layouts = []
-                buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
+                accumulator = _cpu_recorder(steps=2)._accumulator
+                buffer = accumulator._global_physical_count_of_buffered_step
                 buffer.append(torch.ones(1, 4, dtype=torch.int32))
-                accumulator._global_physical_count_of_buffered_step = buffer
                 # Peer preparation failed. All ranks must agree on the reset.
                 vote = Mock(side_effect=[(False, True), (not reset_failed, False)])
                 spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
@@ -2014,6 +2037,27 @@ class TestAsyncEplbPlanExchange(unittest.TestCase):
 
 
 class TestAsyncEplbCoordinator(unittest.TestCase):
+    @staticmethod
+    def _manager(c):
+        from sglang.srt.eplb import eplb_manager
+        from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
+
+        with (
+            patch.object(eplb_manager, "get_exec") as config,
+            patch.object(eplb_manager, "get_global_expert_distribution_recorder"),
+        ):
+            config.return_value.moe.eplb_rebalance_num_iterations = 1
+            config.return_value.moe.expert_distribution_recorder_buffer_size = 1
+            manager = NpuAsyncEPLBManager(
+                model_config=Mock(),
+                get_model=Mock(),
+                get_expert_location_updater=Mock(),
+                get_expert_backup_client=Mock(),
+                get_weight_updater=Mock(),
+            )
+        manager._async_coordinator = c
+        return manager
+
     def test_device_is_bound_on_the_worker_before_the_first_plan(self):
         threads = []
         runtime = Mock()
@@ -2074,11 +2118,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
             with self.subTest(extend=extend):
                 c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
                 self.addCleanup(c.shutdown_worker)
-                mgr = object.__new__(manager.NpuAsyncEPLBManager)
-                mgr._async_coordinator = c
-                mgr._rebalance_disabled_reason = None
-                mgr._rebalance_num_iterations = 1
-                mgr._main_generator = mgr._entrypoint()
+                mgr = self._manager(c)
                 finish = Mock(return_value=None)
                 with patch.object(
                     manager, "get_global_expert_distribution_recorder"
@@ -2088,13 +2128,14 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
                         True, False, finish
                     )
                     c.observe_dp_votes([list(c.dp_vote())] * 2)
-                    mgr._advanced_before_forward = False
                     mgr.on_forward_pass_end()
                     mgr.on_forward_pass_end()
+                    self.assertEqual(c.phase, coordinator.Phase.SNAPSHOT)
                     finish.assert_not_called()
                     local = list(c.dp_vote())
                     c.observe_dp_votes([local, [*local[:3], 0, 0]])
                     mgr.on_forward_pass_start(is_extend_in_batch=extend)
+                    self.assertEqual(c.phase, coordinator.Phase.IDLE)
                     finish.assert_called_once_with(False, False)
                     mgr.on_forward_pass_end()
                     prepare.assert_called_once()
@@ -2260,11 +2301,8 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         self.assertEqual(c.phase, coordinator.Phase.DISABLED)
 
     def test_consume_ready_vote_before_forward_without_double_advance(self):
-        from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
-
         c = self._staging()
-        manager = NpuAsyncEPLBManager.__new__(NpuAsyncEPLBManager)
-        manager._async_coordinator = c
+        manager = self._manager(c)
         events = []
 
         def steps():
@@ -2285,24 +2323,18 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         self.assertEqual(events, [True, "next"])
 
     def test_extend_consumes_scheduler_vote_after_forward(self):
-        from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
-
         c = self._staging()
-        manager = NpuAsyncEPLBManager.__new__(NpuAsyncEPLBManager)
-        manager._async_coordinator = c
+        manager = self._manager(c)
         manager._main_generator = (c.poll() for _ in range(1))
         c.observe_dp_votes([list(c.dp_vote())] * 2)
         manager.on_forward_pass_start(is_extend_in_batch=True)
-        c.runtime.install.assert_not_called()
+        self.assertEqual(c.layers_installed, 0)
         manager.on_forward_pass_end()
-        c.runtime.install.assert_called_once()
+        self.assertEqual(c.layers_installed, 1)
         c._control.vote.assert_not_called()
 
     def test_prefetch_rejects_a_wrong_step_and_drops_on_drain(self):
-        from sglang.srt.hardware_backend.npu.eplb.runtime import NpuEplbRuntime
-
-        worker = NpuEplbRuntime.__new__(NpuEplbRuntime)
-        worker._migration_stream, worker._owner_stream = Mock(), Mock()
+        worker = _cpu_runtime()
         write = Mock()
         worker._prefetched = (9, write)
         with self.assertRaisesRegex(RuntimeError, "prefetch"):
@@ -2339,7 +2371,6 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         c.runtime.install.assert_called_once_with(7, writeback)
 
     def test_normal_dispatch_waits_for_enqueue_but_not_device_completion(self):
-        from sglang.srt.hardware_backend.npu.eplb import manager as npu_manager
         from sglang.srt.layers.moe.utils import DeepEPMode
 
         c = self._staging(uses_deepep=True)
@@ -2352,10 +2383,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
             release.wait()
 
         c.runtime.stage.side_effect = stage
-        manager = npu_manager.NpuAsyncEPLBManager.__new__(
-            npu_manager.NpuAsyncEPLBManager
-        )
-        manager._async_coordinator = c
+        manager = self._manager(c)
         try:
             c._start_stage(7)
             self.assertTrue(issued.wait(2))
