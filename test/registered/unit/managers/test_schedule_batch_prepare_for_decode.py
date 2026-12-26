@@ -39,6 +39,7 @@ class TestPrepareForDecodeSeqLensOwnership(unittest.TestCase):
     def test_decode_seq_lens_bump_is_out_of_place(self):
         """Each prepare_for_decode call rebinds seq-lens tensors to new +1 objects without mutating the old ones."""
         batch = _make_decode_batch()
+        batch.engram_history = torch.zeros((1, 2), dtype=torch.int32)
 
         # The mamba-extra-buffer predicate reads the published bags, so the
         # fixture publishes a config with the strategy off.
@@ -63,6 +64,7 @@ class TestPrepareForDecodeSeqLensOwnership(unittest.TestCase):
 
                 batch.prepare_for_decode()
 
+                self.assertIsNone(batch.engram_history)
                 self.assertIsNot(batch.seq_lens, prev_seq_lens)
                 self.assertIsNot(batch.seq_lens_cpu, prev_seq_lens_cpu)
                 self.assertIsNot(batch.orig_seq_lens, prev_orig_seq_lens)
