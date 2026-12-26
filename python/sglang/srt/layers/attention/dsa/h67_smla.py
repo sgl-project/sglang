@@ -24,15 +24,17 @@ MVC = ENABLED and os.environ.get("SGLANG_OPT_H67_MVC", "0").strip() not in ("", 
 # trtllm-gen P quantization: P = e4m3(ex2(fma(s, scale, log2(448) - m*scale))), m = the 128-token tile max.
 FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "97"))
 P_SCALE = float(os.environ.get("SGLANG_OPT_H67_P_SCALE", "448"))
-# Tokens per CTA (KV split): "auto" = 256 (2 tiles, own-tile max) for rows >= SGLANG_OPT_H67_BIG_ROWS (10: B2+
-# verify), else 128 (bench r3: T256 is faster at 12 rows, T128 at 1-6 rows).
+# Tokens per CTA (KV split): "auto" = 256 (2 tiles, own-tile max) for rows >= the big-rows bound, else 128. Bound:
+# SGLANG_OPT_H67_BIG_ROWS (10) at 16 heads/rank (TP4: T256 faster at 12 rows, T128 at 1-6), _BIG_ROWS8 (4) at 8 heads
+# (TP8: T256 faster at 6 and 12 rows, T128 at 1; bench r5).
 _TOK_ENV = os.environ.get("SGLANG_OPT_H67_TOKENS", "auto").strip()
 TOKENS = 0 if _TOK_ENV == "auto" else int(_TOK_ENV)
 BIG_ROWS = int(os.environ.get("SGLANG_OPT_H67_BIG_ROWS", "10"))
+BIG_ROWS8 = int(os.environ.get("SGLANG_OPT_H67_BIG_ROWS8", "4"))
 
 
-def _tokens(rows):
-    return TOKENS if TOKENS else (256 if rows >= BIG_ROWS else 128)
+def _tokens(rows, nh=16):
+    return TOKENS if TOKENS else (256 if rows >= (BIG_ROWS8 if nh == 8 else BIG_ROWS) else 128)
 # SGLANG_OPT_H67_PREFETCH=1: the core prefetches the layer's o_proj and W_UV weights into L2 before its PDL wait.
 PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_H67_PREFETCH", "0").strip() not in ("", "0")
 WARPS = int(os.environ.get("SGLANG_OPT_H67_WARPS", "8"))
@@ -113,7 +115,7 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
     rows, cols = q.shape[0], page_table.shape[1]
     nh = q.shape[-2]
     partial, stats, _ = _buffers(q.device, cols)
-    tok = _tokens(rows)
+    tok = _tokens(rows, nh)
     splits = -(-cols // tok)
     mod = _module()
     sl = float(bmm1_scale) * LOG2E
