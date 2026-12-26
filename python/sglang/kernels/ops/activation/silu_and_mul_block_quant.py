@@ -67,16 +67,42 @@ def _silu_and_mul_block_quant_two_group_kernel(
             )
         else:
             limit = ROUTED_LIMIT
-        activated = tl.minimum(activated_gate, limit) * tl.maximum(
-            tl.minimum(up, limit), -limit
+        activated = tl.minimum(
+            activated_gate, limit, propagate_nan=tl.PropagateNan.ALL
+        ) * tl.maximum(
+            tl.minimum(up, limit, propagate_nan=tl.PropagateNan.ALL),
+            -limit,
+            propagate_nan=tl.PropagateNan.ALL,
         )
+    # Clamp to the finite range of the input dtype before narrowing so a large
+    # product cannot overflow to +/-inf, drive scales to +inf, and turn
+    # +/-inf / +inf into NaN (or poison finite neighbors to 0 * +inf = NaN).
+    if input_ptr.dtype.element_ty == tl.float16:
+        dtype_max = 65504.0
+    elif input_ptr.dtype.element_ty == tl.bfloat16:
+        dtype_max = 3.3895313892515355e38
+    else:
+        dtype_max = 3.4028234663852886e38
+    activated = tl.minimum(
+        tl.maximum(activated, -dtype_max, propagate_nan=tl.PropagateNan.ALL),
+        dtype_max,
+        propagate_nan=tl.PropagateNan.ALL,
+    )
     # Round to the input dtype like the unfused silu_and_mul output before quantizing.
     activated = activated.to(input_ptr.dtype.element_ty).to(tl.float32)
 
     grouped = tl.reshape(activated, (2, GROUP_SIZE))
     absmax = tl.maximum(tl.max(tl.abs(grouped), axis=1), MIN_ABSMAX)
     scales = absmax / FP8_MAX
-    quantized = tl.maximum(tl.minimum(grouped / scales[:, None], FP8_MAX), -FP8_MAX)
+    quantized = tl.maximum(
+        tl.minimum(
+            grouped / scales[:, None],
+            FP8_MAX,
+            propagate_nan=tl.PropagateNan.ALL,
+        ),
+        -FP8_MAX,
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
     scale_offsets = tl.arange(0, 2)
     tl.store(
