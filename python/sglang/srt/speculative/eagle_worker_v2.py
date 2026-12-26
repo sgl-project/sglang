@@ -1182,8 +1182,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # zero rows here means every draft stacks into its own tensor.
         if not _is_hip:
             return 0
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
         graph_config = get_exec().graph.cuda_graph_config
-        return 0 if graph_config is None else graph_config.decode.max_bs
+        if graph_config is None or graph_config.decode.backend == Backend.DISABLED:
+            return 0
+        return graph_config.decode.max_bs
 
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput
