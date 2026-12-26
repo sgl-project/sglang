@@ -521,6 +521,24 @@ def _use_torch_mqa_logits() -> bool:
 
 
 @lru_cache(maxsize=1)
+def use_triton_mqa_logits() -> bool:
+    """Whether the indexer logits run on the Triton backend, which needs no
+    DeepGEMM and no DeepGEMM schedule."""
+    from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
+        DSAPagedMQALogitsBackend,
+    )
+    from sglang.srt.runtime_context import get_exec
+
+    return DSAPagedMQALogitsBackend.resolve(
+        get_exec().kernel.dsa_paged_mqa_logits_backend
+    ).is_triton()
+
+
+def _schedule_without_deep_gemm() -> bool:
+    return _use_torch_mqa_logits() or use_triton_mqa_logits()
+
+
+@lru_cache(maxsize=1)
 def resolve_num_sms() -> int:
     """SM count used to size the paged-MQA-logits schedule.
 
@@ -529,7 +547,7 @@ def resolve_num_sms() -> int:
     Both consumers only use it to shape the schedule metadata buffer, so the
     raw device SM count is an acceptable stand-in.
     """
-    if not _use_torch_mqa_logits():
+    if not _schedule_without_deep_gemm():
         import deep_gemm
 
         return deep_gemm.get_num_sms()
@@ -540,7 +558,7 @@ def resolve_num_sms() -> int:
 
 @lru_cache(maxsize=1)
 def resolve_paged_mqa_logits_metadata_fn():
-    if _use_torch_mqa_logits():
+    if _schedule_without_deep_gemm():
         from sglang.kernels.ops.attention.dsv4 import get_paged_mqa_logits_metadata
 
         return get_paged_mqa_logits_metadata

@@ -465,8 +465,8 @@ class ExecKernel(msgspec.Struct):
     dsa_paged_mqa_logits_backend: A[
         str,
         Arg(
-            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'cutedsl' (CuTe DSL kernel, SM 100 (Blackwell) only; wins at low batch size and long context), 'aiter' (ROCm only).",
-            choices=["auto", "deepgemm", "cutedsl", "aiter"],
+            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA SM90 and newer, Triton on CUDA below SM90, aiter on ROCm), 'deepgemm', 'cutedsl' (CuTe DSL kernel, SM 100 (Blackwell) only; wins at low batch size and long context), 'triton' (Triton kernels for the k-pool indexer's paged and ragged logits; needs no DeepGEMM and runs from SM80), 'aiter' (ROCm only).",
+            choices=["auto", "deepgemm", "cutedsl", "triton", "aiter"],
         ),
     ] = "auto"
     dsa_topk_backend: A[

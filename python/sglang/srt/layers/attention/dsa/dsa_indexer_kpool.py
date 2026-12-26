@@ -22,6 +22,8 @@ from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     dsa_use_prefill_cp,
+    resolve_num_sms,
+    use_triton_mqa_logits,
 )
 from sglang.srt.layers.attention.mqa_logits_utils import (
     MQA_LOGITS_MAX_BYTES_ROCM,
@@ -255,7 +257,11 @@ class IndexerKPool(MultiPlatformOp):
             self.compress_gate_stream = torch.cuda.Stream()
 
         if is_cuda():
-            self.sm_count = deep_gemm.get_num_sms()
+            if self.paged_mqa_logits_backend.is_triton():
+                # No DeepGEMM on this path; the count only sizes the split below.
+                self.sm_count = resolve_num_sms()
+            else:
+                self.sm_count = deep_gemm.get_num_sms()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
 
         self.wq_b = ReplicatedLinear(
@@ -1077,7 +1083,8 @@ class IndexerKPool(MultiPlatformOp):
         *,
         clean_logits: bool,
     ) -> torch.Tensor:
-        """Ragged MQA logits: DeepGEMM on CUDA, AITER's Triton kernel on ROCm."""
+        """Ragged MQA logits: DeepGEMM on CUDA (the Triton backend where it is
+        selected), AITER's Triton kernel on ROCm."""
         if is_hip():
             from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
@@ -1115,6 +1122,14 @@ class IndexerKPool(MultiPlatformOp):
                     clean_logits=clean_logits,
                 )
             return logits
+
+        if use_triton_mqa_logits():
+            from sglang.kernels.ops.attention.dsa.triton_mqa_logits import (
+                triton_fp8_mqa_logits,
+            )
+
+            # Columns outside each row's range are always -inf here.
+            return triton_fp8_mqa_logits(q_fp8, k_fp8, k_scale, weights, starts, ends)
 
         return deep_gemm.fp8_mqa_logits(
             q_fp8, (k_fp8, k_scale), weights, starts, ends, clean_logits=clean_logits
@@ -1174,8 +1189,10 @@ class IndexerKPool(MultiPlatformOp):
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
         use_aiter_paged_mqa = self.paged_mqa_logits_backend.is_aiter()
+        use_triton_paged_mqa = self.paged_mqa_logits_backend.is_triton()
         use_tilelang_paged_mqa = (
             not use_aiter_paged_mqa
+            and not use_triton_paged_mqa
             and self._should_use_tilelang_paged_mqa_logits(q_fp8)
         )
 
@@ -1190,7 +1207,9 @@ class IndexerKPool(MultiPlatformOp):
             block_tables=block_tables,
             seqlens_32=seqlens_32,
             blocksize=blocksize,
-            build_schedule_metadata=not (use_aiter_paged_mqa or use_tilelang_paged_mqa),
+            build_schedule_metadata=not (
+                use_aiter_paged_mqa or use_tilelang_paged_mqa or use_triton_paged_mqa
+            ),
         )
         pool_max_seq_len = pool_block_tables.shape[1] * blocksize
         split = None
@@ -1239,6 +1258,19 @@ class IndexerKPool(MultiPlatformOp):
                 preshuffle=True,
                 kv_block_size=block_kv,
                 next_n=mqa_next_n,
+            )
+        elif use_triton_paged_mqa:
+            from sglang.kernels.ops.attention.dsa.triton_mqa_logits import (
+                triton_fp8_paged_mqa_logits,
+            )
+
+            logits = triton_fp8_paged_mqa_logits(
+                q_fp8.unsqueeze(1),
+                kv_cache_fp8,
+                weights,
+                pool_context_lens,
+                pool_block_tables,
+                pool_max_seq_len,
             )
         elif use_tilelang_paged_mqa:
             from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
