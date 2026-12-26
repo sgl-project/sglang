@@ -24,6 +24,87 @@ from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.test.test_utils import CustomTestCase
 
 
+class TestFP4PrefillBuckets(CustomTestCase):
+    def test_preserves_verify_profiles(self):
+        buckets = autotune._fp4_prefill_buckets
+        self.assertEqual(buckets(64, 1024), ())
+        self.assertEqual(buckets(64, -1), ())
+        self.assertEqual(
+            buckets(1024, 8192), (1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096)
+        )
+        # Verify M=1100 already owns the 1280 cache key.
+        self.assertEqual(buckets(1100, 1280), ())
+        self.assertEqual(buckets(1100, 1600), (1536, 1600))
+        self.assertEqual(buckets(4096, 8192), ())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA weights required")
+    def test_distinct_loaded_shapes(self):
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
+
+        quant_config = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            packed_modules_mapping={},
+        )
+
+        def layer(n, k):
+            linear = LinearBase(
+                input_size=k,
+                output_size=n,
+                params_dtype=torch.bfloat16,
+                quant_config=quant_config,
+            )
+            linear.weight = torch.empty((n, k // 2), device="cuda", dtype=torch.uint8)
+            return linear
+
+        gate, down = layer(512, 128), layer(128, 256)
+        model = torch.nn.ModuleList(
+            [gate, layer(512, 128), down, layer(0, 128), torch.nn.Linear(4, 4)]
+        )
+        self.assertEqual(list(autotune._distinct_fp4_layers(model)), [gate, down])
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12,
+        "SM12x CUTLASS required",
+    )
+    def test_preserves_small_gemm_tactics(self):
+        from flashinfer.autotuner import AutoTuner
+        from flashinfer.autotuner import autotune as tune
+
+        tuner = AutoTuner.get()
+        tuner.clear_cache()
+        self.addCleanup(tuner.clear_cache)
+        layer = torch.nn.Module()
+        layer.params_dtype = torch.bfloat16
+        layer.weight = torch.zeros((256, 128), dtype=torch.uint8, device="cuda")
+        layer.weight_scale_interleaved = torch.zeros(
+            (256, 16), dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        layer.alpha = torch.ones((), device="cuda")
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), tune(True):
+            from flashinfer import mm_fp4
+
+            mm_fp4(
+                layer.weight,
+                layer.weight.T,
+                layer.weight_scale_interleaved,
+                layer.weight_scale_interleaved.T,
+                layer.alpha,
+                layer.params_dtype,
+                backend="cutlass",
+            )
+            before = dict(tuner.profiling_cache)
+            self.assertTrue(before)
+            autotune._tune_fp4_layers([layer], (1280, 1536))
+            for key, value in before.items():
+                self.assertEqual(tuner.profiling_cache[key], value)
+            added = tuner.profiling_cache.keys() - before.keys()
+            self.assertEqual({key.nearest_profile[0][0] for key in added}, {1280, 1536})
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "FlashInfer requires CUDA")
 class TestAutotuneCachePhases(CustomTestCase):
     """Loaded target tactics survive draft warmup, unless cache reuse is off."""

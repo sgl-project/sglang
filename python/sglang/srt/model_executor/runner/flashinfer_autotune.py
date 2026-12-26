@@ -29,6 +29,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_lora,
     get_model,
@@ -818,6 +819,115 @@ def _even_split_batch_size(*, num_tokens: int, max_batch_size: int) -> int:
         for size in range(1, min(num_tokens, max_batch_size) + 1)
         if num_tokens % size == 0
     )
+
+
+def _fp4_prefill_buckets(decode_tokens: int, chunk_size: int) -> tuple[int, ...]:
+    lower = max(1024, decode_tokens)
+    upper = min(chunk_size, 4096)
+    if upper <= lower:
+        return ()
+    from flashinfer.fused_moe.utils import (
+        get_hybrid_num_tokens_buckets,
+        map_to_hybrid_bucket_uncapped,
+    )
+
+    # Off-grid verify counts share a cache key with the next larger bucket.
+    lower = map_to_hybrid_bucket_uncapped(lower)
+
+    return tuple(m for m in get_hybrid_num_tokens_buckets(upper) if lower < m <= upper)
+
+
+def _distinct_fp4_layers(model):
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
+
+    seen = set()
+    for layer in model.modules():
+        if not isinstance(layer, LinearBase):
+            continue
+        method = layer.quant_method
+        if (
+            not isinstance(method, ModelOptFp4LinearMethod)
+            or method.quant_mode != "w4a4"
+        ):
+            continue
+        weight = layer.weight
+        if weight.ndim != 2 or not weight.is_cuda or not weight.numel():
+            continue
+        key = (weight.shape, layer.params_dtype)
+        if key not in seen:
+            seen.add(key)
+            yield layer
+
+
+def autotune_fp4_prefill(mr: ModelRunner, decode_tokens: int) -> None:
+    from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
+
+    if (
+        mr.is_draft_worker
+        or not mr.is_generation
+        or not get_platform().is_sm120
+        or get_disagg().disaggregation_mode == "decode"
+        or mr.model_config.quantization not in ("modelopt_fp4", "modelopt_mixed")
+        or not get_fp4_gemm_runner_backend().is_flashinfer_cutlass()
+        or "fp4_gemm" in get_flashinfer_autotune_skip_ops()
+        or envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get()
+    ):
+        return
+
+    buckets = _fp4_prefill_buckets(
+        decode_tokens,
+        max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens,
+    )
+    if not buckets:
+        return
+
+    layers = list(_distinct_fp4_layers(mr.model))
+    if not layers:
+        return
+    try:
+        _tune_fp4_layers(layers, buckets)
+    except torch.OutOfMemoryError:
+        # As in the extend pass, a synchronized rank cannot leave its peers
+        # waiting for timing reductions.
+        if _autotune_tactic_sync_group(get_parallel().tp_group) is not None:
+            raise
+        logger.warning("Insufficient memory to autotune large FP4 prefill GEMMs")
+    finally:
+        torch.cuda.empty_cache()
+
+
+def _tune_fp4_layers(layers: list[torch.nn.Module], buckets: tuple[int, ...]) -> None:
+    from flashinfer import mm_fp4
+    from flashinfer.autotuner import autotune
+
+    from sglang.srt.utils.common import round_up, temp_set_env
+
+    # A split K reduction can change the rounded result. Restrict only these
+    # profiles, leaving decode and verify on the original set of candidates.
+    m = buckets[-1]
+    with (
+        temp_set_env(FLASHINFER_FP4_GEMM_DISABLE_STREAM_K="1"),
+        autotune(
+            True,
+            tuning_buckets=buckets,
+            cuda_graph_profile_replays=(
+                envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.get()
+            ),
+        ),
+    ):
+        for layer in layers:
+            weight = layer.weight
+            scales = layer.weight_scale_interleaved
+            mm_fp4(
+                weight.new_zeros((m, weight.shape[1])),
+                weight.T,
+                scales.new_zeros((round_up(m, 128), scales.shape[1])),
+                scales.T,
+                layer.alpha,
+                layer.params_dtype,
+                backend="cutlass",
+            )
 
 
 def maybe_flashinfer_autotune_extend(
