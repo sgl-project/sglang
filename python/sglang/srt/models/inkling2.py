@@ -285,7 +285,7 @@ class Inkling2DecoderLayer(nn.Module):
         )[0]
 
     def forward(self, state, positions, forward_batch, *, pass_idx=0, messages=None):
-        conv_layer_id = self.config.conv_layer_id(self.layer_id, pass_idx)
+        conv_layer_id = self.attn.conv_layer_ids[pass_idx]
         with (
             self.attn_sconv.state_layer_override(conv_layer_id),
             self.mlp_sconv.state_layer_override(conv_layer_id),
@@ -427,6 +427,7 @@ class Inkling2CausalLLM(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.start_layer, self.end_layer = 0, config.num_attention_layers
+        self.visit_plan = config.visit_plan
         self.layers_to_capture: list[int] = []
         self.embed_tokens = VocabParallelEmbedding(
             config.padded_vocab_size,
@@ -573,34 +574,31 @@ class Inkling2CausalLLM(nn.Module):
         Every pass starts from the prelude's residual stream; later passes see the
         previous pass only through messages read from the blocks it wrote.
         """
-        core = self.config.loop_core_layers
-        num_passes = self.config.loop_config["num_passes"]
-        for i, layer in enumerate(self.layers[: core.start]):
-            self._capture(captures, i, state)
-            layer(state, positions, forward_batch)
+        plan = self.visit_plan
+        for visit in plan.prelude:
+            self._capture(captures, visit.visit_id, state)
+            self.layers[visit.layer_id](state, positions, forward_batch)
         prelude_partial, prelude_blocks = state.partial, list(state.blocks)
         messages = None
-        for pass_idx in range(num_passes):
+        for pass_idx, visits in enumerate(plan.passes):
             if pass_idx:
                 bank = (*state.blocks[len(prelude_blocks) + 1 :], state.partial)
                 messages = LoopMessageBank(bank, self.loop_scaled_queries)
                 state = Inkling2AttnResState(
                     self.attn_res, prelude_partial, list(prelude_blocks)
                 )
-            first_visit = core.start + pass_idx * len(core)
-            for offset, layer in enumerate(self.layers[core.start : core.stop]):
-                self._capture(captures, first_visit + offset, state)
-                layer(
+            for visit in visits:
+                self._capture(captures, visit.visit_id, state)
+                self.layers[visit.layer_id](
                     state,
                     positions,
                     forward_batch,
                     pass_idx=pass_idx,
                     messages=messages,
                 )
-        coda_first_visit = core.start + num_passes * len(core)
-        for offset, layer in enumerate(self.layers[core.stop :]):
-            self._capture(captures, coda_first_visit + offset, state)
-            layer(state, positions, forward_batch)
+        for visit in plan.coda:
+            self._capture(captures, visit.visit_id, state)
+            self.layers[visit.layer_id](state, positions, forward_batch)
         return state
 
 

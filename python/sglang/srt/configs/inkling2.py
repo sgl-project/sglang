@@ -3,6 +3,7 @@ from typing import Any, TypedDict
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
+from sglang.srt.configs.loop_plan import LayerVisitPlan, layer_visit_plan
 
 # config.json architectures of the target model; looped checkpoints use the second.
 INKLING2_ARCHS = (
@@ -128,14 +129,25 @@ class Inkling2ModelConfig(InklingModelConfig):
         self.loop_share_cache = share_cache
         self._set_cache_layout()
 
+    @property
+    def visit_plan(self) -> LayerVisitPlan | None:
+        if self.loop_config is None:
+            return None
+        core = self.loop_core_layers
+        return layer_visit_plan(
+            self.num_hidden_layers,
+            core.start,
+            core.stop,
+            self.loop_config["num_passes"],
+        )
+
     def _set_cache_layout(self) -> None:
-        # Each extra core pass gets its own KV cache layers, appended after the
-        # physical layers, unless the passes share them (see cache_layer_id).
-        cache_layers = list(range(self.num_hidden_layers))
-        if self.loop_config is not None and not self.loop_share_cache:
-            cache_layers += list(self.loop_core_layers) * (
-                self.loop_config["num_passes"] - 1
-            )
+        plan = self.visit_plan
+        cache_layers = (
+            plan.state_layers
+            if plan is not None and not self.loop_share_cache
+            else range(self.num_hidden_layers)
+        )
         self.num_attention_layers = len(cache_layers)
         self.is_hybrid_swa = True
         self.hybrid_layer_pattern = [
@@ -186,10 +198,8 @@ class Inkling2ModelConfig(InklingModelConfig):
 
     @property
     def num_layer_visits(self) -> int:
-        if self.loop_config is None:
-            return self.num_hidden_layers
-        extra_passes = self.loop_config["num_passes"] - 1
-        return self.num_hidden_layers + extra_passes * len(self.loop_core_layers)
+        plan = self.visit_plan
+        return self.num_hidden_layers if plan is None else plan.num_visits
 
     def cache_layer_id(self, layer_id: int, pass_idx: int = 0) -> int:
         """KV cache layer of a layer visit; shared caches reuse the physical layer."""
@@ -201,11 +211,10 @@ class Inkling2ModelConfig(InklingModelConfig):
         """Conv-state layer of a layer visit; every visit keeps its own."""
         if pass_idx == 0:
             return layer_id
-        core = self.loop_core_layers
-        assert layer_id in core and 0 < pass_idx < self.loop_config["num_passes"]
-        return (
-            self.num_hidden_layers + (pass_idx - 1) * len(core) + layer_id - core.start
-        )
+        plan = self.visit_plan
+        if plan is None:
+            raise ValueError("Extra passes require a loop configuration")
+        return plan.state_id(layer_id, pass_idx)
 
     @property
     def conv_layer_ids(self) -> list[int]:
