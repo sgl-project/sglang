@@ -10,6 +10,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization import fp8_utils, mxfp4, unquant
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.runtime_context import get_context, get_flags
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -26,6 +27,77 @@ class TestSailQuantizationFallbacks(CustomTestCase):
             )
         )
         self.enterContext(patch.object(deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True))
+
+    def test_mxfp4_name_mapper_preserves_runtime_linear_precision(self):
+        from sglang.srt.layers.linear import ReplicatedLinear
+
+        checkpoint = "model.language_model.layers.9"
+        ignored = [f"{checkpoint}.self_attn.indexer.weights_proj", "lm_head"]
+        fp8 = [
+            f"{checkpoint}.self_attn.q_a_proj",
+            f"{checkpoint}.self_attn.kv_a_proj_with_mqa",
+            "model.decoder.self_attn.q_a_proj",
+            "unused",
+        ]
+        config = mxfp4.Mxfp4Config(
+            ignored_layers=ignored,
+            fp8_channelwise_layers=fp8,
+            is_checkpoint_mxfp4_serialized=True,
+            packed_modules_mapping={
+                "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"]
+            },
+        )
+        mapper = WeightsMapper(
+            orig_to_new_prefix={
+                checkpoint: "model.decoder",
+                "lm_head": "model.shared_head.head",
+                "unused": None,
+            }
+        )
+        config.apply_weight_name_mapper(mapper)
+        self.assertEqual(
+            config.ignored_layers,
+            ["model.decoder.self_attn.indexer.weights_proj", "model.shared_head.head"],
+        )
+        self.assertEqual(
+            config.fp8_channelwise_layers,
+            [
+                "model.decoder.self_attn.q_a_proj",
+                "model.decoder.self_attn.kv_a_proj_with_mqa",
+            ],
+        )
+        for name, dtype in (
+            ("self_attn.fused_qkv_a_proj_with_mqa", torch.float8_e4m3fn),
+            ("self_attn.indexer.weights_proj", torch.bfloat16),
+        ):
+            with self.subTest(name=name):
+                layer = ReplicatedLinear(
+                    32,
+                    64,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=config,
+                    prefix=f"model.decoder.{name}",
+                )
+                self.assertEqual(layer.weight.dtype, dtype)
+        config.apply_weight_name_mapper(mapper)
+        self.assertEqual(len(config.fp8_channelwise_layers), 2)
+        self.assertEqual(config.ignored_layers[-1], "model.shared_head.head")
+        self.assertEqual(
+            ignored, [f"{checkpoint}.self_attn.indexer.weights_proj", "lm_head"]
+        )
+        self.assertEqual(fp8[-2:], ["model.decoder.self_attn.q_a_proj", "unused"])
+
+    def test_mxfp4_name_mapper_preserves_absent_and_empty_lists(self):
+        mapper = WeightsMapper(orig_to_new_prefix={"model.layers.9": "model.decoder"})
+        for names in (None, []):
+            with self.subTest(names=names):
+                config = mxfp4.Mxfp4Config(
+                    ignored_layers=names, fp8_channelwise_layers=names
+                )
+                config.apply_weight_name_mapper(mapper)
+                self.assertEqual(config.ignored_layers, names)
+                self.assertEqual(config.fp8_channelwise_layers, names)
 
     def test_fp8_disabled_dense_bypasses_sail(self):
         for jit, dense in ((False, True), (True, False)):

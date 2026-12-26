@@ -436,6 +436,16 @@ class Mxfp4Config(QuantizationConfig):
     def get_scaled_act_names(self) -> List[str]:
         return []
 
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        for field in ("ignored_layers", "fp8_channelwise_layers"):
+            names = getattr(self, field)
+            if names is not None:
+                setattr(
+                    self,
+                    field,
+                    list(dict.fromkeys(hf_to_sglang_mapper.apply_list(names))),
+                )
+
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     # Keep optional backends off for tests that construct methods via __new__.
