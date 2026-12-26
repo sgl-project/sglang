@@ -209,7 +209,7 @@ def cutedsl_paged_mqa_logits(
     sm_count: int,
     get_paged_mqa_logits_metadata_fn: Callable[..., torch.Tensor],
 ) -> torch.Tensor:
-    from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits import (
+    from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits_runner import (
         CuteDSLPagedMQALogitsRunner,
     )
 

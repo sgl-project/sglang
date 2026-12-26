@@ -126,6 +126,25 @@ def test_minicpm_sala_package_exports_the_function_after_its_submodule():
     assert r.stdout.strip() == "function"
 
 
+def test_dsa_package_exports_the_function_after_prewarm():
+    """Importing cutedsl_paged_mqa_logits from the dsa package must give the function
+    even after pick_dsl_expand loads the CuTe DSL runner submodule."""
+    code = "\n".join(
+        [
+            "import importlib.util",
+            "from sglang.kernels.ops.attention import dsa",
+            "assert importlib.util.find_spec('sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits') is None",
+            "if importlib.util.find_spec('cutlass') is not None:",
+            "    dsa.pick_dsl_expand(6)",
+            "from sglang.kernels.ops.attention.dsa import cutedsl_paged_mqa_logits",
+            "print(type(cutedsl_paged_mqa_logits).__name__)",
+        ]
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "function"
+
+
 def _readme() -> str:
     return (Path(K.__file__).resolve().parent / "README.md").read_text()
 
