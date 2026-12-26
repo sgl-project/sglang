@@ -38,6 +38,7 @@ from sglang.srt.managers.utils import (
     MsgpackDecodeError,
     msgpack_decode_explained,
 )
+from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.request_dump import (
@@ -98,6 +99,9 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+# The `mm_routing_labels` buffer: per-modality labels, sent only when present.
+_MM_ROUTING_LABELS_DECODER = msgspec.msgpack.Decoder(Dict[str, List[str]])
 
 # The extras families' header columns (`BatchHeader.out_lp_lens` through
 # `hidden_poslens`). A frame without extras that sends a later column pads
@@ -1121,11 +1125,22 @@ class RustServer:
         token_ids_logprob = buffers.get("token_ids_logprob")
         if token_ids_logprob is not None:
             obj.token_ids_logprob = token_ids_logprob.tolist()
+        # External handoffs carry the labels before the receiver builds mm_items.
+        labels = buffers.get("mm_routing_labels")
+        if labels is not None:
+            obj.mm_routing_labels = _MM_ROUTING_LABELS_DECODER.decode(
+                memoryview(labels)
+            )
         if self._multimodal_enabled and "mm.meta" in buffers:
             # Wrapping the worker's buffers into tensors is the only Python
             # step of the Rust pipeline (the fallback decodes MessagePack); a
             # text-only request on a multimodal model carries no `mm.*` buffers.
             obj.mm_inputs = self._processed_mm_inputs(buffers)
+            # As TokenizerManager does after processing, on either MM path.
+            attach_mm_routing_labels(
+                mm_items=obj.mm_inputs.mm_items,
+                labels_by_modality=obj.mm_routing_labels,
+            )
         handoff = buffers.get("epd.handoff")
         if handoff is not None:
             self._attach_encoder_handoff(obj, handoff)

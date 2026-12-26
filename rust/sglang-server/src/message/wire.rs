@@ -76,6 +76,14 @@ pub fn string_list_or_list(v: api::StringListOrList) -> Option<OneOrMany<Vec<Str
     })
 }
 
+/// `mm_routing_labels` entries: a list, one label, or `None` for JSON null.
+pub fn mm_routing_labels(v: api::MmRoutingLabelsList) -> Vec<Option<OneOrMany<String>>> {
+    v.items
+        .into_iter()
+        .map(|entry| entry.labels.and_then(string_or_list))
+        .collect()
+}
+
 /// A media item: a bare source, or a ref whose `url` must be present. proto3
 /// strings carry no presence, so an object without `url` decodes as an empty
 /// one and is rejected here (Python's `load_image` fails on it the same way).

@@ -1395,6 +1395,37 @@ class TestRustServerExtension(CustomTestCase):
             instance.server.start_mm_workers.assert_not_called()
             resolve_mm.assert_not_called()
 
+    def test_encoder_handoff_labels_survive_without_local_media(self):
+        import msgspec
+
+        server = RustServer.__new__(RustServer)
+        server._external_encoder = True
+        server._multimodal_enabled = False
+        server._allowed_encoder_urls = frozenset()
+        labels = {"image": ["a", "b"], "video": ["v"]}
+        handoff = {
+            "encoder_url": "http://e",
+            "parts": [
+                {"modality": "video", "items": 1},
+                {"modality": "image", "items": 2},
+            ],
+        }
+        obj = SimpleNamespace()
+        with patch.object(
+            server_module,
+            "get_mm",
+            return_value=SimpleNamespace(limit_mm_data_per_request={}),
+        ):
+            server._attach_buffers(
+                obj,
+                {
+                    "epd.handoff": json.dumps(handoff).encode(),
+                    "mm_routing_labels": msgspec.msgpack.encode(labels),
+                },
+            )
+        self.assertEqual(obj.mm_routing_labels, labels)
+        self.assertTrue(obj.need_wait_for_mm_inputs)
+
     def test_encoder_handoff_selects_the_receivers_encoder(self):
         from sglang.srt.multimodal.modality import Modality
 

@@ -1548,6 +1548,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
     initial_reasoning_state: Optional[str] = None
+    mm_routing_labels: Optional[MmRoutingLabelsList] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -4280,6 +4281,7 @@ class GetServerInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     num_reserved_tokens: int = 0
     instance_id: str = ""
     proto_version: str = ""
+    supported_generate_fields: List[str] = []
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetServerInfoResponse":
@@ -4351,6 +4353,7 @@ class KvEventSource(msgspec.Struct, kw_only=True, frozen=True):
     endpoint: str = ""
     topic: str = ""
     block_size: int = 0
+    format: str = ""
 
     @classmethod
     def from_json_value(cls, value: Any) -> "KvEventSource":
@@ -4561,6 +4564,12 @@ KvHintsEnvelopeList = List[OptionalKvHintsEnvelope]
 
 # sglang.api.v1.SamplingParamsOrList: JSON: one value or an array of values.
 SamplingParamsOrList = Union[SamplingParams, SamplingParamsList]
+
+# sglang.api.v1.OptionalMmRoutingLabels: JSON: the wrapped value itself, null when unset.
+OptionalMmRoutingLabels = Optional[StringOrList]
+
+# sglang.api.v1.MmRoutingLabelsList: JSON bare array.
+MmRoutingLabelsList = List[OptionalMmRoutingLabels]
 
 # sglang.api.v1.KvHintsEnvelopeOrList: JSON: one value or an array of values.
 KvHintsEnvelopeOrList = Union[KvHintsEnvelope, KvHintsEnvelopeList]
@@ -7115,6 +7124,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["encoder_handoff"] = x
         elif key == "initial_reasoning_state":
             kw["initial_reasoning_state"] = None if x is None else _expect_str(x, expected="a string")
+        elif key == "mm_routing_labels":
+            kw["mm_routing_labels"] = None if x is None else decode_MmRoutingLabelsList(x)
     return GenerateRequest(**kw)
 
 
@@ -7200,6 +7211,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["encoder_handoff"] = v.encoder_handoff
     if v.initial_reasoning_state is not None:
         d["initial_reasoning_state"] = v.initial_reasoning_state
+    if v.mm_routing_labels is not None:
+        d["mm_routing_labels"] = encode_MmRoutingLabelsList(v.mm_routing_labels)
     return d
 
 
@@ -7656,6 +7669,22 @@ def encode_MediaItem(v: MediaItem) -> Any:
     if isinstance(v, (MediaRef,)):
         return encode_MediaRef(v)
     return v
+
+
+def decode_OptionalMmRoutingLabels(value: Any) -> OptionalMmRoutingLabels:
+    return None if value is None else decode_StringOrList(value)
+
+
+def encode_OptionalMmRoutingLabels(v: OptionalMmRoutingLabels) -> Any:
+    return None if v is None else encode_StringOrList(v)
+
+
+def decode_MmRoutingLabelsList(value: Any) -> MmRoutingLabelsList:
+    return [decode_OptionalMmRoutingLabels(e) for e in _expect_seq(value, expected="a sequence")]
+
+
+def encode_MmRoutingLabelsList(v: MmRoutingLabelsList) -> List[Any]:
+    return [encode_OptionalMmRoutingLabels(e) for e in v]
 
 
 def decode_OptionalMediaItem(value: Any) -> OptionalMediaItem:
@@ -12194,6 +12223,8 @@ def decode_GetServerInfoResponse(value: Any) -> GetServerInfoResponse:
             kw["instance_id"] = _expect_str(x, expected="a string")
         elif key == "proto_version":
             kw["proto_version"] = _expect_str(x, expected="a string")
+        elif key == "supported_generate_fields":
+            kw["supported_generate_fields"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
     return GetServerInfoResponse(**kw)
 
 
@@ -12219,6 +12250,8 @@ def encode_GetServerInfoResponse(v: GetServerInfoResponse) -> Dict[str, Any]:
     d["num_reserved_tokens"] = v.num_reserved_tokens
     d["instance_id"] = v.instance_id
     d["proto_version"] = v.proto_version
+    if v.supported_generate_fields:
+        d["supported_generate_fields"] = list(v.supported_generate_fields)
     return d
 
 
@@ -12346,6 +12379,8 @@ def decode_KvEventSource(value: Any) -> KvEventSource:
             kw["topic"] = _expect_str(x, expected="a string")
         elif key == "block_size":
             kw["block_size"] = _expect_uint(x, expected="u32")
+        elif key == "format":
+            kw["format"] = _expect_str(x, expected="a string")
     return KvEventSource(**kw)
 
 
@@ -12355,4 +12390,5 @@ def encode_KvEventSource(v: KvEventSource) -> Dict[str, Any]:
     d["endpoint"] = v.endpoint
     d["topic"] = v.topic
     d["block_size"] = v.block_size
+    d["format"] = v.format
     return d

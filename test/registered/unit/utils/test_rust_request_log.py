@@ -56,6 +56,7 @@ _GENERATE_FIELDS = (
     "image_data",
     "video_data",
     "audio_data",
+    "mm_routing_labels",  # a batch's bare label becomes a list
     "sampling_params",
     "watermark",
     "return_logprob",
@@ -264,6 +265,18 @@ _CASES = [
         },
         "headers": {},
         "out": {"text": "", "output_ids": [1], "meta_info": {"id": "l1"}},
+    },
+    {
+        "name": "batch_routing_labels",
+        "batch_item": 1,
+        "body": {
+            "rid": ["m0", "m1"],
+            "text": ["x", "y"],
+            "image_data": ["a.png", "b.png"],
+            "mm_routing_labels": ["u", "v"],
+        },
+        "headers": {},
+        "out": {"text": "", "output_ids": [1], "meta_info": {"id": "m1"}},
     },
     {
         "name": "batch_broadcast_image",

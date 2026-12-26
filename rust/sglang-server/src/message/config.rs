@@ -785,6 +785,9 @@ pub struct KvEventSource {
     pub endpoint: String,
     pub topic: String,
     pub block_size: u32,
+    /// The `--kv-events-config` format; empty when not reported.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub format: String,
 }
 
 /// The private socket the listener relays, and its events' block size, which
