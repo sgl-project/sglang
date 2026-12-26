@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -234,13 +235,14 @@ class TestDSpineConfig(unittest.TestCase):
             dcp_size=1,
             speculative_num_draft_tokens=4,
         )
-        for tp_size in (1, 2):
-            with self.subTest(tp_size=tp_size):
-                validate_dspine_runtime(
-                    SimpleNamespace(**(valid | {"tp_size": tp_size})), bridge_config()
-                )
+        for device in ("cuda", "npu", "npu:0"):
+            for tp_size in (1, 2):
+                with self.subTest(device=device, tp_size=tp_size):
+                    cfg = valid | {"device": device, "tp_size": tp_size}
+                    validate_dspine_runtime(SimpleNamespace(**cfg), bridge_config())
         for key, value in (
-            ("device", "npu"),
+            ("device", "cpu"),
+            ("device", "xpu"),
             ("tp_size", 0),
             ("dp_size", 2),
             ("pp_size", 2),
@@ -338,6 +340,17 @@ class TestDSpineNumerics(unittest.TestCase):
 
     def test_refinement_with_nearly_cancelled_residual(self):
         check_refinement_with_nearly_cancelled_residual(self, "cpu")
+
+    def test_npu_refinement_with_cuda_alias(self):
+        # Simulate transfer_to_npu metadata while running the tensor math on CPU.
+        with (
+            patch.object(torch.Tensor, "device", SimpleNamespace(type="npu")),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(
+                torch.Tensor, "nonzero", side_effect=AssertionError("dynamic repair")
+            ),
+        ):
+            check_refinement_with_nearly_cancelled_residual(self, "cpu")
 
     def test_serial_refinement_matches_explicit_hidden_states(self):
         bridge = make_bridge()
