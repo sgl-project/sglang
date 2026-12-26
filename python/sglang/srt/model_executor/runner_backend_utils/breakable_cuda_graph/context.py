@@ -51,6 +51,25 @@ def enable_breakable_cuda_graph():
         _in_breakable_cuda_graph = False
 
 
+@contextmanager
+def suspend_breakable_cuda_graph():
+    """Run an eager break's body as plain eager code: clear the BCG flag and
+    the active capture recorder until the body returns."""
+    global _in_breakable_cuda_graph
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+        _current_capture_var,
+    )
+
+    prev = _in_breakable_cuda_graph
+    token = _current_capture_var.set(None)
+    _in_breakable_cuda_graph = False
+    try:
+        yield
+    finally:
+        _in_breakable_cuda_graph = prev
+        _current_capture_var.reset(token)
+
+
 BCG_FAILURE_HINT = (
     "1. disable the prefill CUDA graph by --cuda-graph-backend-prefill=disabled\n"
     "2. if it is an OOM problem, set --mem-fraction-static to a smaller value "

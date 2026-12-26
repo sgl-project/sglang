@@ -97,6 +97,9 @@ class PrefillCPBCGInput:
     # CP-local rows an eager pipeline stage exchanges for the live batch.
     eager_local_tokens: int = 0
     supports_max_context_size = False
+    # Whether the adapter runs decoder SWA bounded replay's late layers over
+    # the CP tail rows; see `supports_prefill_cp_bcg`.
+    supports_decoder_bounded_replay = False
 
     @classmethod
     def create(cls, runner: PrefillCudaGraphRunner) -> PrefillCPBCGInput:
@@ -325,7 +328,25 @@ def execute_prefill_cp_bcg(
             # so the next stage may replay or run eagerly on the same shard.
             return _slice_output_rows(local_output, cp_input.eager_local_tokens)
 
-        local_output = _slice_output_rows(local_output, cp_input.live_local_tokens)
+        # A bounded-tail model (DSpark with decoder SWA bounded replay) returns
+        # compact tail rows at the head of its output; gather those with the
+        # tail's CP layout instead of the full shard layout.
+        logits_inputs = CPLogitsInputs(forward_batch.input_ids, forward_batch)
+        if isinstance(model, CPBoundedTailLogits):
+            logits_inputs = model.prepare_cp_logits_inputs(
+                forward_batch.input_ids, forward_batch
+            )
+        tail_cp_metadata = logits_inputs.cp_metadata
+        if tail_cp_metadata is not None:
+            local_rows = int(
+                tail_cp_metadata.per_rank_actual_token[get_parallel().attn_cp_rank]
+            )
+            gather_rows = int(tail_cp_metadata.total_seq_lens)
+        else:
+            local_rows = cp_input.live_local_tokens
+            gather_rows = raw_num_tokens
+
+        local_output = _slice_output_rows(local_output, local_rows)
         capture_aux_hidden_states = getattr(model, "capture_aux_hidden_states", False)
         aux_hidden_states = None
         if capture_aux_hidden_states:
@@ -333,26 +354,29 @@ def execute_prefill_cp_bcg(
         else:
             hidden_states = local_output
 
-        hidden_states = cp_gather_after_forward(
-            hidden_states,
-            static_forward_batch,
-            torch.cuda.current_stream(),
-        )
-        hidden_states = _slice_output_rows(hidden_states, raw_num_tokens)
-        if aux_hidden_states is not None:
+        full_cp_metadata = static_forward_batch.attn_cp_metadata
+        if tail_cp_metadata is not None:
+            static_forward_batch.attn_cp_metadata = tail_cp_metadata
+        try:
+            stream = torch.cuda.current_stream()
+            hidden_states = _slice_output_rows(
+                cp_gather_after_forward(hidden_states, static_forward_batch, stream),
+                gather_rows,
+            )
+            if aux_hidden_states is not None:
 
-            def gather_aux(aux):
-                return _slice_output_rows(
-                    cp_gather_after_forward(
-                        aux, static_forward_batch, torch.cuda.current_stream()
-                    ),
-                    raw_num_tokens,
-                )
+                def gather_aux(aux):
+                    return _slice_output_rows(
+                        cp_gather_after_forward(aux, static_forward_batch, stream),
+                        gather_rows,
+                    )
 
-            if torch.is_tensor(aux_hidden_states):
-                aux_hidden_states = gather_aux(aux_hidden_states)
-            else:
-                aux_hidden_states = [gather_aux(aux) for aux in aux_hidden_states]
+                if torch.is_tensor(aux_hidden_states):
+                    aux_hidden_states = gather_aux(aux_hidden_states)
+                else:
+                    aux_hidden_states = [gather_aux(aux) for aux in aux_hidden_states]
+        finally:
+            static_forward_batch.attn_cp_metadata = full_cp_metadata
 
         # Mirror the DSV4 outer forward and the eager CP runner: the body
         # returns (normalized hidden states, pre-mHC-head hidden states).
@@ -361,11 +385,6 @@ def execute_prefill_cp_bcg(
             hidden_states, hidden_states_before_norm = hidden_states
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        logits_inputs = CPLogitsInputs(forward_batch.input_ids, forward_batch)
-        if isinstance(model, CPBoundedTailLogits):
-            logits_inputs = model.prepare_cp_logits_inputs(
-                forward_batch.input_ids, forward_batch
-            )
 
         output = model.logits_processor(
             logits_inputs.input_ids,
