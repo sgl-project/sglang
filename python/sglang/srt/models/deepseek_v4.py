@@ -37,6 +37,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     fused_rope_wo_a_bf16,
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
@@ -1017,6 +1018,66 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def _pack_merged_c4_wkv_gate(
+    w_core: Optional[torch.Tensor],
+    w_idx: Optional[torch.Tensor],
+    existing: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Pack core and indexer C4 wkv_gate BF16 weights into one contiguous buffer
+    and alias each parameter's storage to its slice so extra GPU memory is zero
+    and in-place weight updates keep the merged buffer synchronized."""
+    if (
+        not isinstance(w_core, torch.Tensor)
+        or not isinstance(w_idx, torch.Tensor)
+        or not w_core.is_cuda
+        or not w_idx.is_cuda
+        or w_core.device != w_idx.device
+        or w_core.dtype != torch.bfloat16
+        or w_idx.dtype != torch.bfloat16
+        or w_core.ndim != 2
+        or w_idx.ndim != 2
+        or w_core.shape[1] != w_idx.shape[1]
+    ):
+        return None
+
+    core_rows = w_core.shape[0]
+    idx_rows = w_idx.shape[0]
+    if (
+        existing is not None
+        and existing.shape == (core_rows + idx_rows, w_core.shape[1])
+        and existing.device == w_core.device
+        and existing.dtype == w_core.dtype
+        and w_core.data_ptr() == existing.data_ptr()
+        and w_idx.data_ptr() == existing.data_ptr() + w_core.nbytes
+    ):
+        return existing
+
+    merged = torch.empty(
+        (core_rows + idx_rows, w_core.shape[1]),
+        dtype=w_core.dtype,
+        device=w_core.device,
+    )
+    merged[:core_rows].copy_(w_core.data)
+    merged[core_rows:].copy_(w_idx.data)
+    w_core.data = merged[:core_rows]
+    w_idx.data = merged[core_rows:]
+    return merged
+
+
+def _is_merged_c4_wkv_gate_valid(
+    merged: Optional[torch.Tensor],
+    w_core: Optional[torch.Tensor],
+    w_idx: Optional[torch.Tensor],
+) -> bool:
+    return (
+        merged is not None
+        and w_core is not None
+        and w_idx is not None
+        and w_core.data_ptr() == merged.data_ptr()
+        and w_idx.data_ptr() == merged.data_ptr() + w_core.nbytes
+    )
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1384,6 +1445,71 @@ class MqaAttentionBase(nn.Module):
         src = self.attn_sink.data[self._attn_sink_local_slice]
         self._attn_sink_local[: src.numel()].copy_(src)
 
+    # On non-Blackwell CUDA (e.g. Hopper H200), merging N=2048 and N=512 into
+    # N=2560 can regress at very large M (e.g. M=8192); Blackwell benefits across
+    # all tested M. Keep the split path above this threshold on pre-Blackwell GPUs.
+    _MERGED_C4_WKV_GATE_MAX_TOKENS_PRE_BLACKWELL = 4096
+
+    def refresh_c4_wkv_gate_cache(self) -> None:
+        """Pack the core and indexer C4 wkv_gate BF16 weights into one contiguous
+        buffer so the single-stream path can run one BF16->FP32 GEMM and feed
+        zero-copy row-strided views to both C4 compression tail kernels.
+
+        Each original parameter aliases its slice of the merged storage, so
+        extra GPU memory is zero and in-place online weight updates
+        (``param.data.copy_()``) keep the merged buffer synchronized.
+        """
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if (
+            not _is_cuda
+            or _is_hip
+            or _is_npu
+            or _is_xpu
+            or _use_aiter
+            or self.compress_ratio != 4
+            or not isinstance(self.compressor, Compressor)
+            or not isinstance(self.indexer, C4Indexer)
+            or is_batch_invariant_mode_enabled()
+        ):
+            self._merged_c4_wkv_gate = None
+            return
+
+        w_core = getattr(self.compressor.wkv_gate, "weight", None)
+        w_idx = getattr(self.indexer.compressor.wkv_gate, "weight", None)
+        self._merged_c4_wkv_gate = _pack_merged_c4_wkv_gate(
+            w_core, w_idx, self._merged_c4_wkv_gate
+        )
+
+    def _get_merged_c4_wkv_gate(
+        self,
+        x: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        use_cp: bool,
+    ) -> Optional[torch.Tensor]:
+        merged = self._merged_c4_wkv_gate
+        if (
+            merged is None
+            or use_cp
+            or is_cp_active(forward_batch)
+            or forward_batch.forward_mode.is_idle()
+            or x.shape[0] == 0
+            or not x.is_cuda
+            or x.dtype != torch.bfloat16
+        ):
+            return None
+        if (
+            not get_platform().is_blackwell
+            and x.shape[0] > self._MERGED_C4_WKV_GATE_MAX_TOKENS_PRE_BLACKWELL
+        ):
+            return None
+        w_core = getattr(self.compressor.wkv_gate, "weight", None)
+        w_idx = getattr(self.indexer.compressor.wkv_gate, "weight", None)
+        if not _is_merged_c4_wkv_gate_valid(merged, w_core, w_idx):
+            return None
+        return merged
+
     def _q_lora_quant_e8m0(self, with_indexer: bool) -> bool:
         """Whether the fused q_norm quant feeds wq_b (and the indexer's wq_b, which
         reuses it) with ue8m0 scales: only when each consumer runs the e8m0 mxscale
@@ -1563,6 +1689,7 @@ class MQALayer(MqaAttentionBase):
 
         self.compressor = None
         self.indexer = None
+        self._merged_c4_wkv_gate: Optional[torch.Tensor] = None
         if self.compress_ratio in (4, 128):
             expert_pack_quant_config = (
                 quant_config
@@ -2709,46 +2836,84 @@ class MQALayer(MqaAttentionBase):
                 )
         else:
             use_npu_cp_full_metadata = use_cp and _is_npu
-            if self.indexer is not None:
-                if use_npu_cp_full_metadata:
-                    with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
-                        attn_backend.forward_indexer_compressor(
-                            x,
-                            forward_batch,
-                            self.indexer.layer_id,
-                            self.indexer.compressor,
+            merged_wkv_gate = (
+                self._get_merged_c4_wkv_gate(x, forward_batch, use_cp=use_cp)
+                if (
+                    not use_npu_cp_full_metadata
+                    and self.indexer is not None
+                    and self.compressor is not None
+                )
+                else None
+            )
+            if merged_wkv_gate is not None:
+                merged_kv_score = linear_bf16_fp32(x, merged_wkv_gate)
+                core_out_dim = self.compressor.wkv_gate.weight.shape[0]
+                core_kv_score = merged_kv_score[:, :core_out_dim]
+                idx_kv_score = merged_kv_score[:, core_out_dim:]
+                attn_backend.forward_indexer_compressor(
+                    x,
+                    forward_batch,
+                    self.indexer.layer_id,
+                    self.indexer.compressor,
+                    kv_score_input=idx_kv_score,
+                )
+                attn_backend.forward_core_compressor(
+                    x,
+                    forward_batch,
+                    self.layer_id,
+                    self.compressor,
+                    kv_score_input=core_kv_score,
+                )
+                del merged_kv_score, core_kv_score, idx_kv_score
+                self.indexer(
+                    x=x,
+                    q_lora=q_lora,
+                    forward_batch=forward_batch,
+                    attn_backend=attn_backend,
+                    skip_compressor=True,
+                    q_lora_quant=q_lora_quant,
+                )
+            else:
+                if self.indexer is not None:
+                    if use_npu_cp_full_metadata:
+                        with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
+                            attn_backend.forward_indexer_compressor(
+                                x,
+                                forward_batch,
+                                self.indexer.layer_id,
+                                self.indexer.compressor,
+                            )
+                        self.indexer(
+                            x=x,
+                            q_lora=q_lora,
+                            forward_batch=forward_batch,
+                            attn_backend=attn_backend,
+                            skip_compressor=True,
                         )
-                    self.indexer(
-                        x=x,
-                        q_lora=q_lora,
-                        forward_batch=forward_batch,
-                        attn_backend=attn_backend,
-                        skip_compressor=True,
-                    )
-                else:
-                    self.indexer(
-                        x=x,
-                        q_lora=q_lora,
-                        forward_batch=forward_batch,
-                        attn_backend=attn_backend,
-                        q_lora_quant=q_lora_quant,
-                    )
-            if self.compressor is not None:
-                if use_npu_cp_full_metadata:
-                    with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
+                    else:
+                        self.indexer(
+                            x=x,
+                            q_lora=q_lora,
+                            forward_batch=forward_batch,
+                            attn_backend=attn_backend,
+                            q_lora_quant=q_lora_quant,
+                        )
+                if self.compressor is not None:
+                    if use_npu_cp_full_metadata:
+                        with attn_backend.use_dsv4_cp_full_metadata(forward_batch):
+                            attn_backend.forward_core_compressor(
+                                x,
+                                forward_batch,
+                                self.layer_id,
+                                self.compressor,
+                            )
+                    else:
                         attn_backend.forward_core_compressor(
                             x,
                             forward_batch,
                             self.layer_id,
                             self.compressor,
                         )
-                else:
-                    attn_backend.forward_core_compressor(
-                        x,
-                        forward_batch,
-                        self.layer_id,
-                        self.compressor,
-                    )
 
         return q, kv
 
@@ -5683,6 +5848,7 @@ class DeepseekV4ForCausalLM(
             ):
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
+            self_attn.refresh_c4_wkv_gate_cache()
             layer.refresh_mhc_norm_weight_cache()
         layers = self.model.layers
         for i, layer in enumerate(layers):
