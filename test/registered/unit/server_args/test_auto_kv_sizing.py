@@ -31,6 +31,7 @@ _VALID = dict(
     enable_unified_memory=False,
     architectures=("GptOssForCausalLM",),
     speculative_algorithm=SpeculativeAlgorithm.NONE,
+    enable_scala=False,
     enable_kv_cache_sharding=False,
     enable_memory_saver=False,
     prefill_only_disable_kv_cache=False,
@@ -135,6 +136,7 @@ class TestAutoKVSizingDecision(CustomTestCase):
                 "speculative algorithm",
             ),
             "not cuda": (dict(is_cuda=False), "CUDA VMM"),
+            "scala": (dict(enable_scala=True), "SCALA"),
             "sharding": (dict(enable_kv_cache_sharding=True), "sharding"),
             "memory saver": (dict(enable_memory_saver=True), "memory saver"),
             "prefill only": (dict(prefill_only_disable_kv_cache=True), "prefill-only"),
@@ -217,6 +219,20 @@ class TestAutoKVSizingDecision(CustomTestCase):
         # Capability conditions and an explicit fraction still win.
         self.assertFalse(_decide(env_switch=True, enable_kv_cache_sharding=True).active)
         self.assertFalse(_decide(env_switch=True, caller_set_mem_fraction=True).active)
+
+    def test_scala_keeps_pre_capture_sizing_with_dcp(self):
+        # SCALA needs fixed pools even when native DCP is allowlisted or forced on.
+        for check_graphs in (False, True):
+            for case in (
+                dict(architectures=("KimiK31ForConditionalGeneration",)),
+                dict(env_switch=True),
+            ):
+                with self.subTest(check_graphs=check_graphs, **case):
+                    inputs = dict(check_graphs=check_graphs, dcp_size=2, **case)
+                    self.assertTrue(_decide(**inputs).active)
+                    decision = _decide(enable_scala=True, **inputs)
+                    self.assertFalse(decision.active)
+                    self.assertIn("SCALA", decision.reason)
 
     def test_unified_memory_capabilities_under_env_on(self):
         # Unified memory with DCP works under env=1; NIXL cannot register a

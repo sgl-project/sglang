@@ -55,6 +55,7 @@ from sglang.srt.managers.schedule_batch import (
     retract_victim,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
 
 # Clip the estimation of max_new_tokens for the request whose max_new_tokens is very large.
 # This can prevent the server from being too conservative.
@@ -202,6 +204,10 @@ class BlockConstraint(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class PrefillAdder:
+    _scala_admission = False
+    scala_prefill_graph: Optional[ScalaPrefillGraph] = None
+    unreplayable_prefill: Optional[Tuple[Req, int]] = None
+
     def __init__(
         self,
         page_size: int,
@@ -244,6 +250,7 @@ class PrefillAdder:
 
         if self.has_chunk_budget:
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        self._scala_admission = scala_ledger_of(token_to_kv_pool_allocator) is not None
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -382,6 +389,22 @@ class PrefillAdder:
             )
         self.can_run_list.append(req)
         self.counted_reqs.append(req)
+
+    def _can_replay_prefill(self, req: Req, extend_len: int) -> bool:
+        graph = self.scala_prefill_graph
+        tokens = self.log_input_tokens + extend_len
+        if graph.can_replay(req, len(self.can_run_list) + 1, tokens):
+            # Do not split a second request into an unreplayable final chunk.
+            if self.can_run_list and graph.chunk_size:
+                rest = len(req.full_untruncated_fill_ids) - req.prefix_len - extend_len
+                if 0 < rest <= graph.chunk_size:
+                    return graph.can_replay(req, 1, rest)
+            return True
+        # A combined size can land in a padding gap. Launch the current batch
+        # and retry the candidate alone before declaring it unsupported.
+        if not self.can_run_list:
+            self.unreplayable_prefill = (req, tokens)
+        return False
 
     @property
     def rem_total_tokens(self):
@@ -739,11 +762,17 @@ class PrefillAdder:
             continuation=True,
             commit_unfinished=rest > 0,
         )
-        # fit_chunk has already checked everything except a request slot reserve.
-        if (
-            new_len
-            and slot_reserve
-            and not self.memory_budget.can_allocate_prefill(cost)
+        # Check the slot reserve and graph before reserving physical pages.
+        # A skipped chunk holds its future budget but writes no pages this pass.
+        if new_len and (
+            (slot_reserve and not self.memory_budget.can_allocate_prefill(cost))
+            or (self.scala_prefill_graph and not self._can_replay_prefill(req, new_len))
+            or (
+                self._scala_admission
+                and not self.memory_budget.reserve_pages(
+                    prefix_len=req.prefix_len, seq_len=req.prefix_len + new_len
+                )
+            )
         ):
             self.chunked_req_waits = True
             return req
@@ -984,6 +1013,8 @@ class PrefillAdder:
 
     def batch_is_full_after_no_token(self, req: Req) -> bool:
         """whether running work must finish before another admission attempt"""
+        if self._scala_admission and self.memory_budget.reclaim_pending:
+            return False
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
     @capacity_decision
@@ -1199,6 +1230,19 @@ class PrefillAdder:
                 ):
                     return _REJECTED[AddReqResult.OTHER]
 
+            if self.scala_prefill_graph and not self._can_replay_prefill(
+                req, admission.extend_len
+            ):
+                return _REJECTED[AddReqResult.OTHER]
+            if self._scala_admission and not self.memory_budget.reserve_pages(
+                prefix_len=admission.prefix_len,
+                seq_len=admission.prefix_len + admission.extend_len,
+            ):
+                return _REJECTED[
+                    AddReqResult.NO_TOKEN
+                    if self.memory_budget.reclaim_pending
+                    else AddReqResult.OTHER
+                ]
             self._commit_prefill_admission(req, admission)
 
         if match is not None:

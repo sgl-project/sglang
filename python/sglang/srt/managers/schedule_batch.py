@@ -72,6 +72,7 @@ from sglang.srt.mem_cache.allocation import (
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.decode_tracking import (
@@ -115,6 +116,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
+    from sglang.srt.scala.membership import MembershipSnapshot
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
@@ -179,6 +181,16 @@ def unresumable_abort_message(*, is_bidir: bool = False) -> str:
         "Retracted input_embeds request cannot restart after sending output "
         "or failing to restore its grammar. Retry later."
     )
+
+
+def _decode_fits_or_scala_reclaims(batch, selected_indices: List[int]) -> bool:
+    """Whether the retraction loop can stop: the next decode step fits, or the
+    SCALA page quarantine covers the shortfall once it retires."""
+    if batch.check_decode_mem(selected_indices=selected_indices):
+        return True
+    if scala_ledger_of(batch.token_to_kv_pool_allocator) is None:
+        return False
+    return batch.needs_decode_mem_scala_retire(selected_indices=selected_indices)
 
 
 def retract_all(
@@ -312,7 +324,7 @@ def retract_decode(
     retracted_reqs = []
     reqs_to_abort: List[Req] = []
     first_iter = True
-    while first_iter or (not batch.check_decode_mem(selected_indices=sorted_indices)):
+    while first_iter or not _decode_fits_or_scala_reclaims(batch, sorted_indices):
         if len(sorted_indices) == 1:
             # Always keep at least one request
             break
@@ -329,8 +341,8 @@ def retract_decode(
         else:
             reqs_to_abort.append(req)
 
-    if len(sorted_indices) <= 1 and not batch.check_decode_mem(
-        selected_indices=sorted_indices
+    if len(sorted_indices) <= 1 and not _decode_fits_or_scala_reclaims(
+        batch, sorted_indices
     ):
         # Even the last remaining request cannot fit in memory.
         # Instead of crashing the scheduler, gracefully abort it.
@@ -441,6 +453,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # the check of whether to prefill new requests.
     # This is an optimization to reduce the overhead of the prefill check.
     batch_is_full: bool = False
+    # A decode step skipped for the SCALA page quarantine: it takes the retired
+    # pages before a prefill is admitted. Keyword-only, as scala_membership.
+    scala_decode_waits: bool = dataclasses.field(default=False, kw_only=True)
 
     # For chunked prefill in PP
     chunked_req: Optional[Req] = None
@@ -588,6 +603,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # === Host metadata crossing to ForwardBatch (CPU lists / mirrors) ===
     seq_lens_cpu: torch.Tensor = None  # shape: [b], int64
+    # Immutable SCALA host membership snapshot of this scheduling unit.
+    # Keyword-only: stays out of the positional constructor order.
+    scala_membership: Optional[MembershipSnapshot] = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     # For multimodal inputs
     multimodal_inputs: Optional[List] = None
@@ -1113,7 +1133,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_logprob_start_lens = extend_logprob_start_lens
         self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
 
-        self._prepare_prefill_tracking()
+        track_positions = self._prepare_prefill_tracking()
+        ledger = scala_ledger_of(self.token_to_kv_pool_allocator)
+        if ledger is not None:
+            # Snapshot the selected destinations before consuming COW and clear.
+            self.scala_membership = ledger.extend_snapshot(
+                self,
+                track_mask=self.state_track_metadata.mask_cpu or [],
+                track_positions=track_positions or [],
+            )
         self.pending_state_init = take_pending_state_init(
             reqs, previous=self.pending_state_init, cow_rows=cow_rows
         )
@@ -1126,7 +1154,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
 
-    def _prepare_prefill_tracking(self) -> None:
+    def _prepare_prefill_tracking(self) -> Optional[List[int]]:
         self._clear_tracking()
         checkpoints = prepare_prefill_checkpoints(
             self.reqs,
@@ -1136,16 +1164,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             allocator=self.token_to_kv_pool_allocator,
         )
         if checkpoints is None:
-            return
+            return None
 
+        positions = [row.position for row in checkpoints.rows]
         indices = resolve_track_slots(
-            self.req_to_token_pool,
-            self.req_pool_indices,
-            [row.position for row in checkpoints.rows],
+            self.req_to_token_pool, self.req_pool_indices, positions
         )
         self.state_track_metadata = build_prefill_track_metadata(
             checkpoints, self.reqs, self.device, indices=indices
         )
+        return positions
 
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED
@@ -1313,6 +1341,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_algorithm=self.spec_algorithm,
         )
 
+    def needs_decode_mem_scala_retire(
+        self, selected_indices: Optional[List[int]] = None
+    ) -> bool:
+        """Whether the next decode step fits only once the SCALA page quarantine
+        retires. It evicts nothing: SCALA eviction just feeds that quarantine."""
+        num_tokens = self.new_tokens_required_next_decode(selected_indices)
+        available_size = self.token_to_kv_pool_allocator.available_size()
+        quarantined_size = self.token_to_kv_pool_allocator.scala_quarantined_size
+        return available_size < num_tokens <= available_size + quarantined_size
+
     def prepare_encoder_info_decode(self):
         # Reset the encoder cached status
         self.encoder_cached = [True] * len(self.reqs)
@@ -1391,6 +1429,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
 
         self.decode_tracking, self.state_track_metadata = prepare_decode_tracking(self)
+        ledger = scala_ledger_of(self.token_to_kv_pool_allocator)
+        if ledger is not None:
+            self.scala_membership = ledger.decode_snapshot(self)
 
     def filter_batch(
         self,

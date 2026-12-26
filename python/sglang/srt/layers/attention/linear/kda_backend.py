@@ -916,6 +916,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         self.accept_count[rows] = 0
 
     def supports_prefill_graph_extend(self) -> bool:
+        # SCALA needs an eager break at each KDA layer to transfer recurrent state.
+        if get_memory().enable_scala:
+            return False
         kernel = self.kernel_dispatcher.extend_kernel
         # Fused-accept staging (flashinfer verify) writes per extend.
         return self.accept_count is None and (

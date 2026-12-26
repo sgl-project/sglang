@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
 
 try:
     from sglang.kernels.ops.mamba.triton_ops import (
@@ -401,6 +402,7 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache.allocator.base import retire_scala_pages, scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
@@ -584,6 +586,18 @@ def _accumulate_decode_moment(
         totals[5] += float(generated)
 
 
+def _defer_decode_for_scala_pages(
+    allocator, batch: ScheduleBatch, initial_bs: int
+) -> bool:
+    """Skip decode if retiring quarantined pages will cover the shortfall."""
+    if scala_ledger_of(allocator) is None or not batch.needs_decode_mem_scala_retire():
+        return False
+    if batch.batch_size() < initial_bs:
+        batch.batch_is_full = False
+    batch.scala_decode_waits = True
+    return True
+
+
 _is_npu = is_npu()
 _is_hip = is_hip()
 
@@ -607,6 +621,7 @@ class Scheduler(
     decode_moment_gang_totals: Optional[list[float]] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    scala_prefill_graph: Optional["ScalaPrefillGraph"] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -838,6 +853,7 @@ class Scheduler(
 
         # Init chunked prefill
         self.init_chunked_prefill()
+        self.maybe_init_scala_prefill_graph()
         self.maybe_init_dynamic_chunk_sizer()
 
         # Init diffusion LLM
@@ -1752,6 +1768,22 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+
+    def maybe_init_scala_prefill_graph(self) -> None:
+        self.scala_prefill_graph = None
+        if (
+            get_memory().enable_scala
+            and self.disaggregation_mode != DisaggregationMode.DECODE
+        ):
+            from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
+
+            runner = self.tp_worker.model_runner
+            if runner.scala_runtime.requires_prefill_graph:
+                self.scala_prefill_graph = ScalaPrefillGraph(
+                    runner.prefill_cuda_graph_runner,
+                    chunk_size=self.chunked_prefill_size,
+                    disable_radix_cache=self.disable_radix_cache,
+                )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4837,6 +4869,10 @@ class Scheduler(
         finished and leaves for no list."""
         # Earlier arrivals queue first, before a rejected request's error.
         self._flush_linker_ingress_batch()
+        if self.scala_prefill_graph is not None:
+            if error := self.scala_prefill_graph.validate_request(req):
+                self._reject_bad_request(req, error)
+                return
         if self._uses_pp_linker_boundary():
             req.pp_linker_verdict_end = req.pp_linker_owed_verdict_end()
         # Every request the scheduler keeps owes its output from here; one rejected
@@ -5764,6 +5800,14 @@ class Scheduler(
             # An empty batch has no request left to leave, and only a leaving
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
+        elif (
+            running_batch.scala_decode_waits
+            and scala_ledger_of(self.token_to_kv_pool_allocator) is not None
+            and not running_batch.is_prefill_only
+        ):
+            # The decode step that skipped for the SCALA page quarantine takes
+            # the retired pages first; only a batch that decodes can clear this.
+            return False
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -5839,7 +5883,7 @@ class Scheduler(
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
         schedule = get_schedule()
-        return self.get_prefill_adder_class()(
+        adder = self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
@@ -5858,6 +5902,9 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
+        if self.scala_prefill_graph is not None:
+            adder.scala_prefill_graph = self.scala_prefill_graph
+        return adder
 
     def _prefill_running_loras(
         self, *, adder: PrefillAdder, running_batch: ScheduleBatch
@@ -6098,6 +6145,26 @@ class Scheduler(
         *,
         resumed_req: Optional[Req],
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        if (
+            self.scala_prefill_graph is not None
+            and adder.unreplayable_prefill is not None
+        ):
+            req, tokens = adder.unreplayable_prefill
+            reason = FINISH_ABORT(
+                f"SCALA cannot replay a prefill CUDA graph for {tokens} tokens.",
+                HTTPStatus.BAD_REQUEST,
+            )
+            if req is resumed_req:
+                # An earlier chunk may still be in flight under overlap.
+                self._pending_chunked_abort_req = req
+                self._pending_chunked_abort_reason = reason
+            else:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self.request_retirer.abort(
+                    req, reason=reason, finished_reason=reason.to_json()
+                )
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
@@ -6400,6 +6467,12 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
+        allocator = self.token_to_kv_pool_allocator
+        if scala_ledger_of(allocator) is not None:
+            # A step launched after this one may still read pages freed since.
+            allocator.retire_scala_pages(
+                has_inflight_consumer=self.forward_ct > (batch.forward_iter or 0)
+            )
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose step in flight commits their last output by length."""
@@ -6442,6 +6515,10 @@ class Scheduler(
             # this step; decode the rest next step instead of retracting them.
             batch.batch_is_full = False
             return None
+        if kv_full and _defer_decode_for_scala_pages(
+            self.token_to_kv_pool_allocator, batch, initial_bs
+        ):
+            return None
 
         forced = TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         if kv_full or forced:
@@ -6453,7 +6530,7 @@ class Scheduler(
 
     def _resolve_decode_pressure(
         self, pressure: DecodePressure, *, result_processed: bool
-    ) -> ScheduleBatch:
+    ) -> Optional[ScheduleBatch]:
         batch = pressure.batch
         if result_processed:
             batch.filter_batch()
@@ -6470,6 +6547,12 @@ class Scheduler(
         kv_full = pressure.kv_full
         if result_processed or offload is not None:
             kv_full = not batch.check_decode_mem()
+            # Check the surviving rows against the current quarantine before
+            # retract_decode unconditionally takes its first victim.
+            if kv_full and _defer_decode_for_scala_pages(
+                self.token_to_kv_pool_allocator, batch, pressure.initial_bs
+            ):
+                return None
 
         return self._finish_running_batch(
             batch=batch,
@@ -6485,7 +6568,7 @@ class Scheduler(
         *,
         kv_full: bool = False,
         forced: bool = False,
-    ) -> ScheduleBatch:
+    ) -> Optional[ScheduleBatch]:
         if kv_full or forced:
             if self.decode_offload_manager is not None:
                 self.decode_offload_manager.require_no_pending_offload()
@@ -6532,6 +6615,10 @@ class Scheduler(
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
+            if _defer_decode_for_scala_pages(
+                self.token_to_kv_pool_allocator, batch, initial_bs
+            ):
+                return None
         else:
             self.new_token_ratio_tracker.decay_step()
 
@@ -6542,6 +6629,7 @@ class Scheduler(
             return batch
 
         # Update batch tensors
+        batch.scala_decode_waits = False
         batch.prepare_for_decode()
         return batch
 
@@ -7419,6 +7507,13 @@ class Scheduler(
         # Flush any health-check signal deferred while the engine was busy.
         self.maybe_send_health_check_signal()
 
+        # No forward is in flight here, also when the server is not fully idle:
+        # a pass that waits for quarantined SCALA pages gets them back here.
+        retire_scala_pages(
+            self.token_to_kv_pool_allocator,
+            has_inflight_consumer=False,
+        )
+
         # Publish before the fully-idle gate: a no-batch-but-not-idle stall
         # (queues parked under KV pressure / disagg transfer) has no
         # process_batch_result to publish the growing gauge, and gating here
@@ -8045,6 +8140,11 @@ class Scheduler(
         self._retract_batches([(self.running_batch, self.last_batch)])
         self.last_batch = None
         self.cur_batch_for_debug = None
+        # The paused loop never reaches on_idle, and no forward is in flight.
+        retire_scala_pages(
+            self.token_to_kv_pool_allocator,
+            has_inflight_consumer=False,
+        )
         self._publish_paused_state()
 
     def _retract_batches(

@@ -32,6 +32,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
 )
+from sglang.srt.scala.state import get_runtime
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -87,6 +88,26 @@ class RadixLinearAttention(nn.Module):
             self.conv_weights = weight.squeeze() if weight.dim() > 2 else weight
 
     def forward(
+        self,
+        forward_batch: ForwardBatch,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+    ) -> torch.Tensor:
+        # SCALA recurrent-state consumer: the hooks sit outside the eager
+        # linear-attention break so they are recorded as graph nodes.
+        scala_runtime = get_runtime()
+        scala_decode = (
+            scala_runtime is not None and forward_batch.forward_mode.is_decode()
+        )
+        if scala_runtime is not None:
+            scala_runtime.begin_state_consumer(self.layer_id, decode=scala_decode)
+        output = self._forward_impl(forward_batch, mixed_qkv, a, b)
+        if scala_runtime is not None:
+            scala_runtime.end_state_consumer(self.layer_id, decode=scala_decode)
+        return output
+
+    def _forward_impl(
         self,
         forward_batch: ForwardBatch,
         mixed_qkv: torch.Tensor,

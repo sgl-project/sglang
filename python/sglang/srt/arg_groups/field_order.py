@@ -637,5 +637,7 @@ POSITIONAL_FIELD_ORDER = (
     "ssl_allowed_client_identities",
     "plaintext_listener_routes",
     "ssl_client_auth",
+    "enable_scala",
+    "scala_resident_layers",
 )
 # fmt: on

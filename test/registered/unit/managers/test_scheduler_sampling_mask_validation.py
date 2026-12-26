@@ -187,6 +187,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         retirer.stream_output = lambda reqs, _: sent.extend(reqs)
         scheduler = SimpleNamespace(
             disaggregation_mode=DisaggregationMode.NULL,
+            scala_prefill_graph=None,
             _flush_linker_ingress_batch=lambda: None,
             _uses_pp_linker_boundary=lambda: False,
             _set_or_validate_priority=lambda req: True,

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
+from sglang.srt.mem_cache.allocator.base import note_decode_preallocation
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
 from sglang.srt.mem_cache.capacity import shares_memory
@@ -154,6 +155,8 @@ def allocate_decode_receive(
         f"page_size={allocator.page_size}, "
         f"req={req.rid}"
     )
+
+    note_decode_preallocation(allocator, req, fill_len=fill_len)
 
     memory.requests.write(
         (

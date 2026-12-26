@@ -129,6 +129,7 @@ def buffer_devices(
     kv_mem_kinds: Sequence[str],
     gpu_id: int,
     has_staging: bool = False,
+    state_mem_kind: str = "VRAM",
 ) -> List[int]:
     """Device index per buffer in flat() order, plus staging when present."""
     if len(kv_mem_kinds) != len(keys.kv):
@@ -137,8 +138,9 @@ def buffer_devices(
         )
     devices = [-1 if kind == "DRAM" else gpu_id for kind in kv_mem_kinds]
     devices.extend([-1] * len(keys.aux))
+    state_device = -1 if state_mem_kind == "DRAM" else gpu_id
     for state_keys in keys.state:
-        devices.extend([gpu_id] * len(state_keys))
+        devices.extend([state_device] * len(state_keys))
     if has_staging:
         devices.append(gpu_id)
     return devices
