@@ -69,12 +69,16 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``supports_pynccl``: model-parallel groups create a PyNccl communicator
     when the caller does not choose. Read for out-of-tree platforms; in-tree
     devices decide in ``parallel_state``.
+    ``supports_megakernel``: allow ``--enable-megakernel`` to select a
+    target-specific provider on this out-of-tree platform.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
     ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
     in-tree devices qualify by construction.
+    ``supported_speculative_algorithms``: canonical uppercase names of the
+    built-in algorithms accepted by the default ``supports_speculative_algorithm`` hook.
     """
 
     supports_triton: bool = False
@@ -82,8 +86,10 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     piecewise_graph: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
+    supports_megakernel: bool = False
     supports_flashinfer: bool = False
     prefill_only_noop_kv_pool: bool = False
+    supported_speculative_algorithms: frozenset[str] = frozenset()
 
 
 class SRTPlatform(DeviceMixin):
@@ -112,6 +118,14 @@ class SRTPlatform(DeviceMixin):
         Called after ServerArgs is parsed.
         """
         pass
+
+    def get_megakernel_target(self) -> str | None:
+        """Return the registration target, identically in launcher and workers.
+
+        An opted-in platform must provide a target without initializing its
+        device runtime. This is also called from the tokenizer process.
+        """
+        return None
 
     def apply_profile_request_defaults(self, req: ProfileReq) -> None:
         """Fill platform defaults for fields a profile request leaves unset.
@@ -185,6 +199,14 @@ class SRTPlatform(DeviceMixin):
         caller that supplies ``MoeExpertExecutorContext``.
         """
         return None
+
+    def get_default_kda_prefill_backend(self) -> Optional[str]:
+        """A supported platform KDA prefill default, or None for shared policy."""
+        return None
+
+    def supports_linear_attn_extra_buffer(self, backend: str, hf_config: Any) -> bool:
+        """Whether this backend writes the model's tracked recurrent states."""
+        return backend == "triton"
 
     def get_weight_update_handlers(self) -> dict[str, Callable[..., Any]]:
         """Weight transports this platform serves through /plugin_weight_update, by name.
@@ -298,8 +320,12 @@ class SRTPlatform(DeviceMixin):
     # ------------------------------------------------------------------
 
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
-        """Whether this platform supports the named speculative algorithm."""
-        return False
+        """Check a built-in algorithm after alias resolution (e.g. NEXTN -> EAGLE).
+
+        Model and configuration checks still apply. Platforms whose answer
+        depends on the launch can override this method.
+        """
+        return algorithm.upper() in self.capabilities.supported_speculative_algorithms
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str

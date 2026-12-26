@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.storage.supernode.transport import (
     rpc,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.linker_config import resolve_supernode_peer
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     LookupCoverage,
@@ -53,6 +54,8 @@ logger = logging.getLogger(__name__)
 
 # Arbitrary lease TTL bounding how long a Pin can remain valid on the source.
 PIN_VALID_SECONDS = 15
+# Fence cancelled leases well past PIN_VALID_SECONDS to reject delayed Pins.
+UNPIN_FENCE_SECONDS = PIN_VALID_SECONDS * 4
 
 
 # ---- Slot Guard ----
@@ -115,13 +118,22 @@ class SlotGuard:
                     lengths.append(i)
             return full_pages, lengths
 
-    def pin(self, lease: str, expires: float, transfers: dict) -> dict:
+    def pin(
+        self,
+        lease: str,
+        ttl: float,
+        transfers: dict,
+        *,
+        deadline: float | None = None,
+    ) -> dict:
         with self.lock:
-            now = time.time()
+            now = time.monotonic()
+            if deadline is not None:
+                ttl = deadline - now
             while self.deadlines and self.deadlines[0][0] <= now:
                 _, cancelled = heappop(self.deadlines)
                 self.cancelled.discard(cancelled)
-            if not now < expires <= now + PIN_VALID_SECONDS:
+            if not 0 < ttl <= PIN_VALID_SECONDS:
                 raise ValueError("Expired or invalid Pin request")
             if lease in self.pins or lease in self.cancelled:
                 raise ValueError("Duplicate or cancelled Pin request")
@@ -141,13 +153,21 @@ class SlotGuard:
             self.pins[lease] = slots
             return rows
 
-    def unpin(self, lease: str, expires: float) -> None:
+    def unpin(
+        self,
+        lease: str,
+        ttl: float,
+        *,
+        deadline: float | None = None,
+    ) -> None:
         with self.lock:
             # Fence a Pin whose response timed out before the server handled it.
-            now = time.time()
-            if now < expires <= now + PIN_VALID_SECONDS and lease not in self.cancelled:
+            now = time.monotonic()
+            if deadline is not None:
+                ttl = deadline - now
+            if 0 < ttl <= PIN_VALID_SECONDS and lease not in self.cancelled:
                 self.cancelled.add(lease)
-                heappush(self.deadlines, (expires, lease))
+                heappush(self.deadlines, (now + max(ttl, UNPIN_FENCE_SECONDS), lease))
             for slot in self.pins.pop(lease, ()):
                 self.refs[slot] -= 1
                 if self.refs[slot] == 0:
@@ -361,7 +381,13 @@ class PeerTier:
         self.publish_worker = ThreadPoolExecutor(1, thread_name_prefix="peer-publish")
         self.unpin_worker = ThreadPoolExecutor(1, thread_name_prefix="peer-unpin")
         self.imported_descriptors: dict[str, tuple[str, dict]] = {}
-        self.control = ControlService(endpoint, self._dispatch, config.get("tls"))
+        self._peer_clock: dict[str, tuple[str, float, float]] = {}
+        self.control = ControlService(
+            endpoint,
+            self._dispatch,
+            config.get("tls"),
+            on_reply_failed=self._on_control_reply_failed,
+        )
 
     def _index_pools(self, params):
         pools_by_source: dict[PoolName, set[PoolName]] = {}
@@ -445,6 +471,24 @@ class PeerTier:
             self.control.client_tls,
         )
 
+    @staticmethod
+    def _resolve_ttl_and_deadline(
+        message: dict, identity: str | None = None
+    ) -> tuple[float, float | None]:
+        if "deadline_identity" in message:
+            if identity is None or message["deadline_identity"] != identity:
+                raise ValueError("Peer instance identity mismatch")
+            if "deadline" not in message:
+                raise ValueError("Missing Pin deadline")
+            return 0.0, float(message["deadline"])
+        if "ttl" in message:
+            return float(message["ttl"]), None
+        return float(message["expires"]) - time.time(), None
+
+    def _on_control_reply_failed(self, message: dict) -> None:
+        if message.get("action") == "pin" and isinstance(message.get("lease"), str):
+            self.guard.unpin(message["lease"], PIN_VALID_SECONDS)
+
     def _dispatch(self, message: dict) -> dict:
         if message["domain"] != self.domain or message["layout"] != self.layout_id:
             raise ValueError("Peer domain or layout mismatch")
@@ -453,13 +497,28 @@ class PeerTier:
             full_pages, pages = self.guard.restorable(
                 message["keys"], self.full_pools, self.terminal_pools
             )
-            return {"full_pages": full_pages, "pages": pages}
+            return {
+                "full_pages": full_pages,
+                "pages": pages,
+                "identity": self.identity,
+                "server_mono": time.monotonic(),
+            }
         if action == "unpin":
-            self.guard.unpin(message["lease"], message["expires"])
+            if (
+                "deadline_identity" in message
+                and message["deadline_identity"] != self.identity
+            ):
+                return {}
+            ttl, deadline = self._resolve_ttl_and_deadline(message, self.identity)
+            self.guard.unpin(message["lease"], ttl, deadline=deadline)
             return {}
         if action == "pin":
+            ttl, deadline = self._resolve_ttl_and_deadline(message, self.identity)
             rows = self.guard.pin(
-                message["lease"], message["expires"], message["transfers"]
+                message["lease"],
+                ttl,
+                message["transfers"],
+                deadline=deadline,
             )
             response = {"rows": rows, "identity": self.identity}
             if message.get("known_identity") != self.identity:
@@ -472,10 +531,17 @@ class PeerTier:
     ) -> list[LookupCoverage]:
         def probe_worker(worker: str) -> LookupCoverage:
             available, valid_ends = [], []
+            endpoint = self.peers[worker]
             try:
-                response = self._call(self.peers[worker], "lookup", keys=hashes)
+                response = self._call(endpoint, "lookup", keys=hashes)
                 available = list(range(1, response["full_pages"] + 1))
                 valid_ends = response["pages"]
+                if "identity" in response and "server_mono" in response:
+                    self._peer_clock[endpoint] = (
+                        response["identity"],
+                        float(response["server_mono"]),
+                        time.monotonic(),
+                    )
             except (OSError, ValueError):
                 logger.debug("Supernode lookup failed for %s", worker, exc_info=True)
             return LookupCoverage(available, valid_ends)
@@ -504,7 +570,6 @@ class PeerTier:
     def _restore(self, transfers, endpoint: str, ready: TransferReady) -> bool:
         self.device_module.set_device(self.device)
         lease = uuid4().hex
-        expires = time.time() + PIN_VALID_SECONDS - 2
         identity, buffers = self.imported_descriptors.get(endpoint, (None, None))
         stream = self.device_module.Stream()
         # Prepare local rows outside the source pin window.
@@ -513,15 +578,24 @@ class PeerTier:
             t.name: self.pools[t.name].prepare_locations(t.host_indices)
             for t in transfers
         }
+        # Legacy peers check expires against their own wall clock. Allow 2s of skew.
+        legacy_expires = time.time() + PIN_VALID_SECONDS - 2
         try:
-            grant = self._call(
-                endpoint,
-                "pin",
-                expires=expires,
-                lease=lease,
-                known_identity=identity,
-                transfers={t.name: t.keys for t in transfers},
-            )
+            pin_fields: dict[str, Any] = {
+                "ttl": PIN_VALID_SECONDS,
+                "expires": legacy_expires,
+                "lease": lease,
+                "known_identity": identity,
+                "transfers": {t.name: t.keys for t in transfers},
+            }
+            peer_clock = self._peer_clock.get(endpoint)
+            if peer_clock is not None:
+                clock_id, server_mono, local_mono = peer_clock
+                pin_fields["deadline_identity"] = clock_id
+                pin_fields["deadline"] = (
+                    server_mono + (time.monotonic() - local_mono) + PIN_VALID_SECONDS
+                )
+            grant = self._call(endpoint, "pin", **pin_fields)
             if grant["identity"] != identity:
                 if identity is not None:
                     # Only the copy worker uses these mappings, after the last
@@ -552,14 +626,20 @@ class PeerTier:
                 # A failed fence cannot return destination slots to inference.
                 logger.exception("Peer transfer stream failed to quiesce")
                 os._exit(1)
-            self.unpin_worker.submit(self._release, endpoint, lease, expires)
+            self.unpin_worker.submit(self._release, endpoint, lease, legacy_expires)
 
-    def _release(self, endpoint: str, lease: str, expires: float) -> None:
+    def _release(self, endpoint: str, lease: str, legacy_expires: float) -> None:
         for delay in (0, 0.02, 0.1, 0.5):
             if delay:
                 time.sleep(delay)
             try:
-                self._call(endpoint, "unpin", lease=lease, expires=expires)
+                self._call(
+                    endpoint,
+                    "unpin",
+                    lease=lease,
+                    ttl=PIN_VALID_SECONDS,
+                    expires=legacy_expires,
+                )
                 return
             except (OSError, ValueError):
                 continue
@@ -633,30 +713,14 @@ def create_peer_tier(
     - Nested ``peer`` dict:
       - ``enabled=False`` or ``backend in ("none", "disabled")`` -> ``None``.
       - ``backend="default"`` (or omitted) -> generic :class:`PeerTier` backed by
-        :func:`create_peer_transport` (``ipc``, ``fabric``, or ``dynamic``).
+        :func:`create_peer_transport` (``nvlink_ipc``, ``nvlink_fabric``, or ``dynamic``).
       - ``backend="dynamic"`` -> custom :class:`PeerTier` subclass via
         ``peer_module_path`` + ``peer_class`` when replacing the control plane too.
     """
-    peer_cfg = config.get("peer")
-    if peer_cfg is None:
-        if "peers" not in config:
-            return None
-        backend = "default"
-        resolved_cfg = dict(config)
-    else:
-        if not isinstance(peer_cfg, dict):
-            raise ValueError("Supernode 'peer' config must be a JSON object")
-        if peer_cfg.get("enabled") is False:
-            return None
-        backend = peer_cfg.get("backend", "default")
-        if backend in ("none", "disabled"):
-            return None
-        resolved_cfg = {
-            **{
-                k: config[k] for k in ("model_id", "domain", "transport") if k in config
-            },
-            **peer_cfg,
-        }
+    peer = resolve_supernode_peer(config)
+    if peer is None:
+        return None
+    backend, resolved_cfg = peer
 
     if backend in ("default", "nvlink"):
         return PeerTier(
