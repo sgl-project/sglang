@@ -652,23 +652,32 @@ def _silu_and_mul_post_quant_kernel_sail(
                 )
             else:
                 # -- FP8 / INT8 quantization --
-                _absmax = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10)
-                output_s = _absmax / fp8_max
+                # A hidden block can hold N_GROUPS quantization groups, so
+                # reduce and store one scale per group like the alpha branch
+                # and the upstream _silu_and_mul_post_quant_kernel.
+                gate_up_2d = tl.reshape(gate_up, (N_GROUPS, QUANT_GROUP_SIZE))
+                group_absmax = tl.max(tl.abs(gate_up_2d), axis=1)
+                group_absmax = tl.maximum(group_absmax, 1e-10)
+                output_s = group_absmax / fp8_max
                 if SCALE_UE8M0:
                     output_s = tl.exp2(tl.ceil(tl.log2(tl.abs(output_s))))
-                output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max)
+                inv_s = tl.reshape(1.0 / output_s, (N_GROUPS, 1))
+                output_q_2d = tl.clamp(gate_up_2d * inv_s, fp8_min, fp8_max)
                 if output_ptr.dtype.element_ty == tl.int8:
                     # float->int8 casts truncate; round to nearest even first to
                     # keep the error unbiased within half a quantization step.
-                    output_q = libdevice.rint(output_q)
-                output_q = output_q.to(output_ptr.dtype.element_ty)
+                    output_q_2d = libdevice.rint(output_q_2d)
+                output_q = tl.reshape(output_q_2d, (BLOCK_N,)).to(
+                    output_ptr.dtype.element_ty
+                )
                 tl.store(
                     output_ptr_offs + token_index * stride_output_1,
                     output_q,
                     mask=offs_in_d < size_n,
                 )
+                scale_offs = scale_base + token_index * stride_output_scale_1
                 tl.store(
-                    scale_base + token_index * stride_output_scale_1,
+                    scale_offs + tl.arange(0, N_GROUPS) * stride_output_scale_2,
                     output_s,
                 )
 
@@ -951,14 +960,11 @@ def silu_and_mul_masked_post_quant_fwd_sail(
         num_warps = 1
         NUM_STAGES = 6
 
-    if not use_int8:
-        hidden_dim_split_block_num = triton.cdiv(size_n, BLOCK_N)
-    else:
-        hidden_dim_split_block_num = 1
+    hidden_dim_split_block_num = triton.cdiv(size_n, BLOCK_N)
     assert BLOCK_N % quant_group_size == 0
 
     if not use_mxfp4:
-        # The alpha branch writes N_GROUPS scales per hidden block; insufficient
+        # Both activations write N_GROUPS scales per hidden block; insufficient
         # capacity would overwrite a neighboring token/expert. MXFP4 uses its own
         # transposed scale-pair layout.
         n_groups = BLOCK_N // quant_group_size
