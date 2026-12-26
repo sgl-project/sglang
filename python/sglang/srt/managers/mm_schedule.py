@@ -1004,9 +1004,9 @@ def _plan_frame_groups(
         eligible = grid is not None
         long_clip = eligible and len(item.offsets) > 1
         if shards is None and eligible and len(items) > 1:
-            if (
-                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                or envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is not None
+            max_patches_per_call = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
+            if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get() or (
+                max_patches_per_call is not None and max_patches_per_call > 0
             ):
                 shards = 0
             else:
@@ -1118,7 +1118,7 @@ def _frame_group_packs(
         return []
     graph = envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
     max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
-    if max_patches is not None:
+    if max_patches is not None and max_patches > 0:
         per_call = max(1, max_patches // group_patches)
     elif graph:
         per_call = _FRAME_GROUPS_PER_GRAPH_CALL
