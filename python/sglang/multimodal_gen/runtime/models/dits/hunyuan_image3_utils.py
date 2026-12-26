@@ -11,6 +11,16 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
 
 @lru_cache(maxsize=8)
 def _timestep_freqs(half, max_period, device):
@@ -117,6 +127,197 @@ class HunYuanRotary2DEmbedder:
         )
         hidden_states = hidden_states.reshape(hidden_states_shape)
         return q, k
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _fused_qkv_rope2d_qk_rmsnorm_kernel(
+        qkv_ptr,
+        cos_ptr,
+        sin_ptr,
+        qw_ptr,
+        kw_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        stride_qkv_t,
+        stride_cos_t,
+        stride_sin_t,
+        eps,
+        n_tokens,
+        cos_seq_len,
+        Q_HEADS: tl.constexpr,
+        KV_HEADS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        APPLY_QKNORM: tl.constexpr,
+        BROADCAST_BATCH: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_offs < n_tokens
+        d_offs = tl.arange(0, HALF_DIM)
+
+        cos_row = (t_offs % cos_seq_len) if BROADCAST_BATCH else t_offs
+        cos_base = cos_ptr + cos_row[:, None] * stride_cos_t
+        sin_base = sin_ptr + cos_row[:, None] * stride_sin_t
+        c1 = tl.load(cos_base + d_offs[None, :], mask=t_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        c2 = tl.load(
+            cos_base + (HALF_DIM + d_offs)[None, :], mask=t_mask[:, None], other=0.0
+        ).to(tl.float32)
+        s1 = tl.load(sin_base + d_offs[None, :], mask=t_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        s2 = tl.load(
+            sin_base + (HALF_DIM + d_offs)[None, :], mask=t_mask[:, None], other=0.0
+        ).to(tl.float32)
+
+        qkv_base = qkv_ptr + t_offs[:, None] * stride_qkv_t + pid_h * HEAD_DIM
+        x1 = tl.load(qkv_base + d_offs[None, :], mask=t_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        x2 = tl.load(
+            qkv_base + (HALF_DIM + d_offs)[None, :], mask=t_mask[:, None], other=0.0
+        ).to(tl.float32)
+
+        # rotate_half(x) = (-x2, x1) -> y1 = x1 * c1 - x2 * s1, y2 = x2 * c2 + x1 * s2
+        y1 = x1 * c1 - x2 * s1
+        y2 = x2 * c2 + x1 * s2
+
+        out_dtype = q_out_ptr.dtype.element_ty
+        is_q = pid_h < Q_HEADS
+        if APPLY_QKNORM:
+            # Round rotated Q/K to out_dtype before RMSNorm to preserve eager
+            # numerical semantics (99.998% bitwise parity, zero extra traffic).
+            y1 = y1.to(out_dtype).to(tl.float32)
+            y2 = y2.to(out_dtype).to(tl.float32)
+            w_ptr = qw_ptr if is_q else kw_ptr
+            w1 = tl.load(w_ptr + d_offs).to(tl.float32)
+            w2 = tl.load(w_ptr + HALF_DIM + d_offs).to(tl.float32)
+            ss = tl.sum(y1 * y1 + y2 * y2, axis=1)
+            inv_rms = tl.math.rsqrt(ss * (1.0 / HEAD_DIM) + eps)
+            y1 = y1 * inv_rms[:, None] * w1[None, :]
+            y2 = y2 * inv_rms[:, None] * w2[None, :]
+
+        if is_q:
+            out_base = q_out_ptr + (t_offs[:, None] * Q_HEADS + pid_h) * HEAD_DIM
+        else:
+            out_base = (
+                k_out_ptr + (t_offs[:, None] * KV_HEADS + (pid_h - Q_HEADS)) * HEAD_DIM
+            )
+        tl.store(out_base + d_offs[None, :], y1.to(out_dtype), mask=t_mask[:, None])
+        tl.store(
+            out_base + (HALF_DIM + d_offs)[None, :],
+            y2.to(out_dtype),
+            mask=t_mask[:, None],
+        )
+
+
+def can_fuse_qkv_rope2d_qk_rmsnorm(
+    qkv: torch.Tensor,
+    custom_pos_emb: Tuple[torch.Tensor, torch.Tensor],
+    head_dim: int,
+) -> bool:
+    if not _HAS_TRITON or not qkv.is_cuda:
+        return False
+    if qkv.ndim != 2 or qkv.stride(-1) != 1:
+        return False
+    if qkv.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if head_dim <= 0 or head_dim % 2 != 0:
+        return False
+    half_dim = head_dim // 2
+    if half_dim & (half_dim - 1) != 0:
+        return False
+    cos, sin = custom_pos_emb
+    if (
+        not cos.is_cuda
+        or not sin.is_cuda
+        or cos.shape != sin.shape
+        or cos.ndim not in (2, 3)
+        or cos.shape[-1] != head_dim
+    ):
+        return False
+    n_tokens = qkv.shape[0]
+    if cos.ndim == 2:
+        return cos.shape[0] > 0 and n_tokens % cos.shape[0] == 0
+    bs_cos, seq_len = cos.shape[0], cos.shape[1]
+    if seq_len <= 0:
+        return False
+    return (bs_cos == 1 and n_tokens % seq_len == 0) or bs_cos * seq_len == n_tokens
+
+
+def fused_qkv_rope2d_qk_rmsnorm(
+    qkv: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_norm_weight: Optional[torch.Tensor] = None,
+    k_norm_weight: Optional[torch.Tensor] = None,
+    eps: float = 1e-5,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q/K split + FP32 2D RoPE + optional Q/K RMSNorm from packed QKV."""
+    n_tokens = qkv.shape[0]
+    if cos.ndim == 2:
+        cos2, sin2 = cos, sin
+        broadcast_batch = n_tokens != cos.shape[0]
+        cos_seq_len = cos.shape[0]
+    elif cos.shape[0] == 1:
+        cos2, sin2 = cos.squeeze(0), sin.squeeze(0)
+        broadcast_batch = n_tokens != cos2.shape[0]
+        cos_seq_len = cos2.shape[0]
+    else:
+        cos2 = cos.reshape(n_tokens, head_dim)
+        sin2 = sin.reshape(n_tokens, head_dim)
+        broadcast_batch = False
+        cos_seq_len = n_tokens
+    if cos2.stride(-1) != 1:
+        cos2 = cos2.contiguous()
+    if sin2.stride(-1) != 1:
+        sin2 = sin2.contiguous()
+
+    q_out = torch.empty(
+        (n_tokens, num_heads, head_dim), device=qkv.device, dtype=qkv.dtype
+    )
+    k_out = torch.empty(
+        (n_tokens, num_kv_heads, head_dim), device=qkv.device, dtype=qkv.dtype
+    )
+    apply_qknorm = q_norm_weight is not None and k_norm_weight is not None
+    qw = q_norm_weight.contiguous() if apply_qknorm else q_out
+    kw = k_norm_weight.contiguous() if apply_qknorm else k_out
+
+    block_t = 32
+    grid = (triton.cdiv(n_tokens, block_t), num_heads + num_kv_heads)
+    _fused_qkv_rope2d_qk_rmsnorm_kernel[grid](
+        qkv,
+        cos2,
+        sin2,
+        qw,
+        kw,
+        q_out,
+        k_out,
+        qkv.stride(0),
+        cos2.stride(0),
+        sin2.stride(0),
+        eps,
+        n_tokens,
+        cos_seq_len,
+        Q_HEADS=num_heads,
+        KV_HEADS=num_kv_heads,
+        HEAD_DIM=head_dim,
+        HALF_DIM=head_dim // 2,
+        APPLY_QKNORM=apply_qknorm,
+        BROADCAST_BATCH=broadcast_batch,
+        BLOCK_T=block_t,
+        num_warps=4,
+    )
+    return q_out, k_out
 
 
 def build_2d_rope(

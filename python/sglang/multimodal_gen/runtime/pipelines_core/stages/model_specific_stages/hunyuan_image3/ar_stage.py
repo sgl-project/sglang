@@ -8,6 +8,7 @@ import torch
 from PIL import Image as PILImage
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
     enable_cache_on_transformer,
@@ -256,6 +257,7 @@ class HunyuanImage3AR(PipelineStage):
         vision_aligner,
         max_cond_encode_chunk: int | None = None,
         use_flash_segments: bool = False,
+        auto_flash_segments: bool = False,
     ):
         super().__init__()
         self.ar_model = ar_model
@@ -268,6 +270,7 @@ class HunyuanImage3AR(PipelineStage):
         # Initial cond-encode chunk cap from --batching-max-size.
         self._max_cond_encode_chunk = max_cond_encode_chunk
         self._use_flash_segments = use_flash_segments
+        self._auto_flash_segments = auto_flash_segments
         self._custom_tokenizer = HunyuanImage3TokenizerWrapper(tokenizer)
         self._gen_config_cache: dict | None = None
         self._cache_dit_adapter = None
@@ -1270,9 +1273,15 @@ class HunyuanImage3AR(PipelineStage):
         prefix_len = _step_invariant_prefix_len(
             image_mask, timestep_index, tokenizer_output
         )
+        use_flash_segments = self._use_flash_segments or (
+            self._auto_flash_segments
+            and all(
+                quality_allows(req.sampling_params.quality, "lossless") for req in reqs
+            )
+        )
         attn_segments = (
             _attention_segments(tokenizer_output, tok["seq_len"])
-            if self._use_flash_segments
+            if use_flash_segments
             else None
         )
 
