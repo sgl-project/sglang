@@ -1,0 +1,452 @@
+"""CPU-only bootstrap and example checks. Run with python3 -I tests/test_workflow.py."""
+
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ASSETS = SCRIPTS.parent / "assets"
+BOOTSTRAP = SCRIPTS / "e0/e0_bootstrap.py"
+SERVE = ASSETS / "serve/serve.sh"
+PREFILL = ASSETS / "bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh"
+DECODE = ASSETS / "bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh"
+
+
+class WorkflowTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def argv(self, script, *changes):
+        # Run a private copy with a fake Python entry point, not the actual server/client.
+        fake = self.root / "python3"
+        fake.write_text("#!/bin/bash\nprintf '%s\\0' \"$@\"\n")
+        fake.chmod(0o755)
+        (self.root / "repos/sglang").mkdir(parents=True, exist_ok=True)
+        (self.root / "aisbench/tools").mkdir(parents=True, exist_ok=True)
+        source = script.read_text().replace("/workspace/bringup", str(self.root))
+        source = source.replace("/usr/local/Ascend/ascend-toolkit/latest/set_env.sh", "/dev/null")
+        source = source.replace("/usr/local/Ascend/nnal/atb/set_env.sh", "/dev/null")
+        for old, new in changes:
+            self.assertIn(old, source)
+            source = source.replace(old, new)
+        copy = self.root / script.name
+        copy.write_text(source)
+        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root))
+        cmd = subprocess.check_output(["bash", copy], env=env, cwd=self.root)
+        return cmd.decode().removesuffix("\0").split("\0")
+
+    def test_service_copy_uses_model_and_topology_edits(self):
+        baseline = self.argv(SERVE)
+        self.assertEqual(baseline[:2], ["-m", "sglang.launch_server"])
+        self.assertIn("--disable-radix-cache", baseline)
+        self.assertIn("--trust-remote-code", baseline)
+        self.assertNotIn("--dp-size", baseline)
+        decode = self.argv(
+            SERVE,
+            ("MODEL=/models/Qwen3-235B-A22B-Instruct-2507", 'MODEL="/weights/Model Q"'),
+            ("--tp-size 16", "--tp-size 8"),
+            ("--ep-size 16", "--ep-size 8"),
+            ("--attn-dp-size 16", "--attn-dp-size 8"),
+            ("--port 30000", "--port 30123"),
+            ("--disable-radix-cache", ""),
+            ("--trust-remote-code", ""),
+        )
+        self.assertEqual(decode[decode.index("--model-path") + 1], "/weights/Model Q")
+        self.assertEqual(decode[decode.index("--served-model-name") + 1], "Model Q")
+        for flag in ("--tp-size", "--ep-size", "--attn-dp-size"):
+            self.assertEqual(baseline[baseline.index(flag) + 1], "16")
+            self.assertEqual(decode[decode.index(flag) + 1], "8")
+        self.assertEqual(decode[decode.index("--port") + 1], "30123")
+        self.assertNotIn("--disable-radix-cache", decode)
+        self.assertNotIn("--trust-remote-code", decode)
+
+    def test_moe_tuning_example(self):
+        args = self.argv(SERVE)
+        self.assertEqual(args[args.index("--moe-a2a-backend") + 1], "ascend_ops")
+        self.assertIn("--disable-shared-experts-fusion", args)
+        config = json.loads(args[args.index("--moe-ascend-ops-config") + 1])
+        self.assertEqual(config, {"prefill": "fused_op", "decode": "fused_op"})
+        self.assertEqual(args[args.index("--cuda-graph-backend-decode") + 1], "full")
+        first = args.index("--cuda-graph-bs-decode") + 1
+        self.assertEqual(args[first : first + 5], ["1", "2", "4", "8", "10"])
+        ranks = int(args[args.index("--attn-dp-size") + 1])
+        self.assertEqual(int(args[args.index("--chunked-prefill-size") + 1]), 1920 * ranks)
+        self.assertEqual(int(args[args.index("--max-running-requests") + 1]), 10 * ranks)
+
+    def test_aisbench_example_keeps_phases_separate(self):
+        p = self.argv(PREFILL)
+        d = self.argv(DECODE)
+        for args in (p, d):
+            self.assertEqual(args[0], "aisbench_test.py")
+            self.assertEqual(args[args.index("--input_len") + 1], "16384")
+            self.assertEqual(args[args.index("--concurrency") + 1], "32")
+            self.assertEqual(args[args.index("--data_num") + 1], "64")
+            self.assertEqual(args[args.index("--request_rate") + 1], "0")
+            self.assertEqual(args[args.index("--npu_num") + 1], "8")
+        self.assertEqual(p[p.index("--dataset_type") + 1], "normal")
+        self.assertNotIn("--prefix_test", p)
+        self.assertNotIn("--repeat_rate", p)
+        self.assertEqual(d[d.index("--dataset_type") + 1], "prefix_cache")
+        self.assertEqual(d[d.index("--prefix_seed") + 1], "42")
+        self.assertEqual(p[p.index("--output_len") + 1], "1")
+        self.assertIn("--prefix_test", d)
+        self.assertEqual(d[d.index("--output_len") + 1], "1024")
+        self.assertEqual(d[d.index("--repeat_rate") + 1], "100%")
+        self.assertEqual(d[d.index("--prefix_num") + 1], "1")
+        service = self.argv(SERVE)
+        self.assertEqual(d[d.index("--dp") + 1], service[service.index("--attn-dp-size") + 1])
+        edited = self.argv(DECODE, ("--dp 16", "--dp 2"), ("--npu_num 8", "--npu_num 4"))
+        self.assertEqual(edited[edited.index("--dp") + 1], "2")
+        self.assertEqual(edited[edited.index("--npu_num") + 1], "4")
+
+    def test_plan_no_remote_or_receipt(self):
+        config = dict(
+            schema="npu-bringup-e0/v1",
+            target=dict(alias="invalid.invalid", machine_type="A3", npu_mode="direct"),
+            mindie=dict(client="codex"),
+            container=dict(name="example", work_root="/work", weights_path="/model"),
+        )
+        for path, rc in [("/work", 0), ("/work/../root", 2)]:
+            config["container"]["work_root"] = path
+            (self.root / "e0.json").write_text(json.dumps(config))
+            p = subprocess.run(
+                [sys.executable, "-I", BOOTSTRAP, "--dry-run", "--json"],
+                cwd=self.root,
+                env={"PATH": ""},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p.returncode, rc, p.stderr)
+            self.assertEqual(json.loads(p.stdout)["status"], "blocked" if rc else "planned")
+            self.assertFalse((self.root / "E0_RESULT.json").exists())
+
+    def test_image_only_plan(self):
+        cfg = dict(
+            schema="npu-bringup-e0/v1",
+            target=dict(alias="test", machine_type="A3", npu_mode="static-only"),
+            mindie=dict(client="codex"),
+            container=dict(work_root="/work", weights_path="/data/model", privileged=True),
+        )
+        template = json.loads((ASSETS / "config/e0.example.json").read_bytes())
+        self.assertIn("image", template["container"])
+        self.assertNotIn("name", template["container"])
+        for image, path, rc in [
+            (None, "/data/model", 2),
+            ("test/image:one", "/home", 2),
+            ("test/image:one", "/data/model", 0),
+        ]:
+            cfg["container"].update(image=image, weights_path=path)
+            (self.root / "e0.json").write_text(json.dumps(cfg))
+            p = subprocess.run(
+                [sys.executable, "-I", BOOTSTRAP, "--dry-run", "--json"],
+                cwd=self.root,
+                env={"PATH": ""},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p.returncode, rc, p.stderr)
+            self.assertFalse((self.root / "E0_CONTAINER.json").exists())
+
+    def test_codex_client_is_detected_before_install(self):
+        cfg = dict(
+            schema="npu-bringup-e0/v1",
+            target=dict(alias="test", machine_type="A3", npu_mode="static-only"),
+            container=dict(
+                image="example:test",
+                work_root="/work",
+                weights_path="/data/model",
+                privileged=True,
+            ),
+        )
+        for supplied, expected in [(None, 0), ("4c09dc39d4ef", 2)]:
+            if supplied:
+                cfg["mindie"] = dict(client=supplied)
+            (self.root / "e0.json").write_text(json.dumps(cfg))
+            proc = subprocess.run(
+                [sys.executable, "-I", BOOTSTRAP, "--dry-run", "--json"],
+                cwd=self.root,
+                env={"PATH": "", "CODEX_THREAD_ID": "test"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, expected, proc.stderr)
+            if supplied:
+                self.assertIn("client ID", json.loads(proc.stdout)["blockers"][0]["error"])
+
+    def test_native_docker_only_and_lost_reply(self):
+        mod = runpy.run_path(str(BOOTSTRAP))
+        state = self.root / "E0_CONTAINER.json"
+        c = dict(
+            image="test/image:one", work_root="/work", weights_path="/models/model", privileged=True
+        )
+        image_id = "sha256:" + "1" * 64
+        actual = {}
+        created = []
+
+        def docker(action, *args):
+            if action == "image":
+                return image_id
+            if action == "create" and not actual:
+                name = args[0]
+                created.append(name)
+                self.assertEqual(
+                    args[1:], (image_id, "/models/model", "0,1,2,3", "A3", "--privileged")
+                )
+                actual.update(
+                    Name="/" + name,
+                    Id="2" * 64,
+                    Image=image_id,
+                    Config=dict(
+                        Labels={"sglang.bringup.e0": name}, Entrypoint=["sleep"], Cmd=["infinity"]
+                    ),
+                    HostConfig=dict(Privileged=True, IpcMode="host", NetworkMode="host"),
+                )
+                raise RuntimeError("reply lost")
+            self.assertIn(action, ["inspect", "create"])
+            self.assertIn(args[0], [actual["Id"], created[0]])
+            return json.dumps(actual)
+
+        def provision():
+            return mod["bound_container"](
+                {"alias": "test"},
+                c,
+                dict(device_ids=[0, 1, 2, 3], machine_type="A3"),
+                "apply",
+                state,
+                docker,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "reply lost"):
+            provision()
+        self.assertEqual(provision()["Id"], actual["Id"])
+        self.assertEqual(provision()["Name"], actual["Name"])
+        self.assertEqual(len(created), 1)
+        for obj, key, bad in [
+            (actual["HostConfig"], "Privileged", False),
+            (actual["Config"], "Labels", {}),
+            (actual, "Image", "sha256:" + "3" * 64),
+        ]:
+            original = obj[key]
+            obj[key] = bad
+            with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                provision()
+            obj[key] = original
+
+    def test_a3_and_a5_inventory_and_image(self):
+        mod = runpy.run_path(str(BOOTSTRAP))
+        for machine, product, cards, dies in [
+            ("A3", "Ascend910", 8, 16),
+            ("A5", "Ascend950DT", 8, 8),
+        ]:
+            t = dict(alias="test", machine_type=machine, npu_mode="static-only")
+            hw = dict(machine_type=machine, npu_count=cards, die_count=dies)
+            devices = [dict(phy_id=i, health="OK") for i in range(dies)]
+            h = dict(alias="test", hardware=hw, devices=devices, reachable=True)
+            probe = dict(ok=True, snapshot=dict(hosts=[h]))
+            result = mod["inventory"](t, probe, dict(products=[product], physical_cards=cards))
+            self.assertEqual(len(result["device_ids"]), dies)
+            self.assertEqual(result["physical_cards"], cards)
+            self.assertEqual(result["npu_mode"], "static-only")
+            with self.assertRaises(ValueError):
+                mod["inventory"](t, probe, dict(products=["wrong"], physical_cards=cards))
+            devices[0]["health"] = "Alarm"
+            with self.assertRaises(ValueError):
+                mod["inventory"](t, probe, dict(products=[product], physical_cards=cards))
+            cfg = dict(
+                schema="npu-bringup-e0/v1",
+                target=t,
+                mindie={"client": "codex"},
+                container=dict(
+                    image="test/sglang:cann9.3.0.P250-950-20261223",
+                    privileged=True,
+                    work_root="/work",
+                    weights_path="/models/weights",
+                ),
+            )
+            if machine == "A3":
+                with self.assertRaisesRegex(ValueError, "platform marker"):
+                    mod["validate"](cfg)
+            else:
+                mod["validate"](cfg)
+                cfg["container"]["image"] = "test/sglang:cann9.3.0.P250-a3-20261223"
+                with self.assertRaisesRegex(ValueError, "platform marker"):
+                    mod["validate"](cfg)
+            cfg["container"]["privileged"] = False
+            with self.assertRaisesRegex(ValueError, "approval"):
+                mod["validate"](cfg)
+
+    def test_direct_host_check_only_registers_probes_and_diagnoses(self):
+        mod = runpy.run_path(str(BOOTSTRAP))
+        target = dict(alias="test", machine_type="A5", host="test", user="tester", port=22)
+        cfg = dict(
+            schema="npu-bringup-e0/v1",
+            target=target,
+            mindie=dict(client="codex"),
+            container=dict(name="example", work_root="/work", weights_path="/model"),
+        )
+        mod["validate"](cfg)
+        self.assertEqual(target["npu_mode"], "static-only")
+        for legacy in ("shared", "exclusive"):
+            target["npu_mode"] = legacy
+            with self.assertRaisesRegex(ValueError, "static-only"):
+                mod["validate"](cfg)
+        target["npu_mode"] = "direct"
+        mod["validate"](cfg)
+        cli = self.root / "mindie"
+        cli.write_text(
+            """#!/usr/bin/env bash
+set -eu
+case $1 in
+    host) printf '%s\\n' '{"machines":[{"alias":"test","ssh_host":"test","ssh_port":22,"ssh_user":"tester"}]}' ;;
+    doctor) printf '%s\\n' '{"ok":true}' ;;
+    probe) printf '%s\\n' '{"ok":true,"snapshot":{"hosts":[{"alias":"test","reachable":true,"hardware":{"machine_type":"A5","npu_count":1,"die_count":1},"devices":[{"phy_id":0,"health":"OK","processes":[1]}]}]}}' ;;
+    *) exit 97 ;;
+esac
+"""
+        )
+        cli.chmod(0o755)
+        fake_ssh = self.root / "ssh"
+        fake_ssh.write_text(
+            "#!/bin/bash\n[[ $1 == 'python3 -I -' ]] || exit 2\n"
+            'printf \'%s\\n\' \'{"products":["Ascend950DT"],"physical_cards":1}\'\n'
+        )
+        fake_ssh.chmod(0o755)
+        result = mod["host"](target, cli, [fake_ssh], "check", self.root)
+        self.assertEqual(result["busy"], [0])
+        self.assertEqual(result["remote_doctor"], "ok")
+        self.assertEqual(result["npu_mode"], "direct")
+
+    def test_image_hal_order(self):
+        """Only override a shadowed driver; preserve the remaining image search path."""
+        docker = self.root / "docker"
+        docker.write_text(
+            "#!/bin/bash\n[[ $1 == image && $2 == inspect && $6 == test ]] || exit 1\n"
+            'printf "%s\\n" "$IMAGE_ENV"\n'
+        )
+        docker.chmod(0o755)
+        driver = "/usr/local/Ascend/driver/lib64/driver"
+        stub = "/toolkit/arch/devlib/device"
+        other = "/tools with spaces:/cann/lib64"
+        for original, corrected in [
+            (
+                f"{other}:{stub}:/x/devlib/device/:{driver}:",
+                f"{other}:{driver}:{stub}:/x/devlib/device/:",
+            ),
+            (f"{stub}/:{driver}/", f"{driver}/:{stub}/"),
+            (f"{other}:{driver}:{stub}", None),
+            (f"{other}:{driver}", None),
+            (f"{stub}:{other}", None),
+            (f"{stub}-backup:{driver}", None),
+            (None, None),
+        ]:
+            image = ["OTHER=unchanged"]
+            if original is not None:
+                image.append("LD_LIBRARY_PATH=" + original)
+            result = subprocess.check_output(
+                ["bash", SCRIPTS / "e0/create_container.sh", "driver-env", "test"],
+                env=dict(
+                    os.environ,
+                    PATH=f"{self.root}:{os.environ['PATH']}",
+                    IMAGE_ENV=json.dumps(image),
+                ),
+                text=True,
+            )
+            self.assertEqual(result, f"LD_LIBRARY_PATH={corrected}\n" if corrected else "")
+
+    def test_full_docker_disk_prevents_pull_and_create(self):
+        for name, body in {
+            "docker": 'printf "%s\\n" "$1" >> "$LOG"; printf "%s\\n" "$ROOT"',
+            "df": 'printf "Filesystem 1-blocks Used Available\\n/dev/test 1024 1024 0\\n"',
+        }.items():
+            stub = self.root / name
+            stub.write_text("#!/bin/bash\n" + body + "\n")
+            stub.chmod(0o755)
+        log = self.root / "commands"
+        proc = subprocess.run(
+            [
+                "bash",
+                SCRIPTS / "e0/create_container.sh",
+                "image",
+                "example:950",
+                "apply",
+                "/data/model",
+            ],
+            env=dict(
+                os.environ,
+                ROOT=str(self.root),
+                LOG=str(log),
+                PATH=f"{self.root}:{os.environ['PATH']}",
+            ),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("0 bytes available", proc.stderr)
+        self.assertEqual(log.read_text().splitlines(), ["info"])
+
+    def test_offline_operator_revision(self):
+        """An offline check must honor a recorded fallback but reject a moved branch."""
+        mod = runpy.run_path(str(BOOTSTRAP))
+        name = "ops-transformer"
+        url = mod["RUNTIME"][name][0]
+        c = dict(id="container", image_id="image", cann="9.3.0.P250", work_root="/work")
+        path = f"/work/repos/{name}"
+        pin = dict(path=path, url=url, ref="master", commit="1" * 40)
+        receipt = dict(evidence=dict(container=c, repos={name: pin}))
+        resolve = mod["operator_revision"]
+        self.assertEqual(resolve(self.root, c, path, url, "check"), (c["cann"], None))
+        (self.root / "E0_RESULT.json").write_text(json.dumps(receipt))
+        for key in ("id", "image_id", "cann"):
+            other = dict(c, **{key: "different"})
+            self.assertEqual(resolve(self.root, other, path, url, "check"), (other["cann"], None))
+        for action in ("apply", "check"):
+            self.assertEqual(resolve(self.root, c, path, url, action), ("master", pin["commit"]))
+        docker = self.root / "docker"
+        docker.write_text(
+            '#!/bin/bash\nif [[ $2 == -i ]]; then printf "%040d\\n" 2; else printf yes; fi\n'
+        )
+        docker.chmod(0o755)
+        route = ["env", f"PATH={self.root}:{os.environ['PATH']}", "bash", "-c"]
+        with self.assertRaisesRegex(ValueError, "ops-transformer master moved"):
+            mod["repos"]({}, c, route, "check", self.root)
+
+    def test_shared_git_task_preserves_dirty_local_checkout(self):
+        src = self.root / "fixture"
+        src.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", src, *args], text=True).strip()
+
+        git("init", "-q", "-b", "main")
+        (src / "file.md").write_text("source")
+        git("add", "file.md")
+        git(
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        )
+        head = git("rev-parse", "HEAD")
+        target = self.root / "dest"
+        script = SCRIPTS / "e0/prepare_repos.sh"
+        cli = ["bash", script, "clone", target, src.as_uri(), "main"]
+        self.assertEqual(subprocess.check_output(cli, text=True).strip(), head)
+        self.assertEqual(subprocess.check_output(cli, text=True).strip(), head)
+        (target / "file.md").write_text("must survive")
+        result = subprocess.run(cli, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((target / "file.md").read_text(), "must survive")
+
+
+if __name__ == "__main__":
+    unittest.main()

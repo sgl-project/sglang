@@ -1,48 +1,49 @@
 # Gates, Evidence, and State Templates
 
-Read this before G1–G4, before creating state files, and when a gate fails. For E0 environment bootstrap, read `environment-setup.md` first.
+Read this before G1–G4, before creating state files, and when a gate fails. For E0 failures see [E0 recovery](e0-recovery.md).
 
-## E0 environment evidence (before S0)
+## E0 environment evidence (before S1)
 
-`CONTEXT.md` must record:
+Link the full `E0_RESULT.json` and its SHA256 in `CONTEXT.md` instead of copying its payload. A plan or partial run is not a pass. Record the following in the receipt or supplement missing fields in `CONTEXT.md`:
 
 - MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
 - current client integration status (healthy or CLI fallback declared)
 - target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), `mindie probe` result (or degraded reason + evidence)
-- container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), host/container NPU device count (`npu_devices` must show all host devices by default; subset only on explicit user request), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, `mindie lease status <target> --json` result (shared mode) or `lease: not_required (exclusive|static_only)`; NPU access mode recorded
+- container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), host/container NPU device count (`npu_devices` must show all host devices by default; subset only on explicit user request), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, execution scope, busy device IDs and port check before compute
 - any user-approved exception (e.g. missing container creation pending) in `STATE.md` `waivers`
 
-If any E0 check fails, record `stage: blocked` with the exact command, output, and remediation instead of entering S0.
+On a failed E0 step, record `stage: blocked` with the command, error and remediation. After a full successful receipt, honor the requested stopping point or enter S1 directly.
 
 ## S1 contract evidence (before adaptation)
 
-`MODEL_CONTRACT.md` must contain model identity/hashes, module graph, attention/KV/state, MoE, weights/quant layout, prompt/tokenizer protocol, serving/driving contract, unknowns, and an adaptation gap list — each key field with `source` and `confidence` (`authoritative` / `reference-code` / `inferred` / `unverified`). Record knowledge-search evidence for both cloned KB repos (`cannbot-knowledge` and `sglang-kb`: searched paths/terms, commit, `knowledge_gap` if absent).
+Link the collector summary, `KNOWLEDGE_LOG.md` and the [S1 handoff](model-contract.md#hand-off-decisions-not-raw-files) in the run checkpoint. Check that S2 has actionable gaps, source evidence, operator constraints and an explicit reference verdict. Do not duplicate the scan or mark G1/G2 passed from metadata.
 
-`KNOWLEDGE_LOG.md` must record every actual KB query/explain and KB-repo search: tool/command, conditions, pinned refs, searched paths/commits, hit/miss or `ready_to_apply`/missing-conditions verdicts, and explicit `knowledge_gap` entries for the knowledge-engineering team (missing exact model/quant/platform recipe, only adjacent/generic cards, stale pins, no independent golden, etc.). Missing coverage must be recorded, not silently treated as success or omitted.
+## Tuning checks (S3–S5)
 
-`REFERENCES.md` must list independent reference-output sources (HF/vLLM-Ascend/MindIE/other-platform SGLang/evals/slice reference; CPU sim is performance-only), fixed golden prompts + token ids, expected evidence (logits/logprobs/text/accuracy), tokenizer/template hashes, precision baseline, and G2/G3 tolerances; if no independent numerical reference exists, mark `G2 unverifiable` and record the gap/decision instead of faking a pass — this does not block S2 ADAPT, S3 basic service smoke, or S4 performance measurement; resolve it before claiming numerical pass/final delivery or entering S5 optimization (provide an independent reference or record explicit user acceptance of `G2 unverifiable`). Lock thresholds in `ENDSTATE.md` before running G2. See `references/model-contract.md`.
+Use the formal AISBench total only. Keep the original reports, per-request details, server counter deltas, warmup and compile audit. Read the official formal `gsm8k.json`, `gsm8k_details.jsonl` and timing data directly. The first report of a native D prefix test is warmup, not a measurement. Check `/server_info` before sending requests. The latency test is separate from request validity: exceeding a limit is a valid measurement but not an eligible result. Missing, failed, profiled, timed-out, compiling or mismatched runs are not comparable. Stable-stage visualization reuses the same outputs; it does not replace total.
 
-`OPERATOR_CATALOG.md` must map required model ops to candidate APIs/kernels with layout/dtype/quant constraints, target-image availability (source ≠ installed), verification status, and gap/kernel work orders; record the search log (paths/commits/commands). See `references/operator-catalog.md`.
-
-## S4 ceiling evidence (before optimization)
-
-`PERF_CEILING.md` + `ENDSTATE.md` must lock: metric, workload digest, precision/quant, target topology, baseline G4 KPI/profile path, hardware/software snapshot, capacity/compute/memory/communication/latency bounds (L0/L1/L2 or explicit provisional/unavailable gap), calibrated microbench evidence + hashes + admission tier, trace reconciliation residuals (`L_compulsory`/`Δ_core`/`Δ_outer`), `target_ratio`, target KPI/SLO, and update policy. No S5 optimization should start without this lock (or an explicit user-recorded provisional target). See `references/performance-ceiling.md`.
+- For every formal request check actual input, output and cached lengths. P: 16,384/1/0. D: 16,384/1,024/16,384. Percentage flags are not evidence. A missing D check leaves D pending; continue P.
+- For the default scenario use per-request TTFT (first token minus start) or TPOT (elapsed after first token divided by output length minus one). Compute p95 over all successful formal requests using linear interpolation, in ms, before rounding. Require P < 6,000 ms or D < 20 ms respectively; equality fails. Do not substitute average or another percentile. Record input tokens/s for P and output tokens/s for D, both from the official total. Per-card throughput uses physical packages.
+- Compare like phases with the same workload, precision, input digest, device set and concurrency. For topology trials change only the parallel split and its required dependencies. Establish a fresh control at the chosen split before claiming any subsequent feature gain. A concurrency sweep locates operating points, not a feature speedup.
+- Check actual execution and G1–G4 regressions. Joint eligibility requires both phases on the same configuration and concurrency apart from phase flags. Report non-dominated points when throughput trades off; never add P and D rates or promote incomplete pairs.
+- For each [S4/S5 experiment](performance-tuning.md), record the hypothesis, applicability, effective path, patch/config SHA, P and D results or gaps, quality, rollback, decision and next action. A rejected flag alone is not an adaptation attempt. Separate tool errors from experiment failures.
 
 ## Evidence rules
 
 - Every conclusion in `reports/gates.md` must point to a concrete artifact: path, script, command, exit code, and SHA256 (where applicable).
 - Store raw evidence under `trials/<trial-id>/`; never overwrite an earlier attempt. Re-runs create a new trial id.
 - Lock G2 thresholds and workload descriptor in `ENDSTATE.md` **before** running G2. Do not edit them after seeing results; any waiver needs explicit user confirmation recorded in `STATE.md` `waivers`.
-- Percentages/ratios must cite the exact workload (prompt/output lens, concurrency, prefix reuse, sampling) and its digest. Never compare across workloads.
+- Check the job's own `payload.state`, `payload.exit_code`, gate and cleanup receipts. A successful `remote job wait` only confirms that the wait returned. If `drained_clean` is false, reconcile the owned service, device and port before retrying. Never stop another job.
+- Percentages/ratios must cite the exact workload (prompt/output lens, concurrency, prefix reuse, sampling) and its digest. Never compare across workloads. Freeze and verify actual inputs; a seed is not a digest. Exclude any arm with runtime compilation inside the formal window.
 
 ## G1 Loader / Config
 
 Check:
 
-- `config.json` parsed: `architectures`, `model_type`, dtype/quant fields (`quantization_config`, `quant_model_description.json` for W4A8), tokenizer files.
+- Parse architecture, dtype, tokenizer and any quantization metadata from the actual checkpoint. Check nested configs and per-layer overrides.
 - SGLang model class resolves for this architecture; model instantiation/weight-load path reached.
 - Weight key mapping: every weight key mapped; missing/unexpected keys counted and explained (0 is target; non-zero must list exact keys and why acceptable).
-- Quantization format (e.g. W4A8) recognized; unsupported quant ops listed explicitly.
+- Inventory each quantization scheme and missing operators. Check precision per projection before merging weights. Verify scales, offsets, packing, shard order, activation scaling and clipping order against the reference. Keep incompatible projections separate. Check the installed operator package version, signature and layout.
 - CPU-side checks (config parse, import, mapping unit test) run where feasible before NPU loading.
 
 Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.md` entry with verdict + path.
@@ -70,15 +71,14 @@ Check:
 
 Evidence: harness script, raw outputs/logits, metrics JSON/table, run parameters/seed.
 
-## G3 State / Graph / Speculation
+## G3 State, Graph, Speculation
 
-As applicable to the enabled feature set:
+Pick cases for the enabled features and changed path. Rerun the affected cases after stacking features or switching backends. Keep G2 independent.
 
-- **Prefix cache reuse**: same prefix reuse vs fresh request give matching continuation/logprobs (within pre-registered tolerance); repeat across ≥2 lengths.
-- **Concurrency isolation**: concurrent requests produce no cross-talk (compare sequential vs concurrent for deterministic requests).
-- **Graph replay** (if NPU graph enabled): replay vs eager output/logits parity within tolerance; capture/replay batch sizes recorded.
-- **Speculative decoding** (e.g. DSpark, if enabled): acceptance rate reported; outputs match non-spec baseline within tolerance; edge cases (EOS, short prompts) covered.
-- **Stateful features**: multi-turn / KV state checksum or equivalent if the model has recurrent/state components.
+- **State and prefix reuse**: compare deterministic continuations from fresh and cached prompts at two or more lengths. Exercise whole vs chunked prefill and lengths just below, at and above the relevant page, window or compression boundary. Check logical positions, physical slots and multi-turn recurrent state or checksums where applicable.
+- **Isolation**: compare sequential and concurrent requests with different lengths. Check state after cancellation, release and slot reuse when changing allocation or scheduling.
+- **Graph replay**: compare eager and replay within tolerance, including a partial batch and idle ranks where applicable. Record actual replay buckets, fallback and padding. Check that stale rows do not affect valid tokens.
+- **Speculation**: verify draft, target verification and draft extension against non-speculative output. For partial acceptance, rejection or EOS compare committed state and next token with token-by-token replay of the accepted prefix. Report acceptance rate and length. Recheck with graphs enabled and disabled if the interaction changed.
 
 Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate log, checksum files.
 
@@ -86,7 +86,7 @@ Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate lo
 
 - Server ready: startup log, `/health` (or `/health_generate`), `/server_info` (model, TP/DP, cache flags) recorded.
 - Real tokenizer requests (use actual tokenizer geometry; not synthetic token ids only) succeed.
-- Metrics snapshots `/metrics` before/after measurement windows; record TTFT/TPOT p50/p90/p99, throughput, preemption count (must be 0 for stable acceptance unless explained), KV utilization, running/waiting counts.
+- Take `/metrics` snapshots before and after measurement windows. Record TTFT/TPOT p50/p95 and available tail metrics, throughput, preemption count (zero for stable acceptance unless explained), KV utilization and running/waiting counts. Use formal AISBench per-request results for the latency decision.
 - Separate server cold-boot/warmup from the measurement window; record warmup requests.
 - Accuracy: use `sgl-eval` from its own virtualenv (per `.claude/rules/prefer-sgl-eval.md`) for any benchmark accuracy; pass the model's recommended sampling/thinking settings explicitly; report harness/settings used. Never compare scores from different harness/settings.
 - Record trial `meta.json` with all identity fields.
@@ -102,10 +102,16 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, probe scr
 | Model load / missing keys | config/arch mapping, quant description, weight index | G1 checks, `remote_Read/Grep` |
 | NaN / precision divergence | layer-by-layer or slice compare, capsule compare | `mindie dbg precision`, `compare-traces`, `capsule` |
 | Graph capture failure | capture restrictions, graph vs eager logs | `mindie dbg aclgraph`, `dbg triage` |
-| OOM | per-die HBM, KV/weights budget, mem fraction | `mindie probe`, `check checkpoint`, `sim` |
-| Server won't become ready | startup log tail, port/lease, env | `remote_Bash`, `lease status` |
+| OOM | per-die HBM, KV/weights budget, mem fraction | `mindie probe`, allocation logs |
+| Server won't become ready | startup log tail, port, env | `remote_Bash`, `ss -ltnp` |
+
+For a specific unresolved environment or weight issue only, `mindie check env` and `mindie check checkpoint` are optional diagnostics, never prerequisites. The v0.2.0 environment rules are not SGLang-specific; a checkpoint report cannot replace G1.
 
 Always append the triage record (hypothesis → fix → rerun gate) to the trial evidence; do not overwrite previous attempts.
+
+## Progress checks
+
+For a repeated investigation, check live trial, PID, port and job state. If running or uncertain, reconcile it and wait; never duplicate or abandon a submission. Otherwise check for a new patch/test or disconfirming evidence. If none, redirect the worker to the next runnable test instead of another scan. If it recurs, end that idle worker and start a fresh one with just the checkpoint and the failed probe. Keep unresolved work queued with its own next test. Do not promote, relax a gate or declare a global blocker because one investigation stalled.
 
 ## State file templates
 
@@ -114,17 +120,18 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 ```markdown
 # Bring-up state
 - run_id: <run_id>
-- stage: E0|S0|S1|S2|S3|S4|S5|S6|blocked
+- stage: E0|S1|S2|S3|S4|S5|S6|blocked
 - status: in_progress|waiting_user|blocked|done
 - updated_at: <ISO8601>
 - model: <full model name>
 - target: <alias> / container <container> / weight <path>
-- npu_access_mode: <shared|exclusive|static-only>
+- npu_access_mode: <direct|static-only>
 - stop_after: <stage or ->
 - gates: G1=pending|pass|fail|blocked, G2=..., G3=..., G4=...
 - current_trial: <trial-id or ->
-- ceiling_ratio_achieved: <r or ->
-- target_ratio: 0.8
+- in_flight: <unsubmitted | unknown | job ID/PID + receipt | terminal + cleanup evidence>
+- last_evidence: <confirmed or falsified fact, path:line or hash>
+- phase_pairs: P=<baseline, candidate>; D=<baseline, candidate>; <deferred dependency + next probe>
 - next_action: <one concrete next step>
 - blockers: <list with evidence paths>
 - waivers: <none | user-confirmed scope changes>
@@ -149,11 +156,11 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 - knowledge_log: KNOWLEDGE_LOG.md sha256=<...>; queries=<n>; knowledge_gaps=<n>
 - knowledge_search: <terms + matching card paths recorded in MODEL_CONTRACT/CONTEXT; knowledge_gap if absent>
 - runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
+- import_paths: sglang=<path> sgl_kernel_npu=<path> checkout_drift=<none or evidence>
 - weights: <path> files=<n> total_bytes=<n> manifest_sha=<...>
-- npu_devices: host=<N> visible=<M> selected_topology=<e.g. TP16 all visible; subset only if user requested>
+- npu_devices: host=<N> visible=<M> selected_topology=<all authorized logical devices; subset only on explicit request>
 - probe: <ok|degraded: reason>
-- lease_status: <result | not_required (exclusive|static_only) | blocker>
-- npu_access_mode: <shared | exclusive | static-only>
+- npu_access_mode: <direct | static-only>
 - scripts: <path> sha256=<...>
 - kb_refs: [id@rev, ...] (conditions matched: apply|reference)
 - run_dir: <container-local work_root>/<run_id>
@@ -164,12 +171,10 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 
 ```markdown
 # Locked end-state contract
-- workload: prompt=<P> output=<O> concurrency=<C> prefix_reuse=<...> digest=<...>
-- slo: ttft_ms_p50=<...> tpot_ms_p50=<...> throughput=<...>
-- target_ratio: 0.8
+- workload: GSM8K 16384/1024; P output=1 cache=0; D cache=100%; start C32 N64; <sweep policy + data digests>
+- slo: P TTFT p95 < 6000 ms; D TPOT p95 < 20 ms; maximize eligible P input / D output tokens per second
 - topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
-- capacity: m_fit=<...> dies; hbm_budget=<...>
-- physical_ceiling: <source=sim ceiling, admission_tier=..., calibration_bundle=...>
+- concurrency: <initial, fixed or sweep, requests per comparison group>
 - g2_thresholds: max_abs=<...> rel=<...> cosine_min=<...> topk_match_min=<...>
 - reference: <source/paths>
 ```

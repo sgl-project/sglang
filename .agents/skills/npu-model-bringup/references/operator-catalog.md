@@ -1,6 +1,6 @@
 # Operator / Kernel Capability Catalog
 
-Read this during S1 CONTRACT and before any S2/S5 kernel work. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
+Read this during S1 CONTRACT and before kernel work in S2, S4 or S5. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
 
 ## Output: `<work_root>/<run_id>/OPERATOR_CATALOG.md`
 
@@ -8,11 +8,13 @@ Map every operation implied by `MODEL_CONTRACT.md` to available implementations 
 
 ### 1. Derive required operations from the contract
 
-Examples: embedding/lm_head, RMSNorm/Gemma norm, RoPE/positional, attention (MLA/GQA/sparse/GDN), sparse indexer/top-k, MoE routing/grouped matmul, activation (e.g. OAI SwiGLU + quant), linear/MoE quantization (W4A8/W8A8/INT8), KV/QK/V quant/cache ops, DSpark/draft/heads, multimodal vision ops.
+Trace the selected text path from embeddings through the actual attention or state updates, feed-forward layers and output head. Include routing, quantization, cache or speculative operations only where the contract calls for them. Do not turn an example model’s operator list into requirements.
 
 For each operation record: shape/layout/dtype, quantization semantics/scales, SKU/alignment constraints, whether hot or one-time.
 
 ### 2. Query sources (search before implementing)
+
+For tuning, prefer official CANN and model-vendor fused implementations first. Check the vendor recipe and published operator package, version, supported chips, shape range, quantization and fallback. Verify the actual dispatch in the installed stack. Next try existing framework/kernel integrations and small adapters. Only implement a new performance kernel after the S5 profile identifies a remaining bottleneck. S2 correctness fixes do not need to wait for performance profiling.
 
 - **Codex-local cloned `cannbot-knowledge`** (path from `KB_ROOT` in `CONTEXT.md`; search as a repo; record commit):
   - `knowledge/model/inference/apis/sgl_kernel_npu/` — SGLang NPU op/API cards (layout/dtype/SKU/ABI notes)
@@ -50,7 +52,7 @@ For each required operation:
 | Field | Content |
 | --- | --- |
 | Required op | derived from model contract (with layer/shape/dtype/quant semantics) |
-| Candidate implementations | op/API names + source repo/commit + wrapper/doc paths |
+| Candidate implementations | CANN / model vendor / other provider, op/API names + source repo/commit + wrapper/doc paths |
 | Runtime availability | present in target image/wheel version? import/dispatch result, ABI match |
 | Constraints | layout (ND/NZ/BNSD…), dtype, alignment, shape bounds, SKU limits, scale/compensation semantics |
 | Verification status | `verified_on_device` / `source_only` / `installed_unverified` / `missing` |
@@ -63,7 +65,7 @@ Also record a short operator/kernel search log: terms searched, repos/commits, c
 
 - **Search-first**: exhaust `sgl_kernel_npu`, SGLang existing ops, CANN built-ins and KB operator cards before proposing a new kernel.
 - **Source ≠ installed**: a function in the cloned repo may not exist in the image's installed wheel; verify in the target container and record the version/ABI.
-- **Layout/quant semantics are part of the contract**: e.g. OAI SwiGLU is not generic SwiGLU; INT8 scales/compensation bias/bit-packing cannot be inferred from name alone.
+- **Layout and numerical semantics are part of the contract**: match the exact activation, scales, compensation and packing; a similar operator name does not establish equivalence.
 - If writing a new kernel, create a work order in `OPERATOR_CATALOG.md` and validate with real-shape tests/benchmarks + numerical parity against the contract reference; record build/verify evidence.
 - Never invent an operator API or assume a documented API is compiled/enabled on the target SKU.
 

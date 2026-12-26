@@ -1,0 +1,216 @@
+"""CPU-only checks for the S1 metadata collector, independent of device libraries."""
+
+import importlib.util
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+S1 = Path(__file__).resolve().parents[1] / "scripts/s1"
+HAS_TOKENIZER = all(importlib.util.find_spec(name) for name in ("tokenizers", "jinja2"))
+
+
+class ContractTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.model = self.root / "weights with spaces"
+        self.model.mkdir()
+        self.out = self.root / "results"
+        self.write("config.json", dict(model_type="example", text_config=dict(num_hidden_layers=4)))
+
+    def write(self, name, data):
+        path = self.model / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(json.dumps(data))
+
+    def shard(self, filename, names):
+        path = self.model / filename
+        path.parent.mkdir(exist_ok=True, parents=True)
+        header = {
+            key: dict(shape=[1], dtype="I8", data_offsets=[i, i + 1]) for i, key in enumerate(names)
+        }
+        raw = json.dumps(header).encode()
+        path.write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(len(names)))
+
+    def collect(self, expected=0):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                S1 / "collect.py",
+                "--weights",
+                self.model,
+                "--out",
+                self.out,
+            ],
+            cwd=self.model,
+            env=dict(os.environ, PYTHONPATH=str(self.model)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, expected, result.stderr)
+        self.assertLess(len(result.stdout), 1024)
+        if result.stdout:
+            self.assertEqual(json.loads(result.stdout)["summary"], str(self.out / "summary.json"))
+            return json.loads((self.out / "summary.json").read_bytes())
+
+    def test_separate_main_draft_and_standalone(self):
+        for prefix in ("", "draft/"):
+            self.shard(prefix + "model.safetensors", ["head.weight"])
+            self.write(
+                prefix + "model.safetensors.index.json",
+                {"weight_map": {"head.weight": "model.safetensors"}},
+            )
+        self.shard("optional/rotation.safetensors", ["rotation"])
+        self.write("draft/config.json", dict(num_hidden_layers=1))
+        self.write(".cache/config.json", dict(model_type="ignored"))
+        (self.model / "weights.py").write_text("raise SystemExit(9)")
+        (self.model / "modeling_test.py").write_text("raise SystemExit(10)")
+        summary = self.collect()
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["prompts"]["status"], "unverified")
+        self.assertEqual(summary["weights"]["tensors"], 3)
+        self.assertEqual(summary["config"]["text_config"]["num_hidden_layers"], 4)
+        weights = json.loads((self.out / "weights.json").read_bytes())
+        self.assertEqual(weights["standalone"], {"optional/rotation.safetensors": 1})
+        self.assertTrue(all(x["matches"] for x in weights["indexes"].values()))
+        metadata = json.loads((self.out / "metadata.json").read_bytes())
+        self.assertNotIn(".cache/config.json", metadata["files"])
+        self.assertEqual(metadata["facts"]["draft/config.json"]["num_hidden_layers"], 1)
+        self.assertEqual(len((self.out / "tensors.jsonl").read_text().splitlines()), 3)
+
+    def test_mixed_quantization_counts_weights_not_scales(self):
+        self.shard("one.safetensors", ["a.weight"])
+        self.write(
+            "quant_model_description.json",
+            {
+                "model_quant_type": "W8A8",
+                "layer.layers.0.proj.weight": "W8A8",
+                "layer.layers.1.proj.weight": "W4A8",
+                "layer.layers.2.proj.weight": "W4A8",
+                "layer.layers.2.proj.scale": "W4A8",
+                "layer.layers.3.proj.weight": "W8A8",
+                "other.layers.1.proj.weight": "FLOAT",
+            },
+        )
+        summary = self.collect()
+        self.assertEqual(summary["quantized_weight_labels"], {"W8A8": 2, "W4A8": 2, "FLOAT": 1})
+        facts = json.loads((self.out / "metadata.json").read_bytes())["facts"]
+        quant = facts["quant_model_description.json"]
+        self.assertEqual(quant["entries"]["W4A8"], 3)
+        bands = quant["layer_ranges"]["layer"]
+        self.assertEqual([(v["first"], v["last"]) for v in bands], [(0, 0), (1, 2), (3, 3)])
+
+    def test_indexed_duplicate_is_not_a_missing_weight(self):
+        self.shard("main.safetensors", ["head", "extra"])
+        self.shard("side.safetensors", ["extra"])
+        index = "model.safetensors.index.json"
+        self.write(index, {"weight_map": {"head": "main.safetensors", "extra": "side.safetensors"}})
+        summary = self.collect()
+        self.assertEqual(summary["status"], "partial")
+        result = summary["weights"]["indexes"][index]
+        self.assertTrue(result["complete"])
+        self.assertFalse(result["matches"])
+        self.assertEqual(result["extra_entries"], 1)
+        detail = json.loads((self.out / "weights.json").read_bytes())["indexes"][index]
+        self.assertEqual(detail["duplicate_targets"], {"extra": "side.safetensors"})
+
+    def test_missing_and_misplaced_tensors(self):
+        self.shard("one.safetensors", ["b"])
+        self.write(
+            "x.safetensors.index.json",
+            {"weight_map": {"a": "one.safetensors", "b": "missing.safetensors"}},
+        )
+        self.assertEqual(self.collect(1)["status"], "invalid")
+        detail = json.loads((self.out / "weights.json").read_bytes())["indexes"][
+            "x.safetensors.index.json"
+        ]
+        self.assertEqual(detail["missing_shards"], ["missing.safetensors"])
+        self.assertEqual(detail["missing_from_shard"], {"one.safetensors": ["a"]})
+        self.assertEqual(detail["unlisted_in_shard"], {"one.safetensors": ["b"]})
+
+    def test_corrupt_files_and_unsafe_paths(self):
+        (self.model / "truncated.safetensors").write_bytes(struct.pack("<Q", 2**62))
+        self.shard("bad.safetensors", ["x"])
+        p = self.model / "bad.safetensors"
+        p.write_bytes(p.read_bytes()[:-1])
+        (self.model / "duplicate.safetensors.index.json").write_text(
+            '{"weight_map":{"x":"a","x":"b"}}'
+        )
+        self.write("unsafe.safetensors.index.json", {"weight_map": {"a": "../secret.safetensors"}})
+        outside = self.root / "outside"
+        outside.write_text("not in the model")
+        (self.model / "tokenizer.json").symlink_to(outside)
+        summary = self.collect(1)
+        self.assertEqual(summary["status"], "invalid")
+        self.assertIn("Invalid header length", summary["issues"]["truncated.safetensors"])
+        self.assertIn("Offsets outside", summary["issues"]["bad.safetensors"])
+        self.assertIn("Duplicate", summary["issues"]["duplicate.safetensors.index.json"])
+        self.assertIn("Unsafe", summary["issues"]["unsafe.safetensors.index.json"])
+        self.assertNotIn("not in the model", (self.out / "metadata.json").read_text())
+        self.assertIn("tokenizer.json", summary["issues"])
+
+    def test_refuse_output_in_weights_or_overwriting_evidence(self):
+        self.out.mkdir()
+        saved = self.out / "summary.json"
+        saved.write_text("original")
+        self.collect(1)
+        self.assertEqual(saved.read_text(), "original")
+        self.out = self.model / "reports"
+        self.collect(2)
+        self.assertFalse(self.out.exists())
+
+    @unittest.skipUnless(HAS_TOKENIZER, "requires tokenizers and jinja2")
+    def test_compatibility_tokenizer_is_only_a_candidate(self):
+        from tokenizers import Tokenizer, models
+
+        self.shard("model.safetensors", ["x"])
+        self.write("tokenizer_config.json", {"tokenizer_class": "NativeTokenizer"})
+        (self.model / "tokenization_custom.py").write_text("raise SystemExit(99)")
+        self.write(
+            "tokenizer-compat/tokenizer_config.json",
+            {"chat_template": "{% generation %}{{ messages[0].content }}{% endgeneration %}"},
+        )
+        tok = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+        tok.save(str(self.model / "tokenizer-compat/tokenizer.json"))
+        summary = self.collect()
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["prompts"]["status"], "candidate")
+        self.assertEqual(summary["tokenizer"]["tokenizer_class"], "NativeTokenizer")
+        actual = json.loads((self.out / "prompts.json").read_bytes())
+        self.assertEqual(actual["tokenizer_source"], "tokenizer-compat/tokenizer.json")
+        sample = actual["samples"][0]
+        self.assertEqual(sample["rendered_prompt"], sample["messages"][0]["content"])
+
+    @unittest.skipUnless(HAS_TOKENIZER, "requires tokenizers and jinja2")
+    def test_offline_template_and_no_golden_claim(self):
+        from tokenizers import Tokenizer, models
+
+        self.shard("model.safetensors", ["x"])
+        tok = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+        tok.save(str(self.model / "tokenizer.json"))
+        self.write("tokenizer_config.json", {"chat_template": "{{ messages[0].content }}"})
+        result = self.collect()
+        self.assertEqual(result["status"], "ok")
+        evidence = json.loads((self.out / "prompts.json").read_bytes())
+        self.assertEqual(len(evidence["samples"]), 3)
+        for sample in evidence["samples"]:
+            self.assertIsNone(sample["expected_output"])
+            self.assertTrue(sample["token_ids"])
+        self.out = self.root / "conflict"
+        (self.model / "chat_template.jinja").write_text("{{ bos_token }}")
+        result = self.collect()
+        self.assertEqual(result["status"], "partial")
+        self.assertIn("differ", result["prompts"]["reason"])
+        self.assertFalse((self.out / "prompts.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
