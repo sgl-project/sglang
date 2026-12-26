@@ -201,8 +201,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _runtime = None
 
-    def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
-        return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        return (self.draft_model_runner,) if self._hosts_draft else ()
 
     def refresh_weight_copies(self) -> None:
         if not self._hosts_draft:

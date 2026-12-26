@@ -1148,6 +1148,9 @@ class MultiLayerEagleDraftWorker:
 class MultiLayerEagleWorkerV2(BaseSpecWorker):
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
 
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        return tuple(self.draft_worker.draft_runner_list)
+
     def weight_update_runners(self) -> List[Tuple[str, ModelRunner]]:
         return [
             (f"draft_step_{i}", r)

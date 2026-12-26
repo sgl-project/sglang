@@ -735,7 +735,7 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
-    def draft_model_runners(self) -> tuple:
+    def draft_kv_runners(self) -> tuple:
         return ()
 
     def refresh_weight_copies(self) -> None:

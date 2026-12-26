@@ -669,8 +669,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     def has_bound_runtime(self) -> bool:
         return self._megakernel_dflash_runtime is not None
 
-    def weight_update_runners(self) -> List[Tuple[str, ModelRunner]]:
-        return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        return (self.draft_model_runner,) if self._hosts_draft else ()
 
     def cuda_graph_runners(self) -> list:
         runners = super().cuda_graph_runners()

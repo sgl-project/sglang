@@ -364,7 +364,7 @@ class SchedulerMetricsReporter:
         timer = self.forward_pass_device_timer
         self.scheduler.tp_worker.model_runner.device_timer = timer
         if self.scheduler.draft_worker is not None:
-            for _, runner in self.scheduler.draft_worker.weight_update_runners():
+            for runner in self.scheduler.draft_worker.draft_model_runners():
                 runner.device_timer = timer
 
     def _init_fpm(self):

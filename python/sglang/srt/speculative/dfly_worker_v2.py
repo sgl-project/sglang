@@ -895,10 +895,10 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
             raise AttributeError(name)
         return getattr(self.target_worker, name)
 
-    def weight_update_runners(self):
-        return [("draft", self.draft_model_runner)]
-
     def draft_model_runners(self) -> tuple:
+        return (self.draft_model_runner,)
+
+    def draft_kv_runners(self) -> tuple:
         return ()
 
     @property

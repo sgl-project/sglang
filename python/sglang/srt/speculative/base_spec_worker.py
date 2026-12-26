@@ -45,17 +45,26 @@ class BaseSpecWorker(ABC):
         """Re-derive weights the draft copied from the target, after an online update."""
         return
 
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        """All draft ``ModelRunner`` instances owned by this worker; () when none."""
+        return ()
+
+    def draft_kv_runners(self) -> tuple[ModelRunner, ...]:
+        """Draft ``ModelRunner`` instances that own draft KV pools; () when none."""
+        return self.draft_model_runners()
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
-        return []
-
-    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
-        """Draft ``ModelRunner`` instances that own draft KV pools; () when none."""
-        return tuple(runner for _, runner in self.weight_update_runners())
+        runners = self.draft_model_runners()
+        if not runners:
+            return []
+        if len(runners) == 1:
+            return [("draft", runners[0])]
+        return [(f"draft_{i}", runner) for i, runner in enumerate(runners)]
 
     @property
     def primary_draft_kv_pool(self) -> Optional[object]:
-        draft_runners = self.draft_model_runners()
+        draft_runners = self.draft_kv_runners()
         if not draft_runners:
             return None
         # A fused draft's KV lives in the target's pool: it has none of its own.
@@ -74,21 +83,21 @@ class BaseSpecWorker(ABC):
     @property
     def graph_memory_usage(self) -> dict[str, float]:
         return merge_graph_memory_usage(
-            *(runner.graph_memory_usage for _, runner in self.weight_update_runners()),
+            *(runner.graph_memory_usage for runner in self.draft_model_runners()),
             self._additional_graph_memory_usage,
         )
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
         return merge_graph_time_usage(
-            *(runner.graph_time_usage for _, runner in self.weight_update_runners()),
+            *(runner.graph_time_usage for runner in self.draft_model_runners()),
             self._additional_graph_time_usage,
         )
 
     @property
     def weight_load_time(self) -> float:
         return sum(
-            (runner.weight_load_time for _, runner in self.weight_update_runners()),
+            (runner.weight_load_time for runner in self.draft_model_runners()),
             0.0,
         )
 
@@ -98,7 +107,7 @@ class BaseSpecWorker(ABC):
     @property
     def preloaded_weights_bytes(self) -> int:
         return sum(
-            runner.preloaded_weights_bytes for _, runner in self.weight_update_runners()
+            runner.preloaded_weights_bytes for runner in self.draft_model_runners()
         )
 
     @property
@@ -124,7 +133,7 @@ class BaseSpecWorker(ABC):
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         return build_hicache_draft_plan(
             self.target_worker.model_runner,
-            self.draft_model_runners(),
+            self.draft_kv_runners(),
         )
 
     def init_hicache_draft_plan(self) -> None:
@@ -169,7 +178,7 @@ class BaseSpecWorker(ABC):
         ):
             # Multi-layer EAGLE needs every runner.
             draft_pools = tuple(
-                runner.token_to_kv_pool for runner in self.draft_model_runners()
+                runner.token_to_kv_pool for runner in self.draft_kv_runners()
             )
             if draft_pools:
                 token_to_kv_pool_allocator.register_cpu_retraction_draft_pools(

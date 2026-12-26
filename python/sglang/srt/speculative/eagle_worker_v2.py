@@ -1797,10 +1797,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
             or self._draft_worker.draft_runner.attn_backend,
         )
 
-    def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         if self._draft_worker is None:
-            return []
-        return [("draft", self._draft_worker.draft_runner)]
+            return ()
+        return (self._draft_worker.draft_runner,)
 
     def refresh_weight_copies(self) -> None:
         if self._draft_worker is not None:

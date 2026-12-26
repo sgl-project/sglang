@@ -1492,7 +1492,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker.draft_model_runners()
+                    self.draft_worker.draft_kv_runners()
                     if self.draft_worker is not None
                     else ()
                 )
