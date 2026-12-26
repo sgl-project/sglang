@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import threading
 import time
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -42,6 +44,7 @@ from sglang.srt.multimodal.cache.identity import fast_uncached_media_identity
 from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactInput,
     build_image_artifact,
+    build_image_mm_items,
 )
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
@@ -78,6 +81,23 @@ register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 _NO_VIDEO = SimpleNamespace(video_data=None)
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _bind_tok(tok, mapping: dict[str, str], id_attrs: tuple[str, ...] = ()) -> None:
+    for attr, token in mapping.items():
+        setattr(tok, attr, token)
+    for attr in id_attrs:
+        setattr(tok, f"{attr}_id", tok.convert_tokens_to_ids(mapping[attr]))
+
+
+class _CacheTestCase(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
 
 
 def _png_bytes(width: int, height: int, seed: int) -> bytes:
@@ -125,12 +145,15 @@ def _build_gemma3_processor(
         tokenizer_worker_num=tokenizer_worker_num,
     )
     tok = _make_tokenizer(["<start_of_image>", "<end_of_image>", "<image_soft_token>"])
-    tok.boi_token = "<start_of_image>"
-    tok.eoi_token = "<end_of_image>"
-    tok.image_token = "<image_soft_token>"
-    tok.boi_token_id = tok.convert_tokens_to_ids("<start_of_image>")
-    tok.eoi_token_id = tok.convert_tokens_to_ids("<end_of_image>")
-    tok.image_token_id = tok.convert_tokens_to_ids("<image_soft_token>")
+    _bind_tok(
+        tok,
+        {
+            "boi_token": "<start_of_image>",
+            "eoi_token": "<end_of_image>",
+            "image_token": "<image_soft_token>",
+        },
+        ("boi_token", "eoi_token", "image_token"),
+    )
     hf = transformers.Gemma3Processor(
         image_processor=transformers.Gemma3ImageProcessor(
             do_pan_and_scan=do_pan_and_scan
@@ -206,18 +229,19 @@ def _assert_outputs_bit_exact(test_case: unittest.TestCase, actual, expected) ->
                 test_case.assertTrue(torch.equal(got_val, want_val), key)
             else:
                 test_case.assertEqual(got_val, want_val, key)
-    if expected.mrope_positions is None:
-        test_case.assertIsNone(actual.mrope_positions)
-    else:
-        test_case.assertTrue(
-            torch.equal(actual.mrope_positions, expected.mrope_positions)
-        )
-    if expected.mrope_position_delta is None:
-        test_case.assertIsNone(actual.mrope_position_delta)
-    else:
-        test_case.assertTrue(
-            torch.equal(actual.mrope_position_delta, expected.mrope_position_delta)
-        )
+    for attr in ("mrope_positions", "mrope_position_delta"):
+        want_val, got_val = getattr(expected, attr), getattr(actual, attr)
+        if want_val is None:
+            test_case.assertIsNone(got_val)
+        else:
+            test_case.assertTrue(torch.equal(got_val, want_val))
+
+
+def _assert_cache_detached(test_case: unittest.TestCase, cache) -> None:
+    for entry in cache._entries.values():
+        for item in entry.value.items:
+            _assert_detached_cpu_storage(test_case, item.feature)
+            _assert_detached_cpu_storage(test_case, item.model_specific_data)
 
 
 def _assert_detached_cpu_storage(test_case: unittest.TestCase, value) -> None:
@@ -280,24 +304,19 @@ def _build_gemma4_processor(
             "<audio|>",
         ]
     )
-    for attr, token in (
-        ("boi_token", "<|image>"),
-        ("eoi_token", "<image|>"),
-        ("image_token", "<|image|>"),
-        ("video_token", "<|video|>"),
-        ("boa_token", "<|audio>"),
-        ("eoa_token", "<audio|>"),
-        ("audio_token", "<|audio|>"),
-    ):
-        setattr(tok, attr, token)
-    for attr, token in (
-        ("image_token_id", "<|image|>"),
-        ("video_token_id", "<|video|>"),
-        ("audio_token_id", "<|audio|>"),
-        ("boi_token_id", "<|image>"),
-        ("eoi_token_id", "<image|>"),
-    ):
-        setattr(tok, attr, tok.convert_tokens_to_ids(token))
+    _bind_tok(
+        tok,
+        {
+            "boi_token": "<|image>",
+            "eoi_token": "<image|>",
+            "image_token": "<|image|>",
+            "video_token": "<|video|>",
+            "boa_token": "<|audio>",
+            "eoa_token": "<audio|>",
+            "audio_token": "<|audio|>",
+        },
+        ("boi_token", "eoi_token", "image_token", "video_token", "audio_token"),
+    )
     hf = transformers.Gemma4Processor(
         image_processor=transformers.Gemma4ImageProcessor(),
         tokenizer=tok,
@@ -320,11 +339,7 @@ def _build_gemma4_processor(
     return proc
 
 
-class TestGlm4vPreprocessCache(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-
+class TestGlm4vPreprocessCache(_CacheTestCase):
     def _build_glm(
         self,
         *,
@@ -435,12 +450,8 @@ class TestGlm4vPreprocessCache(CustomTestCase):
                     ):
                         call_counts.clear()
                         req = _NO_VIDEO
-                        want = asyncio.run(
-                            uncached.process_mm_data_async(images, prompt, req)
-                        )
-                        got = asyncio.run(
-                            cached.process_mm_data_async(images, prompt, req)
-                        )
+                        want = _run(uncached.process_mm_data_async(images, prompt, req))
+                        got = _run(cached.process_mm_data_async(images, prompt, req))
                         _assert_outputs_bit_exact(self, got, want)
                         self.assertEqual(call_counts, want_calls)
                         self.assertEqual(len(cached.mm_preprocess_cache), want_entries)
@@ -454,7 +465,7 @@ class TestGlm4vPreprocessCache(CustomTestCase):
                         prev_output = got
 
                 # cache hit reuses cached CPU tensor storage directly without copies
-                hit_output = asyncio.run(
+                hit_output = _run(
                     cached.process_mm_data_async(turns[-1][0], turns[-1][1], _NO_VIDEO)
                 )
                 for prev_item, hit_item in zip(
@@ -464,10 +475,7 @@ class TestGlm4vPreprocessCache(CustomTestCase):
                         prev_item.feature.data_ptr(), hit_item.feature.data_ptr()
                     )
 
-                for entry in cached.mm_preprocess_cache._entries.values():
-                    for item in entry.value.items:
-                        _assert_detached_cpu_storage(self, item.feature)
-                        _assert_detached_cpu_storage(self, item.model_specific_data)
+                _assert_cache_detached(self, cached.mm_preprocess_cache)
 
     def test_glm4v_pretokenized_prompt_and_dtype_refresh(self):
         img_a = _png_bytes(112, 84, 7)
@@ -477,8 +485,8 @@ class TestGlm4vPreprocessCache(CustomTestCase):
         prompt_ids = uncached._encode_image_prompt(f"describe {img_tok} click")
 
         req = _NO_VIDEO
-        want = asyncio.run(uncached.process_mm_data_async([img_a], prompt_ids, req))
-        got = asyncio.run(cached.process_mm_data_async([img_a], prompt_ids, req))
+        want = _run(uncached.process_mm_data_async([img_a], prompt_ids, req))
+        got = _run(cached.process_mm_data_async([img_a], prompt_ids, req))
         _assert_outputs_bit_exact(self, got, want)
         self.assertEqual(len(cached.mm_preprocess_cache), 1)
 
@@ -494,30 +502,24 @@ class TestGlm4vPreprocessCache(CustomTestCase):
             "preprocess",
             side_effect=AssertionError("invalid prompt must not preprocess/admit"),
         ):
-            with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
-                asyncio.run(
-                    cached.process_mm_data_async([img_unused], "describe screen", req)
-                )
-            no_img_ids = uncached._encode_image_prompt("describe screen")
-            with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
-                asyncio.run(cached.process_mm_data_async([img_unused], no_img_ids, req))
+            for bad_no_img in (
+                "describe screen",
+                uncached._encode_image_prompt("describe screen"),
+            ):
+                with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
+                    _run(cached.process_mm_data_async([img_unused], bad_no_img, req))
         self.assertEqual(len(cached.mm_preprocess_cache), 0)
 
         # unmatched video markers with image-only inputs must be rejected, not left in ids
         vid_tok = "<|begin_of_video|><|video|><|end_of_video|>"
         mixed_str = f"describe {img_tok} and {vid_tok}"
-        mixed_ids = uncached._encode_image_prompt(mixed_str)
-        for bad_prompt in (mixed_str, mixed_ids):
+        for bad_prompt in (mixed_str, uncached._encode_image_prompt(mixed_str)):
             with self.subTest(prompt_type=type(bad_prompt).__name__):
                 with self.assertRaises(ValueError):
-                    asyncio.run(cached.process_mm_data_async([img_a], bad_prompt, req))
+                    _run(cached.process_mm_data_async([img_a], bad_prompt, req))
 
 
-class TestMiniMaxM3PreprocessCache(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-
+class TestMiniMaxM3PreprocessCache(_CacheTestCase):
     def _build_minimax(
         self,
         *,
@@ -576,21 +578,19 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
 
                 # Turn 1 (single image): reuse admission retains 0 entries
                 prompt1 = f"describe {img_tok}"
-                want1 = asyncio.run(
+                want1 = _run(
                     uncached.process_mm_data_async([img_a], None, prompt1, req)
                 )
-                got1 = asyncio.run(
-                    cached.process_mm_data_async([img_a], None, prompt1, req)
-                )
+                got1 = _run(cached.process_mm_data_async([img_a], None, prompt1, req))
                 _assert_outputs_bit_exact(self, got1, want1)
                 self.assertEqual(len(cached.mm_preprocess_cache), 0)
 
                 # Turn 2 (resend img_a + new img_b): both admitted
                 prompt2 = f"describe {img_tok} then {img_tok}"
-                want2 = asyncio.run(
+                want2 = _run(
                     uncached.process_mm_data_async([img_a, img_b], None, prompt2, req)
                 )
-                got2 = asyncio.run(
+                got2 = _run(
                     cached.process_mm_data_async([img_a, img_b], None, prompt2, req)
                 )
                 _assert_outputs_bit_exact(self, got2, want2)
@@ -605,19 +605,19 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
                         "cache hit must not call image_processor"
                     ),
                 ):
-                    got3_ids = asyncio.run(
+                    got3_ids = _run(
                         cached.process_mm_data_async(
                             [img_a, img_b], None, prompt2_ids, req
                         )
                     )
                     # already-expanded tokenized prompt also matches bit-for-bit
-                    got3_expanded = asyncio.run(
+                    got3_expanded = _run(
                         cached.process_mm_data_async(
                             [img_a, img_b], None, list(got3_ids.input_ids), req
                         )
                     )
 
-                want3_ids = asyncio.run(
+                want3_ids = _run(
                     uncached.process_mm_data_async(
                         [img_a, img_b], None, prompt2_ids, req
                     )
@@ -643,9 +643,9 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
 
         prompt = f"describe {img_tok} then {img_tok} and {img_tok}"
         images = [item_small, item_med, item_default]
-        want = asyncio.run(uncached.process_mm_data_async(images, None, prompt, req))
-        got_miss = asyncio.run(cached.process_mm_data_async(images, None, prompt, req))
-        got_hit = asyncio.run(cached.process_mm_data_async(images, None, prompt, req))
+        want = _run(uncached.process_mm_data_async(images, None, prompt, req))
+        got_miss = _run(cached.process_mm_data_async(images, None, prompt, req))
+        got_hit = _run(cached.process_mm_data_async(images, None, prompt, req))
 
         _assert_outputs_bit_exact(self, got_miss, want)
         _assert_outputs_bit_exact(self, got_hit, want)
@@ -658,7 +658,7 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
 
         # invalid max_long_side_pixel must still raise ValueError
         with self.assertRaises(ValueError):
-            asyncio.run(
+            _run(
                 cached.process_mm_data_async(
                     [ImageData(url=raw, max_long_side_pixel=0)],
                     None,
@@ -674,11 +674,10 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
         vid_tok = "]<]video[>["
         cached = self._build_minimax(m31=False, cache_mb=64, admission=ADMIT_ALL)
         mixed_str = f"describe {img_tok} and {vid_tok}"
-        mixed_ids = cached._tokenizer.encode(mixed_str)
-        for bad_prompt in (mixed_str, mixed_ids):
+        for bad_prompt in (mixed_str, cached._tokenizer.encode(mixed_str)):
             with self.subTest(prompt_type=type(bad_prompt).__name__):
                 with self.assertRaises(ValueError):
-                    asyncio.run(
+                    _run(
                         cached.process_mm_data_async(
                             [img_a], None, bad_prompt, _NO_VIDEO
                         )
@@ -686,9 +685,7 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
 
         # with mm_processor_worker_num=1, concurrent misses must not overlap on io threads
         self.assertIsNone(cached.mm_processor_executor)
-        lock = threading.Lock()
-        active = 0
-        max_active = 0
+        lock, active, max_active = threading.Lock(), 0, 0
         orig_preprocess = cached._processor.image_processor.preprocess
 
         def tracked_preprocess(*args, **kwargs):
@@ -718,16 +715,11 @@ class TestMiniMaxM3PreprocessCache(CustomTestCase):
             "preprocess",
             side_effect=tracked_preprocess,
         ):
-            outs = asyncio.run(run_two())
-        self.assertEqual(len(outs), 2)
-        self.assertEqual(max_active, 1)
+            outs = _run(run_two())
+        self.assertEqual((len(outs), max_active), (2, 1))
 
 
-class TestGenericBaseProcessorImageCache(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-
+class TestGenericBaseProcessorImageCache(_CacheTestCase):
     def _run_generic_parity(
         self,
         *,
@@ -735,10 +727,13 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
         cached: BaseMultimodalProcessor,
         images: list[bytes],
         prompt: str,
-        call_fn,
+        call_fn=None,
     ):
-        want = asyncio.run(call_fn(uncached, images, prompt))
-        got_miss = asyncio.run(call_fn(cached, images, prompt))
+        call_fn = call_fn or (
+            lambda p, imgs, text: p.process_mm_data_async(imgs, text, _NO_VIDEO)
+        )
+        want = _run(call_fn(uncached, images, prompt))
+        got_miss = _run(call_fn(cached, images, prompt))
         _assert_outputs_bit_exact(self, got_miss, want)
         self.assertEqual(len(cached.mm_preprocess_cache), len(images))
 
@@ -747,7 +742,7 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
             "_process_images",
             side_effect=AssertionError("cache hit must not call _process_images"),
         ):
-            got_hit = asyncio.run(call_fn(cached, images, prompt))
+            got_hit = _run(call_fn(cached, images, prompt))
 
         _assert_outputs_bit_exact(self, got_hit, want)
         self.assertEqual(
@@ -757,15 +752,11 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
         for item in got_hit.mm_items:
             self.assertIsNotNone(item.identity)
             self.assertIsNotNone(item.pad_value)
-        for entry in cached.mm_preprocess_cache._entries.values():
-            for item in entry.value.items:
-                _assert_detached_cpu_storage(self, item.feature)
-                _assert_detached_cpu_storage(self, item.model_specific_data)
+        _assert_cache_detached(self, cached.mm_preprocess_cache)
         return got_miss, got_hit
 
     def test_gemma3_default_and_pan_and_scan_bit_exact(self):
-        img1 = _png_bytes(448, 224, 31)
-        img2 = _png_bytes(224, 448, 32)
+        img1, img2 = _png_bytes(448, 224, 31), _png_bytes(224, 448, 32)
         for do_pan_and_scan in (False, True):
             with self.subTest(do_pan_and_scan=do_pan_and_scan):
                 self._run_generic_parity(
@@ -783,25 +774,17 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
                     ),
                     images=[img1, img2],
                     prompt="describe <start_of_image> and <start_of_image> click",
-                    call_fn=lambda p, imgs, text: p.process_mm_data_async(
-                        imgs, text, _NO_VIDEO
-                    ),
                 )
 
     def test_gemma4_with_image_position_ids_bit_exact(self):
-        img1 = _png_bytes(320, 240, 41)
-        img2 = _png_bytes(240, 360, 42)
-
+        img1, img2 = _png_bytes(320, 240, 41), _png_bytes(240, 360, 42)
         got_miss, _ = self._run_generic_parity(
             uncached=_build_gemma4_processor(self, cache_mb=0, admission=ADMIT_ALL),
             cached=_build_gemma4_processor(self, cache_mb=64, admission=ADMIT_ALL),
             images=[img1, img2],
             prompt="describe <|image|> and <|image|> click",
             call_fn=lambda p, imgs, text: p.process_mm_data_async(
-                image_data=imgs,
-                audio_data=None,
-                input_text=text,
-                request_obj=_NO_VIDEO,
+                image_data=imgs, audio_data=None, input_text=text, request_obj=_NO_VIDEO
             ),
         )
         self.assertIn("image_position_ids", got_miss.mm_items[0].model_specific_data)
@@ -820,11 +803,16 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
                     "<|IMG_LINE_BREAK|>",
                 ]
             )
-            tok.boi_token = "<|START_OF_IMG|>"
-            tok.eoi_token = "<|END_OF_IMG|>"
-            tok.image_token = "<|IMG_PATCH|>"
-            tok.img_line_break_token = "<|IMG_LINE_BREAK|>"
-            tok.image_token_id = tok.convert_tokens_to_ids("<|IMG_PATCH|>")
+            _bind_tok(
+                tok,
+                {
+                    "boi_token": "<|START_OF_IMG|>",
+                    "eoi_token": "<|END_OF_IMG|>",
+                    "image_token": "<|IMG_PATCH|>",
+                    "img_line_break_token": "<|IMG_LINE_BREAK|>",
+                },
+                ("image_token",),
+            )
             hf = transformers.Cohere2VisionProcessor(
                 image_processor=transformers.Cohere2VisionImageProcessor(),
                 tokenizer=tok,
@@ -843,9 +831,6 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
             cached=build(64),
             images=[img1, img2],
             prompt="describe <|IMG_PATCH|> and <|IMG_PATCH|> click",
-            call_fn=lambda p, imgs, text: p.process_mm_data_async(
-                imgs, text, _NO_VIDEO
-            ),
         )
         self.assertEqual(len(got_miss.mm_items), 11)
         self.assertEqual(len({item.identity for item in got_miss.mm_items}), 11)
@@ -923,9 +908,6 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
             cached=build(64),
             images=[img1, img2],
             prompt="describe [IMG] and [IMG] click",
-            call_fn=lambda p, imgs, text: p.process_mm_data_async(
-                imgs, text, _NO_VIDEO
-            ),
         )
         self.assertEqual(len(got_miss.mm_items), 2)
         self.assertEqual(tuple(got_miss.mm_items[0].feature.shape), (1, 3, 688, 1024))
@@ -978,19 +960,24 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
         def build(cache_mb):
             args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
             tok = _make_tokenizer(["<|image|>", "<|video|>"])
-            tok.image_token = "<|image|>"
-            tok.video_token = "<|video|>"
-            tok.image_token_id = tok.convert_tokens_to_ids("<|image|>")
-            tok.video_token_id = tok.convert_tokens_to_ids("<|video|>")
+            _bind_tok(
+                tok,
+                {"image_token": "<|image|>", "video_token": "<|video|>"},
+                ("image_token", "video_token"),
+            )
             hf = transformers.Qwen2VLProcessor(
                 image_processor=transformers.Qwen2VLImageProcessor(),
                 tokenizer=tok,
                 video_processor=transformers.Qwen2VLVideoProcessor(),
             )
-            hf.image_token = "<|image|>"
-            hf.video_token = "<|video|>"
-            hf.image_token_id = tok.image_token_id
-            hf.video_token_id = tok.video_token_id
+            _bind_tok(
+                hf,
+                {"image_token": "<|image|>", "video_token": "<|video|>"},
+            )
+            hf.image_token_id, hf.video_token_id = (
+                tok.image_token_id,
+                tok.video_token_id,
+            )
             cfg = _Config(
                 model_type="lfm3_vl",
                 architectures=["Lfm3VlForConditionalGeneration"],
@@ -1012,64 +999,43 @@ class TestGenericBaseProcessorImageCache(CustomTestCase):
             ),
         )
         # adjacent bare placeholders merge into one token run; artifacts split it cleanly
-        adjacent = asyncio.run(
+        adjacent = _run(
             cached_proc.process_mm_data_async(
-                [img1, img2],
-                None,
-                "describe <|image|><|image|> click",
-                _NO_VIDEO,
+                [img1, img2], None, "describe <|image|><|image|> click", _NO_VIDEO
             )
         )
         self.assertEqual(len(adjacent.mm_items), 2)
         self.assertEqual(
-            adjacent.mm_items[0].offsets[0][1] + 1,
-            adjacent.mm_items[1].offsets[0][0],
+            adjacent.mm_items[0].offsets[0][1] + 1, adjacent.mm_items[1].offsets[0][0]
         )
 
 
-class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
-    def setUp(self):
-        reset_context()
-        self.addCleanup(reset_context)
-
+class TestGenericPreprocessCacheSafetyAndOomGates(_CacheTestCase):
     def _build_gemma3(self, **kwargs) -> Gemma3SGLangImageProcessor:
         return _build_gemma3_processor(self, **kwargs)
 
+    def _run_gemma3(self, proc, images, prompt: str = "describe <start_of_image>"):
+        return _run(proc.process_mm_data_async(images, prompt, _NO_VIDEO))
+
     def test_zero_retention_for_unique_single_turn_images_under_reuse_admission(self):
         proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ON_REUSE)
-        req = _NO_VIDEO
         for seed in range(5):
-            asyncio.run(
-                proc.process_mm_data_async(
-                    [_png_bytes(112, 112, 100 + seed)],
-                    "describe <start_of_image>",
-                    req,
-                )
-            )
+            self._run_gemma3(proc, [_png_bytes(112, 112, 100 + seed)])
         stats = proc.mm_preprocess_cache.stats()
-        self.assertEqual(stats["entries"], 0)
-        self.assertEqual(stats["size_bytes"], 0)
-        self.assertEqual(stats["declined"], 5)
+        self.assertEqual(
+            (stats["entries"], stats["size_bytes"], stats["declined"]), (0, 0, 5)
+        )
 
     def test_budget_is_split_across_tokenizer_workers_and_strictly_bounded(self):
         proc = self._build_gemma3(
             cache_mb=8, admission=ADMIT_ALL, tokenizer_worker_num=4
         )
-        expected_worker_budget = 2 * 1024 * 1024
-        self.assertEqual(
-            proc.mm_preprocess_cache.max_size_bytes, expected_worker_budget
-        )
-        req = _NO_VIDEO
+        worker_budget = 2 * 1024 * 1024
+        self.assertEqual(proc.mm_preprocess_cache.max_size_bytes, worker_budget)
         for seed in range(6):
-            asyncio.run(
-                proc.process_mm_data_async(
-                    [_png_bytes(224, 224, 200 + seed)],
-                    "describe <start_of_image>",
-                    req,
-                )
-            )
+            self._run_gemma3(proc, [_png_bytes(224, 224, 200 + seed)])
         stats = proc.mm_preprocess_cache.stats()
-        self.assertLessEqual(stats["size_bytes"], expected_worker_budget)
+        self.assertLessEqual(stats["size_bytes"], worker_budget)
         self.assertGreater(stats["evictions"], 0)
 
     def test_key_sensitivity_to_bytes_kwargs_and_processor_config(self):
@@ -1085,35 +1051,14 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         self.assertNotEqual(proc_a.processor_fingerprint, proc_b.processor_fingerprint)
         self.assertNotEqual(proc_a.processor_fingerprint, proc_c.processor_fingerprint)
 
-        raw_1 = _png_bytes(112, 112, 301)
-        raw_2 = _png_bytes(112, 112, 302)
-        req = _NO_VIDEO
-        out_1 = asyncio.run(
-            proc_a.process_mm_data_async(
-                [ImageData(url=raw_1, detail="low")], "describe <start_of_image>", req
-            )
-        )
-        out_1_high = asyncio.run(
-            proc_a.process_mm_data_async(
-                [ImageData(url=raw_1, detail="high")], "describe <start_of_image>", req
-            )
-        )
-        out_2 = asyncio.run(
-            proc_a.process_mm_data_async(
-                [ImageData(url=raw_2, detail="low")], "describe <start_of_image>", req
-            )
-        )
+        raw_1, raw_2 = _png_bytes(112, 112, 301), _png_bytes(112, 112, 302)
+        outs = [
+            self._run_gemma3(proc_a, [ImageData(url=raw_1, detail="low")]),
+            self._run_gemma3(proc_a, [ImageData(url=raw_1, detail="high")]),
+            self._run_gemma3(proc_a, [ImageData(url=raw_2, detail="low")]),
+        ]
         self.assertEqual(len(proc_a.mm_preprocess_cache), 3)
-        self.assertEqual(
-            len(
-                {
-                    out_1.mm_items[0].identity,
-                    out_1_high.mm_items[0].identity,
-                    out_2.mm_items[0].identity,
-                }
-            ),
-            3,
-        )
+        self.assertEqual(len({o.mm_items[0].identity for o in outs}), 3)
 
     def test_device_feature_never_stored_in_cache_and_zero_d2h_when_unretained(self):
         device_tensor = torch.empty((4, 4), device="meta")
@@ -1212,7 +1157,7 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
                 side_effect=fake_copy_to_host,
             ),
         ):
-            warm = asyncio.run(
+            warm = _run(
                 cached.process_mm_data_async(
                     image_data=[img_a],
                     audio_data=None,
@@ -1227,7 +1172,7 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
 
             miss_batch_sizes.clear()
             wrapped_device_ids.clear()
-            partial = asyncio.run(
+            partial = _run(
                 cached.process_mm_data_async(
                     image_data=[img_a, img_b],
                     audio_data=None,
@@ -1244,10 +1189,8 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
             [i.offsets for i in partial.mm_items], [i.offsets for i in want.mm_items]
         )
         hit_item, miss_item = partial.mm_items
-        self.assertEqual(hit_item.feature.device.type, "cpu")
-        self.assertEqual(
-            hit_item.model_specific_data["image_position_ids"].device.type, "cpu"
-        )
+        for t in (hit_item.feature, hit_item.model_specific_data["image_position_ids"]):
+            self.assertEqual(t.device.type, "cpu")
         self.assertTrue(torch.equal(hit_item.feature, want.mm_items[0].feature))
         self.assertTrue(
             torch.equal(
@@ -1255,10 +1198,11 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
                 want.mm_items[0].model_specific_data["image_position_ids"],
             )
         )
-        self.assertEqual(miss_item.feature.device.type, "meta")
-        self.assertEqual(
-            miss_item.model_specific_data["image_position_ids"].device.type, "meta"
-        )
+        for t in (
+            miss_item.feature,
+            miss_item.model_specific_data["image_position_ids"],
+        ):
+            self.assertEqual(t.device.type, "meta")
         self.assertEqual(wrapped_device_ids, [id(miss_item.feature)])
         self.assertTrue(
             torch.equal(
@@ -1273,10 +1217,54 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
                 want.mm_items[1].model_specific_data["image_position_ids"],
             )
         )
-        for entry in cached.mm_preprocess_cache._entries.values():
-            for item in entry.value.items:
-                _assert_detached_cpu_storage(self, item.feature)
-                _assert_detached_cpu_storage(self, item.model_specific_data)
+        _assert_cache_detached(self, cached.mm_preprocess_cache)
+
+    def test_paired_shm_rebind_and_demote_updates_all_artifact_items(self):
+        cache = MultimodalPreprocessCache(
+            max_size_bytes=1024 * 1024, admission=ADMIT_ALL
+        )
+        t0, t1 = (
+            torch.arange(16, dtype=torch.float32),
+            torch.arange(16, 32, dtype=torch.float32),
+        )
+        shm0, shm1 = t0.clone(), t1.clone()
+        w0, w1 = weakref.ref(t0), weakref.ref(t1)
+        art = build_image_artifact(
+            MediaArtifactInput(
+                "sha256:" + "d" * 64, "sha256:" + "d" * 64, Modality.IMAGE, None
+            ),
+            [(t0, {"tile": 0}, 1), (t1, {"tile": 1}, 1)],
+            max_cache_size_bytes=1024 * 1024,
+        )
+        self.assertTrue(cache.put("multi", art))
+        del art
+
+        self.assertTrue(cache.replace_feature_tensor(t0, shm0))
+        del t0
+        gc.collect()
+        self.assertIsNone(w0())
+        got = cache.get("multi")
+        self.assertIs(got.feature, shm0)
+        self.assertIs(got.items[0].feature, shm0)
+        self.assertIs(got.items[1].feature, t1)
+        del got
+
+        self.assertTrue(cache.replace_feature_tensor(t1, shm1))
+        del t1
+        gc.collect()
+        self.assertIsNone(w1())
+        mm_items = build_image_mm_items([cache.get("multi")], [(0, 1), (2, 3)])
+        self.assertIs(mm_items[0].feature, shm0)
+        self.assertIs(mm_items[1].feature, shm1)
+
+        self.assertTrue(cache.demote_feature_tensor(shm0))
+        demoted = cache.get("multi")
+        self.assertIsNot(demoted.items[0].feature, shm0)
+        self.assertIs(demoted.feature, demoted.items[0].feature)
+        self.assertTrue(torch.equal(demoted.items[0].feature, shm0))
+        self.assertIs(demoted.items[1].feature, shm1)
+        cache.pop("multi")
+        self.assertEqual(cache._tensor_keys, {})
 
     def test_gpu_oom_cpu_fallback_does_not_pollute_cache_or_reuse_gpu_identity(self):
         proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
@@ -1287,12 +1275,8 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
 
         def maybe_oom_on_cuda(images, **kwargs):
             calls.append(kwargs.get("device"))
-            if kwargs.get("device") == "cuda:0":
-                if fail_cuda:
-                    raise torch.OutOfMemoryError("CUDA out of memory")
-                kwargs.pop("device", None)
-                return orig_process_images(images, **kwargs)
-            kwargs.pop("device", None)
+            if kwargs.pop("device", None) == "cuda:0" and fail_cuda:
+                raise torch.OutOfMemoryError("CUDA out of memory")
             return orig_process_images(images, **kwargs)
 
         with (
@@ -1306,26 +1290,12 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
                 proc._processor, "_process_images", side_effect=maybe_oom_on_cuda
             ),
         ):
-            fallback_out = asyncio.run(
-                proc.process_mm_data_async(
-                    [raw],
-                    "describe <start_of_image>",
-                    _NO_VIDEO,
-                )
-            )
+            fallback_out = self._run_gemma3(proc, [raw])
             self.assertEqual(calls, ["cuda:0", "cpu"])
             self.assertEqual(len(proc.mm_preprocess_cache), 0)
-
             fail_cuda = False
-            gpu_out = asyncio.run(
-                proc.process_mm_data_async(
-                    [raw],
-                    "describe <start_of_image>",
-                    _NO_VIDEO,
-                )
-            )
+            gpu_out = self._run_gemma3(proc, [raw])
         self.assertEqual(len(proc.mm_preprocess_cache), 1)
-        # CPU OOM fallback item identity must not collide with the primary GPU identity
         self.assertNotEqual(
             fallback_out.mm_items[0].identity, gpu_out.mm_items[0].identity
         )
@@ -1351,8 +1321,7 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
 
     def test_pil_exif_orientation_separates_cache_keys_and_preserves_rotation(self):
         pixels = np.zeros((32, 32, 3), dtype=np.uint8)
-        pixels[:16, :, 0] = 255
-        pixels[16:, :, 2] = 255
+        pixels[:16, :, 0], pixels[16:, :, 2] = 255, 255
 
         def pil_with_orientation(orientation: int) -> Image.Image:
             img = Image.fromarray(pixels.copy())
@@ -1361,8 +1330,7 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
             img.info["exif"] = exif.tobytes()
             return img
 
-        img_ori1 = pil_with_orientation(1)
-        img_ori3 = pil_with_orientation(3)
+        img_ori1, img_ori3 = pil_with_orientation(1), pil_with_orientation(3)
         self.assertNotEqual(
             snapshot_media(img_ori1).content_digest,
             snapshot_media(img_ori3).content_digest,
@@ -1375,12 +1343,8 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         uncached = self._build_gemma3(cache_mb=0, admission=ADMIT_ALL)
         cached = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
         prompt = "describe <start_of_image> and <start_of_image>"
-        want = asyncio.run(
-            uncached.process_mm_data_async([img_ori1, img_ori3], prompt, _NO_VIDEO)
-        )
-        got = asyncio.run(
-            cached.process_mm_data_async([img_ori1, img_ori3], prompt, _NO_VIDEO)
-        )
+        want = self._run_gemma3(uncached, [img_ori1, img_ori3], prompt)
+        got = self._run_gemma3(cached, [img_ori1, img_ori3], prompt)
         _assert_outputs_bit_exact(self, got, want)
         self.assertFalse(torch.equal(got.mm_items[0].feature, got.mm_items[1].feature))
         self.assertEqual(len(cached.mm_preprocess_cache), 2)
@@ -1392,37 +1356,27 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         img_ori3.save(buf, format="JPEG", exif=img_ori3.info["exif"])
         jpeg_reset = Image.open(io.BytesIO(buf.getvalue()))
         jpeg_reset.getexif()[ExifTags.Base.Orientation] = 1
-        snap_reset = snapshot_media(jpeg_reset)
-        self.assertEqual(snap_reset.data.getexif().get(ExifTags.Base.Orientation), 1)
-        self.assertEqual(
-            snap_reset.data.copy().getexif().get(ExifTags.Base.Orientation), 1
-        )
-
         pil_live_3 = Image.fromarray(pixels.copy())
         pil_live_3.getexif()[ExifTags.Base.Orientation] = 3
-        snap_live_3 = snapshot_media(pil_live_3)
-        self.assertEqual(snap_live_3.data.getexif().get(ExifTags.Base.Orientation), 3)
-        self.assertEqual(
-            snap_live_3.data.copy().getexif().get(ExifTags.Base.Orientation), 3
+        for img, want_ori in ((jpeg_reset, 1), (pil_live_3, 3)):
+            snap = snapshot_media(img)
+            self.assertEqual(
+                snap.data.getexif().get(ExifTags.Base.Orientation), want_ori
+            )
+            self.assertEqual(
+                snap.data.copy().getexif().get(ExifTags.Base.Orientation), want_ori
+            )
+        _assert_outputs_bit_exact(
+            self,
+            self._run_gemma3(cached, [jpeg_reset, pil_live_3], prompt),
+            self._run_gemma3(uncached, [jpeg_reset, pil_live_3], prompt),
         )
-
-        want_live = asyncio.run(
-            uncached.process_mm_data_async([jpeg_reset, pil_live_3], prompt, _NO_VIDEO)
-        )
-        got_live = asyncio.run(
-            cached.process_mm_data_async([jpeg_reset, pil_live_3], prompt, _NO_VIDEO)
-        )
-        _assert_outputs_bit_exact(self, got_live, want_live)
 
     def test_skip_compute_hash_assigns_fresh_identity_on_cache_hit(self):
         proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
         raw = _png_bytes(112, 112, 455)
         with envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(True):
-            first = asyncio.run(
-                proc.process_mm_data_async(
-                    [raw], "describe <start_of_image>", _NO_VIDEO
-                )
-            )
+            first = self._run_gemma3(proc, [raw])
             proc.finalize_cache_identities(first)
             self.assertEqual(len(proc.mm_preprocess_cache), 1)
             with patch.object(
@@ -1430,11 +1384,7 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
                 "_process_images",
                 side_effect=AssertionError("cache hit must not call _process_images"),
             ):
-                second = asyncio.run(
-                    proc.process_mm_data_async(
-                        [raw], "describe <start_of_image>", _NO_VIDEO
-                    )
-                )
+                second = self._run_gemma3(proc, [raw])
             proc.finalize_cache_identities(second)
 
             # fallback under SGLANG_MM_SKIP_COMPUTE_HASH=1 must skip tensor hashing
@@ -1457,20 +1407,10 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         )
         raw = _png_bytes(112, 112, 501)
         digest = snapshot_media(raw).content_digest
-        req = _NO_VIDEO
-        first = asyncio.run(
-            proc.process_mm_data_async([raw], "describe <start_of_image>", req)
-        )
+        first = self._run_gemma3(proc, [raw])
         self.assertEqual(len(proc.mm_preprocess_cache), 1)
-
         with proc.using_mm_content_hashes([digest]):
-            second = asyncio.run(
-                proc.process_mm_data_async(
-                    ["unread-source-not-fetched"],
-                    "describe <start_of_image>",
-                    req,
-                )
-            )
+            second = self._run_gemma3(proc, ["unread-source-not-fetched"])
         _assert_outputs_bit_exact(self, second, first)
         self.assertEqual(
             second.mm_items[0].feature.data_ptr(), first.mm_items[0].feature.data_ptr()
@@ -1479,21 +1419,15 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
     def test_error_releases_all_inflight_claims(self):
         proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
         good = _png_bytes(112, 112, 601)
-        req = _NO_VIDEO
         with self.assertRaises(ValueError):
-            asyncio.run(
-                proc.process_mm_data_async(
-                    [b"not-a-valid-image", good],
-                    "describe <start_of_image> and <start_of_image>",
-                    req,
-                )
+            self._run_gemma3(
+                proc,
+                [b"not-a-valid-image", good],
+                "describe <start_of_image> and <start_of_image>",
             )
         self.assertEqual(proc.mm_preprocess_cache.stats()["inflight"], 0)
         # subsequent request for good image succeeds cleanly without hanging
-        out = asyncio.run(
-            proc.process_mm_data_async([good], "describe <start_of_image>", req)
-        )
-        self.assertEqual(len(out.mm_items), 1)
+        self.assertEqual(len(self._run_gemma3(proc, [good]).mm_items), 1)
 
     def test_unaudited_and_custom_processors_keep_cache_disabled(self):
         for cls in (

@@ -1452,6 +1452,33 @@ class ImagePreprocessArtifact:
             tuple(item.cache_size_items() for item in self.items),
         )
 
+    def feature_tensors(self) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            item.feature
+            for item in self.items
+            if isinstance(item.feature, torch.Tensor)
+        )
+
+    def replace_feature_tensor(
+        self, old_tensor: torch.Tensor, new_tensor: torch.Tensor
+    ) -> ImagePreprocessArtifact:
+        changed = False
+        new_items = []
+        for item in self.items:
+            if item.feature is old_tensor:
+                new_items.append(replace(item, feature=new_tensor))
+                changed = True
+            else:
+                new_items.append(item)
+        if not changed:
+            return self
+        items_tuple = tuple(new_items)
+        return replace(
+            self,
+            feature=items_tuple[0].feature if items_tuple else None,
+            items=items_tuple,
+        )
+
 
 def build_image_artifact(
     entry: MediaArtifactInput,

@@ -506,7 +506,8 @@ export const AgentX = ({ data: input }) => {
       }
       setHw(h); setCkpt(k); setCellIdx(ci); setPointIdx(p);
       setRouter(Object.keys(c.routers).includes(q.get("ax_router")) ? q.get("ax_router") : c.submitted);
-      setKvChoice(kvSelectable(c, c.points[p], q.get("ax_kv")) ? q.get("ax_kv") : null);
+      const linkedKv = q.get("ax_kv");
+      setKvChoice(linkedKv !== pointInfo(c, c.points[p]).kv && kvSelectable(c, c.points[p], linkedKv) ? linkedKv : null);
       setTab(q.get("ax_tab"));
       setLinked(true);
       // After the Deployment panel's own hash scroll, if any.
@@ -537,7 +538,18 @@ export const AgentX = ({ data: input }) => {
     : b.kind === "mooncake-store" && b.placement === "infra" ? "Mooncake store (own node)"
     : b.kind === "nixl-dram-l3" ? `NIXL DRAM L3 pool (NUMA ${(b.placement || "").replace(/^numa/, "")})`
     : KIND_TITLE[b.kind] || b.kind);
-  const allText = blocks.map((b, i) => `# ${blockTitle(b)}\n${blockText[i]}`).join("\n\n");
+  const fileList = fileIds.map((fid) => data.files[fid]);
+  const looseFiles = fileList.filter((f) => !blockText.some((t) => t.includes(f.name)));
+  const allParts = blocks.map((b, i) => {
+    const countSuffix = b.count > 1 ? " ×" + b.count : ""
+    const heading = "# " + blockTitle(b) + countSuffix + "\n# " + where(b, router, workerCount, sidecars)
+    const attached = fileList.filter((f) => blockText[i].includes(f.name))
+      .map((f) => "# " + f.name + "\n" + f.content)
+      .join("\n\n")
+    return attached ? heading + "\n" + blockText[i] + "\n\n" + attached : heading + "\n" + blockText[i]
+  })
+  for (const f of looseFiles) allParts.push("# " + f.name + "\n" + f.content)
+  const allText = allParts.join("\n\n")
   const usedPlaceholders = [...new Set((allText + JSON.stringify(fileIds.map((f) => data.files[f]))).match(/\$[A-Z][A-Z0-9_]*/g) || [])]
     .map((p) => p.slice(1))
     .filter((p) => placeholderText(p));
@@ -554,8 +566,6 @@ export const AgentX = ({ data: input }) => {
     return n > 1 ? `${base} ×${n}` : base;
   };
   // Config files sit in the tab of the process that reads them (nats.conf under NATS, ...).
-  const fileList = fileIds.map((fid) => data.files[fid]);
-  const looseFiles = fileList.filter((f) => !blockText.some((t) => t.includes(f.name)));
   const tabs = [
     ...(usedPlaceholders.length ? [{ id: "exports", label: "Env Vars" }] : []),
     ...blocks.map((b, i) => ({ id: `block:${b.kind}:${b.role || b.placement || ""}`, label: shortTitle(b), block: b, text: blockText[i], files: fileList.filter((f) => blockText[i].includes(f.name)) })),
