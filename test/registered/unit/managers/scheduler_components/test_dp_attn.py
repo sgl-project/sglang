@@ -388,8 +388,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         runner._is_full_backend = False
         runner._captured_attn_metadata_max_bs = 2
         runner.prefer_eager_mixed_prefill = False
-        runner._requires_exact_prefill_bucket = False
-        runner._gdn_norm_layouts = ()
+        runner._prefill_padding_max_tokens = None
         runner.prefill_backend_name = Backend.BREAKABLE
         runner._captured_mha_companion = False
         runner._has_uncapturable_chunked_prefix.return_value = False
@@ -518,8 +517,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         runner._is_full_backend = False
         runner._captured_attn_metadata_max_bs = None
         runner.prefer_eager_mixed_prefill = False
-        runner._requires_exact_prefill_bucket = True
-        runner._gdn_norm_layouts = ()
+        runner._prefill_padding_max_tokens = 0
         runner.prefill_backend_name = Backend.BREAKABLE
         runner._captured_mha_companion = False
         runner._capture_chunked_prefix = False

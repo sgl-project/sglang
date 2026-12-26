@@ -57,7 +57,6 @@ from typing import (
     runtime_checkable,
 )
 
-import msgspec
 import torch
 import tqdm
 
@@ -234,63 +233,6 @@ def _uses_gdn_linear_attention(attn_backend: Any) -> bool:
     )
 
 
-class _GdnPrefillNormLayout(msgspec.Struct, frozen=True):
-    rows_per_token: int
-    width: int
-    dtype: torch.dtype
-    device: torch.device
-    activation: str
-    fused: bool
-
-    def row_tile(self, num_tokens: int) -> int:
-        rows = num_tokens * self.rows_per_token
-        if self.fused:
-            from sglang.kernels.ops.attention.fla.fused_norm_gate import (
-                layer_norm_gated_launch_config,
-            )
-
-            return layer_norm_gated_launch_config(
-                rows,
-                self.width,
-                self.dtype,
-                is_rms_norm=True,
-                activation=self.activation,
-            )[0]
-        from sglang.kernels.ops.attention.fla.layernorm_gated import calc_rows_per_block
-
-        return calc_rows_per_block(rows, self.device)
-
-
-def _gdn_prefill_norm_layouts(
-    model_runner: ModelRunner,
-) -> Optional[tuple[_GdnPrefillNormLayout, ...]]:
-    if not is_cuda() or not _uses_gdn_linear_attention(model_runner.attn_backend):
-        return ()
-    gdn_types = _loaded_gdn_module_types()
-    if not gdn_types:
-        return ()
-    from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
-    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm
-
-    layouts = set()
-    for module in _resolve_transformer_layer_model(model_runner.model).modules():
-        if isinstance(module, gdn_types):
-            norm = module.norm
-            if type(norm) not in (RMSNorm, FusedRMSNormGated):
-                return None
-            layouts.add(
-                _GdnPrefillNormLayout(
-                    rows_per_token=module.num_v_heads // module.attn_tp_size,
-                    width=module.head_v_dim,
-                    dtype=module.in_proj_qkvz.params_dtype,
-                    device=norm.weight.device,
-                    activation=norm.activation,
-                    fused=type(norm) is FusedRMSNormGated,
-                )
-            )
-    return tuple(layouts)
-
-
 def _deterministic_inference_enabled() -> bool:
     return (
         get_context().is_config_namespace_published("exec")
@@ -298,60 +240,91 @@ def _deterministic_inference_enabled() -> bool:
     )
 
 
-def _gdn_projection_is_m_invariant(projection: torch.nn.Module) -> bool:
-    """Qualify the selected loaded method, not a checkpoint's precision label."""
+def _is_single_model_worker() -> bool:
+    parallel = get_parallel()
+    try:
+        return parallel.tp_size == 1 and parallel.pp_size == 1
+    except ValueError:
+        return False
+
+
+def _gdn_projection_padding_max_tokens(projection: torch.nn.Module) -> Optional[int]:
+    """None permits padding at any M; zero requires exact capture buckets."""
     from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
     from sglang.srt.layers.quantization.modelopt_quant import (
+        GDN_FP8_PREFILL_MAX_TOKENS,
         ModelOptFp4LinearMethod,
         ModelOptFp8LinearMethod,
+        is_sm120_gdn_prefill_supported,
     )
 
     method = projection.quant_method
     if projection.bias is not None:
-        return False
+        return 0
     if type(method) is ModelOptFp8LinearMethod:
         if (
             method.use_marlin
             or projection.input_scale is None
             or projection.weight.dtype != torch.float8_e4m3fn
         ):
-            return False
+            return 0
         if method.use_sm120_fp8:
-            # The normal SM12x facade/BMM is M-dependent. Main's existing
-            # deterministic implementation has a fixed reduction schedule.
-            return _deterministic_inference_enabled()
-        return get_platform().is_sm100 and projection.use_flashinfer_bmm
-    if type(method) is ModelOptFp4LinearMethod:
-        return (
-            get_platform().is_sm100
-            and method.quant_mode == "w4a4"
-            and get_fp4_gemm_runner_backend().is_flashinfer()
-            and projection.weight.dtype == torch.uint8
-        )
-    return False
+            if _deterministic_inference_enabled():
+                return None
+            return (
+                method.gdn_prefill_max_tokens if is_sm120_gdn_prefill_supported() else 0
+            )
+        return None if get_platform().is_sm100 and projection.use_flashinfer_bmm else 0
+    if type(method) is ModelOptFp4LinearMethod and (
+        method.quant_mode == "w4a4" and projection.weight.dtype == torch.uint8
+    ):
+        backend = get_fp4_gemm_runner_backend()
+        if get_platform().is_sm100 and backend.is_flashinfer():
+            return None
+        if (
+            is_sm120_gdn_prefill_supported()
+            and backend.is_flashinfer_cutlass()
+            and (
+                projection.input_size_per_partition,
+                projection.output_size_per_partition,
+            )
+            in ((5120, 34816), (17408, 5120))
+        ):
+            # Includes the SM120 M=9 KDA fast path, checked against CUTLASS.
+            return GDN_FP8_PREFILL_MAX_TOKENS
+    return 0
 
 
-def _layer_model_requires_exact_gdn_prefill_bucket(
+def _layer_model_gdn_prefill_padding_max_tokens(
     layer_model: torch.nn.Module,
     *,
     has_external_body: bool = False,
-) -> bool:
+) -> Optional[int]:
     if not is_cuda():
-        return False
+        return None
+    from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        is_sm120_gdn_prefill_supported,
+    )
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    deterministic_sm12x = get_platform().is_sm120 and _deterministic_inference_enabled()
     if (
-        get_flags().sp.enabled
+        not (
+            get_platform().is_sm100
+            or is_sm120_gdn_prefill_supported()
+            or deterministic_sm12x
+        )
+        or get_flags().sp.enabled
         or has_external_body
         or external_prefill_body(layer_model) is not None
     ):
-        # Loaded Python projection methods do not describe an external body.
-        return True
-
-    from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
-    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        return 0
 
     gdn_types = _loaded_gdn_module_types()
     skipped = set()
     found_gdn = False
+    padding_limit = None
     for module in layer_model.modules():
         if gdn_types and isinstance(module, gdn_types):
             found_gdn = True
@@ -368,21 +341,27 @@ def _layer_model_requires_exact_gdn_prefill_bucket(
             ):
                 # _forward_ba_proj uses the persistent, row-invariant matmul.
                 skipped.add(ba)
-        if (
-            isinstance(module, LinearBase)
-            and module not in skipped
-            and not _gdn_projection_is_m_invariant(module)
-        ):
-            return True
+        if isinstance(module, LinearBase) and module not in skipped:
+            limit = _gdn_projection_padding_max_tokens(module)
+            if limit == 0:
+                return 0
+            if limit is not None:
+                padding_limit = (
+                    limit if padding_limit is None else min(padding_limit, limit)
+                )
+    if padding_limit is not None and not _is_single_model_worker():
+        # Only the bounded optimization needs a local-M/single-worker contract;
+        # an already-selected deterministic path remains valid at arbitrary M.
+        return 0
     # Includes MHA and FFN projections, but not the eager LM head or vision tower.
-    return not found_gdn
+    return padding_limit if found_gdn else 0
 
 
-def _requires_exact_gdn_prefill_bucket(model_runner: ModelRunner) -> bool:
+def _gdn_prefill_padding_max_tokens(model_runner: ModelRunner) -> Optional[int]:
     if not is_cuda() or not _uses_gdn_linear_attention(model_runner.attn_backend):
-        return False
+        return None
     layer_model = _resolve_transformer_layer_model(model_runner.model)
-    return _layer_model_requires_exact_gdn_prefill_bucket(
+    return _layer_model_gdn_prefill_padding_max_tokens(
         layer_model,
         has_external_body=external_prefill_body(model_runner.model) is not None,
     )
@@ -402,11 +381,20 @@ def _loaded_gdn_module_types() -> tuple[type[torch.nn.Module], ...]:
 
 
 def _stamp_gdn_prefill_max_tokens(
-    gdn_modules: Sequence[torch.nn.Module], max_tokens: Optional[int]
+    layer_model: torch.nn.Module,
+    gdn_modules: Sequence[torch.nn.Module],
+    max_tokens: Optional[int],
+    *,
+    model_enabled: bool,
 ) -> None:
+    from sglang.srt.layers.linear import LinearBase
+
     for module in gdn_modules:
         module._gdn_prefill_max_tokens = max_tokens
         module.in_proj_ba._gdn_prefill_max_tokens = max_tokens
+    for module in layer_model.modules():
+        if isinstance(module, LinearBase):
+            module._gdn_model_prefill_enabled = model_enabled
 
 
 def configure_gdn_prefill_model(
@@ -434,28 +422,28 @@ def configure_gdn_prefill_model(
     if not is_cuda() or (
         attn_backend is not None and not _uses_gdn_linear_attention(attn_backend)
     ):
-        max_tokens: Optional[int] = 0
-    elif has_external or get_flags().sp.enabled:
-        max_tokens = 0
-    elif _deterministic_inference_enabled():
-        max_tokens = None
-    elif _layer_model_requires_exact_gdn_prefill_bucket(
-        layer_model, has_external_body=has_external
-    ):
-        max_tokens = 0
+        padding_max_tokens: Optional[int] = 0
     else:
-        from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
-        from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm
-
-        max_tokens = (
-            None
-            if all(
-                type(module.norm) in (RMSNorm, FusedRMSNormGated)
-                for module in gdn_modules
-            )
-            else 0
+        padding_max_tokens = _layer_model_gdn_prefill_padding_max_tokens(
+            layer_model, has_external_body=has_external
         )
-    _stamp_gdn_prefill_max_tokens(gdn_modules, max_tokens)
+    max_tokens = (
+        None
+        if (
+            is_cuda()
+            and not has_external
+            and not get_flags().sp.enabled
+            and _deterministic_inference_enabled()
+            and (attn_backend is None or _uses_gdn_linear_attention(attn_backend))
+        )
+        else padding_max_tokens
+    )
+    _stamp_gdn_prefill_max_tokens(
+        layer_model,
+        gdn_modules,
+        max_tokens,
+        model_enabled=padding_max_tokens != 0,
+    )
     return max_tokens
 
 
@@ -721,26 +709,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _captured_mha_companion = False
     # Full graphs of a model with an engram hasher: its staged history rows.
     _engram_history: Optional[torch.Tensor] = None
-    _requires_exact_prefill_bucket: bool = False
-    _gdn_norm_layouts: tuple[_GdnPrefillNormLayout, ...] = ()
+    _prefill_padding_max_tokens: Optional[int] = None
     dllm_attention = None
-
-    def _init_gdn_prefill_policy(self, model_runner: ModelRunner) -> None:
-        self._requires_exact_prefill_bucket = _requires_exact_gdn_prefill_bucket(
-            model_runner
-        )
-        self._gdn_norm_layouts = ()
-        if not self._requires_exact_prefill_bucket:
-            layouts = _gdn_prefill_norm_layouts(model_runner)
-            if layouts is None:
-                self._requires_exact_prefill_bucket = True
-            else:
-                self._gdn_norm_layouts = layouts
-        model = getattr(model_runner, "model", None)
-        if isinstance(model, torch.nn.Module):
-            configure_gdn_prefill_model(
-                model, attn_backend=getattr(model_runner, "attn_backend", None)
-            )
 
     @property
     def captured_mha_companion(self) -> bool:
@@ -809,7 +779,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 False,
             )
         )
-        self._init_gdn_prefill_policy(model_runner)
+        self._prefill_padding_max_tokens = _gdn_prefill_padding_max_tokens(model_runner)
+        if isinstance(getattr(model_runner, "model", None), torch.nn.Module):
+            configure_gdn_prefill_model(
+                model_runner.model, attn_backend=model_runner.attn_backend
+            )
         # bs in prefill carries the captured shape (token count for
         # tc_piecewise) — one shape knob per phase.
         capture_tokens = prefill_config.bs
@@ -2001,8 +1975,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_size, num_tokens, padded_num_tokens
         ):
             return False
-        if padded_num_tokens != num_tokens and not self._gdn_padding_matches_eager(
-            num_tokens, padded_num_tokens
+        if (
+            padded_num_tokens != num_tokens
+            and self._prefill_padding_max_tokens is not None
+            and padded_num_tokens > self._prefill_padding_max_tokens
         ):
             return False
         is_below_minimum_capture = 0 < num_tokens < self.capture_num_tokens[0]
@@ -2013,31 +1989,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return True
 
-    def _gdn_padding_matches_eager(self, num_tokens: int, bucket_tokens: int) -> bool:
-        if self._requires_exact_prefill_bucket:
-            return False
-        for layout in self._gdn_norm_layouts:
-            if layout.row_tile(num_tokens) != layout.row_tile(bucket_tokens):
-                return False
-        return True
-
     def _can_replay_gdn_dp_padding(
         self, logical_counts: Sequence[int], bucket_tokens: int
     ) -> bool:
-        if self._requires_exact_prefill_bucket or self._gdn_norm_layouts:
-            for count in logical_counts:
-                if not count or count == bucket_tokens:
-                    continue
-                if not self._gdn_padding_matches_eager(count, bucket_tokens):
-                    return False
-        return True
+        return not (
+            self._prefill_padding_max_tokens is not None
+            and bucket_tokens > self._prefill_padding_max_tokens
+            and any(count and count != bucket_tokens for count in logical_counts)
+        )
 
     def can_replay_dp_tokens(self, global_num_tokens: Sequence[int]) -> bool:
         """Check gathered DP rank counts against their shared GDN replay bucket."""
         max_tokens = max(global_num_tokens, default=0)
         if not 0 < max_tokens <= self.max_num_tokens:
             return False
-        if not (self._requires_exact_prefill_bucket or self._gdn_norm_layouts):
+        if self._prefill_padding_max_tokens is None:
             return True
         bucket = self._pad_to_bucket(max_tokens, self.capture_num_tokens)
         return self._can_replay_gdn_dp_padding(global_num_tokens, bucket)
@@ -2104,7 +2070,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             or forward_batch.global_num_tokens_cpu
         )
         if (
-            (self._requires_exact_prefill_bucket or self._gdn_norm_layouts)
+            self._prefill_padding_max_tokens is not None
             and not getattr(forward_batch, "_dp_prefill_padding_checked", False)
             and raw_dp_tokens is not None
             and len(raw_dp_tokens) > 1
