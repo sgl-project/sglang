@@ -11,6 +11,9 @@ from typing import Any, Awaitable, Callable
 
 from tqdm.auto import tqdm
 
+from sglang.multimodal_gen.configs.pipeline_configs.abot_world_iris import (
+    IrisPipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.nomas import NomasPipelineConfig
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
@@ -97,6 +100,9 @@ def should_run_synthetic_server_warmup(server_args: ServerArgs) -> bool:
     ):
         return False
     if not is_realtime_serving(server_args):
+        return True
+    # Iris also accepts ordinary image-to-video requests without a session.
+    if isinstance(server_args.pipeline_config, IrisPipelineConfig):
         return True
     # The same Nomas server accepts independent offline event requests.
     return bool(
