@@ -6,6 +6,8 @@ Covers both activation dtypes the encoder can run in: BF16 through the shared
 view, so the sign of zero, subnormals and NaN/Inf payloads must match exactly.
 """
 
+import sys
+
 import pytest
 import torch
 
@@ -115,3 +117,7 @@ def test_fp32_contract_rejects_unsupported():
     assert not can_use_fused_rope_rotate_half_fp32_rows(x.cpu(), cos.cpu(), sin.cpu())
     with pytest.raises(ValueError):
         fused_rope_rotate_half_fp32_rows(x, cos.half(), sin.half())
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
