@@ -928,6 +928,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
+    def _call_wq_b(self, q_lora, rows: Optional[int] = None):
+        if _is_gfx95_supported:
+            from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+                is_glm54_fuse_mxfp8_enabled,
+                unwrap_mxfp8_operand,
+                unwrap_mxfp8_operand_rows,
+            )
+
+            if is_glm54_fuse_mxfp8_enabled():
+                q_lora = (
+                    unwrap_mxfp8_operand(q_lora, self.wq_b)
+                    if rows is None
+                    else unwrap_mxfp8_operand_rows(q_lora, self.wq_b, rows)
+                )
+                return self.wq_b(q_lora)
+        return self.wq_b(q_lora if rows is None else q_lora[:rows])
+
     def _norm_q_lora(self, q_lora: torch.Tensor) -> torch.Tensor:
         return q_lora if self.q_input_norm is None else self.q_input_norm(q_lora)
 
@@ -1011,7 +1028,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 self.wq_b.weight_scale_inv,
                 input_scale=x_scale,
             )
-        q = self.wq_b(self._norm_q_lora(q_lora))[0]
+        q = self._call_wq_b(self._norm_q_lora(q_lora))[0]
         return q if num_tokens is None else q[:num_tokens]
 
     def _fused_k_weights(
@@ -1070,7 +1087,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        query, _ = self.wq_b(q_lora)
+        query, _ = self._call_wq_b(q_lora)
         query = query.view(-1, self.n_heads, self.head_dim)
         if self.use_dsa_indexer_fusion:
             key, weights_raw = self._fused_k_weights(x)

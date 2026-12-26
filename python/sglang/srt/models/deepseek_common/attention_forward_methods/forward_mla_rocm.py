@@ -97,6 +97,17 @@ from sglang.srt.utils.aiter import (
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+
+
+def _maybe_glm54_qk_rmsnorm_mxfp8(module) -> bool:
+    from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+        is_glm54_fuse_mxfp8_enabled,
+        is_mxfp8_tuple_consumer,
+    )
+
+    return is_glm54_fuse_mxfp8_enabled() and is_mxfp8_tuple_consumer(module.q_b_proj)
+
+
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
@@ -916,6 +927,39 @@ class DeepseekMLARocmForwardMixin:
                         q = view_aiter_fused_rms_transposed_fp8_scale_tuple(q)
                     elif _use_aiter_bpreshuffle_gfx95:
                         q = materialize_bpreshuffle_fp8_scale_tuple(q)
+            elif (
+                _is_gfx95_supported
+                and q.ndim == 2
+                and k_nope.ndim == 2
+                and 1 <= q.shape[0] <= 1024
+                and q.shape[0] == k_nope.shape[0]
+                and q.shape[1] == 2048
+                and k_nope.shape[1] == 512
+                and q.dtype == torch.bfloat16
+                and k_nope.dtype == torch.bfloat16
+                and self.q_a_layernorm.variance_epsilon
+                == self.kv_a_layernorm.variance_epsilon
+                and q.stride(-1) == 1
+                and k_nope.stride(-1) == 1
+                and q.stride(0) % 8 == 0
+                and k_nope.stride(0) % 8 == 0
+                and q.stride(0) >= q.shape[1]
+                and k_nope.stride(0) >= k_nope.shape[1]
+                and q.data_ptr() % 16 == 0
+                and k_nope.data_ptr() % 16 == 0
+                and _maybe_glm54_qk_rmsnorm_mxfp8(self)
+            ):
+                from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+                    fused_qk_rmsnorm_mxfp8,
+                )
+
+                q, k_nope = fused_qk_rmsnorm_mxfp8(
+                    q,
+                    k_nope,
+                    self.q_a_layernorm.weight,
+                    self.kv_a_layernorm.weight,
+                    self.q_a_layernorm.variance_epsilon,
+                )
             elif _use_aiter:
                 q, k_nope = fused_qk_rmsnorm_bf16(
                     q,
