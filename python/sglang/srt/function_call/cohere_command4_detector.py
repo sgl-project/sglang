@@ -131,6 +131,10 @@ class CohereCommand4Detector(BaseFormatDetector):
         for call in result.calls:
             self.current_tool_id += 1
             call.tool_index = self.current_tool_id
+            self.prev_tool_call_arr.append(
+                {"name": call.name, "arguments": loads_json(call.parameters)}
+            )
+            self.streamed_args_for_tool.append(call.parameters)
         self._buffer = current[block_end:]
         return result
 

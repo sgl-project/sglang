@@ -4464,6 +4464,17 @@ class TestCohereCommand4Detector(unittest.TestCase):
             [call.name for call in calls], ["calculator", "calculator", "search"]
         )
         self.assertEqual([call.tool_index for call in calls], [0, 1, 2])
+        self.assertEqual(
+            detector.prev_tool_call_arr,
+            [
+                {"name": "calculator", "arguments": {"expression": "1+1"}},
+                {"name": "calculator", "arguments": {"expression": "2+2"}},
+                {"name": "search", "arguments": {"query": "hotels"}},
+            ],
+        )
+        self.assertEqual(
+            detector.streamed_args_for_tool, [call.parameters for call in calls]
+        )
 
 
 class TestGigaChat3Detector(unittest.TestCase):
