@@ -86,6 +86,17 @@ def test_capabilities_or_semantics():
     assert K.capabilities_satisfied((), _CPU)  # empty = unrestricted
 
 
+def test_sampling_softmax_triton_registry_capabilities():
+    spec = K.registry.get_backend("sampling.softmax", KernelBackend.TRITON)
+    assert (
+        spec.target == "sglang.kernels.ops.sampling.softmax_triton:temperature_softmax"
+    )
+    for platform in (_SM90, _SM100, _HIP):
+        assert K.capabilities_satisfied(spec.capabilities, platform), platform
+    for platform in (_CPU, _MUSA, PlatformInfo(device_type="npu")):
+        assert not K.capabilities_satisfied(spec.capabilities, platform), platform
+
+
 def test_import_stays_metadata_only():
     # Importing the namespace must not pull in the AOT backend (sgl_kernel) or
     # the JIT compilation infra (sglang.kernels.jit), which import torch / nvcc.
