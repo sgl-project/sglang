@@ -91,13 +91,31 @@ class ZImageRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
         self.variance_epsilon = eps
         self.hidden_size = dim
+        self._cached_weight_key: tuple[int, int, torch.device, torch.dtype] | None = (
+            None
+        )
+        self._cached_weight: torch.Tensor | None = None
+
+    def weight_for_dtype(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        w = self.weight.data
+        if w.device == device and w.dtype == dtype and w.is_contiguous():
+            return w
+        key = (self.weight._version, w.data_ptr(), device, dtype)
+        if self._cached_weight_key != key or self._cached_weight is None:
+            if torch.cuda.is_current_stream_capturing():
+                return w.to(device=device, dtype=dtype).contiguous()
+            self._cached_weight = w.to(device=device, dtype=dtype).contiguous()
+            self._cached_weight_key = key
+        return self._cached_weight
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         output = x * torch.rsqrt(
             x.pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon
         )
-        output = output * self.weight.to(device=x.device, dtype=x.dtype)
+        output = output * self.weight_for_dtype(x.device, x.dtype)
         return output.to(orig_dtype)
 
 
@@ -117,9 +135,9 @@ def zimage_rmsnorm_tanh_mul_add(
     if enable_fused:
         from sglang.kernels.ops.diffusion import rmsnorm_tanh_residual
 
-        weight = lambda m: m.weight.data.to(  # noqa: E731
-            device=residual.device, dtype=residual.dtype
-        ).contiguous()
+        weight = lambda m: m.weight_for_dtype(  # noqa: E731
+            residual.device, residual.dtype
+        )
         fuse_scale = scale is not None
         y = rmsnorm_tanh_residual(
             x,
@@ -156,7 +174,7 @@ def zimage_rmsnorm_scale(
 
         y = rmsnorm_scale(
             x,
-            norm.weight.data.to(device=x.device, dtype=x.dtype).contiguous(),
+            norm.weight_for_dtype(x.device, x.dtype),
             scale,
             norm.variance_epsilon,
         )
@@ -183,8 +201,8 @@ def zimage_native_qk_rmsnorm(
         zimage_qk_rmsnorm_native,
     )
 
-    q_weight = norm_q.weight.data
-    k_weight = norm_k.weight.data
+    q_weight = norm_q.weight_for_dtype(q.device, q.dtype)
+    k_weight = norm_k.weight_for_dtype(k.device, k.dtype)
     if not (
         can_use_qk_rmsnorm_native(q, q_weight, head_dim)
         and can_use_qk_rmsnorm_native(k, k_weight, head_dim)
@@ -214,8 +232,8 @@ def zimage_native_qk_rmsnorm_rope(
     return zimage_qk_rmsnorm_rope_native(
         q,
         k,
-        norm_q.weight.data,
-        norm_k.weight.data,
+        norm_q.weight_for_dtype(q.device, q.dtype),
+        norm_k.weight_for_dtype(k.device, k.dtype),
         norm_q.variance_epsilon,
         cos_sin_cache,
         positions,
@@ -353,9 +371,7 @@ class ZImageAttention(nn.Module):
         self.num_kv_heads = num_kv_heads
         self.qk_norm = qk_norm
         self._head_padding_workspace = ZImageHeadPaddingWorkspace()
-        self.enable_zimage_qk_fusion = (
-            quant_config is None and norm_cls is ZImageRMSNorm
-        )
+        self.enable_zimage_qk_fusion = norm_cls is ZImageRMSNorm
 
         tp_size = get_tp_world_size()
         assert num_heads % tp_size == 0, (
@@ -659,7 +675,8 @@ class ZImageTransformerBlock(nn.Module):
         self.head_dim = dim // n_heads
         self.layer_id = layer_id
         self.modulation = modulation
-        self.enable_zimage_native_norm_fusion = (
+        self.enable_zimage_native_norm_fusion = norm_cls is ZImageRMSNorm
+        self.enable_zimage_peer_partials = (
             quant_config is None and norm_cls is ZImageRMSNorm
         )
 
@@ -760,7 +777,8 @@ class ZImageTransformerBlock(nn.Module):
             scale_msa = 1.0 + scale_msa
 
             # Attention block (optionally fuse prior block's FFN residual into attn_norm1)
-            peer_partials = self.enable_zimage_native_norm_fusion
+            norm_fused = self.enable_zimage_native_norm_fusion
+            peer_partials = getattr(self, "enable_zimage_peer_partials", False)
             if pending_ffn is not None:
                 prev_ffn_out, prev_gate_mlp, prev_ffn_norm2 = pending_ffn
                 x, attn_in = zimage_rmsnorm_tanh_mul_add(
@@ -768,7 +786,7 @@ class ZImageTransformerBlock(nn.Module):
                     prev_gate_mlp,
                     x,
                     prev_ffn_norm2,
-                    peer_partials,
+                    norm_fused,
                     scale_msa,
                     self.attention_norm1,
                 )
@@ -803,7 +821,7 @@ class ZImageTransformerBlock(nn.Module):
                 gate_msa,
                 x,
                 self.attention_norm2,
-                peer_partials,
+                norm_fused,
                 1.0 + scale_mlp,
                 self.ffn_norm1,
             )
@@ -815,7 +833,7 @@ class ZImageTransformerBlock(nn.Module):
                 )
             else:
                 ffn_out = self.feed_forward(ffn_in)
-            if defer_ffn_residual and peer_partials:
+            if defer_ffn_residual and norm_fused:
                 return x, (ffn_out, gate_mlp, self.ffn_norm2)
             x = self._norm_tanh_mul_add(ffn_out, gate_mlp, x, self.ffn_norm2)
         else:
