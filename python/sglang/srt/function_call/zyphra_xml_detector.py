@@ -541,6 +541,11 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
                 if streaming and len(text) - start <= _MAX_UNCLOSED_TOOL_CALL_CHARS:
                     self._stream_scan_state = (next_cursor - start, next_in_param)
                 else:
+                    fallback_end = self._find_fallback_end(text, content, len(text))
+                    if fallback_end >= 0:
+                        pos = fallback_end + len(end_tag)
+                        normal.append(text[start:pos])
+                        continue
                     normal.append(text[start:])
                     pos = len(text)
                 break
