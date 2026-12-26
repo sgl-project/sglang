@@ -8,12 +8,14 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# tokens is len(extend_seqs) (runtime batch size); keep it dynamic to avoid
+# compiling one cubin per observed batch size.
+@triton.jit(do_not_specialize=["tokens"])
 def _dsa_cp_interleave_q_seqs_kernel(
     in_seqs_ptr,
     out_seqs_ptr,
     bs_idx_ptr,
-    tokens: tl.constexpr,
+    tokens,
     cp_size: tl.constexpr,
     cp_rank: tl.constexpr,
 ):

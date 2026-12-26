@@ -481,6 +481,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The step every attention-DP rank launches together (see DPStepCounter);
     # None when no MLP-sync gather numbered this step.
     dp_step_id: Optional[int] = None
+    # Requests every attention-DP rank runs in this step when each decodes,
+    # idles or runs a prebuilt batch (the gang's batch), from the MLP-sync
+    # gather, on the rank in gather slot 0; None when a rank runs another
+    # mode, with one DP rank or PP, and on every other rank.
+    dp_gang_decode_reqs: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -1586,6 +1591,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
             dp_step_id=self.dp_step_id,
+            dp_gang_decode_reqs=self.dp_gang_decode_reqs,
             extend_num_tokens=self.extend_num_tokens,
         )
 

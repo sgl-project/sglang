@@ -12,10 +12,10 @@ from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_amd_ci(est_time=3, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 def _make_scheme() -> QuarkW4A4MXFp4MoE:
@@ -50,6 +50,11 @@ def _capturing_runner(store):
 
 
 def test_apply_weights_forwards_swiglu_limit_when_clamped(monkeypatch):
+    import sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe as mod
+
+    monkeypatch.setattr(mod, "_use_triton_w4a16", False)
+    monkeypatch.setattr(mod, "_is_gfx95", False)
+    monkeypatch.setattr(mod, "_is_gfx1250", False)
     monkeypatch.delattr(torch, "float4_e2m1fn_x2", raising=False)
     scheme = _make_scheme()
     monkeypatch.setattr(
@@ -205,6 +210,7 @@ def test_apply_weights_gate_mode_follows_the_preshuffle(monkeypatch, interleaved
         )
     )
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.moe_common", fake)
+    monkeypatch.setattr(mod, "_use_triton_w4a16", False)
     monkeypatch.setattr(mod, "_is_gfx1250", False)
     monkeypatch.setattr(mod, "_is_gfx95", True)
     monkeypatch.delattr(torch, "float4_e2m1fn_x2", raising=False)
