@@ -139,6 +139,10 @@ REMOVED_CHOICES = {
     "speculative_draft_attention_backend": _REMOVED_ATTENTION_BACKENDS,
     "moe_a2a_backend": _REMOVED_MOE_A2A_BACKENDS,
     "speculative_moe_a2a_backend": _REMOVED_MOE_A2A_BACKENDS,
+    "schedule_policy": {
+        "priority": "--enable-priority-scheduling with a supported policy "
+        "such as fcfs or lof"
+    },
     "tool_call_parser": {"qwen25": "qwen", "glm45": "glm"},
 }
 

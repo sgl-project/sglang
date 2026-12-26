@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.arg_utils import (
     Derived,
 )
 from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
+from sglang.srt.arg_groups.choices import reject_removed_choice
 from sglang.srt.utils.common import human_readable_int
 
 
@@ -132,6 +133,7 @@ class Schedule(msgspec.Struct):
         str,
         Arg(
             help="The scheduling policy of the requests.",
+            type_parser=reject_removed_choice("schedule_policy"),
             choices=[
                 "lpm",
                 "random",

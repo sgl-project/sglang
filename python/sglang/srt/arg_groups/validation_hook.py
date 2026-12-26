@@ -1199,6 +1199,21 @@ def validate_sampling_mask_max_tokens(server_args: Any):
         )
 
 
+def validate_schedule_policy(server_args: Any):
+    # The CLI rejects unknown choices while parsing, but the Python API
+    # (Engine/ServerArgs kwargs) reaches the scheduler without that gate.
+    # 'priority' is handled earlier by validate_removed_options.
+    from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
+
+    cfg = resolving_view(server_args)
+    valid = {policy.value for policy in SchedulePolicy}
+    if cfg.schedule_policy not in valid:
+        raise ValueError(
+            f"Unknown --schedule-policy {cfg.schedule_policy!r}; "
+            f"expected one of {sorted(valid)}."
+        )
+
+
 _AUX_HIDDEN_STATE_CAPTURE_METHODS = ("EAGLE3", "DFLASH", "DSPARK")
 
 
