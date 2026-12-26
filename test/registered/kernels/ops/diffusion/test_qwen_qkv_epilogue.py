@@ -1,4 +1,5 @@
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -291,6 +292,45 @@ def test_qwen_qkv_epilogue_rejects_misaligned_cache(misaligned_image):
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "major,expected", [(8, False), (9, True), (10, True), (12, True)]
+)
+def test_unquantized_epilogue_tracks_the_kernel_capability(major, expected):
+    # try_fused_qwen_qkv_epilogue accepts every SM90+ device
+    # (current_arch().is_sm_at_least(9)); the call-site gate must not be
+    # narrower than the kernel it dispatches to.
+    class LayerStub(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    capability = SimpleNamespace(major=major, minor=0)
+    with (
+        patch.multiple(
+            qwen_image,
+            get_tp_world_size=lambda: 1,
+            ColumnParallelLinear=LayerStub,
+            MergedColumnParallelLinear=LayerStub,
+            RowParallelLinear=LayerStub,
+            USPAttention=LayerStub,
+        ),
+        patch.object(
+            qwen_image.current_platform,
+            "get_device_capability",
+            return_value=capability,
+        ),
+        patch.object(qwen_image.current_platform, "is_cuda", return_value=True),
+        patch.object(qwen_image.envs, "SGLANG_ENABLE_FUSED_QKNORM_ROPE", True),
+    ):
+        attention = qwen_image.QwenImageCrossAttention(
+            dim=256,
+            num_heads=2,
+            head_dim=128,
+            added_kv_proj_dim=None,
+            quant_config=None,
+        )
+    assert attention.use_fused_qkv_epilogue is expected
 
 
 if __name__ == "__main__":
