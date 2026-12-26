@@ -166,6 +166,14 @@ class CompressedTensorsConfig(QuantizationConfig):
             return "FP8"
         return None
 
+    @property
+    def quant_description(self) -> list:
+        names = []
+        for targets in self.target_scheme_map:
+            names.extend(targets if isinstance(targets, (list, tuple)) else [targets])
+        names.extend(self.ignore)
+        return names
+
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.float16, torch.bfloat16]
 
@@ -702,7 +710,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 "current device (a CRI-enabled build for Xe3P)."
             ) from error
 
-    def _is_fp8_w8a16(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
+    def _is_fp8_w8a16(self, weight_quant: BaseModel) -> bool:
         # Confirm weights quantized.
         if weight_quant is None:
             return False
@@ -989,7 +997,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                     )
 
             # note: input_quant can be None
-            if self._is_fp8_w8a16(weight_quant, input_quant):
+            if self._is_fp8_w8a16(weight_quant):
                 is_static_input_scheme = input_quant and not input_quant.dynamic
                 return CompressedTensorsW8A16Fp8(
                     strategy=weight_quant.strategy,

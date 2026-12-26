@@ -1,6 +1,6 @@
 ---
 name: kernel-organization
-description: Apply the SGLang kernels RFC when adding, moving, splitting, deduplicating, or reviewing kernel APIs, registry metadata, kernel tests, benchmarks, and model-specific implementations, and before optimizing an existing kernel (find the other implementations of its contract first). Use with add-jit-kernel, add-sgl-kernel, and write-sglang-test for placement and migration checks.
+description: Apply SGLang kernels RFC for kernel APIs, KernelSpec metadata, placement, dedup, optimization.
 ---
 
 # Kernel organization
@@ -45,7 +45,7 @@ logical grouping and remove the old `_jit_` filename prefix.
   logical group with a `KernelSpec` whose target points into them, and do not
   reorganize those directories.
 - External kernel libraries that load as SGLang plugins and replace a model's
-  step (sgl-nvidia-mega behind `--enable-nvidia-megakernel`, sgl-amd-mono behind
+  step (sgl-nvidia-mega behind `--enable-megakernel`, sgl-amd-mono behind
   `--enable-amd-monokernel`) are split at the kernel/runtime boundary. Their
   contracts (spec, registration, capability declarations, thin kernel wrappers)
   live in `kernels/plugin_kernels/<hardware>/<model>/` (`KernelBackend.PLUGIN`)

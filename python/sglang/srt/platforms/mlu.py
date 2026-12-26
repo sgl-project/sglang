@@ -74,6 +74,7 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
         piecewise_graph=False,
         hicache_device_kernels=False,
         supports_pynccl=False,
+        supported_speculative_algorithms=frozenset({"EAGLE", "EAGLE3", "STANDALONE"}),
     )
 
     def get_dispatch_key_name(self) -> str:
@@ -92,6 +93,10 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
             )
 
             return MLUMHATokenToKVPool
+        if kind == "dsa":
+            from sglang.srt.hardware_backend.mlu.memory_pool import MLUDSATokenToKVPool
+
+            return MLUDSATokenToKVPool
         if kind == "mla":
             from sglang.srt.hardware_backend.mlu.memory_pool import (
                 MLUMLATokenToKVPool,
