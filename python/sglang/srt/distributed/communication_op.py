@@ -8,7 +8,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.runtime_context import is_control_broadcast_local
-from sglang.srt.utils import broadcast_pyobj, broadcast_pyobj_with_int64
+from sglang.srt.utils import broadcast_pyobj
 
 from .parallel_state import (
     GroupCoordinator,
@@ -94,43 +94,22 @@ def broadcast_tensor_dict(
     return get_tp_group().broadcast_tensor_dict(tensor_dict, src)
 
 
-def _attn_cp_tp_broadcast_groups() -> List[GroupCoordinator]:
+def attn_cp_tp_broadcast_pyobj(data: Any, **kwargs) -> Any:
+    """Broadcast from the (attn-TP 0, attn-CP 0) rank to every rank of its DP shard."""
     # attn-TP and attn-CP are orthogonal factors of the shard and no single group
     # covers both. The attn-TP 0 ranks first share it along CP, which makes every
     # attn-TP group's first rank a source; then each attn-TP group broadcasts it.
     tp_group = get_attn_tp_group()
     cp_group = get_attn_cp_group()
-    groups: List[GroupCoordinator] = []
     if cp_group.world_size > 1 and tp_group.rank_in_group == 0:
-        groups.append(cp_group)
-    if tp_group.world_size > 1:
-        groups.append(tp_group)
-    return groups
-
-
-def attn_cp_tp_broadcast_pyobj(data: Any, **kwargs) -> Any:
-    """Broadcast from the (attn-TP 0, attn-CP 0) rank to every rank of its DP shard."""
-    for group in _attn_cp_tp_broadcast_groups():
         data = broadcast_pyobj(
-            data, group.rank, group.cpu_group, src=group.ranks[0], **kwargs
+            data, cp_group.rank, cp_group.cpu_group, src=cp_group.ranks[0], **kwargs
+        )
+    if tp_group.world_size > 1:
+        data = broadcast_pyobj(
+            data, tp_group.rank, tp_group.cpu_group, src=tp_group.ranks[0], **kwargs
         )
     return data
-
-
-def attn_cp_tp_broadcast_pyobj_with_int64(
-    data: Any, header_int: int, **kwargs
-) -> Tuple[Any, int]:
-    """Broadcast ``(data, header_int)`` from the (attn-TP 0, attn-CP 0) rank to every rank of its DP shard."""
-    for group in _attn_cp_tp_broadcast_groups():
-        data, header_int = broadcast_pyobj_with_int64(
-            data,
-            header_int,
-            group.rank,
-            group.cpu_group,
-            src=group.ranks[0],
-            **kwargs,
-        )
-    return data, header_int
 
 
 def _control_request_groups() -> List[GroupCoordinator]:

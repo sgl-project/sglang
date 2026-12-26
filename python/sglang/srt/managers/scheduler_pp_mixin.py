@@ -32,7 +32,6 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
     CheckpointReqType,
     FlushCacheReqInput,
-    request_batch_wire,
 )
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
@@ -64,11 +63,7 @@ from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
     returned_routed_experts_output,
 )
-from sglang.srt.utils import (
-    DynamicGradMode,
-    point_to_point_pyobj,
-    point_to_point_pyobj_with_int64,
-)
+from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
 from sglang.srt.utils.device import async_d2h, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
@@ -1316,15 +1311,8 @@ class SchedulerPPMixin:
         return next_pp_outputs, next_batch_result, d2h_event
 
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> List[P2PWork]:
-        clock_ns = self.request_receiver.leader_clock_ns
-        assert clock_ns is not None, (
-            "leader_clock_ns must be set by _pp_ingest_requests before PP relay"
-        )
-        work = self._pp_send_pyobj_to_next_stage(
-            strip_mm_features_for_pp_relay(recv_reqs),
-            async_send=True,
-            header_int=clock_ns,
-            codec=request_batch_wire(),
+        work = self.request_receiver.send_pp_reqs(
+            strip_mm_features_for_pp_relay(recv_reqs)
         )
         # The next stage receives a verdict only once it has these requests.
         work += self._pp_verdict_send_work
@@ -1336,8 +1324,6 @@ class SchedulerPPMixin:
         data,
         async_send: bool = False,
         tag: int = 0,
-        header_int: int = 0,
-        codec=None,
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
@@ -1346,9 +1332,8 @@ class SchedulerPPMixin:
                 * get_parallel().attn_cp_size
                 * get_parallel().attn_tp_size
             )
-            p2p_work = point_to_point_pyobj_with_int64(
+            p2p_work = point_to_point_pyobj(
                 data,
-                header_int,
                 get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
                 self.world_group.cpu_group,
                 get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
@@ -1357,7 +1342,6 @@ class SchedulerPPMixin:
                 + dp_offset,
                 async_send=async_send,
                 tag=tag,
-                **({"codec": codec} if codec is not None else {}),
             )
         return p2p_work
 

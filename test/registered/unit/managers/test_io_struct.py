@@ -428,9 +428,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=None),
                 patch.object(
                     rr,
-                    "broadcast_pyobj_with_int64",
-                    side_effect=lambda reqs, header_int, *a, codec=None, **kw: (
-                        seen_codecs.append(codec) or (reqs, header_int)
+                    "_broadcast_req_frame",
+                    side_effect=lambda reqs, clock_ns, *, groups, codec=None, exchange=None: (
+                        seen_codecs.append((codec, exchange is not None))
+                        or (reqs, clock_ns)
                     ),
                 ),
             ):
@@ -438,7 +439,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 rust_receiver._broadcast_reqs_across_ranks([])
             self.assertEqual(
                 seen_codecs,
-                [io_struct.PreparedRequestBatchWire, io_struct.RequestBatchWire],
+                [
+                    (io_struct.PreparedRequestBatchWire, False),
+                    (io_struct.RequestBatchWire, False),
+                ],
             )
             seen_codecs.clear()
             with (
@@ -446,14 +450,15 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=object()),
                 patch.object(
                     rr,
-                    "_broadcast_via_exchange",
-                    side_effect=lambda reqs, header_int, *, exchange, tp_group, codec=None: (
-                        seen_codecs.append(codec) or (reqs, header_int)
+                    "_broadcast_req_frame",
+                    side_effect=lambda reqs, clock_ns, *, groups, codec=None, exchange=None: (
+                        seen_codecs.append((codec, exchange is not None))
+                        or (reqs, clock_ns)
                     ),
                 ),
             ):
                 py_receiver._broadcast_reqs_across_ranks([])
-            self.assertEqual(seen_codecs, [io_struct.PreparedRequestBatchWire])
+            self.assertEqual(seen_codecs, [(io_struct.PreparedRequestBatchWire, True)])
             self.assertEqual(mock_uses.call_count, 2)
 
     def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
