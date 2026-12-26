@@ -881,9 +881,9 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
         old = list(range(12))
         target = old[6:] + old[:6]
-        for use_all_to_all, first in ((False, 4), (True, 3)):
+        for use_layer_exchange, first in ((False, 4), (True, 3)):
             (middle,) = _transitions(
-                old, target, local=6, limit=4, use_all_to_all=use_all_to_all
+                old, target, local=6, limit=4, use_layer_exchange=use_layer_exchange
             )
             self.assertCountEqual(middle, old)
             for start in (0, 6):
@@ -1024,11 +1024,11 @@ class TestAsyncEplbTransport(unittest.TestCase):
             slots = slice(0, 2 * count, 2)
             new[slots] = old[slots][1:] + [old[0]]
             peers = transport._make_comm_rank_lookup(old, new, 2)
-            self.assertEqual(transport._prefer_all_to_all(peers, 8), count == 5)
+            self.assertEqual(transport._prefer_exchange(peers, 8), count == 5)
 
         # Six experts move, but only three ranks need to participate.
         peers = transport._make_comm_rank_lookup(old, old[2:6] + old[:2] + old[6:], 2)
-        self.assertFalse(transport._prefer_all_to_all(peers, 8))
+        self.assertFalse(transport._prefer_exchange(peers, 8))
 
     def test_rotation_warmup_does_not_skip_the_placement_broadcast(self):
         from contextlib import nullcontext
@@ -1229,11 +1229,12 @@ class TestAsyncEplbTransport(unittest.TestCase):
             ):
                 plan = exchange._plan_exchange([rank], [target], peers, rank, 3, 1)
                 on_submitted = Mock()
-                rows = exchange.stage_all_to_all(
+                rows = exchange.stage_exchange(
                     [weight],
                     [buffer],
                     plan,
                     None,
+                    use_all_to_all=True,
                     gather_indices=torch.empty(0, dtype=torch.int32),
                     on_submitted=on_submitted,
                 )
@@ -1284,11 +1285,12 @@ class TestAsyncEplbTransport(unittest.TestCase):
         ):
             plan = exchange._plan_exchange(old[:8], new[:8], peers, 0, 2, 8)
             picks = torch.full((len(old),), -1, dtype=torch.int32)
-            exchange.stage_all_to_all(
+            exchange.stage_exchange(
                 weights,
                 buffers,
                 plan,
                 None,
+                use_all_to_all=True,
                 gather_indices=picks,
                 on_submitted=lambda: events.append("ready"),
             )
@@ -1314,11 +1316,12 @@ class TestAsyncEplbTransport(unittest.TestCase):
             patch.object(exchange.dist, "all_to_all_single", side_effect=work),
             self.assertRaisesRegex(RuntimeError, "routing copy"),
         ):
-            exchange.stage_all_to_all(
+            exchange.stage_exchange(
                 weights,
                 buffers,
                 plan,
                 None,
+                use_all_to_all=True,
                 gather_indices=torch.empty(0, dtype=torch.int32),
                 on_submitted=Mock(side_effect=RuntimeError("routing copy")),
             )
@@ -1557,6 +1560,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
         for probe in (None, torch.zeros(1, dtype=torch.int32)):
             worker = object.__new__(runtime.NpuEplbRuntime)
             worker.use_all_to_all = probe is not None
+            worker.use_grouped_p2p = probe is None
             worker.world_size = 8
             recv = torch.empty(7, 64, dtype=torch.uint8)
             worker.spec = SimpleNamespace(source_groups=8)
@@ -1585,6 +1589,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                     self.assertTrue(torch.equal(recv[0], send.roll(32)))
                 else:
                     exchange.assert_not_called()
+                    self.assertTrue(torch.equal(recv[0], send.roll(32)))
                 to_root.assert_called_once()
                 payload = to_root.call_args.args[0]
                 self.assertEqual(payload.dtype, torch.int32)
@@ -2426,6 +2431,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
             use_prefill_admission=False,
             p2p_batch_size=1,
             use_all_to_all=False,
+            use_grouped_p2p=False,
             narrowed_replica_layers=set(),
             staging=(torch.zeros(2),),
             device="cpu",
@@ -2497,6 +2503,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
                 (None, "placement.collect_active_sources", None),
                 (None, "moe_a2a_backend", None),
                 (None, "use_all_to_all", None),
+                (None, "use_grouped_p2p", None),
             ):
                 with self.subTest(rank=failed_rank, mismatch=mismatch, op=failed_op):
                     transport.reset_mock(side_effect=True)

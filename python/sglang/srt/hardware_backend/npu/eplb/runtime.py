@@ -27,8 +27,8 @@ from sglang.srt.hardware_backend.npu.eplb.exchange import (
     RotationPlan,
     _plan_exchange,
     plan_rotation,
-    stage_all_to_all,
-    warm_up_all_to_all,
+    stage_exchange,
+    warm_up_exchange,
 )
 from sglang.srt.hardware_backend.npu.eplb.placement import (
     PlanningSpec,
@@ -46,7 +46,7 @@ from sglang.srt.hardware_backend.npu.eplb.transport import (
     _hccl_batch_plan,
     _hccl_batch_size,
     _make_comm_rank_lookup,
-    _prefer_all_to_all,
+    _prefer_exchange,
     _submit_hccl_batches,
     _use_layer_batches,
     _warm_migration_group,
@@ -230,18 +230,25 @@ class NpuEplbRuntime:
             if pack_small_fields
             else None
         )
-        # Ordered decode fences enqueue for either transport. Packed staging
-        # views and per-expert transfer metrics still require the P2P updater.
-        self.use_all_to_all = (
+        from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION
+
+        # Packed staging views and per-expert metrics require the regular updater.
+        can_exchange = (
             not self.log_metrics
             and self._packed_fields is None
             and _use_layer_batches(world_size, ranks_per_node)
         )
-        # Only ordered decode waits for submission. Trade a local pack for
-        # one collective instead of one per field on that critical path.
+        soc = torch.npu.get_soc_version() if can_exchange else 0
+        self.use_all_to_all = soc >= ASCEND_950_SOC_VERSION
+        # torch_npu assigns the Ascend 910C family SoC versions starting at 250.
+        self.use_grouped_p2p = 250 <= soc < ASCEND_950_SOC_VERSION
+        # Packing removes per-field P2P submissions even without an enqueue
+        # fence. For AllToAllV it only pays off on the ordered decode path.
         self._rotation_buffers = (
-            RotationBuffers.create(self._weight_staging)
-            if self.use_all_to_all and order_submissions
+            RotationBuffers.create(
+                self._weight_staging, use_all_to_all=self.use_all_to_all
+            )
+            if self.use_grouped_p2p or (self.use_all_to_all and order_submissions)
             else None
         )
         self._warm_rotation = self._rotation_buffers is not None
@@ -249,7 +256,7 @@ class NpuEplbRuntime:
         # Avoid the first device allocation on the migration stream in decode.
         self._gather_indices = (
             torch.empty(spec.physical_experts, dtype=torch.int32, device=self.device)
-            if self.use_all_to_all
+            if self._use_exchange
             else None
         )
         # Reserve routing before KV sizing. The second layer shares weight
@@ -344,7 +351,7 @@ class NpuEplbRuntime:
                             current,
                             self.spec.local_experts,
                             self.staging_rows,
-                            use_all_to_all=self.use_all_to_all,
+                            use_layer_exchange=self._use_exchange,
                         )
             except Exception as exc:
                 error = str(exc)
@@ -411,11 +418,18 @@ class NpuEplbRuntime:
             host_rows=deque((step, pinned.row_at(i)) for i, step in enumerate(steps)),
             device_rows=device_rows,
         )
-        # Ordered decode waits for enqueue. Plan the first exchange on the
-        # worker before the planning vote, just as stage looks one step ahead.
-        if steps and self.order_submissions and self.use_all_to_all:
+        # Plan the first exchange before the vote so the first two layers
+        # can share a submission, just as later layers do during staging.
+        if steps and (
+            self._rotation_buffers is not None
+            or (self.order_submissions and self._use_exchange)
+        ):
             self._plan_next(self._routing_plan)
         return steps
+
+    @property
+    def _use_exchange(self) -> bool:
+        return self.use_all_to_all or self.use_grouped_p2p
 
     def _plan_next(
         self,
@@ -441,7 +455,7 @@ class NpuEplbRuntime:
         )
         routing.next_weights = plan
         # Two-row rotations use both rows on every rank. A one-row rotation
-        # may leave ranks idle, but they must still join the same collective.
+        # may leave ranks idle, but they must still agree on the next step.
         if (
             self.prefetch_route is None
             or not isinstance(plan, RotationPlan)
@@ -530,7 +544,7 @@ class NpuEplbRuntime:
                 if self._prefetched is not None:
                     step, host_rows = routing.host_rows.popleft()
                     layer = step % self.metadata.num_layers
-                if self.use_all_to_all and routing.host_rows:
+                if self._use_exchange and routing.host_rows:
                     self._plan_next(
                         routing,
                         layer,
@@ -549,7 +563,7 @@ class NpuEplbRuntime:
         self, source: torch.Tensor, target: torch.Tensor, *, lookahead: bool = False
     ) -> ExchangePlan | _P2PPlan:
         local = self.spec.local_experts
-        if self.use_all_to_all:
+        if self._use_exchange:
             buffers = self._rotation_buffers
             rotation = plan_rotation(
                 source,
@@ -567,7 +581,7 @@ class NpuEplbRuntime:
             return _P2PPlan(old, new, {})
 
         comm_ranks = _make_comm_rank_lookup(old, new, local)
-        if self.use_all_to_all and _prefer_all_to_all(comm_ranks, self.world_size):
+        if self._use_exchange and _prefer_exchange(comm_ranks, self.world_size):
             first = self.rank * local
             slots = slice(first, first + local)
             return _plan_exchange(
@@ -626,15 +640,18 @@ class NpuEplbRuntime:
 
             return _make_weight_writeback(weights, buffers.fields, rows)
 
-        rows = stage_all_to_all(
+        rows = stage_exchange(
             weights,
             self._weight_staging,
             plan,
             self.migration_group,
             gather_indices=self._gather_indices,
+            use_all_to_all=self.use_all_to_all,
             on_submitted=on_submitted,
         )
-        return _make_weight_writeback(weights, self._weight_staging, rows)
+        return _make_weight_writeback(
+            weights, self._weight_staging, rows, int8_scatter=self.use_grouped_p2p
+        )
 
     def _stage_p2p(self, weights, plan: _P2PPlan, work_handles) -> WeightWriteback:
         """Pack narrow fields and submit matching batches through the shared updater."""
@@ -761,9 +778,12 @@ class NpuEplbRuntime:
                     group=self.snapshot_group,
                 )
             dist.reduce(send.view(torch.int32), dst=0, group=self.snapshot_group)
-            if self.use_all_to_all:
-                warm_up_all_to_all(
-                    *warmup_buffers, self.world_size, self.migration_group
+            if self._use_exchange:
+                warm_up_exchange(
+                    *warmup_buffers,
+                    self.world_size,
+                    self.migration_group,
+                    use_all_to_all=self.use_all_to_all,
                 )
             _warm_migration_group(self.migration_group, *warmup_buffers)
 

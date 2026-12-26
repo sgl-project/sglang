@@ -530,7 +530,9 @@ def _prepare_scatter_slots(buffers, rows) -> list[int] | None:
     return slots
 
 
-def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
+def _make_weight_writeback(
+    weights, buffers, rows, *, int8_scatter: bool = False
+) -> WeightWriteback:
     # The NPU adapter exposes dense byte rows. Merge adjacent copies only
     # when they are contiguous in both the staging and live storage.
     ranges = []
@@ -548,7 +550,7 @@ def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
         if (
-            is_ascend_950()
+            (int8_scatter or is_ascend_950())
             and hasattr(torch_npu, "npu_scatter_nd_update_")
             and (destinations := _prepare_scatter_slots(buffers, rows)) is not None
         ):
@@ -560,6 +562,10 @@ def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
             )
             indices = slots[:, None].to(weights[0].device, non_blocking=True)
             updates = [buffer[: len(rows)] for buffer in buffers]
+            if int8_scatter:
+                # Ascend 910C ScatterNdUpdate accepts signed bytes. Keep the bit patterns.
+                weights = [w.view(torch.int8) for w in weights]
+                updates = [u.view(torch.int8) for u in updates]
 
             def scatter_writeback():
                 # The staging stream allocated indices. Their last use is on

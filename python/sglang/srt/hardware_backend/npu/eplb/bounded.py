@@ -43,7 +43,12 @@ def _move_cycles(old: list[int], target: list[int]) -> list[list[int]]:
 
 
 def _transitions(
-    old: list[int], target: list[int], local: int, limit: int, *, use_all_to_all=False
+    old: list[int],
+    target: list[int],
+    local: int,
+    limit: int,
+    *,
+    use_layer_exchange=False,
 ):
     """Yield safe intermediate layouts, leaving the exact final row to the caller."""
     # Unchanged slots need no scratch. If every rank fits, publish the
@@ -64,10 +69,10 @@ def _transitions(
         )
 
     cycles = _move_cycles(old, target)
-    # AllToAllV gathers outgoing rows in the unused staging tail. For a
+    # Layer exchange gathers outgoing rows in the unused staging tail. For a
     # two-step move, leave room for sends in both steps when possible.
     half = (peak + 1) // 2
-    if use_all_to_all and half < limit:
+    if use_layer_exchange and half < limit:
         middle = old.copy()
         _, done = _advance_cycles(middle, target, local, half, cycles)
         if fits(done):
@@ -151,7 +156,7 @@ def split_placement(
     local: int,
     limit: int,
     *,
-    use_all_to_all: bool = False,
+    use_layer_exchange: bool = False,
 ) -> MigrationPlacement:
     """Expand on rank zero only. Preserve the solver's exact final dispatch."""
     if limit < 2:
@@ -163,7 +168,11 @@ def split_placement(
     for i, layer in enumerate(plan.layers):
         target = plan.physical_to_logical[i].tolist()
         for row in _transitions(
-            current[layer].tolist(), target, local, limit, use_all_to_all=use_all_to_all
+            current[layer].tolist(),
+            target,
+            local,
+            limit,
+            use_layer_exchange=use_layer_exchange,
         ):
             intermediate.append(len(layers))
             layers.append(layer)

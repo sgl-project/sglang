@@ -98,22 +98,21 @@ def _make_comm_rank_lookup(old_layout, new_layout, local_experts):
     return transfers
 
 
-def _prefer_all_to_all(comm_ranks, world_size):
-    """Use the global plan so idle ranks make the same collective decision."""
+def _prefer_exchange(comm_ranks, world_size):
+    """Choose the same exchange on every rank, including idle ranks."""
     if len(comm_ranks) >= world_size:
         return True
-    # A one-row rotation can skip a few ranks. On EP8 the collective saves
-    # more time on receivers than it costs idle ranks once a majority moves.
+    # A one-row rotation can skip a few ranks. Keep small swaps on the
+    # regular updater unless a majority of ranks receive new rows.
     receivers = {rank for _, peers in comm_ranks.values() for rank in peers}
     return len(receivers) > world_size // 2
 
 
 def _use_layer_batches(world_size: int, ranks_per_node: int) -> bool:
-    if world_size != 8 or ranks_per_node != world_size:
-        return False
-    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
-
-    return is_ascend_950() and not envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.is_set()
+    return (
+        world_size == ranks_per_node == 8
+        and not envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.is_set()
+    )
 
 
 def _hccl_batch_size(
@@ -128,7 +127,10 @@ def _hccl_batch_size(
 
     # On Ascend 950 EP8, avoid serial HCCL submissions when the layer fits.
     if _use_layer_batches(world_size, ranks_per_node):
-        return physical_experts
+        from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+        if is_ascend_950():
+            return physical_experts
     return chunk.get()
 
 

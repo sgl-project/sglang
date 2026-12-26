@@ -1,4 +1,4 @@
-"""Single-node HCCL AllToAllV using the unused tail of expert staging."""
+"""Single-node HCCL exchanges using the existing expert staging buffers."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def plan_rotation(
     """Recognize a permutation of singleton experts from the shared CPU layout."""
     old, new = source.numpy(), target.numpy()
     changed = np.flatnonzero(old != new)
-    # Keep small swaps on P2P. All ranks, including idle ones, must agree.
+    # Keep small swaps on the regular updater. All ranks must agree on pairing.
     paired = packed_rows >= 2 and len(changed) == 2 * world_size
     if not paired and not world_size // 2 < len(changed) <= world_size:
         return None
@@ -93,9 +93,10 @@ class RotationBuffers(NamedTuple):
     send: torch.Tensor
     recv: torch.Tensor
     fields: tuple[torch.Tensor, ...]
+    use_all_to_all: bool
 
     @classmethod
-    def create(cls, staging) -> RotationBuffers | None:
+    def create(cls, staging, *, use_all_to_all: bool = True) -> RotationBuffers | None:
         widths = [field.size(1) for field in staging]
         width = sum(widths)
         scratch = max(staging, key=torch.Tensor.numel).view(-1)
@@ -103,10 +104,10 @@ class RotationBuffers(NamedTuple):
             return None
         rows = min(2, scratch.numel() // (2 * width))
         send, recv = scratch[: 2 * rows * width].view(2 * rows, width).split(rows)
-        return cls(send, recv, recv.split(widths, dim=1))
+        return cls(send, recv, recv.split(widths, dim=1), use_all_to_all)
 
     def stage(self, weights, plan: RotationPlan, group, on_submitted):
-        """Pack all outgoing fields in peer order for one collective."""
+        """Pack all outgoing fields in peer order for one submission."""
         count = len(plan.indices)
         fields = [w[i : i + 1] for i in plan.indices for w in weights]
         (step,) = plan.rounds
@@ -147,18 +148,41 @@ class RotationBuffers(NamedTuple):
         send = self.send[:count]
         if count:
             torch.cat(fields, dim=1, out=send.view(1, -1))
-        work = dist.all_to_all_single(
-            self.recv[:count],
+        works = _exchange_rows(
             send,
-            recv_splits,
+            self.recv[:count],
             send_splits,
-            group=group,
-            async_op=True,
+            recv_splits,
+            group,
+            use_all_to_all=self.use_all_to_all,
         )
         try:
             on_submitted()
         finally:
-            work.wait()
+            for work in works:
+                work.wait()
+
+
+def _exchange_rows(send, recv, send_splits, recv_splits, group, *, use_all_to_all):
+    if use_all_to_all:
+        # Idle ranks still join AllToAllV with zero splits.
+        work = dist.all_to_all_single(
+            recv, send, recv_splits, send_splits, group=group, async_op=True
+        )
+        return [work]
+
+    # Each peer's rows are contiguous, including two layers sent to one peer.
+    ops = []
+    for op, rows, splits in (
+        (dist.isend, send, send_splits),
+        (dist.irecv, recv, recv_splits),
+    ):
+        start = 0
+        for peer, count in enumerate(splits):
+            if count:
+                ops.append(dist.P2POp(op, rows[start : start + count], peer, group))
+                start += count
+    return dist.batch_isend_irecv(ops) if ops else []
 
 
 def _ordered_moves(comm_ranks, world_size, by_pair):
@@ -305,10 +329,11 @@ def _plan_exchange(
     return ExchangePlan(rounds, indices, local_start, sorted(rows))
 
 
-def warm_up_all_to_all(send, recv, world_size, group):
-    """Warm the collective and both byte-row kernels before serving requests."""
-    splits = [send.numel() // world_size] * world_size
-    dist.all_to_all_single(recv[0], send, splits, splits, group=group)
+def warm_up_exchange(send, recv, world_size, group, *, use_all_to_all):
+    """Warm byte-row kernels and, when selected, the AllToAllV collective."""
+    if use_all_to_all:
+        splits = [send.numel() // world_size] * world_size
+        dist.all_to_all_single(recv[0], send, splits, splits, group=group)
 
     # Reuse disjoint warmup storage. The first gather and scatter otherwise
     # initialize on the migration worker and forward thread during decode.
@@ -320,16 +345,19 @@ def warm_up_all_to_all(send, recv, world_size, group):
         import torch_npu
 
         if hasattr(torch_npu, "npu_scatter_nd_update_"):
+            if not use_all_to_all:
+                source, target = source.view(torch.int8), target.view(torch.int8)
             torch_npu.npu_scatter_nd_update_(source, picks[:, None], target)
 
 
-def stage_all_to_all(
+def stage_exchange(
     weights,
     buffers,
     plan: ExchangePlan,
     group,
     *,
     gather_indices: torch.Tensor,
+    use_all_to_all: bool,
     on_submitted: Callable[[], None],
 ):
     rounds, indices, local_start, rows = plan
@@ -342,7 +370,7 @@ def stage_all_to_all(
         picks.copy_(host, non_blocking=True)
     # Each field has its own staging tail. Overlap the next field's gather
     # with HCCL, waiting only when we reuse the same field in a later round.
-    pending: list[dist.Work | None] = [None] * len(weights)
+    pending: list[list[dist.Work]] = [[] for _ in weights]
     for send_splits, recv_splits, send_rows, recv_rows in rounds:
         count = send_rows.stop - send_rows.start
         # Every field shares the same row selection. A single row can be
@@ -354,28 +382,26 @@ def stage_all_to_all(
             source = slice(recv_rows.stop, recv_rows.stop + count)
         selection = picks[send_rows] if count > 1 else None
         for i, (weight, buffer) in enumerate(zip(weights, buffers, strict=True)):
-            if pending[i] is not None:
-                pending[i].wait()
+            for work in pending[i]:
+                work.wait()
             send = weight[source] if count == 1 else buffer[source]
             if selection is not None:
                 torch.index_select(weight, 0, selection, out=send)
-            # Idle ranks participate with zero splits.
-            pending[i] = dist.all_to_all_single(
-                buffer[recv_rows],
+            pending[i] = _exchange_rows(
                 send,
-                recv_splits,
+                buffer[recv_rows],
                 send_splits,
-                group=group,
-                async_op=True,
+                recv_splits,
+                group,
+                use_all_to_all=use_all_to_all,
             )
     # All ranks have the same round order. Once the last field is enqueued
     # locally, overlap routing H2D with the outstanding transfers.
     try:
         on_submitted()
     finally:
-        for work in pending:
-            if work is not None:
-                work.wait()
+        for work in chain.from_iterable(pending):
+            work.wait()
     # Resident copies and writeback may now consume the full staging area.
     if has_local_copies:
         offset = rounds[-1].recv_rows.stop if rounds else 0

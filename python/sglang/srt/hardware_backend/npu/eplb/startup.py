@@ -226,6 +226,7 @@ def create_npu_async_eplb(
             "prefill_admission": runtime.use_prefill_admission,
             "p2p_batch_size": runtime.p2p_batch_size,
             "use_all_to_all": runtime.use_all_to_all,
+            "use_grouped_p2p": runtime.use_grouped_p2p,
             "staging_rows": runtime.staging_rows,
             "prefetch": runtime.prefetch_route is not None,
             "HCCL_BUFFSIZE": hccl_buffer_mib,
@@ -276,7 +277,7 @@ def create_npu_async_eplb(
     logger.info(
         "Async NPU EPLB ready: weight_staging_bytes=%d routing_staging_bytes=%d "
         "hccl_buffer_mib=%d hccl_blocking_wait=%s layers_per_chunk=1 packed_fields=%d "
-        "staging_rows=%d use_all_to_all=%s",
+        "staging_rows=%d use_all_to_all=%s use_grouped_p2p=%s",
         weight_bytes,
         routing_bytes,
         hccl_buffer_mib,
@@ -284,5 +285,6 @@ def create_npu_async_eplb(
         packed_fields,
         runtime.staging_rows,
         runtime.use_all_to_all,
+        runtime.use_grouped_p2p,
     )
     return coordinator
