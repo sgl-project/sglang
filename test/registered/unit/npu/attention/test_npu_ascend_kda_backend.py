@@ -308,6 +308,73 @@ class TestForwardExtend(CustomTestCase):
         self.assertTrue(kwargs["return_intermediate_states"])
         backend._track_mamba_state_extend.assert_called_once()
 
+    def test_prefill_with_empty_track_ssm_h_src_skips_intermediate_states(self):
+        backend = _make_backend()
+        empty_h_src = torch.empty(0, dtype=torch.long)
+        backend.forward_metadata = _make_metadata(
+            has_mamba_track_mask=True,
+            track_conv_indices=torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]]),
+            conv_states_mask_indices=torch.tensor([0, 1]),
+            track_ssm_h_src=empty_h_src,
+        )
+        expected_out = torch.zeros(6, 2, 4)
+        backend.kernel_dispatcher.extend.return_value = expected_out
+        with (
+            patch.object(
+                kda_mod, "causal_conv1d", MagicMock(return_value=torch.zeros(6, 24))
+            ),
+            patch.object(
+                kda_mod, "fused_kda_gate", MagicMock(return_value=torch.zeros(6, 2))
+            ),
+        ):
+            out = backend.forward_extend(
+                _make_layer(),
+                self._forward_batch(ForwardMode.EXTEND),
+                torch.zeros(6, 24),
+                torch.zeros(6, 8),
+                torch.zeros(6, 8),
+            )
+        self.assertIs(out, expected_out)
+        kwargs = backend.kernel_dispatcher.extend.call_args.kwargs
+        self.assertFalse(kwargs["return_intermediate_states"])
+        self.assertIs(kwargs["track_ssm_h_src"], empty_h_src)
+        backend._track_mamba_state_extend.assert_called_once()
+        self.assertIsNone(backend._track_mamba_state_extend.call_args.args[1])
+
+    def test_prefill_with_nonempty_track_ssm_h_src_requests_intermediate_states(self):
+        backend = _make_backend()
+        h_src = torch.tensor([1], dtype=torch.long)
+        backend.forward_metadata = _make_metadata(
+            has_mamba_track_mask=True,
+            track_conv_indices=torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]]),
+            conv_states_mask_indices=torch.tensor([0, 1]),
+            track_ssm_h_src=h_src,
+        )
+        expected_out = torch.zeros(6, 2, 4)
+        expected_h = torch.zeros(2, 2, 4, 4)
+        backend.kernel_dispatcher.extend.return_value = (expected_out, expected_h)
+        with (
+            patch.object(
+                kda_mod, "causal_conv1d", MagicMock(return_value=torch.zeros(6, 24))
+            ),
+            patch.object(
+                kda_mod, "fused_kda_gate", MagicMock(return_value=torch.zeros(6, 2))
+            ),
+        ):
+            out = backend.forward_extend(
+                _make_layer(),
+                self._forward_batch(ForwardMode.EXTEND),
+                torch.zeros(6, 24),
+                torch.zeros(6, 8),
+                torch.zeros(6, 8),
+            )
+        self.assertIs(out, expected_out)
+        kwargs = backend.kernel_dispatcher.extend.call_args.kwargs
+        self.assertTrue(kwargs["return_intermediate_states"])
+        self.assertIs(kwargs["track_ssm_h_src"], h_src)
+        backend._track_mamba_state_extend.assert_called_once()
+        self.assertIs(backend._track_mamba_state_extend.call_args.args[1], expected_h)
+
 
 class TestForwardTargetVerify(CustomTestCase):
     def _backend(self, include_intermediate: bool = True):
@@ -332,6 +399,20 @@ class TestForwardTargetVerify(CustomTestCase):
             ),
             patch.object(kda_mod, "kda_target_verify", MagicMock(return_value=out)),
         )
+
+    def test_empty_verify_returns_empty_output_without_state_access(self):
+        backend = self._backend(include_intermediate=False)
+        backend.state_layer_cache = MagicMock(
+            side_effect=AssertionError("empty verify must not access state")
+        )
+        inputs = torch.empty((0, 24), dtype=torch.bfloat16)
+        result = backend._forward_target_verify(
+            _make_layer(), self._forward_batch(), inputs, torch.empty(0), torch.empty(0)
+        )
+        self.assertEqual(result.shape, (1, 0, 2, 4))
+        self.assertEqual(result.dtype, inputs.dtype)
+        self.assertEqual(result.device, inputs.device)
+        backend.state_layer_cache.assert_not_called()
 
     def test_missing_intermediate_state_raises(self):
         backend = self._backend(include_intermediate=False)
@@ -386,6 +467,71 @@ class TestForwardTargetVerify(CustomTestCase):
             )
         self.assertEqual(result.shape, (1, 6, 2, 4))
         self.assertTrue(torch.equal(result, torch.zeros(1, 6, 2, 4)))
+
+
+class TestAscendKDAPrefillPlan(CustomTestCase):
+    def _init(self, lengths, *, split=None, mode=ForwardMode.EXTEND):
+        backend = _make_backend()
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            extend_seq_lens_cpu=lengths,
+            tbo_parent_token_range=split,
+        )
+        with patch.object(KDAAttnBackend, "init_forward_metadata"):
+            backend.init_forward_metadata(batch)
+        return backend.forward_metadata.kda_prefill_plan
+
+    def test_plan_is_per_forward_and_skips_unsupported_batches(self):
+        prepare = MagicMock(side_effect=lambda ref, lengths: object())
+        with patch.object(kda_mod, "torch") as api:
+            api.classes.npu.KdaPrefillPlan = prepare
+            first = self._init([3, 3])
+            second = self._init([2, 4])
+            self.assertIsNot(first, second)
+            self.assertIsNone(self._init([6]))
+            self.assertIsNone(self._init(None))
+            self.assertIsNone(self._init([1, 2, 3]))
+            self.assertIsNone(self._init([3, 3], split=(0, 6)))
+            self.assertIsNone(self._init([3, 3], mode=ForwardMode.TARGET_VERIFY))
+            self.assertEqual(prepare.call_count, 2)
+            self.assertEqual(prepare.call_args.args[1], [2, 4])
+            api.ops.npu = SimpleNamespace()
+            self.assertIsNone(self._init([3, 3]))
+
+    def test_prepared_extend_reuses_plan_and_preserves_checkpoints(self):
+        plan = object()
+        q = torch.randn(1, 6, 2, 4)
+        states = torch.zeros(4, 2, 4, 4)
+        final = torch.ones(2, 2, 4, 4)
+        h = torch.randn(1, 2, 2, 4, 4)
+        prepared = MagicMock(return_value=(q, final, h))
+        with (
+            patch.object(kda_mod, "l2norm_fwd", side_effect=lambda t: t),
+            patch.object(kda_mod, "chunk_kda_fwd") as legacy,
+            patch.object(
+                torch.ops.npu, "chunk_kda_fwd_prepared", prepared, create=True
+            ),
+        ):
+            for _ in range(2):
+                out, checkpoints = _AscendKDAExtendKernel().extend(
+                    q,
+                    q,
+                    q,
+                    q.float(),
+                    torch.randn(1, 6, 2),
+                    ssm_states=states,
+                    cache_indices=torch.tensor([1, -1]),
+                    query_start_loc=torch.tensor([0, 2, 6]),
+                    return_intermediate_states=True,
+                    prefill_plan=plan,
+                )
+                self.assertIs(out, q)
+                self.assertIs(checkpoints, h)
+                self.assertIs(prepared.call_args.args[6], plan)
+        legacy.assert_not_called()
+        self.assertEqual(prepared.call_count, 2)
+        self.assertTrue(torch.equal(states[1], final[0]))
+        self.assertEqual(torch.count_nonzero(states[[0, 2, 3]]).item(), 0)
 
 
 class TestAscendKDAExtendKernel(CustomTestCase):
@@ -456,6 +602,109 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         self.assertTrue(fwd.call_args.kwargs["output_h"])
         # The -1 padded row is gathered from slot 0 but never written back.
         self.assertTrue(torch.equal(ssm_states[2], torch.zeros(2, 4, 4)))
+
+    def test_extend_empty_and_nonempty_track_ssm_h_src_toggle_output_h(self):
+        q, k, v, g, beta, ssm_states, num_sequences = self._kernel_inputs()
+        out = torch.zeros(6, 2, 4)
+        final_state = torch.ones(num_sequences, 2, 4, 4)
+        h = torch.zeros(2, 2, 4, 4)
+        query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+        cache_indices = torch.tensor([1, 2], dtype=torch.int32)
+        plan = object()
+
+        with (
+            patch.object(kda_mod, "l2norm_fwd", side_effect=lambda t: t),
+            patch.object(
+                kda_mod,
+                "chunk_kda_fwd",
+                MagicMock(return_value=[out, final_state] + [None] * 8 + [None]),
+            ) as fwd,
+            patch.object(
+                torch.ops.npu,
+                "chunk_kda_fwd_prepared",
+                MagicMock(return_value=(out, final_state, None)),
+                create=True,
+            ) as prepared,
+        ):
+            res_out, res_h = _AscendKDAExtendKernel().extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                return_intermediate_states=True,
+                track_ssm_h_src=torch.empty(0, dtype=torch.long),
+            )
+            self.assertIs(res_out, out)
+            self.assertIsNone(res_h)
+            self.assertFalse(fwd.call_args.kwargs["output_h"])
+
+            res_out, res_h = _AscendKDAExtendKernel().extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                return_intermediate_states=True,
+                prefill_plan=plan,
+                track_ssm_h_src=torch.empty(0, dtype=torch.long),
+            )
+            self.assertIs(res_out, out)
+            self.assertIsNone(res_h)
+            self.assertFalse(prepared.call_args.args[8])
+
+        with (
+            patch.object(kda_mod, "l2norm_fwd", side_effect=lambda t: t),
+            patch.object(
+                kda_mod,
+                "chunk_kda_fwd",
+                MagicMock(return_value=[out, final_state] + [None] * 8 + [h]),
+            ) as fwd,
+            patch.object(
+                torch.ops.npu,
+                "chunk_kda_fwd_prepared",
+                MagicMock(return_value=(out, final_state, h)),
+                create=True,
+            ) as prepared,
+        ):
+            res_out, res_h = _AscendKDAExtendKernel().extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                return_intermediate_states=True,
+                track_ssm_h_src=torch.tensor([0], dtype=torch.long),
+            )
+            self.assertIs(res_out, out)
+            self.assertIs(res_h, h)
+            self.assertTrue(fwd.call_args.kwargs["output_h"])
+
+            res_out, res_h = _AscendKDAExtendKernel().extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                return_intermediate_states=True,
+                prefill_plan=plan,
+                track_ssm_h_src=torch.tensor([0], dtype=torch.long),
+            )
+            self.assertIs(res_out, out)
+            self.assertIs(res_h, h)
+            self.assertTrue(prepared.call_args.args[8])
 
 
 class TestScatterHelpers(CustomTestCase):

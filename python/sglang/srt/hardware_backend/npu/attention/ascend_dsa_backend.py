@@ -620,14 +620,19 @@ def _compress_write_mtp_npu(
     plan = metadata.attn_metadata.kpool_write_plan
     assert plan is not None, "NPU DSA kpool MTP requires kpool_write_plan"
 
+    # Only complete requests in the plan may update KPool state. DP/TP
+    # synchronization can append token rows that do not form a request.
+    num_write_tokens = plan.req.shape[0] * plan.num_draft_tokens
+    assert key.shape[0] >= num_write_tokens and gate_score.shape[0] >= num_write_tokens
+
     pool = get_token_to_kv_pool()
     kv = pool.layer_router.read(layer_id)
     pool, layer_id = kv.view, kv.view_layer_id
     tail_k, tail_score = pool.get_compress_tail_buffers(layer_id)
     kpool_write_tail_and_maybe_compress(
         index_k_cache=pool.get_index_k_buffer(layer_id),
-        key=key,
-        score=gate_score,
+        key=key[:num_write_tokens],
+        score=gate_score[:num_write_tokens],
         tail_k=tail_k,
         tail_score=tail_score,
         ape=compress_ape,
@@ -635,7 +640,7 @@ def _compress_write_mtp_npu(
         write_start=plan.write_start,
         tail_logical_start=plan.tail_logical_start,
         write_loc=plan.write_loc,
-        out_cache_loc=forward_batch.out_cache_loc,
+        out_cache_loc=forward_batch.out_cache_loc[:num_write_tokens],
         num_draft_tokens=plan.num_draft_tokens,
         effective_n_per_batch=plan.effective_n_per_batch,
         scale_cache=_index_k_scale_cache(pool, layer_id),
