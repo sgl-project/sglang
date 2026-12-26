@@ -452,6 +452,7 @@ class WhisperForConditionalGeneration(torch.nn.Module):
         cross_attn_k_bias_suffix = ".encoder_attn.k_proj.bias"
         seen_k_biases: set[str] = set()
         pending_k_biases: dict[str, tuple[int, torch.dtype]] = {}
+        seen_decoder_embed = False
 
         def _load_one(raw_name: str, loaded_weight: torch.Tensor) -> None:
             name = raw_name.replace("model.", "")
@@ -492,7 +493,11 @@ class WhisperForConditionalGeneration(torch.nn.Module):
                 continue
             _load_one(name, loaded_weight)
             if name == "model.decoder.embed_tokens.weight":
+                seen_decoder_embed = True
                 _load_one("proj_out.weight", loaded_weight)
+
+        if not seen_decoder_embed:
+            raise KeyError("model.decoder.embed_tokens.weight")
 
         # Whisper omits cross-attention k_proj bias; zero-fill only missing ones.
         for bias_key, (size, dtype) in pending_k_biases.items():
