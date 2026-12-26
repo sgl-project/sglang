@@ -205,7 +205,9 @@ class TestSamplerLogprobs(unittest.TestCase):
                 positions=torch.zeros(3, dtype=torch.int64),
             )
 
-        mock_f_log_softmax.assert_not_called()
+        # original_logprobs routes through compute_logprobs_from_logits (one
+        # unscaled F.log_softmax); need_log_softmax must not run a second scaled one.
+        mock_f_log_softmax.assert_called_once()
         self.assertTrue(
             torch.equal(
                 out.next_token_logprobs, expected_unscaled[torch.arange(3), tokens]

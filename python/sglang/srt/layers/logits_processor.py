@@ -67,6 +67,8 @@ from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     LogprobStage,
+    _deterministic_inference_enabled,
+    compute_logprobs_from_logits,
     compute_row_log_normalizer,
     gather_token_id_logprobs,
     get_token_ids_logprobs_raw,
@@ -2236,7 +2238,7 @@ class LogitsProcessor(nn.Module):
         sliced_hidden = hidden_states[multi_item_indices]
 
         sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
-        sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
+        sliced_logprobs = compute_logprobs_from_logits(sliced_logits)
 
         # Initialize return values
         input_token_ids_logprobs_val = []
@@ -2342,6 +2344,8 @@ class LogitsProcessor(nn.Module):
                 offset += length
             pooled_indices = async_h2d_tensor(torch.cat(pooled), device)
             processor = self.input_logprob_processor
+            deterministic = _deterministic_inference_enabled()
+            use_fast = processor.enable_fast_input_logprobs and not deterministic
             chunk_size = processor.logprobs_chunk_size
             if chunk_size <= 0:
                 chunk_size = total
@@ -2363,10 +2367,12 @@ class LogitsProcessor(nn.Module):
                         lm_head.reset_lm_head_pass()
                 # Match ordinary input logprobs, including the exact
                 # log_softmax path for deterministic inference.
-                if processor.enable_fast_input_logprobs:
+                if use_fast:
                     normalizer = compute_row_log_normalizer(logits)
                 else:
-                    logits = torch.nn.functional.log_softmax(logits, dim=-1)
+                    logits = compute_logprobs_from_logits(
+                        logits, deterministic=deterministic
+                    )
                     normalizer = None
 
                 # A chunk boundary can split a request or skip empty ones.
