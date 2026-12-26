@@ -430,9 +430,11 @@ def test_dspark_commit_swa_graph():
 
     # An odd width splits requests across block boundaries.
     bs, width = 87, 3
-    loc = torch.arange(bs * width, device="cuda")
-    loc[-1] = -1
-    mapping = torch.arange(loc.numel() + 1, device="cuda", dtype=torch.int64).flip(0)
+    locations = torch.arange(bs * width, device="cuda")
+    locations[-1] = -1
+    mapping = torch.arange(bs * width + 1, device="cuda", dtype=torch.int64).flip(0)
+    mapped = mapping[locations].int()
+    loc = locations.clone()
     lens = torch.zeros(bs, device="cuda", dtype=torch.int32)
 
     committed_swa_locations(loc, mapping, lens, width)
@@ -440,17 +442,15 @@ def test_dspark_commit_swa_graph():
     with torch.cuda.graph(graph):
         out = committed_swa_locations(loc, mapping, lens, width)
 
-    for length in (width, 1, 0):
+    # Sampling can disable all commits for a step and re-enable them on replay.
+    columns = torch.arange(width, device="cuda")
+    for length in (width, 1, 0, width):
         lens.fill_(length)
-        if length < width:
-            # Rejected slots can contain locations outside the mapping.
-            loc.view(bs, width)[:, length:] = mapping.numel() + 1
+        mask = (columns < lens[:, None]).flatten()
+        # Rejected slots may contain invalid indices. Never use them to read the map.
+        loc.copy_(torch.where(mask, locations, mapping.numel()))
         graph.replay()
-        committed = torch.arange(width, device="cuda") < lens[:, None]
-        expected = torch.full_like(out, -1)
-        mask = committed.flatten()
-        expected[mask] = mapping[loc[mask]].int()
-        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(out, torch.where(mask, mapped, -1))
 
 
 @pytest.mark.parametrize(
@@ -489,10 +489,10 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
         max_bs, 64
     )
     if operation == "swa":
-        mapping = table.flatten().flip(0)
+        mapping = table.flatten().flip(0).long()
         commit_lens = (requests % (width + 1)).int()
         committed = torch.arange(width, device="cuda") < commit_lens[:, None]
-        expected_swa = torch.where(committed, mapping[indices], -1)
+        expected_swa = torch.where(committed, mapping[indices], -1).int()
 
     sizes = [1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 257, 257]
     for i, bs in enumerate(sizes):
