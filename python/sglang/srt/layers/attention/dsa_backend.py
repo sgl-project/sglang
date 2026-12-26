@@ -28,6 +28,10 @@ from sglang.srt.configs.model_config import (
     uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+from sglang.srt.mem_cache.dsa_layer_broadcast import (
+    DSALayerBroadcastPlan,
+    build_layer_broadcast_plan,
+)
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -473,6 +477,9 @@ class DSAMetadata:
     dsa_extend_seq_lens_list: List[int]
     dsa_seqlens_expanded: torch.Tensor  # expanded, unclipped `seqlens`
     dsa_max_seqlen_q: Literal[1] = 1  # always 1 for decode, variable for extend
+
+    # Rebuilt for each eager/BCG prefill before CP folds or repeats page rows.
+    layer_broadcast_plan: Optional[DSALayerBroadcastPlan] = None
 
     flashmla_metadata: Optional[DSAFlashMLAMetadata] = None
     # DeepGEMM schedule metadata for paged MQA logits (decode/target_verify/draft_extend only).
@@ -1807,6 +1814,24 @@ class DeepseekSparseAttnBackend(
             self.runner_ids is not None and self.runner_ids.reads_are_translated
         )
 
+        layer_broadcast_plan = None
+        if (
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and forward_batch.seq_lens_cpu is not None
+            and len(forward_batch.seq_lens_cpu) == page_table.shape[0]
+            and not reads_translated
+        ):
+            pool = self.token_to_kv_pool
+            full_pool = getattr(pool, "full_kv_pool", pool)
+            if getattr(full_pool, "layer_shard_enabled", False) and not (
+                page_table.is_cuda and torch.cuda.is_current_stream_capturing()
+            ):
+                # Keep original allocation pages: KPool metadata below uses smaller
+                # index pages, and CP may expand/reorder the request rows.
+                layer_broadcast_plan = build_layer_broadcast_plan(
+                    page_table, forward_batch.seq_lens_cpu, full_pool.page_size
+                )
+
         kv_shard_extend = self._kv_shard_pool is not None and prepare_kv_shard_forward(
             self._kv_shard_pool, self.req_to_token, forward_batch
         )
@@ -2099,6 +2124,7 @@ class DeepseekSparseAttnBackend(
 
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
+            layer_broadcast_plan=layer_broadcast_plan,
             cache_seqlens_int32=cache_seqlens_int32,
             max_seq_len_q=max_seqlen_q,
             max_seq_len_k=max_seqlen_k,
