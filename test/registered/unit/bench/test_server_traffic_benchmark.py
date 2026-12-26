@@ -21,6 +21,7 @@ from sglang.benchmark.datasets.common import DatasetRow
 from sglang.benchmark.datasets.generated_shared_prefix import (
     sample_generated_shared_prefix_requests,
 )
+from sglang.benchmark.datasets.speed_bench import SpeedBenchDataset
 from sglang.benchmark.options import LoraArgs
 from sglang.benchmark.server_traffic import benchmark, get_request
 from sglang.benchmark.traffic_args import TrafficArgs
@@ -198,6 +199,32 @@ class TestServerTrafficLoraSampling(_BenchmarkRunTestCase):
 
 
 class TestLoraSampling(CustomTestCase):
+    def test_uniform_adapter_choice_does_not_replay_dataset_sampling(self):
+        """Uniform adapters must not replay the groups selected by SPEED-Bench."""
+        self.addCleanup(random.setstate, random.getstate())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "speed-bench.jsonl"
+            with path.open("w") as f:
+                for group in range(3):
+                    for row in range(256):
+                        f.write(json.dumps({"turns": [f"{group} {row}"]}) + "\n")
+
+            random.seed(42)
+            rows = SpeedBenchDataset(
+                dataset_path=str(path),
+                category=None,
+                output_len=8,
+                num_requests=16,
+            ).load(_Tokenizer())
+
+        names = [f"adapter-{i}" for i in range(3)]
+        args = LoraArgs(lora_name=names, lora_request_distribution="uniform")
+        adapters = list(itertools.islice(args.sample_lora_names(seed=42), len(rows)))
+        groups = [int(row.prompt.split()[0]) for row in rows]
+        adapter_indices = [names.index(adapter) for adapter in adapters]
+        self.assertEqual(len(rows), 16)
+        self.assertNotEqual(adapter_indices, groups)
+
     def test_skewed_adapter_choice_is_not_correlated_with_request_gaps(self):
         """Adapter rank must not determine the following Poisson request gap."""
         self.addCleanup(np.random.set_state, np.random.get_state())

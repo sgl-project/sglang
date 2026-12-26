@@ -188,7 +188,8 @@ class LoraArgs(OptionGroup):
         """Sample adapters independently of dataset preparation and request timing."""
         names = self.lora_name
         if self.lora_request_distribution == "uniform":
-            rng = random.Random(seed)
+            # Avoid replaying dataset sampling seeded with the same integer.
+            rng = random.Random(f"lora-uniform:{seed}")
             while True:
                 yield rng.choice(names)
         elif self.lora_request_distribution == "distinct":
