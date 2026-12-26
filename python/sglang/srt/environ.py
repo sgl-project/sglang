@@ -1924,6 +1924,9 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
+    # Optional per-rank symmetric workspace for Qwen3.5 SM90 FP8 MegaMoE.
+    # The scheduler token budget above still bounds the full forward.
+    SGLANG_QWEN35_SM90_MOE_WORKSPACE_ROWS = EnvInt(0)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)

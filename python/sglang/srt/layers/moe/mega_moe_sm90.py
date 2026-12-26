@@ -41,6 +41,27 @@ def is_sm90_fp8_mega_moe_available(experts) -> bool:
     )
 
 
+def qwen35_workspace_rows(config, parallel, fused_shared: int) -> int:
+    from sglang.srt.environ import envs
+
+    if (
+        _device_sm != 90
+        or getattr(config, "model_type", None) != "qwen3_5_moe_text"
+        or fused_shared
+        or parallel.moe_ep_size != parallel.tp_size
+        or parallel.attn_dp_size != 1
+        or parallel.attn_cp_size != 1
+        or parallel.moe_dp_size != 1
+        or parallel.pp_size != 1
+    ):
+        return 0
+    rows = envs.SGLANG_QWEN35_SM90_MOE_WORKSPACE_ROWS.get()
+    budget = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    if not 0 <= rows <= budget:
+        raise ValueError(f"SM90 workspace rows must be in [0, {budget}], got {rows}")
+    return rows
+
+
 def run_sm90_mega_routed(
     experts,
     hidden_states: torch.Tensor,
@@ -52,7 +73,66 @@ def run_sm90_mega_routed(
     hidden_size: int,
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
+    common_rows: Optional[int] = None,
 ) -> torch.Tensor:
+    extent = num_tokens if common_rows is None else common_rows
+    y = hidden_states.new_empty((max(extent, 1), hidden_size), dtype=torch.bfloat16)
+    if common_rows is None or (
+        extent == num_tokens and extent <= buf.num_max_tokens_per_rank
+    ):
+        _run_sm90_tile(
+            experts,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            buf,
+            num_tokens,
+            y,
+            activation_clamp,
+            routed_scaling_factor,
+        )
+        return y[:num_tokens]
+
+    # The allocation can be rounded up by DeepGEMM. Use the actual capacity
+    # on every peer, including peers with no valid rows in the final tile.
+    capacity = buf.num_max_tokens_per_rank
+    for start in range(0, extent, capacity):
+        stop = min(start + capacity, extent)
+        width = stop - start
+        valid = max(0, min(num_tokens, stop) - start)
+        x = hidden_states[start : start + valid]
+        ids = topk_ids[start : start + valid]
+        weights = topk_weights[start : start + valid]
+        if valid < width:
+            pad = (0, 0, 0, width - valid)
+            x = torch.nn.functional.pad(x, pad)
+            ids = torch.nn.functional.pad(ids, pad, value=-1)
+            weights = torch.nn.functional.pad(weights, pad)
+        _run_sm90_tile(
+            experts,
+            x,
+            ids,
+            weights,
+            buf,
+            width,
+            y[start:stop],
+            activation_clamp,
+            routed_scaling_factor,
+        )
+    return y[:num_tokens]
+
+
+def _run_sm90_tile(
+    experts,
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    buf,
+    num_tokens,
+    y,
+    activation_clamp,
+    routed_scaling_factor,
+):
     import deep_gemm
 
     mxfp4 = experts._mega_moe_sm90_mxfp4
@@ -69,11 +149,6 @@ def run_sm90_mega_routed(
         routed_scaling_factor=routed_scaling_factor,
     )
 
-    y = torch.empty(
-        (max(num_tokens, 1), hidden_size),
-        dtype=torch.bfloat16,
-        device=hidden_states.device,
-    )
     kernel = deep_gemm.fp8_mxfp4_mega_moe if mxfp4 else deep_gemm.fp8_mega_moe
     kernel(
         y,
@@ -85,9 +160,6 @@ def run_sm90_mega_routed(
         activation_clamp=activation_clamp,
         fast_math=True,
     )
-    y = y[:num_tokens]
-
-    return y
 
 
 def _interleave_l1_weight_only(weight: torch.Tensor, gran: int = 8) -> torch.Tensor:

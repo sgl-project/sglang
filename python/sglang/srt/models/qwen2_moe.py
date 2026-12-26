@@ -512,6 +512,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
+        self._sm90_workspace_rows = 0
+        if self._use_mega_moe and envs.SGLANG_QWEN35_SM90_MOE_WORKSPACE_ROWS.get():
+            from sglang.srt.layers.moe.mega_moe_sm90 import qwen35_workspace_rows
+
+            self._sm90_workspace_rows = qwen35_workspace_rows(
+                config, get_parallel(), self.num_fused_shared_experts
+            )
 
     def get_moe_weights(self):
         return get_local_expert_weights(self)
@@ -770,6 +777,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_ids = topk_output.topk_ids
             topk_weights = topk_output.topk_weights
 
+        sm90_workspace = None
+        if self._sm90_workspace_rows and not self.experts._mega_moe_sm90_mxfp4:
+            # input_ids retains the TP extent before the FFN scatter. Never
+            # decide how many collectives to enter from local token counts.
+            if forward_batch is None or forward_batch.input_ids is None:
+                raise ValueError("SM90 MegaMoE tiling requires global token metadata")
+            rows = (forward_batch.input_ids.numel() + self.tp_size - 1) // self.tp_size
+            sm90_workspace = (self._sm90_workspace_rows, rows)
+
         final_hidden_states = run_mega_routed_experts(
             self.experts,
             hidden_states,
@@ -779,6 +795,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             intermediate_size=self._mega_intermediate_size,
             top_k=self._mega_top_k,
             num_tokens=num_tokens,
+            sm90_workspace=sm90_workspace,
         )
         if shared_output is not None:
             final_hidden_states.add_(shared_output)
