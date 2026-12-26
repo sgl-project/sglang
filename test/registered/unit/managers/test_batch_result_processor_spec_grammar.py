@@ -247,6 +247,7 @@ def _req_state(req: Req) -> dict:
         grammar_accepted=None if req.grammar is None else list(req.grammar.accepted),
         spec_verify_ct=req.spec_verify_ct,
         spec_num_correct_drafts=req.spec_num_correct_drafts,
+        spec_num_proposed_drafts=req.spec_num_proposed_drafts,
         customized_info=req.customized_info,
         send_token_offset=req.send_token_offset,
         finished_output=req.finished_output,
@@ -997,6 +998,92 @@ class TestSamplingBarrierOutput(CustomTestCase):
 
         self.assertEqual(self.sent_on, ["schedule"])
         self.assertEqual(self.streams.current, "forward")
+
+    def test_adaptive_tier_switch_and_target_only_accumulate_proposed_drafts(self):
+        """Proposed drafts are accumulated per verify step from each step's
+        launched draft width, unaffected by adaptive tier switches inside
+        ``on_verify_complete_cpu`` or target-only rounds, and match across
+        Python's TokenizerManager and Rust's SchedulerOutputStreamer."""
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        with get_context().override_server_args(
+            speculative_algorithm="EAGLE",
+            speculative_num_draft_tokens=5,
+        ):
+            retire = _DecodeRetire(self)
+            req = _make_running_req("adaptive", terminate_after=None)
+            req.sampling_params.max_new_tokens = 7
+
+            # Simulate the adaptive controller mutating speculative_num_draft_tokens
+            # inside on_verify_complete_cpu before _record_spec_verify runs.
+            def switch_tier(*_args, **_kwargs):
+                get_context().override(
+                    "adaptive_spec.restore",
+                    speculative_num_draft_tokens=2,
+                )
+
+            retire.processor.model_worker.on_verify_complete_cpu = switch_tier
+
+            # Round 1: launched at draft width 5 (4 proposals), 3 drafts + 1 bonus accepted.
+            step1 = _make_result(5, [4], [11, 12, 13, 14, 0])
+            retire.processor.process_batch_result_decode(_FakeBatch([req]), step1)
+            self.assertEqual(req.spec_verify_ct, 1)
+            self.assertEqual(req.spec_num_correct_drafts, 3)
+            self.assertEqual(req.spec_num_proposed_drafts, 4)
+
+            # Round 2: launched at draft width 2 (1 proposal), 1 draft + 1 bonus accepted.
+            retire.processor.model_worker.on_verify_complete_cpu = lambda *_, **__: None
+            step2 = _make_result(2, [2], [15, 16])
+            retire.processor.process_batch_result_decode(_FakeBatch([req]), step2)
+            self.assertEqual(req.spec_verify_ct, 2)
+            self.assertEqual(req.spec_num_correct_drafts, 4)
+            self.assertEqual(req.spec_num_proposed_drafts, 5)
+
+            # Round 3: target-only round (0 proposals, 1 bonus token finishes max_new_tokens=7).
+            class _TargetOnlyResult(GenerationBatchResult):
+                @property
+                def has_draft_proposals(self) -> bool:
+                    return False
+
+            step3 = _TargetOnlyResult(
+                next_token_ids=torch.tensor([17], dtype=torch.long),
+                accept_lens=torch.tensor([1], dtype=torch.long),
+                speculative_num_draft_tokens=1,
+            )
+            retire.processor.process_batch_result_decode(_FakeBatch([req]), step3)
+            self.assertTrue(req.finished())
+            self.assertEqual(req.spec_verify_ct, 3)
+            self.assertEqual(req.spec_target_only_ct, 1)
+            self.assertEqual(req.spec_num_correct_drafts, 4)
+            self.assertEqual(req.spec_num_proposed_drafts, 5)
+
+            last_output = retire.outputs[-1]
+            self.assertEqual(last_output.spec_num_proposed_drafts, [5])
+
+            rust_stats = retire.processor.output_streamer.get_request_stats(
+                req, completion_tokens=last_output.completion_tokens[0]
+            )
+            python_meta = {}
+            TokenizerManager._calculate_spec_decoding_metrics(
+                None,
+                python_meta,
+                last_output,
+                0,
+                last_output.request_stats[0],
+            )
+            for key in (
+                "spec_verify_ct",
+                "spec_target_only_ct",
+                "spec_num_correct_drafts",
+                "spec_num_proposed_drafts",
+                "spec_accept_rate",
+                "spec_accept_length",
+                "spec_correct_drafts_histogram",
+            ):
+                self.assertEqual(python_meta[key], rust_stats[key], key)
+            self.assertEqual(python_meta["spec_num_proposed_drafts"], 5)
+            self.assertAlmostEqual(python_meta["spec_accept_rate"], 4 / 5)
+            self.assertAlmostEqual(python_meta["spec_accept_length"], 7 / 3)
 
 
 if __name__ == "__main__":

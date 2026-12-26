@@ -44,7 +44,6 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
-    get_spec,
 )
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.server_args import ServerArgs
@@ -222,7 +221,7 @@ class SchedulerOutputStreamer:
         if not self.spec_algorithm.is_none():
             populate_spec_info(
                 stats,
-                num_draft_tokens=get_spec().speculative_num_draft_tokens,
+                num_proposed_drafts=req.spec_num_proposed_drafts,
                 completion_tokens=completion_tokens,
                 verify_ct=req.spec_verify_ct,
                 target_only_ct=req.spec_target_only_ct,
@@ -492,6 +491,7 @@ class _GenerationStreamAccumulator:
     video_tokens: Optional[list] = None
     spec_verify_ct: list = field(default_factory=list)
     spec_num_correct_drafts: list = field(default_factory=list)
+    spec_num_proposed_drafts: list = field(default_factory=list)
     spec_num_block_accept_tokens: list = field(default_factory=list)
     spec_num_cap_tokens: list = field(default_factory=list)
     spec_correct_drafts_histogram: list = field(default_factory=list)
@@ -725,6 +725,7 @@ class _GenerationStreamAccumulator:
         if not self.spec_algorithm.is_none():
             self.spec_verify_ct.append(req.spec_verify_ct)
             self.spec_num_correct_drafts.append(req.spec_num_correct_drafts)
+            self.spec_num_proposed_drafts.append(req.spec_num_proposed_drafts)
             self.spec_num_block_accept_tokens.append(req.spec_num_block_accept_tokens)
             self.spec_num_cap_tokens.append(req.spec_num_cap_tokens)
             self.spec_correct_drafts_histogram.append(req.spec_correct_drafts_histogram)
@@ -922,6 +923,7 @@ class _GenerationStreamAccumulator:
             ),
             spec_verify_ct=self.spec_verify_ct,
             spec_num_correct_drafts=self.spec_num_correct_drafts,
+            spec_num_proposed_drafts=self.spec_num_proposed_drafts,
             spec_num_block_accept_tokens=self.spec_num_block_accept_tokens,
             spec_num_cap_tokens=self.spec_num_cap_tokens,
             spec_correct_drafts_histogram=self.spec_correct_drafts_histogram,

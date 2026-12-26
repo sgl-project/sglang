@@ -5572,7 +5572,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         populate_spec_info(
             meta_info,
             target_only_ct=request_stats.spec_target_only_ct,
-            num_draft_tokens=get_spec().speculative_num_draft_tokens,
+            num_proposed_drafts=row("spec_num_proposed_drafts") or 0,
             completion_tokens=recv_obj.completion_tokens[i],
             verify_ct=recv_obj.spec_verify_ct[i],
             num_correct_drafts=recv_obj.spec_num_correct_drafts[i],

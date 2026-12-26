@@ -58,6 +58,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_observability,
+    get_spec,
 )
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
@@ -157,9 +158,21 @@ def _record_token_values(
     values.extend(row if num_visible == len(row) else row[:num_visible])
 
 
+def _proposed_drafts_per_req(result: GenerationBatchResult) -> int:
+    """Draft proposals verified per request in this step, before any adaptive
+    tier switch in ``on_verify_complete_cpu`` mutates ``get_spec()``."""
+    if not result.has_draft_proposals:
+        return 0
+    num_draft_tokens = result.speculative_num_draft_tokens
+    if num_draft_tokens is None:
+        num_draft_tokens = get_spec().speculative_num_draft_tokens
+    return max((num_draft_tokens or 0) - 1, 0)
+
+
 def _record_spec_verify(
     req: Req,
     num_correct_drafts: int,
+    num_proposed_drafts: int,
     block_accept_len: Optional[int],
     cap_len: Optional[int],
     *,
@@ -171,6 +184,7 @@ def _record_spec_verify(
         req.spec_target_only_ct += 1
         return
     req.spec_num_correct_drafts += num_correct_drafts
+    req.spec_num_proposed_drafts += num_proposed_drafts
     req.update_spec_correct_drafts_histogram(num_correct_drafts)
     if block_accept_len is not None:
         req.spec_num_block_accept_tokens += block_accept_len
@@ -1158,6 +1172,7 @@ class SchedulerBatchResultProcessor:
             result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
         )
 
+        num_proposed_drafts = _proposed_drafts_per_req(result)
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
                 # Nothing to settle: no worker pre-claims the bonus, so
@@ -1170,6 +1185,7 @@ class SchedulerBatchResultProcessor:
                 _record_spec_verify(
                     req,
                     result.num_correct_drafts_per_req_cpu[i],
+                    num_proposed_drafts,
                     None if block_accept_lens is None else block_accept_lens[i],
                     None if cap_lens is None else cap_lens[i],
                     has_draft_proposals=result.has_draft_proposals,
@@ -1351,6 +1367,7 @@ class SchedulerBatchResultProcessor:
         )
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         num_non_draft = result.num_non_draft_tokens_per_req
+        num_proposed_drafts = _proposed_drafts_per_req(result)
 
         emitted_accept_tokens = [None] * len(batch.reqs)
         for i, req in enumerate(batch.reqs):
@@ -1361,6 +1378,7 @@ class SchedulerBatchResultProcessor:
             _record_spec_verify(
                 req,
                 accept_lens[i] - num_non_draft,
+                num_proposed_drafts,
                 None if block_accept_lens is None else block_accept_lens[i],
                 None if cap_lens is None else cap_lens[i],
                 has_draft_proposals=result.has_draft_proposals,
