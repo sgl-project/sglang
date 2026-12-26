@@ -1544,6 +1544,11 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # DeepSeek-V4.1 DSpark commit inject (SWA ring): build the per-request ring
+    # rows and positions with one Triton launch instead of the
+    # arange/broadcast/where/mul/mod/add chain rebuilt every verify step.
+    # Off by default until validated on the target NPU.
+    SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT = EnvBool(False)
 
     # ===================================================================
     # Quantization

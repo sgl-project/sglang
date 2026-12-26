@@ -5,9 +5,11 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
-    build_ring_commit_inject_layout,
+    BuildRingCommitInjectLayout,
+    committed_ring_swa_locations,
 )
 from sglang.srt.configs.model_execution import in_draft_model_scope
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
@@ -423,6 +425,24 @@ class TargetHiddenKvInjector:
                 "(per-token draft req_pool_indices)."
             )
         ring = pool.swa_req_ring_size
+        # Static Verify already staged one position and one request slot per row.
+        # Prefill also uses this method, with a separate final-position mask.
+        if (
+            envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.get()
+            and positions.device.type == "npu"
+            and final_pos is None
+            and commit_lens is not None
+            and cache_loc_2d is not None
+            and positions.numel() == state_slot.numel() == cache_loc_2d.numel()
+            and commit_lens.numel() == cache_loc_2d.shape[0]
+        ):
+            return committed_ring_swa_locations(
+                state_slots=state_slot,
+                positions=positions,
+                commit_lens=commit_lens,
+                stride=cache_loc_2d.shape[1],
+                ring_stride=ring,
+            )
         win = pool.sliding_window
         pos = positions.to(torch.int64)
         loc = swa_ring_rows(state_slot, pos, ring)
@@ -457,7 +477,7 @@ class TargetHiddenKvInjector:
             if hidden_strided.numel() == 0:
                 return
             if pool.swa_req_ring_size is not None:
-                inject_layout = build_ring_commit_inject_layout(
+                inject_layout = BuildRingCommitInjectLayout.execute(
                     req_pool_indices=batch.req_pool_indices,
                     prefix_lens=prefix_lens,
                     block_pos_offsets=self._block_pos_offsets[:stride],
