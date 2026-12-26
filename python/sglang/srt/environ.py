@@ -2548,6 +2548,10 @@ class Envs:
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
+    # Size the Triton backend's CUDA-graph kv_indices buffer by requests (max_bs
+    # rows) instead of tokens, which keeps it under 2 GiB at a 1M context so
+    # Triton on AMD compiles its loads as buffer loads. Off: token-sized buffer.
+    SGLANG_INKLING2_KVX_RAIL_BS = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
