@@ -1504,6 +1504,15 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+    # DSV4.1-Flash on Ascend 950: BF16 -> FP32 vocabulary projections and
+    # standalone MXFP8 WQ-B GEMMs. Set before loading; 0 restores CANN matmul.
+    SGLANG_NPU_DSV41_BF16_LM_HEAD = EnvBool(True)
+    SGLANG_NPU_DSV41_FP8_WQ_B = EnvBool(True)
+    # Engram WKV projection before attention (Flash layers 1 and 14).
+    SGLANG_NPU_DSV41_FP8_ENGRAM = EnvBool(True)
+    # Parallel dry-run DeepGEMM JIT precompile at model load (meta tensors,
+    # sharded across TP ranks) to avoid serving-time bisheng compile stalls.
+    SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

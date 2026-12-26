@@ -82,6 +82,16 @@ def fp8_scaled_mm_cpu(x, weight, scales, block_size, bias, input_scale=None):
     )
 
 
+for _name in ("npu_bf16_gemm", "npu_fp8_gemm"):
+    register_op(
+        f"gemm.{_name}",
+        KernelBackend.DEEPGEMM,
+        module="npu_deep_gemm",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
+    )
+del _name
+
+
 def npu_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,

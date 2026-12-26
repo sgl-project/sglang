@@ -92,6 +92,26 @@ This document provides a list of commonly used environment variables and aims to
       <td>Under DCP, a DSA extend with more new tokens than this gathers <br/> the prefix KV whatever the byte comparison says, because the <br/> query path's FP32 merge grows with the new tokens.</td>
       <td><code>4096</code></td>
     </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_BF16_LM_HEAD</code></td>
+      <td>Routes DeepSeek-V4.1-Flash BF16 LM head projections (and DSpark target/draft LM heads) on Ascend 950 through <code>deep_gemm.bf16_gemm_nt</code>. Set to <code>0</code> before loading to keep CANN matmul.</td>
+      <td><code>true</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_FP8_WQ_B</code></td>
+      <td>Uses <code>deep_gemm.fp8_gemm_nt</code> for DeepSeek-V4.1-Flash attention and indexer <code>wq_b</code> on Ascend 950. Standalone attention with multiple rows keeps CANN to avoid a scale transpose. Attention and the indexer can reuse one packed activation.</td>
+      <td><code>true</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_FP8_ENGRAM</code></td>
+      <td>Uses <code>deep_gemm.fp8_gemm_nt</code> for DeepSeek-V4.1-Flash Engram <code>wkv</code> on Ascend 950 for up to 128 rows. Larger inputs use CANN.</td>
+      <td><code>true</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE</code></td>
+      <td>Runs parallel dry-run DeepGEMM JIT precompilation across TP ranks during model loading to avoid runtime compilation stalls.</td>
+      <td><code>true</code></td>
+    </tr>
   </tbody>
 </table>
 

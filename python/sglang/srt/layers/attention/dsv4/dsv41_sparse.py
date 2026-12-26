@@ -23,6 +23,7 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -301,7 +302,7 @@ class DeepseekV41Indexer(nn.Module):
     ) -> torch.Tensor:
         """freqs per token, or the whole table with positions (gathered inside the
         fused RoPE launch)."""
-        q, _ = self.wq_b(q_lora)
+        q, _ = apply_fp8_projection(self.wq_b, q_lora)
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         return _rope_fq4(q, freqs, self.rope_head_dim, positions=positions)
 

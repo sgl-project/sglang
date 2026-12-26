@@ -62,6 +62,11 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     prime_rope_cos_sin,
     rope_cos_sin,
 )
+from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+    apply_fp8_projection,
+    can_use_fp8_projection,
+    quantize_fp8_activation,
+)
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
@@ -1043,6 +1048,11 @@ class MqaAttentionBase(nn.Module):
     ) -> None:
         super().__init__()
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
+        self._npu_fp8_wq_b = False
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
+
+            self._npu_fp8_wq_b = projection_enabled(config, projection="wq_b")
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
         self.enable_decode_dp_for_prefill_cp = (
@@ -1383,6 +1393,64 @@ class MqaAttentionBase(nn.Module):
             return
         src = self.attn_sink.data[self._attn_sink_local_slice]
         self._attn_sink_local[: src.numel()].copy_(src)
+
+    def setup_npu_wq_b(self) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+            mark_derived_weight_cache,
+            prepare_fp8_projection,
+        )
+
+        projections = [(self.wq_b, self.n_local_heads * self.head_dim)]
+        indexer = getattr(self, "indexer", None)
+        if indexer is not None:
+            indexer_wq_b = indexer.wq_b
+            projections.append(
+                (
+                    indexer_wq_b,
+                    getattr(
+                        indexer_wq_b,
+                        "output_size_per_partition",
+                        indexer_wq_b.output_size,
+                    ),
+                )
+            )
+        for linear, width in projections:
+            prepared = (
+                prepare_fp8_projection(
+                    linear, input_size=self.q_lora_rank, output_size=width
+                )
+                if self._npu_fp8_wq_b
+                else None
+            )
+            linear._npu_deepgemm_weight = prepared
+            mark_derived_weight_cache(linear, prepared is not None)
+            # Online --quantization mxfp8 keeps BF16 weights until
+            # process_weights_after_loading; do not warn for that path.
+            if (
+                self._npu_fp8_wq_b
+                and prepared is None
+                and torch.is_tensor(getattr(linear, "weight", None))
+                and linear.weight.dtype == torch.float8_e4m3fn
+            ):
+                logger.warning(
+                    "WQ-B DeepGEMM unsupported weight layout: layer=%s shape=%s",
+                    self.layer_id,
+                    tuple(linear.weight.shape),
+                )
+
+    def _project_q_b(self, x):
+        if _is_npu:
+            # A shared (qx, scale) amortizes the MN-major transpose over both
+            # projections. For standalone Flash WQ-B it costs more than the
+            # GEMM saves, except at M=1 where packing is a view.
+            if (
+                self.q_lora_rank == 1280
+                and isinstance(x, torch.Tensor)
+                and x.shape[0] > 1
+            ):
+                return self.wq_b(x)
+            return apply_fp8_projection(self.wq_b, x)
+        return self.wq_b(x)
 
     def _q_lora_quant_e8m0(self, with_indexer: bool) -> bool:
         """Whether the fused q_norm quant feeds wq_b (and the indexer's wq_b, which
@@ -1886,7 +1954,7 @@ class MQALayer(MqaAttentionBase):
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self.wq_b(q)
+        q, _ = self._project_q_b(q) if _is_npu else self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
             return q
@@ -2206,7 +2274,7 @@ class MQALayer(MqaAttentionBase):
         # Q block on stream_q (needs only q_lora).
         with torch.npu.stream(stream_q):
             stream_q.wait_event(q_lora_ready)
-            q, _ = self.wq_b(q_lora)
+            q, _ = self._project_q_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
@@ -2302,10 +2370,12 @@ class MQALayer(MqaAttentionBase):
                     self.q_norm.variance_epsilon,
                     e8m0=q_lora_e8m0,
                 )
-                q, _ = self.wq_b(q_for_wqb)
+                q, _ = (
+                    self._project_q_b(q_for_wqb) if _is_npu else self.wq_b(q_for_wqb)
+                )
             else:
                 q_lora = self.q_norm(q_lora)
-                q, _ = self.wq_b(q_lora)
+                q, _ = self._project_q_b(q_lora) if _is_npu else self.wq_b(q_lora)
 
             kv = (
                 qkv_a[..., self.q_lora_rank :]
@@ -2446,11 +2516,15 @@ class MQALayer(MqaAttentionBase):
                     self.q_norm.variance_epsilon,
                     e8m0=q_lora_e8m0,
                 )
-                q, _ = self.wq_b(q_for_wqb)
+                q, _ = (
+                    self._project_q_b(q_for_wqb) if _is_npu else self.wq_b(q_for_wqb)
+                )
                 q_lora_quant = q_for_wqb
             else:
                 q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
-                q, _ = self.wq_b(q_for_wqb)
+                q, _ = (
+                    self._project_q_b(q_for_wqb) if _is_npu else self.wq_b(q_for_wqb)
+                )
 
             kv = (
                 qkv_a[..., self.q_lora_rank :]
@@ -2571,7 +2645,14 @@ class MQALayer(MqaAttentionBase):
                 kv = None
         elif _is_npu:
             q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
+            idx_wq_b = getattr(self.indexer, "wq_b", None) if self.indexer else None
+            if (
+                idx_wq_b is not None
+                and can_use_fp8_projection(self.wq_b)
+                and can_use_fp8_projection(idx_wq_b)
+            ):
+                q_lora_quant = quantize_fp8_activation(q_lora)
+            q, _ = self._project_q_b(q_lora if q_lora_quant is None else q_lora_quant)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
@@ -2699,6 +2780,15 @@ class MQALayer(MqaAttentionBase):
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+            elif _is_npu and q_lora_quant is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    q_lora_quant=q_lora_quant,
+                )
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -2724,6 +2814,7 @@ class MQALayer(MqaAttentionBase):
                         forward_batch=forward_batch,
                         attn_backend=attn_backend,
                         skip_compressor=True,
+                        q_lora_quant=q_lora_quant,
                     )
                 else:
                     self.indexer(
@@ -5661,6 +5752,10 @@ class DeepseekV4ForCausalLM(
             self._setup_fp8_wo_a_scales(is_nextn)
 
         for module in self.modules():
+            if _is_npu and isinstance(module, MqaAttentionBase):
+                module.setup_npu_wq_b()
+            elif _is_npu and isinstance(module, Engram):
+                module.setup_npu_wkv()
             if isinstance(module, MQALayer):
                 module.setup_mega_attention()
 
@@ -5717,6 +5812,13 @@ class DeepseekV4ForCausalLM(
             _hip.prepare_fused_wo_b(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
             )
+
+        if _is_npu and getattr(self, "lm_head", None) is not None:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+                precompile_dsv41_projections,
+            )
+
+            precompile_dsv41_projections(self)
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
