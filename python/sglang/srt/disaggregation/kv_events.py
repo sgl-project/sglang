@@ -699,11 +699,14 @@ class KVCacheShadow:
     rebuilds the state the stream would have built. Events that carry an
     ``ownership`` report a storage backend's own residency on the same
     stream; they are left out, as sgl-router leaves them out, so a snapshot
-    is the engine's own cache.
+    is the engine's own cache. Stores on a storage tier
+    (``storage_backup_events``) are left out too: nothing publishes their
+    removal yet, so they would pile up here until ``snapshot_max_blocks``.
     """
 
     # Runs per snapshot chunk; a run holds one published store.
     EVENTS_PER_CHUNK = 64
+    _STORAGE_MEDIA = (StorageMedium.DISK.value, StorageMedium.EXTERNAL.value)
 
     def __init__(self) -> None:
         # run id -> run
@@ -735,9 +738,9 @@ class KVCacheShadow:
 
     def apply(self, event: Any, encoded: bytes) -> None:
         """Fold one published event; ``encoded`` is its msgpack encoding."""
-        if (
-            isinstance(event, (BlockStored, BlockRemoved))
-            and event.ownership is not None
+        if isinstance(event, (BlockStored, BlockRemoved)) and (
+            event.ownership is not None
+            or self._medium(event.medium) in self._STORAGE_MEDIA
         ):
             return
         if isinstance(event, BlockStored):
@@ -1759,6 +1762,15 @@ class KVEventsConfig(BaseModel):
     and, for requests with mm_routing_labels, mm_routing_spans.
     """
 
+    storage_backup_events: bool = False
+    """Also publish a BlockStored when a HiCache storage backup completes, on
+    the backend's tier: DISK for storage local to the node (file, fast_file),
+    EXTERNAL for a shared pool. Off by default: nothing publishes the matching
+    BlockRemoved yet, so a subscriber keeps these blocks after the backend
+    evicts them. For the same reason a snapshot leaves them out. A backend
+    that publishes its own KV events is not affected.
+    """
+
     @model_validator(mode="after")
     def _check_snapshot_format(self) -> "KVEventsConfig":
         # With a snapshot endpoint every batch carries a publisher id as a
@@ -1799,6 +1811,12 @@ def uses_dynamo_format(kv_events_config: Optional[str]) -> bool:
     return KVEventsConfig.from_cli(kv_events_config).format == "dynamo"
 
 
+def publishes_storage_backup_events(kv_events_config: Optional[str]) -> bool:
+    if not kv_events_config:
+        return False
+    return KVEventsConfig.from_cli(kv_events_config).storage_backup_events
+
+
 class EventPublisherFactory:
     _registry: dict[str, Callable[..., EventPublisher]] = {
         "null": NullEventPublisher,
@@ -1821,8 +1839,9 @@ class EventPublisherFactory:
             return NullEventPublisher()
         config = KVEventsConfig.from_cli(config)
         config_dict = config.model_dump()
-        # The cache event recorder uses the format. The publisher does not accept it.
+        # The cache event recorder uses these. The publisher does not accept them.
         config_dict.pop("format")
+        config_dict.pop("storage_backup_events")
 
         kind = config_dict.pop("publisher", "null")
         if kind == "null":

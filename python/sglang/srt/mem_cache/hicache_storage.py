@@ -461,6 +461,10 @@ class HiCacheStorage(ABC):
     # TP and CP rank 0) must be in range: its events carry the identities.
     kv_event_shard = 0
     kv_event_shard_count = 1
+    # The StorageMedium of the store events announced for this backend's
+    # completed backups (KVEventsConfig.storage_backup_events): "DISK" when
+    # only this node can read the pages back, "EXTERNAL" for a shared pool.
+    kv_event_medium = "EXTERNAL"
 
     def pending_kv_events(self) -> int:
         """Count events queued for take_kv_events(); called each sync step."""
@@ -788,6 +792,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         return self._backend.publishes_kv_events
 
     @property
+    def kv_event_medium(self) -> str:
+        return self._backend.kv_event_medium
+
+    @property
     def kv_event_shard(self) -> int:
         return self._backend.kv_event_shard
 
@@ -954,6 +962,9 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 class HiCacheFile(HiCacheStorage):
+    # The pages are files on this node (HiCacheFastFile inherits this).
+    kv_event_medium = "DISK"
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
