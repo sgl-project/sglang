@@ -1589,6 +1589,9 @@ class Envs:
     # ===================================================================
     SGLANG_IS_FLASHINFER_AVAILABLE = EnvBool(True)
     SGLANG_FLASHINFER_USE_PAGED = EnvBool(False)
+    # Route eligible SM120 FP8 KV prefill attention through FlashInfer's
+    # cute-dsl-prims SM120 FMHA kernels, falling back to FA2 otherwise.
+    SGLANG_FLASHINFER_SM120_FP8_PRIMS = EnvBool(True)
     # Default to the pick from flashinfer
     SGLANG_FLASHINFER_WORKSPACE_SIZE = EnvInt(384 * 1024 * 1024)
     # Per-rank dispatch capacity of the FlashInfer MoE A2A dispatcher. Unset
