@@ -774,6 +774,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.in_graph_metadata_prep_done = make_external_event(self.device_module)
         event = self.in_graph_metadata_prep_done
         if event is not None:
+            from sglang.srt.speculative import h88_glue
+
+            if h88_glue.evfork() and self.device_module is torch.cuda:
+                # H88 EVFORK: the external event-record node goes on a side branch forked here
+                # (same position in the dependency order, so the marker means the same), joined
+                # at the end of the forward: the forward's first kernel no longer waits on it.
+                side = getattr(self, "_h88_evfork_stream", None)
+                if side is None:
+                    side = self._h88_evfork_stream = torch.cuda.Stream()
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    event.record()
+                self._h88_evfork_pending = side
+                return
             # Stays None without external-event support, so the read-end
             # resolution below never hands out an unrecorded event.
             event.record()
@@ -1593,6 +1607,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         forward_batch,
                         **kwargs,
                     )
+                    side = getattr(self, "_h88_evfork_pending", None)
+                    if side is not None:
+                        # H88 EVFORK: join the forked shared-read-done marker branch.
+                        self._h88_evfork_pending = None
+                        torch.cuda.current_stream().wait_stream(side)
                     if join_in_graph_metadata_prep():
                         raise RuntimeError(
                             "The draft forward never joined its forked metadata prep; "
@@ -1921,6 +1940,41 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         attention_variant,
     ) -> None:
         """The attention backend's out-of-graph metadata prep for this replay."""
+        # H88 META_FOLD: the eager prep's tiny copies land in one launch at its end (only the
+        # view path below; a glue graph captures its own copies).
+        from sglang.srt.speculative import h88_glue
+
+        h88 = (
+            self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and self._metadata_glue is None
+            and not early_staged
+            and h88_glue.begin()
+        )
+        try:
+            self._init_replay_attn_metadata_inner(
+                forward_batch,
+                raw_bs=raw_bs,
+                bs=bs,
+                num_tokens=num_tokens,
+                glue_key=glue_key,
+                early_staged=early_staged,
+                attention_variant=attention_variant,
+            )
+        finally:
+            if h88:
+                h88_glue.end()
+
+    def _init_replay_attn_metadata_inner(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        raw_bs: int,
+        bs: int,
+        num_tokens: int,
+        glue_key: tuple,
+        early_staged: bool,
+        attention_variant,
+    ) -> None:
         self._stage_verify_checkpoint_ids(forward_batch, bs)
         # Glue-graph fast path: pointer-stable prep (static buffers + pool
         # tensors only) is captured per key; guards keep every python-visible
@@ -2013,7 +2067,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         assert n <= bs <= self._verify_checkpoint_ids.shape[0], (
             f"checkpoint ids do not fit the replay: {n=} {bs=}"
         )
-        self._verify_checkpoint_ids[:n].copy_(ids, non_blocking=True)
+        from sglang.srt.speculative import h88_glue
+
+        if not h88_glue.copy(self._verify_checkpoint_ids[:n], ids):
+            self._verify_checkpoint_ids[:n].copy_(ids, non_blocking=True)
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
 

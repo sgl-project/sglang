@@ -101,7 +101,10 @@ def poll_ab() -> Optional[bool]:
         return None
     first = _ab_state["value"] is None
     _ab_state["value"] = value
-    for name in AB_ENVS:
+    # H88: SGLANG_OPT_H79_AB_ENVS (comma list) replaces the flipped set, e.g. to A/B the H88
+    # items on top of an H79 bundle that stays on in both arms.
+    names = [n.strip() for n in os.environ.get("SGLANG_OPT_H79_AB_ENVS", "").split(",") if n.strip()]
+    for name in names or AB_ENVS:
         os.environ[name] = "1" if value else "0"
     logger.info("H79 A/B switch: %s (%s)", "on" if value else "off", "initial" if first else "changed")
     return value

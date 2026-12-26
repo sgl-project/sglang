@@ -699,12 +699,37 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             copy_dsts=copy_dsts,
             copy_srcs=copy_srcs,
         )
-        _grouped_foreach_copy_(copy_dsts, copy_srcs)
+        from sglang.srt.speculative import h88_glue
+
+        h88_hidden = False
+        if (
+            h88_glue.de_copy()
+            and buffers.hidden_states is not None
+            and forward_batch.spec_info.hidden_states is not None
+            and forward_batch.spec_info.hidden_states.shape[1]
+            == buffers.hidden_states.shape[1]
+            and forward_batch.spec_info.hidden_states.numel() <= 65536
+            and copy_dsts
+            and copy_dsts[0].is_cuda
+        ):
+            # H88 DE_COPY: at small batch the hidden-state rows join the grouped small copy
+            # (one launch for every field instead of the foreach copy plus a memcpy node).
+            from sglang.kernels.ops.memory.small_copy import try_small_copy
+
+            h88_hidden = try_small_copy(
+                copy_dsts + [buffers.hidden_states[:num_tokens]],
+                copy_srcs + [forward_batch.spec_info.hidden_states],
+                max_numel=65536,
+                pdl_kwargs=h88_glue.pdl_kwargs(),
+            )
+        if not h88_hidden:
+            _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
         # DMA engine; foreach would force the ~3x slower compute-kernel copy.
         if (
-            buffers.hidden_states is not None
+            not h88_hidden
+            and buffers.hidden_states is not None
             and forward_batch.spec_info.hidden_states is not None
             and forward_batch.spec_info.hidden_states.shape[1]
             == buffers.hidden_states.shape[1]

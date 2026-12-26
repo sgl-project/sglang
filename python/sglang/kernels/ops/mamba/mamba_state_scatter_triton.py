@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
+
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
 
@@ -616,7 +618,13 @@ def _fused_conv_window_scatter_multi_kernel(
     META_COLS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     CONTIGUOUS: tl.constexpr = False,
+    H88_PDL: tl.constexpr = False,
 ):
+    if H88_PDL:
+        # H88 PDL: wait first (every global access below follows the predecessor grid), then let
+        # the successor launch and run its prologue under this kernel.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     pid_req = tl.program_id(0)
     pid_layer = tl.program_id(1).to(tl.int64)
     pid_block = tl.program_id(2).to(tl.int64)
@@ -814,6 +822,7 @@ def fused_conv_window_scatter_multi(
         META_COLS=_CONV_MULTI_META_COLS,
         BLOCK_SIZE=BLOCK_SIZE,
         CONTIGUOUS=contiguous,
+        **h88_pdl_kwargs(),
     )
 
 

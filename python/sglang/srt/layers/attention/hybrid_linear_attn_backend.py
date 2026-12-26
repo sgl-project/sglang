@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
+from sglang.srt.speculative import h88_glue
 import triton
 import triton.language as tl
 
@@ -686,6 +687,15 @@ class MambaAttnBackendBase(AttentionBackend):
             return None
         buf = self.replayssm_ring_indices_list[bs - 1]
         n = min(bs, int(req_pool_indices.shape[0]))
+        if (
+            not num_padding
+            and h88_glue.active()
+            and self._ring_ids.write is None
+            and h88_glue.copy(buf[:n], req_pool_indices[:n])
+        ):
+            # H88 META_FOLD: the int64 -> int32 cast happens in the grouped copy's store.
+            return buf
+        h88_glue.flush_for(buf, req_pool_indices)
         buf[:n].copy_(self._ring_ids.ids(req_pool_indices[:n]).to(dtype=buf.dtype))
         if num_padding:
             buf[bs - num_padding : bs].fill_(-1)
@@ -922,7 +932,13 @@ class MambaAttnBackendBase(AttentionBackend):
                 f"{len(mamba_track_indices)=} < {bs=}"
             )
             track_buf = self.mamba_track_indices_buf[:bs]
-            track_buf.copy_(self._translate_mamba_indices(mamba_track_indices[:bs]))
+            if not (
+                h88_glue.active()
+                and self._state_ids.write is None
+                and h88_glue.copy(track_buf, mamba_track_indices[:bs])
+            ):
+                h88_glue.flush_for(mamba_track_indices, track_buf)
+                track_buf.copy_(self._translate_mamba_indices(mamba_track_indices[:bs]))
         # Refresh the static write cursor in-place (mirrors the eager
         # snapshot-then-advance). Skip the advance during capture: dummy slots
         # would corrupt real ring positions.
@@ -1013,9 +1029,13 @@ class MambaAttnBackendBase(AttentionBackend):
                     ragged_verify_layout.qo_indptr_device
                 )
             elif num_padding == 0:
-                self.query_start_loc_list[bs - 1].copy_(
-                    self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
-                )
+                if not h88_glue.copy(
+                    self.query_start_loc_list[bs - 1],
+                    self.cached_cuda_graph_verify_query_start_loc[: bs + 1],
+                ):
+                    self.query_start_loc_list[bs - 1].copy_(
+                        self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
+                    )
             else:
                 self.query_start_loc_list[bs - 1][: bs - num_padding].copy_(
                     self.cached_cuda_graph_verify_query_start_loc[: bs - num_padding]

@@ -16,7 +16,13 @@ def _small_copy_kernel(
     dest_strides,
     BIT_WIDTHS: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        # H88: wait first (every access below is after the predecessor grid), then let the
+        # successor launch.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     field = tl.program_id(0)
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     for i in tl.static_range(len(BIT_WIDTHS)):
@@ -47,7 +53,7 @@ def _small_copy_kernel(
             tl.store(dst + dst_offset, values, offsets < sizes[i])
 
 
-def try_small_copy(dsts, srcs):
+def try_small_copy(dsts, srcs, max_numel=8192, pdl_kwargs=None):
     if len(dsts) < 2 or len(dsts) != len(srcs):
         return False
     supported = (
@@ -75,7 +81,7 @@ def try_small_copy(dsts, srcs):
             or src.device != device
             or dst.shape != src.shape
             or dst.ndim not in (1, 2)
-            or dst.numel() > 8192
+            or dst.numel() > max_numel
             or dst.requires_grad
             or src.requires_grad
             or src.is_neg()
@@ -123,7 +129,13 @@ def try_small_copy(dsts, srcs):
                 return False
     largest = max(sizes)
     if largest:
-        _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
+        # H88: a larger block when a field exceeds the 8192-element default (fewer idle CTAs).
+        block = 256 if largest <= 8192 else 1024
+        extra = {}
+        if pdl_kwargs:
+            extra = dict(pdl_kwargs)
+            extra["USE_PDL"] = True
+        _small_copy_kernel[(len(dsts), triton.cdiv(largest, block))](
             tuple(srcs),
             tuple(dsts),
             tuple(sizes),
@@ -131,7 +143,8 @@ def try_small_copy(dsts, srcs):
             tuple(src_strides),
             tuple(dst_strides),
             tuple(bit_widths),
-            BLOCK=256,
+            BLOCK=block,
+            **extra,
         )
     return True
 
@@ -171,3 +184,14 @@ def write_host_ints(dsts, values):
     # 1, so one compiled kernel serves all values of a given shape.
     encoded = tuple(tuple(16 * int(v) + 3 for v in row) for row in values)
     _write_host_ints_kernel[(1,)](tuple(dsts), encoded, num_warps=1)
+
+
+def h88_pdl_kwargs():
+    """H88 (SGLANG_OPT_H88_PDL, default off): launch kwargs that make an accept-path glue kernel
+    wait on its predecessor at entry and then trigger its dependents (programmatic dependent
+    launch). Read per call, so a captured graph follows the switch at capture time."""
+    import os
+
+    if os.environ.get("SGLANG_OPT_H88_PDL", "").strip().lower() in ("1", "true", "yes", "on"):
+        return {"H88_PDL": True, "launch_pdl": True}
+    return {}

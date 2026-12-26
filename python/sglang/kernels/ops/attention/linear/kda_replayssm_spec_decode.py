@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
+
 # Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
 
@@ -78,7 +80,13 @@ def kda_replayssm_exact_fold_kernel(
     ring_indices,
     stride_ring: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
+    H88_PDL: tl.constexpr = False,
 ):
+    if H88_PDL:
+        # H88 PDL: wait first (every global access below follows the predecessor grid), then let
+        # the successor launch and run its prologue under this kernel.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
     # program_id(2) packs (layer, v-head): layer-major so a single launch folds
@@ -258,6 +266,7 @@ def commit_kda_replayssm_spec(
         SEPARATE_RING_INDEX=ring_indices is not None,
         num_warps=1,
         num_stages=3,
+        **h88_pdl_kwargs(),
     )
 
 
@@ -373,6 +382,7 @@ def commit_kda_replayssm_spec_all_layers(
         SEPARATE_RING_INDEX=ring_indices is not None,
         num_warps=1,
         num_stages=3,
+        **h88_pdl_kwargs(),
     )
 
 

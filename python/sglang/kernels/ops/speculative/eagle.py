@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.memory.small_copy import h88_pdl_kwargs
+
 from sglang.srt.utils import is_cpu, next_power_of_2
 
 _is_cpu = is_cpu()
@@ -114,7 +116,13 @@ def _verify_commit_outputs_kernel(
     ids,
     DRAFT_WIDTH: tl.constexpr,
     TRACK_INTERVAL: tl.constexpr,
+    H88_PDL: tl.constexpr = False,
 ):
+    if H88_PDL:
+        # H88 PDL: wait first (every global access below follows the predecessor grid), then let
+        # the successor launch and run its prologue under this kernel.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     row = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     valid = row < BS
     accepted = tl.load(accept_lens + row * ACCEPT_STRIDE, valid, other=1).to(tl.int64)
@@ -203,6 +211,7 @@ def prepare_verify_commit_outputs(
             ids=ids,
             DRAFT_WIDTH=num_draft_tokens,
             TRACK_INTERVAL=mamba_track_interval,
+            **h88_pdl_kwargs(),
         )
     if num_draft_tokens:
         return new_seq_lens, bonus, (last_steps, track_steps), (correct, select, ids)
@@ -229,7 +238,13 @@ def _chain_accept_kernel(
     FINISH: tl.constexpr,
     SIMULATE: tl.constexpr,
     REAL_DRAFT_TOKENS: tl.constexpr,
+    H88_PDL: tl.constexpr = False,
 ):
+    if H88_PDL:
+        # H88 PDL: wait first (every global access below follows the predecessor grid), then let
+        # the successor launch and run its prologue under this kernel.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     # One program per request; its WIDTH nodes are rows [b * WIDTH, (b + 1) * WIDTH) of
     # predict / candidates / retrieve_*, and accept_index is [bs, WIDTH].
     b = tl.program_id(0).to(tl.int64)
@@ -347,6 +362,7 @@ def chain_accept(
             SIMULATE=simulated_acc_len is not None,
             REAL_DRAFT_TOKENS=real_draft_tokens,
             num_warps=1,
+            **h88_pdl_kwargs(),
         )
     if not finish:
         return None
@@ -415,7 +431,13 @@ def _prepare_draft_extend_lengths_kernel(
     mrope=None,
     MAKE_POSITIONS: tl.constexpr = False,
     MAKE_MROPE: tl.constexpr = False,
+    H88_PDL: tl.constexpr = False,
 ):
+    if H88_PDL:
+        # H88 PDL: wait first (every global access below follows the predecessor grid), then let
+        # the successor launch and run its prologue under this kernel.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     row = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     base = tl.load(seq_lens + row * STRIDE, row < BS, other=0).to(tl.int64)
     tl.store(prefix_lens + row, tl.maximum(base - FRONT, 0), row < BS)
@@ -456,6 +478,7 @@ def prepare_draft_extend_lengths(seq_lens, num_draft_tokens, front_offset):
             num_draft_tokens,
             front_offset,
             BLOCK=128,
+            **h88_pdl_kwargs(),
         )
     return prefix, extend, post
 
@@ -494,6 +517,7 @@ def prepare_draft_extend_layout(seq_lens, num_draft_tokens, with_mrope):
             mrope=mrope,
             MAKE_POSITIONS=True,
             MAKE_MROPE=with_mrope,
+            **h88_pdl_kwargs(),
         )
     return prefix, extend, post, (positions, starts, mrope)
 
