@@ -12,6 +12,7 @@ import numpy as np
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
+from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import (
     TransferInfo as MooncakeTransferInfo,
@@ -114,6 +115,8 @@ class TestLateTransferInfo(CustomTestCase):
             )
         if manager_class is self.mori_manager_class:
             mgr.transfer_lock = threading.Lock()
+            mgr._abort_ack_lock = threading.Lock()
+        mgr.enable_deferred_decode_kv_release = False
         return mgr
 
     @staticmethod
@@ -336,6 +339,115 @@ class TestLateTransferInfo(CustomTestCase):
                     self.assertEqual(mgr.request_status, {})
                     self.assertEqual(mgr.transfer_infos, {})
                     self.assertEqual(mgr.req_to_decode_prefix_len, {})
+
+    def test_abort_without_sender_room_lifecycle(self):
+        with self.subTest(
+            scenario="abort purges partial and ready room info without sender.clear()"
+        ):
+            for spec in self._backend_specs():
+                for deferred in (False, True):
+                    with self.subTest(backend=spec.name, deferred=deferred):
+                        mgr = self._make_manager(spec.manager_class)
+                        mgr.enable_deferred_decode_kv_release = deferred
+                        mgr._send_abort_ack = lambda *args, **kwargs: None
+
+                        # Partial multi-peer TransferInfo (status still None) + abort.
+                        mgr._on_transfer(
+                            self._make_info(
+                                spec, 201, peer="peer-0", required_dst_info_num=2
+                            )
+                        )
+                        self.assertIn(201, mgr.transfer_infos)
+                        mgr._on_abort_notification(AbortNotification(room=201))
+                        self.assertNotIn(201, mgr.transfer_infos)
+                        self.assertNotIn(201, mgr.req_to_decode_prefix_len)
+                        self.assertIn(201, mgr._closed_rooms)
+
+                        # Late second peer for aborted room must be dropped.
+                        mgr._on_transfer(
+                            self._make_info(
+                                spec, 201, peer="peer-1", required_dst_info_num=2
+                            )
+                        )
+                        self.assertNotIn(201, mgr.transfer_infos)
+
+                        # Single-peer WaitingForInput without KVSender + abort.
+                        mgr._on_transfer(self._make_info(spec, 202))
+                        self.assertIn(202, mgr.transfer_infos)
+                        mgr._on_abort_notification(
+                            AbortNotification(
+                                room=202,
+                                decode_ip="127.0.0.1",
+                                decode_port=9001,
+                                generation=1,
+                            )
+                        )
+                        self.assertNotIn(202, mgr.transfer_infos)
+                        self.assertNotIn(202, mgr.req_to_decode_prefix_len)
+                        self.assertIn(202, mgr._closed_rooms)
+
+                        # Late metadata arriving after abort must stay dropped until cleared.
+                        mgr._on_transfer(self._make_info(spec, 202))
+                        self.assertNotIn(202, mgr.transfer_infos)
+
+                        # Clearing and starting a fresh Bootstrapping lifecycle reopens it.
+                        self._bare_sender(mgr, 202).clear()
+                        mgr.update_status(202, KVPoll.Bootstrapping)
+                        self.assertNotIn(202, mgr._closed_rooms)
+                        mgr._on_transfer(self._make_info(spec, 202))
+                        self.assertIn(202, mgr.transfer_infos)
+
+        with self.subTest(
+            scenario="in-flight abort preserves info until drain; non-abort drain keeps info"
+        ):
+            for spec in self._backend_specs():
+                with self.subTest(backend=spec.name):
+                    mgr = self._make_manager(spec.manager_class)
+                    mgr.enable_deferred_decode_kv_release = True
+                    sent_acks = []
+                    mgr._send_abort_ack = lambda room, target: sent_acks.append(
+                        (room, target)
+                    )
+
+                    # Healthy chunk drain (no abort target) must keep transfer_infos.
+                    mgr._on_transfer(self._make_info(spec, 203))
+                    mgr._staging_outstanding[203] = 1
+                    if spec.manager_class is self.mori_manager_class:
+                        mgr._mark_transfer_quiescent(SimpleNamespace(room=203))
+                    else:
+                        mgr._staging_outstanding[203] = 0
+                        mgr._maybe_ack_drained_abort(203)
+                    self.assertIn(203, mgr.transfer_infos)
+                    self.assertNotIn(203, mgr._closed_rooms)
+                    self.assertEqual(sent_acks, [])
+
+                    # Aborted room with active write keeps info until drain completes.
+                    mgr._on_transfer(self._make_info(spec, 204))
+                    mgr._staging_outstanding[204] = 1
+                    mgr._on_abort_notification(
+                        AbortNotification(
+                            room=204,
+                            decode_ip="127.0.0.1",
+                            decode_port=9002,
+                            generation=1,
+                        )
+                    )
+                    self.assertIn(204, mgr.transfer_infos)
+                    self.assertNotIn(204, mgr._closed_rooms)
+                    self.assertEqual(sent_acks, [])
+
+                    if spec.manager_class is self.mori_manager_class:
+                        mgr._mark_transfer_quiescent(SimpleNamespace(room=204))
+                    else:
+                        mgr._staging_outstanding[204] = 0
+                        mgr._maybe_ack_drained_abort(204)
+
+                    self.assertEqual(
+                        sent_acks, [(204, AckTarget("127.0.0.1", 9002, 1))]
+                    )
+                    self.assertNotIn(204, mgr.transfer_infos)
+                    self.assertNotIn(204, mgr.req_to_decode_prefix_len)
+                    self.assertIn(204, mgr._closed_rooms)
 
 
 if __name__ == "__main__":

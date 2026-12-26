@@ -862,6 +862,21 @@ class CommonKVManager(BaseKVManager):
         while len(closed_rooms) > self.MAX_CLOSED_ROOMS:
             closed_rooms.popitem(last=False)
 
+    def _purge_aborted_room(self, room: int) -> None:
+        """Drop transfer metadata and close an aborted room once transfers are idle."""
+        if self._staging_outstanding.get(room, 0) > 0:
+            return
+        with self._status_lock:
+            if self._staging_outstanding.get(room, 0) > 0:
+                return
+            self._mark_room_closed_locked(room)
+            if (infos := getattr(self, "transfer_infos", None)) is not None:
+                infos.pop(room, None)
+            if (
+                prefix_lens := getattr(self, "req_to_decode_prefix_len", None)
+            ) is not None:
+                prefix_lens.pop(room, None)
+
     def _record_transfer_info(
         self,
         room: int,
@@ -1862,7 +1877,10 @@ class CommonKVManager(BaseKVManager):
             # A target registered concurrently with the poison must not fire.
             self._deferred_ack_targets.pop(room, None)
             return
-        self._send_abort_acks(room, self._deferred_ack_targets.pop(room, None))
+        targets = self._deferred_ack_targets.pop(room, None)
+        self._send_abort_acks(room, targets)
+        if targets is not None:
+            self._purge_aborted_room(room)
 
     def _send_abort_acks(
         self, room: int, targets: Optional[Dict[Tuple[str, int], AckTarget]]

@@ -3714,6 +3714,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         self._handle_deferred_abort_ack(notification)
+        self._purge_aborted_room(room_to_be_aborted)
 
     def _handle_deferred_abort_ack(self, notification: AbortNotification) -> None:
         room_to_be_aborted = notification.room

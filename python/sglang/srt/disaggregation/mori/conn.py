@@ -385,6 +385,8 @@ class MoriKVManager(CommonKVManager):
                 if room not in self._deferred_ack_poisoned_rooms:
                     targets = self._deferred_ack_targets.pop(room, None)
         self._send_abort_acks(room, targets)
+        if targets is not None:
+            self._purge_aborted_room(room)
 
     def _poison_failed_transfer(self, room: int, statuses: List[MoriHandle]) -> None:
         # FAILED makes no claim on what the write still puts into the decode's
@@ -666,6 +668,7 @@ class MoriKVManager(CommonKVManager):
             )
 
         self._arm_abort_ack(bootstrap_room, notification)
+        self._purge_aborted_room(bootstrap_room)
 
     def _arm_abort_ack(
         self,
