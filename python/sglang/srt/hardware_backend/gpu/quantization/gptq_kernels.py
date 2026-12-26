@@ -65,11 +65,29 @@ def gptq_marlin_moe_repack(
     size_k: int,
     size_n: int,
     num_bits: int,
+    *,
+    inplace: Optional[bool] = None,
 ) -> torch.Tensor:
     num_experts = b_q_weight.shape[0]
     assert size_k % 16 == 0
+    out_shape = (num_experts, size_k // 16, size_n * (num_bits // 2))
+    use_inplace = (
+        isinstance(b_q_weight, torch.nn.Parameter) if inplace is None else inplace
+    )
+    if (
+        use_inplace
+        and b_q_weight.is_contiguous()
+        and b_q_weight.numel() == num_experts * out_shape[1] * out_shape[2]
+    ):
+        data = b_q_weight.data
+        output = data.view(out_shape)
+        for e in range(num_experts):
+            repacked = gptq_marlin_repack(data[e], perm[e], size_k, size_n, num_bits)
+            output[e].copy_(repacked)
+            del repacked
+        return output
     output = torch.empty(
-        (num_experts, size_k // 16, size_n * (num_bits // 2)),
+        out_shape,
         device=b_q_weight.device,
         dtype=b_q_weight.dtype,
     )
