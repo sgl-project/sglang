@@ -16,9 +16,9 @@ import torch
 import sglang.srt.arg_groups.mega_moe_hook as hook
 import sglang.srt.layers.moe.mega_moe_flydsl as mega
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_amd_ci(est_time=3, stage="base-b", runner_config="1-gpu-small-amd")
 
 LARGE = 16384
 DECODE = 512

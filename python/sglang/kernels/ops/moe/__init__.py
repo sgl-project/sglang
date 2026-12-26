@@ -28,6 +28,12 @@ for _op, _mod, _caps in (
 del _op, _mod, _caps
 
 register_op(
+    "moe.clover_block_coreset",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    target="sglang.kernels.ops.moe.clover_coreset_triton:clover_block_coreset_triton",
+)
+register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
 
@@ -167,6 +173,7 @@ register_op("moe.moe_align_small_numel", KernelBackend.TRITON, spec.CUDA_ONLY)
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.
 register_op("moe.shuffle_rows_with_scales", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("moe.eplb_copy_rows", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 # EPLB logical->physical expert id remap fused with the per-expert count.
 for _op in ("moe.eplb_map_and_record", "moe.record_physical_counts"):
@@ -240,6 +247,13 @@ register_op(
     spec.HIP_ONLY,
     target="sglang.kernels.ops.moe.tlx_moe:moe",
 )
+# Muse Spark: the fused split-K router/pooler on the TLX main loop, beside the Triton kernel below.
+register_op(
+    "moe.joint_router_pooler_topk",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.joint_router_pooler_topk_fused:joint_router_pooler_topk_fused_tlx",
+)
 for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
     register_op(
         f"moe.tlx_{_fn}",
@@ -305,6 +319,13 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
     )
 del _name
 
+# gpt-oss per-tensor FP8 (W8A8) expert GEMM on gfx1250 (Gluon).
+register_op(
+    "moe.moe_gemm_a8w8_gfx1250",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.gluon_moe_gfx1250.moe_gemm_a8w8:moe_gemm_a8w8",
+)
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
 register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
