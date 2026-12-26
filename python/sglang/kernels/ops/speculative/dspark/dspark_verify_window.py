@@ -548,10 +548,10 @@ def build_ring_commit_inject_layout_triton(
     ring_stride: int,
 ) -> CommitInjectLayoutResult:
     from sgl_kernel_npu.operators.speculative import (
-        build_ring_commit_inject_layout_triton as npu_build_ring_commit_inject_layout_triton,
+        build_ring_commit_inject_layout as npu_build_ring_commit_inject_layout,
     )
 
-    swa_loc, positions = npu_build_ring_commit_inject_layout_triton(
+    swa_loc, positions = npu_build_ring_commit_inject_layout(
         req_pool_indices=req_pool_indices,
         prefix_lens=prefix_lens,
         block_pos_offsets=block_pos_offsets,
@@ -572,10 +572,10 @@ def committed_ring_swa_locations(
 ) -> torch.Tensor:
     """Build static Verify's SWA write slots from its staged token positions."""
     from sgl_kernel_npu.operators.speculative import (
-        build_ring_commit_inject_layout_triton as npu_build_ring_commit_inject_layout_triton,
+        build_ring_commit_inject_layout as npu_build_ring_commit_inject_layout,
     )
 
-    swa_loc, _ = npu_build_ring_commit_inject_layout_triton(
+    swa_loc, _ = npu_build_ring_commit_inject_layout(
         state_slots=state_slots,
         positions=positions,
         commit_lens=commit_lens,
