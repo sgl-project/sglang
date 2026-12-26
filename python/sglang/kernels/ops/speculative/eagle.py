@@ -625,3 +625,124 @@ def build_chain_tree(
         out_cache_loc,
         mrope,
     )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "total_rows",
+        "accept_stride_0",
+        "accept_stride_1",
+        "nd",
+        "s1",
+    ]
+)
+def _compact_accept_to_front_1d_kernel(
+    x_ptr,
+    accept_index_ptr,
+    out_ptr,
+    total_rows,
+    accept_stride_0,
+    accept_stride_1,
+    nd,
+    s1,
+    BLOCK: tl.constexpr,
+):
+    row = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    valid = row < total_rows
+    b = row // nd
+    j = row % nd
+    in_accept = valid & (j < s1)
+    src_row = tl.load(
+        accept_index_ptr + b * accept_stride_0 + j * accept_stride_1,
+        mask=in_accept,
+        other=0,
+    ).to(tl.int64)
+    src_row = tl.where(in_accept, tl.maximum(src_row, 0), row)
+    val = tl.load(x_ptr + src_row, mask=valid)
+    tl.store(out_ptr + row, val, mask=valid)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "row_elems",
+        "accept_stride_0",
+        "accept_stride_1",
+        "nd",
+        "s1",
+    ]
+)
+def _compact_accept_to_front_2d_kernel(
+    x_ptr,
+    accept_index_ptr,
+    out_ptr,
+    row_elems,
+    accept_stride_0,
+    accept_stride_1,
+    nd,
+    s1,
+    BLOCK_COLS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    b = row // nd
+    j = row % nd
+    if j < s1:
+        src_row = tl.load(
+            accept_index_ptr + b * accept_stride_0 + j * accept_stride_1
+        ).to(tl.int64)
+        src_row = tl.maximum(src_row, 0)
+    else:
+        src_row = row
+    cols = col_block * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+    mask = cols < row_elems
+    val = tl.load(x_ptr + src_row * row_elems + cols, mask=mask)
+    tl.store(out_ptr + row * row_elems + cols, val, mask=mask)
+
+
+def compact_accept_to_front(
+    x: torch.Tensor,
+    accept_index: torch.Tensor,
+    bs: int,
+    num_draft_tokens: int,
+) -> torch.Tensor:
+    """Gather the accepted tree path to ``[:, :s1]`` of a fresh buffer and copy
+    remaining slots ``[:, s1:]`` in place in a single pass.
+
+    Eliminates the intermediate ``x[safe]`` gather and full ``x.clone()`` +
+    prefix overwrite sequence.
+    """
+    nd = num_draft_tokens
+    s1 = accept_index.shape[1]
+    out = torch.empty_like(x)
+    total_rows = bs * nd
+    if total_rows == 0 or x.numel() == 0:
+        return out
+    row_elems = x.numel() // total_rows
+    if row_elems == 1:
+        _compact_accept_to_front_1d_kernel[(triton.cdiv(total_rows, 256),)](
+            x,
+            accept_index,
+            out,
+            total_rows,
+            accept_index.stride(0),
+            accept_index.stride(1),
+            nd,
+            s1,
+            BLOCK=256,
+        )
+    else:
+        block_cols = min(next_power_of_2(row_elems), 1024)
+        grid = (total_rows, triton.cdiv(row_elems, block_cols))
+        _compact_accept_to_front_2d_kernel[grid](
+            x,
+            accept_index,
+            out,
+            row_elems,
+            accept_index.stride(0),
+            accept_index.stride(1),
+            nd,
+            s1,
+            BLOCK_COLS=block_cols,
+            num_warps=4 if block_cols <= 512 else 8,
+        )
+    return out

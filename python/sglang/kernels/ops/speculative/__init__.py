@@ -25,6 +25,7 @@ _TRITON_KERNELS = [
     ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),
+    ("eagle", "compact_accept_to_front"),
     ("gather_spec_extras", "gather_spec_extras"),
     ("gather_spec_extras", "gather_seq_lens_and_bonus"),
     ("multi_layer_eagle", "rotate_input_ids"),

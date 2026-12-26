@@ -9,6 +9,7 @@ from sglang.kernels.ops.speculative.cache_locs import (
 )
 from sglang.kernels.ops.speculative.eagle import (
     build_chain_tree,
+    compact_accept_to_front,
     fill_bonus_tokens_func,
     prepare_draft_extend_layout,
     prepare_draft_extend_lengths,
@@ -599,6 +600,8 @@ def _compact_accept_to_front(
     """
     nd = num_draft_tokens
     s1 = accept_index.shape[1]  # spec_steps + 1
+    if x.is_cuda and x.is_contiguous() and accept_index.device == x.device:
+        return compact_accept_to_front(x, accept_index, bs, nd)
     safe = accept_index.to(torch.int64).clamp(min=0).reshape(-1)
     gathered = x[safe]
     out = x.clone()
