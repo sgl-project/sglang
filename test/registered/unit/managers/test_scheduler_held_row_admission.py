@@ -1,4 +1,4 @@
-"""Prefill admission groups requests by input format and multi-item scoring mode."""
+"""Prefill admission respects request row capacity and compatible input modes."""
 
 import unittest
 from types import SimpleNamespace
@@ -9,6 +9,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.beam_search.beam_group import BeamGroup
+from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -66,6 +68,9 @@ class _Req:
     def init_next_round_input(self, tree_cache=None, **_):
         pass
 
+    def finished(self):
+        return False
+
 
 class _Adder(PrefillAdder):
     """Admits whatever the gate lets through; the final chunk joins first."""
@@ -98,7 +103,9 @@ class _BatchBuilt(Exception):
 
 
 class TestHeldRowAdmission(CustomTestCase):
-    def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
+    def _scheduler(
+        self, running, final_chunk, waiting, adder_class=_Adder, num_rows=NUM_ROWS
+    ):
         s = Scheduler.__new__(Scheduler)
         s.device = "cpu"
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
@@ -107,7 +114,8 @@ class TestHeldRowAdmission(CustomTestCase):
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        move([final_chunk], s.chunked_reqs)
+        if final_chunk is not None:
+            move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
         s.schedule_planner = Mock(
@@ -134,7 +142,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.is_mixed_chunk = False
         s.priority_scheduling_preemption_threshold = 0
         s.max_prefill_bs = 0
-        s.max_running_requests = NUM_ROWS
+        s.max_running_requests = num_rows
         s.dllm_config = None
         s.enable_lora = False
         s.disagg_prefill_bootstrap_queue = None
@@ -145,16 +153,78 @@ class TestHeldRowAdmission(CustomTestCase):
         s.truncation_align_size = None
         s.model_config = None
         s.spec_algorithm = None
-        # The final chunk and the running requests hold rows; one row is free.
+        s.running_batch = ScheduleBatch(reqs=running)
         s.req_to_token_pool = SimpleNamespace(
-            available_size=lambda: NUM_ROWS - len(running) - 1
+            available_size=lambda: (
+                num_rows - len(running) - int(final_chunk is not None)
+            )
         )
-        s.beam_coordinator = SimpleNamespace(
-            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        s.beam_coordinator = BeamCoordinator(
+            model_config=Mock(hf_config=SimpleNamespace(), is_draft_model=False),
+            spec_algorithm=None,
+            dllm_enabled=False,
+            max_req_len=0,
+            req_to_token_pool=s.req_to_token_pool,
+            token_to_kv_pool_allocator=s.token_to_kv_pool_allocator,
+            tree_cache=s.tree_cache,
+            future_map=None,
+            _num_live_groups=sum(r.beam_group is not None for r in waiting),
         )
         s.running_reqs = KeyedReqList(ListKind.DECODING)
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
+
+    @staticmethod
+    def _requests(widths):
+        waiting = []
+        for i, width in enumerate(widths):
+            req = _Req(holds_row=False, rid=str(i), input_len=2)
+            if width > 1:
+                req.beam_group = BeamGroup(beam_width=width, max_new_tokens=3)
+            waiting.append(req)
+        return waiting
+
+    def test_beam_rows_reserved_once_per_group(self):
+        """A second leader used to be deferred even when both groups fit exactly."""
+        for widths, free_rows, expected in (
+            ((2, 2), 4, 2),
+            ((2, 2), 3, 1),
+            ((2, 3), 5, 2),
+            ((3, 2), 4, 1),
+            ((1, 3), 4, 2),
+            ((3, 1), 3, 1),
+        ):
+            with self.subTest(widths=widths, free_rows=free_rows):
+                waiting = self._requests(widths)
+                s = self._scheduler(
+                    running=[], final_chunk=None, waiting=waiting, num_rows=free_rows
+                )
+                self.assertEqual(
+                    self._prefill_ids(s), [r.rid for r in waiting[:expected]]
+                )
+                self.assertEqual(list(s.waiting_queue), waiting[expected:])
+
+    def test_beam_rows_after_preemption(self):
+        """Reclaiming one ordinary row may still leave a beam group short."""
+        for rows, expected in ((5, 2), (6, 3)):
+            with self.subTest(rows=rows):
+                running = [_Req(holds_row=True, rid="victim")]
+                waiting = self._requests((2, 2, 2))
+                s = self._scheduler(running, None, waiting, num_rows=rows)
+                s.enable_priority_preemption = True
+                s.request_retirer = None
+
+                def preempt(req, retirer, running=running):
+                    if not running:
+                        return False
+                    running.pop()
+                    return True
+
+                with patch.object(_Adder, "preempt_to_schedule", side_effect=preempt):
+                    self.assertEqual(
+                        self._prefill_ids(s), [r.rid for r in waiting[:expected]]
+                    )
+                self.assertEqual(list(s.waiting_queue), waiting[expected:])
 
     def test_prefill_keeps_input_embeds_separate_from_token_ids(self):
         for first_embeds, bidir_len, resumed in (
@@ -203,12 +273,18 @@ class TestHeldRowAdmission(CustomTestCase):
         if not resumed:
             move(items=[first], dst=s.waiting_queue, at=0)
 
+        self.assertEqual(
+            self._prefill_ids(s, enable_mis=enable_mis), ["first", "third"]
+        )
+        self.assertEqual(list(s.waiting_queue), [second])
+
+    def _prefill_ids(self, s, *, enable_mis=False):
         def capture(can_run_list, *_args, **_kwargs):
             raise _BatchBuilt([r.rid for r in can_run_list])
 
         with (
             get_context().override_server_args(
-                pp_max_micro_batch_size=NUM_ROWS, enable_mis=enable_mis
+                pp_max_micro_batch_size=s.max_running_requests, enable_mis=enable_mis
             ),
             patch.object(ScheduleBatch, "init_new", side_effect=capture),
             patch("sglang.srt.managers.scheduler.set_time_batch"),
@@ -216,10 +292,9 @@ class TestHeldRowAdmission(CustomTestCase):
             with self.assertRaises(_BatchBuilt) as built:
                 s._get_new_batch_prefill_raw(
                     prefill_delayer_single_pass=None,
-                    running_batch=ScheduleBatch(reqs=[]),
+                    running_batch=s.running_batch,
                 )
-        self.assertEqual(built.exception.args[0], ["first", "third"])
-        self.assertEqual(list(s.waiting_queue), [second])
+        return built.exception.args[0]
 
 
 if __name__ == "__main__":

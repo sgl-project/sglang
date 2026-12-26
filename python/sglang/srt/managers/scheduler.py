@@ -5522,24 +5522,20 @@ class Scheduler(
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
         slot_budget = self.get_admission_cap() - running_bs
-        # Rows the counted requests may occupy: the free rows, plus the rows that
-        # counted requests already hold (a continuing chunk, a session borrow),
-        # minus the rows promised to beam members, both of running groups and of
-        # leaders already admitted to the prefill being built.
+        # The caller counts one row per request, including each beam leader.
+        # Credit rows already held or borrowed and reserve only the extra member
+        # rows for running groups, admitted leaders, and the current candidate.
         active_batch = running_batch or self.running_batch
+        candidate_members = beam_width - 1 if beam_width is not None else 0
         row_budget = max(
             self.req_to_token_pool.available_size()
             + num_held_rows
             - self.beam_coordinator.pending_member_rows(active_batch)
-            - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
+            - self.beam_coordinator.pending_member_rows_of(admitted_reqs)
+            - candidate_members,
             0,
         )
-        res = min(slot_budget, row_budget)
-        if beam_width is not None:
-            # A beam candidate owns beam_width rows once decoding.
-            res = min(res, row_budget // beam_width)
-
-        return res
+        return min(slot_budget, row_budget)
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
@@ -5938,6 +5934,12 @@ class Scheduler(
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req, self.request_retirer
+                ):
+                    break
+                # Preemption frees a token budget, which may still leave too
+                # few request rows for all members of the candidate beam.
+                if not self._has_prefill_slot(
+                    req=req, adder=adder, running_batch=running_batch
                 ):
                     break
 
