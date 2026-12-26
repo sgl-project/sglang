@@ -350,6 +350,47 @@ def fused_experts(
         moe_runner_config.num_experts is None
         or moe_runner_config.num_experts != moe_runner_config.num_local_experts
     )
+    if (
+        _is_hip
+        and use_int4_w4a16
+        and hidden_states.shape[0] == 1
+        and (_use_aiter or moe_runner_config.routed_scaling_factor in (None, 1.0))
+        and not filter_expert
+        and b1 is None
+        and b2 is None
+        and w1_zp is None
+        and w2_zp is None
+        and not per_channel_quant
+        and a1_q is None
+        and block_shape is not None
+        and list(block_shape) == [0, 32]
+        and w2_block_shape is None
+        and paged_expert_info is None
+        and not fuse_swiglu_interleaved
+        and moe_runner_config.activation == "silu"
+        and moe_runner_config.is_gated
+        and not moe_runner_config.apply_router_weight_on_input
+        and not moe_runner_config.no_combine
+        and moe_runner_config.gemm1_alpha is None
+        and moe_runner_config.gemm1_clamp_limit is None
+        and moe_runner_config.swiglu_limit is None
+    ):
+        # One token of a Kimi K2.x int4 W4A16 MoE on gfx942: single-kernel path,
+        # bit-identical to the Triton path below; returns None when it does not apply.
+        from sglang.srt.layers.moe.rocm_int4_moe_m1 import maybe_int4_moe_m1
+
+        out = maybe_int4_moe_m1(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+            moe_runner_config.inplace,
+        )
+        if out is not None:
+            return out
     if moe_runner_config.inplace:
         assert not moe_runner_config.no_combine, "no combine + inplace makes no sense"
         inplace_fused_experts(
