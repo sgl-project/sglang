@@ -100,7 +100,27 @@ _H26_PRELAUNCH = int(os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0") or 0) if _H
 # instead of once per row (6x). Same kernel, same per-logit MMA column and reduction: bit-identical logits
 # (kb-h87 bench_nn, 0 mismatches 32k-576k, B1/B2). Faster from ~100k context (-2.0 us/call at 400k, -4.0 at 576k),
 # +0.6 at 32k (fewer work items).
-_H87_NEXTN = os.environ.get("SGLANG_OPT_H87_NEXTN_LOGITS", "0").strip() not in ("", "0")
+# =2: the same layout on sgl-nvidia-mega's paged_logits_q6_fp8 (DeepGEMM's kernel with all n rows in one Q block:
+# the index K streams once per request), when it loads; else =1's DeepGEMM call.
+_H87_NEXTN = int(os.environ.get("SGLANG_OPT_H87_NEXTN_LOGITS", "0").strip() or 0)
+_H87_Q6 = None
+
+
+def _h87_q6_module():
+    global _H87_Q6
+    if _H87_Q6 is None:
+        _H87_Q6 = False
+        if _H87_NEXTN >= 2:
+            try:
+                from sgl_nvidia_mega.glm5_next.sm103.attention import paged_logits_q6_fp8
+
+                rows = int(os.environ.get("SGLANG_OPT_H87_Q6_ROWS", "6") or 6)
+                paged_logits_q6_fp8.load_kernel(torch.cuda.current_device(), rows, 64)
+                _H87_Q6 = paged_logits_q6_fp8
+                logger.info("H87: paged_logits_q6_fp8 loaded (rows %d)", rows)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("H87: paged_logits_q6_fp8 unavailable, using DeepGEMM next_n: %r", e)
+    return _H87_Q6 or None
 # SGLANG_OPT_H26_KPOOL_PAR=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
 
 
@@ -246,6 +266,8 @@ class IndexerKPool(MultiPlatformOp):
 
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
+            if _H87_NEXTN >= 2:
+                _h87_q6_module()  # compile / load outside any graph capture
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
 
         self.wq_b = ReplicatedLinear(
@@ -1304,7 +1326,24 @@ class IndexerKPool(MultiPlatformOp):
         ) = pre["dec"]
         pool_max_seq_len = pool_block_tables.shape[1] * 64
         nn = pre.get("nn")
-        if nn is not None and q_fp8.shape[0] == nn[1].numel() and q_fp8.is_contiguous():
+        q6 = _h87_q6_module() if nn is not None and _H87_NEXTN >= 2 else None
+        if (
+            q6 is not None
+            and q_fp8.shape[0] == nn[1].numel()
+            and q_fp8.is_contiguous()
+            and q6.serves(nn[0], 64)
+        ):
+            next_n, cl2, bt2, md2 = nn
+            logits = q6.paged_logits(
+                q_fp8.view(cl2.shape[0], next_n, q_fp8.shape[1], q_fp8.shape[2]),
+                kv_cache_fp8,
+                weights,
+                cl2,
+                bt2,
+                md2,
+                pool_max_seq_len,
+            )
+        elif nn is not None and q_fp8.shape[0] == nn[1].numel() and q_fp8.is_contiguous():
             next_n, cl2, bt2, md2 = nn
             logits = deep_gemm.fp8_paged_mqa_logits(
                 q_fp8.view(cl2.shape[0], next_n, q_fp8.shape[1], q_fp8.shape[2]),
