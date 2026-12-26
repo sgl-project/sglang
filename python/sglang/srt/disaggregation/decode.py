@@ -290,6 +290,7 @@ def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     req.kv.clear_tree_prefix()
     req.num_matched_prefix_tokens = 0
     req.host_hit_length = 0
+    req.matched_prefix_len = 0
 
 
 class ResidentRowLifecycle(Protocol):

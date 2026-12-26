@@ -34,6 +34,7 @@ _CORE_MATCH_FIELDS = (
     "last_visited_node_id",
     "full_device_match_len",
     "host_hit_length",
+    "matched_prefix_len",
     "swa_branching_seqlen",
     "mamba_host_hit_length",
     "mamba_branching_seqlen",

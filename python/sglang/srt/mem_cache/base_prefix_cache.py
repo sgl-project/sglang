@@ -399,6 +399,10 @@ class MatchResult(NamedTuple):
                             equal to `last_host_node`.
         host_hit_length :   Number of Full-KV tokens that hit on host (CPU) and need to be
                             loaded back to device. Pure-KV cache semantics;
+        matched_prefix_len: Total matched prefix length up to `best_match_node`,
+                            including device-resident Full-KV nodes whose auxiliary
+                            state (e.g. SWA) was evicted to host. `None` when unset
+                            (callers fall back to `device_prefix_len + host_hit_length`).
         swa_branching_seqlen: The SWA radix cache branching point, which is the longest
                               page-aligned position that could've been cache hit if there
                               exists an SWA window.
@@ -432,6 +436,19 @@ class MatchResult(NamedTuple):
     # its device pool: by tree slot id inside the tree, by sub-pool name once
     # the cache hands the match out (`with_window_hits_by_sub_pool`).
     window_host_hit_lengths: Mapping[ComponentType | str, int] = MappingProxyType({})
+    # Total matched prefix length up to `best_match_node`, including
+    # device-resident Full-KV nodes whose auxiliary state (e.g. SWA) was
+    # evicted to host. None falls back to `device_prefix_len + host_hit_length`.
+    matched_prefix_len: Optional[int] = None
+
+    @property
+    def resolved_matched_prefix_len(self) -> int:
+        """Total matched prefix length up to ``best_match_node``, falling back
+        to ``device_prefix_len + host_hit_length`` when ``matched_prefix_len``
+        is unset."""
+        if self.matched_prefix_len is not None:
+            return self.matched_prefix_len
+        return self.device_prefix_len + self.host_hit_length
 
     def with_window_hits_by_sub_pool(
         self, sub_pool_of_slot: Callable[[ComponentType], str]
@@ -461,6 +478,7 @@ def zero_match_result(
         last_host_node=root,
         best_match_node=root,
         host_hit_length=0,
+        matched_prefix_len=None,
         window_host_hit_lengths=MappingProxyType({}),
         swa_branching_seqlen=None,
         mamba_host_hit_length=0,

@@ -583,6 +583,32 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 
+def _storage_prefetch_anchor(
+    tree_cache: Any,
+    req: Req,
+    *,
+    buffer_mode: Optional[bool] = None,
+) -> tuple[Any, int]:
+    """Return ``(anchor_node, anchor_prefix_len)`` for L3 storage prefetch.
+
+    In cache mode, L3 prefetch chains hashes from ``req.last_host_node``, whose
+    prefix depth is ``req.matched_prefix_len``. In buffer-only mode, host
+    backup is disabled so ``req.last_host_node`` stays at root; when
+    re-anchoring to ``req.last_node``, use ``req.prefix_len`` so the sliced
+    suffix matches the device anchor's hash chain.
+    """
+    if buffer_mode is None:
+        buffer_mode = get_memory().hicache_host_memory_mode == "buffer_only"
+    last_host_node = req.last_host_node
+    if (
+        buffer_mode
+        and tree_cache.is_root(last_host_node)
+        and not tree_cache.is_root(req.last_node)
+    ):
+        return req.last_node, req.prefix_len
+    return last_host_node, req.matched_prefix_len
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -4684,21 +4710,15 @@ class Scheduler(
             req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
             tree_cache = self.tree_cache
             buffer_mode = get_memory().hicache_host_memory_mode == "buffer_only"
-            last_host_node = req.last_host_node
             # Buffer mode host-backups nothing, so match_prefix anchors at
             # root; re-anchor on the deepest device node. The anchor is only
             # read for hash/extra-key context here (never locked), so a device
             # node serves. Cache mode keeps the is_backuped gate below: its
             # write-through prefix is contiguous from root, so an unbacked
             # anchor means a guaranteed storage miss.
-            if (
-                buffer_mode
-                and tree_cache.is_root(last_host_node)
-                and not tree_cache.is_root(req.last_node)
-            ):
-                last_host_node = req.last_node
-
-            matched_len = req.prefix_len + req.host_hit_length
+            last_host_node, matched_len = _storage_prefetch_anchor(
+                tree_cache, req, buffer_mode=buffer_mode
+            )
             req.storage_prefetch_last_match_len = matched_len
 
             if (
@@ -4788,7 +4808,7 @@ class Scheduler(
             and buffer_pipeline.has_staged(req.cache_request_handle)
         ):
             return False
-        current_match_len = req.prefix_len + req.host_hit_length
+        _, current_match_len = _storage_prefetch_anchor(self.tree_cache, req)
         if current_match_len >= previous_match_len:
             return False
         if (

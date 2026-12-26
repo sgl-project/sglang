@@ -680,6 +680,7 @@ class UnifiedCacheLinkerWrapper:
         return result._replace(
             last_host_node=result.best_match_node,
             host_hit_length=hit_tokens,
+            matched_prefix_len=total_hit,
             full_kv_hit_length=(
                 max(result.full_kv_hit_length, total_hit)
                 if req.bidir_prefix_len >= 0
@@ -759,12 +760,11 @@ class UnifiedCacheLinkerWrapper:
         # Mirrors the host-hit fields match_kv_cache sets.
         req.last_host_node = result.last_host_node
         req.host_hit_length = result.host_hit_length
+        req.matched_prefix_len = result.resolved_matched_prefix_len
         req.matched_window_host_hit_lengths = dict(result.window_host_hit_lengths)
         req.mamba_host_hit_length = result.mamba_host_hit_length
         max_len = req._compute_max_prefix_len(len(req.full_untruncated_fill_ids))
-        req.num_matched_prefix_tokens = min(
-            req.prefix_len + req.host_hit_length, max_len
-        )
+        req.num_matched_prefix_tokens = min(req.matched_prefix_len, max_len)
 
     def _is_attn_leader(self) -> bool:
         return all(
