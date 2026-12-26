@@ -714,20 +714,19 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         tokenizer.clone(),
                     );
                     if let Some((listener, service)) = grpc_server {
-                        let kv_event_relay = cfg
-                            .server_args
-                            .deployment_info
-                            .kv_event_relay
-                            .as_ref()
-                            .map(|relay| {
-                                api_server::grpc::kv_events::KvEventRelay::start(&relay.endpoint)
-                            });
+                        let relay_source = cfg.server_args.deployment_info.kv_event_relay.as_ref();
+                        let kv_event_relay = relay_source.map(|relay| {
+                            api_server::grpc::kv_events::KvEventRelay::start(&relay.endpoint)
+                        });
+                        let kv_snapshot_endpoint =
+                            relay_source.and_then(|relay| relay.snapshot_endpoint.clone());
                         tokio::join!(
                             http,
                             api_server::grpc::app::serve(
                                 listener,
                                 service,
                                 kv_event_relay,
+                                kv_snapshot_endpoint,
                                 core,
                                 shutdown_rx
                             )
@@ -1364,6 +1363,7 @@ mod tests {
                 kv_event_relay: Some(KvEventRelaySource {
                     endpoint: format!("ipc:///tmp/sglang-test-{}", uuid::Uuid::new_v4()),
                     block_size: 1,
+                    snapshot_endpoint: None,
                 }),
                 ..Default::default()
             },

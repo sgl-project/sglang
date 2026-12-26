@@ -793,6 +793,10 @@ pub struct KvEventSource {
 pub struct KvEventRelaySource {
     pub endpoint: String,
     pub block_size: u32,
+    /// The publisher's snapshot endpoint, which `GetKvSnapshot` forwards;
+    /// absent when the publisher serves no snapshots.
+    #[serde(default)]
+    pub snapshot_endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
