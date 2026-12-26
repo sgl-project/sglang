@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     local_row_range,
     pad_local_rows,
     sharded_cu_seqlens,
+    sharded_cu_seqlens_host,
     swiglu7_interleaved,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
@@ -148,6 +149,7 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         # Not layout.cu_seqlens: pad rows from an uneven split get their own varlen
         # segment so real tokens cannot attend to them.
         cu_seqlens, max_seqlen = sharded_cu_seqlens(plan=plan, device=streams.device)
+        cu_seqlens_host = sharded_cu_seqlens_host(plan=plan)
 
         for block in self.blocks:
             streams = block(
@@ -156,6 +158,7 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 modality_ids=modality_ids,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
+                cu_seqlens_host=cu_seqlens_host,
             )
 
         projected = self.post_adapter.project(streams.reshape(streams.shape[0], -1))
@@ -211,6 +214,7 @@ class Magi2PreviewBlock(nn.Module):
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         flat = streams.reshape(streams.shape[0], -1)
         # fp32 out: project() upcasts anyway, so bf16 here would round twice.
@@ -223,6 +227,7 @@ class Magi2PreviewBlock(nn.Module):
             modality_ids=modality_ids,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
         )
         streams = self.mhc_attn.mix_output(streams, attn_out, h_post, h_res)
 
@@ -344,6 +349,7 @@ class Magi2PreviewAttention(nn.Module):
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         normed = self.pre_norm(x, modality_ids)
         qkv = self.linear_qkv(normed, modality_ids)
@@ -364,7 +370,14 @@ class Magi2PreviewAttention(nn.Module):
         # FlashAttention requires q, k and v to share a dtype.
         q = q.to(v.dtype)
         k = k.to(v.dtype)
-        out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
+        out = self.attn(
+            q,
+            k,
+            v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
+        )
         out = out * torch.sigmoid(gate).unsqueeze(-1)
         out = out.reshape(tokens, self.num_heads * self.head_dim)
         return self.linear_proj(out, modality_ids)
@@ -653,6 +666,7 @@ class Magi2SinkAttention(nn.Module):
             # Copy on cast so odd-head bf16 slices get 4B-aligned storage for FA4.
             sinks=None if sinks is None else sinks.to(dtype=dtype, copy=True),
             window_size=self.window_size,
+            packed_trailing_padding=True,
         )
 
     def _pipeline_groups(self) -> int:
@@ -700,6 +714,7 @@ class Magi2SinkAttention(nn.Module):
         *,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
             _usp_input_all_to_all_packed_qkv,
@@ -719,6 +734,7 @@ class Magi2SinkAttention(nn.Module):
                     group_v,
                     cu_seqlens=cu_seqlens,
                     max_seqlen=max_seqlen,
+                    cu_seqlens_host=cu_seqlens_host,
                 )
 
             return ulysses_head_group_pipelined_attention(q, k, v, attend, groups)
@@ -734,6 +750,7 @@ class Magi2SinkAttention(nn.Module):
             v,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
         )
 
         if ulysses:
