@@ -18,7 +18,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
-from sglang.kernels.ops.diffusion import apply_matrix_rope, residual_gate_fp32
+from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_GELU,
+    KANDINSKY6_FUSED_OPS,
+    apply_matrix_rope,
+    can_use_linear_gelu,
+    fused_linear_gelu_tanh,
+    residual_gate_fp32,
+)
+from sglang.kernels.ops.diffusion.norm.kandinsky6_triton import (
+    can_use_kandinsky6_block_triton,
+    can_use_kandinsky6_head_rmsnorm_rope,
+    kandinsky6_gate_residual_and_layernorm_scale_shift_,
+    kandinsky6_head_rmsnorm_rope_,
+    kandinsky6_layernorm_scale_shift,
+)
+from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
+    get_fused_linear_gelu_zero_bias,
+)
 from sglang.multimodal_gen.configs.models.dits.kandinsky6 import (
     Kandinsky6ArchConfig,
     Kandinsky6VideoAudioConfig,
@@ -48,6 +65,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
+    is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
@@ -202,10 +220,12 @@ class Kandinsky6RoPE1D(nn.Module):
         pos = torch.arange(max_pos, dtype=freq.dtype)
         self.register_buffer("args", torch.outer(pos, freq), persistent=False)
 
-    def forward(self, pos: torch.Tensor) -> torch.Tensor:
+    def forward_cos_sin(self, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         args = self.args[pos]
-        cosine = torch.cos(args)
-        sine = torch.sin(args)
+        return torch.cos(args), torch.sin(args)
+
+    def forward(self, pos: torch.Tensor) -> torch.Tensor:
+        cosine, sine = self.forward_cos_sin(pos)
         rope = torch.stack([cosine, -sine, sine, cosine], dim=-1)
         rope = rope.view(*rope.shape[:-1], 2, 2)
         return rope.unsqueeze(-4)
@@ -263,6 +283,32 @@ class Kandinsky6RoPE3D(nn.Module):
         rope = rope.view(*rope.shape[:-1], 2, 2)
         return rope.unsqueeze(-4)
 
+    def forward_cos_sin(
+        self,
+        shape: tuple[int, int, int, int],
+        pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[torch.Tensor],
+        scale_factor: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, duration, height, width = shape
+        args_t = self.args_0[pos[0]] / scale_factor[0]
+        args_h = self.args_1[pos[1]] / scale_factor[1]
+        args_w = self.args_2[pos[2]] / scale_factor[2]
+        args = torch.cat(
+            [
+                args_t.view(1, duration, 1, 1, -1).expand(
+                    batch_size, -1, height, width, -1
+                ),
+                args_h.view(1, 1, height, 1, -1).expand(
+                    batch_size, duration, -1, width, -1
+                ),
+                args_w.view(1, 1, 1, width, -1).expand(
+                    batch_size, duration, height, -1, -1
+                ),
+            ],
+            dim=-1,
+        )
+        return torch.cos(args), torch.sin(args)
+
 
 class Kandinsky6Modulation(nn.Module):
     """AdaLN-style modulation generator: SiLU -> Linear (zero-initialized)."""
@@ -317,6 +363,24 @@ class Kandinsky6QKNorm(nn.RMSNorm):
             # storage; other widths retain their original reduction order
             return F.rms_norm(x, self.normalized_shape, self.weight.float(), self.eps)
         return super().forward(x)
+
+
+_FP32_EPS = float(torch.finfo(torch.float32).eps)
+
+
+def _qknorm_eps(norm: nn.RMSNorm) -> float:
+    return float(norm.eps) if norm.eps is not None else _FP32_EPS
+
+
+def _extract_cos_sin(
+    rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    if rope is None:
+        return None, None
+    if isinstance(rope, tuple):
+        return rope[0], rope[1]
+    # Legacy 2x2 matrix layout [B_r, S, 1, HALF_HD, 2, 2]: [[cos, -sin], [sin, cos]].
+    return rope[..., 0, 0].squeeze(-2), rope[..., 1, 0].squeeze(-2)
 
 
 class Kandinsky6Attention(nn.Module):
@@ -383,6 +447,7 @@ class Kandinsky6Attention(nn.Module):
             ),
             prefix=add_prefix("attention", prefix),
         )
+        KANDINSKY6_FUSED_OPS.mark(self)
 
     def forward(
         self,
@@ -408,22 +473,41 @@ class Kandinsky6Attention(nn.Module):
         key = key.reshape(*kv_shape, self.local_num_heads, -1)
         value = value.reshape(*kv_shape, self.local_num_heads, -1)
 
-        query_dtype, key_dtype = query.dtype, key.dtype
-        query = self.query_norm(query.float())
-        if rotary_emb is not None:
-            query = _apply_rotary(query, rotary_emb, query_dtype)
-        else:
-            query = query.to(query_dtype)
         kv_rope = (
             rotary_emb_kv
             if rotary_emb_kv is not None
             else (rotary_emb if encoder_hidden_states is None else None)
         )
-        key = self.key_norm(key.float())
-        if kv_rope is not None:
-            key = _apply_rotary(key, kv_rope, key_dtype)
+        if (
+            KANDINSKY6_FUSED_OPS.is_enabled(self)
+            and not torch.compiler.is_compiling()
+            and can_use_kandinsky6_head_rmsnorm_rope(query, self.query_norm.weight)
+            and can_use_kandinsky6_head_rmsnorm_rope(key, self.key_norm.weight)
+        ):
+            q_cos, q_sin = _extract_cos_sin(rotary_emb)
+            k_cos, k_sin = _extract_cos_sin(kv_rope)
+            kandinsky6_head_rmsnorm_rope_(
+                query,
+                self.query_norm.weight,
+                q_cos,
+                q_sin,
+                _qknorm_eps(self.query_norm),
+            )
+            kandinsky6_head_rmsnorm_rope_(
+                key, self.key_norm.weight, k_cos, k_sin, _qknorm_eps(self.key_norm)
+            )
         else:
-            key = key.to(key_dtype)
+            query_dtype, key_dtype = query.dtype, key.dtype
+            query = self.query_norm(query.float())
+            if rotary_emb is not None:
+                query = _apply_rotary(query, rotary_emb, query_dtype)
+            else:
+                query = query.to(query_dtype)
+            key = self.key_norm(key.float())
+            if kv_rope is not None:
+                key = _apply_rotary(key, kv_rope, key_dtype)
+            else:
+                key = key.to(key_dtype)
 
         if context_seq_len is not None:
             key = gather_seq(key, context_seq_len)
@@ -473,8 +557,23 @@ class Kandinsky6FeedForward(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("fc_out", prefix),
         )
+        FUSED_LINEAR_GELU.mark(self.mlp, "fc_in")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if FUSED_LINEAR_GELU.is_enabled(self.mlp) and can_use_linear_gelu(
+            self.mlp.fc_in, x
+        ):
+            fc_in = self.mlp.fc_in
+            bias = (
+                fc_in.bias
+                if fc_in.bias is not None
+                else get_fused_linear_gelu_zero_bias(
+                    x.device, x.dtype, fc_in.weight.shape[0]
+                )
+            )
+            x = fused_linear_gelu_tanh(x, fc_in.weight, bias)
+            x, _ = self.mlp.fc_out(x)
+            return x
         x, _ = self.mlp.fc_in(x)
         x = self.mlp.act(x)
         x, _ = self.mlp.fc_out(x)
@@ -613,6 +712,7 @@ class Kandinsky6TransformerBlock(nn.Module):
             prefix=add_prefix("feed_forward", prefix),
             quant_config=quant_config,
         )
+        KANDINSKY6_FUSED_OPS.mark(self)
 
 
 class Kandinsky6TransformerEncoderBlock(Kandinsky6TransformerBlock):
@@ -622,17 +722,36 @@ class Kandinsky6TransformerEncoderBlock(Kandinsky6TransformerBlock):
     skip_sequence_parallel = True
 
     def forward(
-        self, x: torch.Tensor, time_embed: torch.Tensor, rope: torch.Tensor
+        self,
+        x: torch.Tensor,
+        time_embed: torch.Tensor,
+        rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         self_attn_params, ff_params = torch.chunk(
             self.text_modulation(time_embed).unsqueeze(dim=1), 2, dim=-1
         )
         shift, scale, gate = torch.chunk(self_attn_params, 3, dim=-1)
+        ff_shift, ff_scale, ff_gate = torch.chunk(ff_params, 3, dim=-1)
+        if (
+            KANDINSKY6_FUSED_OPS.is_enabled(self)
+            and not torch.compiler.is_compiling()
+            and can_use_kandinsky6_block_triton(x)
+        ):
+            out = kandinsky6_layernorm_scale_shift(
+                x, shift, scale, self.self_attention_norm.eps
+            )
+            out = self.self_attention(out, rotary_emb=rope)
+            x = x.clone()
+            out = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                x, out, gate, ff_shift, ff_scale, self.feed_forward_norm.eps
+            )
+            out = self.feed_forward(out)
+            return residual_gate_fp32(x, out, ff_gate)
+
         out = _norm_scale_shift(self.self_attention_norm, x, shift, scale)
         out = self.self_attention(out, rotary_emb=rope)
         x = (x.float() + gate.float() * out.float()).type_as(x)
 
-        ff_shift, ff_scale, ff_gate = torch.chunk(ff_params, 3, dim=-1)
         out = _norm_scale_shift(self.feed_forward_norm, x, ff_shift, ff_scale)
         out = self.feed_forward(out)
         x = (x.float() + ff_gate.float() * out.float()).type_as(x)
@@ -650,16 +769,83 @@ class Kandinsky6TransformerDecoderBlock(Kandinsky6TransformerBlock):
         visual_embed: torch.Tensor,
         text_embed: torch.Tensor,
         time_embed: torch.Tensor,
-        rope: torch.Tensor | None,
+        rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
         attn_mask_meta: dict | None = None,
-    ) -> torch.Tensor:
-        self_attn_params, cross_attn_params, ff_params = torch.chunk(
-            self.visual_modulation(time_embed).unsqueeze(dim=1), 3, dim=-1
-        )
+        *,
+        pre_norm_sa: torch.Tensor | None = None,
+        precomputed_mod: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        next_sa_mod: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+        inplace_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if precomputed_mod is not None:
+            self_attn_params, cross_attn_params, ff_params = precomputed_mod
+        else:
+            self_attn_params, cross_attn_params, ff_params = torch.chunk(
+                self.visual_modulation(time_embed).unsqueeze(dim=1), 3, dim=-1
+            )
 
         self_shift, self_scale, self_gate = torch.chunk(self_attn_params, 3, dim=-1)
-        visual_out = _norm_scale_shift(
-            self.self_attention_norm, visual_embed, self_shift, self_scale
+        cross_shift, cross_scale, cross_gate = torch.chunk(cross_attn_params, 3, dim=-1)
+        ff_shift, ff_scale, ff_gate = torch.chunk(ff_params, 3, dim=-1)
+
+        if (
+            KANDINSKY6_FUSED_OPS.is_enabled(self)
+            and inplace_residual
+            and not torch.compiler.is_compiling()
+            and can_use_kandinsky6_block_triton(visual_embed)
+        ):
+            sa_in = (
+                pre_norm_sa
+                if pre_norm_sa is not None
+                else kandinsky6_layernorm_scale_shift(
+                    visual_embed,
+                    self_shift,
+                    self_scale,
+                    self.self_attention_norm.eps,
+                )
+            )
+            visual_out = self.self_attention(
+                sa_in,
+                rotary_emb=rope,
+                attn_mask_meta=attn_mask_meta,
+            )
+            ca_in = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                visual_embed,
+                visual_out,
+                self_gate,
+                cross_shift,
+                cross_scale,
+                self.cross_attention_norm.eps,
+            )
+            visual_out = self.cross_attention(ca_in, encoder_hidden_states=text_embed)
+            ff_in = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                visual_embed,
+                visual_out,
+                cross_gate,
+                ff_shift,
+                ff_scale,
+                self.feed_forward_norm.eps,
+            )
+            visual_out = self.feed_forward(ff_in)
+            if next_sa_mod is not None:
+                next_shift, next_scale, next_eps = next_sa_mod
+                next_pre_sa = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                    visual_embed,
+                    visual_out,
+                    ff_gate,
+                    next_shift,
+                    next_scale,
+                    next_eps,
+                )
+                return visual_embed, next_pre_sa
+            return residual_gate_fp32(visual_embed, visual_out, ff_gate)
+
+        visual_out = (
+            pre_norm_sa
+            if pre_norm_sa is not None
+            else _norm_scale_shift(
+                self.self_attention_norm, visual_embed, self_shift, self_scale
+            )
         )
         visual_out = self.self_attention(
             visual_out,
@@ -670,7 +856,6 @@ class Kandinsky6TransformerDecoderBlock(Kandinsky6TransformerBlock):
             visual_embed.float() + self_gate.float() * visual_out.float()
         ).type_as(visual_embed)
 
-        cross_shift, cross_scale, cross_gate = torch.chunk(cross_attn_params, 3, dim=-1)
         visual_out = _norm_scale_shift(
             self.cross_attention_norm, visual_embed, cross_shift, cross_scale
         )
@@ -679,7 +864,6 @@ class Kandinsky6TransformerDecoderBlock(Kandinsky6TransformerBlock):
             visual_embed.float() + cross_gate.float() * visual_out.float()
         ).type_as(visual_embed)
 
-        ff_shift, ff_scale, ff_gate = torch.chunk(ff_params, 3, dim=-1)
         visual_out = _norm_scale_shift(
             self.feed_forward_norm, visual_embed, ff_shift, ff_scale
         )
@@ -771,6 +955,7 @@ class Kandinsky6FusedTransformerDecoderBlock(nn.Module):
         self.fix_modulation = fix_modulation
         self.model_dim = model_dim
         self.model_dim_a = model_dim_a
+        KANDINSKY6_FUSED_OPS.mark(self)
 
     def forward(
         self,
@@ -779,57 +964,44 @@ class Kandinsky6FusedTransformerDecoderBlock(nn.Module):
         text_v: torch.Tensor,
         text_a: torch.Tensor,
         time_embed: tuple[torch.Tensor, torch.Tensor],
-        vis_rope: torch.Tensor | None,
-        aud_rope: torch.Tensor | None,
+        vis_rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+        aud_rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
         va_gate_scale: float = 1.0,
         av_gate_scale: float = 1.0,
         video_seq_len: int | None = None,
         video_attn_meta: dict | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        pre_norm_sa: tuple[torch.Tensor, torch.Tensor] | None = None,
+        precomputed_mod: (
+            tuple[
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            ]
+            | None
+        ) = None,
+        next_sa_mod: (
+            tuple[
+                tuple[torch.Tensor, torch.Tensor, float],
+                tuple[torch.Tensor, torch.Tensor, float],
+            ]
+            | None
+        ) = None,
+        inplace_residual: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]
+    ):
         t_v, t_a = time_embed
 
-        sa_p, ca_p, ff_p = torch.chunk(
-            self.videoT.visual_modulation(t_v).unsqueeze(dim=1), 3, dim=-1
-        )
-        shift, scale, gate = torch.chunk(sa_p, 3, dim=-1)
-        vis = residual_gate_fp32(
-            vis,
-            self.videoT.self_attention(
-                _norm_scale_shift(self.videoT.self_attention_norm, vis, shift, scale),
-                rotary_emb=vis_rope,
-                attn_mask_meta=video_attn_meta,
-            ),
-            gate,
-        )
-        shift, scale, gate_v = torch.chunk(ca_p, 3, dim=-1)
-        vis_pre_ca = _norm_scale_shift(
-            self.videoT.cross_attention_norm, vis, shift, scale
-        )
-        vis_out_t = self.videoT.cross_attention(
-            vis_pre_ca, encoder_hidden_states=text_v
-        )
-
-        sa_p, ca_p, ff_p_a = torch.chunk(
-            self.audioT.visual_modulation(t_a).unsqueeze(dim=1), 3, dim=-1
-        )
-        shift, scale, gate = torch.chunk(sa_p, 3, dim=-1)
-        aud = residual_gate_fp32(
-            aud,
-            self.audioT.self_attention(
-                _norm_scale_shift(self.audioT.self_attention_norm, aud, shift, scale),
-                rotary_emb=aud_rope,
-                skip_sequence_parallel=True,
-            ),
-            gate,
-        )
-        shift, scale, gate_a = torch.chunk(ca_p, 3, dim=-1)
-        aud_pre_ca = _norm_scale_shift(
-            self.audioT.cross_attention_norm, aud, shift, scale
-        )
-        aud_out_t = self.audioT.cross_attention(
-            aud_pre_ca, encoder_hidden_states=text_a
-        )
-        aud = residual_gate_fp32(aud, aud_out_t, gate_a)
+        if precomputed_mod is not None:
+            (sa_p, ca_p, ff_p), (sa_p_a, ca_p_a, ff_p_a) = precomputed_mod
+        else:
+            sa_p, ca_p, ff_p = torch.chunk(
+                self.videoT.visual_modulation(t_v).unsqueeze(dim=1), 3, dim=-1
+            )
+            sa_p_a, ca_p_a, ff_p_a = torch.chunk(
+                self.audioT.visual_modulation(t_a).unsqueeze(dim=1), 3, dim=-1
+            )
 
         t_va_mod = t_a if not self.fix_modulation else t_v
         t_av_mod = t_v if not self.fix_modulation else t_a
@@ -845,6 +1017,186 @@ class Kandinsky6FusedTransformerDecoderBlock(nn.Module):
         else:
             va_shift, va_scale, va_gate = torch.chunk(va_params, 3, dim=-1)
             av_shift, av_scale, av_gate = torch.chunk(av_params, 3, dim=-1)
+
+        if (
+            KANDINSKY6_FUSED_OPS.is_enabled(self)
+            and inplace_residual
+            and not torch.compiler.is_compiling()
+            and can_use_kandinsky6_block_triton(vis)
+            and can_use_kandinsky6_block_triton(aud)
+        ):
+            v_sa_shift, v_sa_scale, v_sa_gate = torch.chunk(sa_p, 3, dim=-1)
+            v_ca_shift, v_ca_scale, gate_v = torch.chunk(ca_p, 3, dim=-1)
+            v_ff_shift, v_ff_scale, v_ff_gate = torch.chunk(ff_p, 3, dim=-1)
+
+            a_sa_shift, a_sa_scale, a_sa_gate = torch.chunk(sa_p_a, 3, dim=-1)
+            a_ca_shift, a_ca_scale, gate_a = torch.chunk(ca_p_a, 3, dim=-1)
+            a_ff_shift, a_ff_scale, a_ff_gate = torch.chunk(ff_p_a, 3, dim=-1)
+
+            vis_sa_in = (
+                pre_norm_sa[0]
+                if pre_norm_sa is not None
+                else kandinsky6_layernorm_scale_shift(
+                    vis, v_sa_shift, v_sa_scale, self.videoT.self_attention_norm.eps
+                )
+            )
+            vis_sa_out = self.videoT.self_attention(
+                vis_sa_in,
+                rotary_emb=vis_rope,
+                attn_mask_meta=video_attn_meta,
+            )
+            vis_pre_ca = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                vis,
+                vis_sa_out,
+                v_sa_gate,
+                v_ca_shift,
+                v_ca_scale,
+                self.videoT.cross_attention_norm.eps,
+            )
+            vis_out_t = self.videoT.cross_attention(
+                vis_pre_ca, encoder_hidden_states=text_v
+            )
+            vis_for_va = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                vis,
+                vis_out_t,
+                gate_v,
+                va_shift,
+                va_scale,
+                self.va_normalization.eps,
+            )
+
+            aud_sa_in = (
+                pre_norm_sa[1]
+                if pre_norm_sa is not None
+                else kandinsky6_layernorm_scale_shift(
+                    aud, a_sa_shift, a_sa_scale, self.audioT.self_attention_norm.eps
+                )
+            )
+            aud_sa_out = self.audioT.self_attention(
+                aud_sa_in,
+                rotary_emb=aud_rope,
+                skip_sequence_parallel=True,
+            )
+            aud_pre_ca = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                aud,
+                aud_sa_out,
+                a_sa_gate,
+                a_ca_shift,
+                a_ca_scale,
+                self.audioT.cross_attention_norm.eps,
+            )
+            aud_out_t = self.audioT.cross_attention(
+                aud_pre_ca, encoder_hidden_states=text_a
+            )
+            aud_for_av = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                aud,
+                aud_out_t,
+                gate_a,
+                av_shift,
+                av_scale,
+                self.av_normalization.eps,
+            )
+
+            rq_v = vis_rope if self.ca_rope else None
+            rk_a = aud_rope if self.ca_rope else None
+            vis_from_aud = self.va_cross_attention(
+                vis_for_va,
+                encoder_hidden_states=aud_pre_ca,
+                rotary_emb=rq_v,
+                rotary_emb_kv=rk_a,
+            )
+            aud_from_vis = self.av_cross_attention(
+                aud_for_av,
+                encoder_hidden_states=vis_pre_ca,
+                rotary_emb=rk_a,
+                rotary_emb_kv=rq_v,
+                context_seq_len=video_seq_len,
+            )
+
+            vis_va_gate = va_gate if not self.cross_gates else av_gate
+            aud_av_gate = av_gate if not self.cross_gates else va_gate
+            vis_for_ff = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                vis,
+                vis_from_aud,
+                vis_va_gate,
+                v_ff_shift,
+                v_ff_scale,
+                self.videoT.feed_forward_norm.eps,
+                gate_scalar_mult=va_gate_scale,
+            )
+            aud_for_ff = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                aud,
+                aud_from_vis,
+                aud_av_gate,
+                a_ff_shift,
+                a_ff_scale,
+                self.audioT.feed_forward_norm.eps,
+                gate_scalar_mult=av_gate_scale,
+            )
+
+            vis_ff_out = self.videoT.feed_forward(vis_for_ff)
+            aud_ff_out = self.audioT.feed_forward(aud_for_ff)
+
+            if next_sa_mod is not None:
+                (nv_sh, nv_sc, nv_eps), (na_sh, na_sc, na_eps) = next_sa_mod
+                next_vis_sa = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                    vis, vis_ff_out, v_ff_gate, nv_sh, nv_sc, nv_eps
+                )
+                next_aud_sa = kandinsky6_gate_residual_and_layernorm_scale_shift_(
+                    aud, aud_ff_out, a_ff_gate, na_sh, na_sc, na_eps
+                )
+                return vis, aud, (next_vis_sa, next_aud_sa)
+
+            vis = residual_gate_fp32(vis, vis_ff_out, v_ff_gate)
+            aud = residual_gate_fp32(aud, aud_ff_out, a_ff_gate)
+            return vis, aud
+
+        shift, scale, gate = torch.chunk(sa_p, 3, dim=-1)
+        vis_sa_in = (
+            pre_norm_sa[0]
+            if pre_norm_sa is not None
+            else _norm_scale_shift(self.videoT.self_attention_norm, vis, shift, scale)
+        )
+        vis = residual_gate_fp32(
+            vis,
+            self.videoT.self_attention(
+                vis_sa_in,
+                rotary_emb=vis_rope,
+                attn_mask_meta=video_attn_meta,
+            ),
+            gate,
+        )
+        shift, scale, gate_v = torch.chunk(ca_p, 3, dim=-1)
+        vis_pre_ca = _norm_scale_shift(
+            self.videoT.cross_attention_norm, vis, shift, scale
+        )
+        vis_out_t = self.videoT.cross_attention(
+            vis_pre_ca, encoder_hidden_states=text_v
+        )
+
+        shift, scale, gate = torch.chunk(sa_p_a, 3, dim=-1)
+        aud_sa_in = (
+            pre_norm_sa[1]
+            if pre_norm_sa is not None
+            else _norm_scale_shift(self.audioT.self_attention_norm, aud, shift, scale)
+        )
+        aud = residual_gate_fp32(
+            aud,
+            self.audioT.self_attention(
+                aud_sa_in,
+                rotary_emb=aud_rope,
+                skip_sequence_parallel=True,
+            ),
+            gate,
+        )
+        shift, scale, gate_a = torch.chunk(ca_p_a, 3, dim=-1)
+        aud_pre_ca = _norm_scale_shift(
+            self.audioT.cross_attention_norm, aud, shift, scale
+        )
+        aud_out_t = self.audioT.cross_attention(
+            aud_pre_ca, encoder_hidden_states=text_a
+        )
+        aud = residual_gate_fp32(aud, aud_out_t, gate_a)
 
         vis = residual_gate_fp32(vis, vis_out_t, gate_v)
         vis_for_va = _apply_scale_shift(self.va_normalization, vis, va_scale, va_shift)
@@ -1074,7 +1426,21 @@ class Kandinsky6Transformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         rope_embeddings = self.get_submodule(f"{prefix}text_rope_embeddings")
         blocks = self.get_submodule(f"{prefix}text_transformer_blocks")
         # each text tower has its own head dimension and RoPE table
-        text_rope = rope_embeddings(text_rope_pos).unsqueeze(dim=0)
+        use_compact_rope = (
+            not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and te.is_cuda
+            and te.dtype in (torch.bfloat16, torch.float16)
+            and all(KANDINSKY6_FUSED_OPS.is_enabled(b) for b in blocks)
+        )
+        if use_compact_rope:
+            tc, ts = rope_embeddings.forward_cos_sin(text_rope_pos)
+            text_rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (
+                tc.unsqueeze(0).contiguous(),
+                ts.unsqueeze(0).contiguous(),
+            )
+        else:
+            text_rope = rope_embeddings(text_rope_pos).unsqueeze(dim=0)
         for block in blocks:
             te = block(te, tm, text_rope)
         return te, tm
@@ -1155,18 +1521,82 @@ class Kandinsky6Transformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             type_embed = self.visual_token_type_embeddings(visual_token_type_ids)
             visual_embed = visual_embed + type_embed[:, :, None, None, :]
         visual_shape = visual_embed.shape[:-1]
-        visual_rope = self.visual_rope_embeddings(
-            visual_shape, visual_rope_pos, scale_factor
-        ).flatten(1, 3)
         visual_embed, shard = shard_seq(visual_embed.flatten(1, 3))
-        visual_rope = shard_like(visual_rope, shard, pad_mode="repeat_last")
+        visual_embed = visual_embed.contiguous()
         attn_meta = tail_attn_meta(shard, visual_embed.shape[0], visual_embed.device)
 
+        inplace_ok = not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+        all_fused = (
+            inplace_ok
+            and can_use_kandinsky6_block_triton(visual_embed)
+            and len(self.visual_transformer_blocks) > 0
+            and all(
+                KANDINSKY6_FUSED_OPS.is_enabled(b)
+                for b in self.visual_transformer_blocks
+            )
+        )
+        if all_fused:
+            vc, vs = self.visual_rope_embeddings.forward_cos_sin(
+                visual_shape, visual_rope_pos, scale_factor
+            )
+            vc = shard_like(
+                vc.flatten(1, 3), shard, pad_mode="repeat_last"
+            ).contiguous()
+            vs = shard_like(
+                vs.flatten(1, 3), shard, pad_mode="repeat_last"
+            ).contiguous()
+            visual_rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (vc, vs)
+        else:
+            visual_rope = self.visual_rope_embeddings(
+                visual_shape, visual_rope_pos, scale_factor
+            ).flatten(1, 3)
+            visual_rope = shard_like(visual_rope, shard, pad_mode="repeat_last")
+
+        fuse_cross_block = (
+            all_fused
+            and len(self.visual_transformer_blocks) > 1
+            and not is_layerwise_offloaded_module(self)
+        )
+
         if both:
-            audio_embed = self.audio_embeddings(hidden_states_audio)
-            audio_rope = self.audio_rope_embeddings(audio_rope_pos).unsqueeze(dim=0)
-            for block in self.visual_transformer_blocks:
-                visual_embed, audio_embed = block(
+            audio_embed = self.audio_embeddings(hidden_states_audio).contiguous()
+            if all_fused and can_use_kandinsky6_block_triton(audio_embed):
+                ac, as_ = self.audio_rope_embeddings.forward_cos_sin(audio_rope_pos)
+                audio_rope: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (
+                    ac.unsqueeze(0).contiguous(),
+                    as_.unsqueeze(0).contiguous(),
+                )
+            else:
+                audio_rope = self.audio_rope_embeddings(audio_rope_pos).unsqueeze(dim=0)
+                fuse_cross_block = False
+
+            pre_norm_sa: tuple[torch.Tensor, torch.Tensor] | None = None
+            precomputed_mod = None
+            num_blocks = len(self.visual_transformer_blocks)
+            for blk_idx, block in enumerate(self.visual_transformer_blocks):
+                next_sa_mod = None
+                next_mod = None
+                if fuse_cross_block and blk_idx + 1 < num_blocks:
+                    next_blk = self.visual_transformer_blocks[blk_idx + 1]
+                    nv_mod = torch.chunk(
+                        next_blk.videoT.visual_modulation(video_tm).unsqueeze(dim=1),
+                        3,
+                        dim=-1,
+                    )
+                    na_mod = torch.chunk(
+                        next_blk.audioT.visual_modulation(audio_tm).unsqueeze(dim=1),
+                        3,
+                        dim=-1,
+                    )
+                    nv_sh, nv_sc, _ = torch.chunk(nv_mod[0], 3, dim=-1)
+                    na_sh, na_sc, _ = torch.chunk(na_mod[0], 3, dim=-1)
+                    next_sa_mod = (
+                        (nv_sh, nv_sc, next_blk.videoT.self_attention_norm.eps),
+                        (na_sh, na_sc, next_blk.audioT.self_attention_norm.eps),
+                    )
+                    next_mod = (nv_mod, na_mod)
+
+                blk_out = block(
                     visual_embed,
                     audio_embed,
                     video_te,
@@ -1178,12 +1608,54 @@ class Kandinsky6Transformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                     av_gate_scale,
                     video_seq_len=shard.orig_len,
                     video_attn_meta=attn_meta,
+                    pre_norm_sa=pre_norm_sa,
+                    precomputed_mod=precomputed_mod,
+                    next_sa_mod=next_sa_mod,
+                    inplace_residual=inplace_ok,
                 )
+                if len(blk_out) == 3:
+                    visual_embed, audio_embed, pre_norm_sa = blk_out
+                    precomputed_mod = next_mod
+                else:
+                    visual_embed, audio_embed = blk_out
+                    pre_norm_sa = None
+                    precomputed_mod = None
         else:
-            for block in self.visual_transformer_blocks:
-                visual_embed = block(
-                    visual_embed, video_te, video_tm, visual_rope, attn_meta
+            pre_norm_sa_v: torch.Tensor | None = None
+            precomputed_mod_v = None
+            num_blocks = len(self.visual_transformer_blocks)
+            for blk_idx, block in enumerate(self.visual_transformer_blocks):
+                next_sa_mod_v = None
+                next_mod_v = None
+                if fuse_cross_block and blk_idx + 1 < num_blocks:
+                    next_blk = self.visual_transformer_blocks[blk_idx + 1]
+                    nv_mod = torch.chunk(
+                        next_blk.visual_modulation(video_tm).unsqueeze(dim=1),
+                        3,
+                        dim=-1,
+                    )
+                    nv_sh, nv_sc, _ = torch.chunk(nv_mod[0], 3, dim=-1)
+                    next_sa_mod_v = (nv_sh, nv_sc, next_blk.self_attention_norm.eps)
+                    next_mod_v = nv_mod
+
+                blk_out_v = block(
+                    visual_embed,
+                    video_te,
+                    video_tm,
+                    visual_rope,
+                    attn_meta,
+                    pre_norm_sa=pre_norm_sa_v,
+                    precomputed_mod=precomputed_mod_v,
+                    next_sa_mod=next_sa_mod_v,
+                    inplace_residual=inplace_ok,
                 )
+                if isinstance(blk_out_v, tuple):
+                    visual_embed, pre_norm_sa_v = blk_out_v
+                    precomputed_mod_v = next_mod_v
+                else:
+                    visual_embed = blk_out_v
+                    pre_norm_sa_v = None
+                    precomputed_mod_v = None
 
         visual_embed = gather_seq(visual_embed, shard.orig_len).reshape(
             *visual_shape, -1

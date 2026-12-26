@@ -206,6 +206,7 @@ class Kandinsky6DenoisingStage(DenoisingStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        self._maybe_toggle_quality_fusions(batch)
         with self._offload_for_torch_compile_warmup(batch):
             return self._run_joint_denoise_loop(batch, server_args)
 
