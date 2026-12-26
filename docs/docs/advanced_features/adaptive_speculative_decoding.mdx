@@ -211,6 +211,16 @@ The config file is optional. When provided, each integer BS-slot key must specif
       <td><code>10</code></td>
       <td>Number of verify batches to observe before switching</td>
     </tr>
+    <tr>
+      <td><code>zero_step_backoff_factor</code></td>
+      <td><code>2</code></td>
+      <td>Exponential backoff multiplier applied to the wait interval after consecutive failed probes out of <code>step=0</code>. Set to <code>1</code> to disable backoff</td>
+    </tr>
+    <tr>
+      <td><code>zero_step_max_backoff_intervals</code></td>
+      <td><code>16</code></td>
+      <td>Maximum number of <code>update_interval</code> cycles to wait at <code>step=0</code> between probes</td>
+    </tr>
   </tbody>
 </table>
 
