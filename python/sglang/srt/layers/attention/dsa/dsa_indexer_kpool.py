@@ -94,6 +94,13 @@ _H26_DSA_SCHED = os.environ.get("SGLANG_OPT_H26_DSA_SCHED", "0").strip() not in 
 # before fused_a, instead of after the q/kv norms: 1 = head gate + compress gate, 2 = also wk -> k_norm.
 _H26_ABSORB_AFTER_WQB = os.environ.get("SGLANG_OPT_H26_ABSORB_AFTER_WQB", "0").strip() not in ("", "0")
 _H26_PRELAUNCH = int(os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0") or 0) if _H26_DSA_SCHED else 0
+# SGLANG_OPT_H87_NEXTN_LOGITS: score a request's verify / draft-extend rows as one next_n query of deep_gemm's
+# paged-MQA logits (q [B, n, H, D], 2D context lens = each row's own pooled length, the request's block-table row)
+# instead of n one-row requests: DeepGEMM then streams the pooled index K once per 4-row Q block (2x for n = 6)
+# instead of once per row (6x). Same kernel, same per-logit MMA column and reduction: bit-identical logits
+# (kb-h87 bench_nn, 0 mismatches 32k-576k, B1/B2). Faster from ~100k context (-2.0 us/call at 400k, -4.0 at 576k),
+# +0.6 at 32k (fewer work items).
+_H87_NEXTN = os.environ.get("SGLANG_OPT_H87_NEXTN_LOGITS", "0").strip() not in ("", "0")
 # SGLANG_OPT_H26_KPOOL_PAR=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
 
 
@@ -1096,7 +1103,36 @@ class IndexerKPool(MultiPlatformOp):
             dec=dec,
             page_table_1=page_table_1,
             topk_offsets=topk_offsets,
+            nn=self._h87_nextn_layout(forward_batch, metadata, dec) if _H87_NEXTN else None,
         )
+
+    def _h87_nextn_layout(self, forward_batch: ForwardBatch, metadata: BaseIndexerMetadata, dec) -> Optional[tuple]:
+        """(next_n, 2D pooled context lens [B, n], block table [B, n * W] whose row b starts with request b's
+        table, schedule metadata) for SGLANG_OPT_H87_NEXTN_LOGITS, or None when the rows are not B x n."""
+        if not (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            return None
+        plan = metadata.attn_metadata.kpool_write_plan
+        if plan is None or plan.pool_seqlens_per_q is None:
+            return None
+        next_n = int(plan.num_draft_tokens)
+        pool_seqlens, _, pool_block_tables, _, _ = dec
+        n_real = pool_seqlens.shape[0]
+        if (
+            next_n <= 1
+            or n_real % next_n != 0
+            or pool_block_tables.shape[0] < n_real
+            or not pool_block_tables.is_contiguous()
+            or not pool_seqlens.is_contiguous()
+        ):
+            return None
+        bs = n_real // next_n
+        cl2 = pool_seqlens.view(bs, next_n)
+        bt2 = pool_block_tables[:n_real].view(bs, -1)
+        md2 = deep_gemm.get_paged_mqa_logits_metadata(cl2.clamp(min=1), 64, self.sm_count)
+        return (next_n, cl2, bt2, md2)
 
     def _h26_meta_ok(self, device: torch.device) -> bool:
         # same predicate as _get_topk_paged's deep_gemm branch (tilelang only on arch 9 off 32/64 heads)
@@ -1267,16 +1303,30 @@ class IndexerKPool(MultiPlatformOp):
             topk_v2_plan,
         ) = pre["dec"]
         pool_max_seq_len = pool_block_tables.shape[1] * 64
-        logits = deep_gemm.fp8_paged_mqa_logits(
-            q_fp8.unsqueeze(1),
-            kv_cache_fp8,
-            weights,
-            pool_context_lens,
-            pool_block_tables,
-            pool_schedule_metadata,
-            pool_max_seq_len,
-            clean_logits=False,
-        )
+        nn = pre.get("nn")
+        if nn is not None and q_fp8.shape[0] == nn[1].numel() and q_fp8.is_contiguous():
+            next_n, cl2, bt2, md2 = nn
+            logits = deep_gemm.fp8_paged_mqa_logits(
+                q_fp8.view(cl2.shape[0], next_n, q_fp8.shape[1], q_fp8.shape[2]),
+                kv_cache_fp8,
+                weights,
+                cl2,
+                bt2,
+                md2,
+                pool_max_seq_len,
+                clean_logits=False,
+            )
+        else:
+            logits = deep_gemm.fp8_paged_mqa_logits(
+                q_fp8.unsqueeze(1),
+                kv_cache_fp8,
+                weights,
+                pool_context_lens,
+                pool_block_tables,
+                pool_schedule_metadata,
+                pool_max_seq_len,
+                clean_logits=False,
+            )
         return self._topk_from_kpool_logits(
             logits=logits,
             pool_lens=pool_seqlens,
