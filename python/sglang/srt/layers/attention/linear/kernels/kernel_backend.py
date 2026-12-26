@@ -39,6 +39,10 @@ class LinearAttnKernelBase(ABC):
     # pool's own slot pitch, so an envelope-strided pool needs no packed copy.
     extend_honors_slot_pitch: bool = False
 
+    # True when extend() is the Blackwell CuTeDSL GDN kernel capturable inside
+    # breakable prefill CUDA graphs on static GDNPrefillGraphMetadata tables.
+    supports_cutedsl_prefill_graph: bool = False
+
     @abstractmethod
     def decode(
         self,

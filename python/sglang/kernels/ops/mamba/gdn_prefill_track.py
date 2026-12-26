@@ -14,6 +14,8 @@ Every tracked row also snapshots its conv window: the ``STATE_LEN`` raw
 pre-conv input rows ending at the tracked boundary.
 """
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -150,4 +152,107 @@ def gdn_track_ssm_state(
         h.stride(0),
         numel,
         BLOCK=block,
+    )
+
+
+@triton.jit
+def _gdn_zero_padding_tail_kernel(
+    x_ptr,
+    num_logical_tokens_ptr,
+    num_tokens,
+    row_elems,
+    stride_t,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    num_logical = tl.load(num_logical_tokens_ptr)
+    t_start = tl.program_id(0) * BLOCK_T
+    if t_start + BLOCK_T <= num_logical:
+        return
+    offs_t = t_start + tl.arange(0, BLOCK_T)
+    mask_t = (offs_t >= num_logical) & (offs_t < num_tokens)
+    zeros = tl.zeros((BLOCK_T, BLOCK_D), dtype=x_ptr.dtype.element_ty)
+    for d_start in range(0, row_elems, BLOCK_D):
+        offs_d = d_start + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < row_elems
+        ptrs = x_ptr + offs_t[:, None].to(tl.int64) * stride_t + offs_d[None, :]
+        tl.store(ptrs, zeros, mask=mask_t[:, None] & mask_d[None, :])
+
+
+@triton.jit
+def _gdn_zero_padding_window_kernel(
+    x_ptr,
+    num_logical_tokens_ptr,
+    num_tokens,
+    max_rows,
+    row_elems,
+    stride_t,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    num_logical = tl.load(num_logical_tokens_ptr)
+    if num_logical <= 0 or num_logical >= num_tokens:
+        return
+    t_rel = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    offs_t = num_logical + t_rel
+    mask_t = (t_rel < max_rows) & (offs_t < num_tokens)
+    offs_d = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_d = offs_d < row_elems
+    zeros = tl.zeros((BLOCK_T, BLOCK_D), dtype=x_ptr.dtype.element_ty)
+    ptrs = x_ptr + offs_t[:, None].to(tl.int64) * stride_t + offs_d[None, :]
+    tl.store(ptrs, zeros, mask=mask_t[:, None] & mask_d[None, :])
+
+
+def gdn_zero_padding_tail(
+    x: torch.Tensor,
+    num_logical_tokens: torch.Tensor,
+    *,
+    max_rows: Optional[int] = None,
+) -> None:
+    """Zero padded rows starting at ``num_logical_tokens[0]`` of ``x`` in place.
+
+    When ``max_rows`` is None, clears the full tail
+    ``[num_logical_tokens[0] : x.shape[0]]`` (including all rows when
+    ``num_logical_tokens[0] == 0``). When ``max_rows`` is given, clears at most
+    ``max_rows`` rows past ``num_logical_tokens[0]`` and skips the clear
+    entirely when ``num_logical_tokens[0] == 0`` (idle DP rank) or the bucket
+    is full.
+    """
+    num_tokens = x.shape[0]
+    if num_tokens == 0 or (max_rows is not None and max_rows <= 0):
+        return
+    x_2d = x.view(num_tokens, -1)
+    assert x_2d.stride(1) == 1, "inner dimensions must be contiguous"
+    if not x.is_cuda:
+        n = int(num_logical_tokens.item())
+        if max_rows is not None:
+            if 0 < n < num_tokens:
+                x_2d[n : min(num_tokens, n + max_rows)].zero_()
+        elif n < num_tokens:
+            x_2d[n:].zero_()
+        return
+    block_d = 1024
+    if max_rows is not None:
+        block_t = 8
+        grid = (triton.cdiv(max_rows, block_t), triton.cdiv(x_2d.shape[1], block_d))
+        _gdn_zero_padding_window_kernel[grid](
+            x_2d,
+            num_logical_tokens,
+            num_tokens,
+            max_rows,
+            x_2d.shape[1],
+            x_2d.stride(0),
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+        )
+        return
+    block_t = 64
+    _gdn_zero_padding_tail_kernel[(triton.cdiv(num_tokens, block_t),)](
+        x_2d,
+        num_logical_tokens,
+        num_tokens,
+        x_2d.shape[1],
+        x_2d.stride(0),
+        BLOCK_T=block_t,
+        BLOCK_D=block_d,
     )

@@ -464,6 +464,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _backend_vote_prefill_cuda_graph = None
     _backend_prefill_graph_replay_matches_eager = None
     _captured_attn_metadata_max_bs: Optional[int] = None
+    _logged_captured_attn_max_bs_fallback: bool = False
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
@@ -1680,6 +1681,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._captured_attn_metadata_max_bs is not None
             and batch_size > self._captured_attn_metadata_max_bs
         ):
+            if not self._logged_captured_attn_max_bs_fallback:
+                self._logged_captured_attn_max_bs_fallback = True
+                logger.info(
+                    "Prefill batch size %d exceeds captured linear/attention graph "
+                    "sequence cap (%d); running prefill step eagerly "
+                    "(raise SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS or "
+                    "SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS to capture larger batches).",
+                    batch_size,
+                    self._captured_attn_metadata_max_bs,
+                )
             return False
         # LoRA replays need prepare_lora_batch's static metadata. lora_manager
         # keeps LoRA prefill eager on every rank under dp attention, so the
