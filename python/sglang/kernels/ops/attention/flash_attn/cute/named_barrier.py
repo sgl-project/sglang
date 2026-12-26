@@ -19,6 +19,10 @@ class NamedBarrierFwd(enum.IntEnum):
     DequantV1 = enum.auto()
     DequantVFull = enum.auto()
     NarrowQ = enum.auto()
+    # SM90 FP8-KV hdim-512 decode (flash_fwd_decode_sm90): the compute warpgroup's
+    # per-head softmax statistics and its P^T store.
+    DecodeStats = enum.auto()
+    DecodePReady = enum.auto()
 
 
 class NamedBarrierFwdSm100(enum.IntEnum):

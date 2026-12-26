@@ -1601,7 +1601,7 @@ def _gemma4_fp8_kv_inputs(lengths, q_len, page_size, seed, dim=512):
     )
 
 
-def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=()):
+def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=(), return_lse=False):
     """fp32 causal (optionally sliding-window) attention over the dequantized
     cache, chunked over queries. q_lens is one length for every request or one
     per request; images lists (begin, end) key ranges of request 0 whose
@@ -1614,6 +1614,7 @@ def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=()):
     if isinstance(q_lens, int):
         q_lens = [q_lens] * len(lengths)
     outs = []
+    lses = []
     q_start = 0
     for b, (length, q_len) in enumerate(zip(lengths, q_lens)):
         # Gather as bytes: advanced indexing has no fp8 kernel.
@@ -1641,6 +1642,10 @@ def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=()):
                 mask &= keys[None, :] >= rows[:, None] - window
             scores.masked_fill_(~mask[None], -torch.inf)
             outs.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), vb))
+            if return_lse:
+                lses.append(scores.logsumexp(-1))
+    if return_lse:
+        return torch.cat(outs), torch.cat(lses, dim=1)
     return torch.cat(outs)
 
 
@@ -1768,6 +1773,32 @@ class TestFlashAttention4SM90(CustomTestCase):
                         images=images,
                     )
                     torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+
+    def test_fp8_kv_cache_decode_page_edges(self):
+        """Check the V transpose and per-head reductions across partial pages and empty splits."""
+        lengths = (0, 1, 63, 64, 65, 127, 128, 129)
+        inputs = _gemma4_fp8_kv_inputs(lengths, 1, 64, seed=7)
+        ref, lse_ref = _fp8_kv_reference(inputs, 1, return_lse=True)
+        for splits in (1, 3):
+            with self.subTest(splits=splits):
+                out, lse, *_ = _flash_attn_fwd(
+                    inputs["q"],
+                    inputs["k"],
+                    inputs["v"],
+                    cu_seqlens_q=inputs["cu_seqlens_q"],
+                    seqused_k=inputs["cache_seqlens"],
+                    max_seqlen_q=1,
+                    page_table=inputs["page_table"],
+                    softmax_scale=1.0,
+                    causal=True,
+                    scales=TensorwiseScales(
+                        k=inputs["k_descale"], v=inputs["v_descale"]
+                    ),
+                    num_splits=splits,
+                    return_lse=True,
+                )
+                torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+                torch.testing.assert_close(lse, lse_ref, atol=0.01, rtol=0)
 
     def test_fp8_kv_cache_decode_replays_in_cuda_graph(self):
         """A captured FP8-KV decode reads the cache and descales afresh on replay."""
