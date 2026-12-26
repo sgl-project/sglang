@@ -291,6 +291,43 @@ def parse_arguments(
         return json_value, False
 
 
+class _CallEndScanner:
+    """Track an ambiguous call closer until its argument closes or a new call starts."""
+
+    _TAGS = re.compile(r"</?(?:arg_value|tool_call)>")
+
+    def __init__(self, start: int):
+        self.pos = start
+        self.in_value = False
+        self.pending: Optional[int] = None
+        self.next_call = False
+
+    def scan(self, text: str, *, final: bool) -> Optional[int]:
+        for tag in self._TAGS.finditer(text, self.pos):
+            self.pos = tag.end()
+            token = tag.group()
+            if self.next_call and token in ("<arg_value>", "</tool_call>"):
+                return self.pending
+            if token == "<arg_value>":
+                self.in_value = True
+            elif token == _ARG_VALUE_END_TAG:
+                self.in_value = False
+                self.pending = None
+                self.next_call = False
+            elif token == "</tool_call>":
+                if not self.in_value:
+                    return tag.start()
+                if self.pending is None:
+                    self.pending = tag.start()
+            elif self.pending is not None:
+                # A literal pair of call tags can itself be part of a value.
+                self.next_call = True
+
+        # Revisit only the suffix that could be a split tag.
+        self.pos = max(self.pos, len(text) - len(_ARG_VALUE_END_TAG) + 1)
+        return self.pending if final else None
+
+
 class Glm4MoeDetector(BaseFormatDetector):
     """
     Detector for GLM-4.5 and GLM-4.6 models.
@@ -314,8 +351,6 @@ class Glm4MoeDetector(BaseFormatDetector):
         r"\A(?:(?!<tool_call>).)*<tool_call>(.*?)(?:\\n|\n)(.*?)(</tool_call>|$)",
         re.DOTALL,
     )
-    _VALUE_BOUNDARY = re.compile(r"</arg_value>|<tool_call>")
-    _ARG_OR_CALL_END_PATTERN = re.compile(r"<arg_value>|</tool_call>")
 
     def __init__(self):
         super().__init__()
@@ -334,66 +369,31 @@ class Glm4MoeDetector(BaseFormatDetector):
         self.current_tool_name_sent = False
         self._streamed_raw_length = 0
         self._open_call: Optional[Tuple[str, int]] = None
-        self._end_scan_pos = 0
         self._reset_streaming_state()
 
-    def _scan_call_end(
-        self, text: str, pos: int, in_value: bool
-    ) -> Tuple[int, bool, bool]:
-        """Return the closing tag offset or a resume position for the next chunk."""
-        while True:
-            if in_value:
-                boundary = self._VALUE_BOUNDARY.search(text, pos)
-                if boundary is None:
-                    resume = max(pos, len(text) - len(_ARG_VALUE_END_TAG) + 1)
-                    return resume, True, False
-                pos = boundary.end()
-                if boundary.group() == self.bot_token:
-                    # Recover at adjacent calls when the model omitted </arg_value>.
-                    end = boundary.start()
-                    while end and text[end - 1].isspace():
-                        end -= 1
-                    if text.endswith(self.eot_token, 0, end):
-                        return end - len(self.eot_token), False, True
-                    continue
-                in_value = False
-            tag = self._ARG_OR_CALL_END_PATTERN.search(text, pos)
-            if tag is None:
-                # Keep a partial <arg_value> or </tool_call> across chunks.
-                return max(pos, len(text) - len(self.eot_token) + 1), False, False
-            if tag.group() == self.eot_token:
-                return tag.start(), False, True
-            pos = tag.end()
-            in_value = True
-
-    def _match_tool_call(self, text: str) -> Optional[Tuple[str, str, str, int]]:
-        """Match the call without treating a closing tag in a value as markup.
-
-        While the call is open, text only grows at the end, so the name and args
-        start stay put and only the new tail needs scanning for the closer.
-        Rescanning the whole buffer every chunk is O(n^2) for a long arg.
-        """
+    def _match_tool_call(
+        self, text: str, *, final: bool
+    ) -> Optional[Tuple[str, str, str, int]]:
         if self._open_call is None:
             match = self._STREAMING_PARTIAL_PATTERN.search(text)
             if match is None:
                 return None
             self._open_call = match.group(1), match.start(2)
-            self._end_scan_pos = match.start(2)
-            self._in_arg_value = False
+            self._scanner = _CallEndScanner(match.start(2))
         func_name_raw, args_start = self._open_call
-        self._end_scan_pos, self._in_arg_value, closed = self._scan_call_end(
-            text, self._end_scan_pos, self._in_arg_value
-        )
-        if not closed:
-            return func_name_raw, text[args_start:], "", len(text)
+        end = self._scanner.scan(text, final=final)
+        if end is None:
+            # Never emit a possible closer before its role is known.
+            stop = self._scanner.pending
+            if stop is None:
+                stop = len(text) - self._ends_with_partial_token(text, self.eot_token)
+            return func_name_raw, text[args_start:stop], "", len(text)
         self._open_call = None
-        end = self._end_scan_pos
-        return (
-            func_name_raw,
-            text[args_start:end],
-            self.eot_token,
-            end + len(self.eot_token),
-        )
+        args = text[args_start:end]
+        if self._scanner.in_value:
+            # The value may already be partially streamed. Finish its JSON first.
+            args += _ARG_VALUE_END_TAG
+        return func_name_raw, args, self.eot_token, end + len(self.eot_token)
 
     def _reset_streaming_state(self) -> None:
         """Reset the streaming state machine for a new tool call."""
@@ -416,10 +416,9 @@ class Glm4MoeDetector(BaseFormatDetector):
         """Yield call boundaries, including an unfinished final call with no end."""
         start = text.find(self.bot_token)
         while start != -1:
-            end, _, closed = self._scan_call_end(
-                text, start + len(self.bot_token), False
-            )
-            if not closed:
+            scanner = _CallEndScanner(start + len(self.bot_token))
+            end = scanner.scan(text, final=True)
+            if end is None:
                 yield start, None
                 return
             end += len(self.eot_token)
@@ -692,6 +691,20 @@ class Glm4MoeDetector(BaseFormatDetector):
         Outputs JSON increments immediately as XML data arrives.
         """
         self._buffer += new_text
+        return self._parse_buffer(tools, final=False)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        result = StreamingParseResult()
+        while self.bot_token in self._buffer:
+            previous = len(self._buffer)
+            chunk = self._parse_buffer(tools, final=True)
+            result.normal_text += chunk.normal_text
+            result.calls.extend(chunk.calls)
+            if len(self._buffer) >= previous:
+                break
+        return result
+
+    def _parse_buffer(self, tools: List[Tool], *, final: bool) -> StreamingParseResult:
         current_text = self._buffer
 
         # Check if we have a tool call
@@ -722,7 +735,7 @@ class Glm4MoeDetector(BaseFormatDetector):
         calls: list[ToolCallItem] = []
         try:
             # Try to match a partial or complete tool call
-            partial_match = self._match_tool_call(current_text)
+            partial_match = self._match_tool_call(current_text, final=final)
             if partial_match:
                 func_name_raw, func_args_raw, is_tool_end, match_end = partial_match
 

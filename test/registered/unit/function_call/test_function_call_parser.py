@@ -2765,19 +2765,43 @@ class TestGlm4MoeDetector(CustomTestCase):
 
     def test_unclosed_value_does_not_absorb_next_call(self):
         """An incomplete value must not mix arguments from separate calls."""
-        text = (
+        first = (
             "<tool_call>get_weather\n"
             "<arg_key>city</arg_key><arg_value>Beijing</arg_value>\n"
-            "<arg_key>date</arg_key><arg_value>unfinished\n</tool_call>\n"
+            "<arg_key>date</arg_key><arg_value>unfinished\n</tool_call>"
+        )
+        second = (
             "<tool_call>get_weather\n"
             "<arg_key>city</arg_key><arg_value>Shanghai</arg_value>\n"
             "<arg_key>date</arg_key><arg_value>2024-06-27</arg_value>\n</tool_call>"
         )
-        result = self.detector.detect_and_parse(text, self.tools)
-        self.assertEqual(
-            [json.loads(call.parameters) for call in result.calls],
-            [{"city": "Beijing"}, {"city": "Shanghai", "date": "2024-06-27"}],
-        )
+        for tail in ("", "\n" + second, "\nThen\n" + second):
+            with self.subTest(tail=tail):
+                result = self.detector.detect_and_parse(first + tail, self.tools)
+                expected = [{"city": "Beijing"}]
+                if tail:
+                    expected.append({"city": "Shanghai", "date": "2024-06-27"})
+                self.assertEqual(
+                    [json.loads(call.parameters) for call in result.calls], expected
+                )
+
+    def test_unclosed_number_at_stream_end(self):
+        """A call closer after a number must not leak into streamed JSON."""
+        tools = [
+            function_tool(
+                name="count",
+                parameters={"type": "object", "properties": {"n": {"type": "number"}}},
+            )
+        ]
+        text = "<tool_call>count\n<arg_key>n</arg_key><arg_value>2\n</tool_call>"
+        for name in ("glm", "ling3"):
+            with self.subTest(name=name):
+                parser = FunctionCallParser(tools, name)
+                calls = [c for char in text for c in parser.parse_stream_chunk(char)[1]]
+                calls.extend(parser.parse_stream_end()[1])
+                self.assertEqual(
+                    json.loads("".join(c.parameters for c in calls)), {"n": 2}
+                )
 
     def test_call_end_tag_inside_string_argument(self):
         """A literal closing tag in a value must not drop it or the next argument."""
