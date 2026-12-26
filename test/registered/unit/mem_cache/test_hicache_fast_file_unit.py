@@ -796,5 +796,300 @@ class TestMetadataCacheIntegration(FastFileTestBase):
             self.assertTrue(b.set("k1", _t(50)))
 
 
+class TestEvictionConcurrencyRaces(FastFileTestBase):
+    @staticmethod
+    def _disk_bytes(backend) -> int:
+        total = 0
+        for entry in os.scandir(backend.file_path):
+            if entry.name.endswith(".bin") and entry.is_file(follow_symlinks=False):
+                total += entry.stat(follow_symlinks=False).st_size
+        return total
+
+    @staticmethod
+    def _distinct_stripe_key(backend, existing_suffixed: str) -> str:
+        existing_lock = backend._write_lock_for(existing_suffixed)
+        for i in range(1000):
+            candidate = f"other_{i}"
+            if (
+                backend._write_lock_for(backend._get_suffixed_key(candidate))
+                is not existing_lock
+            ):
+                return candidate
+        raise AssertionError("Failed to find a key on a distinct write-lock stripe")
+
+    def test_duplicate_write_racing_with_foreground_eviction_republishes_cleanly(self):
+        b = self.make_backend(
+            max_size="64",
+            evict_high_watermark=1.0,
+            evict_low_watermark=1.0,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        self.assertTrue(b.set("a", _t(64, fill=7)))
+        suffixed_a = b._get_suffixed_key("a")
+        key_b = self._distinct_stripe_key(b, suffixed_a)
+
+        entered_touch = threading.Event()
+        release_touch = threading.Event()
+        original_touch = b._evictor.touch
+        intercepted = {"done": False}
+
+        def paused_touch(key, path, *, size=None, on_present=None):
+            if key == suffixed_a and size == 64 and not intercepted["done"]:
+                intercepted["done"] = True
+                entered_touch.set()
+                release_touch.wait(timeout=5)
+            return original_touch(key, path, size=size, on_present=on_present)
+
+        outcome = {}
+        with mock.patch.object(b._evictor, "touch", side_effect=paused_touch):
+            writer = threading.Thread(
+                target=lambda: outcome.setdefault("ok", b.set("a", _t(64, fill=7)))
+            )
+            writer.start()
+            self.assertTrue(entered_touch.wait(timeout=5))
+            try:
+                # Evict "a" via a foreground write of key_b while duplicate set("a")
+                # is paused right before touch().
+                self.assertTrue(b.set(key_b, _t(64, fill=9)))
+                self.assertFalse(os.path.exists(b._page_path(suffixed_a)))
+                self.assertFalse(b.metadata_cache.contains(suffixed_a))
+                self.assertFalse(b.exists("a"))
+            finally:
+                release_touch.set()
+            writer.join(timeout=5)
+            self.assertFalse(writer.is_alive())
+
+        self.assertTrue(outcome["ok"])
+        self.assertTrue(os.path.exists(b._page_path(suffixed_a)))
+        self.assertTrue(b.metadata_cache.contains(suffixed_a))
+        self.assertTrue(b.exists("a"))
+        out = b.get("a", _t(64))
+        self.assertIsNotNone(out)
+        self.assertTrue(torch.all(out == 7))
+        snap = b._evictor.snapshot()
+        self.assertEqual(snap["total_bytes"], 64)
+        self.assertEqual(snap["total_bytes"], self._disk_bytes(b))
+        self.assertEqual(snap["entries"], 1)
+        self.assertEqual(snap["pending_writes"], 0)
+
+    def test_duplicate_write_racing_with_background_preevict_has_no_phantom_bytes(self):
+        b = self.make_backend(
+            max_size="128",
+            evict_high_watermark=0.75,
+            evict_low_watermark=0.5,
+            preevict_interval_ms=10,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        self.assertTrue(b.set("a", _t(64, fill=3)))
+        suffixed_a = b._get_suffixed_key("a")
+        key_b = self._distinct_stripe_key(b, suffixed_a)
+
+        entered_touch = threading.Event()
+        release_touch = threading.Event()
+        original_touch = b._evictor.touch
+        intercepted = {"done": False}
+
+        def paused_touch(key, path, *, size=None, on_present=None):
+            if key == suffixed_a and size == 64 and not intercepted["done"]:
+                intercepted["done"] = True
+                entered_touch.set()
+                release_touch.wait(timeout=5)
+            return original_touch(key, path, size=size, on_present=on_present)
+
+        outcome = {}
+        with mock.patch.object(b._evictor, "touch", side_effect=paused_touch):
+            writer = threading.Thread(
+                target=lambda: outcome.setdefault("ok", b.set("a", _t(64, fill=3)))
+            )
+            writer.start()
+            self.assertTrue(entered_touch.wait(timeout=5))
+            try:
+                self.assertTrue(b.set(key_b, _t(64, fill=5)))
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if b._evictor.snapshot()["background_evicted_entries"] >= 1:
+                        break
+                    time.sleep(0.01)
+                self.assertGreaterEqual(
+                    b._evictor.snapshot()["background_evicted_entries"], 1
+                )
+                self.assertEqual(b._evictor.snapshot()["foreground_evicted_entries"], 0)
+                self.assertFalse(os.path.exists(b._page_path(suffixed_a)))
+                self.assertFalse(b.metadata_cache.contains(suffixed_a))
+                # Stop background worker before releasing so "a" is not evicted again.
+                b._evictor.close()
+            finally:
+                release_touch.set()
+            writer.join(timeout=5)
+            self.assertFalse(writer.is_alive())
+
+        self.assertTrue(outcome["ok"])
+        self.assertTrue(os.path.exists(b._page_path(suffixed_a)))
+        self.assertTrue(b.metadata_cache.contains(suffixed_a))
+        self.assertTrue(b.exists("a"))
+        out = b.get("a", _t(64))
+        self.assertIsNotNone(out)
+        self.assertTrue(torch.all(out == 3))
+        snap = b._evictor.snapshot()
+        self.assertEqual(snap["total_bytes"], self._disk_bytes(b))
+        self.assertEqual(snap["pending_writes"], 0)
+
+    def test_completed_read_racing_with_eviction_does_not_resurrect_metadata(self):
+        b = self.make_backend(
+            max_size="64",
+            evict_high_watermark=1.0,
+            evict_low_watermark=1.0,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        self.assertTrue(b.set("a", _t(64, fill=11)))
+        suffixed_a = b._get_suffixed_key("a")
+        key_b = self._distinct_stripe_key(b, suffixed_a)
+
+        entered_touch = threading.Event()
+        release_touch = threading.Event()
+        original_touch = b._evictor.touch
+
+        def paused_touch(key, path, *, size=None, on_present=None):
+            if key == suffixed_a and size is None:
+                entered_touch.set()
+                release_touch.wait(timeout=5)
+            return original_touch(key, path, size=size, on_present=on_present)
+
+        outcome = {}
+        with mock.patch.object(b._evictor, "touch", side_effect=paused_touch):
+            reader = threading.Thread(
+                target=lambda: outcome.setdefault("val", b.get("a", _t(64)))
+            )
+            reader.start()
+            self.assertTrue(entered_touch.wait(timeout=5))
+            try:
+                self.assertTrue(b.set(key_b, _t(64, fill=12)))
+                self.assertFalse(os.path.exists(b._page_path(suffixed_a)))
+                self.assertFalse(b.metadata_cache.contains(suffixed_a))
+            finally:
+                release_touch.set()
+            reader.join(timeout=5)
+            self.assertFalse(reader.is_alive())
+
+        # In-flight reader got its valid bytes from the open fd, yet "a" is
+        # NOT resurrected in metadata or LRU.
+        self.assertIsNotNone(outcome["val"])
+        self.assertTrue(torch.all(outcome["val"] == 11))
+        self.assertFalse(b.metadata_cache.contains(suffixed_a))
+        self.assertFalse(b.exists("a"))
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], self._disk_bytes(b))
+
+    def test_touch_skips_pending_write_reservation(self):
+        b = self.make_backend(
+            max_size="256", enable_metadata_cache=True, metadata_ttl=-1.0
+        )
+        suffixed_k = b._get_suffixed_key("k")
+        self.assertTrue(b._evictor.reserve(suffixed_k, 64, key="k"))
+        try:
+            self.assertFalse(
+                b._evictor.touch(
+                    suffixed_k,
+                    b._page_path(suffixed_k),
+                    on_present=b.metadata_cache.add,
+                )
+            )
+            self.assertFalse(b.metadata_cache.contains(suffixed_k))
+            self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+        finally:
+            b._evictor.abort(suffixed_k)
+
+    def test_late_forget_does_not_drop_live_page_or_on_transient_stat_error(self):
+        b = self.make_backend(
+            max_size="256", enable_metadata_cache=True, metadata_ttl=-1.0
+        )
+        self.assertTrue(b.set("k", _t(64, fill=4)))
+        suffixed_k = b._get_suffixed_key("k")
+        path = b._page_path(suffixed_k)
+        # Live file on disk must be preserved.
+        self.assertFalse(b._evictor.forget(suffixed_k, path))
+        self.assertTrue(b.metadata_cache.contains(suffixed_k))
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+        # Transient EIO on stat must also preserve accounting and metadata.
+        with mock.patch("os.stat", side_effect=OSError("transient EIO")):
+            self.assertFalse(b._evictor.forget(suffixed_k, path))
+        self.assertTrue(b.metadata_cache.contains(suffixed_k))
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+
+    def test_corrupt_page_transient_errors_preserve_file_and_invalidate_metadata(self):
+        b = self.make_backend(
+            max_size="256", enable_metadata_cache=True, metadata_ttl=-1.0
+        )
+        self.assertTrue(b.set("k", _t(64, fill=6)))
+        suffixed_k = b._get_suffixed_key("k")
+        path = b._page_path(suffixed_k)
+        with mock.patch("os.path.getsize", side_effect=OSError("transient EIO")):
+            self.assertFalse(
+                b._evictor.touch_or_remove_corrupt(
+                    suffixed_k, path, 64, on_present=b.metadata_cache.add
+                )
+            )
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+        self.assertFalse(b.metadata_cache.contains(suffixed_k))
+
+        # Confirmed size mismatch whose unlink fails keeps LRU bytes but
+        # invalidates positive metadata.
+        b.metadata_cache.add(suffixed_k)
+        with mock.patch("os.remove", side_effect=OSError("EACCES")):
+            self.assertFalse(
+                b._evictor.touch_or_remove_corrupt(
+                    suffixed_k, path, 128, on_present=b.metadata_cache.add
+                )
+            )
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+        self.assertFalse(b.metadata_cache.contains(suffixed_k))
+
+    def test_check_exists_racing_with_eviction_does_not_resurrect_metadata(self):
+        b = self.make_backend(
+            max_size="64",
+            evict_high_watermark=1.0,
+            evict_low_watermark=1.0,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        self.assertTrue(b.set("a", _t(64, fill=1)))
+        suffixed_a = b._get_suffixed_key("a")
+        key_b = self._distinct_stripe_key(b, suffixed_a)
+        # Drop metadata entry to exercise the exists() slow path.
+        b.metadata_cache.remove(suffixed_a)
+
+        original_exists = os.path.exists
+        evicted_once = {"done": False}
+
+        def evict_between_stat_and_lock(p):
+            res = original_exists(p)
+            if p == b._page_path(suffixed_a) and res and not evicted_once["done"]:
+                evicted_once["done"] = True
+                # Evict "a" after the unlocked fast-path check saw True.
+                self.assertTrue(b.set(key_b, _t(64, fill=2)))
+            return res
+
+        with mock.patch("os.path.exists", side_effect=evict_between_stat_and_lock):
+            self.assertFalse(b.exists("a"))
+        self.assertFalse(b.metadata_cache.contains(suffixed_a))
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 64)
+
+    def test_zero_byte_page_duplicate_write_and_read(self):
+        b = self.make_backend(
+            max_size="64", enable_metadata_cache=True, metadata_ttl=-1.0
+        )
+        empty = torch.empty((0,), dtype=torch.uint8)
+        self.assertTrue(b.set("z", empty))
+        self.assertTrue(b.set("z", empty))
+        self.assertTrue(b.metadata_cache.contains(b._get_suffixed_key("z")))
+        self.assertIsNotNone(b.get("z", torch.empty((0,), dtype=torch.uint8)))
+        self.assertEqual(b._evictor.snapshot()["entries"], 1)
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
