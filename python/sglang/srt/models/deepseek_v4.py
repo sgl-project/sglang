@@ -1676,7 +1676,7 @@ class MQALayer(MqaAttentionBase):
             self.indexer.compressor.fp4_sin = self.sin_cache[:, 0, 0, :]
         return result
 
-    def setup_mega_attention(self) -> None:
+    def setup_mega_attention(self, *, weights_preloaded: bool = False) -> None:
         if not self.use_mega_attention:
             return
         from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
@@ -1688,7 +1688,7 @@ class MQALayer(MqaAttentionBase):
         self.mega_wq_b_permuted = (
             self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
         )
-        if self.mega_wq_b_permuted:
+        if self.mega_wq_b_permuted and not weights_preloaded:
             method = self.wq_b.quant_method
             if method.use_mxfp8:
                 for param in (self.wq_b.weight, self.wq_b.weight_scale_inv):
@@ -1711,6 +1711,10 @@ class MQALayer(MqaAttentionBase):
                 )
                 self.wq_b.weight_scale_inv.data = sf.contiguous()
                 method.weight_block_size = [16, block_k]
+        elif self.mega_wq_b_permuted:
+            method = self.wq_b.quant_method
+            if not method.use_mxfp8:
+                method.weight_block_size = [16, method.weight_block_size[1]]
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
@@ -5656,13 +5660,15 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.data = raw_scale.contiguous()
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
-    def post_load_weights(self, is_nextn=False, weight_names=None):
-        if self.wo_a_fp8:
+    def post_load_weights(
+        self, is_nextn=False, weight_names=None, *, weights_preloaded: bool = False
+    ):
+        if self.wo_a_fp8 and not weights_preloaded:
             self._setup_fp8_wo_a_scales(is_nextn)
 
         for module in self.modules():
             if isinstance(module, MQALayer):
-                module.setup_mega_attention()
+                module.setup_mega_attention(weights_preloaded=weights_preloaded)
 
         if is_nextn:
             return
@@ -5676,18 +5682,34 @@ class DeepseekV4ForCausalLM(
                 self_attn.compress_ratio in (4, 128)
                 and not self_attn.compressor.ape_converted
             ):
-                self_attn.compressor.apply_ape_hotfix()
+                if weights_preloaded:
+                    self_attn.compressor.ape_converted = True
+                else:
+                    self_attn.compressor.apply_ape_hotfix()
             if (
                 self_attn.compress_ratio == 4
                 and not self_attn.indexer.compressor.ape_converted
             ):
-                self_attn.indexer.compressor.apply_ape_hotfix()
+                if weights_preloaded:
+                    self_attn.indexer.compressor.ape_converted = True
+                else:
+                    self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
+
+    def post_load_presharded_weights(self, is_nextn: bool = False) -> None:
+        self.post_load_weights(is_nextn=is_nextn, weights_preloaded=True)
+        if not is_nextn:
+            for i, layer in enumerate(self.model.layers):
+                if getattr(layer, "engram", None) is not None:
+                    if layer.engram.embed.host_table is not None:
+                        layer.engram.embed.host_table.dirty = True
+                    layer.engram.embed.finish_load(label=f"layer {i}")
+            self._prewarm_mhc_kernels()
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.mega_moe import (

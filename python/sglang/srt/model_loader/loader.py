@@ -2996,6 +2996,10 @@ class PreshardedModelLoader(DefaultModelLoader):
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
 
+            finalize = getattr(model, "post_load_presharded_weights", None)
+            if finalize is not None:
+                finalize()
+
         return model.eval()
 
 

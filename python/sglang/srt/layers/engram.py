@@ -1570,7 +1570,10 @@ class EngramEmbedding(nn.Module):
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
-        if config.replication == EngramReplication.GROUP_SHARDS:
+        # A presharded checkpoint's structural-signature pass (or any meta-device
+        # init) needs only meta tensors, never real CUDA VMM or host allocations.
+        is_meta = torch.get_default_device().type == "meta"
+        if not is_meta and config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
                 dim,
@@ -1588,15 +1591,16 @@ class EngramEmbedding(nn.Module):
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        elif config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
+        elif (
+            not is_meta and config.lookup == EngramLookup.PEER_READ and self.tp_size > 1
+        ):
             self.peer = _PeerShards(
                 self.rows, dim, get_parallel().tp_group, mxfp4=mxfp4
             )
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        # A presharded checkpoint's structural-signature pass needs only meta tensors.
-        elif config.host_uva and torch.get_default_device().type != "meta":
+        elif not is_meta and config.host_uva:
             from sglang.srt.hardware_backend.npu.dsv4.engram_host_uva import (
                 NpuHostInt8Engram,
             )
@@ -1615,12 +1619,20 @@ class EngramEmbedding(nn.Module):
                 self.rows,
                 self.weight.nbytes + self.scale.nbytes,
             )
-        elif config.placement == EngramPlacement.CPU and not config.host_uva:
+        elif not is_meta and config.placement == EngramPlacement.CPU:
             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
         else:
+            rows = (
+                num_embeddings
+                if is_meta
+                and config.placement == EngramPlacement.CPU
+                and not config.host_uva
+                and config.replication == EngramReplication.PER_NODE
+                else self.rows
+            )
             self.weight = nn.Parameter(
                 torch.empty(
-                    self.rows,
+                    rows,
                     self.row_bytes,
                     dtype=weight_dtype,
                 ),
@@ -1628,7 +1640,7 @@ class EngramEmbedding(nn.Module):
             )
             self.scale = nn.Parameter(
                 torch.empty(
-                    self.rows,
+                    rows,
                     dim // FP8_BLOCK_SIZE,
                     # INT8 lookup decodes E8M0 scales from the checkpoint bytes.
                     dtype=(
