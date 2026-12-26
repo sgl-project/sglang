@@ -2291,8 +2291,12 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
 @register_post_process
 def _moe_runner_fusion_disable(view: Any) -> dict:
     """Disable shared-expert fusion for incompatible MoE runners."""
+    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
+
     runner = view.moe_runner_backend
-    if runner in ("lora_triton", "lora_cutedsl", "lora_marlin"):
+    if runner.startswith("lora_") or (
+        _lora_targets_moe_experts(view) and _has_routed_experts(model_config_of(view))
+    ):
         logger.warning("LoRA MoE keeps shared experts separate for adapter attachment.")
         return {"disable_shared_experts_fusion": True}
     if runner == "flashinfer_cutedsl":

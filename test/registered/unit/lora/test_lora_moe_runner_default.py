@@ -118,6 +118,27 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             _resolve(**kwargs), {"moe_runner_backend": backend} if backend else {}
         )
 
+    def test_expert_lora_keeps_shared_experts_separate(self):
+        from sglang.srt.arg_groups.overrides import _moe_runner_fusion_disable
+
+        moe, attention = [self.moe_adapter], [self.attention_adapter]
+        cases = [
+            (dict(lora_paths=moe), True),
+            (dict(enable_lora=True, lora_target_modules=MOE_TARGETS), True),
+            (dict(lora_paths=attention), False),
+            (dict(enable_lora=False, lora_paths=moe), False),
+            # A dense model: the targets are its MLP.
+            (dict(lora_paths=moe, experts=0), False),
+        ]
+        for kwargs, separate in cases:
+            for lora_backend in ("csgmv", "triton_v2"):
+                with self.subTest(lora_backend=lora_backend, **kwargs):
+                    view = ResolvedView(_args(lora_backend=lora_backend, **kwargs))
+                    self.assertEqual(
+                        _moe_runner_fusion_disable(view),
+                        {"disable_shared_experts_fusion": True} if separate else {},
+                    )
+
     def test_family_default_vendor(self):
         cases = [
             (dict(quantization=None), "lora_cutedsl"),
