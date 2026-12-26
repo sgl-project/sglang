@@ -178,6 +178,8 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.model_executor.forward_observer import ForwardObserver
 from sglang.srt.model_executor.graph_memory_usage import (
+    merge_graph_memory_usage,
+    merge_graph_time_usage,
     replace_graph_memory_usage,
     replace_graph_time_usage,
 )
@@ -1663,6 +1665,47 @@ class ModelRunner:
         )
         self.graph_memory_usage = capture.memory_usage
         self.graph_time_usage = capture.time_usage
+
+        prefill_runner = self.prefill_cuda_graph_runner
+        prefill_backend = getattr(prefill_runner, "backend", None)
+        memory_saver_enabled = (
+            get_exec().features.enable_memory_saver
+            or getattr(getattr(self, "memory_saver_adapter", None), "enabled", False)
+            or getattr(
+                getattr(prefill_backend, "_memory_saver_adapter", None),
+                "enabled",
+                False,
+            )
+        )
+        debug_cuda_graph = (
+            get_exec().graph.debug_cuda_graph
+            or getattr(prefill_backend, "_debug_eager", False)
+        )
+        if (
+            prefill_runner is not None
+            and not isinstance(prefill_runner, EagerRunner)
+            and type(prefill_backend).__name__ == "BreakableCudaGraphBackend"
+            and not debug_cuda_graph
+            and not memory_saver_enabled
+        ):
+            linear_backend = getattr(self.attn_backend, "linear_attn_backend", None)
+            if linear_backend is not None and hasattr(
+                linear_backend, "precapture_mis_subgraphs"
+            ):
+                mis_mem_gb, mis_time_s = linear_backend.precapture_mis_subgraphs(
+                    model=self.model,
+                    dtype=self.dtype,
+                    device=torch.device(self.device),
+                    max_capture_tokens=getattr(prefill_runner, "max_num_tokens", None),
+                )
+                if mis_mem_gb > 0.0:
+                    self.graph_memory_usage = merge_graph_memory_usage(
+                        self.graph_memory_usage, {"prefill": mis_mem_gb}
+                    )
+                if mis_time_s > 0.0:
+                    self.graph_time_usage = merge_graph_time_usage(
+                        self.graph_time_usage, {"prefill": mis_time_s}
+                    )
 
         # Must match the joiner init's predicate exactly: a second post waits forever.
         if self._joiner_ready_is_deferred():

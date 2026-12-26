@@ -701,5 +701,50 @@ class TestGDNMISOutput(CustomTestCase):
                     chunk_gated_delta_rule(**(base | override))
 
 
+    @torch.inference_mode()
+    def test_use_initial_state_false_ignores_nonzero_ssm_state(self):
+        torch.manual_seed(0)
+        q = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(1, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
+        g = -torch.rand(1, 16, 2, device="cuda", dtype=torch.float32)
+        beta = torch.sigmoid(torch.randn(1, 16, 2, device="cuda", dtype=torch.float32))
+        cu_seqlens = torch.tensor([0, 16], device="cuda", dtype=torch.int32)
+        indices = torch.tensor([0], device="cuda", dtype=torch.int32)
+
+        zero_state = torch.zeros(1, 2, 64, 64, device="cuda", dtype=torch.float32)
+        ref_out, _, _ = chunk_gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=zero_state,
+            initial_state_indices=indices,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            inplace_update=True,
+        )
+
+        dirty_state = torch.full(
+            (1, 2, 64, 64), 123.45, device="cuda", dtype=torch.float32
+        )
+        got_out, _, _ = chunk_gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=dirty_state,
+            initial_state_indices=indices,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            inplace_update=True,
+            use_initial_state=False,
+        )
+
+        torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
+        torch.testing.assert_close(dirty_state, zero_state, rtol=0, atol=0)
+
 if __name__ == "__main__":
     unittest.main()
