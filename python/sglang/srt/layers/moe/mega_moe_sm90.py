@@ -19,12 +19,59 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import get_device_sm
 
 _device_sm = get_device_sm()
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
+
+
+_SM90_MIGRATION_STATES: dict = {}
+_SM90_MIGRATION_LAYERS: dict = {}
+
+
+def clear_sm90_migration_states() -> None:
+    _SM90_MIGRATION_LAYERS.clear()
+    _SM90_MIGRATION_STATES.clear()
+
+
+def ensure_sm90_migration_state(experts, buf):
+    """Collectively prepare each layer before KV sizing and graph capture."""
+    import deep_gemm
+
+    l1, l2 = experts.mega_l1_weights, experts.mega_l2_weights
+    layer = (id(buf), id(l1), id(l2))
+    if layer in _SM90_MIGRATION_LAYERS:
+        return _SM90_MIGRATION_LAYERS[layer]
+
+    # Weight banks are reused across layers with the same physical layout.
+    signature = tuple((t.dtype, t.shape) for t in (*l1, *l2))
+    key = (id(buf), signature)
+    state = _SM90_MIGRATION_STATES.get(key)
+    if state is None:
+        state = deep_gemm.SM90DynamicMigrationState(
+            buf.group,
+            buf,
+            l1,
+            l2,
+            num_borrowed_slots=buf.num_borrowed_slots,
+            min_tokens=envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_MIN_TOKENS.get(),
+        )
+        _SM90_MIGRATION_STATES[key] = state
+    if experts._mega_moe_sm90_mxfp4:
+        state.gather_secondary_scales(l1[2], l2[2])
+    _SM90_MIGRATION_LAYERS[layer] = state
+    return state
+
+
+def get_sm90_migration_state(experts, buf):
+    # Never allocate or gather from a forward (including on an idle rank).
+    layer = (id(buf), id(experts.mega_l1_weights), id(experts.mega_l2_weights))
+    if layer not in _SM90_MIGRATION_LAYERS:
+        raise RuntimeError("Call allocate_mega_moe_buffers before SM90 migration")
+    return _SM90_MIGRATION_LAYERS[layer]
 
 
 def is_sm90_fp8_mega_moe_available(experts) -> bool:
@@ -52,10 +99,17 @@ def run_sm90_mega_routed(
     hidden_size: int,
     activation_clamp: Optional[float] = None,
     routed_scaling_factor: float = 1.0,
+    migration=None,
+    num_tokens_bound: int | None = None,
 ) -> torch.Tensor:
     import deep_gemm
 
     mxfp4 = experts._mega_moe_sm90_mxfp4
+    migration_kwargs = (
+        {"migration": migration, "num_tokens_bound": num_tokens_bound}
+        if migration is not None
+        else {}
+    )
     deep_gemm.mega_moe_pre_dispatch_sm90(
         hidden_states,
         topk_ids,
@@ -67,8 +121,10 @@ def run_sm90_mega_routed(
         num_tokens=num_tokens,
         group_size=128,
         routed_scaling_factor=routed_scaling_factor,
+        **migration_kwargs,
     )
 
+    # Even ranks with no local tokens participate in both collective phases.
     y = torch.empty(
         (max(num_tokens, 1), hidden_size),
         dtype=torch.bfloat16,
@@ -84,6 +140,7 @@ def run_sm90_mega_routed(
         activation="swiglu",
         activation_clamp=activation_clamp,
         fast_math=True,
+        **migration_kwargs,
     )
     y = y[:num_tokens]
 

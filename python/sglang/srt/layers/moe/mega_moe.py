@@ -32,6 +32,8 @@ from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
     build_sm90_mxfp4_mega_moe_experts_weights,
+    ensure_sm90_migration_state,
+    get_sm90_migration_state,
     is_sm90_fp8_mega_moe_available,
     run_sm90_mega_routed,
 )
@@ -244,6 +246,11 @@ def _get_mega_moe_symm_buffer(
     # so launching fp8_fp4_mega_moe with a lower active SM cap during CUDA graph
     # capture reuses this buffer instead of triggering a fresh NVSHMEM allocation.
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+        slots = (
+            envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS.get()
+            if _device_sm == 90 and not num_shared_experts
+            else 0
+        )
         key = (
             id(group),
             num_max_tokens_per_rank,
@@ -255,6 +262,7 @@ def _get_mega_moe_symm_buffer(
             activation,
             num_shared_experts,
             deep_gemm.get_num_sms(),
+            slots,
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
@@ -266,10 +274,15 @@ def _get_mega_moe_symm_buffer(
                 hidden,
                 intermediate_hidden,
             )
-            if _device_sm == 90 and mma_type == "fp8xfp4":
+            if _device_sm == 90 and (
+                mma_type == "fp8xfp4" or (slots and mma_type == "fp8xfp8")
+            ):
                 assert num_shared_experts == 0
                 buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(
-                    *shape, use_fp8_fp4=True, activation=activation
+                    *shape,
+                    use_fp8_fp4=True,
+                    activation=activation,
+                    **({"num_borrowed_slots": slots} if slots else {}),
                 )
             else:
                 buf = deep_gemm.get_symm_buffer_for_mega_moe(
@@ -455,22 +468,62 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
         return
     buffers = {}
+    states = {}
+    migrate = _device_sm == 90 and envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS.get()
     for module in model.modules():
         # Each MoE block that can run MegaMoE sizes its own buffer.
         if callable(getattr(module, "mega_moe_buffer", None)) and (
             is_mega_moe_experts_ready(module.experts)
         ):
             buf = module.mega_moe_buffer()
-            buffers[id(buf)] = buf
+        elif (
+            migrate
+            and getattr(module, "_use_mega_moe", False)
+            and hasattr(module, "_mega_hidden_size")
+            and is_mega_moe_experts_ready(module.experts)
+        ):
+            # Qwen2/3 blocks normally request their buffer in the first forward.
+            # Migration needs the same shape here, before any graph capture.
+            buf = mega_moe_symm_buffer(
+                module.experts,
+                hidden_size=module._mega_hidden_size,
+                intermediate_size=module._mega_intermediate_size,
+                top_k=module._mega_top_k,
+            )
         elif callable(getattr(module, "allocate_mega_moe_buffer", None)):
             buf = module.allocate_mega_moe_buffer()
-            if buf is not None:
-                buffers[id(buf)] = buf
+            if buf is None:
+                continue
+        else:
+            continue
+        buffers[id(buf)] = buf
+        if migrate and getattr(buf, "num_borrowed_slots", 0):
+            state = ensure_sm90_migration_state(module.experts, buf)
+            states[id(state)] = state
     if buffers:
+        total = sum(b.buffer.nbytes for b in buffers.values())
+        if states:
+            extra = sum(
+                b.migration_extra_bytes
+                for b in buffers.values()
+                if getattr(b, "num_borrowed_slots", 0)
+            )
+            scratch = sum(
+                s.storage.nbytes + s.planner.storage.nbytes for s in states.values()
+            )
+            logger.info(
+                "SM90 MegaMoE migration: %d bytes native, %d bytes shared-buffer "
+                "overhead, %d bytes banks and planner",
+                total - extra,
+                extra,
+                scratch,
+            )
+            # The shared allocation already includes the migration overhead.
+            total += scratch
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
             f"{len(buffers)}, "
-            f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
+            f"{total / (1 << 30):.2f} GB ({total} bytes)"
         )
     hf_config = getattr(model, "config", None)
     if getattr(model, "_derived_weight_cache_error", None) is None and (
@@ -681,6 +734,21 @@ def mega_moe_symm_buffer(
     )
 
 
+def _sm90_migration_tokens_bound(buf, num_tokens: int) -> int | None:
+    # Pre-dispatch and the fused kernel must take the same branch on every
+    # rank. Only graph capture guarantees identical local padded row counts.
+    if get_is_capture_mode():
+        rows = num_tokens
+    else:
+        counts = get_dp_global_num_tokens()
+        if not counts or is_dsa_enable_prefill_cp() or len(counts) != buf.group.size():
+            # CP or TP-sharded rows: let the device planner use the global hist.
+            return None
+        rows = max(counts)
+    # An empty rank still supplies a one-row output to the fused kernel.
+    return max(1, min(int(rows), buf.num_max_tokens_per_rank))
+
+
 def run_mega_routed_experts(
     experts,
     hidden_states: torch.Tensor,
@@ -750,6 +818,10 @@ def run_mega_routed_experts(
         assert combine_epilogue is None, (
             "SM90 MegaMoE does not support combine_epilogue"
         )
+        migration = bound = None
+        if getattr(buf, "num_borrowed_slots", 0):
+            migration = get_sm90_migration_state(experts, buf)
+            bound = _sm90_migration_tokens_bound(buf, num_tokens)
         return run_sm90_mega_routed(
             experts,
             hidden_states,
@@ -760,6 +832,8 @@ def run_mega_routed_experts(
             hidden_size=hidden_size,
             activation_clamp=activation_clamp,
             routed_scaling_factor=routed_scaling_factor,
+            migration=migration,
+            num_tokens_bound=bound,
         )
 
     # Both FP8 types go through the JIT pre-dispatch below, which folds the scale
