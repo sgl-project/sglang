@@ -342,6 +342,7 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     RECORD_STEP_TIME,
     PrefillStats,
     SchedulerMetricsReporter,
+    _prefill_attention_pairs,
 )
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
@@ -564,19 +565,20 @@ def _accumulate_decode_moment(
     totals: list[float],
     batch_size: int,
     step_us: int,
-    generated: int,
+    generated: Optional[int] = None,
 ) -> None:
+    """Add one step to [n, Σb, Σt, Σb², Σb·t] and, with ``generated``, Σg."""
     if batch_size <= 0 or step_us <= 0:
         return
     b = float(batch_size)
     t = float(step_us)
-    g = float(generated)
     totals[0] += 1.0
     totals[1] += b
     totals[2] += t
     totals[3] += b * b
     totals[4] += b * t
-    totals[5] += g
+    if generated is not None:
+        totals[5] += float(generated)
 
 
 _is_npu = is_npu()
@@ -597,6 +599,9 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    # The gang's decode moments, set in init_load_inquirer; a scheduler built
+    # without it (a test double) records no gang step.
+    decode_moment_gang_totals: Optional[list[float]] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -3444,9 +3449,16 @@ class Scheduler(
 
     def init_load_inquirer(self) -> None:
         self.total_prefill_uncached_tokens = 0
+        self.total_prefill_attention_pairs = 0
         self.total_prefill_busy_us = 0
         self.total_prefill_steps = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
+        # The gang's decode moments [n, ΣB, Σt, ΣB², ΣB·t] (_record_gang_step);
+        # they stay zero on every rank but DP gather slot 0.
+        self.decode_moment_gang_totals: list[float] = [0.0] * 5
+        self._prev_gang_launch: Optional[Tuple[int, float]] = None
+        # Launches in a row whose batch carried a gang batch.
+        self._gang_decode_run = 0
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
         self._sched_idled = False
@@ -3487,9 +3499,13 @@ class Scheduler(
             get_total_prefill_uncached_tokens=lambda: (
                 self.total_prefill_uncached_tokens
             ),
+            get_total_prefill_attention_pairs=lambda: (
+                self.total_prefill_attention_pairs
+            ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_total_prefill_steps=lambda: self.total_prefill_steps,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_decode_moment_gang_totals=lambda: self.decode_moment_gang_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
             # them; the receiver counts a TokenizerManager's.
@@ -7178,6 +7194,7 @@ class Scheduler(
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
 
+        self._record_gang_step(batch)
         self._record_step_counters(batch, result)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
@@ -7237,6 +7254,7 @@ class Scheduler(
         if is_prefill:
             self.total_prefill_busy_us += step_us
             self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            self.total_prefill_attention_pairs += _prefill_attention_pairs(batch)
             self.total_prefill_steps += 1
         else:
             batch_size = len(batch.reqs)
@@ -7246,6 +7264,35 @@ class Scheduler(
                 step_us,
                 result.get_num_generated_tokens(batch_size),
             )
+
+    def _record_gang_step(self, batch: ScheduleBatch) -> None:
+        """Add a step to the gang's decode moments. Only DP gather slot 0's
+        batches carry the gang's batch (dp_gang_decode_reqs), and that rank
+        launches every gang step in lockstep, an idle batch when it has no
+        requests of its own: its launch cadence is the gang's step time in
+        every mode, so this runs before any mode or health-check filter."""
+        gang = self.decode_moment_gang_totals
+        if gang is None:
+            return
+        prev = self._prev_gang_launch
+        self._prev_gang_launch = (batch.forward_iter, batch.launch_ts)
+        reqs = batch.dp_gang_decode_reqs
+        if not reqs:
+            self._gang_decode_run = 0
+            return
+        contiguous = (
+            prev is not None
+            and not batch.after_idle_gap
+            and prev[0] + 1 == batch.forward_iter
+        )
+        self._gang_decode_run = self._gang_decode_run + 1 if contiguous else 1
+        # The cadence times the step one launch back, two under the overlap
+        # schedule: sample once both of those carried a gang batch too.
+        if self._gang_decode_run < 3:
+            return
+        step_us = int((batch.launch_ts - prev[1]) * 1e6)
+        if step_us < STEP_MAX_US:
+            _accumulate_decode_moment(gang, reqs, step_us)
 
     def _ack_waiting_health_checks(self) -> None:
         probes = [r for r in self.waiting_queue if is_health_check_generate_req(r)]
