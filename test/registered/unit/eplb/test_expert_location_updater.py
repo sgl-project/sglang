@@ -12,6 +12,11 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.eplb import expert_location_updater
+from sglang.srt.eplb.expert_location import (
+    ExpertLocationMetadata,
+    _compute_logical_to_all_physical_map,
+)
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 
@@ -155,7 +160,65 @@ def _run_rebalance_regression(rank, world_size, init_method, device_type="cpu"):
         dist.destroy_process_group()
 
 
+def _metadata(rows, rank=0):
+    placement = torch.tensor(rows)
+    with get_context().override_server_args(
+        ep_size=2, nnodes=1, ep_dispatch_algorithm="static"
+    ):
+        return ExpertLocationMetadata._init_raw(
+            ep_size=2,
+            physical_to_logical_map=placement,
+            logical_to_all_physical_map=_compute_logical_to_all_physical_map(
+                placement, num_logical_experts=3, ep_size=2, moe_ep_rank=None
+            ),
+            moe_ep_rank=rank,
+        )
+
+
+def _run_mixed_chunk(rank, init_method):
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        old = _metadata([[0, 1, 2, 2]] * 2, rank)
+        new = _metadata([[0, 1, 2, 2], [0, 1, 2, 0]], rank)
+        slots = slice(2 * rank, 2 * rank + 2)
+        weight = old.physical_to_logical_map_cpu[1, slots] + 100
+        # Only layer 1 has storage. Rank 0 keeps both slots but must send expert 0.
+        missing = expert_location_updater._update_expert_weights_raw(
+            {1: [weight]}, old, new, [0, 1], nnodes=1, rank=rank
+        )
+        assert missing == {}
+        torch.testing.assert_close(
+            weight, new.physical_to_logical_map_cpu[1, slots] + 100
+        )
+    finally:
+        dist.destroy_process_group()
+
+
 class TestExpertLocationUpdater(CustomTestCase):
+    def test_mixed_chunk_keeps_sender_only_rank(self):
+        with tempfile.TemporaryDirectory() as directory:
+            init_method = Path(directory, "rendezvous").as_uri()
+            with patch.dict(os.environ, {"GLOO_SOCKET_IFNAME": "lo"}):
+                fork_ranks(_run_mixed_chunk, args=(init_method,), nprocs=2)
+
+    def test_dispatch_change_without_weight_moves(self):
+        old = _metadata([[0, 1, 2, 2]] * 2)
+        new = _metadata([[0, 1, 2, 2]] * 2)
+        cached, _ = old.mega_gate_maps("static")
+        dispatch = new.logical_to_rank_dispatch_physical_map
+        dispatch[1, 2] = 3 if dispatch[1, 2] == 2 else 2
+
+        old.update(new, [0, 1])
+
+        torch.testing.assert_close(old.logical_to_rank_dispatch_physical_map, dispatch)
+        torch.testing.assert_close(cached[..., 0], dispatch.int())
+
     def test_p2p_view_aliases_expert_storage(self):
         # Receive views must update the original buffers even for transposed
         # tensors; a cast or clone would leave the expert's storage unchanged.

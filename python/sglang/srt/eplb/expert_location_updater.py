@@ -170,14 +170,25 @@ def _update_expert_weights_raw(
             update_layer_fn=update_expert_weights_single_layer,
         )
 
+    old = old_expert_location_metadata.physical_to_logical_map_cpu
+    new = new_expert_location_metadata.physical_to_logical_map_cpu
+    changed_layer_ids = update_layer_ids
     if ElasticEPStateManager.instance() is None:
+        # A rank retaining all its slots may still send an expert to a peer.
+        # Compare global rows so every rank makes the same decision before voting.
+        changed_layer_ids = [
+            i for i in update_layer_ids if not torch.equal(old[i], new[i])
+        ]
+        if not changed_layer_ids:
+            return {}
+
         from sglang.srt.eplb.flash_rebalance import try_flash_rebalance
 
         if try_flash_rebalance(
             routed_experts_weights_of_layer,
             old_expert_location_metadata,
             new_expert_location_metadata,
-            update_layer_ids,
+            changed_layer_ids,
             nnodes,
             rank,
             log_metrics=log_metrics,
@@ -186,7 +197,7 @@ def _update_expert_weights_raw(
             return {}
 
     temp_buffers = create_temp_buffers(
-        routed_experts_weights_of_layer[update_layer_ids[0]]
+        routed_experts_weights_of_layer[changed_layer_ids[0]]
     )
 
     world_size = torch.distributed.get_world_size()
@@ -195,17 +206,13 @@ def _update_expert_weights_raw(
 
     missing_logical_experts_by_layers: Dict[int, List[int]] = {}
 
-    for layer_id in update_layer_ids:
+    for layer_id in changed_layer_ids:
         missing_logical_experts_info: List[int] = []
         update_expert_weights_single_layer(
             routed_experts_weights=routed_experts_weights_of_layer[layer_id],
             temp_buffers=temp_buffers,
-            old_physical_to_logical_map=old_expert_location_metadata.physical_to_logical_map_cpu[
-                layer_id
-            ].tolist(),
-            new_physical_to_logical_map=new_expert_location_metadata.physical_to_logical_map_cpu[
-                layer_id
-            ].tolist(),
+            old_physical_to_logical_map=old[layer_id].tolist(),
+            new_physical_to_logical_map=new[layer_id].tolist(),
             num_local_physical_experts=num_local_physical_experts,
             num_gpu_per_node=num_gpu_per_node,
             rank=rank,
