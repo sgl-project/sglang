@@ -426,6 +426,34 @@ _DIT_SUBFOLDER = "transformer"
 _DIT_SINGLE_FILE = "diffusion_pytorch_model.safetensors"
 _FLOAT_DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
 _FLOAT_DTYPES = frozenset(_FLOAT_DTYPE_BYTES)
+# FP8 tensors are stored 1 byte per element in safetensors and remain 1 byte
+# per element on FP8-capable accelerators (unlike packed int4/fp4/uint8 formats
+# whose unpacked device footprint cannot be inferred from headers alone).
+_FP8_DTYPE_BYTES = {"F8_E4M3": 1, "F8_E5M2": 1}
+_FP8_DTYPES = frozenset(_FP8_DTYPE_BYTES)
+_SIZED_DTYPE_BYTES = {**_FLOAT_DTYPE_BYTES, **_FP8_DTYPE_BYTES}
+_SIZED_DTYPES = frozenset(_SIZED_DTYPE_BYTES)
+
+
+class ComponentWeightSize(tuple):
+    """(num_params, stored_bytes) tuple with exact FP8 parameter count.
+
+    Subclasses tuple so callers and mocks expecting plain 2-tuples remain
+    compatible while memory planners can keep native 1-byte FP8 weights at 1
+    byte instead of scaling them by the module's float compute dtype.
+    """
+
+    def __new__(
+        cls,
+        num_params: int,
+        stored_bytes: int,
+        fp8_params: int = 0,
+    ) -> "ComponentWeightSize":
+        obj = super().__new__(cls, (num_params, stored_bytes))
+        obj.fp8_params = fp8_params
+        return obj
+
+
 # BatchNorm's int64 step counter (the FLUX.2 VAE has one) is not a weight;
 # counting its dtype would make the checkpoint look quantized and unsized.
 _NON_WEIGHT_BUFFER_SUFFIXES = (".num_batches_tracked",)
@@ -592,11 +620,15 @@ def _component_sizes(shards, read_headers):
         counts = Counter()
         for header in read_headers(paths):
             counts.update(_header_parameter_counts(header))
-        if not counts or not counts.keys() <= _FLOAT_DTYPES:
+        if not counts or not counts.keys() <= _SIZED_DTYPES:
             return None
+        num_params = sum(counts.values())
+        stored_bytes = sum(n * _SIZED_DTYPE_BYTES[dtype] for dtype, n in counts.items())
+        fp8_params = sum(n for dtype, n in counts.items() if dtype in _FP8_DTYPES)
         sizes[name] = (
-            sum(counts.values()),
-            sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
+            ComponentWeightSize(num_params, stored_bytes, fp8_params)
+            if fp8_params
+            else (num_params, stored_bytes)
         )
     return sizes or None
 
