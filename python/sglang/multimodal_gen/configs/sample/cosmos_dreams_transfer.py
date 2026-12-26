@@ -37,6 +37,14 @@ class CosmosDreamsTransferSamplingParams(Cosmos3SamplingParams):
     # Guidance is distilled into the weights; the rollout runs one branch.
     guidance_scale: float = 1.0
 
+    @classmethod
+    def request_extra_types(cls) -> tuple[type, ...]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.dreams import (
+            CosmosDreamsGeometry,
+        )
+
+        return (CosmosDreamsGeometry,)
+
     supported_resolutions: list[tuple[int, int]] | None = field(
         default_factory=lambda: list(COSMOS_DREAMS_480P_CANVASES)
     )

@@ -4,7 +4,6 @@
 import asyncio
 import ipaddress
 import logging
-import pickle
 import uuid
 
 import torch
@@ -27,7 +26,8 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.manager import (
     DiffusionTransferManager,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    RequestUnpickler,
+    decode_message,
+    encode_message,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.srt.utils.network import NetworkAddress, restrict_zmq_peers, zmq_connect
@@ -52,12 +52,12 @@ def bind_router(context, socket, endpoint):
     socket.bind(address.to_tcp())
 
 
-async def decode_request(socket, frames, allowed_globals, *, coordinator=False):
+async def decode_request(socket, frames, allowed_types, *, coordinator=False):
     """Reject invalid REQ envelopes and messages without retiring the ROUTER."""
     if len(frames) != 3 or frames[1] != b"":
         return None
     try:
-        message = RequestUnpickler(frames[-1], allowed_globals).load()
+        message = decode_message(frames[-1], allowed_types)
         if isinstance(message, dict) and isinstance(message.get("method"), str):
             return message
         if coordinator:
@@ -68,7 +68,7 @@ async def decode_request(socket, frames, allowed_globals, *, coordinator=False):
         # Do not echo untrusted class names or decoder exceptions to the peer.
         pass
     await socket.send_multipart(
-        [*frames[:-1], pickle.dumps({"error": "Invalid stage request"})]
+        [*frames[:-1], encode_message({"error": "Invalid stage request"})]
     )
     return None
 
@@ -81,7 +81,7 @@ async def rpc(context, endpoint, message, timeout):
         if "[" in endpoint:
             socket.setsockopt(zmq.IPV6, 1)
         zmq_connect(socket, endpoint)
-        await socket.send(pickle.dumps(message))
+        await socket.send(encode_message(message))
         reply = load_reply(await asyncio.wait_for(socket.recv(), timeout))
         if not isinstance(reply, dict):
             raise ValueError("Invalid stage reply")

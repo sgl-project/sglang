@@ -570,17 +570,23 @@ def load_magi2_refiner_dit(
 
 
 def _torch_load(path: str) -> dict:
-    """``weights_only=True`` covers the video VAE but rejects the turbo decoder's pickled optimizer state."""
+    """Read external weight files strictly with ``weights_only=True``.
+
+    The shipped ``sand-ai/MAGI-2-preview/turbo_vae/checkpoint.ckpt`` only
+    contains tensor/dict state and loads with ``weights_only=True``. Custom
+    training checkpoints carrying non-tensor optimizer objects must be exported
+    to ``model.safetensors`` (see ``load_magi2_turbo_vae``).
+    """
     try:
         return torch.load(path, map_location="cpu", weights_only=True)
     except (pickle.UnpicklingError, AttributeError) as e:
-        logger.warning(
-            "[magi2] %s needs weights_only=False (%s); it is a training "
-            "checkpoint carrying non-tensor objects",
-            os.path.basename(path),
-            type(e).__name__,
-        )
-        return torch.load(path, map_location="cpu", weights_only=False)
+        raise ValueError(
+            f"[magi2] {os.path.basename(path)} cannot be loaded with weights_only=True "
+            f"({type(e).__name__}: {e}). Export a tensor-only checkpoint with "
+            "strip_turbo_vae_state_dict_prefix(...) and save it as "
+            f"{_SINGLE_NAME!r} in the same directory, or disable the turbo "
+            "decoder via pipeline config {'use_turbo_vae': false}."
+        ) from e
 
 
 def _wan_pth_residual_block_key(tail: str) -> str:
@@ -689,12 +695,19 @@ def load_magi2_turbo_vae(
     device: torch.device,
     param_dtype: torch.dtype,
 ) -> Magi2TurboVAE:
-    """Three payload shapes are normalized by ``strip_turbo_vae_state_dict_prefix`` (magi2_core/model/turbo_vaed.py:1038-1061)."""
-    path = os.path.join(component_path, _TURBO_VAE_FILE)
+    """Load the distilled turbo decoder from ``model.safetensors`` if present,
+    else ``checkpoint.ckpt`` (three payload shapes are normalized by
+    ``strip_turbo_vae_state_dict_prefix``, magi2_core/model/turbo_vaed.py:1038-1061)."""
     with set_default_torch_dtype(param_dtype), torch.device("meta"):
         vae = Magi2TurboVAE(config)
 
-    state = strip_turbo_vae_state_dict_prefix(_torch_load(path))
+    safetensors_path = os.path.join(component_path, _SINGLE_NAME)
+    if os.path.exists(safetensors_path):
+        with safe_open(safetensors_path, framework="pt") as handle:
+            raw_state = {name: handle.get_tensor(name) for name in handle.keys()}  # noqa: SIM118
+    else:
+        raw_state = _torch_load(os.path.join(component_path, _TURBO_VAE_FILE))
+    state = strip_turbo_vae_state_dict_prefix(raw_state)
     state = {
         name: tensor.to(device=device, dtype=param_dtype)
         for name, tensor in state.items()

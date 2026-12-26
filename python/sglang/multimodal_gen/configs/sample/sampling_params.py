@@ -497,6 +497,9 @@ class SamplingParams:
         False  # Whether to round down num_frames if it's not divisible by num_gpus
     )
 
+    # Model-owned records that may appear in Req.extra on the worker wire.
+    request_extra_types: ClassVar[tuple[type, ...]] = ()
+
     # Subclasses can set these to provide model-specific default resolutions.
     # The base __post_init__ will apply them when height/width are not provided.
     _default_height: ClassVar[int | None] = None

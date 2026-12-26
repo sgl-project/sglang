@@ -36,6 +36,11 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
     _Unsupported,
     ipc_shareable_zeros,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
+)
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 
@@ -454,7 +459,7 @@ def _member_devices_and_profile(
     planning gathered in the same collective."""
     world_size = dist.get_world_size(group=group)
     members: list = [None] * world_size
-    dist.all_gather_object(
+    gather_values(
         members,
         (socket.gethostname(), device, _local_device_profile(device)),
         group=group,
@@ -798,29 +803,19 @@ class IpcA2AMultiState:
         frees `t` only once that count is back to zero, so one handle opened by
         world - 1 peers never frees it (every dropped pool or staging buffer
         stayed allocated)."""
-        from torch.multiprocessing.reductions import reduce_tensor
 
         mine = [
-            None if member == self.rank else reduce_tensor(t)
+            None if member == self.rank else export_peer_tensor(t)
             for member in range(self.world)
         ]
         handles: list = [None] * self.world
-        dist.all_gather_object(handles, mine, group=group)
-        dev = torch.cuda.current_device()
+        gather_values(handles, mine, group=group)
         out = []
         for member, theirs in enumerate(handles):
             if member == self.rank:
                 out.append(t)
                 continue
-            fn, args = theirs[self.rank]
-            args = list(args)
-            for i, v in enumerate(args):
-                if isinstance(v, torch.device):
-                    args[i] = torch.device(f"cuda:{dev}")
-                elif isinstance(v, int) and i == 6:
-                    # rebuild_cuda_tensor positional device index
-                    args[i] = dev
-            out.append(fn(*args))
+            out.append(open_peer_tensor(theirs[self.rank]))
         return out
 
     def init(self, group) -> int:

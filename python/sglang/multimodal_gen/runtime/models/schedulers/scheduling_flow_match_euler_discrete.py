@@ -648,4 +648,42 @@ class FlowMatchEulerDiscreteScheduler(
         return self.config.num_train_timesteps
 
 
+class LTX2FlowMatchScheduler(FlowMatchEulerDiscreteScheduler):
+    """Override ``_time_shift_exponential`` to use torch f32 instead of numpy f64."""
+
+    def set_timesteps(
+        self,
+        num_inference_steps=None,
+        device=None,
+        sigmas=None,
+        mu=None,
+        timesteps=None,
+    ):
+        if sigmas is not None and timesteps is None and mu is None:
+            sigmas = torch.tensor(sigmas, dtype=torch.float32, device=device)
+            timesteps = sigmas * self.config.num_train_timesteps
+            sigmas = torch.cat([sigmas, torch.zeros(1, device=sigmas.device)])
+            self.num_inference_steps = len(timesteps)
+            self.timesteps = timesteps
+            self.sigmas = sigmas
+            self._step_index = None
+            self._begin_index = None
+            return
+
+        return super().set_timesteps(
+            num_inference_steps=num_inference_steps,
+            device=device,
+            sigmas=sigmas,
+            mu=mu,
+            timesteps=timesteps,
+        )
+
+    def _time_shift_exponential(self, mu, sigma, t):
+        if isinstance(t, np.ndarray):
+            t_torch = torch.from_numpy(t).to(torch.float32)
+            result = math.exp(mu) / (math.exp(mu) + (1 / t_torch - 1) ** sigma)
+            return result.numpy()
+        return math.exp(mu) / (math.exp(mu) + (1 / t - 1) ** sigma)
+
+
 EntryClass = FlowMatchEulerDiscreteScheduler

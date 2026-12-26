@@ -846,8 +846,8 @@ def _init_heterogeneous_states(
         ),
         mock.patch.object(ipc_a2a_multi.dist, "get_world_size", return_value=world),
         mock.patch.object(
-            ipc_a2a_multi.dist,
-            "all_gather_object",
+            ipc_a2a_multi,
+            "gather_values",
             side_effect=fake_all_gather_object,
         ),
         mock.patch.object(ipc_a2a_multi.dist, "all_reduce"),
@@ -917,9 +917,9 @@ def _run_heterogeneous_group_planning(
 
     with (
         mock.patch.object(
-            ipc_a2a_multi.dist,
-            "all_gather_object",
-            side_effect=AssertionError("must not call all_gather_object during _plan"),
+            ipc_a2a_multi,
+            "gather_values",
+            side_effect=AssertionError("must not call gather_values during _plan"),
         ),
         mock.patch.object(
             ipc_a2a_multi,
