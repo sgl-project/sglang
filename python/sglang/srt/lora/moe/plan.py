@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache
 from typing import Any, Literal, Mapping
@@ -14,6 +14,7 @@ import pydantic
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from sglang.kernels.ops.lora.moe.activation import ActivationFn
+from sglang.srt.lora.plan_utils import expand_when
 from sglang.srt.lora.utils import Phase
 
 logger = logging.getLogger(__name__)
@@ -549,6 +550,7 @@ class _PlanRowModel(pydantic.BaseModel):
     layout: Literal["per_expert", "shared"] | None = None
     phase: Phase | None = None
     max_rank: int | None = None
+    max_tokens: pydantic.PositiveInt | None = None
     # For kernels that need a rank floor (epilogue down-B: 8, keeping rank 0 off it).
     min_rank: int | None = pydantic.Field(default=None, gt=0)
     # For kernels taking only rank multiples of a tile row count (epilogue down-B: 8).
@@ -581,12 +583,59 @@ class _DomainModel(pydantic.BaseModel):
         )
 
 
+class _DecodeDownATile(pydantic.BaseModel):
+    """First matching width for decode rows without an explicit token ladder."""
+
+    model_config = _STRICT
+
+    family: Literal["grouped", "per_row"]
+    min_rank: pydantic.PositiveInt = 1
+    max_rank: pydantic.PositiveInt
+    max_local_experts: pydantic.PositiveInt | None = None
+    max_tokens: pydantic.PositiveInt
+    block_size_n: pydantic.PositiveInt
+
+    @pydantic.model_validator(mode="after")
+    def _validate(self) -> _DecodeDownATile:
+        if self.min_rank > self.max_rank:
+            raise ValueError("min_rank exceeds max_rank")
+        if not _is_power_of_two(self.block_size_n) or (
+            self.family == "grouped" and self.block_size_n < 16
+        ):
+            raise ValueError("invalid decode down-A tile width")
+        return self
+
+    def matches(
+        self, *, family: AFamily, physical_rank: int, num_local_experts: int
+    ) -> bool:
+        return (
+            self.family == family
+            and self.min_rank <= physical_rank <= self.max_rank
+            and (
+                self.max_local_experts is None
+                or num_local_experts <= self.max_local_experts
+            )
+        )
+
+
 class _PlansFileModel(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid")
 
     domain: _DomainModel = pydantic.Field(default_factory=_DomainModel)
     scenarios: list[_PlanRowModel] = pydantic.Field(default_factory=list)
     fallback: list[_PlanRowModel]
+    decode_down_a: list[_DecodeDownATile] = pydantic.Field(default_factory=list)
+
+    @pydantic.field_validator("scenarios", "fallback", mode="before")
+    @classmethod
+    def _expand_rows(cls, rows):
+        selectors = _PlanRowModel.model_fields.keys() - {
+            "name",
+            "plan",
+            "tiles",
+            "base_gemm_rows",
+        }
+        return expand_when(rows, selectors, _PlanRowModel)
 
 
 _CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs")
@@ -656,16 +705,60 @@ class SelectedPlan:
     base_gemm_rows: str
     plan: MoePlan
     tiles: TileTable
+    max_tokens: int | None = None
 
 
-def _tile_table(rules: list[_TileRuleModel], physical_rank: int) -> TileTable:
+@dataclass(frozen=True, slots=True)
+class PlanSchedule:
+    """First matching scenario for each physical token interval, bound at init."""
+
+    variants: tuple[SelectedPlan, ...]
+
+    def for_tokens(self, n: int) -> SelectedPlan:
+        for row in self.variants:
+            if row.max_tokens is None or n <= row.max_tokens:
+                return row
+        raise AssertionError("missing unbounded plan")
+
+    @property
+    def bounds(self) -> tuple[int, ...]:
+        """Include only tile boundaries inside each scenario's active interval."""
+        bounds = []
+        lower = 0
+        for row in self.variants:
+            upper = row.max_tokens
+            bounds.extend(
+                b
+                for b in row.tiles.bounds
+                if lower < b and (upper is None or b < upper)
+            )
+            if upper is not None:
+                bounds.append(upper)
+                lower = upper
+        return tuple(sorted(set(bounds)))
+
+
+def _tile_table(
+    rules: list[_TileRuleModel],
+    physical_rank: int,
+    override: tuple[_DecodeDownATile, MoePlan] | None = None,
+) -> TileTable:
     """Drop the rules the bound rank excludes; keep the token bounds for each forward."""
     resolved: list[tuple[int, MoeLoraLaunchConfig]] = []
     for rule in rules:
         if rule.max_rank is not None and physical_rank > rule.max_rank:
             continue
         bound = rule.max_tokens if rule.max_tokens is not None else 1 << 30
-        resolved.append((bound, MoeLoraLaunchConfig(**rule.sites)))
+        config = MoeLoraLaunchConfig(**rule.sites)
+        # A rank's explicit token ladder takes precedence over family defaults.
+        if not resolved and rule.max_tokens is None and override is not None:
+            tile, plan = override
+            if tile.block_size_n < config.down_a["BLOCK_SIZE_N"]:
+                down_a = {**config.down_a, "BLOCK_SIZE_N": tile.block_size_n}
+                narrowed = replace(config, down_a=down_a)
+                _validate_plan_launch_config(plan, narrowed)
+                resolved.append((tile.max_tokens, narrowed))
+        resolved.append((bound, config))
         if rule.max_tokens is None:
             break  # An unbounded rule shadows all later rules.
     if not resolved:
@@ -757,7 +850,7 @@ def resolve_plans(
     quant_family: str,
     vendor: str,
     act_scale: str = "static",
-) -> dict[Phase, SelectedPlan]:
+) -> dict[Phase, PlanSchedule]:
     """``act_scale`` is the base layer's mode: ``static`` except per-token NVFP4."""
     table = _load_plans(architecture)
     layout_name = "shared" if is_shared_outer else "per_expert"
@@ -767,48 +860,67 @@ def resolve_plans(
     rows = table.scenarios if in_domain else []
     if not in_domain:
         _warn_out_of_domain(architecture, hidden_size, num_local_experts)
-    selected: dict[Phase, SelectedPlan] = {}
+
+    def bind(row: _PlanRowModel, phase: Phase, lower: int) -> SelectedPlan:
+        plan = _build_plan(
+            row.plan, activation=activation, is_shared_outer=is_shared_outer
+        )
+        override = None
+        if phase is Phase.DECODE:
+            for tile in table.decode_down_a:
+                if tile.matches(
+                    family=plan.down_a.family,
+                    physical_rank=physical_rank,
+                    num_local_experts=num_local_experts,
+                ):
+                    if lower < tile.max_tokens:
+                        override = (tile, plan)
+                    break
+        return SelectedPlan(
+            name=row.name,
+            max_tokens=row.max_tokens,
+            base_gemm_rows=row.base_gemm_rows,
+            plan=plan,
+            tiles=_tile_table(row.tiles, physical_rank, override),
+        )
+
+    selected: dict[Phase, PlanSchedule] = {}
     for phase in Phase:
         # Earlier rows take precedence, including wildcard rows.
-        row = next(
-            (
-                candidate
-                for candidate in (*rows, *table.fallback)
-                if candidate.layout in (None, layout_name)
-                and candidate.phase in (None, phase)
-                and (candidate.max_rank is None or physical_rank <= candidate.max_rank)
-                and (candidate.min_rank is None or physical_rank >= candidate.min_rank)
+        variants = []
+        lower = 0
+        for row in (*rows, *table.fallback):
+            if not (
+                row.layout in (None, layout_name)
+                and row.phase in (None, phase)
+                and (row.max_rank is None or physical_rank <= row.max_rank)
+                and (row.min_rank is None or physical_rank >= row.min_rank)
                 and (
-                    candidate.rank_multiple is None
-                    or physical_rank % candidate.rank_multiple == 0
+                    row.rank_multiple is None or physical_rank % row.rank_multiple == 0
                 )
                 and (
-                    candidate.min_local_experts is None
-                    or num_local_experts >= candidate.min_local_experts
+                    row.min_local_experts is None
+                    or num_local_experts >= row.min_local_experts
                 )
                 and (
-                    candidate.max_local_experts is None
-                    or num_local_experts <= candidate.max_local_experts
+                    row.max_local_experts is None
+                    or num_local_experts <= row.max_local_experts
                 )
-                and (candidate.quant is None or quant_family in candidate.quant)
-                and (candidate.vendor is None or vendor in candidate.vendor)
-                and (candidate.act_scale is None or act_scale in candidate.act_scale)
-            ),
-            None,
-        )
-        if row is None:
+                and (row.quant is None or quant_family in row.quant)
+                and (row.vendor is None or vendor in row.vendor)
+                and (row.act_scale is None or act_scale in row.act_scale)
+            ):
+                continue
+            if row.max_tokens is not None and row.max_tokens <= lower:
+                continue  # Earlier rows already cover this interval.
+            variants.append(bind(row, phase, lower))
+            if row.max_tokens is None:
+                selected[phase] = PlanSchedule(tuple(variants))
+                break
+            lower = row.max_tokens
+        else:
             raise RuntimeError(
                 f"no MoE LoRA plan row matches ({layout_name}, {phase.value}) "
                 f"on {architecture}"
             )
-        selected[phase] = SelectedPlan(
-            name=row.name,
-            base_gemm_rows=row.base_gemm_rows,
-            plan=_build_plan(
-                row.plan,
-                activation=activation,
-                is_shared_outer=is_shared_outer,
-            ),
-            tiles=_tile_table(row.tiles, physical_rank),
-        )
     return selected

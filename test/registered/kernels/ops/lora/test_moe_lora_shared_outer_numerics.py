@@ -16,7 +16,7 @@ from sglang.kernels.ops.lora.moe.activation import ActivationFn
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.lora.moe.base_gemm_provider import select_provider_cls
-from sglang.srt.lora.moe.plan import SelectedPlan, resolve_plans
+from sglang.srt.lora.moe.plan import PlanSchedule, SelectedPlan, resolve_plans
 from sglang.srt.lora.moe.quant_info import MoeLoraBf16QuantInfo
 from sglang.srt.lora.moe.runner import MoeLoraBatch, MoeLoraRunner
 from sglang.srt.lora.utils import Phase, architecture_for_capability
@@ -162,7 +162,7 @@ def _build_runner(
         hidden_size=_HIDDEN,
         num_local_experts=_EXPERTS,
         vendor=vendor,
-    )[phase]
+    )[phase].for_tokens(_NUM_TOKENS)
     launch_config = choice.tiles.config_for(_NUM_TOKENS)
     provider_cls = select_provider_cls(choice.base_gemm_rows, "bf16", vendor)
     provider = provider_cls(
@@ -187,7 +187,7 @@ def _build_runner(
     selected = SelectedPlan(
         name="test", base_gemm_rows="test", plan=choice.plan, tiles=tiles
     )
-    runner.plans = {Phase.PREFILL: selected, Phase.DECODE: selected}
+    runner.plans = dict.fromkeys(Phase, PlanSchedule((selected,)))
     return runner
 
 

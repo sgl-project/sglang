@@ -1,6 +1,77 @@
 {
  "rows": [
   {
+   "name": "grouped_wo_a.n16",
+   "kinds": [
+    "grouped_wo_a"
+   ],
+   "when": [
+    {
+     "phase": "decode",
+     "min_rank": 65,
+     "max_rank": 256,
+     "max_tokens": 32
+    },
+    {
+     "max_rank": 16,
+     "max_tokens": 96
+    },
+    {
+     "max_rank": 48,
+     "max_tokens": 96,
+     "max_pair_rows": 256
+    },
+    {
+     "max_rank": 64,
+     "max_tokens": 96,
+     "max_pair_rows": 128
+    }
+   ],
+   "spec": {
+    "overlap": "a",
+    "a_tiles": {
+     "BLOCK_SIZE_N": 16,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 4,
+     "num_stages": 3
+    }
+   }
+  },
+  {
+   "name": "grouped_wo_a.tokens_le96",
+   "kinds": [
+    "grouped_wo_a"
+   ],
+   "max_rank": 64,
+   "max_tokens": 96,
+   "spec": {
+    "overlap": "a"
+   }
+  },
+  {
+   "name": "prefill.grouped_wo_a.tokens_le576",
+   "kinds": [
+    "grouped_wo_a"
+   ],
+   "phase": "prefill",
+   "max_rank": 64,
+   "max_tokens": 576,
+   "when": [
+    {
+     "min_rank": 48
+    },
+    {
+     "min_rank": 32,
+     "max_pair_rows": 3072
+    }
+   ],
+   "spec": {
+    "block_size": 64,
+    "overlap": "a"
+   }
+  },
+  {
    "name": "decode.sink_gate_up.tokens_le16.n_le4096",
    "kinds": [
     "sink_gate_up"
@@ -3027,6 +3098,45 @@
    }
   },
   {
+   "name": "prefill.linear.rank_le64.tokens_le96.wide",
+   "kinds": [
+    "linear"
+   ],
+   "phase": "prefill",
+   "max_rank": 64,
+   "max_tokens": 96,
+   "min_out_features": 5120,
+   "spec": {
+    "b_tiles": {
+     "BLOCK_SIZE_N": 64,
+     "BLOCK_SIZE_K": 64,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 8,
+     "num_stages": 2
+    }
+   }
+  },
+  {
+   "name": "prefill.linear.rank_le64.tokens_le384.wide",
+   "kinds": [
+    "linear"
+   ],
+   "phase": "prefill",
+   "max_rank": 64,
+   "max_tokens": 384,
+   "min_out_features": 5120,
+   "spec": {
+    "b_tiles": {
+     "BLOCK_SIZE_N": 128,
+     "BLOCK_SIZE_K": 64,
+     "GROUP_SIZE_M": 8,
+     "num_warps": 8,
+     "num_stages": 2
+    },
+    "overlap": "a"
+   }
+  },
+  {
    "name": "prefill.tokens_le512",
    "max_tokens": 512,
    "phase": "prefill",
@@ -3147,6 +3257,31 @@
      "num_stages": 1
     }
    }
+  }
+ ],
+ "overlaps": [
+  {
+   "name": "prefill.linear.tokens_le96",
+   "kinds": [
+    "linear"
+   ],
+   "phase": "prefill",
+   "max_rank": 64,
+   "max_tokens": 96,
+   "overlap": "a"
+  },
+  {
+   "name": "prefill.linear.rank32_64.tokens_le384.n1280",
+   "kinds": [
+    "linear"
+   ],
+   "phase": "prefill",
+   "min_rank": 32,
+   "max_rank": 64,
+   "max_tokens": 384,
+   "min_out_features": 1280,
+   "max_out_features": 1280,
+   "overlap": "a"
   }
  ]
 }

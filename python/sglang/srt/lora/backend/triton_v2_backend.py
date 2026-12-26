@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import ClassVar
@@ -66,6 +65,7 @@ class TritonV2LoRABackend(BaseLoRABackend):
         )
         self.lm_head_runner: DenseLoraRunner | None = None
         self.decode_cuda_graph_batch_info: _BatchInfo | None = None
+        self._tail_batch: _BatchInfo | None = None
 
     def validate_lora_targets(self, base_model, target_modules: set[str]) -> None:
         if "lm_head" in target_modules and self.lm_head_runner is None:
@@ -89,28 +89,55 @@ class TritonV2LoRABackend(BaseLoRABackend):
             self.lm_head_runner.reset_routes()
 
     @contextmanager
-    def use_token_rows(
-        self,
-        rows: Callable[[torch.Tensor], torch.Tensor],
-        *,
-        padding_mask: torch.Tensor | None = None,
+    def use_prefill_tail_slots(
+        self, slots: torch.Tensor, *, live_rows: int | None = None
     ):
-        """Follow a temporary selection of hidden-state rows in dense and MoE layers."""
+        """Bind selected tail rows during ordinary prefill only."""
         full = self.batch_info
-        if full is None:
-            yield
-            return
-        slots = rows(full.token_slots)
-        if padding_mask is not None:
-            slots = slots.masked_fill(padding_mask, -1)
         full_rows = self.runner.num_tokens
-        self.batch_info = replace(full, token_slots=slots, num_tokens=slots.numel())
+        if live_rows is not None:
+            # The row-bucket runner only overwrites the live prefix on replay.
+            slots[live_rows:].fill_(-1)
+            # Eager extends can replace their rank/scale tensors on every call.
+            # The tail graph owns its slots and needs stable per-slot data too.
+            if self._tail_batch is None:
+                self._tail_batch = self._new_batch(0, 0, graph=True)
+                self._tail_batch.is_prefill = True
+                # Capture both paths even on base-only warmup.
+                self._tail_batch.has_active_lora = True
+            batch = self._tail_batch
+            head = 2 * self.max_device_loras
+            batch.packed[:head].copy_(full.packed[:head])
+        else:
+            batch = full
+
+        def bind(info, n):
+            self.batch_info = info
+            self.runner.begin_batch(
+                token_slots=info.token_slots,
+                lora_ranks=info.lora_ranks,
+                scalings=info.scalings,
+                num_tokens=n,
+                phase=Phase.PREFILL,
+                graph_mode=info.use_graph_workspace,
+                is_prefill_graph=True,
+            )
+
         try:
-            self.runner.bind_token_slots(slots, slots.numel())
+            bind(
+                replace(batch, token_slots=slots, num_tokens=slots.numel()),
+                slots.numel(),
+            )
             yield
         finally:
-            self.batch_info = full
-            self.runner.bind_token_slots(full.token_slots, full_rows)
+            bind(full, full_rows)
+
+    def begin_tail_capture(self):
+        # Only warmup and capture enter the body. Eager KV stores between
+        # replayed segments must not overwrite the captured sorted routes.
+        self.batch_info.use_graph_workspace = True
+        self.lora_workspace.begin_forward(graph_mode=True, is_prefill_graph=True)
+        self.runner.reset_routes()
 
     def init_cuda_graph_moe_buffers(
         self, max_bs, max_loras, compute_dtype, moe_layer, *, prefill=False

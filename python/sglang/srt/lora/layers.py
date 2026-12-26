@@ -1046,6 +1046,8 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
     rather than computed independently and added at the end.
     """
 
+    source_scales_released = False
+
     def __init__(
         self,
         base_layer: FusedMoE,
@@ -1143,6 +1145,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 )
             # Keep dispatch, combine, and distributed reduction in the base layer.
             self._base_run_moe_core = base_layer.run_moe_core
+            if self._moe_lora_runner.release_source_scales(base_layer):
+                self.source_scales_released = True
+                self._base_run_moe_core = self._run_moe_core_base_only
+                self._weight_check_error = self._weight_export_error = (
+                    "Original MXFP4 scales were released. Reload the checkpoint "
+                    "with SGLANG_LORA_MXFP4_RELEASE_SCALES=0 for weight operations."
+                )
+                self.guard_fixed_weights(base_layer)
             base_layer.run_moe_core = (
                 self._run_moe_core_base_only
                 if max_lora_rank is None
@@ -1287,12 +1297,34 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # run lora moe_runner
         return self._forward_with_lora(hidden_states, topk_output, lora_info, **kwargs)
 
+    def guard_fixed_weights(self, module):
+        module.register_state_dict_pre_hook(self._reject_weight_operation)
+        module.register_load_state_dict_pre_hook(self._reject_weight_operation)
+
+    def _reject_weight_operation(self, *_):
+        raise RuntimeError(self._weight_export_error)
+
+    def _apply(self, fn, recurse=True):
+        if self.source_scales_released:
+            self._reject_weight_operation()
+        return super()._apply(fn, recurse)
+
     def _run_moe_core_base_only(self, dispatch_output):
         batch_info = self.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL)
+        if batch_info is None and self.source_scales_released:
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_is_capture_mode,
+            )
+            from sglang.srt.runtime_context import get_flags
+
+            prefill_graph = get_flags().dp.capturing_prefill_graph
+            is_prefill = prefill_graph or get_forward().is_extend_in_batch
+            use_cuda_graph = prefill_graph or get_is_capture_mode()
+        else:
+            is_prefill = batch_info is not None and batch_info.is_prefill
+            use_cuda_graph = batch_info is not None and batch_info.use_graph_workspace
         return self._moe_lora_runner.run_base_only(
-            dispatch_output,
-            is_prefill=batch_info is not None and batch_info.is_prefill,
-            use_cuda_graph=batch_info is not None and batch_info.use_graph_workspace,
+            dispatch_output, is_prefill=is_prefill, use_cuda_graph=use_cuda_graph
         )
 
     def _run_moe_core_with_lora(self, dispatch_output):

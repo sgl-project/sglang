@@ -189,10 +189,16 @@ class TestDraftGraphSetupFollowsTheDraftEntry(CustomTestCase):
     def test_sizing_and_autotune_see_the_backends_the_draft_runs_with(self):
         from sglang.srt.configs.model_execution import draft_moe_backend_names
 
-        for algorithm, own in (("DFLASH", False), ("DSPARK", False), ("EAGLE", True)):
-            with self.subTest(algorithm=algorithm):
+        for algorithm, target, expected in (
+            ("DFLASH", "triton", ("triton", "none")),
+            ("DSPARK", "triton", ("triton", "none")),
+            ("EAGLE", "triton", ("cutlass", "deepep")),
+            ("DFLASH", "lora_marlin", ("cutlass", "none")),
+            ("DSPARK", "lora_cutedsl", ("cutlass", "none")),
+        ):
+            with self.subTest(algorithm=algorithm, target=target):
                 override = get_context().override_server_args(
-                    moe_runner_backend="triton",
+                    moe_runner_backend=target,
                     moe_a2a_backend="none",
                     speculative_moe_runner_backend="cutlass",
                     speculative_moe_a2a_backend="deepep",
@@ -209,7 +215,6 @@ class TestDraftGraphSetupFollowsTheDraftEntry(CustomTestCase):
                         for role in (ModelRole.TARGET, ModelRole.DRAFT)
                     }
                 )
-                expected = ("cutlass", "deepep") if own else ("triton", "none")
                 self.assertEqual(draft_moe_backend_names(), expected)
                 override.restore()
 

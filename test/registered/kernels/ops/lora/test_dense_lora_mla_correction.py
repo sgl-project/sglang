@@ -173,19 +173,25 @@ def test_correction_matches_legacy_and_reference(decode, side):
     )
 
 
-@pytest.mark.parametrize("decode", [True, False])
-def test_grouped_wo_a_correction(decode):
-    # DeepSeek V4.1 Flash TP4 has two local groups and no K rows in B.
-    groups, dim, width = 2, 4096, 1024
-    info, slots = _batch(decode)
+@pytest.mark.parametrize("decode,groups", [(True, 2), (False, 2), (False, 8)])
+def test_grouped_wo_a_correction(decode, groups):
+    # At rank 32, 33 rows × 8 groups cross the 256-pair tile boundary.
+    dim, width = 4096, 1024
+    info, slots = _batch(decode, tokens=33 if groups == 8 else None)
     a, b = _pool(53, groups, qk_nope=0, v_dim=width, kv=dim)
-    layer = _attention(_engine(info, slots, decode), info, a, b).kv_b_proj
+    engine = _engine(info, slots, decode)
+    layer = _attention(engine, info, a, b).kv_b_proj
     x = torch.randn(len(slots), groups, dim, device=DEVICE, dtype=DTYPE)
     base = torch.randn(len(slots), groups, width, device=DEVICE, dtype=DTYPE)
     prepared = mla_correction.prepare_grouped_correction(layer, x)
     out = mla_correction.apply_correction(prepared, base.clone())
     expected = base.float() + _reference(x, a, b, slots, "v", qk_nope=0)
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+
+    if decode:
+        fallback = mla_correction._prepare(layer, x, "v")
+        reference = mla_correction.apply_correction(fallback, base.clone())
+        assert torch.equal(out.view(torch.int16), reference.view(torch.int16))
 
 
 @pytest.mark.parametrize("mode", ["eager", "decode_graph", "prefill_graph"])
@@ -203,6 +209,7 @@ def test_pair_route_stream_reuse_and_replay(monkeypatch, mode):
         for width in (KV_RANK, V_HEAD)
     ]
     outputs = [[torch.empty_like(base) for base in bases] for _ in layers]
+    wo_out = torch.empty(tokens, HEADS, FULL_K, device=DEVICE, dtype=DTYPE)
     caller = torch.cuda.Stream()
     builds = []
     build = engine._build_pair_route
@@ -217,6 +224,7 @@ def test_pair_route_stream_reuse_and_replay(monkeypatch, mode):
 
     def forward():
         engine.reset_routes()
+        before = len(builds)
         routes = []
         for layer, (q_out, v_out) in zip(layers, outputs):
             q_prepared = mla_correction.prepare_q_correction(layer, q)
@@ -226,20 +234,26 @@ def test_pair_route_stream_reuse_and_replay(monkeypatch, mode):
             v_out.copy_(bases[1])
             mla_correction.apply_correction(v_prepared, v_out)
             routes.extend((q_prepared.route, v_prepared.route))
-        assert all(route is routes[0] for route in routes)
+        # The last layer's V slice must agree with a full grouped expansion.
+        grouped = mla_correction.prepare_grouped_correction(layers[-1].kv_b_proj, v)
+        wo_out.zero_()[..., QK_NOPE:].copy_(bases[1])
+        mla_correction.apply_correction(grouped, wo_out)
+        assert all(route is q_prepared.route for route in routes)
+        shared = grouped.plan.block_size == q_prepared.plan.block_size
+        assert (grouped.route is q_prepared.route) == shared
+        assert len(builds) - before == (1 if shared else 2)
 
     caller.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(caller):
         forward()
         forward()
     torch.cuda.synchronize()
-    assert len(builds) == 2
     graph = None
     if mode != "eager":
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=caller):
             forward()
-        assert len(builds) == 3
+        captured = len(builds)
 
     for step in range(3):
         current_slots = [(slot + step) % SLOTS if slot >= 0 else -1 for slot in slots]
@@ -255,11 +269,11 @@ def test_pair_route_stream_reuse_and_replay(monkeypatch, mode):
             caller.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(caller):
                 forward()
-            assert len(builds) == 3 + step
         else:
             graph.replay()
-            assert len(builds) == 3  # Replay cannot rebuild a Python route cache.
+            assert len(builds) == captured  # No Python route rebuild on replay.
         torch.cuda.synchronize()
+        torch.testing.assert_close(wo_out[..., QK_NOPE:], outputs[-1][1])
         for layer, (q_out, v_out) in zip(layers, outputs):
             a, b = layer.kv_b_proj.A_buffer, layer.kv_b_proj.B_buffer
             for side, x, out, base in zip(("q", "v"), (q, v), (q_out, v_out), bases):

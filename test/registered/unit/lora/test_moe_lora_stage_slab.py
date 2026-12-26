@@ -1,6 +1,7 @@
 """MoE LoRA workspace allocation and capture-lifetime contracts."""
 
 import weakref
+from dataclasses import replace
 from itertools import combinations
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,7 +17,7 @@ from sglang.srt.lora.moe.base_gemm_provider.triton import (
     TritonBf16PairProvider,
     TritonFp8PairProvider,
 )
-from sglang.srt.lora.moe.plan import resolve_plans
+from sglang.srt.lora.moe.plan import PlanSchedule, resolve_plans
 from sglang.srt.lora.moe.quant_info import MoeLoraBf16QuantInfo, MoeLoraFp8QuantInfo
 from sglang.srt.lora.moe.runner import MoeLoraRunner
 from sglang.srt.lora.utils import Phase
@@ -156,7 +157,11 @@ def test_graphs_keep_one_slab_per_stream_across_split_k_buckets(
         vendor="triton",
     )
     runner = MoeLoraRunner(
-        providers={p.base_gemm_rows: provider for p in plans.values()},
+        providers={
+            v.base_gemm_rows: provider
+            for schedule in plans.values()
+            for v in schedule.variants
+        },
         top_k=8,
         routed_scaling_factor=None,
     )
@@ -187,7 +192,12 @@ def test_graphs_keep_one_slab_per_stream_across_split_k_buckets(
         nonlocal capturing
         prefill = phase is Phase.PREFILL
         layout = runner._stage_layout(
-            provider, plans[phase], n, max_loras=4, gate_up_bridge=32, down_bridge=16
+            provider,
+            plans[phase].for_tokens(n),
+            n,
+            max_loras=4,
+            gate_up_bridge=32,
+            down_bridge=16,
         )
         workspace.begin_forward(graph_mode=True, is_prefill_graph=prefill)
         for capturing in (False, True):
@@ -244,6 +254,18 @@ def test_graphs_keep_one_slab_per_stream_across_split_k_buckets(
     expected = {1: max(prefill, dec16)}
     if second_stream:
         expected[2] = dec16
+
+    # On a fresh stream, switch to the fused plan above 32, a scenario-only bound.
+    stream = 3
+    small = replace(plans[Phase.DECODE].for_tokens(32), max_tokens=32)
+    plans[Phase.DECODE] = PlanSchedule((small, plans[Phase.PREFILL].for_tokens(33)))
+    manager.init_decode_cuda_graph_batch_info(
+        max_bs_in_cuda_graph=33, num_tokens_per_req=1
+    )
+    dec33 = capture(33, Phase.DECODE)
+    dec32 = capture(32, Phase.DECODE)
+    assert dec32 > dec33
+    expected[stream] = dec32
     assert {key[1]: slab.numel() for key, slab in workspace._slabs.items()} == expected
     assert not workspace._retired
 
@@ -380,7 +402,7 @@ def test_runner_stage_specs_group_live_buffers():
         )
         specs = runner._stage_specs(
             provider,
-            plans[phase],
+            plans[phase].for_tokens(num_tokens),
             num_tokens,
             max_loras=4,
             gate_up_bridge=32,

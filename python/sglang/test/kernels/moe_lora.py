@@ -64,6 +64,7 @@ def check_marlin_lora_replay(
     from sglang.kernels.ops.lora.moe.activation import ActivationFn
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
+    from sglang.srt.lora.moe.plan import PlanSchedule
     from sglang.srt.lora.moe.runner import MoeLoraRunner
     from sglang.srt.lora.utils import Phase
     from sglang.srt.runtime_context import get_context
@@ -87,7 +88,7 @@ def check_marlin_lora_replay(
         swiglu_limit=swiglu_limit,
     )
     runner.validate_plan(selected.plan, base_gemm_rows=selected.base_gemm_rows)
-    runner.plans = {phase: selected}
+    runner.plans = {phase: PlanSchedule((selected,))}
     dispatch = StandardDispatchOutput(
         hidden_states=hidden,
         hidden_states_scale=None,

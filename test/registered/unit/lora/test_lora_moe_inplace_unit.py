@@ -106,6 +106,118 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
                 else:
                     self.assertIsNone(error)
 
+    def test_mxfp4_release_needs_packed_base_and_fixed_weights(self):
+        import weakref
+
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.lora.layers import FusedMoEWithLoRA
+        from sglang.srt.lora.lora_manager import LoRAManager
+        from sglang.srt.lora.moe.base_gemm_provider import select_provider_cls
+        from sglang.srt.lora.moe.runner import MoeLoraRunner
+        from sglang.srt.model_executor.weight_checker import WeightChecker
+        from sglang.srt.runtime_context import get_context, get_forward
+
+        base = torch.nn.Module()
+        for k, v in vars(_make_base_layer()).items():
+            setattr(base, k, v)
+        base.run_moe_core = raw = mock.Mock()
+        scales = []
+        for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
+            setattr(
+                base,
+                name,
+                torch.nn.Parameter(
+                    torch.ones(8, dtype=torch.uint8), requires_grad=False
+                ),
+            )
+            scales.append(weakref.ref(getattr(base, name)))
+
+        runner = object.__new__(MoeLoraRunner)
+        runner.run_base_only = mock.Mock()
+        runner.providers = {}
+        for rows in ("route_major", "expert_major"):
+            self.assertFalse(runner.release_source_scales(base))
+            runner.providers[rows] = select_provider_cls(rows, "mxfp4", "cutedsl_w4a16")
+        flag = envs.SGLANG_LORA_MXFP4_RELEASE_SCALES
+        for options in (
+            {"enable_memory_saver": True},
+            {"enable_weights_cpu_backup": True},
+            {"remote_instance_weight_loader_start_seed_via_transfer_engine": True},
+            {"load_format": "runai_streamer"},
+            {"cpu_offload_gb": 1},
+        ):
+            with get_context().override_server_args(**options):
+                with flag.override(None):
+                    self.assertFalse(runner.release_source_scales(base))
+                with (
+                    flag.override(True),
+                    self.assertRaisesRegex(ValueError, "fixed local weights"),
+                ):
+                    runner.release_source_scales(base)
+        with get_context().override_server_args():
+            with flag.override(False):
+                self.assertFalse(runner.release_source_scales(base))
+            other = types.SimpleNamespace(
+                w13_weight_scale_inv=torch.nn.Parameter(),
+                w2_weight_scale_inv=torch.ones(1),
+            )
+            with flag.override(None):
+                self.assertFalse(runner.release_source_scales(other))
+            with (
+                flag.override(True),
+                self.assertRaisesRegex(ValueError, "scale parameters"),
+            ):
+                runner.release_source_scales(other)
+            self.assertIsInstance(other.w13_weight_scale_inv, torch.nn.Parameter)
+        self.assertTrue(all(r() is not None for r in scales))
+        backend = types.SimpleNamespace(
+            name="triton_v2", lora_workspace=object(), get_batch_info=lambda _: None
+        )
+        with (
+            get_context().override_server_args(load_format="fastsafetensors"),
+            flag.override(None),
+            mock.patch(
+                "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                return_value=MoeRunnerBackend.LORA_CUTEDSL,
+            ),
+            mock.patch.object(MoeLoraRunner, "from_layer", return_value=runner),
+        ):
+            layer = FusedMoEWithLoRA(base, backend, max_lora_rank=64)
+            self.assertTrue(all(r() is None for r in scales))
+            dispatch = types.SimpleNamespace(hidden_states=torch.ones(1, 8))
+            for prefill in (False, True):
+                with get_forward().scoped(is_extend_in_batch=prefill):
+                    base.run_moe_core(dispatch)
+                runner.run_base_only.assert_called_with(
+                    dispatch, is_prefill=prefill, use_cuda_graph=False
+                )
+            raw.assert_not_called()
+            root = torch.nn.Sequential(torch.nn.Linear(1, 1), layer)
+            manager = object.__new__(LoRAManager)
+            manager.base_model = root
+            manager.base_hf_config = types.SimpleNamespace(num_hidden_layers=1)
+            manager.target_modules = set()
+            manager.moe_lora_runner_backend = MoeRunnerBackend.LORA_CUTEDSL
+            manager.init_lora_modules()
+            before = root[0].weight.detach().clone()
+            partial = {"0.weight": torch.full_like(before, 42)}
+            checker = object.__new__(WeightChecker)
+            checker._get_model = lambda: root
+            for fn in (
+                lambda: next(checker._model_state()),
+                root.state_dict,
+                lambda: root.load_state_dict(partial, strict=False),
+                lambda: checker.handle("reset_tensors", role="target"),
+                lambda: checker.handle("raw_checksum", role="target"),
+                base.state_dict,
+                lambda: base.load_state_dict({}, strict=False),
+                layer.cpu,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "RELEASE_SCALES=0"):
+                    fn()
+                self.assertTrue(torch.equal(root[0].weight, before))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ from sglang.srt.lora.moe.plan import (
     ActFamily,
     FinalizeFamily,
     MoePlan,
+    PlanSchedule,
     SelectedPlan,
     resolve_plans,
 )
@@ -44,7 +45,7 @@ def _bind_test_menu(runner, plan, launch_config):
     """Bind one plan to both phases to isolate execution from plan selection."""
     tiles = SimpleNamespace(config_for=lambda num_tokens: launch_config)
     selected = SelectedPlan(name="test", base_gemm_rows="test", plan=plan, tiles=tiles)
-    runner.plans = {Phase.PREFILL: selected, Phase.DECODE: selected}
+    runner.plans = dict.fromkeys(Phase, PlanSchedule((selected,)))
 
 
 pytestmark = pytest.mark.skipif(
@@ -85,7 +86,7 @@ def _resolve_execution(
         hidden_size=hidden_size,
         num_local_experts=experts,
         vendor="cutedsl",
-    )[mode]
+    )[mode].for_tokens(num_tokens)
     launch_config = selected.tiles.config_for(num_tokens)
     if architecture == "sm100" and mode is Phase.DECODE:
         # Small-rank decode exercises serial split-K; rank 256 must stay unsplit.
