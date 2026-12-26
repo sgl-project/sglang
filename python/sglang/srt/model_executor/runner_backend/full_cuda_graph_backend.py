@@ -26,7 +26,9 @@ import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    defer_symmetric_memory_graph_registration,
     set_graph_pool_id,
+    set_use_dedicated_symmetric_memory_graph_pool,
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
@@ -42,6 +44,10 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
 )
 from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
     SKIPPABLE,
+)
+from sglang.srt.model_executor.runner_backend_utils.symmetric_memory import (
+    should_prime_symmetric_memory_graph,
+    should_use_dedicated_symmetric_memory_graph_pool,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
@@ -163,6 +169,12 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._cuda_graph_runner = cuda_graph_runner
         self._device_module = cuda_graph_runner.device_module
         self._tp_group = get_parallel().tp_group
+        self._use_symmetric_memory_graph_pool = (
+            should_use_dedicated_symmetric_memory_graph_pool(cuda_graph_runner)
+        )
+        self._prime_symmetric_memory_graph = should_prime_symmetric_memory_graph(
+            cuda_graph_runner
+        )
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._precarve = GraphPoolPrecarve()
         self._reuse_output_buffer = reuse_output_buffer
@@ -177,11 +189,16 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._pool = get_or_create_global_graph_memory_pool(
                 self._device_module, holder=self
             )
+        set_use_dedicated_symmetric_memory_graph_pool(
+            self._use_symmetric_memory_graph_pool
+        )
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         try:
             yield
         finally:
+            set_graph_pool_id(None)
+            set_use_dedicated_symmetric_memory_graph_pool(False)
             self._capture_stream = None
             # A failed first warmup leaves no graph keeping the pool alive.
             if not self._graphs:
@@ -247,14 +264,6 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
-        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
-        graph = (
-            torch.cuda.CUDAGraph(keep_graph=True)
-            if keep_graph
-            else torch.cuda.CUDAGraph()
-        )
-
         graph_ctx: Callable[..., AbstractContextManager]
         if (
             self._memory_saver_adapter is not None
@@ -269,6 +278,39 @@ class FullCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = self._device_module.graph
 
+        prime_graph = None
+        with defer_symmetric_memory_graph_registration(
+            self._tp_group,
+            enabled=self._prime_symmetric_memory_graph,
+        ) as should_prime:
+            if should_prime:
+                # Keep lazy/JIT work from the final warmup out of this extra capture.
+                self._device_module.synchronize()
+                self._tp_group.barrier()
+                prime_graph = torch.cuda.CUDAGraph()
+                with (
+                    graph_pool_capture_scope(),
+                    graph_ctx(
+                        cuda_graph=prime_graph,
+                        pool=self._pool,
+                        stream=self._capture_stream,
+                    ),
+                ):
+                    forward_fn()
+
+        if should_prime:
+            if post_warmup_hook is not None:
+                post_warmup_hook()
+            self._device_module.synchronize()
+            self._tp_group.barrier()
+
+        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
+        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
+        graph = (
+            torch.cuda.CUDAGraph(keep_graph=True)
+            if keep_graph
+            else torch.cuda.CUDAGraph()
+        )
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
@@ -286,6 +328,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
 
         if keep_graph:
             graph.instantiate()
+        del prime_graph
         _upload_cuda_graph(graph, self._capture_stream)
 
         if profiler is not None:

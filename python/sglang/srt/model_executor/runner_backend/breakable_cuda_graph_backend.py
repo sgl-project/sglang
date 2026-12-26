@@ -26,7 +26,9 @@ import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    defer_symmetric_memory_graph_registration,
     set_graph_pool_id,
+    set_use_dedicated_symmetric_memory_graph_pool,
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -45,6 +47,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
     HiCacheGraphEvents,
     wait_for_layer_loads,
+)
+from sglang.srt.model_executor.runner_backend_utils.symmetric_memory import (
+    should_prime_symmetric_memory_graph,
+    should_use_dedicated_symmetric_memory_graph_pool,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
@@ -88,6 +94,12 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._tp_group = get_parallel().tp_group
+        self._use_symmetric_memory_graph_pool = (
+            should_use_dedicated_symmetric_memory_graph_pool(cuda_graph_runner)
+        )
+        self._prime_symmetric_memory_graph = should_prime_symmetric_memory_graph(
+            cuda_graph_runner
+        )
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._debug_eager = debug_eager
         self._enable_hicache_event_capture = enable_hicache_event_capture
@@ -130,6 +142,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             self._pool = get_or_create_global_graph_memory_pool(
                 self._device_module, holder=self
             )
+        set_use_dedicated_symmetric_memory_graph_pool(
+            self._use_symmetric_memory_graph_pool
+        )
         set_graph_pool_id(self._pool)
         self._capture_stream = stream
         self._shared_output_buffer = None
@@ -141,6 +156,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             try:
                 self.end_cuda_graph_capture()
             finally:
+                set_graph_pool_id(None)
+                set_use_dedicated_symmetric_memory_graph_pool(False)
                 self._capture_stream = None
                 # A failed first warmup leaves no graph keeping the pool alive.
                 if not self._graphs:
@@ -185,9 +202,47 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
+        if self._debug_eager:
+
+            @eager_on_graph
+            def captured_fn() -> None:
+                forward_fn()
+
+        else:
+            captured_fn = forward_fn
+        prime_graph = None
+        with defer_symmetric_memory_graph_registration(
+            self._tp_group,
+            enabled=self._prime_symmetric_memory_graph,
+        ) as should_prime:
+            if should_prime:
+                # Keep lazy/JIT work from the final warmup out of this extra capture.
+                self._device_module.synchronize()
+                self._tp_group.barrier()
+                prime_graph = BreakableCUDAGraph(None)
+                with (
+                    graph_pool_capture_scope(),
+                    BreakableCUDAGraphCapture(
+                        cuda_graph=prime_graph,
+                        pool=self._pool,
+                        stream=self._capture_stream,
+                        segment_capture=self._segment_capture,
+                        # As in _capture_body: the shape's first capture after warmup.
+                        flush_cache=get_resources().graph_pool_had_bcg_cleanup,
+                    ),
+                ):
+                    captured_fn()
+
+        if should_prime:
+            if post_warmup_hook is not None:
+                post_warmup_hook()
+            self._device_module.synchronize()
+            self._tp_group.barrier()
+
         graph, stored = self._capture_body(
             shape_key=shape_key, forward_fn=forward_fn, warmup_out=warmup_out
         )
+        del prime_graph
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
