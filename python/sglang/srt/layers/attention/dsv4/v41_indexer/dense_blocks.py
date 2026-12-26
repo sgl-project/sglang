@@ -177,10 +177,13 @@ class DenseBlocksBackend:
             blocks = self.selector.amax_blocks(
                 d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
             )
-            # Paged consumers read the blocks only through decode_mask, so order is free.
+            # Paged consumers use either the mask or the block ids; order is free.
             published = BlockIds(
                 blocks=blocks,
-                decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
+                # The candidate-gather consumers read the block ids directly.
+                decode_mask=None
+                if envs.SGLANG_OPT_DSV41_INDEXER_CANDIDATE_GATHER.get()
+                else candidate_block_mask(blocks, d.lmax, self.block_size),
                 verify_workspace=VerifyWorkspace() if inputs.is_verify else None,
                 row_shard=d.row_shard,
             )
@@ -201,11 +204,18 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        gather = (
+            published is not None
+            and published.decode_mask is None
+            and envs.SGLANG_OPT_DSV41_INDEXER_CANDIDATE_GATHER.get()
+            and (get_platform().is_sm90 or get_platform().is_sm120)
+        )
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             candidate_mask=published.decode_mask if published is not None else None,
+            candidate_blocks=published.blocks if gather else None,
             workspace=published.verify_workspace if published is not None else None,
             row_shard=published.row_shard if published is not None else None,
             compute_topk_plan=self.selector.needs_topk_plan,
@@ -214,7 +224,7 @@ class DenseBlocksBackend:
             return
         assert published is not None and published.blocks.shape[0] == d.bs
         if isinstance(d, PagedDecodeScores):
-            assert published.decode_mask is not None
+            assert published.decode_mask is not None or gather
             select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
             return
         k = min(inputs.indexer.index_topk, d.lmax)
