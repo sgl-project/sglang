@@ -61,6 +61,16 @@ def _backed_prefix_ctx(model_runner, num_tokens: int):
     return nullcontext()
 
 
+def _post_capture_kv_pools(runners) -> list:
+    pools, seen = [], set()
+    for runner in runners:
+        pool = runner.token_to_kv_pool
+        if pool is not None and pool.post_capture_active and id(pool) not in seen:
+            seen.add(id(pool))
+            pools.append(pool)
+    return pools
+
+
 def _back_used_slots(
     scheduler: Scheduler, batch: ScheduleBatch, decode_step: bool = False
 ) -> int:
@@ -77,10 +87,9 @@ def _back_used_slots(
     num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
     runners = [scheduler.tp_worker.model_runner]
     if scheduler.draft_worker is not None:
-        runners += list(scheduler.draft_worker.draft_kv_runners())
-    for runner in runners:
-        if runner.token_to_kv_pool.post_capture_active:
-            runner.token_to_kv_pool.ensure_backed_tokens(num_tokens)
+        runners += list(scheduler.draft_worker.draft_model_runners())
+    for pool in _post_capture_kv_pools(runners):
+        pool.ensure_backed_tokens(num_tokens)
     seen_backings = set()
     for runner in runners:
         req_pool = getattr(runner, "req_to_token_pool", None)
@@ -116,10 +125,10 @@ def _backed_slots_ctx(
     num_tokens = _back_used_slots(scheduler, batch, decode_step=decode_step)
     runners = [scheduler.tp_worker.model_runner]
     if scheduler.draft_worker is not None:
-        runners += list(scheduler.draft_worker.draft_kv_runners())
+        runners += list(scheduler.draft_worker.draft_model_runners())
     with ExitStack() as stack:
-        for runner in runners:
-            stack.enter_context(_backed_prefix_ctx(runner, num_tokens))
+        for pool in _post_capture_kv_pools(runners):
+            stack.enter_context(pool.backed_prefix_view(num_tokens))
         yield
 
 

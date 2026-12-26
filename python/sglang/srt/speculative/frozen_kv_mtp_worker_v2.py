@@ -38,7 +38,6 @@ from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disable
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     attention_backends,
     get_device,
@@ -128,7 +127,6 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
         # the worker can be built before the target pool exists (see #29021).
         self.req_to_token_pool = None
         self.token_to_kv_pool_allocator = None
-        self.draft_pool_config: Optional[MemoryPoolConfig] = None
 
         self.hot_token_id = None
 
@@ -187,16 +185,12 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
 
-        self.draft_pool_config = MemoryPoolConfig(
-            max_total_num_tokens=64,  # Dummy value
-            max_running_requests=memory_pool_config.max_running_requests,
-        )
-
         super().alloc_memory_pool(
-            memory_pool_config=self.draft_pool_config,
+            memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
+            token_to_kv_pool=self.target_worker.model_runner.token_to_kv_pool,
         )
 
         if hasattr(self.draft_model_runner.model, "bind_frozen_kv_context"):
@@ -734,9 +728,6 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
         self.adaptive_controller = None
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
-
-    def draft_kv_runners(self) -> tuple:
-        return ()
 
     def refresh_weight_copies(self) -> None:
         return
