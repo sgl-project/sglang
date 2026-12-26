@@ -30,9 +30,7 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
-from sglang.srt.configs.model_constants import (
-    QWEN4_MODEL_TYPES as _QWEN4_MODEL_TYPES,
-)
+from sglang.srt.configs.model_constants import QWEN4_MODEL_TYPES as _QWEN4_MODEL_TYPES
 from sglang.srt.configs.speculators import (
     normalize_speculators_qwen3_dense_dspark_config,
 )
@@ -43,11 +41,11 @@ from sglang.srt.utils.hf_transformers_patches import _ensure_gguf_version
 from .common import (
     _CONFIG_REGISTRY,
     AutoConfig,
-    ensure_config_registered,
     _is_deepseek_ocr2_model,
     _is_deepseek_ocr_model,
     _override_v_head_dim_if_zero,
     check_gguf_file,
+    ensure_config_registered,
     get_hf_text_config,
     gguf_sidecar_dir,
     resolve_runai_obj_uri,

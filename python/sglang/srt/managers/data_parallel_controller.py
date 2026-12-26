@@ -28,6 +28,7 @@ import psutil
 import setproctitle
 import zmq
 
+from sglang.srt.configs.model_constants import SCHEDULER_PIDS_ARG as SCHEDULER_PIDS_ARG
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -89,7 +90,6 @@ from sglang.srt.utils.network import (
     get_zmq_socket,
     get_zmq_socket_on_host,
 )
-from sglang.srt.configs.model_constants import SCHEDULER_PIDS_ARG
 from sglang.srt.utils.process import kill_itself_when_parent_died
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import Watchdog

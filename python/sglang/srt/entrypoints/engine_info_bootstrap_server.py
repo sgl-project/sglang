@@ -16,7 +16,6 @@ import logging
 import threading
 from typing import Dict, Optional, Tuple
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +41,7 @@ class EngineInfoBootstrapServer:
         import uvicorn
         from fastapi import FastAPI, HTTPException
         from fastapi.responses import PlainTextResponse
+
         from sglang.srt.observability.trace import (
             fastapi_telemetry_disabled_kwargs,
         )

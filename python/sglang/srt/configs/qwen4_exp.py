@@ -195,7 +195,7 @@ class Qwen4Config(_Qwen4ConfigAlias):
     model_type = "qwen4"
 
 
-from sglang.srt.configs.model_constants import QWEN4_MODEL_TYPES
+from sglang.srt.configs.model_constants import QWEN4_MODEL_TYPES as QWEN4_MODEL_TYPES
 
 _QWEN4_ARCHITECTURES = {
     "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",

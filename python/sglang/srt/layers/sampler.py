@@ -40,8 +40,8 @@ from sglang.srt.utils.device import (
     is_hip,
     is_musa,
     is_npu,
-    lazy_torch_compile,
     is_xpu,
+    lazy_torch_compile,
 )
 
 if is_cuda():

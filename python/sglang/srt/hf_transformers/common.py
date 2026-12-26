@@ -29,13 +29,14 @@ if get_bool_env_var("SGLANG_USE_MODELSCOPE"):
 else:
     from transformers import AutoConfig, GenerationConfig
 
-from transformers import PretrainedConfig
+import importlib
 
 # ---------------------------------------------------------------------------
 # Config registry (lazy on-demand loading)
 # ---------------------------------------------------------------------------
 from collections.abc import Mapping
-import importlib
+
+from transformers import PretrainedConfig
 
 _LAZY_CONFIG_SPECS: Dict[str, tuple[str, str]] = {
     "NemotronH_Nano_Omni_Reasoning_V3": (

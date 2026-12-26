@@ -3,8 +3,8 @@
 # Adapted from https://raw.githubusercontent.com/vllm-project/vllm/v0.5.5/vllm/model_executor/layers/quantization/__init__.py
 from __future__ import annotations
 
-from collections.abc import MutableMapping
 import importlib
+from collections.abc import MutableMapping
 from typing import Dict, Tuple, Type
 
 from sglang.srt.layers.quantization.base_config import QuantizationConfig

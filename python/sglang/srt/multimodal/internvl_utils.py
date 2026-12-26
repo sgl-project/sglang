@@ -6,7 +6,8 @@ import torchvision.transforms as T
 from PIL import Image
 from torchvision.transforms.functional import InterpolationMode
 
-from sglang.srt.configs.model_constants import IMAGENET_MEAN, IMAGENET_STD
+from sglang.srt.configs.model_constants import IMAGENET_MEAN as IMAGENET_MEAN
+from sglang.srt.configs.model_constants import IMAGENET_STD as IMAGENET_STD
 
 
 def build_transform(

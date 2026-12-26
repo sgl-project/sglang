@@ -28,10 +28,10 @@ import torch
 from sglang.srt.utils.device import (
     async_h2d_tensor,
     get_compiler_backend,
-    lazy_torch_compile,
     get_device_sm,
     is_cuda,
     is_npu,
+    lazy_torch_compile,
     rows_where,
 )
 

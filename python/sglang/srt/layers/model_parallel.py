@@ -3,11 +3,10 @@ Common utilities for torch model parallelism.
 """
 
 import logging
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 import torch.nn as nn
-from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
@@ -26,9 +25,9 @@ def _ensure_dtensor():
         import torch.distributed.tensor as _dt
     except ImportError:
         import torch.distributed._tensor as _dt
+    from torch.distributed.tensor.parallel import ColwiseParallel as _ColwiseParallel
+    from torch.distributed.tensor.parallel import RowwiseParallel as _RowwiseParallel
     from torch.distributed.tensor.parallel import (
-        ColwiseParallel as _ColwiseParallel,
-        RowwiseParallel as _RowwiseParallel,
         parallelize_module as _parallelize_module,
     )
 

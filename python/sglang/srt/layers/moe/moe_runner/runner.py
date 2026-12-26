@@ -24,8 +24,8 @@ from sglang.srt.utils import is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
-    from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerInput
     from sglang.srt.layers.moe.moe_runner.base import MoeQuantInfo
+    from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerInput
     from sglang.srt.layers.moe.token_dispatcher.base import CombineInput, DispatchOutput
     from sglang.srt.lora.lora_moe_runners import LoRAHooks
 

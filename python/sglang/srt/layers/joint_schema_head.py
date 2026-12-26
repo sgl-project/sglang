@@ -16,14 +16,12 @@ more than its memory projection.
 from __future__ import annotations
 
 import math
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import msgspec
 import torch
 import torch.nn.functional as F
 from torch import nn
-
-from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sglang.srt.layers.pooler import EmbeddingPoolerOutput

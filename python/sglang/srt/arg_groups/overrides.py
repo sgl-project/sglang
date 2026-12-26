@@ -58,10 +58,7 @@ from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_
 from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
-_INKLING2_ARCHS = (
-    "Inkling2ForConditionalGeneration",
-    "Inkling2LoopForConditionalGeneration",
-)
+from sglang.srt.configs.model_constants import INKLING2_ARCHS
 from sglang.srt.configs.quant_utils import (
     LOADER_RESOLVED_QUANT_METHODS,
     get_quantization_config,
@@ -493,7 +490,7 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
         # so validate_mamba_extra_buffer runs for these archs and must accept them.
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
-        *_INKLING2_ARCHS,
+        *INKLING2_ARCHS,
     }
 )
 
@@ -1472,8 +1469,6 @@ def _deterministic_allreduce_fusion_disable(view: Any) -> dict:
         return {"flashinfer_allreduce_fusion_backend": None}
     return {}
 
-
-from sglang.srt.configs.model_constants import INKLING2_ARCHS
 
 _FLASHINFER_BI_MOE_UNSUPPORTED_ARCHS = frozenset(
     {

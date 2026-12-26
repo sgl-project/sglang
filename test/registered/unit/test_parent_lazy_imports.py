@@ -62,6 +62,7 @@ class TestParentLazyImports(unittest.TestCase):
 
         # Every top-level config exported by all_configs must remain registered lazily.
         from transformers import PretrainedConfig
+
         from sglang.srt.configs import all_configs
 
         # Nested sub-configs exported by all_configs that are not top-level AutoConfig keys.

@@ -5,7 +5,7 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
 from sglang.srt.configs.loop_plan import LoopPlan, build_loop_plan
-from sglang.srt.configs.model_constants import INKLING2_ARCHS  # noqa: F401
+from sglang.srt.configs.model_constants import INKLING2_ARCHS as INKLING2_ARCHS
 
 
 class Inkling2LoopConfig(TypedDict):

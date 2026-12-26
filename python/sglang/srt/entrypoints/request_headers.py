@@ -7,7 +7,6 @@ This mechanism allows upstream callers to leave the body opaque
 import math
 from typing import Optional
 
-
 # request header -> (target attribute, value type)
 _HEADER_OVERRIDES = {
     "x-override-rid": ("rid", str),

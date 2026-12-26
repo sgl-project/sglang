@@ -73,7 +73,7 @@ def ensure_divisibility(numerator, denominator):
     )
 
 
-from sglang.srt.configs.model_constants import divide  # noqa: F401
+from sglang.srt.configs.model_constants import divide as divide
 
 
 def split_tensor_along_last_dim(

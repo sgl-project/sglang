@@ -64,6 +64,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.configs.model_constants import SCHEDULER_PIDS_ARG as _SCHEDULER_PIDS_ARG
 from sglang.srt.entrypoints.engine_info_bootstrap_server import (
     EngineInfoBootstrapServer,
 )
@@ -173,10 +174,6 @@ from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
 from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_path
 from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
-
-from sglang.srt.configs.model_constants import (
-    SCHEDULER_PIDS_ARG as _SCHEDULER_PIDS_ARG,
-)
 
 logger = logging.getLogger(__name__)
 

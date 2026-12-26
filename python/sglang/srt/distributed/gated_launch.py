@@ -1,11 +1,10 @@
 import logging
 import threading
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.distributed as dist
-from typing import TYPE_CHECKING
 
 from sglang.srt.distributed.parallel_state import get_world_group
 
@@ -88,6 +87,7 @@ class _GatedLaunchServer:
 def _build_app(server: _GatedLaunchServer) -> "FastAPI":
     from fastapi import FastAPI
     from fastapi.responses import PlainTextResponse
+
     from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 
     app = FastAPI(**fastapi_telemetry_disabled_kwargs())
