@@ -406,12 +406,20 @@ class NGRAMWorker(BaseSpecWorker):
             if req is batch.chunked_req:
                 continue
             # Unpadded: multimodal pad values are cache identities, not tokens.
+            unpadded = req.origin_input_ids_unpadded
             tail = list(req.output_ids[-NGRAM_EXTEND_PROMPT_WINDOW:])
             need = NGRAM_EXTEND_PROMPT_WINDOW - len(tail)
             if need > 0:
-                tail = list(req.origin_input_ids_unpadded[-need:]) + tail
+                tail = list(unpadded[-need:]) + tail
             if tail:
                 batch_tokens.append(tail)
+            # Prompts longer than the shared trie tail get a bounded per-request
+            # prompt index so edits referencing early prompt tokens still match.
+            if (
+                len(unpadded) > NGRAM_EXTEND_PROMPT_WINDOW
+                and getattr(req.sampling_params, "max_new_tokens", None) != 1
+            ):
+                self.ngram_corpus.set_request_prompt(req.rid, unpadded)
         if batch_tokens:
             self.ngram_corpus.batch_put(batch_tokens)
 
