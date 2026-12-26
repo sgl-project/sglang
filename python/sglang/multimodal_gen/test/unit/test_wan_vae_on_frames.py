@@ -105,3 +105,17 @@ def test_temporal_tiled_decode_emits_each_chunk_to_on_frames():
     assert len(parts) > 1
     assert torch.equal(video, reference)
     assert torch.equal(torch.cat(parts, dim=2), video)
+
+
+@pytest.mark.parametrize("wan22", [False, True])
+def test_causal_decode_streaming_without_return_matches_reference(wan22):
+    vae = _vae(wan22=wan22)
+    latents = torch.randn(1, Z_DIM, 5, 2, 3)
+    streamed = []
+    with torch.no_grad():
+        reference = vae.decode(latents)
+        empty = vae.decode(latents, on_frames=streamed.append, return_frames=False)
+
+    assert empty.shape[2] == 0
+    assert [part.shape[2] for part in streamed] == [1, 4, 4, 4, 4]
+    assert torch.equal(torch.cat(streamed, dim=2), reference)

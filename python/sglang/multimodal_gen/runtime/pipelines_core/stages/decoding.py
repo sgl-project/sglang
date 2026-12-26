@@ -240,6 +240,7 @@ class DecodingStage(PipelineStage):
         *,
         vae_dtype: torch.dtype,
         on_frames=None,
+        return_frames: bool = True,
     ) -> torch.Tensor:
         """
         Decode latent representations into pixel space using VAE.
@@ -259,8 +260,17 @@ class DecodingStage(PipelineStage):
             Decoded video tensor with shape (batch, channels, frames, height, width),
             normalized to [0, 1] on the decode device.
         """
+        stream_without_return = (
+            not return_frames
+            and on_frames is not None
+            and getattr(self.vae, "supports_decode_streaming_without_return", False)
+        )
         normalized_on_frames = (
-            (lambda frames: on_frames(_to_unit_range(frames)))
+            (
+                lambda frames: on_frames(
+                    _to_unit_range(frames, in_place=stream_without_return)
+                )
+            )
             if on_frames is not None
             and getattr(self.vae, "supports_decode_on_frames", False)
             else None
@@ -270,10 +280,13 @@ class DecodingStage(PipelineStage):
             server_args,
             vae_dtype=vae_dtype,
             on_frames=normalized_on_frames,
+            return_frames=return_frames,
         )
         # Safe in place: image is decode_raw's fresh output, with no other
-        # live reference to its pre-normalization values.
-        image = _to_unit_range(image, in_place=True)
+        # live reference to its pre-normalization values. Skip when streaming
+        # without return since frames were already normalized in-place for on_frames.
+        if not stream_without_return:
+            image = _to_unit_range(image, in_place=True)
         if (
             on_frames is not None
             and normalized_on_frames is None
@@ -354,6 +367,7 @@ class DecodingStage(PipelineStage):
         *,
         vae_dtype: torch.dtype,
         on_frames=None,
+        return_frames: bool = True,
     ) -> torch.Tensor:
         """Decode without pixel normalization, including for inter-clip conditioning."""
         latents = latents.to(get_local_torch_device())
@@ -410,6 +424,10 @@ class DecodingStage(PipelineStage):
                 streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
                 if on_frames is not None and streams_frames:
                     decode_kwargs["on_frames"] = on_frames
+                    if not return_frames and getattr(
+                        self.vae, "supports_decode_streaming_without_return", False
+                    ):
+                        decode_kwargs["return_frames"] = False
                 with temporary_module_dtype(
                     self.vae, vae_dtype, enabled=should_cast_vae
                 ) as vae:
@@ -547,8 +565,17 @@ class DecodingStage(PipelineStage):
                             server_args,
                             vae_dtype=vae_dtype,
                             on_frames=stream,
+                            return_frames=False,
                         )
                         output_file_paths = stream.finish()
+                        if (
+                            output_file_paths is None
+                            and frames.ndim >= 3
+                            and frames.shape[2] == 0
+                        ):
+                            frames = self.decode(
+                                decode_latents, server_args, vae_dtype=vae_dtype
+                            )
                 except BaseException:
                     if stream is not None:
                         stream.abort()

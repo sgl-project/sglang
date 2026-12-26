@@ -647,10 +647,35 @@ def attention_block_forward(self, x, rows: tuple[int, int] | None = None):
         q = q[:, :, first * width : (first + height) * width]
         identity = identity[..., first : first + height, :]
 
+    gate = getattr(self, "_sgl_gate", None)
     if getattr(self, "_sgl_math_sdpa", False) and q.dtype == torch.float32:
         # The math SDPA backend's ops minus ``_safe_softmax``'s fully-masked-row
         # fixup (no mask here, so bit-identical), which on gfx1250 is a slow
         # broadcast ``where`` over the [HW, HW] scores.
+        s = (q.size(-1) ** -0.5) ** 0.5
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        if prev_tf32:
+            torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            attn = torch.matmul(q * s, k.transpose(-2, -1) * s)
+            x = torch.matmul(torch.softmax(attn, dim=-1), v)
+        finally:
+            if prev_tf32:
+                torch.backends.cuda.matmul.allow_tf32 = True
+    elif (
+        gate is not None
+        and gate.enabled
+        and q.is_cuda
+        and torch.version.hip is None
+        and q.dtype == torch.float32
+        and q.size(-1) > 256
+        and q.size(0) == 1
+        and not torch.compiler.is_compiling()
+    ):
+        # PyTorch SDPA has no Flash/cuDNN kernel for head_dim > 256 in FP32 and
+        # falls back to an SM80 cutlassF kernel. For single-frame causal chunks
+        # (T=1), explicit FP32 cuBLAS matmul is faster while preserving exact
+        # FP32 precision (no TF32 override).
         s = (q.size(-1) ** -0.5) ** 0.5
         attn = torch.matmul(q * s, k.transpose(-2, -1) * s)
         x = torch.matmul(torch.softmax(attn, dim=-1), v)
@@ -670,7 +695,6 @@ def attention_block_forward(self, x, rows: tuple[int, int] | None = None):
     x = x.view(batch_size, num_frames, channels, height, width)
     x = x.permute(0, 2, 1, 3, 4)
 
-    gate = getattr(self, "_sgl_gate", None)
     if gate is not None and gate.enabled and not torch.compiler.is_compiling():
         # ``identity`` carries the decoder's channels_last_3d layout; putting
         # it first lets the sum inherit that layout so the next block's fused
@@ -1773,6 +1797,7 @@ class AutoencoderKLWan(ParallelTiledVAE):
     """
 
     supports_decode_on_frames = True
+    supports_decode_streaming_without_return = True
 
     # No caller here; the Wan2.2-S2V overlay's _overlay/materialize.py uses it
     # to convert the official VAE file.
@@ -2194,8 +2219,15 @@ class AutoencoderKLWan(ParallelTiledVAE):
             else result_slices[0]
         )
 
-    def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
-        """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
+    def decode(
+        self, z: torch.Tensor, on_frames=None, *, return_frames: bool = True
+    ) -> torch.Tensor:
+        """``on_frames`` receives every returned frame once, in order, as soon as it is final.
+
+        When ``return_frames=False`` with ``on_frames`` under causal feature
+        caching, chunks are streamed and immediately released instead of
+        accumulating a whole-video GPU buffer that the caller will discard.
+        """
         if self.use_feature_cache:
             (
                 tile_latent_min_h,
@@ -2215,30 +2247,88 @@ class AutoencoderKLWan(ParallelTiledVAE):
                     if self._should_use_spatial_parallel_decode(z)
                     else disable_spatial_parallel_decode()
                 )
+                stream_only = (not return_frames) and (on_frames is not None)
                 with spatial_context:
                     with forward_context(
                         feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
                     ):
-                        out_chunks = []
+                        out = None
+                        last_chunk_meta = None
+                        frame_offset = 0
+                        temporal_ratio = int(
+                            getattr(self.config, "scale_factor_temporal", None)
+                            or self.temporal_compression_ratio
+                        )
+                        expected_total_frames = (
+                            1 + (iter_ - 1) * temporal_ratio if iter_ > 0 else 0
+                        )
+                        fallback_chunks = None
                         for i in range(iter_):
                             feat_idx.set(0)
                             first_chunk.set(i == 0)
-                            out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
+                            chunk = self._output_frames(
+                                self.decoder(x[:, :, i : i + 1, :, :]),
+                                in_place=True,
+                            )
                             # with the causal cache these frames are final, and full
                             # height even under spatial-parallel decode
                             if on_frames is not None:
-                                on_frames(self._output_frames(out_chunks[-1]))
-                        out = (
-                            torch.cat(out_chunks, 2)
-                            if len(out_chunks) > 1
-                            else out_chunks[0]
-                        )
-
-                if self.config.patch_size is not None:
-                    out = unpatchify(out, patch_size=self.config.patch_size)
-
-                out = out.float()
-                out.clamp_(min=-1.0, max=1.0)
+                                on_frames(chunk)
+                            if stream_only:
+                                last_chunk_meta = (
+                                    chunk.shape[0],
+                                    chunk.shape[1],
+                                    chunk.shape[3],
+                                    chunk.shape[4],
+                                    chunk.device,
+                                    chunk.dtype,
+                                )
+                                del chunk
+                                continue
+                            chunk_frames = chunk.shape[2]
+                            if iter_ == 1:
+                                out = chunk
+                                break
+                            if out is None and fallback_chunks is None:
+                                if chunk_frames == 1 and expected_total_frames > 1:
+                                    out = torch.empty(
+                                        (
+                                            chunk.shape[0],
+                                            chunk.shape[1],
+                                            expected_total_frames,
+                                            chunk.shape[3],
+                                            chunk.shape[4],
+                                        ),
+                                        device=chunk.device,
+                                        dtype=chunk.dtype,
+                                    )
+                                else:
+                                    fallback_chunks = []
+                            if out is not None:
+                                if frame_offset + chunk_frames <= out.shape[2]:
+                                    out[
+                                        :, :, frame_offset : frame_offset + chunk_frames
+                                    ].copy_(chunk)
+                                    frame_offset += chunk_frames
+                                else:
+                                    fallback_chunks = [out[:, :, :frame_offset], chunk]
+                                    out = None
+                            else:
+                                fallback_chunks.append(chunk)
+                        if stream_only:
+                            if last_chunk_meta is not None:
+                                b, c, h, w, dev, dt = last_chunk_meta
+                                out = torch.empty((b, c, 0, h, w), device=dev, dtype=dt)
+                            else:
+                                out = torch.empty(
+                                    (z.shape[0], 3, 0, 0, 0),
+                                    device=z.device,
+                                    dtype=torch.float32,
+                                )
+                        elif out is not None and frame_offset != out.shape[2]:
+                            out = out[:, :, :frame_offset].contiguous()
+                        elif fallback_chunks is not None:
+                            out = torch.cat(fallback_chunks, dim=2)
         else:
             tile_latent_min_num_frames = (
                 self.tile_sample_min_num_frames // self.temporal_compression_ratio
@@ -2263,11 +2353,16 @@ class AutoencoderKLWan(ParallelTiledVAE):
 
         return out
 
-    def _output_frames(self, out: torch.Tensor) -> torch.Tensor:
-        """What ``decode`` returns for decoder output ``out``, leaving ``out`` intact."""
+    def _output_frames(
+        self, out: torch.Tensor, *, in_place: bool = False
+    ) -> torch.Tensor:
+        """What ``decode`` returns for decoder output ``out``."""
         if self.config.patch_size is not None:
             out = unpatchify(out, patch_size=self.config.patch_size)
-        return out.float().clamp(min=-1.0, max=1.0)
+        out = out.float()
+        if in_place:
+            return out.clamp_(min=-1.0, max=1.0)
+        return out.clamp(min=-1.0, max=1.0)
 
     def _decode(self, z: torch.Tensor, first_frame=False) -> torch.Tensor:
         x = self.post_quant_conv(z)
