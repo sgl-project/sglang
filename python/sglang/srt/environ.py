@@ -666,6 +666,13 @@ class Envs:
     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
+    # A sampled verify accepts on each rank's vocab shard of the target logits and skips the
+    # fp32 logits all-gather (HIP, TP vocab shards, sharded sampling accept); batches that need
+    # the whole vocab gather it after the forward, eagerly, into the graph's logits buffer through a
+    # rank-major staging of bounded size (where there is no such buffer, an eager step past the largest
+    # captured batch, into fresh fp32 memory that the KV pool sizing does not count).
+    # Off at startup, with a rank-0 warning, where every step would take that gather.
+    SGLANG_INKLING2_DSPARK_SHARDED_VERIFY = EnvBool(False)
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
@@ -1407,6 +1414,9 @@ class Envs:
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
     SGLANG_USE_AITER_FP8_PER_TOKEN = EnvBool(False)
+    # Opt-in static unit-scale FP8 Q for eligible unified prefill;
+    # validate accuracy before enabling.
+    SGLANG_ENABLE_AITER_FP8_PREFILL_Q = EnvBool(False)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)
     # Smaller MegaMoEV2 capacity for decode steps; a step with an extend on any
     # DP rank keeps SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR. Must hold one rank's
@@ -1454,6 +1464,9 @@ class Envs:
     # Its fp8 Q scale: 1 casts Q unscaled (as the gfx950 asm path does),
     # 0 takes a dynamic per-tensor scale at the cost of a reduction per layer.
     SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q = EnvBool(True)
+    # Under DCP with --dcp-replicate-q-proj, run its RoPE, fp8 Q row and owned
+    # KV write as one AITER kernel instead of the pool path's separate launches.
+    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE = EnvBool(False)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 

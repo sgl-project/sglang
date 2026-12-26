@@ -53,10 +53,10 @@ framework-specific optimization workflow.
 - `python/sglang/kernels/ops/diffusion/rope/qknorm_complex_rope_jit.py`
 
 - `python/sglang/multimodal_gen/runtime/models/vaes/qwen_image21_vae_cuda_opt.py`
-- `python/sglang/multimodal_gen/runtime/models/vaes/conv_fold.py`
+- `python/sglang/multimodal_gen/runtime/models/vaes/weight_fold.py`
 - `python/sglang/kernels/ops/diffusion/norm/channel_rmsnorm_finish_silu_jit.py`
 - `python/sglang/kernels/ops/diffusion/norm/channel_rmsnorm_silu_nhwc_jit.py`
-- `python/sglang/kernels/ops/diffusion/elementwise/bias_residual_add_jit.py`
+- `python/sglang/kernels/ops/diffusion/norm/bias_residual_add_jit.py`
 - `python/sglang/multimodal_gen/runtime/breakable_cuda_graph/runner.py`
 - `test/registered/kernels/ops/diffusion/test_modulate.py`
 - `test/registered/kernels/ops/diffusion/test_norm.py`
@@ -84,7 +84,7 @@ framework-specific optimization workflow.
   column tile rather than Triton autotuning. Do not reintroduce request-time
   autotuning here: LingBot-World calls this path once per transformer block,
   and tuning overhead can dominate its first denoise step.
-- NPU fallback: `scale_shift.py` swaps to `npu_fallback` native path.
+- NPU fallback: `scale_shift_triton.py` uses `lazy_fallback("npu", "fuse_scale_shift_native")`.
 - Validation: `test/registered/kernels/ops/diffusion/test_modulate.py` and `test_model_fast_paths.py`.
 
 2. Norm + Scale/Shift fusion (CuTe DSL)
@@ -117,7 +117,7 @@ framework-specific optimization workflow.
   self-test before proposing another fusion.
 
 4. Request-scoped fusion gates at `quality=lossless` or `quality=high`
-- Locations: `quality_gate.py`, `fused_ln_modulate.py`, `denoising.py`,
+- Locations: `quality_gate.py`, `fused_ln_modulate_site.py`, `denoising.py`,
   `decoding.py`, `fast_path_gate.py`, `flux2_vae_cuda_opt.py`, and
   `wan_vae_cuda_opt.py`.
 - Behavior: `quality="exact"` is the bit-exact reference path; `lossless` is
@@ -168,14 +168,14 @@ framework-specific optimization workflow.
 - Kernel: `triton_one_pass_rms_norm`
 - Locations: `kernels/ops/diffusion/norm/rmsnorm_onepass_triton.py`, `layernorm.py`
 - Use case: `hidden_size <= 128` in `RMSNorm.forward_cuda`.
-- `torch.compile` note: keep this path behind the custom-op wrapper in `rmsnorm_onepass.py`; direct `wrap_triton` can recompile on dynamic row counts.
+- `torch.compile` note: keep this path behind the custom-op wrapper in `rmsnorm_onepass_triton.py`; direct `wrap_triton` can recompile on dynamic row counts.
 
 8. Triton RoPE fusion
 - Kernel: `apply_rotary_embedding`
 - Locations: `kernels/ops/diffusion/rope/rotary_triton.py`, `rotary_embedding/utils.py`
 - Use case: GPT-J style RoPE when not Neox.
 - Constraints: `head_size` must be even.
-- NPU fallback: `npu_fallback.apply_rotary_embedding_native`.
+- NPU fallback: `rotary_triton.py` uses `lazy_fallback("npu", "apply_rotary_embedding_native")`.
 - Validation: `test/registered/kernels/ops/attention/test_rope.py`.
 
 9. LTX2 split RoPE fusion
@@ -262,7 +262,7 @@ framework-specific optimization workflow.
 15. Helios paired transposed RoPE
 - Kernel: `fused_inplace_helios_qk_rope`.
 - Locations: `rope/helios_qk_rope_jit.py`,
-  `csrc/diffusion/helios_qk_rope.cuh`, and
+  `python/sglang/kernels/jit/csrc/diffusion/helios_qk_rope.cuh`, and
   `runtime/models/dits/helios.py`.
 - Use case: apply Helios' transposed fp32 frequency table to already-normalized
   contiguous Q/K together, in place, instead of launching the eager
@@ -310,7 +310,7 @@ framework-specific optimization workflow.
 17. Qwen-Image 2.1 attention prep
 - Kernels: `qknorm_complex_rope_cuda`, `qknorm_complex_rope_pack_`.
 - Locations: `rope/qknorm_complex_rope_jit.py`,
-  `csrc/diffusion/qknorm_complex_rope.cuh`, and
+  `python/sglang/kernels/jit/csrc/diffusion/qknorm_complex_rope.cuh`, and
   `runtime/models/dits/qwen_image21.py`.
 - Default-on and bit-exact (`BitExactFusionGate`, first call verified against
   the eager chain): `QwenImage21Attention` projects Q, K and V with one GEMM
@@ -340,7 +340,7 @@ framework-specific optimization workflow.
 - Locations: `norm/channel_rmsnorm_finish_silu_jit.py`,
   `norm/channel_rmsnorm_silu_nhwc_jit.py`,
   `norm/bias_residual_add_jit.py` (with their `.cuh` files),
-  `layout/wan_causal_cache_triton.py`, `vaes/conv_fold.py`, and
+  `layout/wan_causal_cache_triton.py`, `vaes/weight_fold.py`, and
   `runtime/models/vaes/qwen_image21_vae_cuda_opt.py` (mounted from
   `optimize_vae` in `platforms/cuda.py`).
 - Default-on and bit-exact: the decoder's channel RMSNorm keeps the aten fp32
@@ -359,15 +359,15 @@ framework-specific optimization workflow.
   lane-group-per-pixel NHWC kernel (own fp32 reduction order, not bit-exact)
   that also takes the first conv's bias, and the nearest 2x upsample + conv3x3
   of each upsampler becomes one ConvTranspose2d(k4, s2, p1) with fp32-folded
-  weights (`conv_fold.py`, shared with FLUX.2); leaving the scope restores the
+  weights (`weight_fold.py`, shared with FLUX.2); leaving the scope restores the
   NCHW parameter layout. Measured on one SM120 GPU at 1024x1024: decode
   186.0 ms -> 159.8 ms (lossless) -> 100.4 ms (extra-high), RGBA PSNR 59 dB and
   SSIM > 0.9999 against the lossless image. The remaining extra-high decode is
   ~80% cuDNN conv time (the last up block runs six 3x3 convs at 1024x1024).
-- Validation: `test/registered/kernels/ops/diffusion/test_channel_rmsnorm_finish_silu.py`,
-  `test_channel_rmsnorm_silu_nhwc.py`, `test_bias_residual_add.py`, the
-  `dup_up3d_add` bias case in `test_layout.py`, and
-  `test_qwen_image21_vae_fast_paths.py`.
+- Validation: `test/registered/kernels/ops/diffusion/test_norm.py`,
+  `test/registered/kernels/ops/diffusion/test_model_fast_paths.py`, the
+  `dup_up3d_add` bias case in `test/registered/kernels/ops/diffusion/test_layout.py`, and
+  `python/sglang/multimodal_gen/test/unit/test_qwen_image21_vae_jit_prebuild.py`.
 
 19. MiniMax-H3 video VAE batched decode and output kernels
 - Kernels: `minimax_h3_vae_temporal_blend_write`, `minimax_h3_vae_denorm_clamp`.
@@ -395,7 +395,7 @@ framework-specific optimization workflow.
   `--performance-mode memory` does so at every level, and FastH3 sets the tile
   cap to 0 (all of a rank's tiles).
 - Validation: `test/registered/kernels/ops/diffusion/test_minimax_h3_vae_output.py` and
-  `multimodal_gen/test/unit/test_minimax_h3_vae_fast_path.py`.
+  `python/sglang/multimodal_gen/test/unit/test_minimax_h3_vae_fast_path.py`.
 - Workflow rule: if a `lossless` H3 decode trace still runs one decoder
   forward per tile, check the gate around the decode (`use_vae_fast_path`)
   and the config caps before proposing another kernel. If the temporal blend
