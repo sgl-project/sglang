@@ -16,9 +16,9 @@ _CONFIG_IMPORTS = {
     "BitsAndBytesConfig": ("bitsandbytes", "BitsAndBytesConfig"),
     "ConvRotInt8Config": ("configs.convrot_int8_config", "ConvRotInt8Config"),
     "Fp8Config": ("fp8", "Fp8Config"),
-    "ModelOptFp8DiffusionConfig": ("modelopt_fp8", "ModelOptFp8Config"),
-    "ModelOptFp4Config": ("modelopt_quant", "ModelOptFp4Config"),
-    "ModelOptFp8Config": ("modelopt_quant", "ModelOptFp8Config"),
+    "ModelOptFp8DiffusionConfig": ("modelopt.fp8", "ModelOptFp8Config"),
+    "ModelOptFp4Config": ("modelopt.config", "ModelOptFp4Config"),
+    "ModelOptFp8Config": ("modelopt.config", "ModelOptFp8Config"),
     "ModelSlimConfig": ("modelslim", "ModelSlimConfig"),
     "Mxfp4Config": ("mxfp4", "Mxfp4Config"),
     "NVFP4OnlineConfig": ("nvfp4_online", "NVFP4OnlineConfig"),
@@ -59,7 +59,7 @@ QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 # Methods whose no-argument config loads BF16/FP16 weights and quantizes them
 # after loading; these are the ones that take --quantization-ignored-layers.
 ONLINE_QUANTIZATIONS = frozenset(
-    {"fp8", "mxfp4", "mxfp6", "a6w4", "convrot_int8", "nvfp4"}
+    {"fp8", "mxfp4", "mxfp6", "mxfp8", "a6w4", "convrot_int8", "nvfp4"}
 )
 
 # Formats supported for per-layer overrides.

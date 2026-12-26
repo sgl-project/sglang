@@ -1848,15 +1848,11 @@ EOF
     # finish; it does not cover a hard SIGKILL or a severed connection.
     spur_cleanup_on_exit() {
         [[ "${SPUR_LEG_JOB_ID:-}" =~ ^[0-9]+$ ]] || return 0
-        local _nodes
-        _nodes=$(scontrol show job "$SPUR_LEG_JOB_ID" 2>/dev/null \
-            | tr ' ' '\n' | sed -n 's/^NodeList=//p' | tr ',' '\n' | grep -vx '(null)' || true)
-        for _n in $_nodes; do
-            echo "[launch] reaping containers on $_n for spur job $SPUR_LEG_JOB_ID" >&2
-            ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$_n" \
-                'docker rm -f mi355x_prefill mi355x_decode mi355x_bench' \
-                >/dev/null 2>&1 || true
-        done
+        # This usually runs after the job has ended, and Spur keeps reporting
+        # its NodeList, so a node may already be running the next leg's
+        # mi355x_* containers; spur_reap.sh removes only this job's, by the
+        # spur_job_id label, and bounds each node so scancel is not held up.
+        bash "$SCRIPT_DIR/spur_reap.sh" "$SPUR_LEG_JOB_ID" || true
         scancel "$SPUR_LEG_JOB_ID" 2>/dev/null || true
     }
 

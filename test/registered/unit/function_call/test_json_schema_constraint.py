@@ -85,10 +85,9 @@ class TestJsonSchemaConstraint(unittest.TestCase):
         self.assertIn("get_weather", tool_names)
         self.assertIn("search", tool_names)
 
-    def test_specific_tool_choice_schema(self):
-        """Test schema generation for specific tool choice"""
+    def _assert_tool_choice(self, name):
         tool_choice = ToolChoice(
-            type="function", function=ToolChoiceFuncName(name="get_weather")
+            type="function", function=ToolChoiceFuncName(name=name)
         )
         schema = get_json_schema_constraint(self.tools, tool_choice)
 
@@ -101,8 +100,26 @@ class TestJsonSchemaConstraint(unittest.TestCase):
 
         # Should only have schema for the specific tool
         item_schema = schema["items"]
-        self.assertEqual(item_schema["properties"]["name"]["enum"], ["get_weather"])
+        self.assertEqual(item_schema["properties"]["name"]["enum"], [name])
         self.assertIn("parameters", item_schema["properties"])
+
+    def _schema_with_defs(self, tools):
+        try:
+            _get_tool_schema_defs(tools)
+        except ValueError as e:
+            self.fail(f"Should not raise ValueError, but got: {e}")
+
+        schema = get_json_schema_constraint(tools, "required")
+
+        self.assertIsNotNone(schema)
+        jsonschema.Draft202012Validator.check_schema(schema)
+
+        self.assertIn("$defs", schema)
+        return schema
+
+    def test_specific_tool_choice_schema(self):
+        """Test schema generation for specific tool choice"""
+        self._assert_tool_choice("get_weather")
 
     def test_specific_tool_choice_resolves_defs(self):
         for key in ("$defs", "definitions"):
@@ -195,22 +212,7 @@ class TestJsonSchemaConstraint(unittest.TestCase):
 
     def test_specific_tool_choice_dict_schema(self):
         """Test schema generation for specific tool choice as ToolChoice object"""
-        tool_choice = ToolChoice(
-            type="function", function=ToolChoiceFuncName(name="search")
-        )
-        schema = get_json_schema_constraint(self.tools, tool_choice)
-
-        self.assertIsNotNone(schema)
-        jsonschema.Draft202012Validator.check_schema(schema)
-
-        self.assertEqual(schema["type"], "array")
-        self.assertEqual(schema["minItems"], 1)
-        self.assertNotIn("maxItems", schema)
-
-        # Should only have schema for the specific tool
-        item_schema = schema["items"]
-        self.assertEqual(item_schema["properties"]["name"]["enum"], ["search"])
-        self.assertIn("parameters", item_schema["properties"])
+        self._assert_tool_choice("search")
 
     def test_specific_tool_choice_allows_multiple_calls(self):
         """Test that specific tool choice schema allows multiple calls.
@@ -327,17 +329,7 @@ class TestJsonSchemaConstraint(unittest.TestCase):
             ),
         ]
 
-        try:
-            _get_tool_schema_defs(tools_with_defs)
-        except ValueError as e:
-            self.fail(f"Should not raise ValueError, but got: {e}")
-
-        schema = get_json_schema_constraint(tools_with_defs, "required")
-
-        self.assertIsNotNone(schema)
-        jsonschema.Draft202012Validator.check_schema(schema)
-
-        self.assertIn("$defs", schema)
+        schema = self._schema_with_defs(tools_with_defs)
         self.assertIn("NestedType", schema["$defs"])
 
     def test_tools_without_parameters(self):
@@ -547,17 +539,7 @@ class TestJsonSchemaConstraint(unittest.TestCase):
             ),
         ]
 
-        try:
-            _get_tool_schema_defs(tools_with_nested_defs)
-        except ValueError as e:
-            self.fail(f"Should not raise ValueError, but got: {e}")
-
-        schema = get_json_schema_constraint(tools_with_nested_defs, "required")
-        self.assertIsNotNone(schema)
-        jsonschema.Draft202012Validator.check_schema(schema)
-
-        # Verify all $defs are properly included
-        self.assertIn("$defs", schema)
+        schema = self._schema_with_defs(tools_with_nested_defs)
         self.assertIn("User", schema["$defs"])
         self.assertIn("Profile", schema["$defs"])
         self.assertIn("Settings", schema["$defs"])
@@ -610,17 +592,7 @@ class TestJsonSchemaConstraint(unittest.TestCase):
             ),
         ]
 
-        try:
-            _get_tool_schema_defs(mixed_tools)
-        except ValueError as e:
-            self.fail(f"Should not raise ValueError, but got: {e}")
-
-        schema = get_json_schema_constraint(mixed_tools, "required")
-        self.assertIsNotNone(schema)
-        jsonschema.Draft202012Validator.check_schema(schema)
-
-        # Should have $defs from the complex tool
-        self.assertIn("$defs", schema)
+        schema = self._schema_with_defs(mixed_tools)
         self.assertIn("DataType", schema["$defs"])
 
         # Should have all three tools
@@ -656,17 +628,7 @@ class TestJsonSchemaConstraint(unittest.TestCase):
             ),
         ]
 
-        try:
-            _get_tool_schema_defs(tools_with_unused_defs)
-        except ValueError as e:
-            self.fail(f"Should not raise ValueError, but got: {e}")
-
-        schema = get_json_schema_constraint(tools_with_unused_defs, "required")
-        self.assertIsNotNone(schema)
-        jsonschema.Draft202012Validator.check_schema(schema)
-
-        # Should still include $defs even if not referenced
-        self.assertIn("$defs", schema)
+        schema = self._schema_with_defs(tools_with_unused_defs)
         self.assertIn("UnusedType", schema["$defs"])
 
 

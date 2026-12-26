@@ -40,10 +40,11 @@ on:
         description: 'Prefetch the model inventory overrides for an unpartitioned suite.'
         type: boolean
         default: false
-      run_llada_metrics:
-        description: 'Check the LLaDA server case separately on SRT metrics changes.'
-        type: boolean
-        default: false
+      smoke_cases:
+        description: 'Space-separated 1-GPU H100 server smoke case IDs to run after the unit suite on SRT-only PRs.'
+        required: false
+        type: string
+        default: ''
       pre_suite_commands:
         description: 'Commands run from the repo root after install, before the suite.'
         required: false
@@ -59,6 +60,11 @@ on:
         required: false
         type: number
         default: 0
+      max_parallel:
+        description: 'Maximum concurrent matrix shards for this lane (must be a positive integer).'
+        required: false
+        type: number
+        default: 10
 
 # Workflow-level env is NOT inherited from the caller in reusable workflows.
 env:
@@ -81,6 +87,7 @@ jobs:
     timeout-minutes: ${{ inputs.job_timeout_minutes }}
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max_parallel }}
       matrix:
         # One job per plan part; an unpartitioned lane runs as a single part 0.
         part: ${{ fromJson(inputs.partition_plan || '{"partitions":[{"part":0}]}').partitions.*.part }}
@@ -100,11 +107,12 @@ jobs:
           # commit first and the checkout keeps no credentials (persist-credentials: false).
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
-      # Under pull_request_target, HF_TOKEN reaches only the prefetch action, run
-      # from this checkout of the workflow's own commit before any step runs PR code.
+      # Under pull_request_target, run health/maintenance checks and HF prefetch
+      # from this trusted checkout of the workflow's own commit before any step
+      # runs PR code: HF_TOKEN reaches only prefetch-hf-models, and failed PRs
+      # exit before downloading.
       - name: Check out the prefetch scripts
         id: prefetch_scripts
-        if: inputs.partition_plan != '' || inputs.prefetch_suite_models || inputs.run_llada_metrics
         continue-on-error: true
         uses: actions/checkout@v4
         with:
@@ -113,11 +121,24 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            .github/actions/check-maintenance/
+            .github/actions/check-pr-test-health/
             .github/actions/prefetch-hf-models/
+            .github/scripts/check-pr-test-health.cjs
+            .github/scripts/ci-labels.cjs
             scripts/ci/stage_models_overrides.json
             scripts/ci/utils/prefetch_hf_models.py
             scripts/ci/utils/prefetch_policy.json
             scripts/ci/utils/prefetch_requirements.txt
+
+      - uses: ./.ci-prefetch/.github/actions/check-pr-test-health
+        if: steps.prefetch_scripts.outcome == 'success'
+        with:
+          independent-test-job-prefix: 'call-multimodal-gen-tests /'
+          max-quota-wait-minutes: '12'
+
+      - uses: ./.ci-prefetch/.github/actions/check-maintenance
+        if: steps.prefetch_scripts.outcome == 'success'
 
       - name: Read models for the unpartitioned suite
         id: suite_models
@@ -126,14 +147,45 @@ jobs:
           repos=$(jq -er --arg suite "$SUITE" '.by_suite[$suite] | join(" ")' .ci-prefetch/scripts/ci/stage_models_overrides.json)
           echo "repo_ids=$repos" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve smoke case models
+        id: smoke_models
+        if: inputs.smoke_cases != '' && steps.prefetch_scripts.outcome == 'success'
+        env:
+          SMOKE_CASES: ${{ inputs.smoke_cases }}
+        run: |
+          repos=()
+          for case_id in $SMOKE_CASES; do
+            case "$case_id" in
+              llada_image_bf16_t2i) repos+=("inclusionAI/LLaDA-Image") ;;
+              qwen_image_edit_ti2i) repos+=("Qwen/Qwen-Image-Edit") ;;
+              lingbot_video_moe_ti2v) repos+=("robbyant/lingbot-video-moe-30b-a3b") ;;
+              fast_hunyuan_video) repos+=("FastVideo/FastHunyuan-diffusers") ;;
+              pi05_action_http) repos+=("lerobot/pi05_base") ;;
+              wan2_2_animate_2_14b_ref2v) repos+=("Wan-AI/Wan2.2-Animate-2-14B-Diffusers") ;;
+              *) echo "::error::Unknown smoke case: $case_id"; exit 1 ;;
+            esac
+          done
+          echo "repo_ids=${repos[*]}" >> "$GITHUB_OUTPUT"
+
       - name: Prefetch Hugging Face models
-        if: steps.prefetch_scripts.outcome == 'success'
+        if: (inputs.partition_plan != '' || inputs.prefetch_suite_models || inputs.smoke_cases != '') && steps.prefetch_scripts.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 30
         uses: ./.ci-prefetch/.github/actions/prefetch-hf-models
         with:
           hf-token: ${{ secrets.HF_TOKEN }}
-          repo-ids: ${{ inputs.partition_plan != '' && join(fromJson(inputs.partition_plan).partitions[matrix.part].repo_ids, ' ') || (inputs.prefetch_suite_models && steps.suite_models.outputs.repo_ids || (inputs.run_llada_metrics && 'inclusionAI/LLaDA-Image' || '')) }}
+          repo-ids: ${{ inputs.partition_plan != '' && join(fromJson(inputs.partition_plan).partitions[matrix.part].repo_ids, ' ') || (inputs.prefetch_suite_models && steps.suite_models.outputs.repo_ids || (inputs.smoke_cases != '' && steps.smoke_models.outputs.repo_ids || '')) }}
+
+      # Fallback if .ci-prefetch checkout failed (in which case prefetch above
+      # was skipped and HF_TOKEN was never used).
+      - uses: ./.github/actions/check-pr-test-health
+        if: steps.prefetch_scripts.outcome != 'success'
+        with:
+          independent-test-job-prefix: 'call-multimodal-gen-tests /'
+          max-quota-wait-minutes: '12'
+
+      - uses: ./.github/actions/check-maintenance
+        if: steps.prefetch_scripts.outcome != 'success'
 
       - name: Resolve runner_config
         id: rc
@@ -141,13 +193,6 @@ jobs:
           python3 -c 'import yaml' 2>/dev/null ||
             python3 -m pip install --disable-pip-version-check pyyaml
           python3 scripts/ci/runner_configs.py '${{ inputs.runner_config }}' '${{ inputs.stage }}' >> "$GITHUB_OUTPUT"
-
-      - uses: ./.github/actions/check-pr-test-health
-        with:
-          independent-test-job-prefix: 'call-multimodal-gen-tests /'
-          max-quota-wait-minutes: '12'
-
-      - uses: ./.github/actions/check-maintenance
 
       - name: Download artifacts (v4)
         if: fromJson(inputs.caller_inputs).sgl_kernel == 'true' && steps.rc.outputs.artifact_version == 'v4'
@@ -198,18 +243,19 @@ jobs:
             --suite "$SUITE" \
             --timeout-per-file $(( ${{ inputs.run_timeout_minutes }} * 60 ))
 
-      - name: Check LLaDA metrics
-        id: llada_metrics
+      - name: Check SRT smoke cases
+        id: srt_smoke
         if: >-
-          ${{ !cancelled() && inputs.run_llada_metrics &&
+          ${{ !cancelled() && inputs.smoke_cases != '' &&
           (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure') }}
-        timeout-minutes: 20
+        timeout-minutes: 40
         working-directory: python
         env:
           # Never to pull_request_target runs: they carry PR code.
           HF_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
           HUGGING_FACE_HUB_TOKEN: ${{ github.event_name != 'pull_request_target' && secrets.HF_TOKEN || '' }}
           RUNAI_STREAMER_MEMORY_LIMIT: 0
+          SMOKE_CASES: ${{ inputs.smoke_cases }}
           GITHUB_JOB_URL: ${{ job.check_run_id && format('{0}/{1}/actions/runs/{2}/job/{3}', github.server_url, github.repository, github.run_id, job.check_run_id) || '' }}
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
         run: |
@@ -217,17 +263,21 @@ jobs:
           import os
           from sglang.multimodal_gen.test.runner.pytest_runner import run_pytest
 
-          case = "llada_image_bf16_t2i"
-          node = (
+          cases = os.environ["SMOKE_CASES"].split()
+          nodes = [
               "sglang/multimodal_gen/test/server/test_server_1_gpu.py"
               f"::TestDiffusionServerOneGpu::test_diffusion_generation[{case}]"
-          )
+              for case in cases
+          ]
           junit_xml = os.path.join(
-              os.environ.get("RUNNER_TEMP", "."), "junit_llada_metrics.xml"
+              os.environ.get("RUNNER_TEMP", "."), "junit_srt_smoke.xml"
           )
-          code, _, results = run_pytest([node], junit_xml_path=junit_xml)
-          if results.get(case) != "pass":
-              raise SystemExit(code or "LLaDA metrics case did not pass")
+          code, _, results = run_pytest(nodes, junit_xml_path=junit_xml)
+          missing_or_failed = [case for case in cases if results.get(case) != "pass"]
+          if missing_or_failed:
+              raise SystemExit(
+                  code or f"SRT smoke case(s) did not pass: {', '.join(missing_or_failed)}"
+              )
           raise SystemExit(code)
           PYTHON
 

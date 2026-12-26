@@ -13,7 +13,7 @@ on:
         type: string
         required: true
       gate:
-        description: 'check_changes output that gates the job in place of main_package / processor / server_args_docs / vlm; empty keeps those.'
+        description: 'check_changes output that gates the job in place of main_package / processor / server_args_docs (plus vlm fallback when vlm-test-cpu has no partition); empty keeps those.'
         type: string
         default: ''
       suites:
@@ -65,7 +65,7 @@ jobs:
     # `needs` context it guards actually lives. A lane with no files to run
     # has no partitions entry.
     if: |
-      inputs.gate == '' && (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || fromJson(inputs.check_changes).vlm == 'true') ||
+      inputs.gate == '' && (fromJson(inputs.check_changes).main_package == 'true' || fromJson(inputs.check_changes).processor == 'true' || fromJson(inputs.check_changes).server_args_docs == 'true' || (fromJson(inputs.check_changes).vlm == 'true' && fromJson(inputs.partitions)['vlm-test-cpu'] == null)) ||
       inputs.gate != '' && fromJson(inputs.check_changes)[inputs.gate] == 'true' && fromJson(inputs.partitions)[inputs.self_name] != null
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -184,7 +184,7 @@ jobs:
           # Preload the stack most tests import, so each forked child does not import it
           # again: torch inductor (via modeling_llama) and the quantization registry with
           # its kernel libraries. The fork worker skips these on a host with a CUDA driver.
-          python3 run_suite.py --hw cpu --suite "$SUITES" "${only_files[@]}" --auto-partition-id ${{ matrix.partition }} --auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }} --partition-model-file /tmp/partition-model.json --fork-worker-batch-size 20 --fork-worker-preload transformers.models.llama.modeling_llama sglang.srt.layers.quantization sglang.test.test_utils $CONTINUE_ON_ERROR_FLAG
+          python3 run_suite.py --hw cpu --suite "$SUITES" "${only_files[@]}" --auto-partition-id ${{ matrix.partition }} --auto-partition-size ${{ fromJson(inputs.partitions)[inputs.self_name].size }} --partition-model-file /tmp/partition-model.json --fork-worker-batch-size 50 --fork-worker-concurrency 3 --fork-worker-preload transformers.models.llama.modeling_llama sglang.srt.layers.quantization sglang.test.test_utils $CONTINUE_ON_ERROR_FLAG
 
       # skip_cache_save callers dispatch on main but test PR code (run-cpu-ci.yml): a save
       # there would publish PR-written files under main's cache scope. The implicit
