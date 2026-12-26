@@ -37,7 +37,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_janus_pro import DropPath
-from sglang.srt.models.gpt_oss import GptOssForCausalLM
+from sglang.srt.models.gpt_oss import GptOssForCausalLM, _own_if_runai_streamed
 from sglang.srt.models.internlm2 import InternLM2ForCausalLM
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
 from sglang.srt.models.qwen3 import Qwen3ForCausalLM
@@ -687,7 +687,23 @@ class InternVLChatModel(nn.Module):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         expert_params_mapping = []
-        if "InternLM2ForCausalLM" in self.config.llm_config.architectures:
+        if self.config.llm_config.architectures[0] == "GptOssForCausalLM":
+            stacked_params_mapping = []
+            non_language_weights = []
+
+            # Let GPT-OSS handle its own QKV and expert layouts in one pass.
+            def language_weights(checkpoint):
+                for name, weight in checkpoint:
+                    if name.startswith("language_model."):
+                        yield name.removeprefix("language_model."), weight
+                    else:
+                        non_language_weights.append(
+                            (name, _own_if_runai_streamed(weight))
+                        )
+
+            self.language_model.load_weights(language_weights(weights))
+            weights = non_language_weights
+        elif "InternLM2ForCausalLM" in self.config.llm_config.architectures:
             stacked_params_mapping = [
                 # (param_name, shard_name, shard_id)
                 ("gate_up_proj", "w1", 0),
