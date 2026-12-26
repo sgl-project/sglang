@@ -14,6 +14,7 @@ from sgl_kernel_npu.operators.norm import l2norm_fwd
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.attention.linear.utils import bound_linear_attn_backends
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -349,10 +350,16 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             if cu_seqlens is not None
             else None
         )
-        h = k.new_empty(
-            len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
+        h = initial_state.new_empty(
+            (len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1])
         )  # [NT, NH, DV, Dk]
 
+        # The arch22 Ascend C kernel only supports BF16 recurrent state.
+        impl = (
+            "torch_native"
+            if initial_state.dtype == torch.float32 and is_npu_arch22()
+            else "auto"
+        )
         core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
             q,
             k,
@@ -363,6 +370,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             scale=scale,
             chunk_state=h,
             g=g,
+            impl=impl,
         )
         return core_attn_out, last_recurrent_state, h
 
