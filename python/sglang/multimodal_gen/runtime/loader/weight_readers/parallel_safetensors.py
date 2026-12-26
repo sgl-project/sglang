@@ -5,7 +5,8 @@ Every rank of the load group reads a 1/N slab of each checkpoint file with a poo
 threads issuing os.preadv into pinned buffers, copies each chunk to its GPU as soon as it
 lands, then the slabs are all-gathered in place over the device fabric (xGMI / NVLink),
 so a replicated DiT is read from storage once per node. Each tensor is then copied out of
-the staged file, so it suits direct-GPU loading only.
+the staged file, so it suits direct-GPU loading only. A key filter narrows a file to the
+bytes of the tensors it keeps before the ranks split it.
 """
 
 import ctypes
@@ -17,6 +18,7 @@ import queue
 import struct
 import threading
 import time
+import zlib
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from typing import ClassVar, Literal
@@ -88,6 +90,58 @@ def plan_rank_reads(
         for offset in range(slab_start, slab_end, piece_bytes)
     ]
     return slab_bytes, reads
+
+
+def plan_staged_ranges(
+    file_size: int,
+    data_start: int,
+    header: dict[str, dict],
+    key_filter: Callable[[str], bool] | None,
+) -> tuple[list[tuple[int, int]], list[tuple[str, dict, int]]]:
+    """Return the [begin, end) byte ranges of a file to stage, and (name, header
+    entry, staged offset) of every tensor to yield.
+
+    Without a filter that is the whole file. With one it is the bytes of the kept
+    tensors alone, in file order, touching ranges merged; a staged offset counts
+    from the start of the ranges laid end to end.
+    """
+    if key_filter is None:
+        return [(0, file_size)], [
+            (name, entry, data_start + entry["data_offsets"][0])
+            for name, entry in header.items()
+        ]
+    ranges: list[tuple[int, int]] = []
+    tensors = []
+    earlier_ranges_bytes = 0
+    kept = [(name, entry) for name, entry in header.items() if key_filter(name)]
+    for name, entry in sorted(kept, key=lambda item: item[1]["data_offsets"]):
+        begin, end = entry["data_offsets"]
+        if ranges and begin <= ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+        else:
+            if ranges:
+                earlier_ranges_bytes += ranges[-1][1] - ranges[-1][0]
+            ranges.append((begin, end))
+        tensors.append((name, entry, earlier_ranges_bytes + begin - ranges[-1][0]))
+    return [(data_start + begin, data_start + end) for begin, end in ranges], tensors
+
+
+def locate_reads(
+    ranges: list[tuple[int, int]], reads: list[tuple[int, int]]
+) -> list[tuple[int, int, int]]:
+    """Map (offset, length) reads of the staged ranges laid end to end onto the
+    file: (file offset, staged offset, length) pieces, none crossing a range."""
+    pieces = []
+    range_start = 0
+    for file_begin, file_end in ranges:
+        range_end = range_start + file_end - file_begin
+        for offset, length in reads:
+            begin = max(offset, range_start)
+            end = min(offset + length, range_end)
+            if begin < end:
+                pieces.append((file_begin + begin - range_start, begin, end - begin))
+        range_start = range_end
+    return pieces
 
 
 @functools.cache
@@ -208,25 +262,32 @@ class ShardReader:
                 stream.wait_event(buffer_free)
                 position = 0
                 while position < length:
-                    chunk_bytes = min(READ_CHUNK_BYTES, length - position)
+                    # O_DIRECT reads start on a block boundary; a kept tensor need not
+                    lead_bytes = (
+                        (offset + position) % DIRECT_IO_ALIGN if is_direct else 0
+                    )
+                    chunk_bytes = min(READ_CHUNK_BYTES - lead_bytes, length - position)
                     request_bytes = (
-                        round_up(chunk_bytes, DIRECT_IO_ALIGN)
+                        round_up(lead_bytes + chunk_bytes, DIRECT_IO_ALIGN)
                         if is_direct
                         else chunk_bytes
                     )
                     copy_done.synchronize()
                     # an aligned O_DIRECT read running past EOF returns the bytes up to it
                     read_bytes = os.preadv(
-                        fd, [staging_view[:request_bytes]], offset + position
+                        fd,
+                        [staging_view[:request_bytes]],
+                        offset + position - lead_bytes,
                     )
-                    if read_bytes < chunk_bytes:
+                    if read_bytes < lead_bytes + chunk_bytes:
                         raise OSError(
                             f"short read at byte {offset + position}: "
-                            f"{read_bytes} < {chunk_bytes}"
+                            f"{read_bytes - lead_bytes} < {chunk_bytes}"
                         )
                     with torch.cuda.stream(stream):
                         destination[position : position + chunk_bytes].copy_(
-                            staging[:chunk_bytes], non_blocking=True
+                            staging[lead_bytes : lead_bytes + chunk_bytes],
+                            non_blocking=True,
                         )
                     copy_done.record(stream)
                     position += chunk_bytes
@@ -302,6 +363,19 @@ def agree_on_buffer_count(
     return buffer_count
 
 
+def ranks_stage_the_same_ranges(
+    staged_ranges: list[list[tuple[int, int]]],
+    device: torch.device,
+    group: dist.ProcessGroup,
+) -> bool:
+    """Whether every rank of the group planned the same ranges of every file; the
+    all-gather assembles one image from the ranks' slabs, so their layouts must match."""
+    digest = zlib.crc32(repr(staged_ranges).encode())
+    lowest_and_highest = torch.tensor([digest, -digest], device=device)
+    dist.all_reduce(lowest_and_highest, op=dist.ReduceOp.MIN, group=group)
+    return lowest_and_highest[0].item() == -lowest_and_highest[1].item()
+
+
 def agree_on_read_success(
     error: BaseException | None,
     path: str,
@@ -352,6 +426,7 @@ def stage_safetensors_on_gpu(
     hf_weights_files: list[str],
     group: dist.ProcessGroup | None,
     *,
+    key_filter: Callable[[str], bool] | None = None,
     num_threads: int = DEFAULT_NUM_THREADS,
     direct_io: DirectIoMode = "auto",
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -363,22 +438,47 @@ def stage_safetensors_on_gpu(
     it has the allocator's alignment, which fused kernels need and a safetensors
     offset does not give. If not even one whole-file buffer fits in free GPU memory,
     the files are loaded by the default safetensors reader.
+
+    With a `key_filter`, only the tensors it keeps are read, staged and yielded. Ranks
+    whose filters keep different bytes cannot share slabs, so each then reads alone.
     """
     hf_weights_files = sorted(hf_weights_files)
     device = torch.device("cuda", torch.cuda.current_device())
-    world_size = dist.get_world_size(group) if group is not None else 1
-    rank = dist.get_rank(group) if group is not None else 0
     if not hf_weights_files:
         return
     with checkpoint_metadata_check(device, group):
-        sizes = [os.path.getsize(path) for path in hf_weights_files]
-        headers = [read_safetensors_header(path) for path in hf_weights_files]
-    total_bytes = sum(sizes)
-    largest_file = max(sizes)
-    buffer_bytes = plan_rank_reads(largest_file, world_size, 0, num_threads)[0]
+        plans = [
+            plan_staged_ranges(
+                os.path.getsize(path), *read_safetensors_header(path), key_filter
+            )
+            for path in hf_weights_files
+        ]
+    staged_ranges = [ranges for ranges, _ in plans]
+    staged_tensors = [tensors for _, tensors in plans]
+    if (
+        group is not None
+        and key_filter is not None
+        and not ranks_stage_the_same_ranges(staged_ranges, device, group)
+    ):
+        logger.warning(
+            "parallel_safetensors: the ranks of the load group keep different "
+            "tensors; every rank reads its own"
+        )
+        group = None
+    world_size = dist.get_world_size(group) if group is not None else 1
+    rank = dist.get_rank(group) if group is not None else 0
+    staged_sizes = [
+        sum(end - begin for begin, end in ranges) for ranges in staged_ranges
+    ]
+    total_bytes = sum(staged_sizes)
+    buffer_bytes = plan_rank_reads(max(staged_sizes), world_size, 0, num_threads)[0]
     buffer_bytes *= world_size
     # callers may retain every yielded weight while the staging buffers are live
-    retained_bytes = sum(size - start for size, (start, _) in zip(sizes, headers))
+    retained_bytes = sum(
+        entry["data_offsets"][1] - entry["data_offsets"][0]
+        for tensors in staged_tensors
+        for _, entry, _ in tensors
+    )
     buffer_count = agree_on_buffer_count(buffer_bytes, retained_bytes, device, group)
     if buffer_count == 0:
         logger.warning(
@@ -387,7 +487,11 @@ def stage_safetensors_on_gpu(
             (retained_bytes + buffer_bytes + STAGING_HEADROOM_BYTES) / 1e9,
         )
         yield from SafetensorsMmapReader().iter_weights(
-            hf_weights_files, device=str(device), to_cpu=False, show_progress=False
+            hf_weights_files,
+            device=str(device),
+            to_cpu=False,
+            key_filter=key_filter,
+            show_progress=False,
         )
         return
 
@@ -418,8 +522,9 @@ def stage_safetensors_on_gpu(
         nonlocal direct_files
         path = hf_weights_files[file_index]
         buffer_index = file_index % buffer_count
-        file_size = sizes[file_index]
-        slab_bytes, reads = plan_rank_reads(file_size, world_size, rank, num_threads)
+        slab_bytes, reads = plan_rank_reads(
+            staged_sizes[file_index], world_size, rank, num_threads
+        )
         if direct_io == "auto":
             use_direct_io = not page_cache_is_hot(path)
         else:
@@ -428,14 +533,16 @@ def stage_safetensors_on_gpu(
         direct_files += is_direct
         pending = PendingFile(path, buffer_index, slab_bytes, fd)
         buffer = buffers[buffer_index]
-        for offset, length in reads:
+        for file_offset, staged_offset, length in locate_reads(
+            staged_ranges[file_index], reads
+        ):
             pending.add_read()
             reader.submit(
                 fd,
                 is_direct,
-                offset,
+                file_offset,
                 length,
-                buffer[offset : offset + length],
+                buffer[staged_offset : staged_offset + length],
                 buffer_free[buffer_index],
                 pending.finish_read,
             )
@@ -455,15 +562,16 @@ def stage_safetensors_on_gpu(
                 group,
             )
             buffer = buffers[current.buffer_index]
-            if group is not None:
+            # a file with nothing kept stages no bytes on any rank
+            if group is not None and current.slab_bytes:
                 gathered = buffer[: current.slab_bytes * world_size]
                 rank_slab = gathered[
                     rank * current.slab_bytes : (rank + 1) * current.slab_bytes
                 ]
                 dist.all_gather_into_tensor(gathered, rank_slab, group=group)
             has_next = file_index + 1 < len(hf_weights_files)
-            data_start, header = headers[file_index]
-            for tensor_index, (name, entry) in enumerate(header.items()):
+            tensors = staged_tensors[file_index]
+            for tensor_index, (name, entry, staged_offset) in enumerate(tensors):
                 begin, end = entry["data_offsets"]
                 dtype = SAFETENSORS_DTYPES.get(entry["dtype"])
                 if dtype is None:
@@ -471,12 +579,12 @@ def stage_safetensors_on_gpu(
                         f"{current.path}: tensor {name} has unsupported safetensors "
                         f"dtype {entry['dtype']}"
                     )
-                weight = buffer[data_start + begin : data_start + end].clone()
+                weight = buffer[staged_offset : staged_offset + end - begin].clone()
                 yield name, weight.view(dtype).view(entry["shape"])
                 if buffer_count > 1 and tensor_index == 0 and has_next:
                     upcoming = start_file(file_index + 1)
             buffer_free[current.buffer_index].record()
-            if has_next and (buffer_count == 1 or not header):
+            if has_next and (buffer_count == 1 or not tensors):
                 upcoming = start_file(file_index + 1)
     finally:
         if reader is not None:
@@ -497,8 +605,8 @@ def stage_safetensors_on_gpu(
 
 class ParallelSafetensorsReader:
     name: ClassVar[str] = "parallel_safetensors"
-    # whole files are staged, so skipping keys would save nothing
-    supports_key_filter: ClassVar[bool] = False
+    # only the bytes of the kept tensors are read and staged
+    supports_key_filter: ClassVar[bool] = True
     retains_file_mapping: ClassVar[bool] = False
 
     @classmethod
@@ -518,4 +626,4 @@ class ParallelSafetensorsReader:
     ) -> Iterator[tuple[str, torch.Tensor]]:
         if to_cpu or torch.device(device).type != "cuda":
             raise ValueError(f"{self.name} stages on the GPU; got device {device}")
-        yield from stage_safetensors_on_gpu(files, load_group)
+        yield from stage_safetensors_on_gpu(files, load_group, key_filter=key_filter)

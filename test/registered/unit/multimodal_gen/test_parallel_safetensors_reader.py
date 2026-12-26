@@ -1,10 +1,12 @@
 """parallel_safetensors must yield exactly the bytes safetensors stores, however it stages them."""
 
 import errno
+import fcntl
 import os
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from unittest import mock
 
 import torch
@@ -14,7 +16,6 @@ from safetensors.torch import save_file
 from sglang.multimodal_gen.runtime.loader import weight_readers
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_readers import (
-    FALLBACK_READER,
     ParallelSafetensorsReader,
     parallel_safetensors,
     select_weight_reader,
@@ -90,7 +91,7 @@ class TestReaderSetup(CustomTestCase):
 
 
 class TestSelection(CustomTestCase):
-    def test_the_environment_switch_picks_it_unless_keys_are_filtered(self):
+    def test_the_environment_switch_picks_it_with_or_without_a_key_filter(self):
         with (
             mock.patch.object(
                 ParallelSafetensorsReader,
@@ -102,10 +103,9 @@ class TestSelection(CustomTestCase):
             ),
         ):
             self.assertEqual(select_weight_reader().name, "parallel_safetensors")
-            # it stages whole files, so a caller that filters keys keeps the mapping
             self.assertEqual(
                 select_weight_reader(needs_key_filter=True).name,
-                FALLBACK_READER.name,
+                "parallel_safetensors",
             )
 
 
@@ -196,10 +196,40 @@ class TestParallelSafetensorsParity(CustomTestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def assert_matches_safetensors(self, loaded: dict[str, torch.Tensor]) -> None:
-        self.assertEqual(loaded.keys(), self.expected.keys())
+    def assert_matches_safetensors(
+        self, loaded: dict[str, torch.Tensor], keep=lambda name: True
+    ) -> None:
+        self.assertEqual(set(loaded), {name for name in self.expected if keep(name)})
         for name, tensor in loaded.items():
             self.assertTrue(torch.equal(tensor.cpu(), self.expected[name]), name)
+
+    @staticmethod
+    def keep(name: str) -> bool:
+        """Leaves a gap inside f0 and f3, f1's kept bytes off the O_DIRECT block
+        grid, and nothing of f2."""
+        return not name.endswith(".a") and name != "f1.b" and not name.startswith("f2.")
+
+    def kept_bytes(self, keep) -> int:
+        return sum(
+            tensor.nbytes for name, tensor in self.expected.items() if keep(name)
+        )
+
+    @contextmanager
+    def count_read_bytes(self):
+        """Yield a list the reader's preadv results land in; the mapping reader adds
+        none. A read of an O_DIRECT descriptor must stay on the block grid."""
+        real_preadv = os.preadv
+        read_bytes = []
+
+        def counting_preadv(fd, buffers, offset):
+            if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_DIRECT:
+                self.assertEqual(offset % DIRECT_IO_ALIGN, 0)
+                self.assertEqual(len(buffers[0]) % DIRECT_IO_ALIGN, 0)
+            read_bytes.append(real_preadv(fd, buffers, offset))
+            return read_bytes[-1]
+
+        with mock.patch.object(parallel_safetensors.os, "preadv", counting_preadv):
+            yield read_bytes
 
     def test_retained_tensors_match_safetensors(self):
         """A caller that keeps every yielded tensor must not see a staging buffer
@@ -218,6 +248,70 @@ class TestParallelSafetensorsParity(CustomTestCase):
                             )
                         )
                     self.assert_matches_safetensors(retained)
+
+    def test_key_filter_reads_only_the_kept_tensors(self):
+        """A filtered load must yield exactly the kept tensors and read no byte of
+        the rest, with one or two buffers, either read path, and the fallback."""
+        for buffer_count in (0, 1, 2):
+            for direct_io in ("always", "never"):
+                with self.subTest(buffer_count=buffer_count, direct_io=direct_io):
+                    with (
+                        mock.patch.object(
+                            parallel_safetensors,
+                            "agree_on_buffer_count",
+                            return_value=buffer_count,
+                        ),
+                        self.count_read_bytes() as read_bytes,
+                    ):
+                        loaded = dict(
+                            stage_safetensors_on_gpu(
+                                self.files,
+                                None,
+                                key_filter=self.keep,
+                                direct_io=direct_io,
+                            )
+                        )
+                    self.assert_matches_safetensors(loaded, self.keep)
+                    # O_DIRECT reads whole blocks around the kept bytes
+                    if buffer_count and direct_io == "never":
+                        self.assertEqual(sum(read_bytes), self.kept_bytes(self.keep))
+
+    def test_ranks_split_a_filtered_read(self):
+        """Ranks must cut their slabs from the same kept bytes, each reading its share
+        once; ranks whose filters differ cannot share slabs and read their own."""
+
+        def keep_on_rank_1(name: str) -> bool:
+            return name.endswith(".a")
+
+        for filters in ((self.keep, self.keep), (self.keep, keep_on_rank_1)):
+            with self.subTest(same_filter=filters[0] is filters[1]):
+                ranks = ThreadRanks(world_size=2)
+                with (
+                    mock.patch.object(
+                        parallel_safetensors, "agree_on_buffer_count", return_value=2
+                    ),
+                    self.count_read_bytes() as read_bytes,
+                ):
+                    loaded_per_rank = ranks.run(
+                        lambda: dict(
+                            stage_safetensors_on_gpu(
+                                self.files,
+                                ranks,
+                                key_filter=filters[ranks.local.rank],
+                                num_threads=2,
+                                direct_io="never",
+                            )
+                        )
+                    )
+                for keep, loaded in zip(filters, loaded_per_rank):
+                    self.assertIsInstance(loaded, dict, loaded)
+                    self.assert_matches_safetensors(loaded, keep)
+                self.assertEqual(
+                    sum(read_bytes),
+                    self.kept_bytes(filters[0])
+                    if filters[0] is filters[1]
+                    else sum(self.kept_bytes(keep) for keep in filters),
+                )
 
     def test_yielded_tensors_own_aligned_storage(self):
         """A view into the staging buffer pins the whole buffer for the life of the
@@ -316,16 +410,29 @@ class TestParallelSafetensorsParity(CustomTestCase):
         self.assertIn(os.path.basename(self.files[0]), str(local))
 
     def test_device_bound_load_reaches_the_reader(self):
-        """The environment switch must take effect through the loader's iterator."""
+        """The environment switch must take effect through the loader's iterator,
+        and a loader that filters keys must not fall back to the mapping reader."""
         plan = WeightLoadPlan(checkpoint_load_device=torch.device("cuda"))
-        with mock.patch.object(
-            weight_readers.envs, "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS", True
-        ):
-            loaded = dict(
-                safetensors_weights_iterator(self.files, weight_load_plan=plan)
-            )
-        self.assertTrue(all(tensor.is_cuda for tensor in loaded.values()))
-        self.assert_matches_safetensors(loaded)
+        for key_filter in (None, self.keep):
+            with self.subTest(filtered=key_filter is not None):
+                with (
+                    mock.patch.object(
+                        weight_readers.envs,
+                        "SGLANG_DIFFUSION_PARALLEL_SAFETENSORS",
+                        True,
+                    ),
+                    self.count_read_bytes() as read_bytes,
+                ):
+                    loaded = dict(
+                        safetensors_weights_iterator(
+                            self.files, weight_load_plan=plan, key_filter=key_filter
+                        )
+                    )
+                self.assertTrue(all(tensor.is_cuda for tensor in loaded.values()))
+                self.assert_matches_safetensors(loaded, key_filter or (lambda _: True))
+                self.assertGreaterEqual(
+                    sum(read_bytes), self.kept_bytes(key_filter or (lambda _: True))
+                )
 
 
 if __name__ == "__main__":
