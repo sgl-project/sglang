@@ -447,6 +447,16 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         self.assertIs(static_batch.input_candidate_selectors, selectors)
         self.assertEqual(static_batch.token_ids_logprobs, [[7]])
 
+    def test_static_batch_preserves_bidir_state_group_ids(self):
+        runner = _load_batch_runner(SimpleNamespace())
+        runner._is_breakable_backend = True
+        group_ids = [0, 0]
+        forward_batch = _three_token_extend(runner, bidir_state_group_ids=group_ids)
+
+        static_batch, _ = runner.load_batch(forward_batch)
+
+        self.assertEqual(static_batch.bidir_state_group_ids, group_ids)
+
     @staticmethod
     def _state_batch(state):
         batch = SimpleNamespace(
