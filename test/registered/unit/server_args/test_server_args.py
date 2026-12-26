@@ -6678,5 +6678,427 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestFlashInferHeadDim32Fallback(CustomTestCase):
+    """Resolution guards for FlashInfer's FA2 prefill and MLA limits.
+
+    FlashInfer FA2 prefill supports only certain head dimensions, so
+    resolution must route unsupported models to triton. Resolution also
+    rejects routes where verify would land on a backend that cannot run
+    TARGET_VERIFY, including FlashInfer's MLA wrapper, which drops the
+    speculative tree mask.
+    """
+
+    def _resolve_bert_args(
+        self,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        **server_arg_kwargs,
+    ) -> ServerArgs:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = {
+                "architectures": ["BertModel"],
+                "model_type": "bert",
+                "hidden_size": hidden_size,
+                "num_attention_heads": num_attention_heads,
+                "num_hidden_layers": 1,
+                "intermediate_size": hidden_size * 4,
+                "vocab_size": 30522,
+                "max_position_embeddings": 512,
+            }
+            Path(tmpdir, "config.json").write_text(json.dumps(config))
+            with (
+                override_platform(
+                    is_cuda=True,
+                    is_sail=False,
+                    is_hopper_with_cuda_12_3=False,
+                    is_sm100=False,
+                    is_hip=False,
+                    has_flashinfer=True,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.model_override_base.is_mps",
+                    return_value=False,
+                ),
+            ):
+                args = ServerArgs(model_path=tmpdir, **server_arg_kwargs)
+                args.resolve_once()
+                return args
+
+    def _resolve_mla_args(self, **server_arg_kwargs) -> ServerArgs:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = {
+                "architectures": ["DeepseekV3ForCausalLM"],
+                "model_type": "deepseek_v3",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "moe_intermediate_size": 32,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "n_routed_experts": 8,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": 2,
+                "first_k_dense_replace": 1,
+                "vocab_size": 128,
+                "max_position_embeddings": 2048,
+                "kv_lora_rank": 8,
+                "q_lora_rank": 8,
+                "qk_nope_head_dim": 8,
+                "qk_rope_head_dim": 8,
+                "v_head_dim": 8,
+                "topk_method": "greedy",
+                "scoring_func": "softmax",
+            }
+            Path(tmpdir, "config.json").write_text(json.dumps(config))
+            with (
+                override_platform(
+                    is_cuda=True,
+                    is_sail=False,
+                    is_hopper_with_cuda_12_3=False,
+                    is_sm100=False,
+                    is_hip=False,
+                    has_flashinfer=True,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.model_override_base.is_mps",
+                    return_value=False,
+                ),
+            ):
+                args = ServerArgs(model_path=tmpdir, **server_arg_kwargs)
+                args.resolve_once()
+                return args
+
+    def test_auto_selection_by_head_dim(self):
+        cases = [
+            # BAAI/bge-small-en-v1.5: hidden_size=384, num_attention_heads=12 -> head_dim=32
+            (384, 12, "triton"),
+            # head_dim=64 -> flashinfer supported
+            (768, 12, "flashinfer"),
+            # head_dim=128 -> flashinfer supported
+            (1536, 12, "flashinfer"),
+        ]
+        for hidden_size, num_heads, expected_backend in cases:
+            for is_embedding in (False, True):
+                with self.subTest(
+                    hidden_size=hidden_size,
+                    num_heads=num_heads,
+                    head_dim=hidden_size // num_heads,
+                    is_embedding=is_embedding,
+                ):
+                    args = self._resolve_bert_args(
+                        hidden_size=hidden_size,
+                        num_attention_heads=num_heads,
+                        is_embedding=is_embedding,
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "attention_backend"),
+                        expected_backend,
+                    )
+
+    def test_explicit_flashinfer_fallback_for_head_dim_32(self):
+        args = self._resolve_bert_args(
+            hidden_size=384,
+            num_attention_heads=12,
+            is_embedding=True,
+            attention_backend="flashinfer",
+        )
+        self.assertEqual(resolution_result(args, "attention_backend"), "flashinfer")
+        self.assertEqual(resolution_result(args, "prefill_attention_backend"), "triton")
+        self.assertIsNone(resolution_result(args, "decode_attention_backend"))
+
+        split_args = self._resolve_bert_args(
+            hidden_size=384,
+            num_attention_heads=12,
+            is_embedding=True,
+            prefill_attention_backend="flashinfer",
+            decode_attention_backend="triton",
+        )
+        self.assertEqual(
+            resolution_result(split_args, "prefill_attention_backend"),
+            "triton",
+        )
+        self.assertEqual(
+            resolution_result(split_args, "decode_attention_backend"),
+            "triton",
+        )
+
+    def test_explicit_prefill_override_keeps_decode_backend(self):
+        # Phi-3-mini style: head_dim=96 (unsupported by FlashInfer FA2 prefill).
+        # --attention-backend flashinfer --prefill-attention-backend triton already
+        # avoids FlashInfer prefill, so decode must remain flashinfer.
+        args = self._resolve_bert_args(
+            hidden_size=1152,
+            num_attention_heads=12,
+            is_embedding=False,
+            attention_backend="flashinfer",
+            prefill_attention_backend="triton",
+        )
+        self.assertEqual(resolution_result(args, "attention_backend"), "flashinfer")
+        self.assertEqual(resolution_result(args, "prefill_attention_backend"), "triton")
+        self.assertIsNone(resolution_result(args, "decode_attention_backend"))
+
+    def test_speculative_decode_mode_routes_verify_off_flashinfer(self):
+        # Unsupported head_dim=96 with --speculative-attention-mode decode would
+        # otherwise route TARGET_VERIFY through FlashInfer's FA2 prefill wrapper
+        # via the decode backend.
+        for kwargs, expected_prefill in (
+            ({"attention_backend": "flashinfer"}, "triton"),
+            (
+                {
+                    "attention_backend": "flashinfer",
+                    "prefill_attention_backend": "triton",
+                },
+                "triton",
+            ),
+            (
+                {
+                    "attention_backend": "triton",
+                    "decode_attention_backend": "flashinfer",
+                },
+                None,
+            ),
+        ):
+            with self.subTest(**kwargs):
+                args = self._resolve_bert_args(
+                    hidden_size=1152,
+                    num_attention_heads=12,
+                    is_embedding=False,
+                    speculative_algorithm="NGRAM",
+                    speculative_attention_mode="decode",
+                    **kwargs,
+                )
+                self.assertEqual(
+                    resolution_result(args, "prefill_attention_backend"),
+                    expected_prefill,
+                )
+                self.assertEqual(
+                    resolution_result(args, "speculative_attention_mode"),
+                    "prefill",
+                )
+
+        # Supported head_dim=64 keeps speculative_attention_mode="decode".
+        supported = self._resolve_bert_args(
+            hidden_size=768,
+            num_attention_heads=12,
+            is_embedding=False,
+            attention_backend="flashinfer",
+            speculative_algorithm="NGRAM",
+            speculative_attention_mode="decode",
+        )
+        self.assertEqual(
+            resolution_result(supported, "speculative_attention_mode"), "decode"
+        )
+
+        # Unsupported head_dim=96 with triton decode keeps speculative_attention_mode="decode".
+        triton_decode = self._resolve_bert_args(
+            hidden_size=1152,
+            num_attention_heads=12,
+            is_embedding=False,
+            attention_backend="flashinfer",
+            decode_attention_backend="triton",
+            speculative_algorithm="NGRAM",
+            speculative_attention_mode="decode",
+        )
+        self.assertEqual(
+            resolution_result(triton_decode, "prefill_attention_backend"), "triton"
+        )
+        self.assertEqual(
+            resolution_result(triton_decode, "speculative_attention_mode"), "decode"
+        )
+
+    def test_ngram_page_size_validates_verify_backend(self):
+        # Unsupported head_dim=96 falls back to triton for prefill/verify, so
+        # NGRAM with topk>1 and page_size>1 must be rejected even when global
+        # attention_backend stays flashinfer.
+        for mode in ("prefill", "decode"):
+            with (
+                self.subTest(head_dim=96, mode=mode),
+                self.assertRaisesRegex(
+                    ValueError, r"only supported on \('flashinfer', 'intel_xpu'\)"
+                ),
+            ):
+                self._resolve_bert_args(
+                    hidden_size=1152,
+                    num_attention_heads=12,
+                    is_embedding=False,
+                    attention_backend="flashinfer",
+                    speculative_algorithm="NGRAM",
+                    speculative_attention_mode=mode,
+                    page_size=64,
+                )
+
+        # Supported head_dim=64 with explicit prefill=triton also verifies on
+        # triton by default and must be rejected.
+        with self.assertRaisesRegex(
+            ValueError, r"only supported on \('flashinfer', 'intel_xpu'\)"
+        ):
+            self._resolve_bert_args(
+                hidden_size=768,
+                num_attention_heads=12,
+                is_embedding=False,
+                attention_backend="flashinfer",
+                prefill_attention_backend="triton",
+                speculative_algorithm="NGRAM",
+                page_size=64,
+            )
+
+        # Breadth 1 can still branch across matched suffixes, so it does not
+        # exempt paged NGRAM from the verify backend check.
+        with self.assertRaisesRegex(
+            ValueError, r"only supported on \('flashinfer', 'intel_xpu'\)"
+        ):
+            self._resolve_bert_args(
+                hidden_size=768,
+                num_attention_heads=12,
+                is_embedding=False,
+                attention_backend="flashinfer",
+                prefill_attention_backend="triton",
+                speculative_algorithm="NGRAM",
+                speculative_ngram_max_bfs_breadth=1,
+                page_size=64,
+            )
+
+        # Supported head_dim=64 with verify on flashinfer (default prefill or
+        # explicit decode mode) is allowed.
+        for kwargs in (
+            {},
+            {
+                "prefill_attention_backend": "triton",
+                "speculative_attention_mode": "decode",
+            },
+        ):
+            with self.subTest(head_dim=64, **kwargs):
+                args = self._resolve_bert_args(
+                    hidden_size=768,
+                    num_attention_heads=12,
+                    is_embedding=False,
+                    attention_backend="flashinfer",
+                    speculative_algorithm="NGRAM",
+                    page_size=64,
+                    **kwargs,
+                )
+                self.assertEqual(
+                    resolution_result(args, "attention_backend"), "flashinfer"
+                )
+
+    def test_flashinfer_mla_tree_verify_rejected(self):
+        # FlashInfer's MLA paged wrapper takes no custom mask, so tree verify
+        # would drop the mask and let a candidate attend to an earlier sibling.
+        for kwargs in (
+            {
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "page_size": 1,
+            },
+            {
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "page_size": 64,
+            },
+            {
+                # Breadth 1 still branches across matched suffixes in
+                # Trie::buildRecency, so it is not a chain guarantee.
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_ngram_max_bfs_breadth": 1,
+                "page_size": 1,
+            },
+            {
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_ngram_max_bfs_breadth": 1,
+                "page_size": 64,
+            },
+            {
+                # More than 2 tokens still leaves >1 draft slot, so breadth 1
+                # does not guarantee a chain.
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_num_draft_tokens": 3,
+                "speculative_ngram_max_bfs_breadth": 1,
+                "page_size": 1,
+            },
+            {
+                # FA3 prefill + FlashInfer decode with decode-mode verify.
+                "attention_backend": "fa3",
+                "decode_attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_attention_mode": "decode",
+                "page_size": 64,
+            },
+            {
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "EAGLE",
+                "speculative_eagle_topk": 2,
+                "speculative_num_steps": 1,
+                "speculative_num_draft_tokens": 4,
+                "page_size": 64,
+            },
+        ):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(
+                    ValueError, "MLA attention backend does not apply"
+                ),
+            ):
+                self._resolve_mla_args(**kwargs)
+
+        # Tree verify on a backend that applies the mask still resolves.
+        for kwargs in (
+            {
+                "attention_backend": "fa3",
+                "speculative_algorithm": "NGRAM",
+                "page_size": 1,
+            },
+            {
+                "attention_backend": "triton",
+                "speculative_algorithm": "NGRAM",
+                "page_size": 1,
+            },
+            {
+                # Ngram::batchMatch reserves one slot for the root, so a
+                # two-token NGRAM draft is a chain and needs no custom mask,
+                # including with paged KV.
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_num_draft_tokens": 2,
+                "page_size": 1,
+            },
+            {
+                "attention_backend": "flashinfer",
+                "speculative_algorithm": "NGRAM",
+                "speculative_num_draft_tokens": 2,
+                "page_size": 64,
+            },
+        ):
+            with self.subTest(allowed=True, **kwargs):
+                self._resolve_mla_args(**kwargs)
+
+    def test_decode_mode_rejects_unverifiable_prefill_target(self):
+        # head_dim=96 forces verify off FlashInfer while decode stays
+        # flashinfer; resolving must not route verify to torch_native, whose
+        # extend path cannot run TARGET_VERIFY.
+        for kwargs in (
+            {"attention_backend": "torch_native"},
+            {"prefill_attention_backend": "torch_native"},
+        ):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(
+                    ValueError, "torch_native.*does not implement TARGET_VERIFY"
+                ),
+            ):
+                self._resolve_bert_args(
+                    hidden_size=1152,
+                    num_attention_heads=12,
+                    is_embedding=False,
+                    decode_attention_backend="flashinfer",
+                    speculative_algorithm="NGRAM",
+                    speculative_attention_mode="decode",
+                    **kwargs,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,12 @@ import os
 from functools import cache
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from sglang.srt.arg_groups.attention_capabilities import (
+    NGRAM_PAGED_TREE_VERIFY_BACKENDS,
+    PAGED_TREE_VERIFY_BACKENDS,
+    supports_paged_tree_verify,
+    target_verify_backend_of,
+)
 from sglang.srt.arg_groups.choices import (
     DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
@@ -17,6 +23,7 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
     resolving_view,
+    use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
     _speculative_moe_runner_default,
@@ -1917,17 +1924,32 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
     # pass + per-branch expand pass with prefix-tail dup). Only these backends implement
     # it; flashmla / trtllm_mla can't express the per-branch tree, so reject.
     # intel_xpu's expand pass reads branch KV by slot id, so it needs no tail dup.
-    _PAGE_TREE_SPEC_BACKENDS = ("flashinfer", "fa3", "triton", "intel_xpu")
     view = resolved_view(server_args)
+    verify_backend = target_verify_backend_of(view)
+    if (
+        cfg.speculative_eagle_topk > 1
+        and verify_backend == "flashinfer"
+        and use_mla_backend(view)
+    ):
+        raise ValueError(
+            "FlashInfer's MLA attention backend does not apply the speculative "
+            "tree verify mask, so a draft candidate can attend to an earlier "
+            "sibling. Use a verify backend that implements the tree mask (for "
+            "example --prefill-attention-backend triton with "
+            "--speculative-attention-mode prefill), or drop the tree "
+            "(--speculative-eagle-topk 1)."
+        )
     if (
         cfg.speculative_eagle_topk > 1
         and view.page_size > 1
-        and view.attention_backend not in _PAGE_TREE_SPEC_BACKENDS
+        and not supports_paged_tree_verify(
+            view, verify_backend, PAGED_TREE_VERIFY_BACKENDS
+        )
     ):
         raise ValueError(
             f"speculative_eagle_topk > 1 with page_size > 1 is only supported on "
-            f"{_PAGE_TREE_SPEC_BACKENDS}; got attention_backend="
-            f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
+            f"{PAGED_TREE_VERIFY_BACKENDS}; got verify attention_backend="
+            f"{verify_backend!r}. Use page_size == 1 or one of those backends."
         )
 
 
@@ -1998,8 +2020,14 @@ def _handle_ngram(server_args: ServerArgs) -> None:
 
     # intel_xpu's tree verify reads each draft token's KV slot by id, so the
     # page layout of the verify window does not matter to it.
-    _NGRAM_PAGE_TREE_BACKENDS = ("flashinfer", "intel_xpu")
     view = resolved_view(server_args)
+    verify_backend = target_verify_backend_of(view)
+    # NGRAM drafts can branch even at max_bfs_breadth=1: buildRecency seeds a
+    # fresh BFS from the root for each matching suffix, and PROB/SAM results can
+    # add more root branches. Ngram::batchMatch reserves one slot for the root,
+    # so only a <=2-token draft is guaranteed to be a linear chain with no
+    # siblings to mask.
+    ngram_draft_can_branch = cfg.speculative_num_draft_tokens > 2
     if cfg.device == "npu":
         if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
             raise ValueError(
@@ -2024,15 +2052,35 @@ def _handle_ngram(server_args: ServerArgs) -> None:
         )
         logger.warning("NGRAM on NPU uses synchronous scheduling.")
     elif (
-        cfg.speculative_eagle_topk > 1
-        and view.page_size > 1
-        and view.attention_backend not in _NGRAM_PAGE_TREE_BACKENDS
+        ngram_draft_can_branch
+        and verify_backend == "flashinfer"
+        and use_mla_backend(view)
     ):
         raise ValueError(
-            f"speculative_eagle_topk({cfg.speculative_eagle_topk}) > 1 "
-            f"with page_size({view.page_size}) > 1 is unstable "
+            "FlashInfer's MLA attention backend does not apply the NGRAM tree "
+            "verify mask, so a draft candidate can attend to an earlier "
+            "sibling. NGRAM can branch across matching suffixes when "
+            "speculative_num_draft_tokens > 2, even with "
+            "--speculative-ngram-max-bfs-breadth 1. Use a verify backend that "
+            "implements the tree mask (for example "
+            "--prefill-attention-backend triton with "
+            "--speculative-attention-mode prefill)."
+        )
+    elif (
+        ngram_draft_can_branch
+        and (view.page_size or 1) > 1
+        and not supports_paged_tree_verify(
+            view, verify_backend, NGRAM_PAGED_TREE_VERIFY_BACKENDS
+        )
+    ):
+        raise ValueError(
+            f"NGRAM with speculative_num_draft_tokens("
+            f"{cfg.speculative_num_draft_tokens}) > 2 "
+            f"and page_size({view.page_size}) > 1 is unstable "
             "and produces incorrect results for paged attention backends. "
-            f"This combination is only supported on {_NGRAM_PAGE_TREE_BACKENDS}."
+            f"This combination is only supported on "
+            f"{NGRAM_PAGED_TREE_VERIFY_BACKENDS} "
+            f"(got verify attention_backend={verify_backend!r})."
         )
     if attn_dp_enabled_of(view):
         # TODO: support dp attention for ngram speculative decoding

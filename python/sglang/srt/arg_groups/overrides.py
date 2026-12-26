@@ -33,6 +33,7 @@ from sglang.srt.arg_groups.arg_utils import (
     resolvable_fields,
     with_fallback,
 )
+from sglang.srt.arg_groups.attention_capabilities import supports_target_verify
 from sglang.srt.arg_groups.model_override_base import (
     ResolvedView,
     ResolvingConfig,
@@ -1929,6 +1930,70 @@ def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
         )
         return {"attention_backend": "triton"}
     return {}
+
+
+@register_post_process
+def _attention_backend_flashinfer_head_dim_fallback(view: Any) -> dict:
+    """Move prefill and target verify off FlashInfer when its FA2 prefill
+    wrapper cannot handle the model's head dims.
+
+    Target verify only moves to the prefill backend when that backend can run
+    TARGET_VERIFY; a split like torch_native prefill + flashinfer decode is
+    rejected here rather than crashing on the first verify.
+    """
+    prefill_backend, decode_backend = attention_backends_of(view)
+    needs_prefill_fallback = prefill_backend == "flashinfer"
+    needs_verify_fallback = (
+        decode_backend == "flashinfer"
+        and getattr(view, "speculative_algorithm", None) is not None
+        and getattr(view, "speculative_attention_mode", "prefill") == "decode"
+    )
+    if not (needs_prefill_fallback or needs_verify_fallback):
+        return {}
+    if _deterministic_flashinfer_serves_head_dims(view):
+        return {}
+    model_config = model_config_of(view)
+    # Where TARGET_VERIFY lands once this pass has routed it: the triton
+    # prefill fallback below when prefill itself was flashinfer, else the
+    # prefill backend the user resolved to.
+    verify_target = "triton" if needs_prefill_fallback else prefill_backend
+    if needs_verify_fallback and not supports_target_verify(verify_target):
+        raise ValueError(
+            f"FlashInfer FA2 prefill does not support head_dim="
+            f"{model_config.head_dim} (v_head_dim={model_config.v_head_dim}, "
+            f"swa_head_dim={model_config.swa_head_dim}, "
+            f"swa_v_head_dim={model_config.swa_v_head_dim}), so "
+            "--speculative-attention-mode decode cannot verify through the "
+            "flashinfer decode backend, and the prefill backend that would "
+            f"take over ({verify_target!r}) does not implement TARGET_VERIFY. "
+            "Set --prefill-attention-backend to a backend that does, such as "
+            "triton, or use a different decode backend."
+        )
+    overrides: Dict[str, Any] = {}
+    if needs_prefill_fallback:
+        logger.warning(
+            "FlashInfer FA2 prefill does not support head_dim=%s "
+            "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
+            "falling back to triton for prefill.",
+            model_config.head_dim,
+            model_config.v_head_dim,
+            model_config.swa_head_dim,
+            model_config.swa_v_head_dim,
+        )
+        overrides["prefill_attention_backend"] = "triton"
+    if needs_verify_fallback:
+        logger.warning(
+            "FlashInfer FA2 prefill does not support head_dim=%s "
+            "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
+            "overriding --speculative-attention-mode=decode to prefill so "
+            "target verify avoids FlashInfer.",
+            model_config.head_dim,
+            model_config.v_head_dim,
+            model_config.swa_head_dim,
+            model_config.swa_v_head_dim,
+        )
+        overrides["speculative_attention_mode"] = "prefill"
+    return overrides
 
 
 @register_post_process
