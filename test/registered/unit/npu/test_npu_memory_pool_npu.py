@@ -696,6 +696,40 @@ class TestNPUMHAKOnlyPool(CustomTestCase):
         self.assertEqual(args[0].shape, (17, 2, 4))
         self.assertEqual(args[1].shape, (2, 1))
 
+    def test_move_k_cache_moves_page_major_token_rows(self):
+        pool = self._make(size=8, page_size=2)
+        pool.k_buffer_tensor.copy_(
+            torch.arange(
+                pool.k_buffer_tensor.numel(), dtype=pool.k_buffer_tensor.dtype
+            ).view_as(pool.k_buffer_tensor)
+        )
+        tgt = torch.tensor([0, 3, 6])
+        src = torch.tensor([2, 4, 1])
+        expected = pool.k_buffer_tensor.clone()
+        rows = expected.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+
+        pool.move_k_cache(tgt, src)
+        torch.testing.assert_close(pool.k_buffer_tensor, expected)
+
+        # FIA exposes per-layer views over the same contiguous storage.
+        pool.use_fia = True
+        pool.k_buffer = [
+            pool.k_buffer_tensor[i].view(-1, 1, pool.head_num, pool.head_dim)
+            for i in range(pool.layer_num)
+        ]
+        tgt2, src2 = torch.tensor([1, 4]), torch.tensor([0, 2])
+        expected2 = pool.k_buffer_tensor.clone()
+        rows = expected2.flatten(1, 2)
+        rows.index_copy_(1, tgt2, rows.index_select(1, src2))
+
+        pool.move_k_cache(tgt2, src2)
+        torch.testing.assert_close(pool.k_buffer_tensor, expected2)
+        torch.testing.assert_close(
+            pool.k_buffer[0],
+            pool.k_buffer_tensor[0].view(-1, 1, pool.head_num, pool.head_dim),
+        )
+
     def test_contiguous_infos_both_layouts(self):
         pool = self._make()
         ptrs, lens, items = pool.get_contiguous_buf_infos()
@@ -750,6 +784,65 @@ class TestNPUMiniMaxSparsePool(CustomTestCase):
         ]
         _, _, items = pool.get_index_k_state_buf_infos()
         self.assertEqual(items[0], inner.get_key_buffer(0)[0].nbytes * inner.page_size)
+
+
+class TestUnlimitedOCRV2KVPoolMove(CustomTestCase):
+    def test_npu_branch_delegates_to_page_major_pools(self):
+        from sglang.srt.mem_cache import memory_pool as memory_pool_mod
+        from sglang.srt.mem_cache.memory_pool import UnlimitedOCRV2KVPool
+
+        pool = UnlimitedOCRV2KVPool(
+            size=8,
+            page_size=2,
+            dtype=torch.float32,
+            head_num=2,
+            head_dim=4,
+            idx_head_dim=4,
+            dense_layer_ids=[],
+            sparse_layer_ids=[0],
+            disable_value_sparse_layer_ids=[0],
+            device="cpu",
+            start_layer=0,
+            end_layer=1,
+            main_pool_cls=NPUMHATokenToKVPool,
+            index_k_pool_cls=NPUMHATokenToKOnlyPool,
+        )
+        main = pool.main_pool
+        index_k = pool.index_k_pool
+        main._hicache_k_buffer.copy_(
+            torch.arange(main._hicache_k_buffer.numel(), dtype=torch.float32).view_as(
+                main._hicache_k_buffer
+            )
+        )
+        main._hicache_v_buffer.copy_(
+            torch.arange(main._hicache_v_buffer.numel(), dtype=torch.float32).view_as(
+                main._hicache_v_buffer
+            )
+            + 1000
+        )
+        index_k.k_buffer_tensor.copy_(
+            torch.arange(index_k.k_buffer_tensor.numel(), dtype=torch.float32).view_as(
+                index_k.k_buffer_tensor
+            )
+        )
+        tgt = torch.tensor([0, 3, 6])
+        src = torch.tensor([2, 4, 1])
+        expected_k = main._hicache_k_buffer.clone()
+        rows = expected_k.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+        expected_v = main._hicache_v_buffer.clone()
+        rows = expected_v.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+        expected_index_k = index_k.k_buffer_tensor.clone()
+        rows = expected_index_k.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+
+        with patch.object(memory_pool_mod, "_is_npu", True):
+            pool.move_kv_cache(tgt, src)
+
+        torch.testing.assert_close(main._hicache_k_buffer, expected_k)
+        torch.testing.assert_close(main._hicache_v_buffer, expected_v)
+        torch.testing.assert_close(index_k.k_buffer_tensor, expected_index_k)
 
 
 def _factory(cls):

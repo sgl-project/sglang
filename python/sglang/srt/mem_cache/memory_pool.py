@@ -3992,7 +3992,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             move_kv_cache_native(self.k_buffer, self.v_buffer, tgt_loc, src_loc)
             if getattr(self, "k_scale_buffer", None) is not None:
                 move_kv_cache_native(
-                    self.k_scale_buffer, self.v_scale_buffer, tgt_loc, src_loc
+                    self.k_scale_buffer,
+                    self.v_scale_buffer,
+                    tgt_loc,
+                    src_loc,
                 )
             self._move_native_fp4_scales(tgt_loc, src_loc)
             return
@@ -7822,7 +7825,7 @@ class UnlimitedOCRV2KVPool(MiniMaxSparseKVPool):
         for pool in (self.main_pool, self.index_kv_pool):
             if pool is None or pool.layer_num == 0:
                 continue
-            if pool.kv_cache_layout != "nhd":
+            if _is_npu or pool.kv_cache_layout != "nhd":
                 pool.move_kv_cache(tgt_loc, src_loc)
                 continue
             # Sub-pools are built without enable_kv_cache_copy; move natively.
