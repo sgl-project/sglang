@@ -12,6 +12,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Tuple,
 )
 
 if TYPE_CHECKING:
@@ -151,12 +152,15 @@ class IndexedReqList(ReqList):
         abort: Optional[Callable[[AbortReq], None]] = None,
         req_of: Callable[[Any], Req] = lambda x: x,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
+        track: Optional[Callable[[Req], bool]] = None,
         track_predicate: Optional[Callable[[Req], bool]] = None,
     ) -> None:
         self.kind = kind
         self._abort = abort
         self._req_of = req_of
         self._on_leave = on_leave
+        self._track = track
+        self._track_order: Dict[Req, None] = {}
         self._track_predicate = track_predicate
         self._tracked: set[Req] = set()
         # May still hold items whose request left: a leave only clears the
@@ -172,6 +176,15 @@ class IndexedReqList(ReqList):
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
 
+    @property
+    def has_tracked(self) -> bool:
+        """Whether any live request matches `track`."""
+        return bool(self._track_order)
+
+    def tracked(self) -> Tuple[Req, ...]:
+        """The live requests matching `track`, in join order."""
+        return tuple(self._track_order) if self._track_order else ()
+
     def _compact(self) -> None:
         if self._num_left:
             self._items = [
@@ -186,6 +199,10 @@ class IndexedReqList(ReqList):
         self._compact()
         adopted = [self._req_of(item) for item in items]
         self._adopt(adopted)
+        if self._track is not None:
+            for req in adopted:
+                if self._track(req):
+                    self._track_order[req] = None
         if self._track_predicate is not None:
             for req in adopted:
                 if self._track_predicate(req):
@@ -210,10 +227,13 @@ class IndexedReqList(ReqList):
         if self._on_leave is not None:
             reqs = list(reqs)
             self._on_leave([req for req in reqs if req.owner_list is self])
+        track_order = self._track_order
         for req in reqs:
             if req.owner_list is self:
                 req.owner_list = None
                 self._num_left += 1
+                if track_order:
+                    track_order.pop(req, None)
                 if self._tracked:
                     self._tracked.discard(req)
 

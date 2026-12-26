@@ -270,9 +270,10 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, is_bidir_state_prefill
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
+    FINISH_LENGTH,
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
@@ -402,7 +403,12 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome, MatchResult
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    match_bidir_state_on_device,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -1669,6 +1675,7 @@ class Scheduler(
         self.waiting_queue = IndexedReqList(
             ListKind.WAITING,
             abort=self._abort_waiting,
+            track=is_bidir_state_prefill,
             track_predicate=self._may_hold_or_borrow_req_row,
         )
         # Read on every prefill pass, so cache it.
@@ -5623,6 +5630,53 @@ class Scheduler(
             f"picked-rids={picked_rids}{more}"
         )
 
+    def _finish_cached_bidir_state_prefills(self) -> None:
+        """Finish queued state-only prefills whose whole state block is cached on device."""
+        if (
+            not getattr(self.waiting_queue, "has_tracked", False)
+            or self.disaggregation_mode != DisaggregationMode.NULL
+            or get_parallel().pp_size > 1
+            or getattr(self.tree_cache, "disable", False)
+        ):
+            return
+        finished: List[Req] = []
+        now = time.perf_counter()
+        for req in self.waiting_queue.tracked():
+            if not req.is_bidir_state_prefill():
+                continue
+            match_result = match_bidir_state_on_device(req, self.tree_cache)
+            if match_result is None:
+                continue
+            self._finish_cached_state_prefill(req, match_result, now)
+            finished.append(req)
+        if finished:
+            self.output_streamer.stream_output(finished, False)
+
+    def _finish_cached_state_prefill(
+        self, req: Req, match_result: MatchResult, now: float
+    ) -> None:
+        """Finish a state-only prefill whose whole state block is cached on device.
+        It has nothing to compute: its only effect is the cache entry, which
+        the match has already refreshed."""
+        if (tracker := self.kv_weight_version_tracker) is not None:
+            slot_indices = self.tree_cache.path_device_indices(
+                match_result.last_device_node
+            )[: req.bidir_prefix_len]
+            tracker.fill_req_prefill_weight_versions(req, slot_indices=slot_indices)
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        req.prefix_len = req.bidir_prefix_len
+        req.num_matched_prefix_tokens = req.bidir_prefix_len
+        req.cached_tokens = req.bidir_prefix_len
+        req.cached_tokens_device = req.bidir_prefix_len
+        req.cached_tokens_host = 0
+        req.cached_tokens_storage = 0
+        req._cache_breakdown_computed = True
+        req.time_stats.set_forward_entry_time(now)
+        req.time_stats.set_prefill_finished_time(now)
+        req.time_stats.set_completion_time(now)
+        req.finish_outside_step(FINISH_LENGTH(length=0))
+        self.request_retirer.release(req, checkpoint=False)
+
     def _can_chunk_before_verdict(self, req: Req) -> bool:
         return not (
             get_schedule().launches_before_result
@@ -5671,6 +5725,9 @@ class Scheduler(
 
         # After the early returns, so a full-batch pass does not scan the queue.
         self._ack_waiting_health_checks()
+        self._finish_cached_bidir_state_prefills()
+        if len(self.waiting_queue) == 0 and self.chunked_req is None:
+            return None, running_batch
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
         self.waiting_queue.reorder(
