@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import functools
 import logging
 import math
@@ -667,10 +669,10 @@ class DFlashWorkerV2(BaseSpecWorker):
     def has_bound_runtime(self) -> bool:
         return self._megakernel_dflash_runtime is not None
 
-    def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
+    def weight_update_runners(self) -> List[Tuple[str, ModelRunner]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
 
-    def draft_model_runners(self) -> Tuple["ModelRunner", ...]:
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         if self.draft_worker is None:
             return ()
         return (self.draft_worker.model_runner,)
@@ -2816,7 +2818,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         physical ids for a fused draft, the virtual ids for a private one."""
         return plan.write_ids(self.draft_model_runner.runner_ids, kind=kind)
 
-    def _mla_context_kv(self) -> Optional["MlaContextKV"]:
+    def _mla_context_kv(self) -> Optional[MlaContextKV]:
         """The ROCm monokernel's stacked context-KV writer, or None."""
         if "_mla_ctx" not in self.__dict__:
             from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV

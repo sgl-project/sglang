@@ -1,22 +1,3 @@
-"""Runtime control-plane contract between Scheduler and speculative workers.
-
-Boundary rules (enforced by ``scripts/lint/check_spec_boundaries.py``):
-- Core layers (``managers``, ``mem_cache``, ``model_executor``) talk to live
-  speculative workers only through ``BaseSpecWorker`` (runtime lifecycle,
-  resource registration, weight updates, observability, and step dispatch) and
-  through ``SpeculativeAlgorithm`` / ``CustomSpecAlgo`` (pre-worker and
-  target-side hooks in ``spec_info.py`` / ``spec_registry.py``).
-- Algorithm workers and kernel plugins are free to fuse across stages and read
-  raw KV/buffer views internally, provided every resource they allocate is
-  registered at this boundary:
-  1. Custom CUDA graph runners implement release/reset and are returned by
-     ``cuda_graph_runners()``.
-  2. Shared GPU buffers and outputs go through ``CudaGraphBufferRegistry`` /
-     ``GraphSharedOutput``.
-  3. Draft runners and weight-owning runners are exposed via
-     ``draft_model_runners()`` and ``weight_update_runners()``.
-"""
-
 from __future__ import annotations
 
 from abc import ABC
@@ -71,7 +52,7 @@ class BaseSpecWorker(ABC):
         return [("draft", runner) for runner in self.draft_worker.draft_runners]
 
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
-        """Draft ``ModelRunner`` instances that own draft KV pools or graph state."""
+        """Draft ``ModelRunner`` instances that own draft KV pools; () when none."""
         draft_worker = self.draft_worker
         if draft_worker is None:
             return ()
@@ -224,11 +205,11 @@ class BaseSpecWorker(ABC):
         return self.draft_worker.cuda_graph_runners()
 
     def extra_internal_state(self) -> dict[str, Any]:
-        """Algorithm-specific fields merged into /get_internal_state."""
+        """Extra /get_internal_state entries; values must be msgpack-native."""
         return {}
 
     def spec_metrics_log_suffix(self) -> Optional[str]:
-        """Optional algorithm-specific metrics segment appended to decode logs."""
+        """Metrics fragment without a trailing ', ' separator, or None."""
         return None
 
     def on_verify_complete_cpu(
@@ -237,7 +218,7 @@ class BaseSpecWorker(ABC):
         """Hook called after verify finishes and accept counts are on CPU.
 
         Default no-op. Adaptive-aware workers override this to feed the
-        controller without forcing a GPU->CPU sync in the worker hot path.
+        controller without forcing a GPU→CPU sync in the worker hot path.
         """
         pass
 

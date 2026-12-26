@@ -467,6 +467,11 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dfly_validation import (
+    dfly_targets_hy4_flash,
+    validate_dfly_request,
+)
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -474,6 +479,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
 )
+from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
 from sglang.srt.utils import (
@@ -4209,22 +4215,52 @@ class Scheduler(
             )
             return
 
-        error_msg = self.spec_algorithm.validate_request(
-            req,
-            model_config=self.model_config,
-            has_bound_runtime=(
-                isinstance(self.draft_worker, BaseSpecWorker)
-                and self.draft_worker.has_bound_runtime
-            ),
-        )
-        if error_msg is not None:
-            if self.spec_algorithm.reject_invalid_request_immediately():
-                self._reject_bad_request(req, error_msg)
+        if (
+            isinstance(self.spec_algorithm, SpeculativeAlgorithm)
+            and self.spec_algorithm.uses_block_verify()
+        ):
+            if self.spec_algorithm.is_dfly():
+                error_msg = validate_dfly_request(
+                    req,
+                    targets_hy4_flash=dfly_targets_hy4_flash(
+                        self.model_config.hf_config.architectures
+                    ),
+                )
+                # A queued abort still prefills and samples with the refused feature.
+                if error_msg is not None:
+                    self._reject_bad_request(req, error_msg)
+                    return
             else:
+                error_msg = validate_dflash_request(
+                    req,
+                    bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
+                    and self.draft_worker.has_bound_runtime,
+                )
+                if error_msg is not None:
+                    req.set_finish_with_abort(error_msg)
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
+
+        if self.spec_algorithm.is_clover():
+            from sglang.srt.speculative.clover_config import validate_clover_request
+
+            error_msg = validate_clover_request(
+                req, generation_config=self.model_config.hf_generation_config
+            )
+            if error_msg is not None:
                 req.set_finish_with_abort(error_msg)
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)
-            return
+                return
+
+        if self.spec_algorithm.is_uno():
+            error_msg = validate_uno_request(req)
+            if error_msg is not None:
+                req.set_finish_with_abort(error_msg)
+                self.init_req_max_new_tokens(req)
+                self._add_request_to_queue(req)
+                return
 
         if self.uocr_runtime is not None:
             error_msg = self.uocr_runtime.validate_request(req)

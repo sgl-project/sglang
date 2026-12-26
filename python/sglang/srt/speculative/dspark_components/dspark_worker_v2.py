@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, runtime_checkable
@@ -199,7 +201,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _runtime = None
 
-    def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
+    def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
 
     def refresh_weight_copies(self) -> None:
@@ -965,7 +967,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         self._observers.clear_info_records()
 
-    def draft_model_runners(self) -> tuple["ModelRunner", ...]:
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         if self.draft_worker is None:
             return ()
         return (self.draft_worker.model_runner,)
