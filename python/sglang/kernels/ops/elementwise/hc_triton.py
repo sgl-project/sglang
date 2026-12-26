@@ -16,6 +16,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.srt.utils.device import use_gfx115_kernels
+
 
 @triton.jit
 def _hc_combine_norm_kernel(
@@ -184,6 +186,16 @@ def hc_mix_prefill_supported(
     )
 
 
+def _hc_prefill_up_tile(rows: int, hc: int, hs: int, lowrank: int, gfx115: bool):
+    """Return BLOCK_M/BLOCK_J/BLOCK_R/num_warps/num_stages for the up GEMM."""
+    if gfx115 and rows >= 1024 and hc == 4 and hs == 2048 and lowrank == 256:
+        # Tuned on gfx1151; gfx1150 uses the same RDNA3.5 path but has not been
+        # benchmarked separately. SGLANG_DISABLE_GFX115_KERNELS=1 restores the
+        # generic tile selection through the caller's gfx115 argument.
+        return 16, 128, 64, 8, 1
+    return 64, 64, 128, 4, 1
+
+
 def hc_mix_prefill(
     x: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor, hc: int, hs: int
 ) -> torch.Tensor:
@@ -191,7 +203,9 @@ def hc_mix_prefill(
     lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
     rows = x.shape[0]
     out = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
-    block_m, block_j = 64, 64
+    block_m, block_j, block_r, num_warps, num_stages = _hc_prefill_up_tile(
+        rows, hc, hs, w_down.shape[0], use_gfx115_kernels()
+    )
     _hc_mix_up_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
         lowrank_act,
         w_up,
@@ -208,8 +222,8 @@ def hc_mix_prefill(
         LOWRANK=w_down.shape[0],
         BLOCK_M=block_m,
         BLOCK_J=block_j,
-        BLOCK_R=128,
-        num_warps=4,
-        num_stages=1,
+        BLOCK_R=block_r,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return out
