@@ -199,6 +199,12 @@ class TrafficArgs(
     rust_client: bool = False
     rust_worker_threads: Optional[int] = None
 
+    eval_accuracy: bool = False
+    accuracy_only: bool = False
+    accuracy_output: Optional[str] = None
+    hf_endpoint: Optional[str] = None
+    gsm8k_num_shots: int = 5
+
     @classmethod
     def from_namespace(cls, namespace: Any) -> "TrafficArgs":
         """The options a namespace sets, each one it lacks at its default."""
@@ -651,4 +657,39 @@ class TrafficArgs(
             default=cls.rust_worker_threads,
             help="Response-stream parsing threads for --rust-client. "
             "Defaults to the available parallelism.",
+        )
+
+        parser.add_argument(
+            "--eval-accuracy",
+            action="store_true",
+            help=(
+                "Run accuracy evaluation then exit (no throughput fall-through). "
+                "Supports gsm8k/gpqa/aime24/aime25/aime26/mmmu. "
+                "gpqa uses sgl-eval GPQA-Diamond; aime25/aime26 use sgl-eval; "
+                "gsm8k/aime24/mmmu use legacy run_eval. "
+                "MMMU without this flag still runs the throughput path."
+            ),
+        )
+        parser.add_argument(
+            "--accuracy-only",
+            action="store_true",
+            help="Alias of --eval-accuracy: run accuracy scoring then exit.",
+        )
+        parser.add_argument(
+            "--accuracy-output",
+            type=str,
+            default=None,
+            help="JSON path for accuracy results (default: accuracy_<dataset>.json).",
+        )
+        parser.add_argument(
+            "--hf-endpoint",
+            type=str,
+            default=None,
+            help="HuggingFace endpoint for accuracy dataset download (e.g. https://hf-mirror.com).",
+        )
+        parser.add_argument(
+            "--gsm8k-num-shots",
+            type=int,
+            default=cls.gsm8k_num_shots,
+            help="Few-shot count for GSM8K accuracy eval.",
         )
