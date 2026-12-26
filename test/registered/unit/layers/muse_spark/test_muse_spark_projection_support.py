@@ -1,4 +1,4 @@
-"""Keep automatic B200 projection dispatch inside the validated TP8 envelope."""
+"""Keep Muse Spark projection and finalize AR dispatch inside validated TP sizes."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,10 +11,11 @@ from sglang.srt.distributed.device_communicators.symm_workspace import (
     WorkspaceLease,
 )
 from sglang.srt.layers.communication import muse_spark_gemm_ag
+from sglang.srt.models import muse_spark
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=14, stage="base-a", runner_config="cpu")
 
 
 class TestMuseSparkProjectionSupport(CustomTestCase):
@@ -53,8 +54,14 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
                 self.assertFalse(
                     self.supported(cap + 1, capability=capability, pooler=True)
                 )
+        self.comm.world_size = 16
+        self.assertTrue(
+            self.supported(gather.MAX_TOKENS, capability=(10, 3), pooler=True)
+        )
+        for capability in ((10, 0), (10, 7)):
+            self.assertFalse(self.supported(9, capability=capability, pooler=True))
         # The unpooler keeps SM103 up to MAX_TOKENS and B200 TP8 up to B200_PROJECTION_MAX_TOKENS.
-        for tp in (4, 8):
+        for tp in (4, 8, 16):
             self.comm.world_size = tp
             self.assertTrue(self.supported(gather.MAX_TOKENS, capability=(10, 3)))
             self.assertFalse(self.supported(gather.MAX_TOKENS + 1, capability=(10, 3)))
@@ -124,6 +131,84 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
             self.assertFalse(supported())
         with patch.object(self.comm.request, "push_slot_bytes", 16 * 8192 * 2 - 1):
             self.assertFalse(supported())
+
+
+class TestMuseSparkTpGates(CustomTestCase):
+    def gathers(self, tp, capability, sliced=False):
+        with (
+            patch.object(
+                muse_spark.torch.cuda, "get_device_capability", return_value=capability
+            ),
+            patch.object(muse_spark.glue, "sliced_projection_gpu", return_value=sliced),
+        ):
+            return muse_spark._gathers_projection(tp)
+
+    def test_gathers_projection(self):
+        for tp, expected in ((1, False), (2, False), (4, True), (8, True), (16, True)):
+            self.assertEqual(self.gathers(tp, (10, 3), sliced=True), expected)
+        for capability in ((10, 0), (10, 7)):
+            for tp, expected in ((2, False), (4, True), (8, True), (16, False)):
+                self.assertEqual(self.gathers(tp, capability), expected)
+        for tp, expected in ((2, False), (4, True), (8, True), (16, False)):
+            self.assertEqual(self.gathers(tp, (9, 0), sliced=True), expected)
+        self.assertFalse(self.gathers(8, (9, 0)))
+
+    def test_finalize_all_reduce_eligible(self):
+        def eligible(tp=8, ep=8, dp=False, capability=(10, 3)):
+            return muse_spark._finalize_all_reduce_eligible(
+                tp_size=tp, moe_ep_size=ep, dp_attention=dp, capability=capability
+            )
+
+        for tp, expected in ((1, False), (2, False), (4, True), (8, True), (16, True)):
+            self.assertEqual(eligible(tp=tp, ep=tp), expected)
+        self.assertFalse(eligible(ep=1))
+        self.assertFalse(eligible(dp=True))
+        self.assertFalse(eligible(capability=(9, 0)))
+        self.assertTrue(eligible(capability=(10, 0)))
+        self.assertFalse(eligible(tp=16, ep=16, capability=(10, 0)))
+
+    def test_fused_norm_quant_tp_sizes(self):
+        moe = SimpleNamespace(
+            nvfp4_checkpoint=True,
+            pre_expert_norm=object(),
+            experts=SimpleNamespace(
+                use_marlin=False,
+                quant_config=SimpleNamespace(use_per_token_activation=False),
+                _pre_norm_weight=Mock(return_value="weight"),
+            ),
+            pre_expert_proj=SimpleNamespace(weight=torch.empty(8192, 1)),
+        )
+        with patch.object(
+            muse_spark, "gemm_ag_norm_fp4_quant_supported", return_value=True
+        ):
+            for tp, expected in ((4, True), (8, True), (16, False)):
+                moe.tp_size = tp
+                self.assertEqual(
+                    muse_spark.MuseSpark1xMoE._fuse_ag_norm_quant(moe, None), expected
+                )
+
+    def test_projection_slot_tp_worlds(self):
+        for tp, reserved in ((1, False), (2, False), (4, True), (16, True)):
+            parallel = SimpleNamespace(
+                tp_size=tp, tp_group=SimpleNamespace(cpu_group=None, device=None)
+            )
+            with (
+                patch.object(muse_spark_gemm_ag, "_PROJECTION_SLOT_BYTES", 0),
+                patch.object(muse_spark_gemm_ag, "_LEASE", None),
+                patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+                patch(
+                    "sglang.srt.distributed.device_communicators.symm_workspace."
+                    "is_multicast_supported",
+                    return_value=True,
+                ),
+            ):
+                muse_spark_gemm_ag.reserve_projection_workspace(8192)
+                # 512 gathered rows of 8192 BF16 values.
+                self.assertEqual(
+                    muse_spark_gemm_ag._PROJECTION_SLOT_BYTES,
+                    (8 << 20) if reserved else 0,
+                    f"tp={tp}",
+                )
 
 
 if __name__ == "__main__":
