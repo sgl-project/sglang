@@ -34,7 +34,10 @@ from sglang.srt.layers.attention.base_attn_backend import (
     resolve_window_id_space,
     resolve_window_kv_pool,
 )
-from sglang.srt.layers.attention.graph_variants import SeqLenBucketGraphVariants
+from sglang.srt.layers.attention.graph_variants import (
+    LongRowSplit,
+    SeqLenBucketGraphVariants,
+)
 from sglang.srt.layers.dcp import update_local_kv_lens_for_dcp
 from sglang.srt.layers.dcp.planner import plan_dcp_decode_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -43,6 +46,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
 )
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
@@ -665,6 +669,10 @@ class ForwardMetadata:
     verify_seqlen_k: Optional[torch.Tensor] = None
     # paged_attention_ragged grid size; None means max_num_partitions.
     decode_num_partitions: Optional[int] = None
+    # Batch rows, longest request first, in the order of kv_indptr / kv_indices, and
+    # how many leading rows are launched apart from the rest. None: batch order.
+    decode_row_order: Optional[torch.Tensor] = None
+    decode_num_long_rows: int = 0
     # gfx1250 aiter Triton MLA decode; None: MLA decode takes the ASM /
     # gfx950 mla_gluon dispatch.
     triton_mla_block_tables: Optional[torch.Tensor] = None
@@ -714,6 +722,11 @@ _AITER_PARTITION_SIZE_ROCM = 256
 # aiter JIT-builds a reduce kernel per ceil(partitions / 64), so eager uses only these.
 _DECODE_PARTITION_BUCKETS = (("p16", 4096), ("p128", 32768))
 _DECODE_PARTITION_FALLBACK = "pmax"
+# (graph variant label, rows of the long launch). A request's partitions past its own
+# length are launched too, and one long request makes that most of the grid. These
+# variants launch the longest rows apart, for batches whose other requests fit the
+# first bucket.
+_DECODE_SPLIT_VARIANTS = (("split1", 1), ("split4", 4), ("split16", 16))
 
 # Query rows one asm-prefill work tile covers. The scheduler, the partial
 # buffers and mla_reduce_v1 must all agree on it.
@@ -1111,6 +1124,11 @@ class AiterAttnBackend(AttentionBackend):
                 "aiter decode partition buckets (label, max_seq_len, partitions): %s",
                 self._decode_partition_buckets,
             )
+
+        self._decode_graph_variants = self._build_decode_graph_variants()
+        self.decode_row_order = torch.zeros(
+            max_bs, dtype=torch.int64, device=self.device
+        )
 
         nbyes_per_qo_elem = torch.finfo(torch.float32).bits // 8
 
@@ -3054,38 +3072,48 @@ class AiterAttnBackend(AttentionBackend):
         ]
         return (*buckets, fallback)
 
-    def _partitions_for_max_seq_len(self, max_seq_len: Optional[int]) -> int:
-        # Partitions past the longest request exit early, but too few drop KV silently.
-        if max_seq_len is not None and max_seq_len > 0:
-            for _, limit, num_partitions in self._decode_partition_buckets:
-                if max_seq_len <= limit:
-                    return num_partitions
-        return self.max_num_partitions
+    def _build_decode_graph_variants(self) -> Optional[SeqLenBucketGraphVariants]:
+        buckets = self._decode_partition_buckets
+        if len(buckets) == 1:
+            return None
+        splits = ()
+        # Two-batch overlap picks one variant for the batch but builds metadata per half.
+        if (
+            envs.SGLANG_AITER_DECODE_SPLIT_LONG_ROWS.get()
+            and not get_exec().overlap.enable_two_batch_overlap
+        ):
+            splits = tuple(
+                LongRowSplit(label, num_rows, buckets[0][1])
+                for label, num_rows in _DECODE_SPLIT_VARIANTS
+            )
+        return SeqLenBucketGraphVariants(
+            graph_limits=tuple((label, limit) for label, limit, _ in buckets[:-1]),
+            fallback_label=buckets[-1][0],
+            splits=splits,
+        )
 
     def get_decode_graph_variants(
         self, capture_forward_mode: ForwardMode, captured_req_width: int
     ) -> Optional[SeqLenBucketGraphVariants]:
-        if (
-            capture_forward_mode != ForwardMode.DECODE
-            or captured_req_width != 1
-            or len(self._decode_partition_buckets) == 1
-        ):
+        if capture_forward_mode != ForwardMode.DECODE or captured_req_width != 1:
             return None
-        return SeqLenBucketGraphVariants(
-            graph_limits=tuple(
-                (label, limit)
-                for label, limit, _ in self._decode_partition_buckets[:-1]
-            ),
-            fallback_label=self._decode_partition_buckets[-1][0],
-        )
+        return self._decode_graph_variants
 
-    def _capture_decode_num_partitions(self) -> Optional[int]:
-        label = get_capture_attention_variant()
-        if label is None or len(self._decode_partition_buckets) == 1:
-            return None
+    def _decode_plan(
+        self, label: Optional[str], bs: int, seq_lens_cpu: Optional[torch.Tensor]
+    ) -> tuple[Optional[int], int, Optional[torch.Tensor]]:
+        """(partitions, long rows, row order) of a decode variant."""
+        if label is None or self._decode_graph_variants is None:
+            return None, 0, None
         for bucket_label, _, num_partitions in self._decode_partition_buckets:
             if label == bucket_label:
-                return num_partitions
+                return num_partitions, 0, None
+        for split in self._decode_graph_variants.splits:
+            if label == split.label:
+                order = torch.argsort(seq_lens_cpu[:bs], descending=True, stable=True)
+                row_order = self.decode_row_order[:bs]
+                row_order.copy_(order.pin_memory(), non_blocking=True)
+                return self.max_num_partitions, min(split.num_rows, bs), row_order
         raise ValueError(f"Unknown aiter decode graph variant {label!r}")
 
     def init_forward_metadata_out_graph(
@@ -3102,10 +3130,30 @@ class AiterAttnBackend(AttentionBackend):
             if forward_batch.forward_mode.is_target_verify()
             else None
         )
+        req_pool_indices = forward_batch.req_pool_indices
+        seq_lens = forward_batch.seq_lens
+        num_partitions, num_long_rows, row_order = None, 0, None
+        if (
+            self._decode_graph_variants is not None
+            and forward_batch.forward_mode.is_decode()
+            and forward_batch.spec_info is None
+        ):
+            # At replay this repeats the runner's choice: padding rows are short, so
+            # they do not change it.
+            num_partitions, num_long_rows, row_order = self._decode_plan(
+                get_capture_attention_variant()
+                if in_capture
+                else self._decode_graph_variants.select(forward_batch),
+                forward_batch.batch_size,
+                seq_lens_cpu,
+            )
+            if row_order is not None:
+                req_pool_indices = req_pool_indices[row_order]
+                seq_lens = seq_lens[row_order]
         self._apply_cuda_graph_metadata(
             bs=forward_batch.batch_size,
-            req_pool_indices=forward_batch.req_pool_indices,
-            seq_lens=forward_batch.seq_lens,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
             seq_lens_sum=None if in_capture else forward_batch.seq_lens_sum,
             forward_mode=forward_batch.forward_mode,
             spec_info=forward_batch.spec_info,
@@ -3113,9 +3161,9 @@ class AiterAttnBackend(AttentionBackend):
             verify_tokens_per_req=verify_tokens_per_req,
         )
         if in_capture and forward_batch.forward_mode.is_decode():
-            self.forward_metadata.decode_num_partitions = (
-                self._capture_decode_num_partitions()
-            )
+            self.forward_metadata.decode_num_partitions = num_partitions
+            self.forward_metadata.decode_num_long_rows = num_long_rows
+            self.forward_metadata.decode_row_order = row_order
 
         # Refill the SWA write-target buffer from the live out_cache_loc and
         # bind it onto the metadata before replay (_apply rebuilds it each call).
@@ -3161,6 +3209,8 @@ class AiterAttnBackend(AttentionBackend):
         if forward_batch.seq_lens_cpu is not None:
             batch_max_kv_len = forward_batch.seq_lens_cpu.max().item()
 
+        num_partitions, num_long_rows, row_order = None, 0, None
+
         # dcp metadata
         local_kv_lens = None
         verify_token_table = None
@@ -3170,7 +3220,21 @@ class AiterAttnBackend(AttentionBackend):
         triton_mla_tables = triton_mla_seqused_k = None
         if forward_batch.forward_mode.is_decode_or_idle():
             if spec_info is None or forward_batch.forward_mode.is_idle():
-                kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
+                req_pool_indices = forward_batch.req_pool_indices
+                seq_lens = forward_batch.seq_lens
+                if (
+                    self._decode_graph_variants is not None
+                    and forward_batch.forward_mode.is_decode()
+                ):
+                    num_partitions, num_long_rows, row_order = self._decode_plan(
+                        self._decode_graph_variants.select(forward_batch),
+                        bs,
+                        forward_batch.seq_lens_cpu,
+                    )
+                    if row_order is not None:
+                        req_pool_indices = req_pool_indices[row_order]
+                        seq_lens = seq_lens[row_order]
+                kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
                 kv_indptr = kv_indptr[: bs + 1]
 
                 if not self.decode_uses_page_table:
@@ -3179,8 +3243,8 @@ class AiterAttnBackend(AttentionBackend):
                     )
                     create_flashinfer_kv_indices_triton[(bs,)](
                         self.req_to_token,
-                        forward_batch.req_pool_indices,
-                        forward_batch.seq_lens,
+                        req_pool_indices,
+                        seq_lens,
                         kv_indptr,
                         None,
                         kv_indices,
@@ -3321,11 +3385,9 @@ class AiterAttnBackend(AttentionBackend):
                 run_graph=False,
                 swa_page_table=swa_page_table,
                 swa_out_cache_loc=swa_out_cache_loc,
-                decode_num_partitions=(
-                    self._partitions_for_max_seq_len(batch_max_kv_len)
-                    if spec_info is None
-                    else None
-                ),
+                decode_num_partitions=num_partitions,
+                decode_row_order=row_order,
+                decode_num_long_rows=num_long_rows,
                 triton_mla_block_tables=triton_mla_tables,
                 triton_mla_seqused_k=triton_mla_seqused_k,
             )
@@ -6532,28 +6594,49 @@ class AiterAttnBackend(AttentionBackend):
                 # ``fp8_dtype``; aiter has no ``fp8_e5m2`` string.)
                 aiter_kv_str = self._get_aiter_paged_ragged_kv_cache_dtype()
 
-                paged_attention_ragged(
-                    o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-                    self.workspace_buffer,
-                    q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
-                    k_cache.view(-1, 1, layer.tp_k_head_num, layer.qk_head_dim),
-                    v_cache.view(-1, 1, layer.tp_v_head_num, layer.v_head_dim),
-                    layer.scaling,
-                    self.forward_metadata.kv_indptr,
-                    self.forward_metadata.kv_indices,
-                    self.kv_last_page_len,
-                    1,
-                    self.forward_metadata.decode_num_partitions
-                    or self.max_num_partitions,
-                    None,
-                    aiter_kv_str,
-                    "NHD",
-                    self.logits_soft_cap,
-                    k_descale if k_descale is not None else self.k_scale,
-                    v_descale if v_descale is not None else self.v_scale,
-                    None,
-                    _AITER_PARTITION_SIZE_ROCM,
-                )
+                fm = self.forward_metadata
+                q_rows = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                o_rows = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+
+                def launch(q_in, o_out, first_row, num_partitions):
+                    paged_attention_ragged(
+                        o_out,
+                        self.workspace_buffer,
+                        q_in,
+                        k_cache.view(-1, 1, layer.tp_k_head_num, layer.qk_head_dim),
+                        v_cache.view(-1, 1, layer.tp_v_head_num, layer.v_head_dim),
+                        layer.scaling,
+                        fm.kv_indptr[first_row:],
+                        fm.kv_indices,
+                        self.kv_last_page_len[first_row:],
+                        1,
+                        num_partitions,
+                        None,
+                        aiter_kv_str,
+                        "NHD",
+                        self.logits_soft_cap,
+                        k_descale if k_descale is not None else self.k_scale,
+                        v_descale if v_descale is not None else self.v_scale,
+                        None,
+                        _AITER_PARTITION_SIZE_ROCM,
+                    )
+
+                num_partitions = fm.decode_num_partitions or self.max_num_partitions
+                if fm.decode_row_order is None:
+                    launch(q_rows, o_rows, 0, num_partitions)
+                else:
+                    num_long = fm.decode_num_long_rows
+                    q_sorted = q_rows[fm.decode_row_order]
+                    o_sorted = torch.empty_like(o_rows)
+                    launch(q_sorted[:num_long], o_sorted[:num_long], 0, num_partitions)
+                    if num_long < len(q_sorted):
+                        launch(
+                            q_sorted[num_long:],
+                            o_sorted[num_long:],
+                            num_long,
+                            self._decode_partition_buckets[0][2],
+                        )
+                    o_rows.index_copy_(0, fm.decode_row_order, o_sorted)
 
         return o
 
