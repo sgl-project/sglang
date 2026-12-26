@@ -1535,8 +1535,6 @@ class Envs:
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
-    # Use the graph-safe Triton-Ascend kernel for masked speculative KV commits.
-    SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE = EnvBool(False)
     # Quantize x to int8 in the dispatch operator (vendor alias consumed by the
     # Ascend DeepEP library; the MTP draft-build scopes override it to False).
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)
@@ -2992,6 +2990,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_MINIMAX_NPU_PREFILL_FIA",
             "SGLANG_ML4_DSPARK_STATIC_RUNTIME",
             "SGLANG_NPU_MOE_SITU_MXFP8_FUSED",
+            "SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE",
             "SGLANG_OPT_DFLASH_AUX_OVERLAP",
             "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
             "SGLANG_OPT_DFLASH_COMMIT_METADATA",

@@ -41,12 +41,19 @@ if TYPE_CHECKING:
 
 if is_npu():
     import torch_npu
+    from sgl_kernel_npu.operators import mem_cache
     from sgl_kernel_npu.operators.mem_cache import (
         reshape_and_cache,
         scatter_nd_update_,
         scatter_pa_kv_cache,
     )
     from sgl_kernel_npu.operators.quant import dynamic_quant
+
+    store_kv_cache_prefix_valid = getattr(
+        mem_cache, "store_kv_cache_prefix_valid", None
+    )
+else:
+    store_kv_cache_prefix_valid = None
 
 
 def pack_dsa_quant_kv_cache(
@@ -135,6 +142,14 @@ def _init_npu_conv_state(
     return conv_state
 
 
+def _prefix_kv_rows(x: torch.Tensor, rows: int, heads: int, dim: int) -> torch.Tensor:
+    # Triton accepts strided rows, but each head must be packed within a row.
+    x = x.reshape(rows, heads, dim)
+    if x.stride()[-2:] != (dim, 1):
+        return x.clone(memory_format=torch.contiguous_format)
+    return x
+
+
 class NPUMHATokenToKVPool(MHATokenToKVPool):
     def __init__(
         self,
@@ -168,9 +183,6 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
             head_dim = modelslim_cache_layout.key_head_dim
             v_head_dim = modelslim_cache_layout.value_head_dim
         self.use_scatter_pa_kv_cache = envs.SGLANG_NPU_USE_SCATTER_PA_KV_CACHE.get()
-        self.use_triton_prefix_kv_cache_store = (
-            envs.SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE.get()
-        )
         super().__init__(
             size=size,
             page_size=page_size,
@@ -524,7 +536,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         v_scale: Optional[float] = None,
         layer_id_override: Optional[int] = None,
     ):
-        if not self.use_triton_prefix_kv_cache_store:
+        # ModelSlim MXFP8 also writes a dynamic K scale for every group.
+        if self.is_modelslim_mxfp8 or store_kv_cache_prefix_valid is None:
             return super().set_kv_buffer_prefix_valid(
                 layer,
                 loc_2d,
@@ -556,9 +569,9 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
 
         if cache_k.dtype != self.dtype:
             if k_scale is not None:
-                cache_k.div_(k_scale)
+                cache_k = cache_k / k_scale
             if v_scale is not None:
-                cache_v.div_(v_scale)
+                cache_v = cache_v / v_scale
             cache_k = cache_k.to(self.dtype)
             cache_v = cache_v.to(self.dtype)
         if self.store_dtype != self.dtype:
@@ -573,14 +586,12 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
             commit_lens = commit_lens.to(
                 device=k_buffer_layer.device, non_blocking=True
             )
-        self._debug_prefix_valid_backend = "npu_triton"
-        from sgl_kernel_npu.operators.mem_cache import store_kv_cache_prefix_valid
 
         store_kv_cache_prefix_valid(
             k_buffer_layer.view(-1, self.head_num, self.head_dim),
             v_buffer_layer.view(-1, self.head_num, self.v_head_dim),
-            cache_k.reshape(num_rows, self.head_num, self.head_dim),
-            cache_v.reshape(num_rows, self.head_num, self.v_head_dim),
+            _prefix_kv_rows(cache_k, num_rows, self.head_num, self.head_dim),
+            _prefix_kv_rows(cache_v, num_rows, self.head_num, self.v_head_dim),
             loc_2d,
             commit_lens,
         )
