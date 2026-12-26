@@ -229,6 +229,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
+    "can_use_fused_vision_rope_bitexact": "rope.vision_rope_bitexact",
+    "fused_vision_rope_bitexact": "rope.vision_rope_bitexact",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
     # Activation-function fusions
@@ -599,6 +601,7 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.JIT)
 _register("qwen21_gated_resnorm_raw", KernelBackend.JIT, op="qwen21_gated_resnorm")
+_register("fused_vision_rope_bitexact", KernelBackend.TRITON, op="vision_rope_bitexact")
 _register(
     "qwen21_gated_resnorm_output_only_raw",
     KernelBackend.JIT,
