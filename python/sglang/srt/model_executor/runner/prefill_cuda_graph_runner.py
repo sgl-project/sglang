@@ -618,6 +618,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         need_input_embeds = (
             self.is_multimodal and self.model_runner.pp_group.is_first_rank
         ) or self._use_draft_input_embeds
+        aux_hidden_states_width = (
+            0
+            if (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
+            else self.model_runner.get_aux_hidden_states_width()
+        )
         self.buffers: PrefillInputBuffers = PrefillInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
@@ -641,6 +646,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_dspark_hidden_size=(
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
+            aux_hidden_states_width=aux_hidden_states_width,
             input_embeds_dtype=input_embeds_dtype,
             max_proxy_tokens=self._max_pp_proxy_tokens(),
             pp_proxy_include_hidden_states=self._pp_proxy_include_hidden_states(),
@@ -1880,6 +1886,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_states=self.static_draft_hidden_states[:num_tokens],
         )
 
+    def cuda_graph_preallocated_output_buffer(
+        self, output: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        buf = getattr(getattr(self, "buffers", None), "aux_hidden_states", None)
+        if (
+            buf is not None
+            and output.data_ptr() == buf.data_ptr()
+            and output.dtype == buf.dtype
+            and output.shape[1:] == buf.shape[1:]
+            and output.shape[0] <= buf.shape[0]
+            and output.stride() == buf.stride()
+        ):
+            return buf
+        return None
+
     def capture_prepare(self, num_tokens: int) -> tuple[ForwardBatch, AttentionBackend]:
         """Build a dummy prefill ForwardBatch for capture/warmup at this shape.
 
@@ -1974,6 +1995,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             global_num_tokens_gpu = None
             global_num_tokens_for_logprob_gpu = None
 
+        aux_buf = getattr(getattr(self, "buffers", None), "aux_hidden_states", None)
+        aux_hidden_states_buffer = (
+            aux_buf[:num_tokens]
+            if aux_buf is not None and not getattr(self, "enable_cp_bcg_capture", False)
+            else None
+        )
+
         with torch.device(self.device):
             forward_batch = ForwardBatch(
                 forward_mode=ForwardMode.EXTEND,
@@ -1985,6 +2013,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 req_pool_indices=shape_inputs["req_pool_indices"],
                 seq_lens=shape_inputs["seq_lens"],
                 next_token_logits_buffer=self._next_token_logits_buffer(bs),
+                aux_hidden_states_buffer=aux_hidden_states_buffer,
                 orig_seq_lens=shape_inputs["orig_seq_lens"],
                 seq_lens_cpu=torch.tensor(capture_seq_lens, device="cpu"),
                 out_cache_loc=_slot("out_cache_loc"),

@@ -51,7 +51,7 @@ from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
-    AuxHiddenStateList,
+    AuxHiddenStatePacker,
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -1990,7 +1990,8 @@ class Qwen3_5ForCausalLM(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
-        self.layers_to_capture = []
+        self.layers_to_capture: list[int] = []
+        self._num_local_layers_to_capture: int = 0
 
     def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
         """Embedding sharding hook for models reusing this backbone."""
@@ -2031,15 +2032,37 @@ class Qwen3_5ForCausalLM(nn.Module):
                     mxfp4,
                 )
 
-    def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
-        self.layers_to_capture = layers_to_capture
+    def _set_layers_to_capture(self, layers_to_capture: list[int]) -> None:
+        for layer in self.layers:
+            if hasattr(layer, "_is_layer_to_capture"):
+                delattr(layer, "_is_layer_to_capture")
+        self.layers_to_capture = list(layers_to_capture)
         for layer_id in self.layers_to_capture:
             setattr(self.layers[layer_id], "_is_layer_to_capture", True)
+        self._num_local_layers_to_capture = sum(
+            1
+            for layer_idx in range(self.start_layer, self.end_layer)
+            if getattr(self.layers[layer_idx], "_is_layer_to_capture", False)
+        )
+
+    def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
+        self._set_layers_to_capture(layers_to_capture)
 
     def set_eagle3_layers_to_capture(self, layers_to_capture: list[int]):
-        self.layers_to_capture = layers_to_capture
-        for layer_id in self.layers_to_capture:
-            setattr(self.layers[layer_id], "_is_layer_to_capture", True)
+        self._set_layers_to_capture(layers_to_capture)
+
+    @property
+    def packs_aux_hidden_states(self) -> bool:
+        return (
+            type(self).forward is Qwen3_5ForCausalLM.forward
+            and self._num_local_layers_to_capture > 0
+            and self.pp_group.world_size == 1
+        )
+
+    def get_aux_hidden_states_width(self) -> int:
+        if not self.packs_aux_hidden_states:
+            return 0
+        return self._num_local_layers_to_capture * self.hidden_size
 
     @property
     def start_layer(self) -> int:
@@ -2082,7 +2105,18 @@ class Qwen3_5ForCausalLM(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        aux_hidden_states = AuxHiddenStateList()
+        num_captures = getattr(self, "_num_local_layers_to_capture", None)
+        if num_captures is None:
+            num_captures = sum(
+                1
+                for layer_idx in range(self.start_layer, self.end_layer)
+                if getattr(self.layers[layer_idx], "_is_layer_to_capture", False)
+            )
+        aux_hidden_states = (
+            AuxHiddenStatePacker.for_batch(forward_batch, num_captures)
+            if num_captures > 0
+            else None
+        )
         # Pass through decoder layers
         for layer_idx in range(self.start_layer, self.end_layer):
             layer = self.layers[layer_idx]
@@ -2122,10 +2156,10 @@ class Qwen3_5ForCausalLM(nn.Module):
             skip_empty=True,
         )
 
-        if len(aux_hidden_states) == 0:
+        if aux_hidden_states is None or len(aux_hidden_states) == 0:
             return hidden_states
 
-        return hidden_states, aux_hidden_states
+        return hidden_states, aux_hidden_states.finalize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         if vars(self).get("_ora_precision") in ("fp8", "nvfp4"):
@@ -2483,6 +2517,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
     def get_hidden_dim(self, module_name: str, layer_idx: int):
         return self.model.get_hidden_dim(module_name, layer_idx)
 
+    def get_aux_hidden_states_width(self) -> int:
+        return self.model.get_aux_hidden_states_width()
+
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
 
@@ -2700,6 +2737,9 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def get_hidden_dim(self, module_name: str, layer_idx: int):
         return self.model.get_hidden_dim(module_name, layer_idx)
+
+    def get_aux_hidden_states_width(self) -> int:
+        return self.model.get_aux_hidden_states_width()
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
         prepare = getattr(self.model, "prepare_before_cuda_graph_capture", None)

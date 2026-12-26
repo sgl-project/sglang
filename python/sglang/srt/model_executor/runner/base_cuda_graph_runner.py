@@ -34,6 +34,8 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import ceil_align
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -183,6 +185,14 @@ class BaseCudaGraphRunner(BaseRunner):
         rows must return the largest possible output here so later graph shapes
         fit. ``None`` uses the current graph key as the capacity.
         """
+        return None
+
+    def cuda_graph_preallocated_output_buffer(
+        self, output: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Return a runner-owned static output buffer if ``output`` already lives
+        in it, so the breakable backend aliases it instead of allocating and
+        copying a second full-capacity buffer."""
         return None
 
     @staticmethod
