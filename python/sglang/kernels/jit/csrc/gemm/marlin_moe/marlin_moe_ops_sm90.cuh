@@ -36,7 +36,7 @@ __device__ __forceinline__ float round_bf16(float v) {
   return __bfloat162float(__float2bfloat16_rn(v));
 }
 
-// Bitwise match to _e2m1_round in inkling2_experts_sm90.py.
+// Bitwise match to _e2m1_round in inkling2_fake_quant.py.
 __device__ __forceinline__ float e2m1_round(float x) {
   const float a = fabsf(x);
   float r;

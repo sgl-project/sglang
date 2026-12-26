@@ -55,8 +55,27 @@ def _tanh_approx(x):
         )
 
 
+# x cast to e4m3fn and back (nearest-even, saturating at +-448, NaN kept) in FP32;
+# Triton lowers the fp8e4nv cast only on SM89+ and gfx950.
 @triton.jit
-def _mxfp8_block(groups):
+def _e4m3_round(x):
+    magnitude = tl.abs(x)
+    exponent = (magnitude.to(tl.int32, bitcast=True) >> 23) - 127
+    # Three mantissa bits; below the smallest normal (2**-6) the step stays 2**-9.
+    step_exponent = tl.maximum(exponent - 3, -9)
+    step = ((step_exponent + 127) << 23).to(tl.float32, bitcast=True)
+    inverse_step = ((127 - step_exponent) << 23).to(tl.float32, bitcast=True)
+    rounded = tl.minimum(
+        libdevice.rint(magnitude * inverse_step) * step,
+        448.0,
+        propagate_nan=tl.PropagateNan.ALL,
+    )
+    return tl.where(x.to(tl.int32, bitcast=True) < 0, -rounded, rounded)
+
+
+# (blocks, 32) groups over their UE8M0 scale, clamped to e4m3 but not yet rounded.
+@triton.jit
+def _mxfp8_scaled(groups):
     amax = tl.max(tl.abs(groups), 1)
     raw_scale = amax * (1.0 / 448.0)
     min_scale = tl.full((), 2.0**-127, tl.float32)
@@ -71,6 +90,12 @@ def _mxfp8_block(groups):
     values = tl.minimum(
         tl.maximum(values, -448.0), 448.0, propagate_nan=tl.PropagateNan.ALL
     )
+    return values, exponent
+
+
+@triton.jit
+def _mxfp8_block(groups):
+    values, exponent = _mxfp8_scaled(groups)
     return values.to(tl.float8e4nv), exponent
 
 

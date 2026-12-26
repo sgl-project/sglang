@@ -2548,6 +2548,9 @@ class Envs:
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
+    # Pre-Hopper only: BF16-expanded experts instead of Marlin, at 2-4x expert memory;
+    # drop once Marlin is validated on SM86/89 and image input.
+    SGLANG_USE_INKLING2_BF16_EXPERTS = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
