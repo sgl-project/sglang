@@ -966,6 +966,36 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert len(kv_offload.keys) == 1
         self._assert_balanced(cache, allocator)
 
+    def test_prefetch_aligns_full_indices_to_prefix_device(self):
+        cache, backend, req, allocator = self._fixture()
+        self._enqueue(cache, req)
+        state = cache.linker.prefetches[req.cache_request_handle]
+        kv_transfer = next(
+            t for _, t in state.component_transfers if t.name == PoolName.KV
+        )
+        expected = kv_transfer.device_indices.clone()
+        moved_to = []
+
+        class _RemoteIndices(torch.Tensor):
+            @staticmethod
+            def __new__(cls, data):
+                return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+            def to(self, *args, **kwargs):
+                moved_to.append(args[0] if args else kwargs.get("device"))
+                return self.as_subclass(torch.Tensor).to(*args, **kwargs)
+
+        kv_transfer.device_indices = _RemoteIndices(expected)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        match = self._match(cache, req)
+        stored = node_device_value(cache, match.last_device_node, ComponentType.FULL)
+        assert moved_to == [torch.device("cpu")]
+        assert not isinstance(stored, _RemoteIndices)
+        assert torch.equal(stored, expected)
+        self._assert_balanced(cache, allocator)
+
     def test_select_prefetch_path_receives_empty_list_on_lookup_error_and_reduces(self):
         cache, backend, req, allocator = self._fixture(async_lookup=True)
         seen_results = []
