@@ -52,6 +52,8 @@ class _FakeFallbackLinker(UnifiedCacheLinker):
         self.coverage = coverage or LookupCoverage([], [])
         self.prefetch_calls: list[list[PoolTransfer]] = []
         self.prefetch_futures: list[Future[bool]] = []
+        self.direct_calls: list[list[PoolTransfer]] = []
+        self.direct_future: Future[bool] = Future()
         self.offload_calls = 0
 
     def lookup_coverage(self, transfers, hashes, rid=""):
@@ -62,6 +64,10 @@ class _FakeFallbackLinker(UnifiedCacheLinker):
         fut: Future[bool] = Future()
         self.prefetch_futures.append(fut)
         return fut
+
+    def prefetch_direct(self, transfers):
+        self.direct_calls.append(transfers)
+        return self.direct_future
 
     def offload(self, transfers, session_id=None):
         self.offload_calls += 1
@@ -339,6 +345,99 @@ class TestSupernodeLinker(CustomTestCase):
         self.assertTrue(joined.done())
         self.assertFalse(joined.result())
 
+    def _submit_plan(self, linker, *coverage):
+        pages, submit = linker.select_prefetch_path(
+            result=coverage,
+            num_pages=4,
+            prefetch_size=lambda _: 0,
+            reduce=lambda *_: None,
+        )
+        self.assertEqual(pages, 4)
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            keys=["h1", "h2", "h3", "h4"],
+            device_indices=torch.arange(8),
+        )
+        return submit([transfer])
+
+    def test_peer_failure_retries_full_prefix_only_at_valid_storage_end(self):
+        incomplete, backup = _FakeFallbackLinker(), _FakeFallbackLinker()
+        linker, _, _, peer_futures = self._make_linker(fallbacks=(incomplete, backup))
+        pages = [1, 2, 3, 4]
+        result = self._submit_plan(linker, pages, [4], pages, [3], pages, [4])
+        self.assertFalse(backup.direct_calls)
+        peer_futures[0].set_exception(RuntimeError("peer died"))
+        self.assertFalse(incomplete.direct_calls)
+        self.assertEqual(backup.direct_calls[0][0].keys, ["h1", "h2", "h3", "h4"])
+        self.assertFalse(result.cancel())
+        self.assertFalse(result.done())
+        backup.direct_future.set_result(True)
+        self.assertTrue(result.result(timeout=1))
+
+    def test_peer_success_skips_storage(self):
+        backup = _FakeFallbackLinker()
+        linker, _, _, peer_futures = self._make_linker(fallbacks=(backup,))
+        pages = [1, 2, 3, 4]
+        result = self._submit_plan(linker, pages, [4], pages, [4])
+        peer_futures[0].set_result(True)
+        self.assertTrue(result.result(timeout=1))
+        self.assertFalse(backup.prefetch_calls)
+        self.assertFalse(backup.direct_calls)
+
+    def test_spliced_retry_preserves_suffix_and_waits_for_both_reads(self):
+        for retry_first in (True, False):
+            with self.subTest(retry_first=retry_first):
+                suffix, backup = _FakeFallbackLinker(), _FakeFallbackLinker()
+                linker, _, _, peer_futures = self._make_linker(
+                    fallbacks=(suffix, backup)
+                )
+                result = self._submit_plan(linker, [1, 2], [], [3, 4], [4], [1, 2], [])
+                peer_futures[0].set_result(False)
+                self.assertEqual(suffix.prefetch_calls[0][0].keys, ["h3", "h4"])
+                self.assertFalse(suffix.direct_calls)
+                prefix = backup.direct_calls[0][0]
+                self.assertEqual(prefix.keys, ["h1", "h2"])
+                self.assertEqual(prefix.device_indices.tolist(), [0, 1, 2, 3])
+                first, last = backup.direct_future, suffix.prefetch_futures[0]
+                if not retry_first:
+                    first, last = last, first
+                first.set_result(True)
+                self.assertFalse(result.done())
+                last.set_result(True)
+                self.assertTrue(result.result(timeout=1))
+                self.assertEqual(len(suffix.prefetch_calls), 1)
+
+    def test_spliced_retry_rejects_gapped_backup(self):
+        suffix, backup = _FakeFallbackLinker(), _FakeFallbackLinker()
+        linker, _, _, peer_futures = self._make_linker(fallbacks=(suffix, backup))
+        result = self._submit_plan(linker, [1, 2], [], [3, 4], [4], [2], [2])
+        peer_futures[0].set_result(False)
+        suffix.prefetch_futures[0].set_result(True)
+        self.assertFalse(result.result(timeout=1))
+        self.assertFalse(backup.direct_calls)
+
+    def test_peer_submission_error_still_reads_both_spans(self):
+        suffix, backup = _FakeFallbackLinker(), _FakeFallbackLinker()
+        linker, peer, _, _ = self._make_linker(fallbacks=(suffix, backup))
+        peer.prefetch.side_effect = RuntimeError("peer unavailable")
+        result = self._submit_plan(linker, [1, 2], [], [3, 4], [4], [1, 2], [])
+        backup.direct_future.set_result(True)
+        self.assertFalse(result.done())
+        suffix.prefetch_futures[0].set_result(True)
+        self.assertTrue(result.result(timeout=1))
+
+    def test_discard_waits_for_active_writes_and_skips_retry(self):
+        suffix, backup = _FakeFallbackLinker(), _FakeFallbackLinker()
+        linker, _, _, peer_futures = self._make_linker(fallbacks=(suffix, backup))
+        result = self._submit_plan(linker, [1, 2], [], [3, 4], [4], [1, 2], [])
+        self.assertFalse(result.cancel())
+        self.assertFalse(result.done())
+        peer_futures[0].set_result(False)
+        self.assertFalse(backup.direct_calls)
+        self.assertFalse(result.done())
+        suffix.prefetch_futures[0].set_result(True)
+        self.assertFalse(result.result(timeout=1))
+
     def test_select_prefetch_path_single_rank_failure_reduces_without_leases(self):
         """When one TP rank falls back to result=[] on lookup error, select_prefetch_path
         must still participate in reduce(MIN) with an all-zero mask and acquire no leases."""
@@ -403,37 +502,6 @@ class TestMooncakeCoverageAndPackedNamespace(CustomTestCase):
         coverage = linker.lookup_coverage([], ["h1", "h2", "h3", "h4"])
         self.assertEqual(coverage.available_pages, [2, 3, 4])
         self.assertEqual(coverage.valid_end_pages, [3, 4])
-
-
-def _resolved(value: bool) -> Future[bool]:
-    future: Future[bool] = Future()
-    future.set_running_or_notify_cancel()
-    future.set_result(value)
-    return future
-
-
-def _kv_transfers(keys: list[str]) -> list[PoolTransfer]:
-    indices = torch.arange(len(keys), dtype=torch.int64)
-    return [PoolTransfer(name=PoolName.KV, keys=list(keys), device_indices=indices)]
-
-
-class _DirectFallbackLinker(_FakeFallbackLinker):
-    def __init__(self, succeed: bool = True, coverage: LookupCoverage | None = None):
-        super().__init__(coverage=coverage)
-        self.pools = {PoolName.KV: SimpleNamespace(page_size=1)}
-        self.succeed = succeed
-        self.prefetch_keys: list[list[str]] = []
-        self.prefetch_direct_keys: list[list[str]] = []
-
-    def prefetch(self, transfers):
-        keys = next(t.keys for t in transfers if t.name == PoolName.KV)
-        self.prefetch_keys.append(list(keys))
-        return _resolved(self.succeed)
-
-    def prefetch_direct(self, transfers):
-        keys = next(t.keys for t in transfers if t.name == PoolName.KV)
-        self.prefetch_direct_keys.append(list(keys))
-        return _resolved(self.succeed)
 
 
 class TestFabricImport(CustomTestCase):
@@ -514,123 +582,6 @@ class TestFabricImport(CustomTestCase):
         transport = self._fabric_transport()
         with self.assertRaises(ValueError):
             transport._open(base64.b64encode(b"short").decode(), size=4096)
-
-
-class TestCascadingFallback(CustomTestCase):
-    """A failed peer transfer cascades to the backup fallback tier."""
-
-    def _make_cascade_linker(self, peer_succeed: bool = False, fallback=None):
-        peer_tier = MagicMock()
-        peer_tier.domain = "dom0"
-        peer_tier.sources = ("peer0",)
-        peer_tier.pools = {PoolName.KV: SimpleNamespace(page_size=1)}
-        peer_tier.layer_done_counter = object()
-        peer_tier.pinned_slots.return_value = 0
-        peer_calls: list[tuple[list[str], int]] = []
-
-        def peer_prefetch(transfers, source_index):
-            keys = next(t.keys for t in transfers if t.name == PoolName.KV)
-            peer_calls.append((list(keys), source_index))
-            return _resolved(peer_succeed)
-
-        peer_tier.prefetch.side_effect = peer_prefetch
-        fallback = fallback or _DirectFallbackLinker()
-        params = SimpleNamespace(page_size=1)
-        with (
-            patch(
-                "sglang.srt.mem_cache.storage.supernode.linker.create_peer_tier",
-                return_value=peer_tier,
-            ),
-            patch(
-                "sglang.srt.mem_cache.storage.supernode.linker._create_fallback_linkers",
-                return_value=((fallback,), fallback),
-            ),
-        ):
-            linker = SupernodeLinker(
-                server_args=None,
-                params=params,
-                components=set(),
-                extra_config={"max_prefetch_tokens": 32},
-            )
-        self.addCleanup(linker.close)
-        return linker, peer_tier, peer_calls, fallback
-
-    def test_pure_peer_failure_cascades_full_prefix_to_backup(self):
-        linker, _, peer_calls, fallback = self._make_cascade_linker(peer_succeed=False)
-        transfers = _kv_transfers(["p0", "p1", "p2", "p3"])
-        joined = linker._prefetch(
-            transfers, peer=0, split=4, fallback=None, backup_fallback=0
-        )
-        self.assertTrue(joined.result(timeout=1))
-        self.assertEqual(peer_calls, [(["p0", "p1", "p2", "p3"], 0)])
-        self.assertEqual(fallback.prefetch_keys, [])
-        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1", "p2", "p3"]])
-
-    def test_pure_peer_exception_in_future_also_cascades(self):
-        linker, peer_tier, _, fallback = self._make_cascade_linker(peer_succeed=False)
-
-        def boom(transfers, peer_index):
-            future: Future[bool] = Future()
-            future.set_running_or_notify_cancel()
-            future.set_exception(RuntimeError("peer died"))
-            return future
-
-        peer_tier.prefetch.side_effect = boom
-        transfers = _kv_transfers(["p0", "p1"])
-        joined = linker._prefetch(
-            transfers, peer=0, split=2, fallback=None, backup_fallback=0
-        )
-        self.assertTrue(joined.result(timeout=1))
-        self.assertEqual(fallback.prefetch_keys, [])
-        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1"]])
-
-    def test_pure_peer_success_never_touches_backup(self):
-        linker, _, _, fallback = self._make_cascade_linker(peer_succeed=True)
-        transfers = _kv_transfers(["p0", "p1"])
-        joined = linker._prefetch(
-            transfers, peer=0, split=2, fallback=None, backup_fallback=0
-        )
-        self.assertTrue(joined.result(timeout=1))
-        self.assertEqual(fallback.prefetch_keys, [])
-        self.assertEqual(fallback.prefetch_direct_keys, [])
-
-    def test_spliced_peer_failure_cascades_only_the_peer_span(self):
-        linker, _, _, fallback = self._make_cascade_linker(peer_succeed=False)
-        transfers = _kv_transfers(["p0", "p1", "p2", "p3"])
-        joined = linker._prefetch(
-            transfers, peer=0, split=2, fallback=0, backup_fallback=0
-        )
-        self.assertTrue(joined.result(timeout=1))
-        self.assertEqual(fallback.prefetch_keys, [["p2", "p3"]])
-        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1"]])
-
-    def test_no_backup_returns_false_cleanly(self):
-        linker, _, _, fallback = self._make_cascade_linker(peer_succeed=False)
-        transfers = _kv_transfers(["p0", "p1"])
-        joined = linker._prefetch(
-            transfers, peer=0, split=2, fallback=None, backup_fallback=None
-        )
-        self.assertFalse(joined.result(timeout=1))
-        self.assertEqual(fallback.prefetch_keys, [])
-        self.assertEqual(fallback.prefetch_direct_keys, [])
-
-    def test_select_prefetch_path_wires_backup_for_pure_peer(self):
-        fallback = _DirectFallbackLinker(
-            coverage=LookupCoverage([1, 2, 3, 4], [1, 2, 3, 4])
-        )
-        linker, _, _, fallback = self._make_cascade_linker(
-            peer_succeed=False, fallback=fallback
-        )
-        # Both tiers cover the whole 4-page prefix: pure-peer plan with backup.
-        result = ([1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4])
-        best_pages, submit = linker.select_prefetch_path(
-            result, num_pages=4, prefetch_size=lambda name: 0, reduce=lambda m, op: None
-        )
-        self.assertEqual(best_pages, 4)
-        joined = submit(_kv_transfers(["p0", "p1", "p2", "p3"]))
-        self.assertTrue(joined.result(timeout=1))
-        self.assertEqual(fallback.prefetch_keys, [])
-        self.assertEqual(fallback.prefetch_direct_keys, [["p0", "p1", "p2", "p3"]])
 
 
 class TestSlotGuardTTL(CustomTestCase):
