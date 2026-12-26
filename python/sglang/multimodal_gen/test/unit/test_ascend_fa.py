@@ -489,6 +489,30 @@ def native(monkeypatch, adapter):
     return config, provider, build, native_float
 
 
+def test_native_causal_attention_matches_sdpa(native):
+    _, _, build, native_float = native
+
+    def attention(q, k, v, *, atten_mask, scale, **kwargs):
+        # Ascend masks out True positions, SDPA keeps them.
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=~atten_mask, scale=scale
+        )
+        return out, None
+
+    native_float.side_effect = attention
+    impl = build(causal=True)
+    q, k, v = (torch.randn(2, 17, 4, 64) for _ in range(3))
+    expected = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        is_causal=True,
+        scale=0.37,
+    )
+    actual = impl.forward(q, k, v, None)
+    torch.testing.assert_close(actual, expected.transpose(1, 2))
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("scope", ["absent", "unrelated", "empty", "bf16", "cross"])
 def test_metadata_scope_preserves_native_dispatch(monkeypatch, native, packed, scope):

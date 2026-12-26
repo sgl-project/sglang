@@ -323,10 +323,10 @@ class AscendFAImpl(AttentionImpl):
         mask = None
         num_heads, num_key_value_heads = query.shape[2], key.shape[2]
         if self.causal:
-            seq_len = query.shape[1]
-            mask = torch.triu(
-                torch.ones(seq_len, seq_len, device=query.device), diagonal=1
-            ).bool()[None]
+            positions = torch.arange(
+                query.shape[1], dtype=torch.int32, device=query.device
+            )
+            mask = (positions[None, :] > positions[:, None])[None]
         # transpose to bs, heads, seq_len, head_dim
         query = query.transpose(1, 2)
         key = key.transpose(1, 2).contiguous()
